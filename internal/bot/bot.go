@@ -517,7 +517,7 @@ func (b *Bot) Start(ctx context.Context) error {
 	}
 	b.authz.SyncApplication(app)
 	emojiCtx, emojiCancel := context.WithTimeout(ctx, 10*time.Second)
-	_ = b.emojis.Sync(emojiCtx, client.Rest, app.ID, appemoji.VoiceTTSpecs())
+	_ = b.emojis.Sync(emojiCtx, client.Rest, app.ID, appemoji.Specs())
 	emojiCancel()
 	b.pipeline.SetVoiceManager(client.VoiceManager, app.ID)
 	b.pipeline.SetInspector(disgoVoiceInspector{client: client})

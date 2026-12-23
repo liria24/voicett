@@ -9,7 +9,7 @@ import (
 )
 
 const (
-	// VoiceTT application emoji names.
+	// voicett application emoji names.
 	EmojiOpenJTalk = "voicett_openjtalk"
 	EmojiChibi     = "voicett_chibi"
 	EmojiVoicevox  = "voicett_voicevox"
@@ -24,8 +24,8 @@ type Spec struct {
 	PNG  []byte
 }
 
-// VoiceTTSpecs returns the deterministic branded PNG specs for VoiceTT.
-func VoiceTTSpecs() []Spec {
+// Specs returns the deterministic branded PNG specs for voicett.
+func Specs() []Spec {
 	return []Spec{
 		{Name: EmojiOpenJTalk, PNG: renderWaveBadge(color.RGBA{R: 0x22, G: 0xC5, B: 0x5E, A: 0xFF})},
 		{Name: EmojiChibi, PNG: renderSparkleBadge(color.RGBA{R: 0x8B, G: 0x5C, B: 0xF6, A: 0xFF})},

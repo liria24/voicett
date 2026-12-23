@@ -51,7 +51,7 @@ const (
 	CustomIDModalDictRemovePrefix = "voicett:modal:dict_remove:"
 )
 
-// GuildSettingsView carries guild VoiceTT settings for pure card/modal rendering.
+// GuildSettingsView carries guild voicett settings for pure card/modal rendering.
 type GuildSettingsView struct {
 	DefaultProvider     string
 	DefaultVoiceID      string

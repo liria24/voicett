@@ -265,7 +265,7 @@ func (b *Bot) handleCommand(e *events.ApplicationCommandInteractionCreate) {
 func (b *Bot) profileHandler() *guildprofile.Handler {
 	return guildprofile.NewHandler(guildprofile.HandlerConfig{
 		Prefix:          voicettProfilePrefix,
-		BotDisplayName:  "VoiceTT",
+		BotDisplayName:  "voicett",
 		AccentColor:     ttsui.AccentColor,
 		AutoBio:         b.buildAutoBio,
 		Logger:          b.logger,

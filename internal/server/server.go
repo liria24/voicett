@@ -18,7 +18,7 @@ import (
 // HealthProvider supplies current module statuses for GET /health.
 type HealthProvider func() map[string]bool
 
-// Config configures the lightweight VoiceTT HTTP server.
+// Config configures the lightweight voicett HTTP server.
 type Config struct {
 	Addr                 string
 	TelemetryBearerToken string

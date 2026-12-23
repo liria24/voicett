@@ -9,7 +9,7 @@ import (
 	"time"
 )
 
-// GuildSettings holds per-guild VoiceTT playback preferences in voicett.db.
+// GuildSettings holds per-guild voicett playback preferences in voicett.db.
 type GuildSettings struct {
 	GuildID             string
 	DefaultProvider     string

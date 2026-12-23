@@ -40,7 +40,7 @@ func (b *Bot) handleSettingsOpenProfile(e *events.ComponentInteractionCreate) {
 		return
 	}
 	_ = e.CreateMessage(discord.NewMessageCreateV2(
-		guildprofile.BuildCard(voicettProfilePrefix, "VoiceTT", botAvatarURL(e.Client()), b.buildAutoBio(), ttsui.AccentColor, "")...,
+		guildprofile.BuildCard(voicettProfilePrefix, "voicett", botAvatarURL(e.Client()), b.buildAutoBio(), ttsui.AccentColor, "")...,
 	).WithEphemeral(true))
 }
 

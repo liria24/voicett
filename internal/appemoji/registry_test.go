@@ -46,9 +46,9 @@ func (f *fakeEmojiRest) CreateApplicationEmoji(_ snowflake.ID, ec discord.EmojiC
 }
 
 func TestGeneratedIconPNGsValid(t *testing.T) {
-	specs := VoiceTTSpecs()
+	specs := Specs()
 	if len(specs) != 4 {
-		t.Fatalf("expected 4 VoiceTT specs, got %d", len(specs))
+		t.Fatalf("expected 4 voicett specs, got %d", len(specs))
 	}
 	seen := make(map[string]bool)
 	for _, spec := range specs {
@@ -89,7 +89,7 @@ func TestRegistrySyncIdempotentAndNonFatalAndFallback(t *testing.T) {
 	reg := NewRegistry(nil)
 	ctx := context.Background()
 
-	if err := reg.Sync(ctx, fake, 999, VoiceTTSpecs()); err != nil {
+	if err := reg.Sync(ctx, fake, 999, Specs()); err != nil {
 		t.Fatalf("expected partial create failure to be non-fatal, got %v", err)
 	}
 	if len(fake.created) != 2 {
@@ -106,7 +106,7 @@ func TestRegistrySyncIdempotentAndNonFatalAndFallback(t *testing.T) {
 	}
 
 	fake.failName = ""
-	if err := reg.Sync(ctx, fake, 999, VoiceTTSpecs()); err != nil {
+	if err := reg.Sync(ctx, fake, 999, Specs()); err != nil {
 		t.Fatalf("second sync failed: %v", err)
 	}
 	if len(fake.created) != 3 {

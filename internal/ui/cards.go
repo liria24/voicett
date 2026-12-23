@@ -91,7 +91,7 @@ func BuildHelpComponents(avatarURL string, isOwner bool) []discord.LayoutCompone
 	items := make([]discord.ContainerSubComponent, 0, 4)
 	items = append(items, headerBlock(
 		avatarURL,
-		discord.NewTextDisplay("## 🗣️ VoiceTT ヘルプ"),
+		discord.NewTextDisplay("## 🗣️ voicett ヘルプ"),
 		discord.NewTextDisplay("VOICEVOX・Chibi-TTS・Open JTalk の 3 つのエンジンに対応した、Discord ボイスチャンネル読み上げ Bot です。"),
 	)...)
 	items = append(items,
@@ -535,7 +535,7 @@ func BuildTelemetryCardComponents(snap speech.TelemetryResponse, window string, 
 	items := make([]discord.ContainerSubComponent, 0, 8)
 	items = append(items, headerBlock(
 		avatarURL,
-		discord.NewTextDisplay("### 📊 VoiceTT テレメトリ"),
+		discord.NewTextDisplay("### 📊 voicett テレメトリ"),
 		discord.NewTextDisplay(headerSummary),
 	)...)
 	items = append(items,
