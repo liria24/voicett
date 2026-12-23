@@ -58,7 +58,6 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 FROM rust:1.100.1-slim-trixie AS chibi-builder
 
 ARG TARGETARCH
-ARG RAILWAY_SERVICE_ID
 ARG CHIBI_AMD64_CPU="x86-64-v3"
 ARG CHIBI_RUNTIME_REV="2f92f5b1e471a8f871525d7263858e7fcabace5b"
 ARG CHIBI_RUNTIME_SHA256="447c8a5f1daa5958c73895bd03e1a0fb967efac45539ed5e0e5bf13246d8dd2c"
@@ -77,9 +76,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 
 COPY csrc/chibi-capi /build/chibi-runtime/crates/capi
 
-RUN --mount=type=cache,id=s/${RAILWAY_SERVICE_ID}-cargo-registry,target=/usr/local/cargo/registry \
-    --mount=type=cache,id=s/${RAILWAY_SERVICE_ID}-cargo-git,target=/usr/local/cargo/git \
-    set -eux; \
+RUN set -eux; \
     cd /build/chibi-runtime; \
     if [ "${TARGETARCH}" = "amd64" ]; then \
       export RUSTFLAGS="-C target-cpu=${CHIBI_AMD64_CPU}"; \
@@ -144,7 +141,6 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 FROM golang:1.27.5-trixie AS builder
 
 ARG TARGETARCH
-ARG RAILWAY_SERVICE_ID
 ARG LIBDAVE_VERSION=v1.3.0
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
@@ -196,14 +192,11 @@ ENV PKG_CONFIG_PATH=/usr/local/lib/pkgconfig
 WORKDIR /src
 
 COPY go.mod go.sum ./
-RUN --mount=type=cache,id=s/${RAILWAY_SERVICE_ID}-go-mod,target=/go/pkg/mod \
-    go mod download
+RUN go mod download
 
 COPY . .
 
-RUN --mount=type=cache,id=s/${RAILWAY_SERVICE_ID}-go-mod,target=/go/pkg/mod \
-    --mount=type=cache,id=s/${RAILWAY_SERVICE_ID}-go-build,target=/root/.cache/go-build \
-    CGO_ENABLED=1 go build -trimpath -ldflags="-s -w" -o /out/voicett ./cmd/voicett \
+RUN CGO_ENABLED=1 go build -trimpath -ldflags="-s -w" -o /out/voicett ./cmd/voicett \
  && CGO_ENABLED=1 go build -trimpath -ldflags="-s -w" -o /out/ojt-worker ./cmd/ojt-worker
 
 FROM debian:trixie-slim AS runtime
