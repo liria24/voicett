@@ -37,6 +37,17 @@ export interface RailwayDeploymentInfo {
     region?: string;
 }
 
+export interface RailwayBillingMeta {
+    plan: string | null;
+    included_credit_usd: number | null;
+    cycle_start: string | null;
+    cycle_end: string | null;
+    cycle_days: number;
+    project_created_at: string | null;
+    observed_hours: number;
+    cycle_forecast_usd: number;
+}
+
 export interface RailwayCostSnapshot {
     configured: boolean;
     available: boolean;
@@ -46,6 +57,7 @@ export interface RailwayCostSnapshot {
     range: "24h" | "7d";
     estimated_monthly_usd: number;
     current_cycle_usd: number;
+    billing?: RailwayBillingMeta;
     breakdown: RailwayCostBreakdownItem[];
     metrics: RailwayMetricSeries[];
     volume: RailwayVolumeStatus | null;

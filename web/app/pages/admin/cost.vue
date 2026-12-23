@@ -5,10 +5,13 @@ import { adminClientCache } from "~/utils/admin-cache";
 import type { RailwayCostSnapshot } from "~~/shared/types/railway";
 import type { AdminGuildsResponse } from "~~/shared/types/voicett";
 import {
+    formatCycleRangeUtc,
     formatDateTime,
     formatDeploymentStatus,
     formatNumber,
     formatPercent,
+    formatRailwayPlan,
+    formatRunRateWindow,
     formatShortTime,
     formatUsd,
 } from "~~/shared/utils/format";
@@ -347,6 +350,33 @@ const deploymentHealthy = computed(
     () => railway.value?.latest_deployment?.status.toUpperCase() === "SUCCESS",
 );
 
+const planLabel = computed(() => formatRailwayPlan(railway.value?.billing?.plan));
+
+const monthlyRunRateDetail = computed(() => {
+    const billing = railway.value?.billing;
+    if (!billing) {
+        return "Monthly run-rate";
+    }
+    const base = formatRunRateWindow(billing.observed_hours);
+    if (typeof billing.included_credit_usd === "number" && billing.included_credit_usd > 0) {
+        return `${base} · $${billing.included_credit_usd} credit`;
+    }
+    return base;
+});
+
+const cycleRangeDetail = computed(() => {
+    const billing = railway.value?.billing;
+    return formatCycleRangeUtc(billing?.cycle_start, billing?.cycle_end) ?? "Current billing cycle";
+});
+
+const cycleForecastMeta = computed(() => {
+    const billing = railway.value?.billing;
+    if (!railway.value?.available || !billing?.cycle_end) {
+        return undefined;
+    }
+    return `Est. ${formatUsd(billing.cycle_forecast_usd)}`;
+});
+
 const railwayPending = computed(() => fetchTask.loading.value && railway.value === null);
 const chartsPending = computed(
     () =>
@@ -401,12 +431,14 @@ const chartsPending = computed(
             <StatCard
                 label="Est. monthly"
                 :value="railway?.available ? formatUsd(railway.estimated_monthly_usd) : '-'"
-                detail="Railway projection"
+                :meta="planLabel"
+                :detail="monthlyRunRateDetail"
             />
             <StatCard
-                label="Month to date"
+                label="Current cycle"
                 :value="railway?.available ? formatUsd(railway.current_cycle_usd) : '-'"
-                detail="Current billing cycle"
+                :meta="cycleForecastMeta"
+                :detail="cycleRangeDetail"
             />
             <StatCard
                 label="Per 1k requests"
@@ -451,7 +483,7 @@ const chartsPending = computed(
                                 class="border-b border-neutral-200 text-[13px] text-neutral-500 dark:border-neutral-800 dark:text-neutral-400"
                             >
                                 <th class="pb-2.5 pr-4 font-medium">Resource</th>
-                                <th class="pb-2.5 pr-4 text-right font-medium">Usage (MTD)</th>
+                                <th class="pb-2.5 pr-4 text-right font-medium">Usage (cycle)</th>
                                 <th class="pb-2.5 text-right font-medium">Est. monthly</th>
                             </tr>
                         </thead>

@@ -14,6 +14,7 @@ import {
     formatDurationSeconds,
     formatNumber,
     formatPercent,
+    formatRailwayPlan,
     formatShortTime,
     formatTierLabel,
     formatUsd,
@@ -253,6 +254,8 @@ const requestsDetail = computed(() => {
     return last24.errors > 0 ? `${base} · ${last24.errors} err` : base;
 });
 
+const railwayPlanLabel = computed(() => formatRailwayPlan(railway.value?.billing?.plan));
+
 const monthlyDetail = computed(() => {
     if (!railway.value) {
         return "Loading...";
@@ -260,7 +263,7 @@ const monthlyDetail = computed(() => {
     if (!railway.value.available) {
         return railway.value.configured ? "Unavailable" : "Not configured";
     }
-    const base = `${formatUsd(railway.value.current_cycle_usd)} MTD`;
+    const base = `${formatUsd(railway.value.current_cycle_usd)} cycle`;
     if (railway.value.volume) {
         return `${base} · ${Math.round(railway.value.volume.current_size_mb)}/${Math.round(railway.value.volume.size_mb)} MB`;
     }
@@ -465,6 +468,7 @@ const uptimePending = computed(
             <StatCard
                 label="Est. monthly"
                 :value="railway?.available ? formatUsd(railway.estimated_monthly_usd) : '-'"
+                :meta="railwayPlanLabel"
                 :detail="monthlyDetail"
             />
         </StatGrid>

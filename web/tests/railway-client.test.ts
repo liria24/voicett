@@ -1,40 +1,79 @@
 import { beforeEach, describe, expect, test } from "bun:test";
 import type { EnvRecord } from "../server/utils/env";
 import {
+    RAILWAY_META_CACHE_TTL_MS,
+    calculateRailwayRunRateBreakdown,
     downsampleRailwayPoints,
     fetchRailwayCostSnapshot,
-    parseRailwayBreakdown,
+    parseProjectBillingMeta,
     resetRailwayCacheForTest,
 } from "../server/utils/railway-client";
 import type { FetchLike } from "../server/utils/voicett-client";
 
-function createRailwayMockFetch(sampleRatesSeen: number[]): {
+const DAY_MS = 24 * 3600 * 1000;
+
+function createRailwayMockFetch(
+    sampleRatesSeen: number[],
+    options?: {
+        projectCreatedAt?: string;
+        cycleStart?: string;
+        cycleEnd?: string;
+        plan?: string;
+    },
+): {
     fetchImpl: FetchLike;
     getRequests: () => number;
+    getMetaRequests: () => number;
 } {
     let requests = 0;
+    let metaRequests = 0;
+    const projectCreatedAt = options?.projectCreatedAt ?? "2026-11-01T00:00:00Z";
+    const cycleStart = options?.cycleStart ?? "2026-12-01T00:00:00Z";
+    const cycleEnd = options?.cycleEnd ?? "2026-12-31T00:00:00Z"; // 30-day cycle
+    const plan = options?.plan ?? "HOBBY";
+
     const fetchImpl: FetchLike = async (_url, init) => {
         requests++;
         const body = JSON.parse(String(init?.body)) as {
             query: string;
             variables?: { sampleRateSeconds?: number; measurements?: string[] };
         };
-        if (body.query.includes("RailwayCoreSnapshot")) {
+        if (body.query.includes("RailwayProjectBillingMeta")) {
+            metaRequests++;
             return new Response(
                 JSON.stringify({
                     data: {
-                        estimatedUsage: [
-                            { measurement: "CPU_USAGE", estimatedValue: 2160, projectId: "p1" },
-                            {
-                                measurement: "MEMORY_USAGE_GB",
-                                estimatedValue: 8640,
-                                projectId: "p1",
+                        project: {
+                            createdAt: projectCreatedAt,
+                            workspace: {
+                                plan,
+                                subscriptionPlanLimit: { includedUsageDollars: 0 },
+                                customer: {
+                                    billingPeriod: {
+                                        start: cycleStart,
+                                        end: cycleEnd,
+                                    },
+                                },
                             },
-                            {
-                                measurement: "DISK_USAGE_GB",
-                                estimatedValue: 43200,
-                                projectId: "p1",
-                            },
+                        },
+                    },
+                }),
+                { status: 200 },
+            );
+        }
+        if (body.query.includes("RailwayCoreSnapshot")) {
+            // 7-day rolling usage: 7d = 10,080 min -> scaled to 30d (43,200 min) is * (30/7)
+            // CPU: 504 vCPU-min in 7d -> 2160 vCPU-min/30d = $1.00/mo
+            // Memory: 2016 GB-min in 7d -> 8640 GB-min/30d = $2.00/mo
+            // Disk: 10080 GB-min in 7d -> 43200 GB-min/30d = $0.15/mo
+            // Total run-rate = $3.15/mo
+            return new Response(
+                JSON.stringify({
+                    data: {
+                        recentUsage: [
+                            { measurement: "CPU_USAGE", value: 504 },
+                            { measurement: "MEMORY_USAGE_GB", value: 2016 },
+                            { measurement: "DISK_USAGE_GB", value: 10080 },
                         ],
                         usage: [
                             { measurement: "CPU_USAGE", value: 1000 },
@@ -81,7 +120,11 @@ function createRailwayMockFetch(sampleRatesSeen: number[]): {
         }
         return new Response(JSON.stringify({ data: {} }), { status: 200 });
     };
-    return { fetchImpl, getRequests: () => requests };
+    return {
+        fetchImpl,
+        getRequests: () => requests,
+        getMetaRequests: () => metaRequests,
+    };
 }
 
 describe("Railway GraphQL cost client", () => {
@@ -96,9 +139,10 @@ describe("Railway GraphQL cost client", () => {
         expect(snap.estimated_monthly_usd).toBe(0);
     });
 
-    test("consolidates core metadata into 1 GraphQL POST and reuses cache across ranges", async () => {
+    test("computes run-rate from rolling usage, caches billing meta for 6h, and reuses core across ranges", async () => {
         const sampleRatesSeen: number[] = [];
-        const { fetchImpl, getRequests } = createRailwayMockFetch(sampleRatesSeen);
+        const { fetchImpl, getRequests, getMetaRequests } = createRailwayMockFetch(sampleRatesSeen);
+        const nowMs = Date.parse("2026-12-20T00:00:00Z");
 
         const env: EnvRecord = {
             RAILWAY_API_TOKEN: "rw-token",
@@ -108,41 +152,137 @@ describe("Railway GraphQL cost client", () => {
             RAILWAY_VOLUME_ID: "vol-1",
         };
 
-        // 1 consolidated core POST + 1 metrics POST = 2 total POSTs (down from 5)
+        // Cold load: 1 core POST + 1 meta POST (cached 6h) + 1 metrics POST = 3 total
         const snap1 = await fetchRailwayCostSnapshot(env, {
             range: "24h",
-            nowMs: 1_000_000,
+            nowMs,
             fetchImpl,
         });
         expect(snap1.configured).toBe(true);
         expect(snap1.available).toBe(true);
         expect(snap1.cached).toBe(false);
         expect(snap1.estimated_monthly_usd).toBe(3.15);
+        expect(snap1.billing?.plan).toBe("HOBBY");
+        expect(snap1.billing?.included_credit_usd).toBe(5);
+        expect(snap1.billing?.cycle_days).toBe(30);
+        expect(snap1.billing?.observed_hours).toBe(168);
         expect(snap1.volume?.usage_ratio).toBe(0.25);
         expect(snap1.latest_deployment?.status).toBe("SUCCESS");
         expect(snap1.metrics[0]?.points[0]?.ts).toBe(1700000000);
-        expect(getRequests()).toBe(2);
+        expect(getRequests()).toBe(3);
+        expect(getMetaRequests()).toBe(1);
         expect(sampleRatesSeen).toEqual([900]);
 
-        // Cache hit avoids additional GraphQL calls
+        // Cache hit within 2m avoids all GraphQL calls
         const snap2 = await fetchRailwayCostSnapshot(env, {
             range: "24h",
-            nowMs: 1_030_000,
+            nowMs: nowMs + 30_000,
             fetchImpl,
         });
         expect(snap2.cached).toBe(true);
-        expect(getRequests()).toBe(2);
+        expect(getRequests()).toBe(3);
 
-        // Switching to 7d reuses cached core and only issues 1 metrics query
+        // Switching to 7d reuses cached core & meta and only issues 1 metrics query
         const snap7d = await fetchRailwayCostSnapshot(env, {
             range: "7d",
-            nowMs: 1_040_000,
+            nowMs: nowMs + 40_000,
             fetchImpl,
         });
         expect(snap7d.range).toBe("7d");
         expect(snap7d.estimated_monthly_usd).toBe(3.15);
-        expect(getRequests()).toBe(3);
+        expect(getRequests()).toBe(4);
+        expect(getMetaRequests()).toBe(1);
         expect(sampleRatesSeen).toEqual([900, 3600]);
+
+        // After 5m (core expired, meta still cached for 6h), meta is NOT re-fetched
+        const snapLater = await fetchRailwayCostSnapshot(env, {
+            range: "24h",
+            includeMetrics: false,
+            nowMs: nowMs + 5 * 60_000,
+            fetchImpl,
+        });
+        expect(snapLater.available).toBe(true);
+        expect(getMetaRequests()).toBe(1);
+        expect(getRequests()).toBe(5);
+
+        // After 6h TTL, meta refreshes dynamically
+        await fetchRailwayCostSnapshot(env, {
+            range: "24h",
+            includeMetrics: false,
+            nowMs: nowMs + RAILWAY_META_CACHE_TTL_MS + 60_000,
+            fetchImpl,
+        });
+        expect(getMetaRequests()).toBe(2);
+    });
+
+    test("auto-invalidates cached billing meta right after billing cycle rollover", async () => {
+        const sampleRatesSeen: number[] = [];
+        const { fetchImpl, getMetaRequests } = createRailwayMockFetch(sampleRatesSeen, {
+            cycleStart: "2026-11-30T07:39:29Z",
+            cycleEnd: "2026-12-31T07:39:29Z",
+            plan: "PRO",
+        });
+
+        const env: EnvRecord = {
+            RAILWAY_API_TOKEN: "rw-token",
+            RAILWAY_PROJECT_ID: "p1",
+        };
+
+        // 1 hour before cycle end
+        const beforeEndMs = Date.parse("2026-12-31T06:39:29Z");
+        const s1 = await fetchRailwayCostSnapshot(env, {
+            includeMetrics: false,
+            nowMs: beforeEndMs,
+            fetchImpl,
+        });
+        expect(s1.billing?.plan).toBe("PRO");
+        expect(s1.billing?.included_credit_usd).toBe(20);
+        expect(s1.billing?.cycle_days).toBe(31);
+        expect(getMetaRequests()).toBe(1);
+
+        // 2 hours later (past cycle end, well under 6h TTL) -> meta automatically refreshes
+        const afterEndMs = beforeEndMs + 2 * 3600 * 1000;
+        await fetchRailwayCostSnapshot(env, {
+            includeMetrics: false,
+            nowMs: afterEndMs,
+            fetchImpl,
+        });
+        expect(getMetaRequests()).toBe(2);
+    });
+
+    test("clamps run-rate observation window to project age for newly created projects", () => {
+        const createdIso = "2026-12-23T02:00:00Z";
+        const nowMs = Date.parse("2026-12-23T10:00:00Z"); // 8 hours after creation
+        const meta = parseProjectBillingMeta(
+            {
+                createdAt: createdIso,
+                workspace: {
+                    plan: "HOBBY",
+                    customer: {
+                        billingPeriod: {
+                            start: "2026-11-30T07:39:29Z",
+                            end: "2026-12-31T07:39:29Z", // 31 days
+                        },
+                    },
+                },
+            },
+            new Date(nowMs).toISOString(),
+        );
+
+        // 0.02 GB steady RAM over 8 hours (480 min) = 9.6 GB·min
+        // Projected over 31 days (44,640 min) = 892.8 GB·min -> $0.2067/cycle (NOT ~$0.004!)
+        const parsed = calculateRailwayRunRateBreakdown({
+            recentUsageRaw: [{ measurement: "MEMORY_USAGE_GB", value: 9.6 }],
+            cycleUsageRaw: [{ measurement: "MEMORY_USAGE_GB", value: 9.6 }],
+            nowMs,
+            meta,
+        });
+
+        expect(parsed.observedHours).toBe(8);
+        expect(parsed.estimatedMonthlyUsd).toBeCloseTo(0.2067, 3);
+        // End-of-cycle forecast should be strictly between current MTD and full 31d run-rate
+        expect(parsed.cycleForecastUsd).toBeGreaterThan(parsed.currentCycleUsd);
+        expect(parsed.cycleForecastUsd).toBeLessThan(parsed.estimatedMonthlyUsd);
     });
 
     test("skips metrics GraphQL POST when includeMetrics is false (Overview mode)", async () => {
@@ -160,19 +300,21 @@ describe("Railway GraphQL cost client", () => {
         const snap = await fetchRailwayCostSnapshot(env, {
             range: "24h",
             includeMetrics: false,
-            nowMs: 1_000_000,
+            nowMs: Date.parse("2026-12-20T00:00:00Z"),
             fetchImpl,
         });
         expect(snap.available).toBe(true);
         expect(snap.estimated_monthly_usd).toBe(3.15);
         expect(snap.metrics).toEqual([]);
-        expect(getRequests()).toBe(1);
+        // 1 core POST + 1 meta POST (0 metrics POST)
+        expect(getRequests()).toBe(2);
         expect(sampleRatesSeen).toEqual([]);
     });
 
-    test("coalesces concurrent in-flight requests for the same core and range", async () => {
+    test("coalesces concurrent in-flight requests for the same core, meta, and ranges", async () => {
         const sampleRatesSeen: number[] = [];
-        const { fetchImpl, getRequests } = createRailwayMockFetch(sampleRatesSeen);
+        const { fetchImpl, getRequests, getMetaRequests } = createRailwayMockFetch(sampleRatesSeen);
+        const nowMs = Date.parse("2026-12-20T00:00:00Z");
 
         const env: EnvRecord = {
             RAILWAY_API_TOKEN: "rw-token",
@@ -182,13 +324,14 @@ describe("Railway GraphQL cost client", () => {
         };
 
         const [a, b] = await Promise.all([
-            fetchRailwayCostSnapshot(env, { range: "24h", nowMs: 1_000_000, fetchImpl }),
-            fetchRailwayCostSnapshot(env, { range: "7d", nowMs: 1_000_000, fetchImpl }),
+            fetchRailwayCostSnapshot(env, { range: "24h", nowMs, fetchImpl }),
+            fetchRailwayCostSnapshot(env, { range: "7d", nowMs, fetchImpl }),
         ]);
         expect(a.estimated_monthly_usd).toBe(3.15);
         expect(b.estimated_monthly_usd).toBe(3.15);
-        // 1 shared core query + 1 24h metrics + 1 7d metrics = 3 total
-        expect(getRequests()).toBe(3);
+        // 1 shared core + 1 shared meta + 1 24h metrics + 1 7d metrics = 4 total
+        expect(getMetaRequests()).toBe(1);
+        expect(getRequests()).toBe(4);
     });
 
     test("downsamples dense metric arrays while preserving peak spikes", () => {
@@ -201,28 +344,42 @@ describe("Railway GraphQL cost client", () => {
         expect(sampled.some((p) => p.value === 0.99)).toBe(true);
     });
 
-    test("surfaces GraphQL 200 errors array cleanly", async () => {
-        const mockFetch: FetchLike = async () =>
-            new Response(
+    test("surfaces GraphQL 200 errors array cleanly without breaking on empty meta", async () => {
+        const mockFetch: FetchLike = async (_url, init) => {
+            const body = JSON.parse(String(init?.body)) as { query: string };
+            if (body.query.includes("RailwayProjectBillingMeta")) {
+                return new Response(JSON.stringify({ data: null }), { status: 200 });
+            }
+            return new Response(
                 JSON.stringify({
                     data: null,
                     errors: [{ message: "Not Authorized" }],
                 }),
                 { status: 200 },
             );
+        };
 
         const env: EnvRecord = {
             RAILWAY_API_TOKEN: "bad-token",
             RAILWAY_PROJECT_ID: "p1",
         };
-        const snap = await fetchRailwayCostSnapshot(env, { fetchImpl: mockFetch });
+        const snap = await fetchRailwayCostSnapshot(env, {
+            nowMs: Date.parse("2026-12-20T00:00:00Z"),
+            fetchImpl: mockFetch,
+        });
         expect(snap.available).toBe(false);
         expect(snap.error).toBe("Not Authorized");
     });
 
-    test("parseRailwayBreakdown handles empty inputs safely", () => {
-        const parsed = parseRailwayBreakdown(null, undefined);
+    test("calculateRailwayRunRateBreakdown handles empty inputs safely", () => {
+        const parsed = calculateRailwayRunRateBreakdown({
+            recentUsageRaw: null,
+            cycleUsageRaw: undefined,
+            nowMs: Date.now() + DAY_MS,
+            meta: null,
+        });
         expect(parsed.estimatedMonthlyUsd).toBe(0);
+        expect(parsed.currentCycleUsd).toBe(0);
         expect(parsed.breakdown.length).toBeGreaterThan(0);
     });
 });

@@ -229,3 +229,58 @@ export function formatFeedbackCategory(category: string): string {
             return "Other";
     }
 }
+
+export function formatRailwayPlan(plan: string | null | undefined): string | undefined {
+    if (!plan) {
+        return undefined;
+    }
+    switch (plan.trim().toUpperCase()) {
+        case "FREE":
+            return "Free";
+        case "TRIAL":
+            return "Trial";
+        case "HOBBY":
+            return "Hobby";
+        case "PRO":
+            return "Pro";
+        case "ENTERPRISE":
+            return "Enterprise";
+        default: {
+            const cleaned = plan.trim();
+            return cleaned ? cleaned.charAt(0).toUpperCase() + cleaned.slice(1).toLowerCase() : undefined;
+        }
+    }
+}
+
+export function formatCycleRangeUtc(
+    startIso: string | null | undefined,
+    endIso: string | null | undefined,
+): string | undefined {
+    if (!startIso || !endIso) {
+        return undefined;
+    }
+    const start = new Date(startIso);
+    const end = new Date(endIso);
+    if (Number.isNaN(start.getTime()) || Number.isNaN(end.getTime())) {
+        return undefined;
+    }
+    const fmt = new Intl.DateTimeFormat("en-US", {
+        month: "short",
+        day: "numeric",
+        timeZone: "UTC",
+    });
+    return `${fmt.format(start)} – ${fmt.format(end)}`;
+}
+
+export function formatRunRateWindow(observedHours: number | undefined): string {
+    if (!observedHours || !Number.isFinite(observedHours) || observedHours <= 0) {
+        return "30d run-rate";
+    }
+    if (observedHours >= 24 * 6.5) {
+        return "7d run-rate";
+    }
+    if (observedHours >= 24) {
+        return `${Math.round(observedHours / 24)}d run-rate`;
+    }
+    return `${Math.max(1, Math.round(observedHours))}h run-rate`;
+}
