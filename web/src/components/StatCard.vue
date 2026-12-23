@@ -41,11 +41,10 @@ defineProps<{
         </div>
 
         <p
-            v-if="detail"
-            class="mt-2.5 truncate text-[13px] text-neutral-500 tabular-nums dark:text-neutral-400"
+            class="mt-2.5 min-h-[19.5px] truncate text-[13px] text-neutral-500 tabular-nums dark:text-neutral-400"
             :title="detail"
         >
-            {{ detail }}
+            {{ detail || "\u00A0" }}
         </p>
     </div>
 </template>
