@@ -17,7 +17,7 @@ import (
 	"time"
 	"unicode/utf8"
 
-	"github.com/liria24/bots/internal/platform/store"
+	"github.com/liria24/voicett/internal/store"
 	"golang.org/x/sync/singleflight"
 )
 

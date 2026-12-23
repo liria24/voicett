@@ -1,4 +1,4 @@
-module github.com/liria24/bots
+module github.com/liria24/voicett
 
 go 1.27.5
 
@@ -8,12 +8,9 @@ require (
 	github.com/disgoorg/godave/golibdave v0.3.1-0.20261121145628-b817bbd1f6ca
 	github.com/disgoorg/omit v1.0.0
 	github.com/disgoorg/snowflake/v2 v2.0.3
-	github.com/golang-jwt/jwt/v5 v5.4.0
 	github.com/gorilla/websocket v1.5.3
-	golang.org/x/net v0.65.0
 	golang.org/x/sync v0.25.0
 	golang.org/x/text v0.45.0
-	golang.org/x/time v0.16.0
 	modernc.org/sqlite v1.64.0
 )
 

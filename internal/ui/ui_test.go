@@ -8,7 +8,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/disgoorg/disgo/discord"
-	"github.com/liria24/bots/internal/speech"
+	"github.com/liria24/voicett/internal/speech"
 )
 
 func TestClampChoiceNameAndCapOptionsWithCurrent(t *testing.T) {

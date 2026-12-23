@@ -6,7 +6,7 @@ import (
 	"github.com/disgoorg/disgo/bot"
 	"github.com/disgoorg/disgo/discord"
 	"github.com/disgoorg/disgo/events"
-	"github.com/liria24/bots/internal/platform/authz"
+	"github.com/liria24/voicett/internal/authz"
 )
 
 // HasManageGuild reports whether member has Administrator or ManageGuild permission.
@@ -14,7 +14,7 @@ func HasManageGuild(member *discord.ResolvedMember) bool {
 	if member == nil {
 		return false
 	}
-	return authz.CanManageGuildRoute(member.Permissions)
+	return authz.CanManageGuild(member.Permissions)
 }
 
 // SelfAvatarURL safely returns the bot's effective avatar URL, or "" if unavailable.

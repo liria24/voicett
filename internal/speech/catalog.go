@@ -12,7 +12,7 @@ import (
 	"sync"
 	"time"
 
-	"github.com/liria24/bots/internal/platform/store"
+	"github.com/liria24/voicett/internal/store"
 )
 
 const (
@@ -328,7 +328,7 @@ var fallbackStyles = []Style{
 
 // SpeakerCatalog caches dynamic VOICEVOX speakers in memory and SQLite without waking voicevox-go.
 type SpeakerCatalog struct {
-	store  store.TTSConfigStore
+	store  store.ConfigStore
 	logger *slog.Logger
 	nowFn  func() time.Time
 
@@ -341,7 +341,7 @@ type SpeakerCatalog struct {
 
 // NewSpeakerCatalog loads cached speaker entries from SQLite (zero network calls) or falls back
 // to minimal 0.vvm metadata until voicevox-go wakes up and syncs.
-func NewSpeakerCatalog(st store.TTSConfigStore, logger *slog.Logger) *SpeakerCatalog {
+func NewSpeakerCatalog(st store.ConfigStore, logger *slog.Logger) *SpeakerCatalog {
 	if logger == nil {
 		logger = slog.Default()
 	}
@@ -430,7 +430,7 @@ func (c *SpeakerCatalog) UpdateFromSpeakers(ctx context.Context, styles []Style)
 
 // UpdateFromSpeakersWithMeta replaces the cached speaker catalog in memory and atomically
 // persists both tts_speaker_catalog and tts_catalog_meta in SQLite.
-func (c *SpeakerCatalog) UpdateFromSpeakersWithMeta(ctx context.Context, styles []Style, meta store.TTSCatalogMeta) error {
+func (c *SpeakerCatalog) UpdateFromSpeakersWithMeta(ctx context.Context, styles []Style, meta store.CatalogMeta) error {
 	if len(styles) == 0 {
 		return nil
 	}

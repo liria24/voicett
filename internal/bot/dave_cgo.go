@@ -1,6 +1,6 @@
 //go:build cgo && !nodave
 
-package tts
+package bot
 
 import (
 	"log/slog"

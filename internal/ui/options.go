@@ -6,9 +6,9 @@ import (
 	"strings"
 
 	"github.com/disgoorg/disgo/discord"
-	"github.com/liria24/bots/internal/platform/appemoji"
-	"github.com/liria24/bots/internal/platform/textutil"
-	"github.com/liria24/bots/internal/speech"
+	"github.com/liria24/voicett/internal/appemoji"
+	"github.com/liria24/voicett/internal/speech"
+	"github.com/liria24/voicett/internal/textutil"
 )
 
 // ClampChoiceName truncates Discord select/autocomplete labels to 100 runes.
@@ -67,15 +67,15 @@ func BuildProviderSelectOptions(current string, emojis *appemoji.Registry) []dis
 	return []discord.StringSelectMenuOption{
 		discord.NewStringSelectMenuOption("VOICEVOX", speech.ProviderVoicevox).
 			WithDescription("多話者・高表現力（既定）").
-			WithEmoji(emojis.ComponentEmoji(appemoji.EmojiTTSVoicevox, "🗣️")).
+			WithEmoji(emojis.ComponentEmoji(appemoji.EmojiVoicevox, "🗣️")).
 			WithDefault(current == speech.ProviderVoicevox),
 		discord.NewStringSelectMenuOption("Open JTalk", speech.ProviderOpenJTalk).
 			WithDescription("超軽量・10 声種").
-			WithEmoji(emojis.ComponentEmoji(appemoji.EmojiTTSOpenJTalk, "🌊")).
+			WithEmoji(emojis.ComponentEmoji(appemoji.EmojiOpenJTalk, "🌊")).
 			WithDefault(current == speech.ProviderOpenJTalk),
 		discord.NewStringSelectMenuOption("Chibi-TTS", speech.ProviderChibi).
 			WithDescription("軽量ニューラル・ミオ / ヤマト").
-			WithEmoji(emojis.ComponentEmoji(appemoji.EmojiTTSChibi, "✨")).
+			WithEmoji(emojis.ComponentEmoji(appemoji.EmojiChibi, "✨")).
 			WithDefault(current == speech.ProviderChibi),
 	}
 }
@@ -83,11 +83,11 @@ func BuildProviderSelectOptions(current string, emojis *appemoji.Registry) []dis
 func ProviderBadge(provider string, emojis *appemoji.Registry) string {
 	switch provider {
 	case speech.ProviderVoicevox:
-		return emojis.Markdown(appemoji.EmojiTTSVoicevox, "🗣️") + " VOICEVOX"
+		return emojis.Markdown(appemoji.EmojiVoicevox, "🗣️") + " VOICEVOX"
 	case speech.ProviderChibi:
-		return emojis.Markdown(appemoji.EmojiTTSChibi, "✨") + " Chibi-TTS"
+		return emojis.Markdown(appemoji.EmojiChibi, "✨") + " Chibi-TTS"
 	default:
-		return emojis.Markdown(appemoji.EmojiTTSOpenJTalk, "🌊") + " Open JTalk"
+		return emojis.Markdown(appemoji.EmojiOpenJTalk, "🌊") + " Open JTalk"
 	}
 }
 

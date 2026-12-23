@@ -1,4 +1,4 @@
-package tts
+package bot
 
 import (
 	"context"
@@ -14,15 +14,15 @@ import (
 	"github.com/disgoorg/disgo/rest"
 	"github.com/disgoorg/omit"
 	"github.com/disgoorg/snowflake/v2"
-	ttsui "github.com/liria24/bots/internal/bots/tts/ui"
-	"github.com/liria24/bots/internal/platform/discordx"
-	"github.com/liria24/bots/internal/platform/guildguard"
-	"github.com/liria24/bots/internal/platform/guildprofile"
-	"github.com/liria24/bots/internal/platform/store"
-	"github.com/liria24/bots/internal/speech"
+	"github.com/liria24/voicett/internal/discordx"
+	"github.com/liria24/voicett/internal/guildguard"
+	"github.com/liria24/voicett/internal/guildprofile"
+	"github.com/liria24/voicett/internal/speech"
+	"github.com/liria24/voicett/internal/store"
+	ttsui "github.com/liria24/voicett/internal/ui"
 )
 
-const ttsProfilePrefix = "tts"
+const voicettProfilePrefix = "voicett"
 
 const (
 	errMsgGuildOnly         = "このコマンドはサーバー内でのみ利用できます。"
@@ -264,8 +264,8 @@ func (b *Bot) handleCommand(e *events.ApplicationCommandInteractionCreate) {
 
 func (b *Bot) profileHandler() *guildprofile.Handler {
 	return guildprofile.NewHandler(guildprofile.HandlerConfig{
-		Prefix:          ttsProfilePrefix,
-		BotDisplayName:  "TTS 読み上げ",
+		Prefix:          voicettProfilePrefix,
+		BotDisplayName:  "VoiceTT",
 		AccentColor:     ttsui.AccentColor,
 		AutoBio:         b.buildAutoBio,
 		Logger:          b.logger,
@@ -278,7 +278,7 @@ func (b *Bot) handleProfileCommand(e *events.ApplicationCommandInteractionCreate
 }
 
 func (b *Bot) buildAutoBio() string {
-	return guildprofile.ClampBio("Discord ボイスチャンネル読み上げ Bot（Open JTalk / Chibi-TTS / VOICEVOX）\n/join で接続・/voice で声設定・/dict で読み替え辞書・/help で一覧")
+	return guildprofile.ClampBio("Discord ボイスチャンネル読み上げ Bot（VOICEVOX / Chibi-TTS / Open JTalk）\n/join で接続・/voice で声設定・/dict で読み替え辞書・/help で一覧")
 }
 
 func (b *Bot) handleJoinCommand(e *events.ApplicationCommandInteractionCreate, data discord.SlashCommandInteractionData) {
@@ -351,7 +351,7 @@ func (b *Bot) handleJoinCommand(e *events.ApplicationCommandInteractionCreate, d
 
 	cfg := b.defaultGuildSettings(guildID.String())
 	if b.store != nil {
-		if loaded, err := b.store.GetTTSGuildSettings(ctx, guildID.String()); err == nil {
+		if loaded, err := b.store.GetGuildSettings(ctx, guildID.String()); err == nil {
 			cfg = loaded
 		} else {
 			b.logger.Warn("failed to load guild settings on /join", slog.String("guild_id", guildID.String()), slog.Any("err", err))
@@ -385,13 +385,13 @@ func (b *Bot) handleSimpleCommand(e *events.ApplicationCommandInteractionCreate,
 		}
 		if !b.pipeline.Leave(ctx, guildID) {
 			if b.store != nil {
-				_ = b.store.DeleteTTSActiveSession(ctx, guildID.String())
+				_ = b.store.DeleteActiveSession(ctx, guildID.String())
 			}
 			b.editDeferred(e, errMsgNotConnected)
 			return
 		}
 		if b.store != nil {
-			_ = b.store.DeleteTTSActiveSession(ctx, guildID.String())
+			_ = b.store.DeleteActiveSession(ctx, guildID.String())
 		}
 		b.editDeferred(e, "👋 ボイスチャンネルから切断しました。")
 
@@ -525,11 +525,11 @@ func (b *Bot) handleVoiceCommand(e *events.ApplicationCommandInteractionCreate, 
 	b.editDeferredV2(e, b.buildVoiceCardForRequest(req, guildCfg, source, avatarURL, notice))
 }
 
-func (b *Bot) patchUserVoice(ctx context.Context, guildID, userID string, voiceOpt *string, speedOpt *float64) (speech.SynthesisRequest, store.TTSGuildSettings, string, string, error) {
+func (b *Bot) patchUserVoice(ctx context.Context, guildID, userID string, voiceOpt *string, speedOpt *float64) (speech.SynthesisRequest, store.GuildSettings, string, string, error) {
 	req, origCfg, source, err := b.resolveUserSynthesisRequest(ctx, guildID, userID)
 	if err != nil {
 		b.logger.Error("failed to load user voice pref for patch", slog.String("guild_id", guildID), slog.String("user_id", userID), slog.Any("err", err))
-		return speech.SynthesisRequest{}, store.TTSGuildSettings{}, "", "", fmt.Errorf("%s", errMsgGenericLoad)
+		return speech.SynthesisRequest{}, store.GuildSettings{}, "", "", fmt.Errorf("%s", errMsgGenericLoad)
 	}
 
 	prefGuildID := ""
@@ -539,7 +539,7 @@ func (b *Bot) patchUserVoice(ctx context.Context, guildID, userID string, voiceO
 		scopeLabel = "このサーバー限定"
 	}
 
-	next := store.TTSUserPref{
+	next := store.UserPref{
 		GuildID:    prefGuildID,
 		UserID:     userID,
 		Provider:   req.Provider,
@@ -555,7 +555,7 @@ func (b *Bot) patchUserVoice(ctx context.Context, guildID, userID string, voiceO
 	if voiceOpt != nil {
 		provider, voiceID, styleID, label, parseErr := b.parseCrossEngineVoiceSelection(*voiceOpt)
 		if parseErr != nil {
-			return speech.SynthesisRequest{}, store.TTSGuildSettings{}, "", "", fmt.Errorf("⚠️ %s", parseErr.Error())
+			return speech.SynthesisRequest{}, store.GuildSettings{}, "", "", fmt.Errorf("⚠️ %s", parseErr.Error())
 		}
 		if provider != req.Provider {
 			normPitch := speech.NormalizePitchToScale(req.Provider, req.PitchScale)
@@ -571,15 +571,15 @@ func (b *Bot) patchUserVoice(ctx context.Context, guildID, userID string, voiceO
 	}
 	if speedOpt != nil {
 		if !isFiniteFloat(*speedOpt) || *speedOpt < speech.MinSpeedScale || *speedOpt > speech.MaxSpeedScale {
-			return speech.SynthesisRequest{}, store.TTSGuildSettings{}, "", "", fmt.Errorf("⚠️ 読み上げ速度は `%.2f` 〜 `%.2f` の範囲で指定してください。", speech.MinSpeedScale, speech.MaxSpeedScale)
+			return speech.SynthesisRequest{}, store.GuildSettings{}, "", "", fmt.Errorf("⚠️ 読み上げ速度は `%.2f` 〜 `%.2f` の範囲で指定してください。", speech.MinSpeedScale, speech.MaxSpeedScale)
 		}
 		next.SpeedScale = *speedOpt
 		parts = append(parts, fmt.Sprintf("速度: `%.2fx`", next.SpeedScale))
 	}
 
-	if err := b.store.UpsertTTSUserPref(ctx, next); err != nil {
+	if err := b.store.UpsertUserPref(ctx, next); err != nil {
 		b.logger.Error("failed to save user voice pref", slog.String("guild_id", guildID), slog.String("user_id", userID), slog.Any("err", err))
-		return speech.SynthesisRequest{}, store.TTSGuildSettings{}, "", "", fmt.Errorf("%s", errMsgGenericSave)
+		return speech.SynthesisRequest{}, store.GuildSettings{}, "", "", fmt.Errorf("%s", errMsgGenericSave)
 	}
 	b.invalidateUserPref(prefGuildID, userID)
 
@@ -605,7 +605,7 @@ func (b *Bot) patchUserVoice(ctx context.Context, guildID, userID string, voiceO
 func (b *Bot) resetUserVoicePref(ctx context.Context, guildID, userID, scope string) (string, error) {
 	switch scope {
 	case "guild":
-		deleted, err := b.store.DeleteTTSUserPref(ctx, guildID, userID)
+		deleted, err := b.store.DeleteUserPref(ctx, guildID, userID)
 		if err != nil {
 			return "", err
 		}
@@ -615,7 +615,7 @@ func (b *Bot) resetUserVoicePref(ctx context.Context, guildID, userID, scope str
 		}
 		return "🔄 このサーバー限定のボイス設定をリセットしました。", nil
 	case "global":
-		deleted, err := b.store.DeleteTTSUserPref(ctx, "", userID)
+		deleted, err := b.store.DeleteUserPref(ctx, "", userID)
 		if err != nil {
 			return "", err
 		}
@@ -625,7 +625,7 @@ func (b *Bot) resetUserVoicePref(ctx context.Context, guildID, userID, scope str
 		}
 		return "🔄 全サーバー共通のボイス設定をリセットしました。", nil
 	default:
-		n, err := b.store.DeleteAllTTSUserPrefs(ctx, guildID, userID)
+		n, err := b.store.DeleteAllUserPrefs(ctx, guildID, userID)
 		if err != nil {
 			return "", err
 		}
@@ -662,7 +662,7 @@ func (b *Bot) handleSettingsCommand(e *events.ApplicationCommandInteractionCreat
 		return
 	}
 
-	cfg, err := b.store.GetTTSGuildSettings(ctx, guildID)
+	cfg, err := b.store.GetGuildSettings(ctx, guildID)
 	if err != nil {
 		b.logger.Error("failed to get guild settings", slog.String("guild_id", guildID), slog.Any("err", err))
 		b.editDeferred(e, errMsgGenericLoad)
@@ -708,7 +708,7 @@ func (b *Bot) handleSettingsCommand(e *events.ApplicationCommandInteractionCreat
 		cfg.VolumePercent = volOpt
 	}
 	if hasAutoAssign {
-		cfg.AutoAssignOpenJTalk = autoAssignOpt
+		cfg.AutoAssignVoice = autoAssignOpt
 	}
 	if hasAutoRead {
 		cfg.AutoReadTextInVoice = autoReadOpt
@@ -720,7 +720,7 @@ func (b *Bot) handleSettingsCommand(e *events.ApplicationCommandInteractionCreat
 		cfg.AllowMemberDict = allowMemberDictOpt
 	}
 
-	if err := b.store.UpsertTTSGuildSettings(ctx, cfg); err != nil {
+	if err := b.store.UpsertGuildSettings(ctx, cfg); err != nil {
 		b.logger.Error("failed to save guild settings", slog.String("guild_id", guildID), slog.Any("err", err))
 		b.editDeferred(e, errMsgGenericSave)
 		return
@@ -769,7 +769,7 @@ func (b *Bot) handleDictCommand(e *events.ApplicationCommandInteractionCreate, d
 		word := strings.TrimSpace(data.String("word"))
 		reading := data.String("reading")
 		priority := 100
-		if existing, err := b.store.ListTTSDictEntries(ctx, guildID); err == nil {
+		if existing, err := b.store.ListDictEntries(ctx, guildID); err == nil {
 			for _, ent := range existing {
 				if !ent.IsRegex && ent.Pattern == word {
 					priority = ent.Priority
@@ -794,7 +794,7 @@ func (b *Bot) handleDictCommand(e *events.ApplicationCommandInteractionCreate, d
 			return
 		}
 		rawTarget := strings.TrimSpace(data.String("word"))
-		entries, err := b.store.ListTTSDictEntries(ctx, guildID)
+		entries, err := b.store.ListDictEntries(ctx, guildID)
 		if err != nil {
 			b.logger.Error("failed to list dict entries for remove", slog.String("guild_id", guildID), slog.Any("err", err))
 			b.editDeferred(e, errMsgGenericList)
@@ -826,7 +826,7 @@ func (b *Bot) handleDictCommand(e *events.ApplicationCommandInteractionCreate, d
 		b.editDeferred(e, fmt.Sprintf("🗑️ 辞書エントリ `#%d` を削除しました。", target.EntryID))
 
 	case "list":
-		entries, err := b.store.ListTTSDictEntries(ctx, guildID)
+		entries, err := b.store.ListDictEntries(ctx, guildID)
 		if err != nil {
 			b.logger.Error("failed to list dict entries", slog.String("guild_id", guildID), slog.Any("err", err))
 			b.editDeferred(e, errMsgGenericList)
@@ -839,7 +839,7 @@ func (b *Bot) handleDictCommand(e *events.ApplicationCommandInteractionCreate, d
 	}
 }
 
-func (b *Bot) resolveDictRemovalTarget(entries []store.TTSDictEntry, raw string, canManage bool) (*store.TTSDictEntry, string) {
+func (b *Bot) resolveDictRemovalTarget(entries []store.DictEntry, raw string, canManage bool) (*store.DictEntry, string) {
 	trimmed := strings.TrimSpace(raw)
 	if trimmed == "" {
 		return nil, "⚠️ 削除する単語または ID を指定してください。"
@@ -857,8 +857,8 @@ func (b *Bot) resolveDictRemovalTarget(entries []store.TTSDictEntry, raw string,
 		}
 	}
 
-	var plainMatch *store.TTSDictEntry
-	var regexMatch *store.TTSDictEntry
+	var plainMatch *store.DictEntry
+	var regexMatch *store.DictEntry
 	for i := range entries {
 		if entries[i].Pattern == trimmed {
 			if !entries[i].IsRegex && plainMatch == nil {
@@ -910,8 +910,8 @@ func (b *Bot) handleTelemetryCommand(e *events.ApplicationCommandInteractionCrea
 	b.editDeferredV2(e, ttsui.BuildTelemetryCardComponents(snap, window, botAvatarURL(e.Client())))
 }
 
-func (b *Bot) saveDictEntry(ctx context.Context, guildID, userID, pattern, replacement string, isRegex bool, priority int) (store.TTSDictEntry, error) {
-	draft := store.TTSDictEntry{
+func (b *Bot) saveDictEntry(ctx context.Context, guildID, userID, pattern, replacement string, isRegex bool, priority int) (store.DictEntry, error) {
+	draft := store.DictEntry{
 		GuildID:     guildID,
 		Pattern:     pattern,
 		IsRegex:     isRegex,
@@ -920,13 +920,13 @@ func (b *Bot) saveDictEntry(ctx context.Context, guildID, userID, pattern, repla
 		CreatedBy:   userID,
 	}
 	if _, err := speech.ValidateAndCompileDictEntry(draft); err != nil {
-		return store.TTSDictEntry{}, fmt.Errorf("⚠️ %s", err.Error())
+		return store.DictEntry{}, fmt.Errorf("⚠️ %s", err.Error())
 	}
 
-	existing, err := b.store.ListTTSDictEntries(ctx, guildID)
+	existing, err := b.store.ListDictEntries(ctx, guildID)
 	if err != nil {
 		b.logger.Error("failed to list dict entries for add", slog.String("guild_id", guildID), slog.Any("err", err))
-		return store.TTSDictEntry{}, fmt.Errorf("%s", errMsgGenericLoad)
+		return store.DictEntry{}, fmt.Errorf("%s", errMsgGenericLoad)
 	}
 	trimmedPattern := strings.TrimSpace(pattern)
 	alreadyExists := false
@@ -937,22 +937,22 @@ func (b *Bot) saveDictEntry(ctx context.Context, guildID, userID, pattern, repla
 		}
 	}
 	if !alreadyExists && len(existing) >= speech.MaxDictEntriesPerGuild {
-		return store.TTSDictEntry{}, fmt.Errorf("⚠️ 1サーバーあたりの辞書上限（%d 件）に達しています。", speech.MaxDictEntriesPerGuild)
+		return store.DictEntry{}, fmt.Errorf("⚠️ 1サーバーあたりの辞書上限（%d 件）に達しています。", speech.MaxDictEntriesPerGuild)
 	}
 	draft.Pattern = trimmedPattern
 
-	saved, err := b.store.UpsertTTSDictEntry(ctx, draft)
+	saved, err := b.store.UpsertDictEntry(ctx, draft)
 	if err != nil {
 		b.logger.Error("failed to upsert dict entry", slog.String("guild_id", guildID), slog.Any("err", err))
-		return store.TTSDictEntry{}, fmt.Errorf("%s", errMsgGenericSave)
+		return store.DictEntry{}, fmt.Errorf("%s", errMsgGenericSave)
 	}
 	b.dictCache.Invalidate(guildID)
 	return saved, nil
 }
 
-func (b *Bot) removeDictEntry(ctx context.Context, guildID string, id int64) (*store.TTSDictEntry, bool, error) {
-	var target *store.TTSDictEntry
-	entries, err := b.store.ListTTSDictEntries(ctx, guildID)
+func (b *Bot) removeDictEntry(ctx context.Context, guildID string, id int64) (*store.DictEntry, bool, error) {
+	var target *store.DictEntry
+	entries, err := b.store.ListDictEntries(ctx, guildID)
 	if err == nil {
 		for i := range entries {
 			if entries[i].EntryID == id {
@@ -962,7 +962,7 @@ func (b *Bot) removeDictEntry(ctx context.Context, guildID string, id int64) (*s
 			}
 		}
 	}
-	deleted, err := b.store.DeleteTTSDictEntry(ctx, guildID, id)
+	deleted, err := b.store.DeleteDictEntry(ctx, guildID, id)
 	if err != nil {
 		return nil, false, err
 	}
@@ -979,7 +979,7 @@ func (b *Bot) resolveAutocompleteProvider(ctx context.Context, guildID, userID, 
 	}
 	if guildID != "" && b.store != nil {
 		if cmdName == "settings" {
-			if cfg, err := b.store.GetTTSGuildSettings(ctx, guildID); err == nil && cfg.DefaultProvider != "" {
+			if cfg, err := b.store.GetGuildSettings(ctx, guildID); err == nil && cfg.DefaultProvider != "" {
 				return cfg.DefaultProvider
 			}
 		} else if userID != "" {
@@ -1229,7 +1229,7 @@ func (b *Bot) onAutocomplete(e *events.AutocompleteInteractionCreate) {
 			_ = e.AutocompleteResult(nil)
 			return
 		}
-		entries, err := b.store.ListTTSDictEntries(ctx, guildID)
+		entries, err := b.store.ListDictEntries(ctx, guildID)
 		cancel()
 		if err != nil {
 			_ = e.AutocompleteResult(nil)

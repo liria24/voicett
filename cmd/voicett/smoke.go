@@ -14,9 +14,9 @@ import (
 
 	"github.com/disgoorg/disgo/voice"
 	"github.com/disgoorg/snowflake/v2"
-	"github.com/liria24/bots/internal/bots/tts"
-	"github.com/liria24/bots/internal/platform/store"
-	"github.com/liria24/bots/internal/speech"
+	"github.com/liria24/voicett/internal/bot"
+	"github.com/liria24/voicett/internal/speech"
+	"github.com/liria24/voicett/internal/store"
 )
 
 type smokeVoiceConn struct {
@@ -35,7 +35,7 @@ func (smokeVoiceMgr) CreateConn(_ snowflake.ID) voice.Conn { return smokeVoiceCo
 func (smokeVoiceMgr) GetConn(_ snowflake.ID) voice.Conn    { return smokeVoiceConn{} }
 func (smokeVoiceMgr) Close(_ context.Context)              {}
 
-func runSmokeTTS() error {
+func runSmoke() error {
 	if ld := os.Getenv("LD_PRELOAD"); ld != "" {
 		return fmt.Errorf("parent LD_PRELOAD must be empty, got %q", ld)
 	}
@@ -62,21 +62,21 @@ func runSmokeTTS() error {
 		_ = st.Close(cCtx)
 	}()
 
-	ttsCfg := cfg.TTSConfig()
-	ttsCfg.Token = ""
-	ttsCfg.OwnerGuildID = 0
-	ttsBot := tts.NewBot(ttsCfg, st, nil, logger)
+	botCfg := cfg.BotConfig()
+	botCfg.Token = ""
+	botCfg.OwnerGuildID = 0
+	voiceBot := bot.NewBot(botCfg, st, nil, logger)
 	defer func() {
 		sCtx, sCancel := context.WithTimeout(context.Background(), 10*time.Second)
 		defer sCancel()
-		_ = ttsBot.Shutdown(sCtx)
+		_ = voiceBot.Shutdown(sCtx)
 	}()
 
 	// 1. Startup --dump-speakers catalog sync (must leave 0 running voicevox-go processes).
-	if err := ttsBot.SyncEmbeddedCatalogOnStartup(ctx); err != nil {
+	if err := voiceBot.SyncEmbeddedCatalogOnStartup(ctx); err != nil {
 		return fmt.Errorf("startup catalog sync: %w", err)
 	}
-	styleCount := len(ttsBot.Catalog().All())
+	styleCount := len(voiceBot.Catalog().All())
 	if styleCount <= 10 {
 		return fmt.Errorf("expected > 10 catalog styles after --dump-speakers (tier=%q), got %d", cfg.VoicevoxVVMTier, styleCount)
 	}
@@ -85,10 +85,10 @@ func runSmokeTTS() error {
 	} else if len(procs) != 0 {
 		return fmt.Errorf("expected 0 voicevox-go processes after catalog sync, found %+v", procs)
 	}
-	fmt.Printf("smoke-tts: catalog sync OK (%d styles, 0 running voicevox-go)\n", styleCount)
+	fmt.Printf("smoke: catalog sync OK (%d styles, 0 running voicevox-go)\n", styleCount)
 
 	// 2. Open JTalk synthesis uses resident ojt-worker and must NOT spawn voicevox-go.
-	ojtBlob, ojtHit, err := ttsBot.Router().Synthesize(ctx, speech.SynthesisRequest{
+	ojtBlob, ojtHit, err := voiceBot.Router().Synthesize(ctx, speech.SynthesisRequest{
 		Provider:      speech.ProviderOpenJTalk,
 		VoiceID:       speech.DefaultOpenJTalkVoiceID,
 		Text:          "テストです",
@@ -98,7 +98,7 @@ func runSmokeTTS() error {
 	if err != nil || len(ojtBlob) == 0 {
 		return fmt.Errorf("openjtalk synthesize failed: hit=%v len=%d err=%w", ojtHit, len(ojtBlob), err)
 	}
-	if !ttsBot.OpenJTalk().UsingWorker() {
+	if !voiceBot.OpenJTalk().UsingWorker() {
 		return errors.New("expected OpenJTalkProvider to use resident ojt-worker")
 	}
 	ojtProcs, err := findOpenJTalkWorkerProcesses()
@@ -122,7 +122,7 @@ func runSmokeTTS() error {
 	}
 	if ojtChild.EnvironReadable {
 		for _, kv := range ojtChild.Environ {
-			for _, forbidden := range []string{"TTS_DISCORD_TOKEN=", "LIRIA_DISCORD_TOKEN=", "VRCITEMS_DISCORD_TOKEN=", "VRCITEMS_CLIENT_SECRET=", "OAUTH_STATE_SECRET=", "OIDC_SERVICES_JSON="} {
+			for _, forbidden := range []string{"DISCORD_TOKEN=", "TELEMETRY_BEARER_TOKEN=", "VOICEVOX_API_KEY="} {
 				if strings.HasPrefix(kv, forbidden) {
 					return fmt.Errorf("secret leaked to ojt-worker environ: %s", forbidden)
 				}
@@ -134,10 +134,10 @@ func runSmokeTTS() error {
 	} else if len(procs) != 0 {
 		return fmt.Errorf("expected 0 voicevox-go processes after openjtalk, found %+v", procs)
 	}
-	if ttsBot.Chibi().IsLoaded() {
+	if voiceBot.Chibi().IsLoaded() {
 		return errors.New("expected Chibi-TTS unloaded after startup and Open JTalk synthesis")
 	}
-	fmt.Printf("smoke-tts: openjtalk OK (%d opus bytes, pid=%d, uid=%d, 0 running voicevox-go, chibi unloaded)\n", len(ojtBlob), ojtChild.PID, ojtChild.UID)
+	fmt.Printf("smoke: openjtalk OK (%d opus bytes, pid=%d, uid=%d, 0 running voicevox-go, chibi unloaded)\n", len(ojtBlob), ojtChild.PID, ojtChild.UID)
 
 	// 2.5. Chibi-TTS lazy mmap load, real int8 synthesis (with fraction preprocessing), cache hit, and unload.
 	chibiReq := speech.SynthesisRequest{
@@ -147,11 +147,11 @@ func runSmokeTTS() error {
 		SpeedScale:    1.0,
 		VolumePercent: 100,
 	}
-	chibiBlob, chibiHit, err := ttsBot.Router().Synthesize(ctx, chibiReq)
+	chibiBlob, chibiHit, err := voiceBot.Router().Synthesize(ctx, chibiReq)
 	if err != nil || len(chibiBlob) == 0 || chibiHit {
 		return fmt.Errorf("chibi synthesize failed: hit=%v len=%d err=%w", chibiHit, len(chibiBlob), err)
 	}
-	if !ttsBot.Chibi().IsLoaded() {
+	if !voiceBot.Chibi().IsLoaded() {
 		return errors.New("expected Chibi-TTS loaded after first synthesis")
 	}
 	if procs, err := findVoicevoxProcesses(); err != nil {
@@ -159,19 +159,19 @@ func runSmokeTTS() error {
 	} else if len(procs) != 0 {
 		return fmt.Errorf("expected 0 voicevox-go processes after chibi, found %+v", procs)
 	}
-	if _, hit2, err := ttsBot.Router().Synthesize(ctx, chibiReq); err != nil || !hit2 {
+	if _, hit2, err := voiceBot.Router().Synthesize(ctx, chibiReq); err != nil || !hit2 {
 		return fmt.Errorf("expected chibi cache hit on repeat: hit=%v err=%w", hit2, err)
 	}
-	ttsBot.Chibi().UnloadNow()
-	if ttsBot.Chibi().IsLoaded() {
+	voiceBot.Chibi().UnloadNow()
+	if voiceBot.Chibi().IsLoaded() {
 		return errors.New("expected Chibi-TTS unloaded after UnloadNow")
 	}
-	fmt.Printf("smoke-tts: chibi OK (%d opus bytes, cache hit verified, unmapped, 0 running voicevox-go)\n", len(chibiBlob))
+	fmt.Printf("smoke: chibi OK (%d opus bytes, cache hit verified, unmapped, 0 running voicevox-go)\n", len(chibiBlob))
 
 	// 3. Join stub VC + VOICEVOX synthesis spawns voicevox-go on demand.
-	ttsBot.Pipeline().SetVoiceManager(smokeVoiceMgr{}, snowflake.ID(999))
+	voiceBot.Pipeline().SetVoiceManager(smokeVoiceMgr{}, snowflake.ID(999))
 	ready := make(chan error, 1)
-	if err := ttsBot.Pipeline().Join(ctx, snowflake.ID(1), snowflake.ID(10), snowflake.ID(100), map[snowflake.ID]struct{}{snowflake.ID(42): {}}, func(err error) {
+	if err := voiceBot.Pipeline().Join(ctx, snowflake.ID(1), snowflake.ID(10), snowflake.ID(100), map[snowflake.ID]struct{}{snowflake.ID(42): {}}, func(err error) {
 		ready <- err
 	}); err != nil {
 		return fmt.Errorf("pipeline join: %w", err)
@@ -180,7 +180,7 @@ func runSmokeTTS() error {
 		return fmt.Errorf("pipeline join open: %w", err)
 	}
 
-	vvBlob, vvHit, err := ttsBot.Router().Synthesize(ctx, speech.SynthesisRequest{
+	vvBlob, vvHit, err := voiceBot.Router().Synthesize(ctx, speech.SynthesisRequest{
 		Provider:      speech.ProviderVoicevox,
 		StyleID:       speech.DefaultStyleID,
 		Text:          "ずんだもんです",
@@ -192,7 +192,7 @@ func runSmokeTTS() error {
 	}
 
 	// Cross-guild canonical vol100 cache sharing: different volume must hit cache via in-process libopus rescale.
-	vvBlob75, vvHit75, err := ttsBot.Router().Synthesize(ctx, speech.SynthesisRequest{
+	vvBlob75, vvHit75, err := voiceBot.Router().Synthesize(ctx, speech.SynthesisRequest{
 		Provider:      speech.ProviderVoicevox,
 		StyleID:       speech.DefaultStyleID,
 		Text:          "ずんだもんです",
@@ -214,20 +214,18 @@ func runSmokeTTS() error {
 	if child.State == "Z" {
 		return fmt.Errorf("voicevox-go process %d is a zombie", child.PID)
 	}
-
 	if child.UID != wantUID {
 		return fmt.Errorf("expected voicevox-go UID %d (parent euid=%d), got %d", wantUID, euid, child.UID)
 	}
 
-	// Verify /v1/status reports jemalloc allocator and applied residency policy.
-	sup := ttsBot.VoicevoxSupervisor()
+	sup := voiceBot.VoicevoxSupervisor()
 	if sup == nil {
 		return errors.New("expected non-nil VoicevoxSupervisor")
 	}
-	if err := ttsBot.Residency().ApplyCurrentPolicy(ctx); err != nil {
+	if err := voiceBot.Residency().ApplyCurrentPolicy(ctx); err != nil {
 		return fmt.Errorf("apply residency policy: %w", err)
 	}
-	expectedPolicy := ttsBot.Residency().CurrentPolicy()
+	expectedPolicy := voiceBot.Residency().CurrentPolicy()
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, "http://unix/v1/status", nil)
 	if err != nil {
 		return err
@@ -271,17 +269,17 @@ func runSmokeTTS() error {
 	if child.EnvironReadable {
 		envCheck = "verified"
 		for _, kv := range child.Environ {
-			for _, forbidden := range []string{"TTS_DISCORD_TOKEN=", "LIRIA_DISCORD_TOKEN=", "VRCITEMS_DISCORD_TOKEN=", "VRCITEMS_CLIENT_SECRET=", "OAUTH_STATE_SECRET=", "OIDC_SERVICES_JSON="} {
+			for _, forbidden := range []string{"DISCORD_TOKEN=", "TELEMETRY_BEARER_TOKEN=", "VOICEVOX_API_KEY="} {
 				if strings.HasPrefix(kv, forbidden) {
 					return fmt.Errorf("secret leaked to voicevox-go environ: %s", forbidden)
 				}
 			}
 		}
 	}
-	fmt.Printf("smoke-tts: voicevox OK (%d opus bytes, pid=%d, uid=%d, allocator=%s, max_slots=%d, base_idle_ttl=%.0fs, env=%s)\n",
+	fmt.Printf("smoke: voicevox OK (%d opus bytes, pid=%d, uid=%d, allocator=%s, max_slots=%d, base_idle_ttl=%.0fs, env=%s)\n",
 		len(vvBlob), child.PID, child.UID, stResp.Allocator, stResp.MaxSlots, stResp.BaseIdleTTLSeconds, envCheck)
 
-	telSnap, err := ttsBot.TelemetrySnapshot(ctx)
+	telSnap, err := voiceBot.TelemetrySnapshot(ctx)
 	if err != nil {
 		return fmt.Errorf("telemetry snapshot: %w", err)
 	}
@@ -292,14 +290,14 @@ func runSmokeTTS() error {
 	if !telSnap.Runtime.VoicevoxRunning {
 		return errors.New("expected telemetry runtime voicevox_running=true while active")
 	}
-	fmt.Printf("smoke-tts: telemetry OK (vv_requests=%d, vv_audio_ms=%d, vv_vvm_loads=%d, vv_rtf=%.3f)\n",
+	fmt.Printf("smoke: telemetry OK (vv_requests=%d, vv_audio_ms=%d, vv_vvm_loads=%d, vv_rtf=%.3f)\n",
 		vvTel.Requests, vvTel.AudioMsSum, vvTel.VVMLoads, vvTel.RTF)
 
 	// 4. Leave all VCs -> voicevox-go and ojt-worker must exit cleanly after stop grace.
-	if !ttsBot.Pipeline().Leave(ctx, snowflake.ID(1)) {
+	if !voiceBot.Pipeline().Leave(ctx, snowflake.ID(1)) {
 		return errors.New("pipeline leave returned false")
 	}
-	ojtSup := ttsBot.OpenJTalk().Supervisor()
+	ojtSup := voiceBot.OpenJTalk().Supervisor()
 	waitGrace := max(cfg.VoicevoxStopGrace, cfg.OpenJTalkStopGrace)
 	deadline := time.Now().Add(waitGrace + 10*time.Second)
 	for time.Now().Before(deadline) {
@@ -312,7 +310,7 @@ func runSmokeTTS() error {
 			return fmt.Errorf("scan /proc waiting for ojt-worker exit: %w", err)
 		}
 		if len(vvP) == 0 && !sup.IsRunning() && len(ojtP) == 0 && (ojtSup == nil || !ojtSup.IsRunning()) {
-			fmt.Println("smoke-tts: graceful stop OK (0 running voicevox-go, 0 running ojt-worker)")
+			fmt.Println("smoke: graceful stop OK (0 running voicevox-go, 0 running ojt-worker)")
 			return nil
 		}
 		time.Sleep(100 * time.Millisecond)

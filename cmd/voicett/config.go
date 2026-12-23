@@ -10,34 +10,17 @@ import (
 	"time"
 
 	"github.com/disgoorg/snowflake/v2"
-	"github.com/liria24/bots/internal/bots/tts"
-	"github.com/liria24/bots/internal/platform/oidc"
-	"github.com/liria24/bots/internal/platform/services"
-	"github.com/liria24/bots/internal/speech"
-	"github.com/liria24/bots/internal/vrcitems"
+	"github.com/liria24/voicett/internal/bot"
+	"github.com/liria24/voicett/internal/speech"
 )
 
 type AppConfig struct {
 	HTTPAddr               string
 	DataDir                string
-	PublicBaseURL          string
-	OIDCAudience           string
-	OIDCServicesJSON       string
-	OIDCServicesFile       string
 	TelemetryBearerToken   string
-	OAuthStateSecret       string
+	DiscordToken           string
 	OwnerGuildID           snowflake.ID
-	LiriaToken             string
-	LiriaOwnerUserIDs      []snowflake.ID
-	VRCItemsToken          string
-	VRCItemsClientID       snowflake.ID
-	VRCItemsSecret         string
-	VRCItemsMode           string
-	VRCItemsSharding       bool
-	VRCItemsShards         int
-	BlockedShops           []string
-	BlockedItems           []string
-	TTSToken               string
+	OwnerUserIDs           []snowflake.ID
 	VoicevoxMode           string
 	VoicevoxURL            string
 	VoicevoxAPIKey         string
@@ -65,7 +48,7 @@ type AppConfig struct {
 	ChibiIdleTTL           time.Duration
 	ChibiStopGrace         time.Duration
 	ChibiMaxConcurrency    int
-	TTSSingleEngineMode    bool
+	SingleEngineMode       bool
 	LogLevel               slog.Level
 }
 
@@ -85,32 +68,9 @@ func LoadConfig() (AppConfig, error) {
 			return AppConfig{}, fmt.Errorf("OWNER_GUILD_ID: %w", err)
 		}
 	}
-	ownerUsers, err := parseSnowflakeList(os.Getenv("LIRIA_OWNER_USER_IDS"))
+	ownerUsers, err := parseSnowflakeList(os.Getenv("OWNER_USER_IDS"))
 	if err != nil {
-		return AppConfig{}, fmt.Errorf("LIRIA_OWNER_USER_IDS: %w", err)
-	}
-
-	var vrcClientID snowflake.ID
-	if raw := strings.TrimSpace(os.Getenv("VRCITEMS_CLIENT_ID")); raw != "" {
-		vrcClientID, err = snowflake.Parse(raw)
-		if err != nil {
-			return AppConfig{}, fmt.Errorf("VRCITEMS_CLIENT_ID: %w", err)
-		}
-	}
-
-	mode := strings.ToLower(envOr("VRCITEMS_MODE", vrcitems.ModeActive))
-	switch mode {
-	case vrcitems.ModeActive, vrcitems.ModeDryRun, vrcitems.ModeDisabled:
-	default:
-		return AppConfig{}, fmt.Errorf("invalid VRCITEMS_MODE %q (expected active, dry-run, or disabled)", mode)
-	}
-
-	shards := 0
-	if raw := strings.TrimSpace(os.Getenv("VRCITEMS_SHARDS")); raw != "" {
-		shards, err = strconv.Atoi(raw)
-		if err != nil || shards < 0 {
-			return AppConfig{}, fmt.Errorf("invalid VRCITEMS_SHARDS %q", raw)
-		}
+		return AppConfig{}, fmt.Errorf("OWNER_USER_IDS: %w", err)
 	}
 
 	ojtConcurrency := 2
@@ -211,24 +171,10 @@ func LoadConfig() (AppConfig, error) {
 	return AppConfig{
 		HTTPAddr:               port,
 		DataDir:                envOr("DATA_DIR", "./data"),
-		PublicBaseURL:          strings.TrimRight(strings.TrimSpace(os.Getenv("PUBLIC_BASE_URL")), "/"),
-		OIDCAudience:           envOr("OIDC_AUDIENCE", oidc.DefaultAudience),
-		OIDCServicesJSON:       strings.TrimSpace(os.Getenv("OIDC_SERVICES_JSON")),
-		OIDCServicesFile:       strings.TrimSpace(os.Getenv("OIDC_SERVICES_FILE")),
 		TelemetryBearerToken:   strings.TrimSpace(os.Getenv("TELEMETRY_BEARER_TOKEN")),
-		OAuthStateSecret:       os.Getenv("OAUTH_STATE_SECRET"),
+		DiscordToken:           strings.TrimSpace(os.Getenv("DISCORD_TOKEN")),
 		OwnerGuildID:           ownerGuildID,
-		LiriaToken:             strings.TrimSpace(os.Getenv("LIRIA_DISCORD_TOKEN")),
-		LiriaOwnerUserIDs:      ownerUsers,
-		VRCItemsToken:          strings.TrimSpace(os.Getenv("VRCITEMS_DISCORD_TOKEN")),
-		VRCItemsClientID:       vrcClientID,
-		VRCItemsSecret:         strings.TrimSpace(os.Getenv("VRCITEMS_CLIENT_SECRET")),
-		VRCItemsMode:           mode,
-		VRCItemsSharding:       parseBoolEnv(os.Getenv("VRCITEMS_USE_SHARD_MANAGER")),
-		VRCItemsShards:         shards,
-		BlockedShops:           parseCSV(os.Getenv("VRCITEMS_BLOCKED_SHOPS")),
-		BlockedItems:           parseCSV(os.Getenv("VRCITEMS_BLOCKED_ITEMS")),
-		TTSToken:               strings.TrimSpace(os.Getenv("TTS_DISCORD_TOKEN")),
+		OwnerUserIDs:           ownerUsers,
 		VoicevoxMode:           vvMode,
 		VoicevoxURL:            vvURL,
 		VoicevoxAPIKey:         strings.TrimSpace(os.Getenv("VOICEVOX_API_KEY")),
@@ -256,28 +202,17 @@ func LoadConfig() (AppConfig, error) {
 		ChibiIdleTTL:           chibiIdleTTL,
 		ChibiStopGrace:         chibiStopGrace,
 		ChibiMaxConcurrency:    chibiConcurrency,
-		TTSSingleEngineMode:    parseBoolEnvDefault(os.Getenv("TTS_SINGLE_ENGINE_MODE"), true),
+		SingleEngineMode:       parseBoolEnvDefault(os.Getenv("SINGLE_ENGINE_MODE"), true),
 		LogLevel:               parseLogLevel(os.Getenv("LOG_LEVEL")),
 	}, nil
 }
 
-func loadServiceRegistry(cfg AppConfig) (*services.Registry, error) {
-	if cfg.OIDCServicesFile != "" {
-		raw, err := os.ReadFile(cfg.OIDCServicesFile)
-		if err != nil {
-			return nil, fmt.Errorf("read OIDC_SERVICES_FILE %s: %w", cfg.OIDCServicesFile, err)
-		}
-		return services.LoadFromJSON(raw)
-	}
-	return services.LoadFromJSON([]byte(cfg.OIDCServicesJSON))
-}
-
-// TTSConfig builds the structured tts.Config from AppConfig.
-func (c AppConfig) TTSConfig() tts.Config {
-	return tts.Config{
-		Token:        c.TTSToken,
+// BotConfig builds the structured bot.Config from AppConfig.
+func (c AppConfig) BotConfig() bot.Config {
+	return bot.Config{
+		Token:        c.DiscordToken,
 		OwnerGuildID: c.OwnerGuildID,
-		Voicevox: tts.VoicevoxConfig{
+		Voicevox: bot.VoicevoxConfig{
 			Mode:           c.VoicevoxMode,
 			URL:            c.VoicevoxURL,
 			APIKey:         c.VoicevoxAPIKey,
@@ -294,7 +229,7 @@ func (c AppConfig) TTSConfig() tts.Config {
 			IdleTTL:        c.VoicevoxIdleTTL,
 			StopGrace:      c.VoicevoxStopGrace,
 		},
-		OpenJTalk: tts.OpenJTalkConfig{
+		OpenJTalk: bot.OpenJTalkConfig{
 			Bin:            c.OpenJTalkBin,
 			WorkerBin:      c.OpenJTalkWorkerBin,
 			UnixSocket:     c.OpenJTalkUnixSocket,
@@ -304,14 +239,14 @@ func (c AppConfig) TTSConfig() tts.Config {
 			IdleTTL:        c.OpenJTalkIdleTTL,
 			StopGrace:      c.OpenJTalkStopGrace,
 		},
-		Chibi: tts.ChibiConfig{
+		Chibi: bot.ChibiConfig{
 			ModelsDir:      c.ChibiModelsDir,
 			IdleTTL:        c.ChibiIdleTTL,
 			StopGrace:      c.ChibiStopGrace,
 			MaxConcurrency: c.ChibiMaxConcurrency,
 		},
-		Residency: tts.ResidencyConfig{
-			SingleEngineMode: c.TTSSingleEngineMode,
+		Residency: bot.ResidencyConfig{
+			SingleEngineMode: c.SingleEngineMode,
 		},
 		LogLevel: c.LogLevel,
 	}
@@ -346,10 +281,6 @@ func parseSnowflakeList(raw string) ([]snowflake.ID, error) {
 		out = append(out, id)
 	}
 	return out, nil
-}
-
-func parseBoolEnv(raw string) bool {
-	return parseBoolEnvDefault(raw, false)
 }
 
 func parseBoolEnvDefault(raw string, def bool) bool {

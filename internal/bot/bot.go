@@ -1,4 +1,4 @@
-package tts
+package bot
 
 import (
 	"context"
@@ -18,12 +18,12 @@ import (
 	"github.com/disgoorg/disgo/rest"
 	"github.com/disgoorg/disgo/voice"
 	"github.com/disgoorg/snowflake/v2"
-	"github.com/liria24/bots/internal/platform"
-	"github.com/liria24/bots/internal/platform/appemoji"
-	"github.com/liria24/bots/internal/platform/authz"
-	"github.com/liria24/bots/internal/platform/discordx"
-	"github.com/liria24/bots/internal/platform/store"
-	"github.com/liria24/bots/internal/speech"
+	"github.com/liria24/voicett/internal/appemoji"
+	"github.com/liria24/voicett/internal/authz"
+	"github.com/liria24/voicett/internal/discordx"
+	"github.com/liria24/voicett/internal/speech"
+	"github.com/liria24/voicett/internal/store"
+	"github.com/liria24/voicett/internal/supervisor"
 )
 
 const (
@@ -126,10 +126,10 @@ func NewBot(cfg Config, st *store.Store, az *authz.Authorizer, logger *slog.Logg
 	if logger == nil {
 		logger = slog.Default()
 	}
-	l := logger.With(slog.String("module", "tts"))
+	l := logger.With(slog.String("module", "voicett"))
 	var (
 		audioStore  store.AudioCacheStore
-		configStore store.TTSConfigStore
+		configStore store.ConfigStore
 		telStore    store.TelemetryStore
 	)
 	if st != nil {
@@ -313,7 +313,7 @@ func NewBot(cfg Config, st *store.Store, az *authz.Authorizer, logger *slog.Logg
 		}
 		dCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 		defer cancel()
-		if err := b.store.DeleteTTSActiveSession(dCtx, guildID.String()); err != nil {
+		if err := b.store.DeleteActiveSession(dCtx, guildID.String()); err != nil {
 			b.logger.Warn("failed to delete tts active session", slog.String("guild_id", guildID.String()), slog.Any("err", err))
 		}
 	})
@@ -372,7 +372,7 @@ func (b *Bot) SyncEmbeddedCatalogOnStartup(ctx context.Context) error {
 
 	needSync := !b.catalog.IsSynced()
 	if !needSync && b.store != nil {
-		meta, err := b.store.GetTTSCatalogMeta(ctx)
+		meta, err := b.store.GetCatalogMeta(ctx)
 		if err != nil {
 			needSync = true
 		} else if meta == nil || meta.VVMTier != tier || meta.BinFingerprint != fp {
@@ -391,7 +391,7 @@ func (b *Bot) SyncEmbeddedCatalogOnStartup(ctx context.Context) error {
 		return nil
 	}
 	now := b.nowFn().UTC()
-	meta := store.TTSCatalogMeta{
+	meta := store.CatalogMeta{
 		VVMTier:        tier,
 		BinFingerprint: fp,
 		SyncedAt:       now,
@@ -407,10 +407,10 @@ func (b *Bot) SyncEmbeddedCatalogOnStartup(ctx context.Context) error {
 }
 
 // Name returns the supervisor module name.
-func (b *Bot) Name() string { return "tts" }
+func (b *Bot) Name() string { return "voicett" }
 
 // ShutdownPriority places tts voice session teardown in the workers phase.
-func (b *Bot) ShutdownPriority() int { return platform.ShutdownPriorityWorkers }
+func (b *Bot) ShutdownPriority() int { return supervisor.ShutdownPriorityWorkers }
 
 // Healthy reports whether the tts module is active.
 func (b *Bot) Healthy() bool { return b.healthy.Load() }
@@ -441,7 +441,7 @@ func (b *Bot) Start(ctx context.Context) error {
 	}()
 
 	if b.cfg.Token == "" {
-		b.logger.Warn("TTS_DISCORD_TOKEN not set; tts Discord client disabled")
+		b.logger.Warn("DISCORD_TOKEN not set; tts Discord client disabled")
 		b.healthy.Store(true)
 		defer b.healthy.Store(false)
 		<-ctx.Done()
@@ -517,7 +517,7 @@ func (b *Bot) Start(ctx context.Context) error {
 	}
 	b.authz.SyncApplication(app)
 	emojiCtx, emojiCancel := context.WithTimeout(ctx, 10*time.Second)
-	_ = b.emojis.Sync(emojiCtx, client.Rest, app.ID, appemoji.TTSSpecs())
+	_ = b.emojis.Sync(emojiCtx, client.Rest, app.ID, appemoji.VoiceTTSpecs())
 	emojiCancel()
 	b.pipeline.SetVoiceManager(client.VoiceManager, app.ID)
 	b.pipeline.SetInspector(disgoVoiceInspector{client: client})
@@ -555,16 +555,16 @@ func (b *Bot) Shutdown(ctx context.Context) error {
 	if b.store != nil {
 		snaps := b.pipeline.ActiveSessions()
 		now := b.nowFn().UTC()
-		rows := make([]store.TTSActiveSession, 0, len(snaps))
+		rows := make([]store.ActiveSession, 0, len(snaps))
 		for _, snap := range snaps {
-			rows = append(rows, store.TTSActiveSession{
+			rows = append(rows, store.ActiveSession{
 				GuildID:        snap.GuildID.String(),
 				VoiceChannelID: snap.VoiceChannelID.String(),
 				TextChannelID:  snap.TextChannelID.String(),
 				SavedAt:        now,
 			})
 		}
-		if err := b.store.SaveTTSActiveSessions(ctx, rows); err != nil {
+		if err := b.store.SaveActiveSessions(ctx, rows); err != nil {
 			b.logger.Warn("failed to persist active tts sessions on shutdown", slog.Any("err", err))
 		}
 	}
@@ -665,7 +665,7 @@ func (b *Bot) autoReconnectGuild(
 	if b.store == nil {
 		return false, nil
 	}
-	saved, err := b.store.PopTTSActiveSession(ctx, guildID.String())
+	saved, err := b.store.PopActiveSession(ctx, guildID.String())
 	if err != nil {
 		b.logger.Warn("failed to pop saved tts session", slog.String("guild_id", guildID.String()), slog.Any("err", err))
 		return false, err
@@ -717,7 +717,7 @@ func (b *Bot) autoReconnectGuild(
 	if !joined {
 		return false, nil
 	}
-	if cfg, err := b.store.GetTTSGuildSettings(ctx, guildID.String()); err == nil {
+	if cfg, err := b.store.GetGuildSettings(ctx, guildID.String()); err == nil {
 		b.pipeline.SetAutoReadVCChat(guildID, cfg.AutoReadTextInVoice)
 	} else {
 		b.pipeline.SetAutoReadVCChat(guildID, false)

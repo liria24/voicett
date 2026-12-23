@@ -1,14 +1,13 @@
 import { defineRailway, github, preserve, project, service, volume } from "railway/iac";
 
 export default defineRailway(() => {
-    // Volume auto-backups require Railway Pro plan; data resides on /data with manual backup support.
-    const botsData = volume("bots-data", {
+    const voicettData = volume("voicett-data", {
         sizeMB: 1024,
         region: "asia-southeast1-eqsg3a",
     });
 
-    const bots = service("bots", {
-        source: github("liria24/bots", {
+    const voicett = service("voicett", {
+        source: github("liria24/voicett", {
             branch: "main",
         }),
         build: {
@@ -28,48 +27,31 @@ export default defineRailway(() => {
                 },
             },
         },
-        networking: {
-            customDomains: {
-                "discord.liria.me": {
-                    port: 8080,
-                },
-            },
-        },
         volumeMounts: {
-            "/data": botsData,
+            "/data": voicettData,
         },
         variables: {
             RAILWAY_RUN_UID: "0",
             RAILWAY_DEPLOYMENT_DRAINING_SECONDS: "30",
             DATA_DIR: "/data",
             GOMEMLIMIT: "384MiB",
-            PUBLIC_BASE_URL: "https://discord.liria.me",
-            OIDC_AUDIENCE: "https://discord.liria.me",
-            VRCITEMS_MODE: "active",
             VOICEVOX_VVM_TIER: "commercial",
-            OWNER_GUILD_ID: "1129636085207683092",
-            LIRIA_DISCORD_TOKEN: preserve(),
-            LIRIA_OWNER_USER_IDS: preserve(),
-            VRCITEMS_DISCORD_TOKEN: preserve(),
-            VRCITEMS_CLIENT_ID: preserve(),
-            VRCITEMS_CLIENT_SECRET: preserve(),
-            TTS_DISCORD_TOKEN: preserve(),
-            OAUTH_STATE_SECRET: preserve(),
-            OIDC_SERVICES_JSON: preserve(),
-            OIDC_SERVICES_FILE: preserve(),
+            DISCORD_TOKEN: preserve(),
+            OWNER_GUILD_ID: preserve(),
+            OWNER_USER_IDS: preserve(),
             TELEMETRY_BEARER_TOKEN: preserve(),
             LOG_LEVEL: preserve(),
-            VRCITEMS_BLOCKED_SHOPS: preserve(),
-            VRCITEMS_BLOCKED_ITEMS: preserve(),
-            VRCITEMS_USE_SHARD_MANAGER: preserve(),
-            VRCITEMS_SHARDS: preserve(),
+            VOICEVOX_THREADS: preserve(),
+            VOICEVOX_MAX_CONCURRENCY: preserve(),
+            VOICEVOX_MAX_RSS_MB: preserve(),
+            SINGLE_ENGINE_MODE: preserve(),
         },
     });
 
-    return project("bots", {
+    return project("voicett", {
         resources: [
-            botsData,
-            bots,
+            voicettData,
+            voicett,
         ],
     });
 });

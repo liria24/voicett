@@ -1,4 +1,4 @@
-package tts
+package bot
 
 import (
 	"context"
@@ -10,9 +10,9 @@ import (
 
 	"github.com/disgoorg/disgo/discord"
 	"github.com/disgoorg/disgo/events"
-	ttsui "github.com/liria24/bots/internal/bots/tts/ui"
-	"github.com/liria24/bots/internal/platform/store"
-	"github.com/liria24/bots/internal/speech"
+	"github.com/liria24/voicett/internal/speech"
+	"github.com/liria24/voicett/internal/store"
+	ttsui "github.com/liria24/voicett/internal/ui"
 )
 
 func (b *Bot) handleVoiceEditOpen(e *events.ComponentInteractionCreate) {
@@ -86,7 +86,7 @@ func (b *Bot) switchUserProviderFromComponent(ctx context.Context, e *events.Com
 		target = ttsui.NextProvider(req.Provider)
 	}
 	newPref := applyUserProviderSwitch(prefGuildID, userStr, req, target)
-	if err := b.store.UpsertTTSUserPref(ctx, newPref); err != nil {
+	if err := b.store.UpsertUserPref(ctx, newPref); err != nil {
 		b.logger.Error("failed to switch user provider", slog.String("guild_id", guildStr), slog.String("user_id", userStr), slog.Any("err", err))
 		b.replyComponentEphemeral(e, errMsgGenericSave)
 		return
@@ -164,7 +164,7 @@ func (b *Bot) handleVoiceSelectVoice(e *events.ComponentInteractionCreate) {
 			alpha = nil
 		}
 	}
-	if err := b.store.UpsertTTSUserPref(ctx, store.TTSUserPref{
+	if err := b.store.UpsertUserPref(ctx, store.UserPref{
 		GuildID:    prefGuildID,
 		UserID:     userStr,
 		Provider:   targetProvider,
@@ -268,7 +268,7 @@ func (b *Bot) handleVoiceEditModalSubmit(e *events.ModalSubmitInteractionCreate)
 		scopeLabel = "このサーバー限定"
 	}
 
-	if err := b.store.UpsertTTSUserPref(ctx, store.TTSUserPref{
+	if err := b.store.UpsertUserPref(ctx, store.UserPref{
 		GuildID:    prefGuildID,
 		UserID:     userStr,
 		Provider:   targetProvider,
@@ -286,7 +286,7 @@ func (b *Bot) handleVoiceEditModalSubmit(e *events.ModalSubmitInteractionCreate)
 	b.invalidateUserPref(prefGuildID, userStr)
 	// Switching back to "global" clears any manual guild override so the new global pref takes effect here immediately.
 	if scope == "global" {
-		if _, delErr := b.store.DeleteTTSUserPref(ctx, guildStr, userStr); delErr != nil {
+		if _, delErr := b.store.DeleteUserPref(ctx, guildStr, userStr); delErr != nil {
 			b.logger.Warn("failed to clear guild voice override when switching to global", slog.String("guild_id", guildStr), slog.String("user_id", userStr), slog.Any("err", delErr))
 		}
 		b.invalidateUserPref(guildStr, userStr)

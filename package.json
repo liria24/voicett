@@ -1,5 +1,5 @@
 {
-    "name": "bots",
+    "name": "voicett",
     "private": true,
     "type": "module",
     "devDependencies": {

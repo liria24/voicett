@@ -1,4 +1,4 @@
-package tts
+package bot
 
 import (
 	"context"
@@ -8,7 +8,7 @@ import (
 
 	"github.com/disgoorg/disgo/discord"
 	"github.com/disgoorg/disgo/events"
-	ttsui "github.com/liria24/bots/internal/bots/tts/ui"
+	ttsui "github.com/liria24/voicett/internal/ui"
 )
 
 func (b *Bot) handleTelemetryWindow(e *events.ComponentInteractionCreate) {

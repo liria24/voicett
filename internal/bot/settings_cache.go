@@ -1,12 +1,12 @@
-package tts
+package bot
 
 import (
 	"container/list"
 	"context"
 	"sync"
 
-	ttsui "github.com/liria24/bots/internal/bots/tts/ui"
-	"github.com/liria24/bots/internal/platform/store"
+	"github.com/liria24/voicett/internal/store"
+	ttsui "github.com/liria24/voicett/internal/ui"
 )
 
 type userPrefCacheKey struct {
@@ -21,12 +21,12 @@ const (
 
 type guildCacheEntry struct {
 	key   string
-	value store.TTSGuildSettings
+	value store.GuildSettings
 }
 
 type userPrefCacheEntry struct {
 	key   userPrefCacheKey
-	value *store.TTSUserPref
+	value *store.UserPref
 }
 
 type ttsSettingsCache struct {
@@ -72,7 +72,7 @@ func newTTSSettingsCacheWithLimits(maxGuilds, maxUsers int) *ttsSettingsCache {
 	}
 }
 
-func cloneTTSUserPref(p *store.TTSUserPref) *store.TTSUserPref {
+func cloneTTSUserPref(p *store.UserPref) *store.UserPref {
 	if p == nil {
 		return nil
 	}
@@ -84,9 +84,9 @@ func cloneTTSUserPref(p *store.TTSUserPref) *store.TTSUserPref {
 	return &cp
 }
 
-func (c *ttsSettingsCache) GetGuildSettings(ctx context.Context, st store.TTSConfigStore, guildID string) (store.TTSGuildSettings, error) {
+func (c *ttsSettingsCache) GetGuildSettings(ctx context.Context, st store.ConfigStore, guildID string) (store.GuildSettings, error) {
 	if c == nil || st == nil {
-		return st.GetTTSGuildSettings(ctx, guildID)
+		return st.GetGuildSettings(ctx, guildID)
 	}
 	c.mu.Lock()
 	if elem, ok := c.guildMap[guildID]; ok {
@@ -99,7 +99,7 @@ func (c *ttsSettingsCache) GetGuildSettings(ctx context.Context, st store.TTSCon
 	gen := c.guildGen[guildID]
 	c.mu.Unlock()
 
-	loaded, err := st.GetTTSGuildSettings(ctx, guildID)
+	loaded, err := st.GetGuildSettings(ctx, guildID)
 
 	c.mu.Lock()
 	unchanged := c.guildGen[guildID] == gen
@@ -130,9 +130,9 @@ func (c *ttsSettingsCache) GetGuildSettings(ctx context.Context, st store.TTSCon
 	return loaded, err
 }
 
-func (c *ttsSettingsCache) ResolveUserPref(ctx context.Context, st store.TTSConfigStore, guildID, userID string) (*store.TTSUserPref, error) {
+func (c *ttsSettingsCache) ResolveUserPref(ctx context.Context, st store.ConfigStore, guildID, userID string) (*store.UserPref, error) {
 	if c == nil || st == nil {
-		return st.ResolveTTSUserPref(ctx, guildID, userID)
+		return st.ResolveUserPref(ctx, guildID, userID)
 	}
 	key := userPrefCacheKey{guildID: guildID, userID: userID}
 	c.mu.Lock()
@@ -148,7 +148,7 @@ func (c *ttsSettingsCache) ResolveUserPref(ctx context.Context, st store.TTSConf
 	globalGen := c.userGlobalGen[userID]
 	c.mu.Unlock()
 
-	loaded, err := st.ResolveTTSUserPref(ctx, guildID, userID)
+	loaded, err := st.ResolveUserPref(ctx, guildID, userID)
 
 	c.mu.Lock()
 	unchanged := c.userKeyGen[key] == keyGen && c.userGlobalGen[userID] == globalGen
@@ -229,11 +229,11 @@ func (c *ttsSettingsCache) InvalidateUser(guildID, userID string) {
 	c.mu.Unlock()
 }
 
-func toGuildSettingsView(cfg store.TTSGuildSettings) ttsui.GuildSettingsView {
+func toGuildSettingsView(cfg store.GuildSettings) ttsui.GuildSettingsView {
 	return ttsui.GuildSettingsView{
 		DefaultProvider:     cfg.DefaultProvider,
 		DefaultVoiceID:      cfg.DefaultVoiceID,
-		AutoAssignOpenJTalk: cfg.AutoAssignOpenJTalk,
+		AutoAssignVoice:     cfg.AutoAssignVoice,
 		StyleID:             cfg.StyleID,
 		SpeedScale:          cfg.SpeedScale,
 		VolumePercent:       cfg.VolumePercent,
@@ -243,7 +243,7 @@ func toGuildSettingsView(cfg store.TTSGuildSettings) ttsui.GuildSettingsView {
 	}
 }
 
-func toDictEntryViews(entries []store.TTSDictEntry) []ttsui.DictEntryView {
+func toDictEntryViews(entries []store.DictEntry) []ttsui.DictEntryView {
 	if len(entries) == 0 {
 		return nil
 	}

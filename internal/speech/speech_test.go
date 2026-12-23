@@ -27,7 +27,7 @@ import (
 	"github.com/disgoorg/godave"
 	"github.com/disgoorg/snowflake/v2"
 	"github.com/gorilla/websocket"
-	"github.com/liria24/bots/internal/platform/store"
+	"github.com/liria24/voicett/internal/store"
 )
 
 func TestMain(m *testing.M) {
@@ -620,7 +620,7 @@ func TestSanitizeDiscordSpoilerLinksEmojiAndDictionaryAndChunkCap(t *testing.T) 
 	if err := ValidateDictPattern(".*", true); err == nil {
 		t.Fatal("expected empty-matching regex rejected")
 	}
-	if _, err := ValidateAndCompileDictEntry(store.TTSDictEntry{Pattern: ".*", IsRegex: true}); err == nil {
+	if _, err := ValidateAndCompileDictEntry(store.DictEntry{Pattern: ".*", IsRegex: true}); err == nil {
 		t.Fatal("expected empty-matching regex rejected by ValidateAndCompileDictEntry")
 	}
 	if err := ValidateDictPattern("[invalid", true); err == nil {
@@ -1388,7 +1388,7 @@ func TestDictBoundedExpansionAndSanitizeControlCombining(t *testing.T) {
 	}
 
 	// Regex capture-group expansion must preserve capture semantics and cap at MaxDictResultRunes.
-	compiled, err := ValidateAndCompileDictEntry(store.TTSDictEntry{
+	compiled, err := ValidateAndCompileDictEntry(store.DictEntry{
 		Pattern:     `(x+)`,
 		Replacement: "${1}" + strings.Repeat("い", 120),
 		IsRegex:     true,

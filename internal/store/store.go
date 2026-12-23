@@ -33,19 +33,19 @@ type pendingCacheTouch struct {
 }
 
 const (
-	botsCacheSizeKB        = -1000 // ~1 MiB per conn
-	botsReaderMaxConns     = 4
-	ttsCacheSizeKB         = -1000 // ~1 MiB per conn
-	ttsCacheReaderMaxConns = 4
+	mainCacheSizeKB     = -1000 // ~1 MiB per conn
+	mainReaderMaxConns  = 4
+	audioCacheSizeKB    = -1000 // ~1 MiB per conn
+	audioReaderMaxConns = 4
 )
 
-// Store manages two separated SQLite databases (bots.db and tts_cache.db),
+// Store manages two separated SQLite databases (voicett.db and audio_cache.db),
 // each split into a single-connection immediate-locking writer pool and a
 // bounded query_only reader pool (up to 4 concurrent readers, 2 idle).
 type Store struct {
-	dataDir  string
-	bots     dbPair
-	ttsCache dbPair
+	dataDir string
+	main    dbPair
+	cache   dbPair
 
 	flushMu       sync.Mutex
 	touchMu       sync.Mutex
@@ -55,16 +55,16 @@ type Store struct {
 	touchStopCh   chan struct{}
 	touchDoneCh   chan struct{}
 
-	cacheKeysMu        sync.RWMutex
-	knownCacheKeys     map[[16]byte]uint16
-	knownCacheEntries  int
-	maxTTSCacheEntries int
+	cacheKeysMu          sync.RWMutex
+	knownCacheKeys       map[[16]byte]uint16
+	knownCacheEntries    int
+	maxAudioCacheEntries int
 
 	closeOnce sync.Once
 	closeErr  error
 }
 
-// Open initializes bots.db and tts_cache.db inside dataDir and runs startup migrations.
+// Open initializes voicett.db and audio_cache.db inside dataDir and runs startup migrations.
 func Open(ctx context.Context, dataDir string) (*Store, error) {
 	if strings.TrimSpace(dataDir) == "" {
 		return nil, errors.New("store: dataDir must not be empty")
@@ -78,36 +78,36 @@ func Open(ctx context.Context, dataDir string) (*Store, error) {
 	}
 	_ = os.Chmod(absDir, 0o700)
 
-	botsPath := filepath.Join(absDir, "bots.db")
-	ttsCachePath := filepath.Join(absDir, "tts_cache.db")
+	mainPath := filepath.Join(absDir, "voicett.db")
+	cachePath := filepath.Join(absDir, "audio_cache.db")
 
-	botsPair, err := openPair(ctx, botsPath, migrateBotsDB, botsCacheSizeKB, botsReaderMaxConns)
+	mainPair, err := openPair(ctx, mainPath, migrateMainDB, mainCacheSizeKB, mainReaderMaxConns)
 	if err != nil {
-		return nil, fmt.Errorf("store: open bots.db: %w", err)
+		return nil, fmt.Errorf("store: open voicett.db: %w", err)
 	}
 
-	ttsPair, err := openPair(ctx, ttsCachePath, migrateTTSCacheDB, ttsCacheSizeKB, ttsCacheReaderMaxConns)
+	cachePair, err := openPair(ctx, cachePath, migrateAudioCacheDB, audioCacheSizeKB, audioReaderMaxConns)
 	if err != nil {
-		_ = closePair(ctx, &botsPair)
-		return nil, fmt.Errorf("store: open tts_cache.db: %w", err)
+		_ = closePair(ctx, &mainPair)
+		return nil, fmt.Errorf("store: open audio_cache.db: %w", err)
 	}
 
 	s := &Store{
-		dataDir:            absDir,
-		bots:               botsPair,
-		ttsCache:           ttsPair,
-		pendingTouch:       make(map[string]pendingCacheTouch),
-		lastTouchSync:      make(map[[16]byte]time.Time),
-		touchFlushCh:       make(chan struct{}, 1),
-		touchStopCh:        make(chan struct{}),
-		touchDoneCh:        make(chan struct{}),
-		knownCacheKeys:     make(map[[16]byte]uint16),
-		maxTTSCacheEntries: MaxTTSCacheEntries,
+		dataDir:              absDir,
+		main:                 mainPair,
+		cache:                cachePair,
+		pendingTouch:         make(map[string]pendingCacheTouch),
+		lastTouchSync:        make(map[[16]byte]time.Time),
+		touchFlushCh:         make(chan struct{}, 1),
+		touchStopCh:          make(chan struct{}),
+		touchDoneCh:          make(chan struct{}),
+		knownCacheKeys:       make(map[[16]byte]uint16),
+		maxAudioCacheEntries: MaxAudioCacheEntries,
 	}
 	if err := s.loadKnownCacheKeys(ctx); err != nil {
-		_ = closePair(ctx, &ttsPair)
-		_ = closePair(ctx, &botsPair)
-		return nil, fmt.Errorf("store: load tts cache keys: %w", err)
+		_ = closePair(ctx, &cachePair)
+		_ = closePair(ctx, &mainPair)
+		return nil, fmt.Errorf("store: load audio cache keys: %w", err)
 	}
 	go s.runTouchFlusher()
 	return s, nil
@@ -175,7 +175,7 @@ func tightenSQLiteFilePerms(dbPath string) {
 }
 
 func buildSQLiteDSN(dbPath string, isWriter bool) string {
-	return buildSQLiteDSNWithCache(dbPath, isWriter, botsCacheSizeKB)
+	return buildSQLiteDSNWithCache(dbPath, isWriter, mainCacheSizeKB)
 }
 
 func buildSQLiteDSNWithCache(dbPath string, isWriter bool, cacheSizeKB int) string {
@@ -205,24 +205,24 @@ func buildSQLiteDSNWithCache(dbPath string, isWriter bool, cacheSizeKB int) stri
 	return u.String() + "?" + q.Encode()
 }
 
-// BotsReader returns the read-only pool for bots.db (intended for read queries/tests).
-func (s *Store) BotsReader() *sql.DB {
-	return s.bots.reader
+// MainReader returns the read-only pool for voicett.db.
+func (s *Store) MainReader() *sql.DB {
+	return s.main.reader
 }
 
-// BotsWriter returns the single-connection writer pool for bots.db.
-func (s *Store) BotsWriter() *sql.DB {
-	return s.bots.writer
+// MainWriter returns the single-connection writer pool for voicett.db.
+func (s *Store) MainWriter() *sql.DB {
+	return s.main.writer
 }
 
-// TTSCacheReader returns the read-only pool for tts_cache.db.
-func (s *Store) TTSCacheReader() *sql.DB {
-	return s.ttsCache.reader
+// CacheReader returns the read-only pool for audio_cache.db.
+func (s *Store) CacheReader() *sql.DB {
+	return s.cache.reader
 }
 
-// TTSCacheWriter returns the single-connection writer pool for tts_cache.db.
-func (s *Store) TTSCacheWriter() *sql.DB {
-	return s.ttsCache.writer
+// CacheWriter returns the single-connection writer pool for audio_cache.db.
+func (s *Store) CacheWriter() *sql.DB {
+	return s.cache.writer
 }
 
 // Close flushes pending audio cache hit metadata, closes reader pools,
@@ -235,13 +235,13 @@ func (s *Store) Close(ctx context.Context) error {
 		}
 		var errs []error
 		if err := s.flushPendingCacheTouches(ctx); err != nil {
-			errs = append(errs, fmt.Errorf("tts_cache.db flush touches: %w", err))
+			errs = append(errs, fmt.Errorf("audio_cache.db flush touches: %w", err))
 		}
-		if err := closePair(ctx, &s.bots); err != nil {
-			errs = append(errs, fmt.Errorf("bots.db: %w", err))
+		if err := closePair(ctx, &s.main); err != nil {
+			errs = append(errs, fmt.Errorf("voicett.db: %w", err))
 		}
-		if err := closePair(ctx, &s.ttsCache); err != nil {
-			errs = append(errs, fmt.Errorf("tts_cache.db: %w", err))
+		if err := closePair(ctx, &s.cache); err != nil {
+			errs = append(errs, fmt.Errorf("audio_cache.db: %w", err))
 		}
 		s.closeErr = errors.Join(errs...)
 	})

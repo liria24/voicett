@@ -12,7 +12,7 @@ This repository and its container image bundle or integrate the following third-
 - Copyright:
   - Copyright (c) 2008-2018 Nagoya Institute of Technology, Department of Computer Science
   - Copyright (c) 2001-2018 Tokyo Institute of Technology, Interdisciplinary Graduate School of Science and Engineering
-- Full Debian license text in container image: `/usr/share/licenses/bots/open-jtalk-copyright`
+- Full Debian license text in container image: `/usr/share/licenses/voicett/open-jtalk-copyright`
 
 ## MeCab NAIST Japanese Dictionary (open-jtalk-mecab-naist-jdic)
 
@@ -21,7 +21,7 @@ This repository and its container image bundle or integrate the following third-
 - Copyright:
   - Copyright (c) 2009 Nara Institute of Science and Technology (NAIST)
   - All rights reserved.
-- Full Debian license text in container image: `/usr/share/licenses/bots/open-jtalk-mecab-naist-jdic-copyright`
+- Full Debian license text in container image: `/usr/share/licenses/voicett/open-jtalk-mecab-naist-jdic-copyright`
 
 ## HTS Voice "nitech_jp_atr503_m001"
 
@@ -30,7 +30,7 @@ This repository and its container image bundle or integrate the following third-
 - Copyright:
   - Copyright (c) 2003-2012 Nagoya Institute of Technology, Department of Computer Science
 - Path in container image: `/usr/share/hts-voice/nitech-jp-atr503-m001/nitech_jp_atr503_m001.htsvoice`
-- Full Debian license text in container image: `/usr/share/licenses/bots/hts-voice-nitech-jp-atr503-m001-copyright`
+- Full Debian license text in container image: `/usr/share/licenses/voicett/hts-voice-nitech-jp-atr503-m001-copyright`
 
 ---
 
@@ -42,8 +42,8 @@ This repository and its container image bundle or integrate the following third-
 - Copyright (c) 2009-2018 Nagoya Institute of Technology, Department of Computer Science
 - License: **Creative Commons Attribution 3.0 Unported (CC BY 3.0)** (https://creativecommons.org/licenses/by/3.0/)
 - Original notices in container image:
-  - `/usr/share/licenses/bots/mei/COPYRIGHT.txt`
-  - `/usr/share/licenses/bots/mei/README.txt`
+  - `/usr/share/licenses/voicett/mei/COPYRIGHT.txt`
+  - `/usr/share/licenses/voicett/mei/README.txt`
 
 ## MMDAgent Example 1.8 — HTS Voice "Takumi" (4 emotions)
 
@@ -53,8 +53,8 @@ This repository and its container image bundle or integrate the following third-
 - Copyright (c) 2017-2018 Nagoya Institute of Technology, Department of Computer Science
 - License: **Creative Commons Attribution 3.0 Unported (CC BY 3.0)** (https://creativecommons.org/licenses/by/3.0/)
 - Original notices in container image:
-  - `/usr/share/licenses/bots/takumi/COPYRIGHT.txt`
-  - `/usr/share/licenses/bots/takumi/README.txt`
+  - `/usr/share/licenses/voicett/takumi/COPYRIGHT.txt`
+  - `/usr/share/licenses/voicett/takumi/README.txt`
 
 ---
 
@@ -70,14 +70,14 @@ This repository and its container image bundle or integrate the following third-
 
 ## VOICEVOX (`ghcr.io/liry24/voicevox-go:0.6.0-minimal`)
 
-- Bundled via multi-stage OCI copy inside the `bots` container image and spawned only on demand as an unprivileged child process (`UID 10001`) over a UNIX domain socket.
+- Bundled via multi-stage OCI copy inside the `voicett` container image and spawned only on demand as an unprivileged child process (`UID 10001`) over a UNIX domain socket.
 - Bundled artifacts:
   - `/usr/local/bin/voicevox-go`
   - `/usr/local/lib/libvoicevox_core.so` (`liry24/voicevox_core` `v0.17.1-liry.3`, fork of `0.17.1`)
   - `/usr/local/lib/libvoicevox_onnxruntime.so*` (`voicevox_onnxruntime` `1.23.2`)
   - `/var/lib/voicevox/models/0.vvm` (`voicevox_vvm` `0.17.1`)
   - Runtime packages: `libjemalloc2` (loaded via `LD_PRELOAD` exclusively for the `voicevox-go` child process), `libgomp1`
-- Upstream licenses and terms copied into container image: `/usr/share/licenses/bots/voicevox-go/` (including `TERMS.txt`, `ONNXRUNTIME_TERMS.txt`, `VOICEVOX_CORE_LICENSE`, `OPEN_JTALK_COPYING`, `LICENSE`, `THIRD_PARTY_NOTICES.md`).
+- Upstream licenses and terms copied into container image: `/usr/share/licenses/voicett/voicevox-go/` (including `TERMS.txt`, `ONNXRUNTIME_TERMS.txt`, `VOICEVOX_CORE_LICENSE`, `OPEN_JTALK_COPYING`, `LICENSE`, `THIRD_PARTY_NOTICES.md`).
 - Shares the system Open JTalk dictionary `/var/lib/mecab/dic/open-jtalk/naist-jdic` with `open-jtalk`.
 - Audio generated via VOICEVOX must follow the respective VOICEVOX character terms of use and include appropriate attribution (e.g., `VOICEVOX:ずんだもん`).
 
@@ -93,5 +93,5 @@ This repository and its container image bundle or integrate the following third-
   - Reading / accent model: `simulacra-inc/chibi-yomi` (commit `d76d99c3c193db5bdd3086cb1723e80fb70749fd`)
     - `/var/lib/chibi/chibi-yomi-int8.gguf` (`11,232,544` bytes, SHA-256: `340682bf27f951d72f36e963c93589c1267a05eaee698f82f9c539dc345feebc`)
     - `/var/lib/chibi/words.tsv` (`193,974` bytes, SHA-256: `81fe65501b38d1428b8b23b721163d4cd80a2add9789f30fa1b66f799c0e5c3e`)
-- License text in container image: `/usr/share/licenses/bots/chibi/LICENSE` (SHA-256: `36dbd4235ba07efde1f88e70f553403b04a0d964892d21afbcdb28f41bcd3bd8`).
-- Bundled as a static C ABI bridge (`libchibi_tts_c.a`) linked into `bots`; GGUF weights are memory-mapped on demand and unmapped when idle or when no voice channels are active.
+- License text in container image: `/usr/share/licenses/voicett/chibi/LICENSE` (SHA-256: `36dbd4235ba07efde1f88e70f553403b04a0d964892d21afbcdb28f41bcd3bd8`).
+- Bundled as a static C ABI bridge (`libchibi_tts_c.a`) linked into `voicett`; GGUF weights are memory-mapped on demand and unmapped when idle or when no voice channels are active.

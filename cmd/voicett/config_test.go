@@ -4,10 +4,11 @@ import (
 	"testing"
 	"time"
 
-	"github.com/liria24/bots/internal/speech"
+	"github.com/liria24/voicett/internal/speech"
 )
 
 func TestLoadConfigVoicevoxModeAndDefaults(t *testing.T) {
+	t.Setenv("DISCORD_TOKEN", "")
 	t.Setenv("VOICEVOX_URL", "")
 	t.Setenv("VOICEVOX_MODE", "")
 	t.Setenv("VOICEVOX_BIN", "")
@@ -18,7 +19,7 @@ func TestLoadConfigVoicevoxModeAndDefaults(t *testing.T) {
 	t.Setenv("VOICEVOX_THREADS", "")
 	t.Setenv("VOICEVOX_MAX_CONCURRENCY", "")
 	t.Setenv("CHIBI_IDLE_TTL", "")
-	t.Setenv("TTS_SINGLE_ENGINE_MODE", "")
+	t.Setenv("SINGLE_ENGINE_MODE", "")
 	t.Setenv("OPEN_JTALK_WORKER_BIN", "")
 	t.Setenv("OPEN_JTALK_IDLE_TTL", "")
 	t.Setenv("OPEN_JTALK_STOP_GRACE", "")
@@ -57,8 +58,8 @@ func TestLoadConfigVoicevoxModeAndDefaults(t *testing.T) {
 	if cfg.ChibiIdleTTL != speech.DefaultChibiIdleTTL {
 		t.Fatalf("expected %s chibi idle TTL, got %s", speech.DefaultChibiIdleTTL, cfg.ChibiIdleTTL)
 	}
-	if !cfg.TTSSingleEngineMode {
-		t.Fatal("expected TTS_SINGLE_ENGINE_MODE default true")
+	if !cfg.SingleEngineMode {
+		t.Fatal("expected SINGLE_ENGINE_MODE default true")
 	}
 	if cfg.OpenJTalkWorkerBin != speech.DefaultOpenJTalkWorkerBin {
 		t.Fatalf("unexpected OpenJTalkWorkerBin: %q", cfg.OpenJTalkWorkerBin)
@@ -67,7 +68,6 @@ func TestLoadConfigVoicevoxModeAndDefaults(t *testing.T) {
 		t.Fatalf("unexpected OpenJTalk TTLs: idle=%s grace=%s", cfg.OpenJTalkIdleTTL, cfg.OpenJTalkStopGrace)
 	}
 
-	// Setting VOICEVOX_URL automatically selects remote mode.
 	t.Setenv("VOICEVOX_URL", "https://voicevox.example.com")
 	cfg, err = LoadConfig()
 	if err != nil {
@@ -77,7 +77,7 @@ func TestLoadConfigVoicevoxModeAndDefaults(t *testing.T) {
 		t.Fatalf("expected remote mode when VOICEVOX_URL is set, got %q", cfg.VoicevoxMode)
 	}
 
-	// Explicit VOICEVOX_MODE overrides URL auto-detection.
+	t.Setenv("DISCORD_TOKEN", "bot-tok")
 	t.Setenv("VOICEVOX_MODE", "embedded")
 	t.Setenv("VOICEVOX_VVM_TIER", "")
 	t.Setenv("VOICEVOX_IDLE_TTL", "90")
@@ -85,13 +85,13 @@ func TestLoadConfigVoicevoxModeAndDefaults(t *testing.T) {
 	t.Setenv("VOICEVOX_MAX_RSS_MB", "512")
 	t.Setenv("VOICEVOX_THREADS", "2")
 	t.Setenv("VOICEVOX_MAX_CONCURRENCY", "3")
-	t.Setenv("TTS_SINGLE_ENGINE_MODE", "false")
+	t.Setenv("SINGLE_ENGINE_MODE", "false")
 	cfg, err = LoadConfig()
 	if err != nil {
 		t.Fatalf("LoadConfig explicit override: %v", err)
 	}
-	if cfg.VoicevoxMode != speech.VoicevoxModeEmbedded {
-		t.Fatalf("expected explicit embedded override, got %q", cfg.VoicevoxMode)
+	if cfg.DiscordToken != "bot-tok" || cfg.VoicevoxMode != speech.VoicevoxModeEmbedded {
+		t.Fatalf("unexpected token/mode: %+v", cfg)
 	}
 	if cfg.VoicevoxVVMTier != "" || !cfg.VoicevoxVVMTierSet {
 		t.Fatalf("expected explicit empty tier with VoicevoxVVMTierSet=true, got tier=%q set=%v", cfg.VoicevoxVVMTier, cfg.VoicevoxVVMTierSet)
@@ -99,17 +99,17 @@ func TestLoadConfigVoicevoxModeAndDefaults(t *testing.T) {
 	if cfg.VoicevoxIdleTTL != 90*time.Second || cfg.VoicevoxStopGrace != 5*time.Second {
 		t.Fatalf("unexpected durations: idle=%s grace=%s", cfg.VoicevoxIdleTTL, cfg.VoicevoxStopGrace)
 	}
-	if cfg.VoicevoxMaxRSSMB != 512 || cfg.TTSSingleEngineMode || cfg.VoicevoxThreads != 2 || cfg.VoicevoxMaxConcurrency != 3 {
+	if cfg.VoicevoxMaxRSSMB != 512 || cfg.SingleEngineMode || cfg.VoicevoxThreads != 2 || cfg.VoicevoxMaxConcurrency != 3 {
 		t.Fatalf("unexpected overrides: maxRSS=%d singleEngine=%v threads=%d maxConc=%d",
-			cfg.VoicevoxMaxRSSMB, cfg.TTSSingleEngineMode, cfg.VoicevoxThreads, cfg.VoicevoxMaxConcurrency)
+			cfg.VoicevoxMaxRSSMB, cfg.SingleEngineMode, cfg.VoicevoxThreads, cfg.VoicevoxMaxConcurrency)
 	}
-	ttsCfg := cfg.TTSConfig()
-	if ttsCfg.Voicevox.Threads != 2 || ttsCfg.Voicevox.MaxConcurrency != 3 {
-		t.Fatalf("expected TTSConfig to propagate Voicevox threads/concurrency, got %+v", ttsCfg.Voicevox)
+	botCfg := cfg.BotConfig()
+	if botCfg.Token != "bot-tok" || botCfg.Voicevox.Threads != 2 || botCfg.Voicevox.MaxConcurrency != 3 {
+		t.Fatalf("expected BotConfig to propagate token/threads/concurrency, got %+v", botCfg)
 	}
 }
 
-func TestLoadConfigVoicevoxValidationErrors(t *testing.T) {
+func TestLoadConfigValidationErrors(t *testing.T) {
 	t.Setenv("VOICEVOX_MODE", "invalid")
 	if _, err := LoadConfig(); err == nil {
 		t.Fatal("expected invalid VOICEVOX_MODE error")
@@ -159,7 +159,7 @@ func TestLoadConfigVoicevoxValidationErrors(t *testing.T) {
 	}
 }
 
-func TestLoadConfigOwnerGuildID(t *testing.T) {
+func TestLoadConfigOwnerIDs(t *testing.T) {
 	t.Setenv("VOICEVOX_MODE", "embedded")
 	t.Setenv("VOICEVOX_VVM_TIER", "commercial")
 	t.Setenv("VOICEVOX_IDLE_TTL", "")
@@ -167,21 +167,23 @@ func TestLoadConfigOwnerGuildID(t *testing.T) {
 	t.Setenv("VOICEVOX_MAX_RSS_MB", "")
 
 	t.Setenv("OWNER_GUILD_ID", "")
+	t.Setenv("OWNER_USER_IDS", "")
 	cfg, err := LoadConfig()
 	if err != nil {
-		t.Fatalf("LoadConfig empty OWNER_GUILD_ID: %v", err)
+		t.Fatalf("LoadConfig empty owner envs: %v", err)
 	}
-	if cfg.OwnerGuildID != 0 {
-		t.Fatalf("expected OwnerGuildID=0 when unset, got %d", cfg.OwnerGuildID)
+	if cfg.OwnerGuildID != 0 || len(cfg.OwnerUserIDs) != 0 {
+		t.Fatalf("expected empty owner envs, got guild=%d users=%v", cfg.OwnerGuildID, cfg.OwnerUserIDs)
 	}
 
 	t.Setenv("OWNER_GUILD_ID", "1129636085207683092")
+	t.Setenv("OWNER_USER_IDS", "1001, 1002")
 	cfg, err = LoadConfig()
 	if err != nil {
-		t.Fatalf("LoadConfig valid OWNER_GUILD_ID: %v", err)
+		t.Fatalf("LoadConfig valid owner envs: %v", err)
 	}
-	if cfg.OwnerGuildID.String() != "1129636085207683092" {
-		t.Fatalf("unexpected OwnerGuildID: %s", cfg.OwnerGuildID.String())
+	if cfg.OwnerGuildID.String() != "1129636085207683092" || len(cfg.OwnerUserIDs) != 2 {
+		t.Fatalf("unexpected owners: guild=%s users=%v", cfg.OwnerGuildID, cfg.OwnerUserIDs)
 	}
 
 	t.Setenv("OWNER_GUILD_ID", "not-a-snowflake")

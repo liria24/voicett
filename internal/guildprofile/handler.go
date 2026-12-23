@@ -9,7 +9,7 @@ import (
 	"github.com/disgoorg/disgo/discord"
 	"github.com/disgoorg/disgo/events"
 	"github.com/disgoorg/snowflake/v2"
-	"github.com/liria24/bots/internal/platform/discordx"
+	"github.com/liria24/voicett/internal/discordx"
 )
 
 const defaultManageDeniedMsg = "⛔ サーバー別プロフィールの変更には「サーバー管理」権限が必要です。"

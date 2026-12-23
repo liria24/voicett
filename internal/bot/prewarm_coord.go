@@ -1,4 +1,4 @@
-package tts
+package bot
 
 import (
 	"context"
@@ -7,7 +7,7 @@ import (
 	"time"
 
 	"github.com/disgoorg/snowflake/v2"
-	"github.com/liria24/bots/internal/speech"
+	"github.com/liria24/voicett/internal/speech"
 )
 
 type prewarmCoordinator struct {

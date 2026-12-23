@@ -13,7 +13,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/liria24/bots/internal/platform/store"
+	"github.com/liria24/voicett/internal/store"
 )
 
 type stubMetricProvider struct {
@@ -159,19 +159,19 @@ func TestTelemetryZeroWakeIdleSilentAndRollupRetention(t *testing.T) {
 	if logBuf.Len() != 0 {
 		t.Fatalf("expected zero log output on idle FlushWindow, got %s", logBuf.String())
 	}
-	rows, err := st.QueryTTSTelemetryRollup(ctx, now.Add(-24*time.Hour))
+	rows, err := st.QueryTelemetryRollup(ctx, now.Add(-24*time.Hour))
 	if err != nil || len(rows) != 0 {
 		t.Fatalf("expected zero DB rows on idle FlushWindow, got %+v err=%v", rows, err)
 	}
 
 	// Seed an expired 100-day-old row to verify 90-day pruning during active flush.
-	if err := st.InsertTTSTelemetryRollup(ctx, []store.TTSTelemetryRollupRow{
+	if err := st.InsertTelemetryRollup(ctx, []store.TelemetryRollupRow{
 		{WindowStart: now.Add(-100 * 24 * time.Hour).Unix(), WindowSeconds: 3600, Provider: ProviderOpenJTalk, Requests: 1},
 	}); err != nil {
 		t.Fatal(err)
 	}
 	// Seed a 3-day-old row to verify last_24h vs last_7d aggregation split.
-	if err := st.InsertTTSTelemetryRollup(ctx, []store.TTSTelemetryRollupRow{
+	if err := st.InsertTelemetryRollup(ctx, []store.TelemetryRollupRow{
 		{WindowStart: now.Add(-3 * 24 * time.Hour).Unix(), WindowSeconds: 3600, Provider: ProviderChibi, Requests: 7, PeakActiveVCs: 2},
 	}); err != nil {
 		t.Fatal(err)
@@ -189,7 +189,7 @@ func TestTelemetryZeroWakeIdleSilentAndRollupRetention(t *testing.T) {
 	}
 
 	// 100-day-old row must be pruned.
-	allRows, err := st.QueryTTSTelemetryRollup(ctx, now.Add(-120*24*time.Hour))
+	allRows, err := st.QueryTelemetryRollup(ctx, now.Add(-120*24*time.Hour))
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -33,32 +33,32 @@ jobs:
       - uses: actions/checkout@v7
       - name: Build CGO builder target and run CGO tests
         run: |
-          docker build --target builder -t bots:builder .
-          docker run --rm -e CGO_ENABLED=1 bots:builder go vet ./...
-          docker run --rm -e CGO_ENABLED=1 bots:builder go test -race -count=1 ./...
-      - name: Build slim runtime image and verify linkage, Open JTalk, and embedded voicevox-go
+          docker build --target builder -t voicett:builder .
+          docker run --rm -e CGO_ENABLED=1 voicett:builder go vet ./...
+          docker run --rm -e CGO_ENABLED=1 voicett:builder go test -race -count=1 ./...
+      - name: Build slim runtime image and verify linkage, Open JTalk, Chibi-TTS, and embedded voicevox-go
         run: |
-          docker build -t bots:ci .
-          docker run --rm --entrypoint sh bots:ci -c "ldd /usr/local/bin/bots | tee /dev/stderr | grep -q libdave.so"
-          docker run --rm --entrypoint sh bots:ci -c "ldd /usr/local/bin/bots | grep -q libopus"
-          docker run --rm --entrypoint sh bots:ci -c "! ldd /usr/local/bin/bots | grep -q libHTSEngine"
-          docker run --rm --entrypoint sh bots:ci -c "ldd /usr/local/bin/ojt-worker | tee /dev/stderr | grep -q libHTSEngine"
-          docker run --rm --entrypoint sh bots:ci -c "ldd /usr/local/bin/ojt-worker | grep -q libopus"
-          docker run --rm --entrypoint sh bots:ci -c "
+          docker build -t voicett:ci .
+          docker run --rm --entrypoint sh voicett:ci -c "ldd /usr/local/bin/voicett | tee /dev/stderr | grep -q libdave.so"
+          docker run --rm --entrypoint sh voicett:ci -c "ldd /usr/local/bin/voicett | grep -q libopus"
+          docker run --rm --entrypoint sh voicett:ci -c "! ldd /usr/local/bin/voicett | grep -q libHTSEngine"
+          docker run --rm --entrypoint sh voicett:ci -c "ldd /usr/local/bin/ojt-worker | tee /dev/stderr | grep -q libHTSEngine"
+          docker run --rm --entrypoint sh voicett:ci -c "ldd /usr/local/bin/ojt-worker | grep -q libopus"
+          docker run --rm --entrypoint sh voicett:ci -c "
             set -eu
             test -z \"\${LD_PRELOAD:-}\"
             test \"\$(id -u voicevox)\" = \"10001\"
             test -f /var/lib/voicevox/models/0.vvm
-            test -f /usr/share/licenses/bots/voicevox-go/TERMS.txt
+            test -f /usr/share/licenses/voicett/voicevox-go/TERMS.txt
             test -f /var/lib/chibi/chibi-tts-int8.gguf
             test -f /var/lib/chibi/chibi-yomi-int8.gguf
             test -f /var/lib/chibi/words.tsv
-            test -f /usr/share/licenses/bots/chibi/LICENSE
+            test -f /usr/share/licenses/voicett/chibi/LICENSE
             ldd /usr/local/bin/voicevox-go | tee /dev/stderr | grep -q libvoicevox_core.so
             ldd /usr/local/bin/voicevox-go | grep -q libopus
-            test -f /usr/share/licenses/bots/THIRD_PARTY_NOTICES.md
-            test -f /usr/share/licenses/bots/mei/COPYRIGHT.txt
-            test -f /usr/share/licenses/bots/takumi/COPYRIGHT.txt
+            test -f /usr/share/licenses/voicett/THIRD_PARTY_NOTICES.md
+            test -f /usr/share/licenses/voicett/mei/COPYRIGHT.txt
+            test -f /usr/share/licenses/voicett/takumi/COPYRIGHT.txt
             for v in \
               /usr/share/hts-voice/mei/mei_normal.htsvoice \
               /usr/share/hts-voice/mei/mei_happy.htsvoice \
@@ -82,9 +82,8 @@ jobs:
             test \"\$HEAD\" = \"RIFF\"
             echo \"Open JTalk WAV smoke test OK: \${SIZE} bytes\"
           "
-          docker run --rm -e DATA_DIR=/tmp/smoke-root -e VOICEVOX_STOP_GRACE=1s -e OPEN_JTALK_STOP_GRACE=1s -e TTS_DISCORD_TOKEN=smoke-secret-token -e OAUTH_STATE_SECRET=smoke-oauth-secret bots:ci smoke-tts
-          docker run --rm --user 1000:1000 -e DATA_DIR=/tmp/smoke-nonroot -e VOICEVOX_STOP_GRACE=1s -e OPEN_JTALK_STOP_GRACE=1s -e TTS_DISCORD_TOKEN=smoke-secret-token -e OAUTH_STATE_SECRET=smoke-oauth-secret bots:ci smoke-tts
-          docker run --rm bots:ci import-booth-kv --help || true
+          docker run --rm -e DATA_DIR=/tmp/smoke-root -e VOICEVOX_STOP_GRACE=1s -e OPEN_JTALK_STOP_GRACE=1s -e DISCORD_TOKEN=smoke-secret-token -e TELEMETRY_BEARER_TOKEN=smoke-tel-token voicett:ci smoke
+          docker run --rm --user 1000:1000 -e DATA_DIR=/tmp/smoke-nonroot -e VOICEVOX_STOP_GRACE=1s -e OPEN_JTALK_STOP_GRACE=1s -e DISCORD_TOKEN=smoke-secret-token -e TELEMETRY_BEARER_TOKEN=smoke-tel-token voicett:ci smoke
 
   railway-iac:
     runs-on: ubuntu-latest
@@ -103,14 +102,15 @@ jobs:
             import mod from "./.railway/railway.ts";
             const g = await mod({});
             if (!g || !Array.isArray(g.resources)) throw new Error("invalid graph");
+            assert.equal(g.name, "voicett", "project must be voicett");
             const names = g.resources.map((r) => `${r.type}:${r.name}`);
             console.log("Evaluated resources:", names.join(", "));
-            assert.deepEqual(names, ["volume:bots-data", "service:bots"]);
-            const bots = g.resources.find((r) => r.type === "service" && r.name === "bots");
-            assert.ok(bots, "missing service:bots");
-            assert.equal("VOICEVOX_URL" in bots.variables, false, "VOICEVOX_URL must be removed");
-            assert.equal("VOICEVOX_API_KEY" in bots.variables, false, "VOICEVOX_API_KEY must be removed");
-            assert.equal("ALLOWED_GUILD_IDS" in bots.variables, false, "ALLOWED_GUILD_IDS must be removed");
-            assert.deepEqual(bots.variables.VOICEVOX_VVM_TIER, { type: "literal", value: "commercial" }, "VOICEVOX_VVM_TIER must be commercial");
-            assert.deepEqual(bots.variables.OWNER_GUILD_ID, { type: "literal", value: "1129636085207683092" }, "OWNER_GUILD_ID must be 1129636085207683092");
+            assert.deepEqual(names, ["volume:voicett-data", "service:voicett"]);
+            const svc = g.resources.find((r) => r.type === "service" && r.name === "voicett");
+            assert.ok(svc, "missing service:voicett");
+            assert.equal("TTS_DISCORD_TOKEN" in svc.variables, false, "legacy TTS_DISCORD_TOKEN must not be used");
+            assert.equal("DISCORD_TOKEN" in svc.variables, true, "DISCORD_TOKEN must be declared");
+            assert.deepEqual(svc.variables.GOMEMLIMIT, { type: "literal", value: "384MiB" }, "GOMEMLIMIT must be 384MiB");
+            assert.deepEqual(svc.variables.VOICEVOX_VVM_TIER, { type: "literal", value: "commercial" }, "VOICEVOX_VVM_TIER must be commercial");
+            assert.equal(svc.networking, undefined, "voicett must not expose a public domain by default");
           '

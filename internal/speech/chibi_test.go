@@ -8,7 +8,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/liria24/bots/internal/platform/store"
+	"github.com/liria24/voicett/internal/store"
 )
 
 type fakeChibiEngine struct {

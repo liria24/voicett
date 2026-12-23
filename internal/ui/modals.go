@@ -5,7 +5,7 @@ import (
 	"strconv"
 
 	"github.com/disgoorg/disgo/discord"
-	"github.com/liria24/bots/internal/speech"
+	"github.com/liria24/voicett/internal/speech"
 )
 
 func providerRadioLabel(label, current string) discord.LabelComponent {
@@ -89,7 +89,7 @@ func BuildSettingsEditModal(cfg GuildSettingsView, voiceOptions []discord.String
 				"options",
 				discord.NewCheckboxGroupOption("auto_assign", "未設定ユーザーの声をランダム自動割り当て").
 					WithDescription("初回発話時に声を抽選して固定（手動設定で上書き可）").
-					WithDefault(cfg.AutoAssignOpenJTalk),
+					WithDefault(cfg.AutoAssignVoice),
 				discord.NewCheckboxGroupOption("auto_read_tiv", "VC 内チャットも併読する").
 					WithDescription("別チャンネル指定時も VC 内蔵チャットを読み上げ").
 					WithDefault(cfg.AutoReadTextInVoice),
@@ -102,7 +102,7 @@ func BuildSettingsEditModal(cfg GuildSettingsView, voiceOptions []discord.String
 			).WithRequired(false),
 		),
 	)
-	return discord.NewModalCreate(CustomIDModalSettingsEdit, "サーバー既定 TTS 設定", comps...)
+	return discord.NewModalCreate(CustomIDModalSettingsEdit, "サーバー既定の読み上げ設定", comps...)
 }
 
 func BuildDictAddModal(page int, allowAdvanced bool) discord.ModalCreate {

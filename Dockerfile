@@ -196,7 +196,7 @@ RUN go mod download
 
 COPY . .
 
-RUN CGO_ENABLED=1 go build -trimpath -ldflags="-s -w" -o /out/bots ./cmd/bots \
+RUN CGO_ENABLED=1 go build -trimpath -ldflags="-s -w" -o /out/voicett ./cmd/voicett \
  && CGO_ENABLED=1 go build -trimpath -ldflags="-s -w" -o /out/ojt-worker ./cmd/ojt-worker
 
 FROM debian:trixie-slim AS runtime
@@ -215,24 +215,24 @@ RUN sed -i -E 's/^Components: main([[:space:]]*)$/Components: main contrib\1/' /
     hts-voice-nitech-jp-atr503-m001 \
   && rm -rf /var/lib/apt/lists/* \
   && useradd -r -u 10001 -s /usr/sbin/nologin voicevox \
-  && mkdir -p /usr/share/licenses/bots /var/lib/voicevox/models \
-  && cp /usr/share/doc/open-jtalk/copyright /usr/share/licenses/bots/open-jtalk-copyright \
-  && cp /usr/share/doc/open-jtalk-mecab-naist-jdic/copyright /usr/share/licenses/bots/open-jtalk-mecab-naist-jdic-copyright \
-  && cp /usr/share/doc/hts-voice-nitech-jp-atr503-m001/copyright /usr/share/licenses/bots/hts-voice-nitech-jp-atr503-m001-copyright
+  && mkdir -p /usr/share/licenses/voicett /var/lib/voicevox/models \
+  && cp /usr/share/doc/open-jtalk/copyright /usr/share/licenses/voicett/open-jtalk-copyright \
+  && cp /usr/share/doc/open-jtalk-mecab-naist-jdic/copyright /usr/share/licenses/voicett/open-jtalk-mecab-naist-jdic-copyright \
+  && cp /usr/share/doc/hts-voice-nitech-jp-atr503-m001/copyright /usr/share/licenses/voicett/hts-voice-nitech-jp-atr503-m001-copyright
 
 COPY --from=voices-downloader /out/voices/mei/ /usr/share/hts-voice/mei/
 COPY --from=voices-downloader /out/voices/takumi/ /usr/share/hts-voice/takumi/
-COPY --from=voices-downloader /out/licenses/ /usr/share/licenses/bots/
+COPY --from=voices-downloader /out/licenses/ /usr/share/licenses/voicett/
 COPY --from=chibi-models-downloader /out/chibi/ /var/lib/chibi/
-COPY --from=chibi-models-downloader /out/licenses/chibi/ /usr/share/licenses/bots/chibi/
+COPY --from=chibi-models-downloader /out/licenses/chibi/ /usr/share/licenses/voicett/chibi/
 COPY --from=voicevox-dist /usr/local/bin/voicevox-go /usr/local/bin/voicevox-go
 COPY --from=voicevox-dist /usr/local/lib/libvoicevox_core.so /usr/local/lib/libvoicevox_core.so
 COPY --from=voicevox-dist /usr/local/lib/libvoicevox_onnxruntime.so* /usr/local/lib/
 COPY --from=voicevox-dist /var/lib/voicevox/models/0.vvm /var/lib/voicevox/models/0.vvm
-COPY --from=voicevox-dist /usr/share/licenses/voicevox-go/ /usr/share/licenses/bots/voicevox-go/
-COPY THIRD_PARTY_NOTICES.md /usr/share/licenses/bots/THIRD_PARTY_NOTICES.md
+COPY --from=voicevox-dist /usr/share/licenses/voicevox-go/ /usr/share/licenses/voicett/voicevox-go/
+COPY THIRD_PARTY_NOTICES.md /usr/share/licenses/voicett/THIRD_PARTY_NOTICES.md
 
-COPY --from=builder /out/bots /usr/local/bin/bots
+COPY --from=builder /out/voicett /usr/local/bin/voicett
 COPY --from=builder /out/ojt-worker /usr/local/bin/ojt-worker
 COPY --from=builder /usr/local/lib/libdave.so /usr/local/lib/libdave.so
 
@@ -240,4 +240,4 @@ RUN ldconfig
 
 EXPOSE 8080
 
-ENTRYPOINT ["/usr/local/bin/bots"]
+ENTRYPOINT ["/usr/local/bin/voicett"]

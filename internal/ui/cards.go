@@ -6,8 +6,8 @@ import (
 
 	"github.com/disgoorg/disgo/discord"
 	"github.com/disgoorg/snowflake/v2"
-	"github.com/liria24/bots/internal/platform/appemoji"
-	"github.com/liria24/bots/internal/speech"
+	"github.com/liria24/voicett/internal/appemoji"
+	"github.com/liria24/voicett/internal/speech"
 )
 
 // headerBlock builds a Section with a Small Thumbnail when avatarURL is non-empty,
@@ -91,8 +91,8 @@ func BuildHelpComponents(avatarURL string, isOwner bool) []discord.LayoutCompone
 	items := make([]discord.ContainerSubComponent, 0, 4)
 	items = append(items, headerBlock(
 		avatarURL,
-		discord.NewTextDisplay("## 🗣️ TTS 読み上げ Bot ヘルプ"),
-		discord.NewTextDisplay("Open JTalk・Chibi-TTS・VOICEVOX の 3 つのエンジンに対応した、Discord ボイスチャンネル読み上げ Bot です。"),
+		discord.NewTextDisplay("## 🗣️ VoiceTT ヘルプ"),
+		discord.NewTextDisplay("VOICEVOX・Chibi-TTS・Open JTalk の 3 つのエンジンに対応した、Discord ボイスチャンネル読み上げ Bot です。"),
 	)...)
 	items = append(items,
 		discord.NewSmallSeparator(),
@@ -246,7 +246,7 @@ func BuildVoiceCard(
 	}
 	items = append(items, discord.NewActionRow(
 		discord.NewPrimaryButton("詳細設定を編集", CustomIDVoiceEdit).WithEmoji(discord.NewComponentEmoji("🎛️")),
-		discord.NewSecondaryButton("ランダムに引き直す", CustomIDVoiceReroll).WithEmoji(emojis.ComponentEmoji(appemoji.EmojiTTSDice, "🎲")),
+		discord.NewSecondaryButton("ランダムに引き直す", CustomIDVoiceReroll).WithEmoji(emojis.ComponentEmoji(appemoji.EmojiDice, "🎲")),
 		discord.NewOverflowMenu(
 			discord.NewOverflowMenuGroup(
 				discord.NewDefaultMenuActionItem(toggleLabel, CustomIDVoiceToggleProvider).
@@ -396,7 +396,7 @@ func BuildSettingsCard(
 		voiceLabel,
 		cfg.SpeedScale,
 		cfg.VolumePercent,
-		FormatBoolOnOff(cfg.AutoAssignOpenJTalk),
+		FormatBoolOnOff(cfg.AutoAssignVoice),
 		FormatBoolOnOff(cfg.AutoReadTextInVoice),
 		FormatBoolOnOff(cfg.ReadVCMembersOnly),
 		FormatMemberDictLabel(cfg.AllowMemberDict),
@@ -405,7 +405,7 @@ func BuildSettingsCard(
 	items := make([]discord.ContainerSubComponent, 0, 8)
 	items = append(items, headerBlock(
 		avatarURL,
-		discord.NewTextDisplay("### ⚙️ サーバー既定の TTS 設定"),
+		discord.NewTextDisplay("### ⚙️ サーバー既定の読み上げ設定"),
 		discord.NewTextDisplay(summary.String()),
 	)...)
 	items = append(items, discord.NewSmallSeparator())
@@ -535,7 +535,7 @@ func BuildTelemetryCardComponents(snap speech.TelemetryResponse, window string, 
 	items := make([]discord.ContainerSubComponent, 0, 8)
 	items = append(items, headerBlock(
 		avatarURL,
-		discord.NewTextDisplay("### 📊 TTS テレメトリ"),
+		discord.NewTextDisplay("### 📊 VoiceTT テレメトリ"),
 		discord.NewTextDisplay(headerSummary),
 	)...)
 	items = append(items,

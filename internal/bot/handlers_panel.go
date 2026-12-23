@@ -1,4 +1,4 @@
-package tts
+package bot
 
 import (
 	"context"
@@ -8,12 +8,12 @@ import (
 	"github.com/disgoorg/disgo/bot"
 	"github.com/disgoorg/disgo/discord"
 	"github.com/disgoorg/disgo/events"
-	ttsui "github.com/liria24/bots/internal/bots/tts/ui"
-	"github.com/liria24/bots/internal/platform/discordx"
-	"github.com/liria24/bots/internal/platform/guildguard"
-	"github.com/liria24/bots/internal/platform/guildprofile"
-	"github.com/liria24/bots/internal/platform/store"
-	"github.com/liria24/bots/internal/speech"
+	"github.com/liria24/voicett/internal/discordx"
+	"github.com/liria24/voicett/internal/guildguard"
+	"github.com/liria24/voicett/internal/guildprofile"
+	"github.com/liria24/voicett/internal/speech"
+	"github.com/liria24/voicett/internal/store"
+	ttsui "github.com/liria24/voicett/internal/ui"
 )
 
 func botAvatarURL(client *bot.Client) string {
@@ -50,9 +50,9 @@ func (b *Bot) newComponentRouter() *discordx.ComponentRouter {
 	r.HandleComponent(ttsui.CustomIDSettingsSelectProvider, b.handleSettingsSelectProvider)
 	r.HandleComponent(ttsui.CustomIDSettingsSelectVoice, b.handleSettingsSelectVoice)
 	r.HandleComponent(ttsui.CustomIDSettingsSelectSpeaker, b.handleSettingsSelectVoice)
-	r.HandleComponentModal(guildprofile.CustomIDEdit(ttsProfilePrefix), b.handleProfileComponent)
-	r.HandleComponent(guildprofile.CustomIDAutoBio(ttsProfilePrefix), b.handleProfileComponent)
-	r.HandleComponent(guildprofile.CustomIDReset(ttsProfilePrefix), b.handleProfileComponent)
+	r.HandleComponentModal(guildprofile.CustomIDEdit(voicettProfilePrefix), b.handleProfileComponent)
+	r.HandleComponent(guildprofile.CustomIDAutoBio(voicettProfilePrefix), b.handleProfileComponent)
+	r.HandleComponent(guildprofile.CustomIDReset(voicettProfilePrefix), b.handleProfileComponent)
 
 	// Dictionary list card (modal-opening prefix routes marked OpensModal: true)
 	r.HandleComponentPrefixModal(ttsui.CustomIDDictAddPrefix, b.handleDictAddOpen)
@@ -69,7 +69,7 @@ func (b *Bot) newComponentRouter() *discordx.ComponentRouter {
 	// Modal submissions
 	r.HandleModal(ttsui.CustomIDModalVoiceEdit, b.handleVoiceEditModalSubmit)
 	r.HandleModal(ttsui.CustomIDModalSettingsEdit, b.handleSettingsEditModalSubmit)
-	r.HandleModal(guildprofile.CustomIDModal(ttsProfilePrefix), b.handleProfileModalSubmit)
+	r.HandleModal(guildprofile.CustomIDModal(voicettProfilePrefix), b.handleProfileModalSubmit)
 	r.HandleModalPrefix(ttsui.CustomIDModalDictAddPrefix, b.handleDictAddModalSubmit)
 	r.HandleModalPrefix(ttsui.CustomIDModalDictRemovePrefix, b.handleDictRemoveModalSubmit)
 
@@ -156,7 +156,7 @@ func (b *Bot) handleJoinLeave(e *events.ComponentInteractionCreate) {
 	}
 	_ = b.pipeline.Leave(ctx, guildID)
 	if b.store != nil {
-		_ = b.store.DeleteTTSActiveSession(ctx, guildStr)
+		_ = b.store.DeleteActiveSession(ctx, guildStr)
 	}
 	_ = e.UpdateMessage(discord.NewMessageUpdateV2(ttsui.BuildDisconnectedPanelComponents(botAvatarURL(e.Client()))...))
 }
@@ -186,7 +186,7 @@ func (b *Bot) handleJoinOpenDict(e *events.ComponentInteractionCreate) {
 		b.replyComponentEphemeral(e, errMsgGenericLoad)
 		return
 	}
-	entries, err := b.store.ListTTSDictEntries(ctx, guildStr)
+	entries, err := b.store.ListDictEntries(ctx, guildStr)
 	if err != nil {
 		b.logger.Error("failed to list dict entries from panel", slog.String("guild_id", guildStr), slog.Any("err", err))
 		b.replyComponentEphemeral(e, errMsgGenericList)
@@ -200,7 +200,7 @@ func (b *Bot) handleJoinOpenSettings(e *events.ComponentInteractionCreate) {
 	defer cancel()
 	guildStr := e.GuildID().String()
 	canManage := hasManageGuild(e.Member())
-	cfg, err := b.store.GetTTSGuildSettings(ctx, guildStr)
+	cfg, err := b.store.GetGuildSettings(ctx, guildStr)
 	if err != nil {
 		b.logger.Error("failed to load guild settings from panel", slog.String("guild_id", guildStr), slog.Any("err", err))
 		b.replyComponentEphemeral(e, errMsgGenericLoad)
@@ -241,7 +241,7 @@ func (b *Bot) buildVoiceSelectOptions(provider, currentVoiceID string, currentSt
 	return ttsui.BuildVoiceSelectOptions(provider, currentVoiceID)
 }
 
-func (b *Bot) buildVoiceCardForRequest(req speech.SynthesisRequest, guildCfg store.TTSGuildSettings, source, userAvatar, notice string) []discord.LayoutComponent {
+func (b *Bot) buildVoiceCardForRequest(req speech.SynthesisRequest, guildCfg store.GuildSettings, source, userAvatar, notice string) []discord.LayoutComponent {
 	label := b.formatVoiceLabel(req.Provider, req.VoiceID, req.StyleID)
 	cfgView := toGuildSettingsView(guildCfg)
 	if req.Provider == speech.ProviderVoicevox {
@@ -253,7 +253,7 @@ func (b *Bot) buildVoiceCardForRequest(req speech.SynthesisRequest, guildCfg sto
 	return ttsui.BuildVoiceCard(req, cfgView, source, label, userAvatar, notice, opts, nil, 0, b.emojis)
 }
 
-func (b *Bot) buildSettingsCardForConfig(cfg store.TTSGuildSettings, avatarURL string, canManage bool, notice string) []discord.LayoutComponent {
+func (b *Bot) buildSettingsCardForConfig(cfg store.GuildSettings, avatarURL string, canManage bool, notice string) []discord.LayoutComponent {
 	label := b.formatVoiceLabel(cfg.DefaultProvider, cfg.DefaultVoiceID, cfg.StyleID)
 	cfgView := toGuildSettingsView(cfg)
 	if cfg.DefaultProvider == speech.ProviderVoicevox {

@@ -78,8 +78,8 @@ func execBatchIN(
 	return nil
 }
 
-func scanTTSUserPref(scanner interface{ Scan(dest ...any) error }) (TTSUserPref, error) {
-	var pref TTSUserPref
+func scanUserPref(scanner interface{ Scan(dest ...any) error }) (UserPref, error) {
+	var pref UserPref
 	var alpha sql.NullFloat64
 	var isAuto int
 	var updatedAt int64
@@ -87,7 +87,7 @@ func scanTTSUserPref(scanner interface{ Scan(dest ...any) error }) (TTSUserPref,
 		&pref.GuildID, &pref.UserID, &pref.Provider, &pref.VoiceID, &pref.StyleID,
 		&pref.SpeedScale, &pref.PitchScale, &alpha, &isAuto, &updatedAt,
 	); err != nil {
-		return TTSUserPref{}, err
+		return UserPref{}, err
 	}
 	if alpha.Valid {
 		v := alpha.Float64
@@ -98,15 +98,15 @@ func scanTTSUserPref(scanner interface{ Scan(dest ...any) error }) (TTSUserPref,
 	return pref, nil
 }
 
-func scanTTSUserPrefRow(rows *sql.Rows) (TTSUserPref, error) {
-	pref, err := scanTTSUserPref(rows)
+func scanUserPrefRow(rows *sql.Rows) (UserPref, error) {
+	pref, err := scanUserPref(rows)
 	if err != nil {
-		return TTSUserPref{}, fmt.Errorf("scan guild user pref: %w", err)
+		return UserPref{}, fmt.Errorf("scan guild user pref: %w", err)
 	}
 	return pref, nil
 }
 
-func userPrefWriteArgs(pref TTSUserPref, now time.Time) []any {
+func userPrefWriteArgs(pref UserPref, now time.Time) []any {
 	var alpha sql.NullFloat64
 	if pref.AlphaScale != nil {
 		alpha = sql.NullFloat64{Float64: *pref.AlphaScale, Valid: true}

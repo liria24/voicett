@@ -1,4 +1,4 @@
-package tts
+package bot
 
 import (
 	"context"
@@ -19,10 +19,10 @@ import (
 	"github.com/disgoorg/disgo/discord"
 	"github.com/disgoorg/disgo/voice"
 	"github.com/disgoorg/snowflake/v2"
-	ttsui "github.com/liria24/bots/internal/bots/tts/ui"
-	"github.com/liria24/bots/internal/platform/authz"
-	"github.com/liria24/bots/internal/platform/store"
-	"github.com/liria24/bots/internal/speech"
+	"github.com/liria24/voicett/internal/authz"
+	"github.com/liria24/voicett/internal/speech"
+	"github.com/liria24/voicett/internal/store"
+	ttsui "github.com/liria24/voicett/internal/ui"
 )
 
 type fakeVoiceConn struct {
@@ -58,7 +58,7 @@ func TestTTSCommandsStructureAndLicenseAttribution(t *testing.T) {
 	subCmds := make(map[string]map[string]bool)
 	for _, cmd := range cmds {
 		sc := cmd.(discord.SlashCommandCreate)
-		if sc.Name == "tts" || sc.Name == "speed" || sc.Name == "volume" {
+		if sc.Name == "voicett" || sc.Name == "tts" || sc.Name == "speed" || sc.Name == "volume" {
 			t.Fatalf("forbidden/removed top-level command /%s must not exist", sc.Name)
 		}
 		if _, ok := expectedNames[sc.Name]; !ok {
@@ -240,7 +240,7 @@ func inspectComponents(t *testing.T, comps any) (total int, maxOverflowItems int
 }
 
 func TestComponentsV2CardsAndModalsConstraints(t *testing.T) {
-	cfg := store.TTSGuildSettings{
+	cfg := store.GuildSettings{
 		GuildID:             "100",
 		DefaultProvider:     speech.ProviderOpenJTalk,
 		DefaultVoiceID:      speech.DefaultOpenJTalkVoiceID,
@@ -248,7 +248,7 @@ func TestComponentsV2CardsAndModalsConstraints(t *testing.T) {
 		SpeedScale:          1.0,
 		VolumePercent:       100,
 		MaxChars:            90,
-		AutoAssignOpenJTalk: true,
+		AutoAssignVoice:     true,
 		AutoReadTextInVoice: true,
 	}
 	avatar := "https://cdn.discordapp.com/embed/avatars/0.png"
@@ -261,9 +261,9 @@ func TestComponentsV2CardsAndModalsConstraints(t *testing.T) {
 		discord.NewStringSelectMenuOption("メイ（ノーマル）", "mei_normal").WithDefault(true),
 	}
 
-	var manyEntries []store.TTSDictEntry
+	var manyEntries []store.DictEntry
 	for i := 1; i <= 25; i++ {
-		manyEntries = append(manyEntries, store.TTSDictEntry{
+		manyEntries = append(manyEntries, store.DictEntry{
 			EntryID:     int64(i),
 			Pattern:     fmt.Sprintf("word%d", i),
 			Replacement: fmt.Sprintf("よみ%d", i),
@@ -449,7 +449,7 @@ func TestMenuActionItemInteractionUnmarshal(t *testing.T) {
 		"data": {
 			"component_type": 26,
 			"id": 7,
-			"custom_id": "tts:join:open_voice"
+			"custom_id": "voicett:join:open_voice"
 		}
 	}`
 	inter, err := discord.UnmarshalInteraction([]byte(payload))
@@ -464,7 +464,7 @@ func TestMenuActionItemInteractionUnmarshal(t *testing.T) {
 	if !ok {
 		t.Fatalf("expected MenuActionItemInteractionData, got %T", ci.Data)
 	}
-	if mi.CustomID() != "tts:join:open_voice" {
+	if mi.CustomID() != "voicett:join:open_voice" {
 		t.Fatalf("unexpected custom_id: %q", mi.CustomID())
 	}
 }
@@ -508,13 +508,13 @@ func TestParseVoiceSelectionAndValidationAndAutocomplete(t *testing.T) {
 	}
 
 	// L-1: Autocomplete uses user/guild effective provider when provider option is omitted.
-	_ = st.UpsertTTSGuildSettings(ctx, store.TTSGuildSettings{
+	_ = st.UpsertGuildSettings(ctx, store.GuildSettings{
 		GuildID: "g1", DefaultProvider: speech.ProviderVoicevox, StyleID: 3, SpeedScale: 1.0, VolumePercent: 100, MaxChars: 90,
 	})
 	if got := b.resolveAutocompleteProvider(ctx, "g1", "u1", "settings", ""); got != speech.ProviderVoicevox {
 		t.Fatalf("L-1: expected settings autocomplete provider voicevox, got %s", got)
 	}
-	_ = st.UpsertTTSUserPref(ctx, store.TTSUserPref{
+	_ = st.UpsertUserPref(ctx, store.UserPref{
 		GuildID: "", UserID: "u1", Provider: speech.ProviderOpenJTalk, VoiceID: "mei_happy", SpeedScale: 1.0,
 	})
 	if got := b.resolveAutocompleteProvider(ctx, "g1", "u1", "voice", ""); got != speech.ProviderOpenJTalk {
@@ -578,11 +578,11 @@ func TestVoiceResolutionPriorityAndPrewarmRollbackAndDBErrorGuard(t *testing.T) 
 	userOJT := snowflake.ID(1)
 	userVV := snowflake.ID(2)
 
-	_ = st.UpsertTTSGuildSettings(ctx, store.TTSGuildSettings{
+	_ = st.UpsertGuildSettings(ctx, store.GuildSettings{
 		GuildID: guildID.String(), DefaultProvider: speech.ProviderOpenJTalk, DefaultVoiceID: "mei_normal",
-		AutoAssignOpenJTalk: true, StyleID: 3, SpeedScale: 1.0, VolumePercent: 100, MaxChars: 90, AutoReadTextInVoice: false,
+		AutoAssignVoice: true, StyleID: 3, SpeedScale: 1.0, VolumePercent: 100, MaxChars: 90, AutoReadTextInVoice: false,
 	})
-	_ = st.UpsertTTSUserPref(ctx, store.TTSUserPref{
+	_ = st.UpsertUserPref(ctx, store.UserPref{
 		GuildID: guildID.String(), UserID: userVV.String(), Provider: speech.ProviderVoicevox, StyleID: 14, SpeedScale: 1.2,
 	})
 
@@ -630,11 +630,11 @@ func TestTTSSettingsCacheWarmAndInvalidation(t *testing.T) {
 	guildID := snowflake.ID(600)
 	userID := snowflake.ID(603)
 
-	_ = st.UpsertTTSGuildSettings(ctx, store.TTSGuildSettings{
+	_ = st.UpsertGuildSettings(ctx, store.GuildSettings{
 		GuildID: guildID.String(), DefaultProvider: speech.ProviderOpenJTalk, DefaultVoiceID: "mei_normal",
 		SpeedScale: 1.0, VolumePercent: 100, MaxChars: 90, AutoReadTextInVoice: true,
 	})
-	_ = st.UpsertTTSUserPref(ctx, store.TTSUserPref{
+	_ = st.UpsertUserPref(ctx, store.UserPref{
 		GuildID: guildID.String(), UserID: userID.String(), Provider: speech.ProviderVoicevox, StyleID: 21, SpeedScale: 1.1,
 	})
 
@@ -654,7 +654,7 @@ func TestTTSSettingsCacheWarmAndInvalidation(t *testing.T) {
 	}
 
 	// Close DB reader: warm cache must still serve with 0 DB queries!
-	_ = st.BotsReader().Close()
+	_ = st.MainReader().Close()
 	reqWarm, _, srcWarm, err := b.resolveUserSynthesisRequest(ctx, guildID.String(), userID.String())
 	if err != nil || srcWarm != "guild_override" || reqWarm.StyleID != 21 {
 		t.Fatalf("expected warm cache hit with closed reader, got req=%+v src=%s err=%v", reqWarm, srcWarm, err)
@@ -703,7 +703,7 @@ func TestShutdownSavesSessionsAndAutoReconnectRules(t *testing.T) {
 	if err := b.Shutdown(ctx); err != nil {
 		t.Fatalf("Shutdown: %v", err)
 	}
-	saved, err := st.ListTTSActiveSessions(ctx)
+	saved, err := st.ListActiveSessions(ctx)
 	if err != nil || len(saved) != 1 || saved[0].GuildID != "100" || saved[0].VoiceChannelID != "200" {
 		t.Fatalf("expected active session persisted across Shutdown, got %+v err=%v", saved, err)
 	}
@@ -717,12 +717,12 @@ func TestShutdownSavesSessionsAndAutoReconnectRules(t *testing.T) {
 	if err != nil || joined {
 		t.Fatalf("expected empty VC skipped, got joined=%v err=%v", joined, err)
 	}
-	if rem, _ := st.ListTTSActiveSessions(ctx); len(rem) != 0 {
+	if rem, _ := st.ListActiveSessions(ctx); len(rem) != 0 {
 		t.Fatalf("expected saved session atomically consumed, got %+v", rem)
 	}
 
 	// Stale (>120s) session is skipped.
-	_ = st.SaveTTSActiveSessions(ctx, []store.TTSActiveSession{
+	_ = st.SaveActiveSessions(ctx, []store.ActiveSession{
 		{GuildID: "100", VoiceChannelID: "200", TextChannelID: "300", SavedAt: now},
 	})
 	b2.nowFn = func() time.Time { return now.Add(121 * time.Second) }
@@ -734,7 +734,7 @@ func TestShutdownSavesSessionsAndAutoReconnectRules(t *testing.T) {
 	}
 
 	// Fresh session with non-bot member reconnects once and does not overwrite manual /join.
-	_ = st.SaveTTSActiveSessions(ctx, []store.TTSActiveSession{
+	_ = st.SaveActiveSessions(ctx, []store.ActiveSession{
 		{GuildID: "100", VoiceChannelID: "200", TextChannelID: "300", SavedAt: now},
 		{GuildID: "101", VoiceChannelID: "201", TextChannelID: "301", SavedAt: now},
 	})
@@ -759,11 +759,11 @@ func TestShutdownSavesSessionsAndAutoReconnectRules(t *testing.T) {
 		t.Fatalf("expected fresh session auto-reconnected, got joined=%v err=%v", joined, err)
 	}
 	// Explicit Leave deletes any saved session row.
-	_ = st.SaveTTSActiveSessions(ctx, []store.TTSActiveSession{
+	_ = st.SaveActiveSessions(ctx, []store.ActiveSession{
 		{GuildID: "100", VoiceChannelID: "200", TextChannelID: "300", SavedAt: now},
 	})
 	b2.pipeline.Leave(ctx, 100)
-	if rem, _ := st.ListTTSActiveSessions(ctx); len(rem) != 0 {
+	if rem, _ := st.ListActiveSessions(ctx); len(rem) != 0 {
 		t.Fatalf("expected Leave to delete saved active session, got %+v", rem)
 	}
 	_ = b2.Shutdown(ctx)
@@ -790,7 +790,7 @@ func TestEmbeddedStartupCatalogSyncRunsOnlyWhenChanged(t *testing.T) {
 	if err != nil {
 		t.Fatalf("BinaryFingerprint: %v", err)
 	}
-	meta := store.TTSCatalogMeta{
+	meta := store.CatalogMeta{
 		VVMTier:        "commercial",
 		BinFingerprint: fp,
 		SyncedAt:       time.Now().UTC(),
@@ -808,8 +808,8 @@ func TestEmbeddedStartupCatalogSyncRunsOnlyWhenChanged(t *testing.T) {
 
 	// Changing vvm_tier must trigger DumpSpeakers execution (which fails here because os.Args[0] is not voicevox-go).
 	meta.VVMTier = "full"
-	if err := st.UpsertTTSCatalogMeta(ctx, meta); err != nil {
-		t.Fatalf("UpsertTTSCatalogMeta: %v", err)
+	if err := st.UpsertCatalogMeta(ctx, meta); err != nil {
+		t.Fatalf("UpsertCatalogMeta: %v", err)
 	}
 	if err := b.SyncEmbeddedCatalogOnStartup(ctx); err == nil {
 		t.Fatal("expected SyncEmbeddedCatalogOnStartup to invoke --dump-speakers when vvm_tier changed")
@@ -867,11 +867,11 @@ func TestDelayedPrewarmSkippedWhenDisconnectedAndRollsBackLease(t *testing.T) {
 	tcID := snowflake.ID(300)
 	userVV := snowflake.ID(2)
 
-	_ = st.UpsertTTSGuildSettings(ctx, store.TTSGuildSettings{
+	_ = st.UpsertGuildSettings(ctx, store.GuildSettings{
 		GuildID: guildID.String(), DefaultProvider: speech.ProviderOpenJTalk, DefaultVoiceID: "mei_normal",
 		StyleID: 3, SpeedScale: 1.0, VolumePercent: 100, MaxChars: 90, AutoReadTextInVoice: false,
 	})
-	_ = st.UpsertTTSUserPref(ctx, store.TTSUserPref{
+	_ = st.UpsertUserPref(ctx, store.UserPref{
 		GuildID: guildID.String(), UserID: userVV.String(), Provider: speech.ProviderVoicevox, StyleID: 14, SpeedScale: 1.0,
 	})
 
@@ -1192,18 +1192,18 @@ func TestChibiTTSValidationSelectionAndResolution(t *testing.T) {
 		t.Fatalf("expected unknown Chibi voice to fall back to default mio label, got %q", got)
 	}
 
-	guildCfg := store.TTSGuildSettings{
-		GuildID:             "g-chibi",
-		DefaultProvider:     speech.ProviderChibi,
-		DefaultVoiceID:      "mei_normal",
-		StyleID:             speech.DefaultStyleID,
-		SpeedScale:          1.1,
-		VolumePercent:       100,
-		MaxChars:            90,
-		AutoAssignOpenJTalk: true,
+	guildCfg := store.GuildSettings{
+		GuildID:         "g-chibi",
+		DefaultProvider: speech.ProviderChibi,
+		DefaultVoiceID:  "mei_normal",
+		StyleID:         speech.DefaultStyleID,
+		SpeedScale:      1.1,
+		VolumePercent:   100,
+		MaxChars:        90,
+		AutoAssignVoice: true,
 	}
-	if err := st.UpsertTTSGuildSettings(ctx, guildCfg); err != nil {
-		t.Fatalf("UpsertTTSGuildSettings: %v", err)
+	if err := st.UpsertGuildSettings(ctx, guildCfg); err != nil {
+		t.Fatalf("UpsertGuildSettings: %v", err)
 	}
 	if got := b.resolveAutocompleteProvider(ctx, "g-chibi", "u1", "settings", ""); got != speech.ProviderChibi {
 		t.Fatalf("expected guild settings autocomplete provider chibi, got %s", got)
@@ -1216,10 +1216,10 @@ func TestChibiTTSValidationSelectionAndResolution(t *testing.T) {
 		t.Fatalf("unexpected chibi guild default resolution: req=%+v src=%q", req, src)
 	}
 
-	if err := st.UpsertTTSUserPref(ctx, store.TTSUserPref{
+	if err := st.UpsertUserPref(ctx, store.UserPref{
 		GuildID: "", UserID: "u-chibi", Provider: speech.ProviderChibi, VoiceID: "yamato", SpeedScale: 1.0,
 	}); err != nil {
-		t.Fatalf("UpsertTTSUserPref: %v", err)
+		t.Fatalf("UpsertUserPref: %v", err)
 	}
 	if got := b.resolveAutocompleteProvider(ctx, "g-other", "u-chibi", "voice", ""); got != speech.ProviderChibi {
 		t.Fatalf("expected user pref autocomplete provider chibi, got %s", got)
@@ -1268,7 +1268,7 @@ func TestChibiTTSComponentsV2AndModals(t *testing.T) {
 		}
 	}
 
-	cfg := store.TTSGuildSettings{
+	cfg := store.GuildSettings{
 		GuildID:         "100",
 		DefaultProvider: speech.ProviderChibi,
 		DefaultVoiceID:  "yamato",
@@ -1421,13 +1421,13 @@ func TestChibiTTSPrewarmSkipsVoicevox(t *testing.T) {
 	tcID := snowflake.ID(702)
 	userChibi := snowflake.ID(703)
 
-	if err := st.UpsertTTSGuildSettings(ctx, store.TTSGuildSettings{
+	if err := st.UpsertGuildSettings(ctx, store.GuildSettings{
 		GuildID: guildID.String(), DefaultProvider: speech.ProviderOpenJTalk, DefaultVoiceID: speech.DefaultOpenJTalkVoiceID,
 		StyleID: speech.DefaultStyleID, SpeedScale: 1.0, VolumePercent: 100, MaxChars: 90,
 	}); err != nil {
 		t.Fatal(err)
 	}
-	if err := st.UpsertTTSUserPref(ctx, store.TTSUserPref{
+	if err := st.UpsertUserPref(ctx, store.UserPref{
 		GuildID: guildID.String(), UserID: userChibi.String(), Provider: speech.ProviderChibi, VoiceID: "mio", SpeedScale: 1.0,
 	}); err != nil {
 		t.Fatal(err)
@@ -1606,20 +1606,20 @@ func TestTTSSettingsCacheKeyScopedInvalidationAndLRU(t *testing.T) {
 	cache := newTTSSettingsCacheWithLimits(2, 2)
 
 	// 1. Seed guilds A and B; invalidating A leaves B cached.
-	defA, err := st.GetTTSGuildSettings(ctx, "guild-a")
+	defA, err := st.GetGuildSettings(ctx, "guild-a")
 	if err != nil {
 		t.Fatal(err)
 	}
 	defA.MaxChars = 60
-	if err := st.UpsertTTSGuildSettings(ctx, defA); err != nil {
+	if err := st.UpsertGuildSettings(ctx, defA); err != nil {
 		t.Fatal(err)
 	}
-	defB, err := st.GetTTSGuildSettings(ctx, "guild-b")
+	defB, err := st.GetGuildSettings(ctx, "guild-b")
 	if err != nil {
 		t.Fatal(err)
 	}
 	defB.MaxChars = 70
-	if err := st.UpsertTTSGuildSettings(ctx, defB); err != nil {
+	if err := st.UpsertGuildSettings(ctx, defB); err != nil {
 		t.Fatal(err)
 	}
 
@@ -1634,9 +1634,9 @@ func TestTTSSettingsCacheKeyScopedInvalidationAndLRU(t *testing.T) {
 
 	// Update A and B in DB, invalidate ONLY A -> A refreshes, B stays cached at 70.
 	defA.MaxChars = 80
-	_ = st.UpsertTTSGuildSettings(ctx, defA)
+	_ = st.UpsertGuildSettings(ctx, defA)
 	defB.MaxChars = 90
-	_ = st.UpsertTTSGuildSettings(ctx, defB)
+	_ = st.UpsertGuildSettings(ctx, defB)
 	cache.InvalidateGuild("guild-a")
 
 	gotA2, _ := cache.GetGuildSettings(ctx, st, "guild-a")
@@ -1667,8 +1667,8 @@ func TestTTSSettingsCacheKeyScopedInvalidationAndLRU(t *testing.T) {
 	}
 
 	// 3. Key-scoped and global user pref invalidation.
-	_ = st.UpsertTTSUserPref(ctx, store.TTSUserPref{GuildID: "g1", UserID: "u1", Provider: speech.ProviderOpenJTalk, VoiceID: "mei_normal", SpeedScale: 1.0})
-	_ = st.UpsertTTSUserPref(ctx, store.TTSUserPref{GuildID: "g2", UserID: "u2", Provider: speech.ProviderOpenJTalk, VoiceID: "takumi_normal", SpeedScale: 1.0})
+	_ = st.UpsertUserPref(ctx, store.UserPref{GuildID: "g1", UserID: "u1", Provider: speech.ProviderOpenJTalk, VoiceID: "mei_normal", SpeedScale: 1.0})
+	_ = st.UpsertUserPref(ctx, store.UserPref{GuildID: "g2", UserID: "u2", Provider: speech.ProviderOpenJTalk, VoiceID: "takumi_normal", SpeedScale: 1.0})
 
 	p1, err := cache.ResolveUserPref(ctx, st, "g1", "u1")
 	if err != nil || p1 == nil || p1.VoiceID != "mei_normal" {
@@ -1679,8 +1679,8 @@ func TestTTSSettingsCacheKeyScopedInvalidationAndLRU(t *testing.T) {
 		t.Fatalf("u2 initial got %+v err=%v", p2, err)
 	}
 
-	_ = st.UpsertTTSUserPref(ctx, store.TTSUserPref{GuildID: "g1", UserID: "u1", Provider: speech.ProviderOpenJTalk, VoiceID: "mei_happy", SpeedScale: 1.0})
-	_ = st.UpsertTTSUserPref(ctx, store.TTSUserPref{GuildID: "g2", UserID: "u2", Provider: speech.ProviderOpenJTalk, VoiceID: "takumi_happy", SpeedScale: 1.0})
+	_ = st.UpsertUserPref(ctx, store.UserPref{GuildID: "g1", UserID: "u1", Provider: speech.ProviderOpenJTalk, VoiceID: "mei_happy", SpeedScale: 1.0})
+	_ = st.UpsertUserPref(ctx, store.UserPref{GuildID: "g2", UserID: "u2", Provider: speech.ProviderOpenJTalk, VoiceID: "takumi_happy", SpeedScale: 1.0})
 	cache.InvalidateUser("g1", "u1")
 
 	p1After, _ := cache.ResolveUserPref(ctx, st, "g1", "u1")
@@ -1850,7 +1850,7 @@ func TestCrossEngineVoiceSearchAndPatch(t *testing.T) {
 
 	// Patch preserves speed & converts pitch across engines.
 	alpha := 0.52
-	if err := st.UpsertTTSUserPref(ctx, store.TTSUserPref{
+	if err := st.UpsertUserPref(ctx, store.UserPref{
 		GuildID: "", UserID: "u-patch", Provider: speech.ProviderOpenJTalk,
 		VoiceID: "mei_normal", SpeedScale: 1.35, PitchScale: 6.0, AlphaScale: &alpha,
 	}); err != nil {
@@ -1895,7 +1895,7 @@ func TestDictMemberPermissionsAndAutocomplete(t *testing.T) {
 	if err != nil {
 		t.Fatalf("save regex dict entry: %v", err)
 	}
-	entries, err := st.ListTTSDictEntries(ctx, "g-dict")
+	entries, err := st.ListDictEntries(ctx, "g-dict")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1949,7 +1949,7 @@ func TestMessageIgnorePrefixAndVCMembersOnly(t *testing.T) {
 	b.Pipeline().SetVoiceManager(fakeVoiceMgr{}, snowflake.ID(999))
 	defer func() { _ = b.Shutdown(ctx) }()
 
-	if err := st.UpsertTTSGuildSettings(ctx, store.TTSGuildSettings{
+	if err := st.UpsertGuildSettings(ctx, store.GuildSettings{
 		GuildID: guildID.String(), DefaultProvider: speech.ProviderOpenJTalk, DefaultVoiceID: speech.DefaultOpenJTalkVoiceID,
 		SpeedScale: 1.0, VolumePercent: 100, MaxChars: 90, AutoReadTextInVoice: true, ReadVCMembersOnly: true, AllowMemberDict: true,
 	}); err != nil {
@@ -1984,7 +1984,7 @@ func TestTelemetryOwnerAuthzAndSleepSafeSampling(t *testing.T) {
 	}
 	defer st.Close(ctx)
 
-	az := authz.NewAuthorizer(st, []snowflake.ID{100}, nil)
+	az := authz.NewAuthorizer([]snowflake.ID{100})
 	az.SyncApplication(&discord.Application{
 		Owner: &discord.User{ID: 101},
 	})
@@ -2030,11 +2030,11 @@ func TestLazyRandomVoiceAssignmentImmutabilityOverrideAndReroll(t *testing.T) {
 	defer func() { _ = b.Shutdown(ctx) }()
 
 	guildID := "g-rand"
-	if err := st.UpsertTTSGuildSettings(ctx, store.TTSGuildSettings{
+	if err := st.UpsertGuildSettings(ctx, store.GuildSettings{
 		GuildID:             guildID,
 		DefaultProvider:     speech.ProviderOpenJTalk,
 		DefaultVoiceID:      speech.DefaultOpenJTalkVoiceID,
-		AutoAssignOpenJTalk: true,
+		AutoAssignVoice:     true,
 		StyleID:             speech.DefaultStyleID,
 		SpeedScale:          1.0,
 		VolumePercent:       100,
@@ -2049,7 +2049,7 @@ func TestLazyRandomVoiceAssignmentImmutabilityOverrideAndReroll(t *testing.T) {
 	if err != nil || srcPending != "guild_auto_pending" {
 		t.Fatalf("expected guild_auto_pending before first speech, got %q err=%v", srcPending, err)
 	}
-	if saved, _ := st.GetTTSUserPref(ctx, guildID, "u1"); saved != nil {
+	if saved, _ := st.GetUserPref(ctx, guildID, "u1"); saved != nil {
 		t.Fatalf("expected no DB row persisted on read-only lookup, got %+v", saved)
 	}
 
@@ -2089,15 +2089,15 @@ func TestLazyRandomVoiceAssignmentImmutabilityOverrideAndReroll(t *testing.T) {
 	if err != nil || srcManual != "global_pref" {
 		t.Fatalf("manual patch failed: src=%q err=%v", srcManual, err)
 	}
-	u2Pref, _ := st.GetTTSUserPref(ctx, "", "u2")
+	u2Pref, _ := st.GetUserPref(ctx, "", "u2")
 	if u2Pref == nil || u2Pref.IsAuto {
 		t.Fatalf("expected manual override IsAuto=false, got %+v", u2Pref)
 	}
 
 	// Turning auto_assign OFF reverts u1 (IsAuto=true) to guild default, while keeping u2's manual override.
-	cfg, _ := st.GetTTSGuildSettings(ctx, guildID)
-	cfg.AutoAssignOpenJTalk = false
-	_ = st.UpsertTTSGuildSettings(ctx, cfg)
+	cfg, _ := st.GetGuildSettings(ctx, guildID)
+	cfg.AutoAssignVoice = false
+	_ = st.UpsertGuildSettings(ctx, cfg)
 	b.invalidateGuildSettings(guildID)
 
 	u1Off, _, srcU1Off, err := b.resolveUserSynthesisRequest(ctx, guildID, "u1")
@@ -2114,7 +2114,7 @@ func TestLazyRandomVoiceAssignmentImmutabilityOverrideAndReroll(t *testing.T) {
 	if err != nil || srcU2Reroll != "guild_override" || u2Reroll.Provider != speech.ProviderOpenJTalk {
 		t.Fatalf("expected guild_override on reroll with manual global pref, got req=%+v src=%q err=%v", u2Reroll, srcU2Reroll, err)
 	}
-	u2GlobalStill, _ := st.GetTTSUserPref(ctx, "", "u2")
+	u2GlobalStill, _ := st.GetUserPref(ctx, "", "u2")
 	if u2GlobalStill == nil || u2GlobalStill.Provider != speech.ProviderChibi || u2GlobalStill.VoiceID != "yamato" {
 		t.Fatalf("expected u2 global pref untouched, got %+v", u2GlobalStill)
 	}
@@ -2141,7 +2141,7 @@ func TestComponentRouterModalRoutesNotAutoDeferred(t *testing.T) {
 	modalRoutes := []string{
 		ttsui.CustomIDVoiceEdit,
 		ttsui.CustomIDSettingsEdit,
-		"tts:profile:edit",
+		"voicett:profile:edit",
 		ttsui.CustomIDDictAddPrefix + "0",
 		ttsui.CustomIDDictRemovePrefix + "0",
 	}
@@ -2223,7 +2223,7 @@ func TestNewGuildDefaultsToVoicevoxWhilePreservingExistingOpenJTalk(t *testing.T
 	}
 
 	// Existing guild configured as Open JTalk stays Open JTalk untouched.
-	if err := st.UpsertTTSGuildSettings(ctx, store.TTSGuildSettings{
+	if err := st.UpsertGuildSettings(ctx, store.GuildSettings{
 		GuildID: "guild-legacy-ojt", DefaultProvider: speech.ProviderOpenJTalk, DefaultVoiceID: speech.DefaultOpenJTalkVoiceID,
 		StyleID: speech.DefaultStyleID, SpeedScale: 1.0, VolumePercent: 100, MaxChars: 90, AutoReadTextInVoice: true,
 	}); err != nil {

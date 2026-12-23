@@ -1,4 +1,4 @@
-package tts
+package bot
 
 import (
 	"context"
@@ -11,9 +11,9 @@ import (
 
 	"github.com/disgoorg/disgo/discord"
 	"github.com/disgoorg/disgo/events"
-	ttsui "github.com/liria24/bots/internal/bots/tts/ui"
-	"github.com/liria24/bots/internal/platform/guildprofile"
-	"github.com/liria24/bots/internal/speech"
+	"github.com/liria24/voicett/internal/guildprofile"
+	"github.com/liria24/voicett/internal/speech"
+	ttsui "github.com/liria24/voicett/internal/ui"
 )
 
 func (b *Bot) handleSettingsEditOpen(e *events.ComponentInteractionCreate) {
@@ -24,7 +24,7 @@ func (b *Bot) handleSettingsEditOpen(e *events.ComponentInteractionCreate) {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	guildStr := e.GuildID().String()
-	cfg, err := b.store.GetTTSGuildSettings(ctx, guildStr)
+	cfg, err := b.store.GetGuildSettings(ctx, guildStr)
 	if err != nil {
 		b.logger.Error("failed to load guild settings for modal", slog.String("guild_id", guildStr), slog.Any("err", err))
 		b.replyComponentEphemeral(e, errMsgGenericLoad)
@@ -40,7 +40,7 @@ func (b *Bot) handleSettingsOpenProfile(e *events.ComponentInteractionCreate) {
 		return
 	}
 	_ = e.CreateMessage(discord.NewMessageCreateV2(
-		guildprofile.BuildCard(ttsProfilePrefix, "TTS 読み上げ", botAvatarURL(e.Client()), b.buildAutoBio(), ttsui.AccentColor, "")...,
+		guildprofile.BuildCard(voicettProfilePrefix, "VoiceTT", botAvatarURL(e.Client()), b.buildAutoBio(), ttsui.AccentColor, "")...,
 	).WithEphemeral(true))
 }
 
@@ -83,7 +83,7 @@ func (b *Bot) handleSettingsSelectProvider(e *events.ComponentInteractionCreate)
 
 func (b *Bot) switchGuildProviderFromComponent(ctx context.Context, e *events.ComponentInteractionCreate, target string, toggleNext bool) {
 	guildStr := e.GuildID().String()
-	cfg, err := b.store.GetTTSGuildSettings(ctx, guildStr)
+	cfg, err := b.store.GetGuildSettings(ctx, guildStr)
 	if err != nil {
 		b.logger.Error("failed to load guild settings for provider switch", slog.String("guild_id", guildStr), slog.Any("err", err))
 		b.replyComponentEphemeral(e, errMsgGenericLoad)
@@ -93,7 +93,7 @@ func (b *Bot) switchGuildProviderFromComponent(ctx context.Context, e *events.Co
 		target = ttsui.NextProvider(cfg.DefaultProvider)
 	}
 	applyGuildProviderSwitch(&cfg, target)
-	if err := b.store.UpsertTTSGuildSettings(ctx, cfg); err != nil {
+	if err := b.store.UpsertGuildSettings(ctx, cfg); err != nil {
 		b.logger.Error("failed to switch guild provider", slog.String("guild_id", guildStr), slog.Any("err", err))
 		b.replyComponentEphemeral(e, errMsgGenericSave)
 		return
@@ -115,7 +115,7 @@ func (b *Bot) handleSettingsSelectVoice(e *events.ComponentInteractionCreate) {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	guildStr := e.GuildID().String()
-	cfg, err := b.store.GetTTSGuildSettings(ctx, guildStr)
+	cfg, err := b.store.GetGuildSettings(ctx, guildStr)
 	if err != nil {
 		b.logger.Error("failed to load guild settings for select", slog.String("guild_id", guildStr), slog.Any("err", err))
 		b.replyComponentEphemeral(e, errMsgGenericLoad)
@@ -136,7 +136,7 @@ func (b *Bot) handleSettingsSelectVoice(e *events.ComponentInteractionCreate) {
 	} else {
 		cfg.DefaultVoiceID = voiceID
 	}
-	if err := b.store.UpsertTTSGuildSettings(ctx, cfg); err != nil {
+	if err := b.store.UpsertGuildSettings(ctx, cfg); err != nil {
 		b.logger.Error("failed to save guild settings from select", slog.String("guild_id", guildStr), slog.Any("err", err))
 		b.replyComponentEphemeral(e, errMsgGenericSave)
 		return
@@ -156,7 +156,7 @@ func (b *Bot) handleSettingsEditModalSubmit(e *events.ModalSubmitInteractionCrea
 	guildID := *e.GuildID()
 	guildStr := guildID.String()
 
-	cfg, err := b.store.GetTTSGuildSettings(ctx, guildStr)
+	cfg, err := b.store.GetGuildSettings(ctx, guildStr)
 	if err != nil {
 		b.logger.Error("failed to load guild settings on modal submit", slog.String("guild_id", guildStr), slog.Any("err", err))
 		b.replyModalEphemeral(e, errMsgGenericLoad)
@@ -198,12 +198,12 @@ func (b *Bot) handleSettingsEditModalSubmit(e *events.ModalSubmitInteractionCrea
 	cfg.VolumePercent = vol
 
 	selectedOpts, _ := e.Data.OptCheckboxGroupValues("options")
-	cfg.AutoAssignOpenJTalk = slices.Contains(selectedOpts, "auto_assign")
+	cfg.AutoAssignVoice = slices.Contains(selectedOpts, "auto_assign")
 	cfg.AutoReadTextInVoice = slices.Contains(selectedOpts, "auto_read_tiv")
 	cfg.ReadVCMembersOnly = slices.Contains(selectedOpts, "vc_members_only")
 	cfg.AllowMemberDict = slices.Contains(selectedOpts, "allow_member_dict")
 
-	if err := b.store.UpsertTTSGuildSettings(ctx, cfg); err != nil {
+	if err := b.store.UpsertGuildSettings(ctx, cfg); err != nil {
 		b.logger.Error("failed to save guild settings from modal", slog.String("guild_id", guildStr), slog.Any("err", err))
 		b.replyModalEphemeral(e, errMsgGenericSave)
 		return

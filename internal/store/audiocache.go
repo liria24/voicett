@@ -20,9 +20,9 @@ const (
 	AudioCacheSegmentMain = "main"
 	// AudioCacheDecayHalfLife halves an entry's frequency score every 24 hours without hits.
 	AudioCacheDecayHalfLife = 24 * time.Hour
-	// MaxTTSCacheEntries caps the number of rows in tts_audio_cache so the in-memory existence filter
+	// MaxAudioCacheEntries caps the number of rows in audio_cache so the in-memory existence filter
 	// stays strictly bounded (~2.2 MiB) even when many tiny audio chunks are cached.
-	MaxTTSCacheEntries = 65536
+	MaxAudioCacheEntries = 65536
 
 	audioCacheTouchThrottle   = 5 * time.Minute
 	evictScanBatchSize        = 64
@@ -31,7 +31,7 @@ const (
 	evictHysteresisMinEntries = 256     // enable 2% low-water target at >= 256 entries
 )
 
-// AudioCacheEntry represents a cached TTS Opus utterance in tts_cache.db.
+// AudioCacheEntry represents a cached TTS Opus utterance in audio_cache.db.
 // OpusBlob stores 4-byte little-endian length-prefixed Opus frames compatible with voice.NewOpusReader.
 type AudioCacheEntry struct {
 	CacheKey       string
@@ -62,7 +62,7 @@ func cacheKeyPrefix(cacheKey string) [16]byte {
 }
 
 func (s *Store) loadKnownCacheKeys(ctx context.Context) error {
-	rows, err := s.ttsCache.reader.QueryContext(ctx, `SELECT cache_key FROM tts_audio_cache;`)
+	rows, err := s.cache.reader.QueryContext(ctx, `SELECT cache_key FROM audio_cache;`)
 	if err != nil {
 		return err
 	}
@@ -199,10 +199,10 @@ func (s *Store) GetAudioCache(ctx context.Context, cacheKey string, now time.Tim
 	}
 	var entry AudioCacheEntry
 	var scoreUpdatedAt, lastAccessed, createdAt int64
-	err := s.ttsCache.reader.QueryRowContext(ctx,
+	err := s.cache.reader.QueryRowContext(ctx,
 		`SELECT cache_key, provider, voice_id, style_id, speed_scale, text_hash, opus_blob, byte_size,
 		        segment, hit_score, score_updated_at, last_accessed_at, created_at
-		 FROM tts_audio_cache
+		 FROM audio_cache
 		 WHERE cache_key = ?;`,
 		cacheKey,
 	).Scan(
@@ -285,7 +285,7 @@ func (s *Store) flushPendingCacheTouches(ctx context.Context) error {
 	if len(touches) == 0 {
 		return nil
 	}
-	if err := withImmediateTx(ctx, s.ttsCache.writer, func(tx *sql.Tx) error {
+	if err := withImmediateTx(ctx, s.cache.writer, func(tx *sql.Tx) error {
 		return s.flushCacheTouchesTx(ctx, tx, touches)
 	}); err != nil {
 		s.restorePendingTouches(touches)
@@ -322,7 +322,7 @@ func (s *Store) flushCacheTouchesTx(ctx context.Context, tx *sql.Tx, touches map
 	}
 	halfLife := AudioCacheDecayHalfLife.Seconds()
 	updStmt, err := tx.PrepareContext(ctx,
-		`UPDATE tts_audio_cache
+		`UPDATE audio_cache
 		 SET
 		   hit_score = CASE
 		     WHEN COALESCE(NULLIF(score_updated_at, 0), last_accessed_at) >= MAX(last_accessed_at, ?)
@@ -366,7 +366,7 @@ func (s *Store) queryWindowBatch(
 	if !hasCursor {
 		rows, err = tx.QueryContext(ctx,
 			`SELECT cache_key, byte_size, segment, hit_score, score_updated_at, last_accessed_at, created_at
-			 FROM tts_audio_cache
+			 FROM audio_cache
 			 WHERE segment = ? AND cache_key != ?
 			 ORDER BY last_accessed_at ASC, created_at ASC, cache_key ASC
 			 LIMIT ?;`,
@@ -375,7 +375,7 @@ func (s *Store) queryWindowBatch(
 	} else {
 		rows, err = tx.QueryContext(ctx,
 			`SELECT cache_key, byte_size, segment, hit_score, score_updated_at, last_accessed_at, created_at
-			 FROM tts_audio_cache
+			 FROM audio_cache
 			 WHERE segment = ? AND cache_key != ?
 			   AND (last_accessed_at > ?
 			        OR (last_accessed_at = ? AND created_at > ?)
@@ -409,7 +409,7 @@ func (s *Store) queryMainBatch(
 	if !hasCursor {
 		rows, err = tx.QueryContext(ctx,
 			`SELECT cache_key, byte_size, segment, hit_score, score_updated_at, last_accessed_at, created_at
-			 FROM tts_audio_cache
+			 FROM audio_cache
 			 WHERE segment = ? AND cache_key != ?
 			 ORDER BY hit_score ASC, last_accessed_at ASC, cache_key ASC
 			 LIMIT ?;`,
@@ -418,7 +418,7 @@ func (s *Store) queryMainBatch(
 	} else {
 		rows, err = tx.QueryContext(ctx,
 			`SELECT cache_key, byte_size, segment, hit_score, score_updated_at, last_accessed_at, created_at
-			 FROM tts_audio_cache
+			 FROM audio_cache
 			 WHERE segment = ? AND cache_key != ?
 			   AND (hit_score > ?
 			        OR (hit_score = ? AND last_accessed_at > ?)
@@ -589,13 +589,13 @@ func (s *Store) ensureColdMainCandidate(ctx context.Context, tx *sql.Tx, st *cac
 	return nil
 }
 
-// PutAudioCache stores an Opus blob, maintains total_bytes and window_bytes in O(1) via tts_cache_meta,
+// PutAudioCache stores an Opus blob, maintains total_bytes and window_bytes in O(1) via cache_meta,
 // and evicts lazily using indexed LIMIT batches + a min-heap (Window-LRU 20% + TinyLFU admission + Main LFU 80%),
-// enforcing both maxBytes and MaxTTSCacheEntries.
+// enforcing both maxBytes and MaxAudioCacheEntries.
 func (s *Store) PutAudioCache(ctx context.Context, entry AudioCacheEntry, maxBytes int64) error {
-	maxEntries := s.maxTTSCacheEntries
+	maxEntries := s.maxAudioCacheEntries
 	if maxEntries <= 0 {
-		maxEntries = MaxTTSCacheEntries
+		maxEntries = MaxAudioCacheEntries
 	}
 	return s.putAudioCache(ctx, entry, maxBytes, maxEntries)
 }
@@ -631,7 +631,7 @@ func (s *Store) putAudioCache(ctx context.Context, entry AudioCacheEntry, maxByt
 	s.flushMu.Lock()
 	defer s.flushMu.Unlock()
 
-	err := withImmediateTx(ctx, s.ttsCache.writer, func(tx *sql.Tx) error {
+	err := withImmediateTx(ctx, s.cache.writer, func(tx *sql.Tx) error {
 		var total, windowBytes int64
 		var totalEntries, windowEntries int
 		var err error
@@ -708,7 +708,7 @@ func (s *Store) upsertAudioCacheRowTx(
 	)
 	qErr := tx.QueryRowContext(ctx,
 		`SELECT byte_size, segment, hit_score, score_updated_at, last_accessed_at
-		 FROM tts_audio_cache WHERE cache_key = ?;`,
+		 FROM audio_cache WHERE cache_key = ?;`,
 		entry.CacheKey,
 	).Scan(&oldSize, &oldSeg, &oldScore, &oldScoreUpd, &oldLastAccess)
 	switch {
@@ -722,7 +722,7 @@ func (s *Store) upsertAudioCacheRowTx(
 		}
 		bumped := decayedLFUScore(oldScore, oldScoreUpd, scoreUpdatedUnix) + 1.0
 		if _, err = tx.ExecContext(ctx,
-			`UPDATE tts_audio_cache
+			`UPDATE audio_cache
 			 SET provider = ?, voice_id = ?, style_id = ?, speed_scale = ?, text_hash = ?,
 			     opus_blob = ?, byte_size = ?, hit_score = ?, score_updated_at = ?, last_accessed_at = ?
 			 WHERE cache_key = ?;`,
@@ -738,7 +738,7 @@ func (s *Store) upsertAudioCacheRowTx(
 		insertedNew = true
 		totalEntryDelta = 1
 		if _, err = tx.ExecContext(ctx,
-			`INSERT INTO tts_audio_cache
+			`INSERT INTO audio_cache
 			   (cache_key, provider, voice_id, style_id, speed_scale, text_hash, opus_blob, byte_size,
 			    segment, hit_score, score_updated_at, last_accessed_at, created_at)
 			 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);`,
@@ -760,20 +760,20 @@ func (s *Store) upsertAudioCacheRowTx(
 		totalDelta = entry.ByteSize
 	}
 	if _, err = tx.ExecContext(ctx,
-		`INSERT INTO tts_cache_meta (id, total_bytes, window_bytes, total_entries, window_entries)
+		`INSERT INTO cache_meta (id, total_bytes, window_bytes, total_entries, window_entries)
 		 VALUES (1, MAX(0, ?), MAX(0, ?), MAX(0, ?), MAX(0, ?))
 		 ON CONFLICT(id) DO UPDATE SET
-		   total_bytes = MAX(0, tts_cache_meta.total_bytes + ?),
-		   window_bytes = MAX(0, tts_cache_meta.window_bytes + ?),
-		   total_entries = MAX(0, tts_cache_meta.total_entries + ?),
-		   window_entries = MAX(0, tts_cache_meta.window_entries + ?);`,
+		   total_bytes = MAX(0, cache_meta.total_bytes + ?),
+		   window_bytes = MAX(0, cache_meta.window_bytes + ?),
+		   total_entries = MAX(0, cache_meta.total_entries + ?),
+		   window_entries = MAX(0, cache_meta.window_entries + ?);`,
 		totalDelta, windowDelta, totalEntryDelta, windowEntryDelta,
 		totalDelta, windowDelta, totalEntryDelta, windowEntryDelta,
 	); err != nil {
 		return false, false, 0, 0, 0, 0, fmt.Errorf("update audio cache meta: %w", err)
 	}
 	if err = tx.QueryRowContext(ctx,
-		`SELECT total_bytes, window_bytes, total_entries, window_entries FROM tts_cache_meta WHERE id = 1;`,
+		`SELECT total_bytes, window_bytes, total_entries, window_entries FROM cache_meta WHERE id = 1;`,
 	).Scan(&total, &windowBytes, &totalEntries, &windowEntries); err != nil {
 		return false, false, 0, 0, 0, 0, fmt.Errorf("read audio cache meta: %w", err)
 	}
@@ -880,7 +880,7 @@ func (s *Store) applyEvictionBatchesTx(ctx context.Context, tx *sql.Tx, st *cach
 		}
 		if err := execBatchIN(
 			ctx, tx,
-			`UPDATE tts_audio_cache SET segment = ? WHERE cache_key IN (`,
+			`UPDATE audio_cache SET segment = ? WHERE cache_key IN (`,
 			`);`,
 			[]any{AudioCacheSegmentMain},
 			promotedKeys,
@@ -891,7 +891,7 @@ func (s *Store) applyEvictionBatchesTx(ctx context.Context, tx *sql.Tx, st *cach
 	}
 	if err := execBatchIN(
 		ctx, tx,
-		`DELETE FROM tts_audio_cache WHERE cache_key IN (`,
+		`DELETE FROM audio_cache WHERE cache_key IN (`,
 		`);`,
 		nil,
 		st.evictedKeys,
@@ -904,7 +904,7 @@ func (s *Store) applyEvictionBatchesTx(ctx context.Context, tx *sql.Tx, st *cach
 	totalEntries := max(0, st.totalEntries)
 	windowEntries := max(0, st.windowEntries)
 	if _, err := tx.ExecContext(ctx,
-		`UPDATE tts_cache_meta SET total_bytes = ?, window_bytes = ?, total_entries = ?, window_entries = ? WHERE id = 1;`,
+		`UPDATE cache_meta SET total_bytes = ?, window_bytes = ?, total_entries = ?, window_entries = ? WHERE id = 1;`,
 		total, windowBytes, totalEntries, windowEntries,
 	); err != nil {
 		return fmt.Errorf("finalize audio cache meta: %w", err)

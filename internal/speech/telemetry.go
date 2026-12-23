@@ -12,7 +12,7 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/liria24/bots/internal/platform/store"
+	"github.com/liria24/voicett/internal/store"
 )
 
 const (
@@ -550,7 +550,7 @@ func (c *TelemetryCollector) FlushWindow(ctx context.Context) error {
 		return nil
 	}
 
-	rows := make([]store.TTSTelemetryRollupRow, 0, len(knownTelemetryProviders))
+	rows := make([]store.TelemetryRollupRow, 0, len(knownTelemetryProviders))
 	for _, name := range knownTelemetryProviders {
 		s := snaps[name]
 		if s.requests == 0 && s.errors == 0 && !(name == ProviderVoicevox && evictions > 0) {
@@ -560,7 +560,7 @@ func (c *TelemetryCollector) FlushWindow(ctx context.Context) error {
 		if name == ProviderVoicevox {
 			ev = evictions
 		}
-		rows = append(rows, store.TTSTelemetryRollupRow{
+		rows = append(rows, store.TelemetryRollupRow{
 			WindowStart:       oldStart,
 			WindowSeconds:     windowSec,
 			Provider:          name,
@@ -581,7 +581,7 @@ func (c *TelemetryCollector) FlushWindow(ctx context.Context) error {
 		})
 	}
 	if len(rows) == 0 {
-		rows = append(rows, store.TTSTelemetryRollupRow{
+		rows = append(rows, store.TelemetryRollupRow{
 			WindowStart:       oldStart,
 			WindowSeconds:     windowSec,
 			Provider:          DefaultProvider,
@@ -594,7 +594,7 @@ func (c *TelemetryCollector) FlushWindow(ctx context.Context) error {
 
 	var firstErr error
 	if c.store != nil {
-		if err := c.store.InsertTTSTelemetryRollup(ctx, rows); err != nil {
+		if err := c.store.InsertTelemetryRollup(ctx, rows); err != nil {
 			c.logger.Warn("failed to persist tts telemetry rollup", slog.Any("err", err))
 			firstErr = err
 		}
@@ -606,7 +606,7 @@ func (c *TelemetryCollector) FlushWindow(ctx context.Context) error {
 		c.sampleMu.Unlock()
 		if shouldPrune {
 			cutoff := now.Add(-time.Duration(c.retentionDays) * 24 * time.Hour)
-			if _, err := c.store.PruneTTSTelemetryRollup(ctx, cutoff); err != nil {
+			if _, err := c.store.PruneTelemetryRollup(ctx, cutoff); err != nil {
 				c.logger.Warn("failed to prune old tts telemetry rollups", slog.Any("err", err))
 			}
 		}
@@ -694,12 +694,12 @@ func (c *TelemetryCollector) Snapshot(ctx context.Context) (TelemetryResponse, e
 
 	var last24h, last7d TelemetryWindowSummary
 	if c.store != nil {
-		rows7d, err := c.store.QueryTTSTelemetryRollup(ctx, now.Add(-7*24*time.Hour))
+		rows7d, err := c.store.QueryTelemetryRollup(ctx, now.Add(-7*24*time.Hour))
 		if err != nil {
 			return TelemetryResponse{}, err
 		}
 		cutoff24h := now.Add(-24 * time.Hour).Unix()
-		var rows24h []store.TTSTelemetryRollupRow
+		var rows24h []store.TelemetryRollupRow
 		for _, r := range rows7d {
 			if r.WindowStart >= cutoff24h {
 				rows24h = append(rows24h, r)
@@ -776,7 +776,7 @@ func (c *TelemetryCollector) currentWindowSummary(now time.Time) TelemetryWindow
 	return sum
 }
 
-func aggregateRollupRows(rows []store.TTSTelemetryRollupRow) TelemetryWindowSummary {
+func aggregateRollupRows(rows []store.TelemetryRollupRow) TelemetryWindowSummary {
 	sum := TelemetryWindowSummary{
 		Providers: make(map[string]TelemetryProviderSummary),
 	}

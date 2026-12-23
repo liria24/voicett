@@ -1,30 +1,30 @@
-package tts
+package bot
 
 import (
 	"context"
 	"fmt"
 	"log/slog"
 
-	"github.com/liria24/bots/internal/platform/appemoji"
-	"github.com/liria24/bots/internal/platform/store"
-	"github.com/liria24/bots/internal/speech"
+	"github.com/liria24/voicett/internal/appemoji"
+	"github.com/liria24/voicett/internal/speech"
+	"github.com/liria24/voicett/internal/store"
 )
 
 // VoicePrefStore is the minimal subset of Store needed for voice preference resolution.
 type VoicePrefStore interface {
-	GetTTSGuildSettings(ctx context.Context, guildID string) (store.TTSGuildSettings, error)
-	GetTTSUserPref(ctx context.Context, guildID, userID string) (*store.TTSUserPref, error)
-	ResolveTTSUserPref(ctx context.Context, guildID, userID string) (*store.TTSUserPref, error)
-	ListGuildUserPrefs(ctx context.Context, guildID string) ([]store.TTSUserPref, error)
-	InsertTTSUserPrefIfAbsent(ctx context.Context, pref store.TTSUserPref) (bool, error)
-	UpsertTTSUserPref(ctx context.Context, pref store.TTSUserPref) error
+	GetGuildSettings(ctx context.Context, guildID string) (store.GuildSettings, error)
+	GetUserPref(ctx context.Context, guildID, userID string) (*store.UserPref, error)
+	ResolveUserPref(ctx context.Context, guildID, userID string) (*store.UserPref, error)
+	ListGuildUserPrefs(ctx context.Context, guildID string) ([]store.UserPref, error)
+	InsertUserPrefIfAbsent(ctx context.Context, pref store.UserPref) (bool, error)
+	UpsertUserPref(ctx context.Context, pref store.UserPref) error
 }
 
 // applyUserProviderSwitch resets voice/style to targetProvider defaults, normalizes pitch
 // onto the target provider's native scale, and clears AlphaScale when leaving Open JTalk.
-func applyUserProviderSwitch(prefGuildID, userID string, current speech.SynthesisRequest, targetProvider string) store.TTSUserPref {
+func applyUserProviderSwitch(prefGuildID, userID string, current speech.SynthesisRequest, targetProvider string) store.UserPref {
 	normPitch := speech.NormalizePitchToScale(current.Provider, current.PitchScale)
-	newPref := store.TTSUserPref{
+	newPref := store.UserPref{
 		GuildID:    prefGuildID,
 		UserID:     userID,
 		Provider:   targetProvider,
@@ -43,7 +43,7 @@ func applyUserProviderSwitch(prefGuildID, userID string, current speech.Synthesi
 
 // applyGuildProviderSwitch switches the guild's default provider while preserving existing
 // valid DefaultVoiceID / StyleID values for the target provider.
-func applyGuildProviderSwitch(cfg *store.TTSGuildSettings, targetProvider string) {
+func applyGuildProviderSwitch(cfg *store.GuildSettings, targetProvider string) {
 	cfg.DefaultProvider = targetProvider
 	switch targetProvider {
 	case speech.ProviderOpenJTalk:
@@ -61,12 +61,12 @@ func applyGuildProviderSwitch(cfg *store.TTSGuildSettings, targetProvider string
 	}
 }
 
-func (b *Bot) defaultGuildSettings(guildID string) store.TTSGuildSettings {
-	return store.TTSGuildSettings{
+func (b *Bot) defaultGuildSettings(guildID string) store.GuildSettings {
+	return store.GuildSettings{
 		GuildID:             guildID,
 		DefaultProvider:     speech.DefaultProvider,
 		DefaultVoiceID:      speech.DefaultOpenJTalkVoiceID,
-		AutoAssignOpenJTalk: false,
+		AutoAssignVoice:     false,
 		StyleID:             speech.DefaultStyleID,
 		SpeedScale:          1.0,
 		VolumePercent:       speech.DefaultVolumePercent,
@@ -77,7 +77,7 @@ func (b *Bot) defaultGuildSettings(guildID string) store.TTSGuildSettings {
 	}
 }
 
-func (b *Bot) resolveUserSynthesisRequest(ctx context.Context, guildID, userID string) (speech.SynthesisRequest, store.TTSGuildSettings, string, error) {
+func (b *Bot) resolveUserSynthesisRequest(ctx context.Context, guildID, userID string) (speech.SynthesisRequest, store.GuildSettings, string, error) {
 	guildCfg := b.defaultGuildSettings(guildID)
 	if b.store != nil {
 		loaded, err := b.settingsCache.GetGuildSettings(ctx, b.store, guildID)
@@ -92,7 +92,7 @@ func (b *Bot) resolveUserSynthesisRequest(ctx context.Context, guildID, userID s
 		}
 		if pref != nil {
 			if pref.IsAuto {
-				if !guildCfg.AutoAssignOpenJTalk {
+				if !guildCfg.AutoAssignVoice {
 					return b.resolveGuildDefaultRequest(guildCfg), guildCfg, "guild_default", nil
 				}
 				req := speech.NormalizeRequest(speech.SynthesisRequest{
@@ -125,13 +125,13 @@ func (b *Bot) resolveUserSynthesisRequest(ctx context.Context, guildID, userID s
 
 	req := b.resolveGuildDefaultRequest(guildCfg)
 	source := "guild_default"
-	if guildCfg.AutoAssignOpenJTalk {
+	if guildCfg.AutoAssignVoice {
 		source = "guild_auto_pending"
 	}
 	return req, guildCfg, source, nil
 }
 
-func (b *Bot) resolveOrAssignUserSynthesisRequest(ctx context.Context, guildID, userID string) (speech.SynthesisRequest, store.TTSGuildSettings, string, error) {
+func (b *Bot) resolveOrAssignUserSynthesisRequest(ctx context.Context, guildID, userID string) (speech.SynthesisRequest, store.GuildSettings, string, error) {
 	req, guildCfg, source, err := b.resolveUserSynthesisRequest(ctx, guildID, userID)
 	if err != nil || source != "guild_auto_pending" || b.store == nil {
 		return req, guildCfg, source, err
@@ -166,7 +166,7 @@ func (b *Bot) buildGuildUsageCounts(ctx context.Context, guildID string) map[spe
 	return counts
 }
 
-func (b *Bot) assignRandomUserVoice(ctx context.Context, guildID, userID string, guildCfg store.TTSGuildSettings) (speech.SynthesisRequest, store.TTSGuildSettings, string, error) {
+func (b *Bot) assignRandomUserVoice(ctx context.Context, guildID, userID string, guildCfg store.GuildSettings) (speech.SynthesisRequest, store.GuildSettings, string, error) {
 	pool := speech.RandomVoicePool(guildCfg.DefaultProvider, b.catalog)
 	counts := b.buildGuildUsageCounts(ctx, guildID)
 	pick, ok := speech.PickRandomVoiceCandidate(pool, counts, nil, nil)
@@ -180,7 +180,7 @@ func (b *Bot) assignRandomUserVoice(ctx context.Context, guildID, userID string,
 		styleID = pick.StyleID
 		voiceID = ""
 	}
-	newPref := store.TTSUserPref{
+	newPref := store.UserPref{
 		GuildID:    guildID,
 		UserID:     userID,
 		Provider:   pick.Provider,
@@ -190,7 +190,7 @@ func (b *Bot) assignRandomUserVoice(ctx context.Context, guildID, userID string,
 		PitchScale: pick.PitchScale,
 		IsAuto:     true,
 	}
-	if _, err := b.store.InsertTTSUserPrefIfAbsent(ctx, newPref); err != nil {
+	if _, err := b.store.InsertUserPrefIfAbsent(ctx, newPref); err != nil {
 		b.logger.Warn("failed to persist lazy random voice assignment",
 			slog.String("guild_id", guildID),
 			slog.String("user_id", userID),
@@ -202,10 +202,10 @@ func (b *Bot) assignRandomUserVoice(ctx context.Context, guildID, userID string,
 	return b.resolveUserSynthesisRequest(ctx, guildID, userID)
 }
 
-func (b *Bot) rerollUserRandomVoice(ctx context.Context, guildID, userID string) (speech.SynthesisRequest, store.TTSGuildSettings, string, string, error) {
+func (b *Bot) rerollUserRandomVoice(ctx context.Context, guildID, userID string) (speech.SynthesisRequest, store.GuildSettings, string, string, error) {
 	curReq, guildCfg, _, err := b.resolveUserSynthesisRequest(ctx, guildID, userID)
 	if err != nil {
-		return speech.SynthesisRequest{}, store.TTSGuildSettings{}, "", "", err
+		return speech.SynthesisRequest{}, store.GuildSettings{}, "", "", err
 	}
 	pool := speech.RandomVoicePool(guildCfg.DefaultProvider, b.catalog)
 	counts := b.buildGuildUsageCounts(ctx, guildID)
@@ -233,14 +233,14 @@ func (b *Bot) rerollUserRandomVoice(ctx context.Context, guildID, userID string)
 	}
 
 	isAuto := false
-	if guildCfg.AutoAssignOpenJTalk {
-		globalPref, gErr := b.store.GetTTSUserPref(ctx, "", userID)
+	if guildCfg.AutoAssignVoice {
+		globalPref, gErr := b.store.GetUserPref(ctx, "", userID)
 		if gErr == nil && (globalPref == nil || globalPref.IsAuto) {
 			isAuto = true
 		}
 	}
 
-	if err := b.store.UpsertTTSUserPref(ctx, store.TTSUserPref{
+	if err := b.store.UpsertUserPref(ctx, store.UserPref{
 		GuildID:    guildID,
 		UserID:     userID,
 		Provider:   pick.Provider,
@@ -250,20 +250,20 @@ func (b *Bot) rerollUserRandomVoice(ctx context.Context, guildID, userID string)
 		PitchScale: pick.PitchScale,
 		IsAuto:     isAuto,
 	}); err != nil {
-		return speech.SynthesisRequest{}, store.TTSGuildSettings{}, "", "", err
+		return speech.SynthesisRequest{}, store.GuildSettings{}, "", "", err
 	}
 	b.invalidateUserPref(guildID, userID)
 	updatedReq, updatedCfg, newSource, err := b.resolveUserSynthesisRequest(ctx, guildID, userID)
 	if err != nil {
-		return speech.SynthesisRequest{}, store.TTSGuildSettings{}, "", "", err
+		return speech.SynthesisRequest{}, store.GuildSettings{}, "", "", err
 	}
 	label := b.formatVoiceLabel(updatedReq.Provider, updatedReq.VoiceID, updatedReq.StyleID)
-	dice := b.emojis.Markdown(appemoji.EmojiTTSDice, "🎲")
+	dice := b.emojis.Markdown(appemoji.EmojiDice, "🎲")
 	notice := fmt.Sprintf("%s ボイスを引き直しました: **%s**", dice, label)
 	return updatedReq, updatedCfg, newSource, notice, nil
 }
 
-func (b *Bot) resolveGuildDefaultRequest(guildCfg store.TTSGuildSettings) speech.SynthesisRequest {
+func (b *Bot) resolveGuildDefaultRequest(guildCfg store.GuildSettings) speech.SynthesisRequest {
 	switch guildCfg.DefaultProvider {
 	case speech.ProviderVoicevox:
 		return speech.NormalizeRequest(speech.SynthesisRequest{

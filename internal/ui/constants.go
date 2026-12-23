@@ -10,52 +10,52 @@ const (
 	TelemetryWindow24h     = "24h"
 	TelemetryWindow7d      = "7d"
 
-	CustomIDJoinSkip         = "tts:join:skip"
-	CustomIDJoinSkipAll      = "tts:join:skip_all"
-	CustomIDJoinLeave        = "tts:join:leave"
-	CustomIDJoinOpenVoice    = "tts:join:open_voice"
-	CustomIDJoinOpenDict     = "tts:join:open_dict"
-	CustomIDJoinOpenSettings = "tts:join:open_settings"
-	CustomIDJoinOpenHelp     = "tts:join:open_help"
+	CustomIDJoinSkip         = "voicett:join:skip"
+	CustomIDJoinSkipAll      = "voicett:join:skip_all"
+	CustomIDJoinLeave        = "voicett:join:leave"
+	CustomIDJoinOpenVoice    = "voicett:join:open_voice"
+	CustomIDJoinOpenDict     = "voicett:join:open_dict"
+	CustomIDJoinOpenSettings = "voicett:join:open_settings"
+	CustomIDJoinOpenHelp     = "voicett:join:open_help"
 
-	CustomIDVoiceSelect         = "tts:voice:select"
-	CustomIDVoiceSelectSpeaker  = "tts:voice:select_speaker"
-	CustomIDVoiceSelectProvider = "tts:voice:select_provider"
-	CustomIDVoiceEdit           = "tts:voice:edit"
-	CustomIDVoiceReroll         = "tts:voice:reroll"
-	CustomIDVoiceToggleProvider = "tts:voice:toggle_provider"
-	CustomIDVoiceResetGuild     = "tts:voice:reset:guild"
-	CustomIDVoiceResetGlobal    = "tts:voice:reset:global"
-	CustomIDVoiceResetAll       = "tts:voice:reset:all"
+	CustomIDVoiceSelect         = "voicett:voice:select"
+	CustomIDVoiceSelectSpeaker  = "voicett:voice:select_speaker"
+	CustomIDVoiceSelectProvider = "voicett:voice:select_provider"
+	CustomIDVoiceEdit           = "voicett:voice:edit"
+	CustomIDVoiceReroll         = "voicett:voice:reroll"
+	CustomIDVoiceToggleProvider = "voicett:voice:toggle_provider"
+	CustomIDVoiceResetGuild     = "voicett:voice:reset:guild"
+	CustomIDVoiceResetGlobal    = "voicett:voice:reset:global"
+	CustomIDVoiceResetAll       = "voicett:voice:reset:all"
 
-	CustomIDDictPagePrefix    = "tts:dict:page:"
-	CustomIDDictAddPrefix     = "tts:dict:add:"
-	CustomIDDictRemovePrefix  = "tts:dict:remove:"
-	CustomIDDictRefreshPrefix = "tts:dict:refresh:"
+	CustomIDDictPagePrefix    = "voicett:dict:page:"
+	CustomIDDictAddPrefix     = "voicett:dict:add:"
+	CustomIDDictRemovePrefix  = "voicett:dict:remove:"
+	CustomIDDictRefreshPrefix = "voicett:dict:refresh:"
 
-	CustomIDSettingsSelectVoice    = "tts:settings:select_voice"
-	CustomIDSettingsSelectSpeaker  = "tts:settings:select_speaker"
-	CustomIDSettingsSelectProvider = "tts:settings:select_provider"
-	CustomIDSettingsEdit           = "tts:settings:edit"
-	CustomIDSettingsToggleProvider = "tts:settings:toggle_provider"
-	CustomIDSettingsOpenProfile    = "tts:settings:open_profile"
+	CustomIDSettingsSelectVoice    = "voicett:settings:select_voice"
+	CustomIDSettingsSelectSpeaker  = "voicett:settings:select_speaker"
+	CustomIDSettingsSelectProvider = "voicett:settings:select_provider"
+	CustomIDSettingsEdit           = "voicett:settings:edit"
+	CustomIDSettingsToggleProvider = "voicett:settings:toggle_provider"
+	CustomIDSettingsOpenProfile    = "voicett:settings:open_profile"
 
-	CustomIDTelemetryWindowCurrent = "tts:telemetry:win:current"
-	CustomIDTelemetryWindow24h     = "tts:telemetry:win:24h"
-	CustomIDTelemetryWindow7d      = "tts:telemetry:win:7d"
-	CustomIDTelemetryRefreshPrefix = "tts:telemetry:refresh:"
+	CustomIDTelemetryWindowCurrent = "voicett:telemetry:win:current"
+	CustomIDTelemetryWindow24h     = "voicett:telemetry:win:24h"
+	CustomIDTelemetryWindow7d      = "voicett:telemetry:win:7d"
+	CustomIDTelemetryRefreshPrefix = "voicett:telemetry:refresh:"
 
-	CustomIDModalVoiceEdit        = "tts:modal:voice_edit"
-	CustomIDModalSettingsEdit     = "tts:modal:settings_edit"
-	CustomIDModalDictAddPrefix    = "tts:modal:dict_add:"
-	CustomIDModalDictRemovePrefix = "tts:modal:dict_remove:"
+	CustomIDModalVoiceEdit        = "voicett:modal:voice_edit"
+	CustomIDModalSettingsEdit     = "voicett:modal:settings_edit"
+	CustomIDModalDictAddPrefix    = "voicett:modal:dict_add:"
+	CustomIDModalDictRemovePrefix = "voicett:modal:dict_remove:"
 )
 
-// GuildSettingsView carries guild TTS settings for pure card/modal rendering.
+// GuildSettingsView carries guild VoiceTT settings for pure card/modal rendering.
 type GuildSettingsView struct {
 	DefaultProvider     string
 	DefaultVoiceID      string
-	AutoAssignOpenJTalk bool
+	AutoAssignVoice     bool
 	StyleID             int
 	SpeedScale          float64
 	VolumePercent       int

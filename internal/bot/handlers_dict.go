@@ -1,4 +1,4 @@
-package tts
+package bot
 
 import (
 	"context"
@@ -10,7 +10,7 @@ import (
 
 	"github.com/disgoorg/disgo/discord"
 	"github.com/disgoorg/disgo/events"
-	ttsui "github.com/liria24/bots/internal/bots/tts/ui"
+	ttsui "github.com/liria24/voicett/internal/ui"
 )
 
 func (b *Bot) handleDictAddOpen(e *events.ComponentInteractionCreate) {
@@ -86,7 +86,7 @@ func (b *Bot) updateDictListPage(ctx context.Context, e *events.ComponentInterac
 		b.replyComponentEphemeral(e, errMsgGenericLoad)
 		return
 	}
-	entries, err := b.store.ListTTSDictEntries(ctx, guildStr)
+	entries, err := b.store.ListDictEntries(ctx, guildStr)
 	if err != nil {
 		b.logger.Error("failed to list dict entries", slog.String("guild_id", guildStr), slog.Any("err", err))
 		b.replyComponentEphemeral(e, errMsgGenericList)
@@ -127,7 +127,7 @@ func (b *Bot) handleDictAddModalSubmit(e *events.ModalSubmitInteractionCreate) {
 			}
 			priority = p
 		}
-	} else if existing, err := b.store.ListTTSDictEntries(ctx, guildStr); err == nil {
+	} else if existing, err := b.store.ListDictEntries(ctx, guildStr); err == nil {
 		for _, ent := range existing {
 			if !ent.IsRegex && ent.Pattern == pattern {
 				priority = ent.Priority
@@ -146,7 +146,7 @@ func (b *Bot) handleDictAddModalSubmit(e *events.ModalSubmitInteractionCreate) {
 		kind = "正規表現"
 	}
 	notice := fmt.Sprintf("✅ 辞書に登録しました（`#%d` / %s）: `%s` → `%s`", saved.EntryID, kind, saved.Pattern, saved.Replacement)
-	entries, err := b.store.ListTTSDictEntries(ctx, guildStr)
+	entries, err := b.store.ListDictEntries(ctx, guildStr)
 	if err != nil {
 		b.replyModalEphemeral(e, notice)
 		return
@@ -172,7 +172,7 @@ func (b *Bot) handleDictRemoveModalSubmit(e *events.ModalSubmitInteractionCreate
 	}
 	page, _ := strconv.Atoi(strings.TrimPrefix(e.Data.CustomID, ttsui.CustomIDModalDictRemovePrefix))
 	rawTarget := strings.TrimSpace(e.Data.Text("target"))
-	entries, err := b.store.ListTTSDictEntries(ctx, guildStr)
+	entries, err := b.store.ListDictEntries(ctx, guildStr)
 	if err != nil {
 		b.logger.Error("failed to list dict entries on remove modal", slog.String("guild_id", guildStr), slog.Any("err", err))
 		b.replyModalEphemeral(e, errMsgGenericList)
@@ -201,7 +201,7 @@ func (b *Bot) handleDictRemoveModalSubmit(e *events.ModalSubmitInteractionCreate
 	if removed != nil {
 		notice = fmt.Sprintf("🗑️ 辞書エントリ `#%d`（`%s` → `%s`）を削除しました。", removed.EntryID, removed.Pattern, removed.Replacement)
 	}
-	updatedEntries, err := b.store.ListTTSDictEntries(ctx, guildStr)
+	updatedEntries, err := b.store.ListDictEntries(ctx, guildStr)
 	if err != nil {
 		b.replyModalEphemeral(e, notice)
 		return

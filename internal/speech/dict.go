@@ -13,7 +13,7 @@ import (
 	"sync/atomic"
 	"unicode/utf8"
 
-	"github.com/liria24/bots/internal/platform/store"
+	"github.com/liria24/voicett/internal/store"
 )
 
 const (
@@ -72,7 +72,7 @@ func ValidateDictPattern(pattern string, isRegex bool) error {
 // ValidateAndCompileDictEntry validates length constraints and compiles RE2 regexes
 // via Go's standard regexp package (guaranteeing linear-time execution without ReDoS)
 // while rejecting patterns that match empty strings.
-func ValidateAndCompileDictEntry(entry store.TTSDictEntry) (DictRule, error) {
+func ValidateAndCompileDictEntry(entry store.DictEntry) (DictRule, error) {
 	pattern := strings.TrimSpace(entry.Pattern)
 	compiled, err := validateAndCompilePattern(pattern, entry.IsRegex)
 	if err != nil {
@@ -285,7 +285,7 @@ func truncateRunes(s string, maxRunes int) string {
 
 // DictCache caches compiled per-guild DictRules in memory and invalidates on edits.
 type DictCache struct {
-	store  store.TTSConfigStore
+	store  store.ConfigStore
 	logger *slog.Logger
 
 	mu      sync.RWMutex
@@ -294,7 +294,7 @@ type DictCache struct {
 }
 
 // NewDictCache creates a DictCache backed by st.
-func NewDictCache(st store.TTSConfigStore, logger *slog.Logger) *DictCache {
+func NewDictCache(st store.ConfigStore, logger *slog.Logger) *DictCache {
 	if logger == nil {
 		logger = slog.Default()
 	}
@@ -318,7 +318,7 @@ func (c *DictCache) Get(ctx context.Context, guildID string) []DictRule {
 	}
 
 	loadVer := c.version.Load()
-	entries, err := c.store.ListTTSDictEntries(ctx, guildID)
+	entries, err := c.store.ListDictEntries(ctx, guildID)
 	if err != nil {
 		c.logger.Warn("failed to load guild dictionary", slog.String("guild_id", guildID), slog.Any("err", err))
 		return nil
