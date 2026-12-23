@@ -1,6 +1,8 @@
 import { defineHandler } from "vite-hub/server";
 
-const UPTIME_HTML_CACHE_URL = "https://voicett.liria.me/__internal-cache/uptime-html-v1";
+const UPTIME_HTML_CACHE_URL = "https://voicett.liria.me/__internal-cache/uptime-html-v2";
+const DEFAULT_CLIENT_CACHE_CONTROL =
+    "public, max-age=30, s-maxage=60, stale-while-revalidate=300";
 
 interface WorkerCacheStorage {
     default?: Cache;
@@ -54,8 +56,11 @@ export default defineHandler(async (event) => {
         }
         const expiresAtMs = Number(cached.headers.get("x-uptime-expires-at") ?? "0");
         if (Number.isFinite(expiresAtMs) && expiresAtMs > Date.now()) {
+            const clientCc = cached.headers.get("x-uptime-client-cc") ?? DEFAULT_CLIENT_CACHE_CONTROL;
             const headers = new Headers(cached.headers);
             headers.delete("x-uptime-expires-at");
+            headers.delete("x-uptime-client-cc");
+            headers.set("cache-control", clientCc);
             headers.set("x-uptime-cache", "HIT");
             return new Response(cached.body, {
                 status: cached.status,
