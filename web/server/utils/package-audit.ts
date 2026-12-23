@@ -15,6 +15,7 @@ import {
     createSourceControlProvider,
     makeRepoRef,
     resolveSourceControlConfig,
+    SOURCE_CONTROL_USER_AGENT,
 } from "./source-control-client";
 import type { FetchLike } from "./voicett-client";
 
@@ -397,8 +398,13 @@ async function fetchJsonWithTimeout(
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), timeoutMs);
     try {
+        const headers = new Headers(init.headers);
+        if (!headers.has("user-agent")) {
+            headers.set("user-agent", SOURCE_CONTROL_USER_AGENT);
+        }
         const res = await fetchImpl(url, {
             ...init,
+            headers,
             signal: controller.signal,
         });
         if (!res.ok) {
