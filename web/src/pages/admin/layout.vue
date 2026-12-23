@@ -94,7 +94,7 @@ async function handleSignOut(): Promise<void> {
                 header: 'border-b border-neutral-200/80 dark:border-neutral-800/80 px-4',
                 body: 'px-2.5 py-3 gap-2',
                 footer: 'border-t border-neutral-200 dark:border-neutral-800 p-2.5',
-                content: 'bg-white dark:bg-neutral-950 max-w-[272px]',
+                content: 'bg-white dark:bg-neutral-950 max-w-[272px] border-e border-neutral-200 dark:border-neutral-800',
             }"
         >
             <template #header="{ collapsed }">
