@@ -2,6 +2,7 @@ import type {
     Actor,
     ChecksSummary,
     CiRun,
+    FetchLike as ForgeFetchLike,
     ForgeProvider,
     Page,
     RateLimit,
@@ -29,6 +30,7 @@ import { type EnvRecord, isRecord, readEnvString } from "./env";
 
 export const DEFAULT_SOURCE_CONTROL_REPO = "liria24/voicett";
 export const SOURCE_CONTROL_CACHE_TTL_MS = 120_000;
+export const SOURCE_CONTROL_USER_AGENT = "voicett-admin/1.0 (+https://voicett.liria.me)";
 const SOURCE_CONTROL_TIMEOUT_MS = 10_000;
 const DEFAULT_EDGE_CACHE_ORIGIN = "https://voicett.liria.me";
 
@@ -337,9 +339,27 @@ export function resolveSourceControlConfig(env: EnvRecord): SourceControlConfig 
     };
 }
 
+/**
+ * Wraps fetch to guarantee a `User-Agent` header on every outbound request.
+ * Cloudflare Workers' native fetch does not set a default User-Agent, and GitHub REST API
+ * rejects requests without one with HTTP 403.
+ */
+export function createGitHubUserAgentFetch(baseFetch: ForgeFetchLike = fetch): ForgeFetchLike {
+    return (input, init) => {
+        const headers = new Headers(init?.headers);
+        if (!headers.has("user-agent")) {
+            headers.set("user-agent", SOURCE_CONTROL_USER_AGENT);
+        }
+        return baseFetch(input, {
+            ...init,
+            headers,
+        });
+    };
+}
+
 export function createSourceControlProvider(
     config: SourceControlConfig,
-    options?: { readOnly?: boolean; timeoutMs?: number },
+    options?: { readOnly?: boolean; timeoutMs?: number; fetchImpl?: ForgeFetchLike },
 ): ForgeProvider {
     if (!config.configured || !config.appId || !config.privateKey || !config.installationId) {
         throw new SourceControlError(
@@ -357,6 +377,7 @@ export function createSourceControlProvider(
         },
         readOnly: options?.readOnly ?? config.readOnly,
         timeout: options?.timeoutMs ?? SOURCE_CONTROL_TIMEOUT_MS,
+        fetch: createGitHubUserAgentFetch(options?.fetchImpl),
     });
 }
 

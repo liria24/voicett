@@ -2,11 +2,13 @@ import { beforeEach, describe, expect, test } from "bun:test";
 import { fake } from "forges/fake";
 import type { EnvRecord } from "../server/utils/env";
 import {
+    createGitHubUserAgentFetch,
     createRepositoryIssue,
     fetchSourceControlSnapshot,
     normalizePrivateKeyPem,
     resetSourceControlCacheForTest,
     resolveSourceControlConfig,
+    SOURCE_CONTROL_USER_AGENT,
     SourceControlError,
 } from "../server/utils/source-control-client";
 
@@ -215,5 +217,17 @@ describe("Source Control config & forges client", () => {
         expect(created.repo).toBe("liria24/voicett");
         expect(created.number).toBeGreaterThan(0);
         expect(created.title).toBe("[Bug] Audio cuts out");
+    });
+
+    test("injects User-Agent header for Cloudflare Workers GitHub API compatibility", async () => {
+        let seenUserAgent: string | null = null;
+        const wrapped = createGitHubUserAgentFetch(async (_input, init) => {
+            seenUserAgent = new Headers(init?.headers).get("user-agent");
+            return new Response("{}", { status: 200 });
+        });
+        await wrapped("https://api.github.com/repos/liria24/voicett", {
+            headers: { Accept: "application/vnd.github+json" },
+        });
+        expect(seenUserAgent).toBe(SOURCE_CONTROL_USER_AGENT);
     });
 });
