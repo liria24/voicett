@@ -7,6 +7,10 @@ export interface OwnerProfile {
     image: string | null;
 }
 
+export interface AdminSharedData {
+    owner?: OwnerProfile;
+}
+
 export interface OverviewEnvelope {
     online: boolean;
     latency_ms: number;
@@ -24,4 +28,10 @@ export interface InviteCallbackProps {
     guildId?: string;
     guildIconUrl?: string;
     discordServerUrl?: string;
+}
+
+declare module "void" {
+    interface CloudContextVariables {
+        shared: AdminSharedData;
+    }
 }

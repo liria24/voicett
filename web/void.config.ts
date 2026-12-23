@@ -20,7 +20,7 @@ export default defineConfig({
         script: [
             {
                 innerHTML:
-                    '(()=>{try{var s=localStorage.getItem("vueuse-color-scheme");var d=s==="dark"||(s!=="light"&&matchMedia("(prefers-color-scheme: dark)").matches);document.documentElement.classList.toggle("dark",d);}catch{}})();',
+                    '(()=>{try{var s=localStorage.getItem("vueuse-color-scheme");var d=s==="dark"||(s!=="light"&&matchMedia("(prefers-color-scheme: dark)").matches);var r=document.documentElement.classList;r.toggle("dark",d);r.toggle("light",!d);}catch{}})();',
             },
         ],
         link: [

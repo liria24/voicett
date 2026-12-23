@@ -1,6 +1,5 @@
 <script setup lang="ts">
 import { ref } from "vue";
-import { auth } from "void/client/vue";
 
 const props = defineProps<{
     errorMessage: string | null;
@@ -13,6 +12,7 @@ async function signInWithDiscord(): Promise<void> {
     loading.value = true;
     clientError.value = null;
     try {
+        const { auth } = await import("void/client/vue");
         const res = await auth.signIn.social({
             provider: "discord",
             callbackURL: "/admin",
@@ -44,37 +44,37 @@ async function signInWithDiscord(): Promise<void> {
                     Owner console
                 </p>
 
-                <div
+                <UAlert
                     v-if="props.errorMessage || clientError"
-                    role="alert"
-                    class="mt-6 rounded-lg border border-rose-200 bg-rose-50 px-3.5 py-2.5 text-[13px] text-rose-700 dark:border-rose-900/70 dark:bg-rose-950/50 dark:text-rose-300"
-                >
-                    {{ clientError ?? props.errorMessage }}
-                </div>
+                    color="error"
+                    variant="subtle"
+                    :description="clientError ?? props.errorMessage ?? undefined"
+                    class="mt-6"
+                />
 
-                <button
-                    type="button"
-                    :disabled="loading"
-                    class="mt-7 inline-flex h-10 w-full items-center justify-center rounded-lg bg-neutral-950 px-4 text-[14px] font-medium text-white transition-colors duration-150 hover:bg-neutral-800 disabled:opacity-50 dark:bg-white dark:text-neutral-950 dark:hover:bg-neutral-200"
+                <UButton
+                    color="primary"
+                    variant="solid"
+                    size="lg"
+                    block
+                    :loading="loading"
+                    label="Continue with Discord"
+                    class="mt-7 h-10 justify-center text-[14px]"
                     @click="signInWithDiscord"
-                >
-                    <UIcon
-                        v-if="loading"
-                        name="i-ph-spinner-gap"
-                        class="mr-2 h-4 w-4 animate-spin"
-                    />
-                    <span>Continue with Discord</span>
-                </button>
+                />
             </div>
 
             <div class="mt-4 text-center">
-                <a
-                    href="/invite"
-                    class="inline-flex items-center gap-1 text-[13px] text-neutral-500 transition-colors duration-150 hover:text-neutral-950 dark:text-neutral-400 dark:hover:text-white"
-                >
-                    <span>Invite bot</span>
-                    <UIcon name="i-ph-arrow-up-right" class="h-3.5 w-3.5" />
-                </a>
+                <UButton
+                    to="/invite"
+                    external
+                    color="neutral"
+                    variant="link"
+                    size="sm"
+                    trailing-icon="i-ph-arrow-up-right"
+                    label="Invite bot"
+                    class="text-neutral-500 hover:text-neutral-950 dark:text-neutral-400 dark:hover:text-white"
+                />
             </div>
         </div>
     </main>

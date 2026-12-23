@@ -1,47 +1,51 @@
 import { defer, defineHandler, defineHead } from "void";
-import type { EnvRecord } from "../../server/env";
-import { OwnerForbiddenError, requireOwner } from "../../server/owner";
+import { createVoicettDefer, requireAdminPageOwner } from "../../server/admin-guard";
 import { fetchRailwayCostSnapshot } from "../../server/railway-client";
 import {
-    acquireVoicettAuthToken,
+    VoicettApiError,
     fetchVoicettOverviewEnvelope,
     fetchVoicettTimeSeries,
     fetchVoicettUptime,
 } from "../../server/voicett-client";
-import type { OwnerProfile } from "../../types/dashboard";
 
 export const head = defineHead(() => ({
     title: "Overview - voicett",
 }));
 
 export const loader = defineHandler(async (c) => {
-    let owner: OwnerProfile;
-    try {
-        owner = await requireOwner(c, { throwRedirect: "/login" });
-    } catch (err) {
-        if (err instanceof OwnerForbiddenError) {
-            return c.redirect("/login?error=forbidden");
-        }
-        throw err;
+    const auth = await requireAdminPageOwner(c);
+    if (!auth.ok) {
+        return auth.response;
     }
 
-    const env = c.env as unknown as EnvRecord;
-    const tokenPromise = acquireVoicettAuthToken(env).catch(() => undefined);
+    const { env } = auth;
+    const voicett = createVoicettDefer(env);
 
     return {
-        owner,
-        initialOverview: defer(async () => {
-            const token = await tokenPromise;
-            return fetchVoicettOverviewEnvelope(env, { token });
-        }),
-        initialSeries: defer(async () => {
-            const token = await tokenPromise;
-            return fetchVoicettTimeSeries(env, "24h", { token }).catch(() => null);
-        }),
-        initialUptime: defer(async () => {
-            const token = await tokenPromise;
-            return fetchVoicettUptime(env, "72h", { token }).catch(() => null);
-        }),
-        initialRailway: defer(async () => fetchRailwayCostSnapshot(env, { range: "24h" })),
+        initialOverview: voicett.deferStrict(
+            (token) => fetchVoicettOverviewEnvelope(env, { token }),
+            (err) => ({
+                online: false,
+                latency_ms: 0,
+                checked_at: new Date().toISOString(),
+                error:
+                    err instanceof VoicettApiError
+                        ? `${err.code} (${err.status})`
+                        : err instanceof Error
+                          ? err.message
+                          : "OIDC authentication failed",
+                health: null,
+                overview: null,
+            }),
+        ),
+        initialSeries: voicett.deferNullable((token) =>
+            fetchVoicettTimeSeries(env, "24h", { token }),
+        ),
+        initialUptime: voicett.deferNullable((token) =>
+            fetchVoicettUptime(env, "72h", { token }),
+        ),
+        initialRailway: defer(() =>
+            fetchRailwayCostSnapshot(env, { range: "24h", includeMetrics: false }),
+        ),
     };
 });

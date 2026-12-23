@@ -1,9 +1,12 @@
 <script setup lang="ts">
 import type { Deferred } from "@void/vue";
-import { computed, onBeforeUnmount, ref, watch } from "vue";
-import AdminShell from "../../components/AdminShell.vue";
+import { computed, ref } from "vue";
+import AdminPanel from "../../components/AdminPanel.vue";
+import SegmentedControl, { type SegmentedOption } from "../../components/SegmentedControl.vue";
 import StatCard from "../../components/StatCard.vue";
-import type { OwnerProfile } from "../../types/dashboard";
+import StatGrid from "../../components/StatGrid.vue";
+import { useAbortableTask } from "../../composables/useAbortableTask";
+import { useDeferredCached } from "../../composables/useDeferredCached";
 import type {
     AdminFeedbackItem,
     AdminFeedbackListResponse,
@@ -19,83 +22,68 @@ import {
     formatNumber,
 } from "../../utils/format";
 
+const FEEDBACK_CACHE_TTL_MS = 15_000;
+
 const props = defineProps<{
-    owner: OwnerProfile;
     initialFeedback: Deferred<AdminFeedbackListResponse | null>;
 }>();
 
 const selectedFilter = ref<FeedbackFilter>("open");
-const data = ref<AdminFeedbackListResponse | null>(
-    props.initialFeedback.value ?? adminClientCache.feedbackByFilter.open ?? null,
-);
-const loading = ref(false);
 const errorMessage = ref<string | null>(null);
 const updatingIds = ref<Set<number>>(new Set());
 
-const filters: Array<{ value: FeedbackFilter; label: string }> = [
+const filterOptions: readonly SegmentedOption<FeedbackFilter>[] = [
     { value: "open", label: "Open" },
     { value: "resolved", label: "Resolved" },
     { value: "all", label: "All" },
 ];
 
-watch(
-    () => props.initialFeedback.value,
-    (val) => {
-        if (val) {
-            adminClientCache.feedbackByFilter[val.status] = val;
-            if (selectedFilter.value === val.status) {
-                data.value = val;
-            }
-        }
-    },
-    { immediate: true },
-);
-
-let filterController: AbortController | null = null;
-let filterSeq = 0;
-
-onBeforeUnmount(() => {
-    filterController?.abort();
+const { data, pending: initialPending } = useDeferredCached(() => props.initialFeedback, {
+    readCache: () => adminClientCache.getFeedback("open"),
+    writeCache: (val) => adminClientCache.setFeedback(val.status, val),
+    shouldApply: (val) => selectedFilter.value === val.status,
 });
 
-async function loadFeedback(filter: FeedbackFilter): Promise<void> {
+const filterTask = useAbortableTask();
+
+async function loadFeedback(filter: FeedbackFilter, force = false): Promise<void> {
     selectedFilter.value = filter;
     errorMessage.value = null;
-    data.value = adminClientCache.feedbackByFilter[filter] ?? null;
+    const cached = adminClientCache.getFeedback(filter);
+    data.value = cached;
 
-    filterController?.abort();
-    const controller = new AbortController();
-    filterController = controller;
-    const seq = ++filterSeq;
-    loading.value = true;
-    try {
-        const res = await fetch(`/api/admin/feedback?status=${filter}&limit=100`, {
-            signal: controller.signal,
-        });
-        if (controller.signal.aborted || seq !== filterSeq) {
-            return;
-        }
-        if (!res.ok) {
-            errorMessage.value = "Failed to load feedback submissions.";
-            return;
-        }
-        const json = (await res.json()) as AdminFeedbackListResponse;
-        if (controller.signal.aborted || seq !== filterSeq) {
-            return;
-        }
-        adminClientCache.feedbackByFilter[filter] = json;
-        if (selectedFilter.value === filter) {
-            data.value = json;
-        }
-    } catch {
-        if (!controller.signal.aborted && seq === filterSeq) {
-            errorMessage.value = "Failed to load feedback submissions.";
-        }
-    } finally {
-        if (seq === filterSeq) {
-            loading.value = false;
-        }
+    if (!force && cached && adminClientCache.isFeedbackFresh(filter, FEEDBACK_CACHE_TTL_MS)) {
+        filterTask.abort();
+        return;
     }
+
+    await filterTask.run(async ({ signal, isCurrent }) => {
+        try {
+            const res = await fetch(
+                `/api/admin/feedback?status=${filter}&limit=100${force ? "&refresh=1" : ""}`,
+                { signal },
+            );
+            if (!isCurrent()) {
+                return;
+            }
+            if (!res.ok) {
+                errorMessage.value = "Failed to load feedback submissions.";
+                return;
+            }
+            const json = (await res.json()) as AdminFeedbackListResponse;
+            if (!isCurrent()) {
+                return;
+            }
+            adminClientCache.setFeedback(filter, json);
+            if (selectedFilter.value === filter) {
+                data.value = json;
+            }
+        } catch {
+            if (isCurrent()) {
+                errorMessage.value = "Failed to load feedback submissions.";
+            }
+        }
+    });
 }
 
 async function toggleStatus(item: AdminFeedbackItem): Promise<void> {
@@ -119,14 +107,24 @@ async function toggleStatus(item: AdminFeedbackItem): Promise<void> {
             return;
         }
         const updated = (await res.json()) as AdminFeedbackUpdateResponse;
-        if (data.value) {
-            const currentFilter = selectedFilter.value;
-            const nextItems =
-                currentFilter === "all"
-                    ? data.value.items.map((entry) =>
+        const currentFilter = selectedFilter.value;
+        const currentData = data.value;
+
+        if (currentData && currentData.status === currentFilter) {
+            const matchesCurrentFilter =
+                currentFilter === "all" || updated.item.status === currentFilter;
+            const hasExisting = currentData.items.some((entry) => entry.id === updated.item.id);
+            let nextItems: AdminFeedbackItem[];
+            if (matchesCurrentFilter) {
+                nextItems = hasExisting
+                    ? currentData.items.map((entry) =>
                           entry.id === updated.item.id ? updated.item : entry,
                       )
-                    : data.value.items.filter((entry) => entry.id !== updated.item.id);
+                    : [updated.item, ...currentData.items];
+            } else {
+                nextItems = currentData.items.filter((entry) => entry.id !== updated.item.id);
+            }
+
             const nextSnapshot: AdminFeedbackListResponse = {
                 timestamp: updated.timestamp,
                 status: currentFilter,
@@ -134,13 +132,12 @@ async function toggleStatus(item: AdminFeedbackItem): Promise<void> {
                 items: nextItems,
             };
             data.value = nextSnapshot;
-            adminClientCache.feedbackByFilter[currentFilter] = nextSnapshot;
-            // Invalidate other filter caches so switching tabs reflects the change immediately.
-            for (const f of ["open", "resolved", "all"] as FeedbackFilter[]) {
-                if (f !== currentFilter) {
-                    delete adminClientCache.feedbackByFilter[f];
-                }
-            }
+            adminClientCache.setFeedback(currentFilter, nextSnapshot);
+            adminClientCache.clearFeedbackExcept(currentFilter);
+        } else {
+            // User switched tabs while PATCH was in flight; invalidate caches and reload active tab.
+            adminClientCache.clearFeedbackExcept();
+            void loadFeedback(currentFilter, true);
         }
     } catch {
         errorMessage.value = "Failed to update feedback status.";
@@ -153,7 +150,9 @@ async function toggleStatus(item: AdminFeedbackItem): Promise<void> {
 
 const counts = computed(() => data.value?.counts ?? { open: 0, resolved: 0, total: 0 });
 const items = computed(() => data.value?.items ?? []);
-const pending = computed(() => props.initialFeedback.loading && data.value === null);
+const pending = computed(
+    () => (initialPending.value || filterTask.loading.value) && data.value === null,
+);
 
 const emptyMessage = computed(() => {
     if (selectedFilter.value === "open") {
@@ -167,48 +166,31 @@ const emptyMessage = computed(() => {
 </script>
 
 <template>
-    <AdminShell
-        :owner="props.owner"
-        active-path="/admin/feedback"
+    <AdminPanel
+        id="feedback"
         title="Feedback"
-        :loading="loading || pending"
+        :loading="filterTask.loading.value || pending"
         :last-updated="formatClockTime(data?.timestamp)"
-        @refresh="loadFeedback(selectedFilter)"
+        @refresh="loadFeedback(selectedFilter, true)"
     >
         <template #controls>
-            <div
-                role="group"
-                aria-label="Filter feedback status"
-                class="inline-flex h-8 items-center rounded-lg border border-neutral-200 bg-white p-0.5 dark:border-neutral-800 dark:bg-neutral-950"
-            >
-                <button
-                    v-for="f in filters"
-                    :key="f.value"
-                    type="button"
-                    class="h-full rounded-md px-2.5 text-[13px] font-medium transition-colors duration-150"
-                    :class="
-                        selectedFilter === f.value
-                            ? 'bg-neutral-950 text-white dark:bg-white dark:text-neutral-950'
-                            : 'text-neutral-500 hover:text-neutral-950 dark:text-neutral-400 dark:hover:text-white'
-                    "
-                    @click="loadFeedback(f.value)"
-                >
-                    {{ f.label }}
-                </button>
-            </div>
+            <SegmentedControl
+                :model-value="selectedFilter"
+                :options="filterOptions"
+                label="Filter feedback status"
+                @update:model-value="loadFeedback($event)"
+            />
         </template>
 
-        <div
+        <UAlert
             v-if="errorMessage"
-            role="alert"
-            class="mb-6 rounded-xl border border-rose-200 bg-rose-50 px-4 py-3 text-[13px] text-rose-700 dark:border-rose-900/70 dark:bg-rose-950/50 dark:text-rose-300"
-        >
-            {{ errorMessage }}
-        </div>
+            color="error"
+            variant="subtle"
+            :description="errorMessage"
+            class="mb-6"
+        />
 
-        <div
-            class="grid grid-cols-1 gap-px overflow-hidden rounded-xl border border-neutral-200 bg-neutral-200 sm:grid-cols-3 dark:border-neutral-800 dark:bg-neutral-800"
-        >
+        <StatGrid :cols="3">
             <StatCard
                 label="Open"
                 :value="data ? formatNumber(counts.open) : '-'"
@@ -224,7 +206,7 @@ const emptyMessage = computed(() => {
                 :value="data ? formatNumber(counts.total) : '-'"
                 detail="Received via /feedback"
             />
-        </div>
+        </StatGrid>
 
         <section
             class="mt-6 rounded-xl border border-neutral-200 bg-white p-5 dark:border-neutral-800 dark:bg-neutral-950"
@@ -243,16 +225,16 @@ const emptyMessage = computed(() => {
                 class="space-y-3"
                 aria-hidden="true"
             >
-                <div class="h-20 animate-pulse rounded-lg bg-neutral-100 dark:bg-neutral-900" />
-                <div class="h-20 animate-pulse rounded-lg bg-neutral-100 dark:bg-neutral-900" />
+                <USkeleton class="h-20 w-full rounded-lg" />
+                <USkeleton class="h-20 w-full rounded-lg" />
             </div>
 
-            <div
+            <UEmpty
                 v-else-if="items.length === 0"
-                class="py-12 text-center text-[13px] text-neutral-500 dark:text-neutral-400"
-            >
-                {{ emptyMessage }}
-            </div>
+                variant="naked"
+                :description="emptyMessage"
+                :ui="{ root: 'py-12', description: 'text-[13px] text-neutral-500 dark:text-neutral-400' }"
+            />
 
             <ul v-else class="divide-y divide-neutral-100 dark:divide-neutral-900">
                 <li
@@ -300,25 +282,23 @@ const emptyMessage = computed(() => {
                     </div>
 
                     <div class="shrink-0">
-                        <button
-                            type="button"
-                            :disabled="updatingIds.has(item.id)"
-                            class="inline-flex h-8 items-center gap-1.5 rounded-lg border border-neutral-200 bg-white px-2.5 text-[13px] font-medium text-neutral-700 transition-colors duration-150 hover:border-neutral-300 hover:text-neutral-950 disabled:opacity-40 dark:border-neutral-800 dark:bg-neutral-950 dark:text-neutral-300 dark:hover:border-neutral-700 dark:hover:text-white"
+                        <UButton
+                            color="neutral"
+                            variant="outline"
+                            size="sm"
+                            :icon="
+                                item.status === 'open'
+                                    ? 'i-ph-check'
+                                    : 'i-ph-arrow-counter-clockwise'
+                            "
+                            :label="item.status === 'open' ? 'Resolve' : 'Reopen'"
+                            :loading="updatingIds.has(item.id)"
+                            class="bg-white dark:bg-neutral-950"
                             @click="toggleStatus(item)"
-                        >
-                            <UIcon
-                                :name="
-                                    item.status === 'open'
-                                        ? 'i-ph-check'
-                                        : 'i-ph-arrow-counter-clockwise'
-                                "
-                                class="h-3.5 w-3.5"
-                            />
-                            <span>{{ item.status === "open" ? "Resolve" : "Reopen" }}</span>
-                        </button>
+                        />
                     </div>
                 </li>
             </ul>
         </section>
-    </AdminShell>
+    </AdminPanel>
 </template>

@@ -4,6 +4,8 @@ import type { FetchLike } from "./voicett-client";
 
 export const INVITE_STATE_COOKIE_NAME = "voicett_invite_state";
 const INVITE_STATE_TTL_SECONDS = 600;
+const DISCORD_TOKEN_TIMEOUT_MS = 6000;
+const inviteHmacKeyCache = new Map<string, Promise<CryptoKey>>();
 // Minimal permissions required for voicett slash commands & voice playback:
 // View Channels (1024) + Send Messages (2048) + Connect (1048576) + Speak (2097152) = 3148800
 export const VOICETT_BOT_PERMISSIONS = "3148800";
@@ -41,15 +43,20 @@ function constantTimeEqual(a: Uint8Array, b: Uint8Array): boolean {
     return diff === 0;
 }
 
-async function importHmacKey(secret: string): Promise<CryptoKey> {
-    const encoder = new TextEncoder();
-    return crypto.subtle.importKey(
+function importHmacKey(secret: string): Promise<CryptoKey> {
+    const existing = inviteHmacKeyCache.get(secret);
+    if (existing) {
+        return existing;
+    }
+    const promise = crypto.subtle.importKey(
         "raw",
-        encoder.encode(secret),
+        new TextEncoder().encode(secret),
         { name: "HMAC", hash: "SHA-256" },
         false,
         ["sign", "verify"],
     );
+    inviteHmacKeyCache.set(secret, promise);
+    return promise;
 }
 
 function resolveStateSecret(env: EnvRecord): string {
@@ -220,14 +227,24 @@ export async function exchangeDiscordInviteCode(
         redirect_uri: redirectUri,
     });
 
-    const res = await fetchImpl("https://discord.com/api/v10/oauth2/token", {
-        method: "POST",
-        headers: {
-            "Content-Type": "application/x-www-form-urlencoded",
-            Accept: "application/json",
-        },
-        body: body.toString(),
-    });
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), DISCORD_TOKEN_TIMEOUT_MS);
+    let res: Response;
+    try {
+        res = await fetchImpl("https://discord.com/api/v10/oauth2/token", {
+            method: "POST",
+            headers: {
+                "Content-Type": "application/x-www-form-urlencoded",
+                Accept: "application/json",
+            },
+            body: body.toString(),
+            signal: controller.signal,
+        });
+    } catch {
+        return null;
+    } finally {
+        clearTimeout(timer);
+    }
     if (!res.ok) {
         return null;
     }

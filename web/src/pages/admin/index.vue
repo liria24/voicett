@@ -1,12 +1,15 @@
 <script setup lang="ts">
 import type { Deferred } from "@void/vue";
 import { computed, onBeforeUnmount, onMounted, ref, watch } from "vue";
-import AdminShell from "../../components/AdminShell.vue";
+import AdminPanel from "../../components/AdminPanel.vue";
 import BarDistribution, { type DistributionSegment } from "../../components/BarDistribution.vue";
 import LineChart, { type ChartSeries } from "../../components/LineChart.vue";
 import StatCard from "../../components/StatCard.vue";
+import StatGrid from "../../components/StatGrid.vue";
 import UptimeStrip from "../../components/UptimeStrip.vue";
-import type { OverviewEnvelope, OwnerProfile } from "../../types/dashboard";
+import { useAbortableTask } from "../../composables/useAbortableTask";
+import { useDeferredCached } from "../../composables/useDeferredCached";
+import type { OverviewEnvelope } from "../../types/dashboard";
 import type { RailwayCostSnapshot } from "../../types/railway";
 import type {
     AdminTimeSeriesResponse,
@@ -25,176 +28,242 @@ import {
     formatUsd,
 } from "../../utils/format";
 
+const POLL_INTERVAL_MS = 30_000;
+const RAILWAY_POLL_THROTTLE_MS = 120_000;
+const UPTIME_CACHE_TTL_MS = 30_000;
+
 const props = defineProps<{
-    owner: OwnerProfile;
     initialOverview: Deferred<OverviewEnvelope>;
     initialSeries: Deferred<AdminTimeSeriesResponse | null>;
     initialUptime: Deferred<AdminUptimeResponse | null>;
     initialRailway: Deferred<RailwayCostSnapshot>;
 }>();
 
-const envelope = ref<OverviewEnvelope | null>(
-    props.initialOverview.value ?? adminClientCache.overview,
+const selectedUptimeWindow = ref<UptimeWindow>(adminClientCache.getSelectedUptimeWindow());
+
+const { data: envelope, pending: overviewPending } = useDeferredCached(
+    () => props.initialOverview,
+    {
+        readCache: () => adminClientCache.getOverview(),
+        writeCache: (val) => adminClientCache.setOverview(val),
+    },
 );
-const series = ref<AdminTimeSeriesResponse | null>(
-    props.initialSeries.value ?? adminClientCache.seriesByRange["24h"] ?? null,
+
+const { data: series, pending: seriesPending } = useDeferredCached(
+    () => props.initialSeries,
+    {
+        readCache: () => adminClientCache.getSeries("24h"),
+        writeCache: (val) => adminClientCache.setSeries("24h", val),
+    },
 );
-const selectedUptimeWindow = ref<UptimeWindow>(adminClientCache.selectedUptimeWindow);
+
 const uptime = ref<AdminUptimeResponse | null>(
-    props.initialUptime.value ??
-        adminClientCache.uptimeByWindow[selectedUptimeWindow.value] ??
-        null,
-);
-const railway = ref<RailwayCostSnapshot | null>(
-    props.initialRailway.value ?? adminClientCache.railwayByRange["24h"] ?? null,
-);
-
-const loading = ref(false);
-const uptimeLoading = ref(false);
-const { autoRefresh, setAutoRefresh } = useAutoRefreshState();
-
-watch(
-    () => props.initialOverview.value,
-    (val) => {
-        if (val) {
-            envelope.value = val;
-            adminClientCache.overview = val;
-        }
-    },
-    { immediate: true },
-);
-
-watch(
-    () => props.initialSeries.value,
-    (val) => {
-        if (val) {
-            series.value = val;
-            adminClientCache.seriesByRange["24h"] = val;
-        }
-    },
-    { immediate: true },
+    props.initialUptime.value?.window === selectedUptimeWindow.value
+        ? props.initialUptime.value
+        : adminClientCache.getUptime(selectedUptimeWindow.value),
 );
 
 watch(
     () => props.initialUptime.value,
     (val) => {
-        if (val) {
-            adminClientCache.uptimeByWindow[val.window] = val;
-            if (selectedUptimeWindow.value === val.window) {
-                uptime.value = val;
-            }
+        if (!val) {
+            return;
+        }
+        adminClientCache.setUptime(val.window, val);
+        if (selectedUptimeWindow.value === val.window) {
+            uptime.value = val;
         }
     },
     { immediate: true },
 );
 
-watch(
-    () => props.initialRailway.value,
-    (val) => {
-        if (val) {
-            railway.value = val;
-            adminClientCache.railwayByRange["24h"] = val;
+const { data: railway } = useDeferredCached(() => props.initialRailway, {
+    readCache: () => adminClientCache.getRailway("24h"),
+    writeCache: (val) => {
+        // Overview fetches core-only Railway snapshots (metrics=[]); preserve cached Cost metrics.
+        const existing = adminClientCache.getRailway("24h");
+        if (val.metrics.length === 0 && existing && existing.metrics.length > 0) {
+            adminClientCache.setRailway("24h", { ...val, metrics: existing.metrics });
+        } else {
+            adminClientCache.setRailway("24h", val);
         }
     },
-    { immediate: true },
-);
+});
+
+const refreshTask = useAbortableTask();
+const uptimeTask = useAbortableTask();
+const refreshError = ref<string | null>(null);
+const { autoRefresh, setAutoRefresh } = useAutoRefreshState();
 
 let refreshTimer: ReturnType<typeof setInterval> | null = null;
-let uptimeController: AbortController | null = null;
-let uptimeSeq = 0;
+let lastPollAt = Date.now();
+let lastRailwayFetchAt = Date.now();
 
-async function selectUptimeWindow(nextWindow: UptimeWindow): Promise<void> {
-    selectedUptimeWindow.value = nextWindow;
-    adminClientCache.selectedUptimeWindow = nextWindow;
-    const cached = adminClientCache.uptimeByWindow[nextWindow];
-    if (cached) {
-        uptime.value = cached;
-    } else {
-        uptime.value = null;
+function handleAuthFailure(res: Response): boolean {
+    if (res.status === 401 || res.status === 403) {
+        if (refreshTimer !== null) {
+            clearInterval(refreshTimer);
+            refreshTimer = null;
+        }
+        window.location.href = "/login";
+        return true;
     }
-
-    uptimeController?.abort();
-    const controller = new AbortController();
-    uptimeController = controller;
-    const seq = ++uptimeSeq;
-    uptimeLoading.value = true;
-    try {
-        const res = await fetch(`/api/admin/uptime?window=${nextWindow}`, {
-            signal: controller.signal,
-        });
-        if (!res.ok || controller.signal.aborted || seq !== uptimeSeq) {
-            return;
-        }
-        const data = (await res.json()) as AdminUptimeResponse;
-        if (controller.signal.aborted || seq !== uptimeSeq) {
-            return;
-        }
-        adminClientCache.uptimeByWindow[nextWindow] = data;
-        if (selectedUptimeWindow.value === nextWindow) {
-            uptime.value = data;
-        }
-    } catch {
-        // Ignore AbortError on rapid window toggles.
-    } finally {
-        if (seq === uptimeSeq) {
-            uptimeLoading.value = false;
-        }
-    }
+    return false;
 }
 
-async function refreshAll(): Promise<void> {
-    if (loading.value) {
+async function selectUptimeWindow(nextWindow: UptimeWindow, force = false): Promise<void> {
+    selectedUptimeWindow.value = nextWindow;
+    adminClientCache.setSelectedUptimeWindow(nextWindow);
+    const cached = adminClientCache.getUptime(nextWindow);
+    uptime.value = cached;
+
+    if (!force && cached && adminClientCache.isUptimeFresh(nextWindow, UPTIME_CACHE_TTL_MS)) {
+        uptimeTask.abort();
         return;
     }
-    loading.value = true;
-    const activeWindow = selectedUptimeWindow.value;
-    try {
-        const [ovRes, tsRes, upRes, rwRes] = await Promise.all([
-            fetch("/api/admin/overview"),
-            fetch("/api/admin/timeseries?range=24h"),
-            fetch(`/api/admin/uptime?window=${activeWindow}`),
-            fetch("/api/admin/railway?range=24h"),
-        ]);
-        if (ovRes.ok) {
-            const data = (await ovRes.json()) as OverviewEnvelope;
-            envelope.value = data;
-            adminClientCache.overview = data;
-        }
-        if (tsRes.ok) {
-            const data = (await tsRes.json()) as AdminTimeSeriesResponse;
-            series.value = data;
-            adminClientCache.seriesByRange["24h"] = data;
-        }
-        if (upRes.ok) {
-            const data = (await upRes.json()) as AdminUptimeResponse;
-            adminClientCache.uptimeByWindow[activeWindow] = data;
-            if (selectedUptimeWindow.value === activeWindow) {
+
+    await uptimeTask.run(async ({ signal, isCurrent }) => {
+        try {
+            const res = await fetch(
+                `/api/admin/uptime?window=${nextWindow}${force ? "&refresh=1" : ""}`,
+                { signal },
+            );
+            if (handleAuthFailure(res) || !res.ok || !isCurrent()) {
+                return;
+            }
+            const data = (await res.json()) as AdminUptimeResponse;
+            if (!isCurrent()) {
+                return;
+            }
+            adminClientCache.setUptime(nextWindow, data);
+            if (selectedUptimeWindow.value === nextWindow) {
                 uptime.value = data;
             }
+        } catch {
+            // Ignore aborted window toggles.
         }
-        if (rwRes.ok) {
-            const data = (await rwRes.json()) as RailwayCostSnapshot;
-            railway.value = data;
-            adminClientCache.railwayByRange["24h"] = data;
+    });
+}
+
+async function refreshAll(manual = false): Promise<void> {
+    if (!manual && typeof document !== "undefined" && document.hidden) {
+        return;
+    }
+    const activeWindow = selectedUptimeWindow.value;
+    const now = Date.now();
+    const shouldFetchRailway = manual || now - lastRailwayFetchAt >= RAILWAY_POLL_THROTTLE_MS;
+    const refreshParam = manual ? "&refresh=1" : "";
+
+    await refreshTask.run(async ({ signal, isCurrent }) => {
+        refreshError.value = null;
+        try {
+            const [ovRes, tsRes, upRes, rwRes] = await Promise.all([
+                fetch(`/api/admin/overview${manual ? "?refresh=1" : ""}`, { signal }),
+                fetch(`/api/admin/timeseries?range=24h${refreshParam}`, { signal }),
+                fetch(`/api/admin/uptime?window=${activeWindow}${refreshParam}`, { signal }),
+                shouldFetchRailway
+                    ? fetch(`/api/admin/railway?range=24h&metrics=0${refreshParam}`, { signal })
+                    : Promise.resolve(null),
+            ]);
+
+            for (const res of [ovRes, tsRes, upRes, rwRes]) {
+                if (res && handleAuthFailure(res)) {
+                    return;
+                }
+            }
+            if (!isCurrent()) {
+                return;
+            }
+
+            let failedCount = 0;
+            if (ovRes.ok) {
+                const data = (await ovRes.json()) as OverviewEnvelope;
+                if (isCurrent()) {
+                    envelope.value = data;
+                    adminClientCache.setOverview(data);
+                }
+            } else {
+                failedCount++;
+            }
+
+            if (tsRes.ok) {
+                const data = (await tsRes.json()) as AdminTimeSeriesResponse;
+                if (isCurrent()) {
+                    series.value = data;
+                    adminClientCache.setSeries("24h", data);
+                }
+            } else {
+                failedCount++;
+            }
+
+            if (upRes.ok) {
+                const data = (await upRes.json()) as AdminUptimeResponse;
+                if (isCurrent()) {
+                    adminClientCache.setUptime(activeWindow, data);
+                    if (selectedUptimeWindow.value === activeWindow) {
+                        uptime.value = data;
+                    }
+                }
+            } else {
+                failedCount++;
+            }
+
+            if (rwRes && rwRes.ok) {
+                const data = (await rwRes.json()) as RailwayCostSnapshot;
+                if (isCurrent()) {
+                    railway.value = data;
+                    lastRailwayFetchAt = Date.now();
+                    const existing = adminClientCache.getRailway("24h");
+                    adminClientCache.setRailway(
+                        "24h",
+                        data.metrics.length === 0 && existing && existing.metrics.length > 0
+                            ? { ...data, metrics: existing.metrics }
+                            : data,
+                    );
+                }
+            }
+
+            lastPollAt = Date.now();
+            if (manual && failedCount > 0) {
+                refreshError.value = "Some metrics failed to refresh. Try again shortly.";
+            }
+        } catch {
+            if (manual && isCurrent()) {
+                refreshError.value = "Failed to refresh metrics. Check your connection.";
+            }
         }
-    } finally {
-        loading.value = false;
+    });
+}
+
+function onVisibilityChange(): void {
+    if (
+        !document.hidden &&
+        autoRefresh.value &&
+        Date.now() - lastPollAt >= POLL_INTERVAL_MS
+    ) {
+        void refreshAll(false);
     }
 }
 
 onMounted(() => {
-    if (selectedUptimeWindow.value !== "72h" && !adminClientCache.uptimeByWindow[selectedUptimeWindow.value]) {
+    if (
+        selectedUptimeWindow.value !== "72h" &&
+        !adminClientCache.getUptime(selectedUptimeWindow.value)
+    ) {
         void selectUptimeWindow(selectedUptimeWindow.value);
     }
+    document.addEventListener("visibilitychange", onVisibilityChange);
     refreshTimer = setInterval(() => {
-        if (autoRefresh.value) {
-            void refreshAll();
+        if (autoRefresh.value && !document.hidden) {
+            void refreshAll(false);
         }
-    }, 30_000);
+    }, POLL_INTERVAL_MS);
 });
 
 onBeforeUnmount(() => {
-    uptimeController?.abort();
+    if (typeof document !== "undefined") {
+        document.removeEventListener("visibilitychange", onVisibilityChange);
+    }
     if (refreshTimer !== null) {
         clearInterval(refreshTimer);
         refreshTimer = null;
@@ -388,37 +457,40 @@ const runtimeRows = computed<RuntimeRow[]>(() => {
     ];
 });
 
-const seriesPending = computed(() => props.initialSeries.loading && series.value === null);
 const uptimePending = computed(
-    () => (props.initialUptime.loading || uptimeLoading.value) && uptime.value === null,
+    () => (props.initialUptime.loading || uptimeTask.loading.value) && uptime.value === null,
 );
-const overviewPending = computed(() => props.initialOverview.loading && envelope.value === null);
 </script>
 
 <template>
-    <AdminShell
-        :owner="props.owner"
-        active-path="/admin"
+    <AdminPanel
+        id="overview"
         title="Overview"
-        :loading="loading || overviewPending"
+        :loading="refreshTask.loading.value || overviewPending"
         :show-auto-refresh="true"
         :auto-refresh="autoRefresh"
         :last-updated="formatClockTime(envelope?.checked_at)"
-        @refresh="refreshAll"
+        @refresh="refreshAll(true)"
         @update:auto-refresh="setAutoRefresh"
     >
-        <div
+        <UAlert
             v-if="envelope && (!envelope.online || !ov)"
-            role="alert"
-            class="mb-6 rounded-xl border border-rose-200 bg-rose-50 px-4 py-3 text-[13px] text-rose-700 dark:border-rose-900/70 dark:bg-rose-950/50 dark:text-rose-300"
-        >
-            <span class="font-medium">Backend unreachable.</span>
-            <span v-if="envelope.error" class="ml-1.5">{{ envelope.error }}</span>
-        </div>
+            color="error"
+            variant="subtle"
+            title="Backend unreachable."
+            :description="envelope.error"
+            class="mb-6"
+        />
 
-        <div
-            class="grid grid-cols-1 gap-px overflow-hidden rounded-xl border border-neutral-200 bg-neutral-200 sm:grid-cols-2 lg:grid-cols-4 dark:border-neutral-800 dark:bg-neutral-800"
-        >
+        <UAlert
+            v-else-if="refreshError"
+            color="error"
+            variant="subtle"
+            :description="refreshError"
+            class="mb-6"
+        />
+
+        <StatGrid :cols="4">
             <StatCard
                 label="Status"
                 :value="statusValue"
@@ -452,14 +524,14 @@ const overviewPending = computed(() => props.initialOverview.loading && envelope
                 :value="railway?.available ? formatUsd(railway.estimated_monthly_usd) : '-'"
                 :detail="monthlyDetail"
             />
-        </div>
+        </StatGrid>
 
         <div class="mt-6">
             <UptimeStrip
                 :uptime="uptime"
                 :window="selectedUptimeWindow"
                 :loading="uptimePending"
-                @update:window="selectUptimeWindow"
+                @update:window="selectUptimeWindow($event)"
             />
         </div>
 
@@ -561,11 +633,11 @@ const overviewPending = computed(() => props.initialOverview.loading && envelope
                     </h2>
                     <span class="text-[13px] text-neutral-500 dark:text-neutral-400">-</span>
                 </div>
-                <div class="h-1.5 w-full animate-pulse rounded-full bg-neutral-100 dark:bg-neutral-900" />
+                <USkeleton class="h-1.5 w-full rounded-full" />
                 <div class="mt-4 flex-1 space-y-3">
-                    <div class="h-4 w-full animate-pulse rounded bg-neutral-100 dark:bg-neutral-900" />
-                    <div class="h-4 w-full animate-pulse rounded bg-neutral-100 dark:bg-neutral-900" />
-                    <div class="h-4 w-full animate-pulse rounded bg-neutral-100 dark:bg-neutral-900" />
+                    <USkeleton class="h-4 w-full rounded" />
+                    <USkeleton class="h-4 w-full rounded" />
+                    <USkeleton class="h-4 w-full rounded" />
                 </div>
             </section>
         </div>
@@ -600,17 +672,19 @@ const overviewPending = computed(() => props.initialOverview.loading && envelope
 
             <div
                 v-if="!ov"
-                class="py-8 text-center text-[13px] text-neutral-500 dark:text-neutral-400"
+                class="space-y-2.5 py-2"
+                aria-hidden="true"
             >
-                Loading...
+                <USkeleton class="h-8 w-full rounded" />
+                <USkeleton class="h-8 w-full rounded" />
             </div>
 
-            <div
+            <UEmpty
                 v-else-if="ov.active_sessions.length === 0"
-                class="py-8 text-center text-[13px] text-neutral-500 dark:text-neutral-400"
-            >
-                No active voice sessions.
-            </div>
+                variant="naked"
+                description="No active voice sessions."
+                :ui="{ root: 'py-8', description: 'text-[13px] text-neutral-500 dark:text-neutral-400' }"
+            />
 
             <div v-else class="overflow-x-auto">
                 <table class="w-full text-left text-[14px]">
@@ -637,11 +711,13 @@ const overviewPending = computed(() => props.initialOverview.loading && envelope
                         <tr v-for="sess in ov.active_sessions" :key="sess.guild_id">
                             <td class="py-3 pr-4">
                                 <div class="flex items-center gap-2.5">
-                                    <img
-                                        v-if="sess.guild_icon_url"
+                                    <UAvatar
                                         :src="sess.guild_icon_url"
                                         :alt="sess.guild_name"
-                                        class="h-6 w-6 rounded-full object-cover ring-1 ring-neutral-200 dark:ring-neutral-800"
+                                        size="xs"
+                                        loading="lazy"
+                                        decoding="async"
+                                        class="ring-1 ring-neutral-200 dark:ring-neutral-800"
                                     />
                                     <span
                                         class="max-w-44 truncate font-medium text-neutral-950 sm:max-w-56 dark:text-white"
@@ -675,5 +751,5 @@ const overviewPending = computed(() => props.initialOverview.loading && envelope
                 </table>
             </div>
         </section>
-    </AdminShell>
+    </AdminPanel>
 </template>

@@ -1,30 +1,23 @@
-import { defer, defineHandler, defineHead } from "void";
-import type { EnvRecord } from "../../server/env";
-import { OwnerForbiddenError, requireOwner } from "../../server/owner";
+import { defineHandler, defineHead } from "void";
+import { createVoicettDefer, requireAdminPageOwner } from "../../server/admin-guard";
 import { fetchVoicettFeedback } from "../../server/voicett-client";
-import type { OwnerProfile } from "../../types/dashboard";
 
 export const head = defineHead(() => ({
     title: "Feedback - voicett",
 }));
 
 export const loader = defineHandler(async (c) => {
-    let owner: OwnerProfile;
-    try {
-        owner = await requireOwner(c, { throwRedirect: "/login" });
-    } catch (err) {
-        if (err instanceof OwnerForbiddenError) {
-            return c.redirect("/login?error=forbidden");
-        }
-        throw err;
+    const auth = await requireAdminPageOwner(c);
+    if (!auth.ok) {
+        return auth.response;
     }
 
-    const env = c.env as unknown as EnvRecord;
+    const { env } = auth;
+    const voicett = createVoicettDefer(env);
 
     return {
-        owner,
-        initialFeedback: defer(async () =>
-            fetchVoicettFeedback(env, "open", 100).catch(() => null),
+        initialFeedback: voicett.deferNullable((token) =>
+            fetchVoicettFeedback(env, "open", 100, { token }),
         ),
     };
 });

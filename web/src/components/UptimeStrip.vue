@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { type CSSProperties, computed, ref } from "vue";
+import { type CSSProperties, computed, ref, watch } from "vue";
 import type {
     AdminUptimeBucket,
     AdminUptimeResponse,
@@ -11,6 +11,7 @@ import {
     formatDurationMinutes,
     formatHourRange,
 } from "../utils/format";
+import SegmentedControl, { type SegmentedOption } from "./SegmentedControl.vue";
 
 const props = defineProps<{
     uptime: AdminUptimeResponse | null;
@@ -22,8 +23,20 @@ const emit = defineEmits<{
     "update:window": [value: UptimeWindow];
 }>();
 
-const windows: UptimeWindow[] = ["72h", "30d", "90d"];
+const windowOptions: readonly SegmentedOption<UptimeWindow>[] = [
+    { value: "72h", label: "72h" },
+    { value: "30d", label: "30d" },
+    { value: "90d", label: "90d" },
+];
+
 const hoverIndex = ref<number | null>(null);
+
+watch(
+    () => props.window,
+    () => {
+        hoverIndex.value = null;
+    },
+);
 
 const buckets = computed(() => props.uptime?.buckets ?? []);
 
@@ -115,8 +128,6 @@ function bucketHeading(bucket: AdminUptimeBucket): string {
     }
     return formatCalendarDayUtc(bucket.label);
 }
-
-const placeholderBars = computed(() => (props.window === "30d" ? 30 : props.window === "90d" ? 90 : 72));
 </script>
 
 <template>
@@ -152,60 +163,37 @@ const placeholderBars = computed(() => (props.window === "30d" ? 30 : props.wind
                     </span>
                 </div>
 
-                <div
-                    role="group"
-                    aria-label="Uptime window"
-                    class="inline-flex h-7 items-center rounded-lg border border-neutral-200 bg-white p-0.5 dark:border-neutral-800 dark:bg-neutral-950"
-                >
-                    <button
-                        v-for="w in windows"
-                        :key="w"
-                        type="button"
-                        class="h-full rounded-md px-2 text-[13px] font-medium tabular-nums transition-colors duration-150"
-                        :class="
-                            props.window === w
-                                ? 'bg-neutral-950 text-white dark:bg-white dark:text-neutral-950'
-                                : 'text-neutral-500 hover:text-neutral-950 dark:text-neutral-400 dark:hover:text-white'
-                        "
-                        @click="emit('update:window', w)"
-                    >
-                        {{ w }}
-                    </button>
-                </div>
+                <SegmentedControl
+                    :model-value="props.window"
+                    :options="windowOptions"
+                    label="Uptime window"
+                    @update:model-value="emit('update:window', $event)"
+                />
             </div>
         </div>
 
-        <div
+        <USkeleton
             v-if="loading && buckets.length === 0"
-            class="flex h-8 items-stretch gap-[2px] sm:gap-[3px]"
+            class="h-8 w-full rounded-md"
             aria-hidden="true"
-        >
-            <div
-                v-for="i in placeholderBars"
-                :key="i"
-                class="flex-1 animate-pulse rounded-[2px] bg-neutral-100 dark:bg-neutral-900"
-            />
-        </div>
+        />
 
         <div
             v-else
             class="relative"
-            @mouseleave="hoverIndex = null"
+            @pointerleave="hoverIndex = null"
         >
             <div
-                class="flex h-8 items-stretch gap-[2px] sm:gap-[3px]"
+                class="group/bars flex h-8 items-stretch gap-[2px] sm:gap-[3px]"
                 role="img"
                 aria-label="Service uptime history"
             >
                 <div
                     v-for="(bucket, idx) in buckets"
                     :key="bucket.start_unix"
-                    class="flex-1 cursor-default rounded-[2px] transition-opacity duration-150"
-                    :class="[
-                        barColorClass(bucket.status),
-                        hoverIndex !== null && hoverIndex !== idx ? 'opacity-35' : 'opacity-100',
-                    ]"
-                    @mouseenter="hoverIndex = idx"
+                    class="flex-1 cursor-default rounded-[2px] transition-opacity duration-150 group-hover/bars:opacity-35 hover:opacity-100!"
+                    :class="barColorClass(bucket.status)"
+                    @pointerenter="hoverIndex = idx"
                 />
             </div>
 
@@ -243,9 +231,9 @@ const placeholderBars = computed(() => (props.window === "30d" ? 30 : props.wind
 
         <div class="mt-2.5 flex items-center gap-3 text-[13px] text-neutral-500 tabular-nums dark:text-neutral-400">
             <span class="shrink-0">{{ startAxisLabel }}</span>
-            <span class="h-px flex-1 bg-neutral-200 dark:bg-neutral-800" aria-hidden="true" />
+            <USeparator class="flex-1" />
             <span class="shrink-0">{{ centerAxisSummary }}</span>
-            <span class="hidden h-px flex-1 bg-neutral-200 sm:block dark:bg-neutral-800" aria-hidden="true" />
+            <USeparator class="hidden flex-1 sm:block" />
             <span class="shrink-0">{{ endAxisLabel }}</span>
         </div>
     </section>

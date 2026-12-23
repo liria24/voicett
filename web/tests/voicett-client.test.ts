@@ -1,4 +1,4 @@
-import { describe, expect, test } from "bun:test";
+import { beforeEach, describe, expect, test } from "bun:test";
 import type { EnvRecord } from "../src/server/env";
 import {
     VoicettApiError,
@@ -9,11 +9,22 @@ import {
     normalizeFeedbackFilter,
     normalizeTimeRange,
     normalizeUptimeWindow,
+    resetVoicettCacheForTest,
     updateVoicettFeedbackStatus,
 } from "../src/server/voicett-client";
 import type { FetchLike } from "../src/server/voicett-client";
 
+function makeJwt(expUnixSec: number, sub = "worker"): string {
+    const encode = (obj: object) =>
+        btoa(JSON.stringify(obj)).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/g, "");
+    return `${encode({ alg: "ES256", typ: "JWT" })}.${encode({ sub, exp: expUnixSec })}.sig`;
+}
+
 describe("voicett OIDC client", () => {
+    beforeEach(() => {
+        resetVoicettCacheForTest();
+    });
+
     test("acquires token from VOICETT_OIDC binding", async () => {
         const env: EnvRecord = {
             VOICETT_OIDC: {
@@ -21,6 +32,29 @@ describe("voicett OIDC client", () => {
             },
         };
         expect(await acquireVoicettAuthToken(env)).toBe("es256.jwt.token");
+    });
+
+    test("caches JWT until 60s before exp and refreshes after expiry", async () => {
+        let mints = 0;
+        const env: EnvRecord = {
+            OIDC_AUDIENCE: "https://voicett-api.internal",
+            VOICETT_OIDC: {
+                getToken: async () => {
+                    mints++;
+                    return makeJwt(2000 + mints * 1000);
+                },
+            },
+        };
+
+        const t1 = await acquireVoicettAuthToken(env, { nowMs: 1_000_000 });
+        const t2 = await acquireVoicettAuthToken(env, { nowMs: 2_500_000 });
+        expect(t1).toBe(t2);
+        expect(mints).toBe(1);
+
+        // Within 60s expiry buffer (exp = 3000s -> buffer at 2940s)
+        const t3 = await acquireVoicettAuthToken(env, { nowMs: 2_950_000 });
+        expect(t3).not.toBe(t1);
+        expect(mints).toBe(2);
     });
 
     test("supports object return shape { token } from OIDC binding", async () => {
@@ -48,7 +82,7 @@ describe("voicett OIDC client", () => {
         expect(await acquireVoicettAuthToken(env)).toBe("dev-only-token");
     });
 
-    test("degrades gracefully when overview fails but health responds", async () => {
+    test("degrades gracefully when overview returns HTTP 401 and health responds", async () => {
         const mockFetch: FetchLike = async (input) => {
             const url = String(input);
             if (url.endsWith("/health")) {
@@ -73,6 +107,25 @@ describe("voicett OIDC client", () => {
         expect(res.error).toContain("401");
     });
 
+    test("skips redundant /health probe when upstream is already unreachable", async () => {
+        const requestedPaths: string[] = [];
+        const mockFetch: FetchLike = async (input) => {
+            requestedPaths.push(new URL(String(input)).pathname);
+            throw new Error("network timeout");
+        };
+
+        const env: EnvRecord = {
+            VOICETT_API_BASE_URL: "https://api.voicett.liria.me",
+            VOICETT_OIDC: {
+                getToken: async () => "valid-token",
+            },
+        };
+
+        const res = await fetchVoicettOverviewEnvelope(env, mockFetch);
+        expect(res.online).toBe(false);
+        expect(requestedPaths).toEqual(["/v1/admin/overview"]);
+    });
+
     test("normalizes time ranges, uptime windows, and feedback filters safely", () => {
         expect(normalizeTimeRange("7d")).toBe("7d");
         expect(normalizeTimeRange("30d")).toBe("30d");
@@ -88,7 +141,7 @@ describe("voicett OIDC client", () => {
         expect(normalizeFeedbackFilter("anything")).toBe("all");
     });
 
-    test("skips redundant /health probe on overview happy path and reuses shared OIDC token", async () => {
+    test("reuses short-TTL read cache, bypasses on refresh, and invalidates feedback on PATCH", async () => {
         let tokenMints = 0;
         const requestedPaths: string[] = [];
         const mockFetch: FetchLike = async (input, init) => {
@@ -154,12 +207,27 @@ describe("voicett OIDC client", () => {
         };
 
         const token = await acquireVoicettAuthToken(env);
-        const [ov, ts, fb, upd] = await Promise.all([
+        const [ov, ts, fb] = await Promise.all([
             fetchVoicettOverviewEnvelope(env, { fetchImpl: mockFetch, token }),
             fetchVoicettTimeSeries(env, "24h", { fetchImpl: mockFetch, token }),
             fetchVoicettFeedback(env, "open", 50, { fetchImpl: mockFetch, token }),
-            updateVoicettFeedbackStatus(env, 7, "resolved", { fetchImpl: mockFetch, token }),
         ]);
+
+        // Second cached call does not hit upstream
+        await fetchVoicettTimeSeries(env, "24h", { fetchImpl: mockFetch, token });
+        expect(requestedPaths.filter((p) => p.includes("/timeseries")).length).toBe(1);
+
+        // refresh: true bypasses short-TTL read cache
+        await fetchVoicettTimeSeries(env, "24h", { fetchImpl: mockFetch, token, refresh: true });
+        expect(requestedPaths.filter((p) => p.includes("/timeseries")).length).toBe(2);
+
+        // PATCH invalidates cached feedback reads
+        const upd = await updateVoicettFeedbackStatus(env, 7, "resolved", {
+            fetchImpl: mockFetch,
+            token,
+        });
+        await fetchVoicettFeedback(env, "open", 50, { fetchImpl: mockFetch, token });
+        expect(requestedPaths.filter((p) => p.startsWith("GET /v1/admin/feedback")).length).toBe(2);
 
         expect(tokenMints).toBe(1);
         expect(ov.online).toBe(true);
