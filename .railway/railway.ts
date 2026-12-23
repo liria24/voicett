@@ -27,13 +27,6 @@ export default defineRailway(() => {
                 },
             },
         },
-        networking: {
-            customDomains: {
-                "api.voicett.liria.me": {
-                    port: 8080,
-                },
-            },
-        },
         volumeMounts: {
             "/data": voicettData,
         },

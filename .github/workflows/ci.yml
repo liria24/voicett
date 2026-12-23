@@ -115,7 +115,6 @@ jobs:
             assert.deepEqual(svc.variables.OIDC_AUDIENCE, { type: "literal", value: "https://voicett-api.internal" }, "OIDC_AUDIENCE must be declared");
             assert.equal("OIDC_ISSUER" in svc.variables, true, "OIDC_ISSUER must be declared");
             assert.equal("OIDC_ALLOWED_SUBJECTS" in svc.variables, true, "OIDC_ALLOWED_SUBJECTS must be declared");
-            assert.deepEqual(svc.networking?.customDomains?.["api.voicett.liria.me"], { port: 8080 }, "voicett custom domain must map to port 8080");
           '
 
   web:
