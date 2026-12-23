@@ -79,11 +79,14 @@ async function signInWithDiscord(): Promise<void> {
             <div
                 class="rounded-2xl border border-neutral-200 bg-white p-8 dark:border-neutral-800 dark:bg-neutral-950"
             >
-                <h1
-                    class="text-[26px] font-semibold leading-tight tracking-[-0.03em] text-neutral-950 dark:text-white"
-                >
-                    voicett
-                </h1>
+                <div class="flex items-center gap-2.5">
+                    <BrandIcon size="md" />
+                    <h1
+                        class="text-[26px] font-semibold leading-tight tracking-[-0.03em] text-neutral-950 dark:text-white"
+                    >
+                        voicett
+                    </h1>
+                </div>
                 <p class="mt-1.5 text-[14px] text-neutral-500 dark:text-neutral-400">
                     {{ hasOAuthQuery ? "Authorize MCP client" : "Owner console" }}
                 </p>
@@ -108,7 +111,16 @@ async function signInWithDiscord(): Promise<void> {
                 />
             </div>
 
-            <div class="mt-4 text-center">
+            <div class="mt-4 flex items-center justify-center gap-4">
+                <UButton
+                    to="/uptime"
+                    color="neutral"
+                    variant="link"
+                    size="sm"
+                    label="Status"
+                    class="text-neutral-500 hover:text-neutral-950 dark:text-neutral-400 dark:hover:text-white"
+                />
+                <span class="text-neutral-300 dark:text-neutral-700" aria-hidden="true">·</span>
                 <UButton
                     to="/invite"
                     external

@@ -1,4 +1,7 @@
 export default defineAppConfig({
+    brand: {
+        icon: "/icon.png",
+    },
     ui: {
         colors: {
             primary: "neutral",

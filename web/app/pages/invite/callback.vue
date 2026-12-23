@@ -63,6 +63,15 @@ const quickCommands = [
         class="flex min-h-screen items-center justify-center bg-neutral-50 px-4 py-12 dark:bg-black"
     >
         <div class="w-full max-w-[440px]">
+            <div class="mb-6 flex items-center gap-2">
+                <BrandIcon size="sm" />
+                <span
+                    class="text-[15px] font-semibold tracking-[-0.025em] text-neutral-950 dark:text-white"
+                >
+                    voicett
+                </span>
+            </div>
+
             <div
                 class="rounded-2xl border border-neutral-200 bg-white p-8 dark:border-neutral-800 dark:bg-neutral-950"
             >

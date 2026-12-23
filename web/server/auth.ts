@@ -86,6 +86,7 @@ export default defineAuth(({ request, requestOrigin }) => {
             afterSignIn: "/admin",
             pages: {
                 "/admin/**": "user",
+                "/uptime": false,
             },
             policy: {
                 recheck: "5m",

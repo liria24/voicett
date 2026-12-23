@@ -228,6 +228,16 @@ export interface AdminUptimeResponse {
     buckets: AdminUptimeBucket[];
 }
 
+export type PublicServiceStatus = "operational" | "degraded" | "outage" | "unknown";
+
+export interface PublicUptimeResponse {
+    status: PublicServiceStatus;
+    checked_at: string;
+    window: UptimeWindow;
+    uptime: AdminUptimeResponse | null;
+    stale: boolean;
+}
+
 export interface DailyActivityItem {
     day: string;
     requests: number;

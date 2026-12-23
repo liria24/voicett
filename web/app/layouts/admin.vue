@@ -41,6 +41,13 @@ const primaryNavItems = computed<NavigationMenuItem[]>(() => [
 
 const secondaryNavItems: NavigationMenuItem[] = [
     {
+        label: "Public status",
+        icon: "i-ph-heartbeat",
+        to: "/uptime",
+        target: "_blank",
+        external: true,
+    },
+    {
         label: "Invite bot",
         icon: "i-ph-user-plus",
         to: "/invite",
@@ -93,8 +100,11 @@ async function handleSignOut(): Promise<void> {
                     :class="collapsed ? 'mx-auto justify-center' : 'w-full'"
                     aria-label="voicett home"
                 >
-                    <UIcon v-if="collapsed" name="i-ph-waveform" class="h-5 w-5 shrink-0" />
-                    <span v-else class="text-[15px] font-semibold tracking-[-0.025em]">
+                    <BrandIcon :size="collapsed ? 'md' : 'sm'" />
+                    <span
+                        v-if="!collapsed"
+                        class="text-[15px] font-semibold tracking-[-0.025em]"
+                    >
                         voicett
                     </span>
                 </ULink>
