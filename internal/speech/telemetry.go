@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"log/slog"
 	"math"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -29,6 +30,26 @@ var latencyBucketBoundsMs = [latencyBucketCount]int64{
 }
 
 type metricsSinkKey struct{}
+type telemetryGuildIDKey struct{}
+
+// WithTelemetryGuildID attaches a guild ID to ctx for privacy-safe daily usage counting
+// without altering SynthesisRequest or CacheKeyV3 cross-guild cache sharing.
+func WithTelemetryGuildID(ctx context.Context, guildID string) context.Context {
+	gid := strings.TrimSpace(guildID)
+	if gid == "" {
+		return ctx
+	}
+	return context.WithValue(ctx, telemetryGuildIDKey{}, gid)
+}
+
+// TelemetryGuildIDFromContext retrieves the guild ID attached via WithTelemetryGuildID.
+func TelemetryGuildIDFromContext(ctx context.Context) string {
+	if ctx == nil {
+		return ""
+	}
+	gid, _ := ctx.Value(telemetryGuildIDKey{}).(string)
+	return gid
+}
 
 // SynthesisMetrics collects per-request timing/slot metadata from speech providers
 // (e.g. X-VV-* headers from voicevox-go) without allocating when telemetry is absent.
@@ -257,6 +278,39 @@ type TelemetryResponse struct {
 	Last7d        TelemetryWindowSummary   `json:"last_7d"`
 }
 
+// TelemetryTimeBucket represents an aggregated hourly time-series bucket across providers.
+type TelemetryTimeBucket struct {
+	WindowStart       int64   `json:"window_start"`
+	WindowSeconds     int64   `json:"window_seconds"`
+	Requests          int64   `json:"requests"`
+	CacheHits         int64   `json:"cache_hits"`
+	CacheHitRate      float64 `json:"cache_hit_rate"`
+	Errors            int64   `json:"errors"`
+	RTF               float64 `json:"rtf"`
+	P50Ms             int64   `json:"p50_ms"`
+	P95Ms             int64   `json:"p95_ms"`
+	PeakActiveVCs     int64   `json:"peak_active_vcs"`
+	PeakParentRSSMB   float64 `json:"peak_parent_rss_mb"`
+	PeakVoicevoxRSSMB float64 `json:"peak_voicevox_rss_mb"`
+	PeakOJTRSSMB      float64 `json:"peak_ojt_rss_mb"`
+	VoicevoxRequests  int64   `json:"voicevox_requests"`
+	ChibiRequests     int64   `json:"chibi_requests"`
+	OpenJTalkRequests int64   `json:"openjtalk_requests"`
+}
+
+type guildDayKey struct {
+	dayUTC  string
+	guildID string
+}
+
+type guildUsagePending struct {
+	requests        int64
+	cacheHits       int64
+	errors          int64
+	audioMsSum      int64
+	activeVCSeconds int64
+}
+
 // TelemetryCollectorConfig configures TelemetryCollector.
 type TelemetryCollectorConfig struct {
 	Store               store.TelemetryStore
@@ -306,6 +360,10 @@ type TelemetryCollector struct {
 	lastVVPID       int
 	lastVVEvictions uint64
 	lastPruneUnix   int64
+
+	guildMu      sync.Mutex
+	guildPending map[guildDayKey]*guildUsagePending
+	activeGuilds map[string]time.Time
 }
 
 var knownTelemetryProviders = []string{ProviderOpenJTalk, ProviderChibi, ProviderVoicevox}
@@ -363,6 +421,8 @@ func NewTelemetryCollector(cfg TelemetryCollectorConfig) *TelemetryCollector {
 		retentionDays:  retentionDays,
 		readRSS:        readRSS,
 		providers:      providers,
+		guildPending:   make(map[guildDayKey]*guildUsagePending),
+		activeGuilds:   make(map[string]time.Time),
 	}
 	c.windowStartUnix.Store(truncateWindowStart(nowFn().UTC(), rollupInterval).Unix())
 	return c
@@ -395,8 +455,73 @@ func (c *TelemetryCollector) ObserveActiveVCs(n int) {
 	updateAtomicMaxInt64(&c.peakActiveVCs, int64(n))
 }
 
+// ObserveGuildSessionJoined starts tracking active VC duration for guildID.
+func (c *TelemetryCollector) ObserveGuildSessionJoined(guildID string) {
+	if c == nil {
+		return
+	}
+	gid := strings.TrimSpace(guildID)
+	if gid == "" {
+		return
+	}
+	now := c.nowFn().UTC()
+	c.guildMu.Lock()
+	if _, exists := c.activeGuilds[gid]; !exists {
+		c.activeGuilds[gid] = now
+	}
+	c.guildMu.Unlock()
+}
+
+// ObserveGuildSessionLeft credits elapsed VC duration for guildID and removes it from active tracking.
+func (c *TelemetryCollector) ObserveGuildSessionLeft(guildID string) {
+	if c == nil {
+		return
+	}
+	gid := strings.TrimSpace(guildID)
+	if gid == "" {
+		return
+	}
+	now := c.nowFn().UTC()
+	c.guildMu.Lock()
+	if since, ok := c.activeGuilds[gid]; ok {
+		c.creditGuildDurationLocked(gid, since, now)
+		delete(c.activeGuilds, gid)
+	}
+	c.guildMu.Unlock()
+}
+
+func (c *TelemetryCollector) creditActiveGuildsLocked(now time.Time) {
+	for gid, since := range c.activeGuilds {
+		c.creditGuildDurationLocked(gid, since, now)
+		c.activeGuilds[gid] = now
+	}
+}
+
+func (c *TelemetryCollector) creditGuildDurationLocked(guildID string, since, now time.Time) {
+	if guildID == "" || !now.After(since) {
+		return
+	}
+	sec := int64(now.Sub(since).Seconds())
+	if sec <= 0 {
+		return
+	}
+	day := now.UTC().Format("2006-01-02")
+	k := guildDayKey{dayUTC: day, guildID: guildID}
+	p := c.guildPending[k]
+	if p == nil {
+		p = &guildUsagePending{}
+		c.guildPending[k] = p
+	}
+	p.activeVCSeconds += sec
+}
+
 // Record updates lock-free atomic counters for a completed synthesis request.
 func (c *TelemetryCollector) Record(provider string, cacheHit bool, err error, wallMs int64, sink *SynthesisMetrics, opusBlob []byte) {
+	c.RecordForGuild("", provider, cacheHit, err, wallMs, sink, opusBlob)
+}
+
+// RecordForGuild updates global provider telemetry and optional privacy-safe per-guild daily counters.
+func (c *TelemetryCollector) RecordForGuild(guildID, provider string, cacheHit bool, err error, wallMs int64, sink *SynthesisMetrics, opusBlob []byte) {
 	if c == nil {
 		return
 	}
@@ -407,6 +532,7 @@ func (c *TelemetryCollector) Record(provider string, cacheHit bool, err error, w
 	}
 	if err != nil {
 		pc.errors.Add(1)
+		c.recordGuildDelta(guildID, 1, boolToInt64(cacheHit), 1, 0)
 		return
 	}
 
@@ -441,6 +567,34 @@ func (c *TelemetryCollector) Record(provider string, cacheHit bool, err error, w
 	if !cacheHit {
 		pc.hist[latencyBucketIndex(max(wallMs, 0))].Add(1)
 	}
+	c.recordGuildDelta(guildID, 1, boolToInt64(cacheHit), 0, audioMs)
+}
+
+func (c *TelemetryCollector) recordGuildDelta(guildID string, reqs, hits, errs, audioMs int64) {
+	gid := strings.TrimSpace(guildID)
+	if gid == "" {
+		return
+	}
+	day := c.nowFn().UTC().Format("2006-01-02")
+	k := guildDayKey{dayUTC: day, guildID: gid}
+	c.guildMu.Lock()
+	p := c.guildPending[k]
+	if p == nil {
+		p = &guildUsagePending{}
+		c.guildPending[k] = p
+	}
+	p.requests += reqs
+	p.cacheHits += hits
+	p.errors += errs
+	p.audioMsSum += audioMs
+	c.guildMu.Unlock()
+}
+
+func boolToInt64(b bool) int64 {
+	if b {
+		return 1
+	}
+	return 0
 }
 
 type vvStatusTelemetry struct {
@@ -500,6 +654,12 @@ func (c *TelemetryCollector) SampleOnce(ctx context.Context) {
 			c.liveOJTRSS.Store(0)
 		}
 	}
+
+	c.guildMu.Lock()
+	if len(c.activeGuilds) > 0 {
+		c.creditActiveGuildsLocked(c.nowFn().UTC())
+	}
+	c.guildMu.Unlock()
 }
 
 // FlushWindow atomically rotates the current window counters. If no VCs were active and no
@@ -545,8 +705,32 @@ func (c *TelemetryCollector) FlushWindow(ctx context.Context) error {
 		}
 	}
 
+	c.guildMu.Lock()
+	if len(c.activeGuilds) > 0 {
+		c.creditActiveGuildsLocked(now)
+	}
+	guildRows := make([]store.GuildUsageDailyRow, 0, len(c.guildPending))
+	for k, p := range c.guildPending {
+		if p.requests == 0 && p.errors == 0 && p.activeVCSeconds == 0 {
+			continue
+		}
+		guildRows = append(guildRows, store.GuildUsageDailyRow{
+			DayUTC:          k.dayUTC,
+			GuildID:         k.guildID,
+			Requests:        p.requests,
+			CacheHits:       p.cacheHits,
+			Errors:          p.errors,
+			AudioMsSum:      p.audioMsSum,
+			ActiveVCSeconds: p.activeVCSeconds,
+		})
+	}
+	if len(c.guildPending) > 0 {
+		c.guildPending = make(map[guildDayKey]*guildUsagePending)
+	}
+	c.guildMu.Unlock()
+
 	// Silent-when-idle invariant: zero DB writes and zero log lines when inactive.
-	if peakActive == 0 && totalReqs == 0 && evictions == 0 {
+	if peakActive == 0 && totalReqs == 0 && evictions == 0 && len(guildRows) == 0 {
 		return nil
 	}
 
@@ -598,6 +782,14 @@ func (c *TelemetryCollector) FlushWindow(ctx context.Context) error {
 			c.logger.Warn("failed to persist tts telemetry rollup", slog.Any("err", err))
 			firstErr = err
 		}
+		if len(guildRows) > 0 {
+			if err := c.store.UpsertGuildUsageDaily(ctx, guildRows); err != nil {
+				c.logger.Warn("failed to persist guild usage daily rollup", slog.Any("err", err))
+				if firstErr == nil {
+					firstErr = err
+				}
+			}
+		}
 		c.sampleMu.Lock()
 		shouldPrune := c.lastPruneUnix == 0 || now.Unix()-c.lastPruneUnix >= int64(telemetryPruneInterval/time.Second)
 		if shouldPrune {
@@ -608,6 +800,9 @@ func (c *TelemetryCollector) FlushWindow(ctx context.Context) error {
 			cutoff := now.Add(-time.Duration(c.retentionDays) * 24 * time.Hour)
 			if _, err := c.store.PruneTelemetryRollup(ctx, cutoff); err != nil {
 				c.logger.Warn("failed to prune old tts telemetry rollups", slog.Any("err", err))
+			}
+			if _, err := c.store.PruneGuildUsageDaily(ctx, cutoff.UTC().Format("2006-01-02")); err != nil {
+				c.logger.Warn("failed to prune old guild usage daily rows", slog.Any("err", err))
 			}
 		}
 	}
@@ -848,3 +1043,203 @@ func aggregateRollupRows(rows []store.TelemetryRollupRow) TelemetryWindowSummary
 
 func round1(v float64) float64 { return math.Round(v*10) / 10 }
 func round3(v float64) float64 { return math.Round(v*1000) / 1000 }
+
+// TimeSeries returns ordered hourly telemetry buckets from since through the live current window.
+func (c *TelemetryCollector) TimeSeries(ctx context.Context, since time.Time) ([]TelemetryTimeBucket, error) {
+	now := c.nowFn().UTC()
+	type accum struct {
+		bucket   TelemetryTimeBucket
+		synthSum int64
+		audioSum int64
+	}
+	byWindow := make(map[int64]*accum)
+
+	if c.store != nil {
+		rows, err := c.store.QueryTelemetryRollup(ctx, since)
+		if err != nil {
+			return nil, err
+		}
+		for _, r := range rows {
+			a := byWindow[r.WindowStart]
+			if a == nil {
+				a = &accum{
+					bucket: TelemetryTimeBucket{
+						WindowStart:   r.WindowStart,
+						WindowSeconds: r.WindowSeconds,
+					},
+				}
+				byWindow[r.WindowStart] = a
+			}
+			if r.WindowSeconds > a.bucket.WindowSeconds {
+				a.bucket.WindowSeconds = r.WindowSeconds
+			}
+			a.bucket.Requests += r.Requests
+			a.bucket.CacheHits += r.CacheHits
+			a.bucket.Errors += r.Errors
+			a.synthSum += r.SynthMsSum
+			a.audioSum += r.AudioMsSum
+			if r.P50Ms > a.bucket.P50Ms {
+				a.bucket.P50Ms = r.P50Ms
+			}
+			if r.P95Ms > a.bucket.P95Ms {
+				a.bucket.P95Ms = r.P95Ms
+			}
+			if r.PeakActiveVCs > a.bucket.PeakActiveVCs {
+				a.bucket.PeakActiveVCs = r.PeakActiveVCs
+			}
+			if r.PeakParentRSSMB > a.bucket.PeakParentRSSMB {
+				a.bucket.PeakParentRSSMB = r.PeakParentRSSMB
+			}
+			if r.PeakVoicevoxRSSMB > a.bucket.PeakVoicevoxRSSMB {
+				a.bucket.PeakVoicevoxRSSMB = r.PeakVoicevoxRSSMB
+			}
+			if r.PeakOJTRSSMB > a.bucket.PeakOJTRSSMB {
+				a.bucket.PeakOJTRSSMB = r.PeakOJTRSSMB
+			}
+			switch r.Provider {
+			case ProviderVoicevox:
+				a.bucket.VoicevoxRequests += r.Requests
+			case ProviderChibi:
+				a.bucket.ChibiRequests += r.Requests
+			case ProviderOpenJTalk:
+				a.bucket.OpenJTalkRequests += r.Requests
+			}
+		}
+	}
+
+	// Merge current in-progress window if it has activity or falls within range.
+	cur := c.currentWindowSummary(now)
+	if cur.WindowStart >= since.UTC().Unix() && (cur.Requests > 0 || cur.PeakActiveVCs > 0) {
+		a := byWindow[cur.WindowStart]
+		if a == nil {
+			a = &accum{
+				bucket: TelemetryTimeBucket{
+					WindowStart:   cur.WindowStart,
+					WindowSeconds: cur.WindowSeconds,
+				},
+			}
+			byWindow[cur.WindowStart] = a
+		}
+		if cur.WindowSeconds > a.bucket.WindowSeconds {
+			a.bucket.WindowSeconds = cur.WindowSeconds
+		}
+		a.bucket.Requests += cur.Requests
+		a.bucket.CacheHits += cur.CacheHits
+		a.bucket.Errors += cur.Errors
+		for name, ps := range cur.Providers {
+			a.synthSum += ps.SynthMsSum
+			a.audioSum += ps.AudioMsSum
+			switch name {
+			case ProviderVoicevox:
+				a.bucket.VoicevoxRequests += ps.Requests
+			case ProviderChibi:
+				a.bucket.ChibiRequests += ps.Requests
+			case ProviderOpenJTalk:
+				a.bucket.OpenJTalkRequests += ps.Requests
+			}
+		}
+		if cur.P50Ms > a.bucket.P50Ms {
+			a.bucket.P50Ms = cur.P50Ms
+		}
+		if cur.P95Ms > a.bucket.P95Ms {
+			a.bucket.P95Ms = cur.P95Ms
+		}
+		if cur.PeakActiveVCs > a.bucket.PeakActiveVCs {
+			a.bucket.PeakActiveVCs = cur.PeakActiveVCs
+		}
+		if cur.PeakParentRSSMB > a.bucket.PeakParentRSSMB {
+			a.bucket.PeakParentRSSMB = cur.PeakParentRSSMB
+		}
+		if cur.PeakVoicevoxRSSMB > a.bucket.PeakVoicevoxRSSMB {
+			a.bucket.PeakVoicevoxRSSMB = cur.PeakVoicevoxRSSMB
+		}
+		if cur.PeakOJTRSSMB > a.bucket.PeakOJTRSSMB {
+			a.bucket.PeakOJTRSSMB = cur.PeakOJTRSSMB
+		}
+	}
+
+	keys := make([]int64, 0, len(byWindow))
+	for ts := range byWindow {
+		keys = append(keys, ts)
+	}
+	slices.Sort(keys)
+
+	out := make([]TelemetryTimeBucket, 0, len(keys))
+	for _, ts := range keys {
+		a := byWindow[ts]
+		if a.bucket.Requests > 0 {
+			a.bucket.CacheHitRate = round3(float64(a.bucket.CacheHits) / float64(a.bucket.Requests))
+		}
+		if a.audioSum > 0 {
+			a.bucket.RTF = round3(float64(a.synthSum) / float64(a.audioSum))
+		}
+		a.bucket.PeakParentRSSMB = round1(a.bucket.PeakParentRSSMB)
+		a.bucket.PeakVoicevoxRSSMB = round1(a.bucket.PeakVoicevoxRSSMB)
+		a.bucket.PeakOJTRSSMB = round1(a.bucket.PeakOJTRSSMB)
+		out = append(out, a.bucket)
+	}
+	return out, nil
+}
+
+// GuildUsageSince returns per-guild daily usage aggregates from sinceDayUTC through live unflushed activity.
+func (c *TelemetryCollector) GuildUsageSince(ctx context.Context, since time.Time) ([]store.GuildUsageAggregate, error) {
+	now := c.nowFn().UTC()
+	sinceDay := since.UTC().Format("2006-01-02")
+	merged := make(map[string]*store.GuildUsageAggregate)
+
+	if c.store != nil {
+		rows, err := c.store.QueryGuildUsageSince(ctx, sinceDay)
+		if err != nil {
+			return nil, err
+		}
+		for _, r := range rows {
+			cp := r
+			merged[r.GuildID] = &cp
+		}
+	}
+
+	c.guildMu.Lock()
+	if len(c.activeGuilds) > 0 {
+		c.creditActiveGuildsLocked(now)
+	}
+	for k, p := range c.guildPending {
+		if k.dayUTC < sinceDay {
+			continue
+		}
+		agg := merged[k.guildID]
+		if agg == nil {
+			agg = &store.GuildUsageAggregate{GuildID: k.guildID}
+			merged[k.guildID] = agg
+		}
+		agg.Requests += p.requests
+		agg.CacheHits += p.cacheHits
+		agg.Errors += p.errors
+		agg.AudioMsSum += p.audioMsSum
+		agg.ActiveVCSeconds += p.activeVCSeconds
+		if k.dayUTC > agg.LastActiveDay {
+			agg.LastActiveDay = k.dayUTC
+		}
+	}
+	c.guildMu.Unlock()
+
+	out := make([]store.GuildUsageAggregate, 0, len(merged))
+	for _, agg := range merged {
+		out = append(out, *agg)
+	}
+	slices.SortFunc(out, func(a, b store.GuildUsageAggregate) int {
+		if a.Requests != b.Requests {
+			if a.Requests > b.Requests {
+				return -1
+			}
+			return 1
+		}
+		if a.ActiveVCSeconds != b.ActiveVCSeconds {
+			if a.ActiveVCSeconds > b.ActiveVCSeconds {
+				return -1
+			}
+			return 1
+		}
+		return strings.Compare(a.GuildID, b.GuildID)
+	})
+	return out, nil
+}

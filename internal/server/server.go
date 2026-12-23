@@ -8,28 +8,42 @@ import (
 	"log/slog"
 	"net"
 	"net/http"
+	"strconv"
 	"strings"
 	"sync/atomic"
 	"time"
 
+	"github.com/liria24/voicett/internal/oidc"
 	"github.com/liria24/voicett/internal/supervisor"
 )
 
 // HealthProvider supplies current module statuses for GET /health.
 type HealthProvider func() map[string]bool
 
+// TokenVerifier validates incoming OIDC JWT bearer tokens.
+type TokenVerifier interface {
+	Verify(ctx context.Context, rawToken string) (oidc.VerifiedClaims, error)
+}
+
 // Config configures the lightweight voicett HTTP server.
 type Config struct {
 	Addr                 string
 	TelemetryBearerToken string
+	OIDCVerifier         TokenVerifier
+	AllowStaticBearer    bool
 }
 
-// Server serves sleep-safe GET /health and optional Bearer-authenticated GET /v1/telemetry.
+// Server serves sleep-safe GET /health, OIDC-protected GET /v1/telemetry,
+// and strictly OIDC-only GET /v1/admin/* observability endpoints.
 type Server struct {
-	cfg         Config
-	healthFn    HealthProvider
-	telemetryFn atomic.Pointer[func(context.Context) (any, error)]
-	logger      *slog.Logger
+	cfg               Config
+	healthFn          HealthProvider
+	telemetryFn       atomic.Pointer[func(context.Context) (any, error)]
+	adminOwnersFn     atomic.Pointer[func(context.Context) (any, error)]
+	adminOverviewFn   atomic.Pointer[func(context.Context) (any, error)]
+	adminTimeSeriesFn atomic.Pointer[func(context.Context, string) (any, error)]
+	adminGuildsFn     atomic.Pointer[func(context.Context, string, int) (any, error)]
+	logger            *slog.Logger
 
 	server  *http.Server
 	healthy atomic.Bool
@@ -42,6 +56,42 @@ func (s *Server) SetTelemetryProvider(fn func(context.Context) (any, error)) {
 		return
 	}
 	s.telemetryFn.Store(&fn)
+}
+
+// SetAdminOwnersProvider registers the handler backing GET /v1/admin/owners.
+func (s *Server) SetAdminOwnersProvider(fn func(context.Context) (any, error)) {
+	if fn == nil {
+		s.adminOwnersFn.Store(nil)
+		return
+	}
+	s.adminOwnersFn.Store(&fn)
+}
+
+// SetAdminOverviewProvider registers the handler backing GET /v1/admin/overview.
+func (s *Server) SetAdminOverviewProvider(fn func(context.Context) (any, error)) {
+	if fn == nil {
+		s.adminOverviewFn.Store(nil)
+		return
+	}
+	s.adminOverviewFn.Store(&fn)
+}
+
+// SetAdminTimeSeriesProvider registers the handler backing GET /v1/admin/timeseries.
+func (s *Server) SetAdminTimeSeriesProvider(fn func(context.Context, string) (any, error)) {
+	if fn == nil {
+		s.adminTimeSeriesFn.Store(nil)
+		return
+	}
+	s.adminTimeSeriesFn.Store(&fn)
+}
+
+// SetAdminGuildsProvider registers the handler backing GET /v1/admin/guilds.
+func (s *Server) SetAdminGuildsProvider(fn func(context.Context, string, int) (any, error)) {
+	if fn == nil {
+		s.adminGuildsFn.Store(nil)
+		return
+	}
+	s.adminGuildsFn.Store(&fn)
 }
 
 // NewServer constructs the lightweight HTTP Server module.
@@ -82,6 +132,10 @@ func (s *Server) Handler() http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /health", s.handleHealth)
 	mux.HandleFunc("GET /v1/telemetry", s.handleTelemetry)
+	mux.HandleFunc("GET /v1/admin/owners", s.handleAdminOwners)
+	mux.HandleFunc("GET /v1/admin/overview", s.handleAdminOverview)
+	mux.HandleFunc("GET /v1/admin/timeseries", s.handleAdminTimeSeries)
+	mux.HandleFunc("GET /v1/admin/guilds", s.handleAdminGuilds)
 	return mux
 }
 
@@ -151,27 +205,152 @@ func (s *Server) handleTelemetry(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, snap)
 }
 
-func (s *Server) authenticateTelemetry(w http.ResponseWriter, r *http.Request) bool {
-	bearerToken := strings.TrimSpace(s.cfg.TelemetryBearerToken)
-	if bearerToken == "" {
-		writeJSONError(w, http.StatusServiceUnavailable, "auth_unavailable", "telemetry authentication is not configured")
-		return false
+func (s *Server) handleAdminOwners(w http.ResponseWriter, r *http.Request) {
+	if !s.authenticateAdminOIDC(w, r) {
+		return
 	}
+	fnPtr := s.adminOwnersFn.Load()
+	if fnPtr == nil || *fnPtr == nil {
+		writeJSONError(w, http.StatusServiceUnavailable, "admin_unavailable", "admin owners provider is not configured")
+		return
+	}
+	res, err := (*fnPtr)(r.Context())
+	if err != nil {
+		s.logger.Error("admin owners snapshot failed", slog.Any("err", err))
+		writeJSONError(w, http.StatusInternalServerError, "admin_error", "failed to read owners snapshot")
+		return
+	}
+	writeJSON(w, http.StatusOK, res)
+}
+
+func (s *Server) handleAdminOverview(w http.ResponseWriter, r *http.Request) {
+	if !s.authenticateAdminOIDC(w, r) {
+		return
+	}
+	fnPtr := s.adminOverviewFn.Load()
+	if fnPtr == nil || *fnPtr == nil {
+		writeJSONError(w, http.StatusServiceUnavailable, "admin_unavailable", "admin overview provider is not configured")
+		return
+	}
+	res, err := (*fnPtr)(r.Context())
+	if err != nil {
+		s.logger.Error("admin overview snapshot failed", slog.Any("err", err))
+		writeJSONError(w, http.StatusInternalServerError, "admin_error", "failed to read overview snapshot")
+		return
+	}
+	writeJSON(w, http.StatusOK, res)
+}
+
+func (s *Server) handleAdminTimeSeries(w http.ResponseWriter, r *http.Request) {
+	if !s.authenticateAdminOIDC(w, r) {
+		return
+	}
+	fnPtr := s.adminTimeSeriesFn.Load()
+	if fnPtr == nil || *fnPtr == nil {
+		writeJSONError(w, http.StatusServiceUnavailable, "admin_unavailable", "admin timeseries provider is not configured")
+		return
+	}
+	rangeParam := normalizeRangeParam(r.URL.Query().Get("range"))
+	res, err := (*fnPtr)(r.Context(), rangeParam)
+	if err != nil {
+		s.logger.Error("admin timeseries snapshot failed", slog.Any("err", err))
+		writeJSONError(w, http.StatusInternalServerError, "admin_error", "failed to read timeseries snapshot")
+		return
+	}
+	writeJSON(w, http.StatusOK, res)
+}
+
+func (s *Server) handleAdminGuilds(w http.ResponseWriter, r *http.Request) {
+	if !s.authenticateAdminOIDC(w, r) {
+		return
+	}
+	fnPtr := s.adminGuildsFn.Load()
+	if fnPtr == nil || *fnPtr == nil {
+		writeJSONError(w, http.StatusServiceUnavailable, "admin_unavailable", "admin guilds provider is not configured")
+		return
+	}
+	rangeParam := normalizeRangeParam(r.URL.Query().Get("range"))
+	limit := 50
+	if raw := strings.TrimSpace(r.URL.Query().Get("limit")); raw != "" {
+		if parsed, err := strconv.Atoi(raw); err == nil && parsed > 0 {
+			limit = min(parsed, 200)
+		}
+	}
+	res, err := (*fnPtr)(r.Context(), rangeParam, limit)
+	if err != nil {
+		s.logger.Error("admin guilds snapshot failed", slog.Any("err", err))
+		writeJSONError(w, http.StatusInternalServerError, "admin_error", "failed to read guilds snapshot")
+		return
+	}
+	writeJSON(w, http.StatusOK, res)
+}
+
+func normalizeRangeParam(raw string) string {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "24h", "7d", "30d":
+		return strings.ToLower(strings.TrimSpace(raw))
+	default:
+		return "24h"
+	}
+}
+
+func extractBearerToken(r *http.Request) (string, bool) {
 	authzHeader := strings.TrimSpace(r.Header.Get("Authorization"))
 	if len(authzHeader) < 7 || !strings.EqualFold(authzHeader[:7], "Bearer ") {
+		return "", false
+	}
+	token := strings.TrimSpace(authzHeader[7:])
+	return token, token != ""
+}
+
+func (s *Server) authenticateAdminOIDC(w http.ResponseWriter, r *http.Request) bool {
+	if s.cfg.OIDCVerifier == nil {
+		writeJSONError(w, http.StatusServiceUnavailable, "oidc_unavailable", "OIDC authentication is not configured")
+		return false
+	}
+	token, ok := extractBearerToken(r)
+	if !ok {
 		writeJSONError(w, http.StatusUnauthorized, "missing_bearer", "Authorization: Bearer token is required")
 		return false
 	}
-	token := strings.TrimSpace(authzHeader[7:])
-	if token == "" || subtle.ConstantTimeCompare([]byte(token), []byte(bearerToken)) != 1 {
-		writeJSONError(w, http.StatusUnauthorized, "invalid_token", "telemetry authorization failed")
+	if _, err := s.cfg.OIDCVerifier.Verify(r.Context(), token); err != nil {
+		s.logger.Warn("admin oidc auth rejected", slog.String("path", r.URL.Path), slog.Any("err", err))
+		writeJSONError(w, http.StatusUnauthorized, "invalid_token", "OIDC authorization failed")
 		return false
 	}
 	return true
 }
 
+func (s *Server) authenticateTelemetry(w http.ResponseWriter, r *http.Request) bool {
+	bearerToken := strings.TrimSpace(s.cfg.TelemetryBearerToken)
+	allowStatic := bearerToken != "" && (s.cfg.OIDCVerifier == nil || s.cfg.AllowStaticBearer)
+	if s.cfg.OIDCVerifier == nil && !allowStatic {
+		writeJSONError(w, http.StatusServiceUnavailable, "auth_unavailable", "telemetry authentication is not configured")
+		return false
+	}
+	token, ok := extractBearerToken(r)
+	if !ok {
+		writeJSONError(w, http.StatusUnauthorized, "missing_bearer", "Authorization: Bearer token is required")
+		return false
+	}
+	if s.cfg.OIDCVerifier != nil {
+		if _, err := s.cfg.OIDCVerifier.Verify(r.Context(), token); err == nil {
+			return true
+		} else if !allowStatic {
+			s.logger.Warn("telemetry oidc auth rejected", slog.Any("err", err))
+		}
+	}
+	if allowStatic && subtle.ConstantTimeCompare([]byte(token), []byte(bearerToken)) == 1 {
+		return true
+	}
+	writeJSONError(w, http.StatusUnauthorized, "invalid_token", "telemetry authorization failed")
+	return false
+}
+
 func writeJSON(w http.ResponseWriter, status int, v any) {
 	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	w.Header().Set("X-Content-Type-Options", "nosniff")
+	w.Header().Set("Cache-Control", "no-store")
 	w.WriteHeader(status)
 	_ = json.NewEncoder(w).Encode(v)
 }

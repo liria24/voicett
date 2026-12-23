@@ -1,0 +1,205 @@
+export type TimeRange = "24h" | "7d" | "30d";
+
+export interface VoicevoxPoolPolicy {
+    base_slots: number;
+    max_slots: number;
+    base_idle_ttl_seconds: number;
+    burst_idle_ttl_seconds: number;
+    min_dwell_ttl_seconds?: number;
+    max_rss_mb: number;
+    purge_on_evict: boolean;
+    free_os_mem_on_idle: boolean;
+}
+
+export interface ResidencySnapshot {
+    active_vcs: number;
+    tier: string;
+    recent_vvms: number;
+    single_engine_active: boolean;
+    child_budget_mb?: number;
+    policy: VoicevoxPoolPolicy;
+}
+
+export interface TelemetryRuntimeSnapshot {
+    residency: ResidencySnapshot;
+    parent_rss_mb: number;
+    voicevox_running: boolean;
+    voicevox_rss_mb: number;
+    voicevox_loaded_slots: number;
+    ojt_running: boolean;
+    ojt_rss_mb: number;
+}
+
+export interface TelemetryProviderSummary {
+    requests: number;
+    cache_hits: number;
+    cache_hit_rate: number;
+    errors: number;
+    synth_ms_sum: number;
+    audio_ms_sum: number;
+    load_ms_sum: number;
+    rtf: number;
+    p50_ms: number;
+    p95_ms: number;
+    vvm_loads: number;
+    vvm_evictions: number;
+}
+
+export interface TelemetryWindowSummary {
+    window_start?: number;
+    window_seconds?: number;
+    requests: number;
+    cache_hits: number;
+    cache_hit_rate: number;
+    errors: number;
+    rtf: number;
+    p50_ms: number;
+    p95_ms: number;
+    vvm_loads: number;
+    vvm_evictions: number;
+    peak_active_vcs: number;
+    peak_parent_rss_mb: number;
+    peak_voicevox_rss_mb: number;
+    peak_ojt_rss_mb: number;
+    providers?: Record<string, TelemetryProviderSummary>;
+}
+
+export interface TelemetryResponse {
+    timestamp: string;
+    runtime: TelemetryRuntimeSnapshot;
+    current_window: TelemetryWindowSummary;
+    last_24h: TelemetryWindowSummary;
+    last_7d: TelemetryWindowSummary;
+}
+
+export interface PopularVoiceStat {
+    provider: string;
+    voice_id?: string;
+    style_id?: number;
+    label: string;
+    user_count: number;
+    auto_count: number;
+    manual_count: number;
+}
+
+export interface AudioCacheStats {
+    total_bytes: number;
+    window_bytes: number;
+    main_bytes: number;
+    total_entries: number;
+    window_entries: number;
+    main_entries: number;
+    max_entries: number;
+}
+
+export interface AdminStoreStats {
+    configured_guilds: number;
+    guild_default_providers: Record<string, number>;
+    auto_assign_guilds: number;
+    read_vc_members_only_guilds: number;
+    allow_member_dict_guilds: number;
+    auto_read_tiv_guilds: number;
+    total_user_prefs: number;
+    manual_user_prefs: number;
+    auto_user_prefs: number;
+    user_pref_providers: Record<string, number>;
+    total_dict_entries: number;
+    dict_guilds: number;
+    popular_voices: PopularVoiceStat[];
+    audio_cache: AudioCacheStats;
+}
+
+export interface ActiveVCSessionInfo {
+    guild_id: string;
+    guild_name: string;
+    guild_icon_url?: string;
+    voice_channel_id: string;
+    text_channel_id: string;
+    member_count: number;
+    queue_depth: number;
+    auto_read_vc_chat: boolean;
+    joined_at?: string;
+    duration_seconds: number;
+}
+
+export interface AdminOwnersResponse {
+    timestamp: string;
+    application_id?: string;
+    owner_ids: string[];
+    synced: boolean;
+}
+
+export interface AdminOverviewResponse {
+    timestamp: string;
+    started_at: string;
+    uptime_seconds: number;
+    discord_connected: boolean;
+    application_id?: string;
+    total_guilds: number;
+    active_guilds_24h: number;
+    active_guilds_7d: number;
+    chibi_loaded: boolean;
+    audio_cache_max_bytes: number;
+    telemetry: TelemetryResponse;
+    active_sessions: ActiveVCSessionInfo[];
+    store: AdminStoreStats;
+}
+
+export interface TelemetryTimeBucket {
+    window_start: number;
+    window_seconds: number;
+    requests: number;
+    cache_hits: number;
+    cache_hit_rate: number;
+    errors: number;
+    rtf: number;
+    p50_ms: number;
+    p95_ms: number;
+    peak_active_vcs: number;
+    peak_parent_rss_mb: number;
+    peak_voicevox_rss_mb: number;
+    peak_ojt_rss_mb: number;
+    voicevox_requests: number;
+    chibi_requests: number;
+    openjtalk_requests: number;
+}
+
+export interface AdminTimeSeriesResponse {
+    timestamp: string;
+    range: TimeRange;
+    buckets: TelemetryTimeBucket[];
+}
+
+export interface AdminGuildItem {
+    guild_id: string;
+    name: string;
+    icon_url?: string;
+    member_count: number;
+    active_vc: boolean;
+    default_provider: string;
+    auto_assign_voice: boolean;
+    read_vc_members_only: boolean;
+    allow_member_dict: boolean;
+    auto_read_text_in_voice: boolean;
+    dict_count: number;
+    user_pref_count: number;
+    requests: number;
+    cache_hits: number;
+    cache_hit_rate: number;
+    errors: number;
+    audio_ms_sum: number;
+    active_vc_seconds: number;
+    last_active_day?: string;
+}
+
+export interface AdminGuildsResponse {
+    timestamp: string;
+    range: TimeRange;
+    total_guilds: number;
+    guilds: AdminGuildItem[];
+}
+
+export interface HealthResponse {
+    status: string;
+    modules?: Record<string, boolean>;
+}

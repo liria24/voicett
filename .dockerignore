@@ -1,0 +1,14 @@
+.git
+.github
+.railway
+.vscode
+web
+node_modules
+data
+dist
+*.db
+*.db-wal
+*.db-shm
+coverage.out
+package.json
+bun.lock

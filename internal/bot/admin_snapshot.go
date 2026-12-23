@@ -1,0 +1,376 @@
+package bot
+
+import (
+	"context"
+	"math"
+	"slices"
+	"strings"
+	"time"
+
+	"github.com/disgoorg/snowflake/v2"
+	"github.com/liria24/voicett/internal/speech"
+	"github.com/liria24/voicett/internal/store"
+)
+
+// AdminOwnersResponse is served by OIDC-protected GET /v1/admin/owners.
+type AdminOwnersResponse struct {
+	Timestamp     string   `json:"timestamp"`
+	ApplicationID string   `json:"application_id,omitempty"`
+	OwnerIDs      []string `json:"owner_ids"`
+	Synced        bool     `json:"synced"`
+}
+
+// ActiveVCSessionInfo describes a currently connected VC session for admin observability.
+type ActiveVCSessionInfo struct {
+	GuildID         string `json:"guild_id"`
+	GuildName       string `json:"guild_name"`
+	GuildIconURL    string `json:"guild_icon_url,omitempty"`
+	VoiceChannelID  string `json:"voice_channel_id"`
+	TextChannelID   string `json:"text_channel_id"`
+	MemberCount     int    `json:"member_count"`
+	QueueDepth      int    `json:"queue_depth"`
+	AutoReadVCChat  bool   `json:"auto_read_vc_chat"`
+	JoinedAt        string `json:"joined_at,omitempty"`
+	DurationSeconds int64  `json:"duration_seconds"`
+}
+
+// AdminOverviewResponse is served by OIDC-protected GET /v1/admin/overview.
+type AdminOverviewResponse struct {
+	Timestamp          string                   `json:"timestamp"`
+	StartedAt          string                   `json:"started_at"`
+	UptimeSeconds      int64                    `json:"uptime_seconds"`
+	DiscordConnected   bool                     `json:"discord_connected"`
+	ApplicationID      string                   `json:"application_id,omitempty"`
+	TotalGuilds        int                      `json:"total_guilds"`
+	ActiveGuilds24h    int                      `json:"active_guilds_24h"`
+	ActiveGuilds7d     int                      `json:"active_guilds_7d"`
+	ChibiLoaded        bool                     `json:"chibi_loaded"`
+	AudioCacheMaxBytes int64                    `json:"audio_cache_max_bytes"`
+	Telemetry          speech.TelemetryResponse `json:"telemetry"`
+	ActiveSessions     []ActiveVCSessionInfo    `json:"active_sessions"`
+	Store              store.AdminStoreStats    `json:"store"`
+}
+
+// AdminTimeSeriesResponse is served by OIDC-protected GET /v1/admin/timeseries.
+type AdminTimeSeriesResponse struct {
+	Timestamp string                       `json:"timestamp"`
+	Range     string                       `json:"range"`
+	Buckets   []speech.TelemetryTimeBucket `json:"buckets"`
+}
+
+// AdminGuildItem summarizes operational activity and settings for one Discord guild.
+type AdminGuildItem struct {
+	GuildID             string  `json:"guild_id"`
+	Name                string  `json:"name"`
+	IconURL             string  `json:"icon_url,omitempty"`
+	MemberCount         int     `json:"member_count"`
+	ActiveVC            bool    `json:"active_vc"`
+	DefaultProvider     string  `json:"default_provider"`
+	AutoAssignVoice     bool    `json:"auto_assign_voice"`
+	ReadVCMembersOnly   bool    `json:"read_vc_members_only"`
+	AllowMemberDict     bool    `json:"allow_member_dict"`
+	AutoReadTextInVoice bool    `json:"auto_read_text_in_voice"`
+	DictCount           int64   `json:"dict_count"`
+	UserPrefCount       int64   `json:"user_pref_count"`
+	Requests            int64   `json:"requests"`
+	CacheHits           int64   `json:"cache_hits"`
+	CacheHitRate        float64 `json:"cache_hit_rate"`
+	Errors              int64   `json:"errors"`
+	AudioMsSum          int64   `json:"audio_ms_sum"`
+	ActiveVCSeconds     int64   `json:"active_vc_seconds"`
+	LastActiveDay       string  `json:"last_active_day,omitempty"`
+}
+
+// AdminGuildsResponse is served by OIDC-protected GET /v1/admin/guilds.
+type AdminGuildsResponse struct {
+	Timestamp   string           `json:"timestamp"`
+	Range       string           `json:"range"`
+	TotalGuilds int              `json:"total_guilds"`
+	Guilds      []AdminGuildItem `json:"guilds"`
+}
+
+// AdminOwnersSnapshot returns current Discord Application Owner / Team Admin snowflake IDs.
+func (b *Bot) AdminOwnersSnapshot(_ context.Context) (AdminOwnersResponse, error) {
+	now := b.nowFn().UTC()
+	ids := b.authz.OwnerIDs()
+	out := make([]string, 0, len(ids))
+	for _, id := range ids {
+		if id != 0 {
+			out = append(out, id.String())
+		}
+	}
+	slices.Sort(out)
+
+	b.mu.Lock()
+	appID := b.appID
+	synced := b.appSynced
+	b.mu.Unlock()
+
+	appIDStr := ""
+	if appID != 0 {
+		appIDStr = appID.String()
+	}
+	return AdminOwnersResponse{
+		Timestamp:     now.Format(time.RFC3339),
+		ApplicationID: appIDStr,
+		OwnerIDs:      out,
+		Synced:        synced,
+	}, nil
+}
+
+// AdminOverviewSnapshot builds a sleep-safe operational overview for the web admin dashboard.
+func (b *Bot) AdminOverviewSnapshot(ctx context.Context) (AdminOverviewResponse, error) {
+	now := b.nowFn().UTC()
+	telSnap, err := b.SampleAndTelemetrySnapshot(ctx)
+	if err != nil {
+		return AdminOverviewResponse{}, err
+	}
+
+	var storeStats store.AdminStoreStats
+	if b.store != nil {
+		storeStats, err = b.store.QueryAdminStoreStats(ctx)
+		if err != nil {
+			return AdminOverviewResponse{}, err
+		}
+	} else {
+		storeStats = store.AdminStoreStats{
+			GuildDefaultProviders: make(map[string]int64),
+			UserPrefProviders:     make(map[string]int64),
+			PopularVoices:         make([]store.PopularVoiceStat, 0),
+		}
+	}
+
+	usage24h, err := b.telemetry.GuildUsageSince(ctx, now.Add(-24*time.Hour))
+	if err != nil {
+		return AdminOverviewResponse{}, err
+	}
+	usage7d, err := b.telemetry.GuildUsageSince(ctx, now.Add(-7*24*time.Hour))
+	if err != nil {
+		return AdminOverviewResponse{}, err
+	}
+
+	activeSnaps := b.pipeline.ActiveSessions()
+	activeSessions := make([]ActiveVCSessionInfo, 0, len(activeSnaps))
+	for _, s := range activeSnaps {
+		meta, _ := b.guildMeta.Get(s.GuildID)
+		name := meta.Name
+		if strings.TrimSpace(name) == "" {
+			name = s.GuildID.String()
+		}
+		joinedAtStr := ""
+		var durSec int64
+		if !s.JoinedAt.IsZero() {
+			joinedAtStr = s.JoinedAt.UTC().Format(time.RFC3339)
+			durSec = max(int64(0), int64(now.Sub(s.JoinedAt.UTC()).Seconds()))
+		}
+		activeSessions = append(activeSessions, ActiveVCSessionInfo{
+			GuildID:         s.GuildID.String(),
+			GuildName:       name,
+			GuildIconURL:    meta.IconURL,
+			VoiceChannelID:  s.VoiceChannelID.String(),
+			TextChannelID:   s.TextChannelID.String(),
+			MemberCount:     s.MemberCount,
+			QueueDepth:      s.QueueDepth,
+			AutoReadVCChat:  s.AutoReadVCChat,
+			JoinedAt:        joinedAtStr,
+			DurationSeconds: durSec,
+		})
+	}
+	slices.SortFunc(activeSessions, func(a, b ActiveVCSessionInfo) int {
+		if a.DurationSeconds != b.DurationSeconds {
+			if a.DurationSeconds > b.DurationSeconds {
+				return -1
+			}
+			return 1
+		}
+		return strings.Compare(a.GuildID, b.GuildID)
+	})
+
+	b.mu.Lock()
+	appID := b.appID
+	discordConnected := b.client != nil && b.healthy.Load()
+	b.mu.Unlock()
+	appIDStr := ""
+	if appID != 0 {
+		appIDStr = appID.String()
+	}
+
+	totalGuilds := b.guildMeta.Count()
+	if int(storeStats.ConfiguredGuilds) > totalGuilds {
+		totalGuilds = int(storeStats.ConfiguredGuilds)
+	}
+
+	return AdminOverviewResponse{
+		Timestamp:          now.Format(time.RFC3339),
+		StartedAt:          b.startedAt.UTC().Format(time.RFC3339),
+		UptimeSeconds:      max(int64(0), int64(now.Sub(b.startedAt.UTC()).Seconds())),
+		DiscordConnected:   discordConnected,
+		ApplicationID:      appIDStr,
+		TotalGuilds:        totalGuilds,
+		ActiveGuilds24h:    len(usage24h),
+		ActiveGuilds7d:     len(usage7d),
+		ChibiLoaded:        b.chibi != nil && b.chibi.IsLoaded(),
+		AudioCacheMaxBytes: speech.DefaultTTSCacheMaxBytes,
+		Telemetry:          telSnap,
+		ActiveSessions:     activeSessions,
+		Store:              storeStats,
+	}, nil
+}
+
+// AdminTimeSeriesSnapshot returns hourly rollup buckets over the requested range (24h, 7d, 30d).
+func (b *Bot) AdminTimeSeriesSnapshot(ctx context.Context, rangeParam string) (AdminTimeSeriesResponse, error) {
+	now := b.nowFn().UTC()
+	since, normalized := resolveRangeWindow(now, rangeParam)
+	buckets, err := b.telemetry.TimeSeries(ctx, since)
+	if err != nil {
+		return AdminTimeSeriesResponse{}, err
+	}
+	return AdminTimeSeriesResponse{
+		Timestamp: now.Format(time.RFC3339),
+		Range:     normalized,
+		Buckets:   buckets,
+	}, nil
+}
+
+// AdminGuildsSnapshot combines live guild metadata, settings/dict counts, and privacy-safe usage rollups.
+func (b *Bot) AdminGuildsSnapshot(ctx context.Context, rangeParam string, limit int) (AdminGuildsResponse, error) {
+	now := b.nowFn().UTC()
+	since, normalized := resolveRangeWindow(now, rangeParam)
+	if limit <= 0 {
+		limit = 50
+	}
+	if limit > 200 {
+		limit = 200
+	}
+
+	usageList, err := b.telemetry.GuildUsageSince(ctx, since)
+	if err != nil {
+		return AdminGuildsResponse{}, err
+	}
+	usageByGuild := make(map[string]store.GuildUsageAggregate, len(usageList))
+	for _, u := range usageList {
+		usageByGuild[u.GuildID] = u
+	}
+
+	var records map[string]store.GuildAdminRecord
+	if b.store != nil {
+		records, err = b.store.ListGuildAdminRecords(ctx)
+		if err != nil {
+			return AdminGuildsResponse{}, err
+		}
+	} else {
+		records = make(map[string]store.GuildAdminRecord)
+	}
+
+	activeSet := make(map[string]struct{})
+	for _, s := range b.pipeline.ActiveSessions() {
+		activeSet[s.GuildID.String()] = struct{}{}
+	}
+
+	guildIDSet := make(map[string]struct{})
+	for _, m := range b.guildMeta.All() {
+		guildIDSet[m.ID.String()] = struct{}{}
+	}
+	for gid := range records {
+		guildIDSet[gid] = struct{}{}
+	}
+	for gid := range usageByGuild {
+		guildIDSet[gid] = struct{}{}
+	}
+	for gid := range activeSet {
+		guildIDSet[gid] = struct{}{}
+	}
+
+	items := make([]AdminGuildItem, 0, len(guildIDSet))
+	for gid := range guildIDSet {
+		var meta GuildMeta
+		if parsed, err := snowflake.Parse(gid); err == nil {
+			meta, _ = b.guildMeta.Get(parsed)
+		}
+		name := strings.TrimSpace(meta.Name)
+		if name == "" {
+			name = gid
+		}
+		rec, hasRec := records[gid]
+		if !hasRec {
+			rec = store.GuildAdminRecord{
+				GuildID:             gid,
+				DefaultProvider:     speech.DefaultProvider,
+				AllowMemberDict:     true,
+				AutoReadTextInVoice: true,
+			}
+		}
+		usage := usageByGuild[gid]
+		hitRate := 0.0
+		if usage.Requests > 0 {
+			hitRate = math.Round((float64(usage.CacheHits)/float64(usage.Requests))*1000) / 1000
+		}
+		_, isActive := activeSet[gid]
+		items = append(items, AdminGuildItem{
+			GuildID:             gid,
+			Name:                name,
+			IconURL:             meta.IconURL,
+			MemberCount:         meta.MemberCount,
+			ActiveVC:            isActive,
+			DefaultProvider:     rec.DefaultProvider,
+			AutoAssignVoice:     rec.AutoAssignVoice,
+			ReadVCMembersOnly:   rec.ReadVCMembersOnly,
+			AllowMemberDict:     rec.AllowMemberDict,
+			AutoReadTextInVoice: rec.AutoReadTextInVoice,
+			DictCount:           rec.DictCount,
+			UserPrefCount:       rec.UserPrefCount,
+			Requests:            usage.Requests,
+			CacheHits:           usage.CacheHits,
+			CacheHitRate:        hitRate,
+			Errors:              usage.Errors,
+			AudioMsSum:          usage.AudioMsSum,
+			ActiveVCSeconds:     usage.ActiveVCSeconds,
+			LastActiveDay:       usage.LastActiveDay,
+		})
+	}
+
+	slices.SortFunc(items, func(a, b AdminGuildItem) int {
+		if a.ActiveVC != b.ActiveVC {
+			if a.ActiveVC {
+				return -1
+			}
+			return 1
+		}
+		if a.Requests != b.Requests {
+			if a.Requests > b.Requests {
+				return -1
+			}
+			return 1
+		}
+		if a.ActiveVCSeconds != b.ActiveVCSeconds {
+			if a.ActiveVCSeconds > b.ActiveVCSeconds {
+				return -1
+			}
+			return 1
+		}
+		return strings.Compare(a.GuildID, b.GuildID)
+	})
+
+	total := len(items)
+	if len(items) > limit {
+		items = items[:limit]
+	}
+
+	return AdminGuildsResponse{
+		Timestamp:   now.Format(time.RFC3339),
+		Range:       normalized,
+		TotalGuilds: total,
+		Guilds:      items,
+	}, nil
+}
+
+func resolveRangeWindow(now time.Time, rangeParam string) (time.Time, string) {
+	switch strings.ToLower(strings.TrimSpace(rangeParam)) {
+	case "7d":
+		return now.Add(-7 * 24 * time.Hour), "7d"
+	case "30d":
+		return now.Add(-30 * 24 * time.Hour), "30d"
+	default:
+		return now.Add(-24 * time.Hour), "24h"
+	}
+}

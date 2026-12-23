@@ -27,6 +27,13 @@ export default defineRailway(() => {
                 },
             },
         },
+        networking: {
+            customDomains: {
+                "api.voicett.liria.me": {
+                    port: 8080,
+                },
+            },
+        },
         volumeMounts: {
             "/data": voicettData,
         },
@@ -36,6 +43,11 @@ export default defineRailway(() => {
             DATA_DIR: "/data",
             GOMEMLIMIT: "384MiB",
             VOICEVOX_VVM_TIER: "commercial",
+            OIDC_AUDIENCE: "https://voicett-api.internal",
+            OIDC_ISSUER: preserve(),
+            OIDC_ALLOWED_SUBJECTS: preserve(),
+            OIDC_JWKS_URL: preserve(),
+            OIDC_ALLOW_STATIC_BEARER: preserve(),
             DISCORD_TOKEN: preserve(),
             OWNER_GUILD_ID: preserve(),
             OWNER_USER_IDS: preserve(),

@@ -4,6 +4,7 @@ import (
 	"context"
 	"sync"
 	"sync/atomic"
+	"time"
 
 	"github.com/disgoorg/disgo/voice"
 	"github.com/disgoorg/snowflake/v2"
@@ -27,17 +28,22 @@ type VoiceMemberInspector interface {
 	IsMemberInChannel(guildID, channelID, userID snowflake.ID) (inChannel bool, known bool)
 }
 
-// SessionSnapshot captures the persistent coordinates of an active guild VC session.
+// SessionSnapshot captures the persistent and live observability coordinates of an active guild VC session.
 type SessionSnapshot struct {
 	GuildID        snowflake.ID
 	VoiceChannelID snowflake.ID
 	TextChannelID  snowflake.ID
+	JoinedAt       time.Time
+	QueueDepth     int
+	MemberCount    int
+	AutoReadVCChat bool
 }
 
 type guildSession struct {
 	guildID        snowflake.ID
 	voiceChannelID snowflake.ID
 	textChannelID  snowflake.ID
+	joinedAt       time.Time
 	autoReadVCChat bool
 	moving         bool
 	moveGen        uint64

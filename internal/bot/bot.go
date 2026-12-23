@@ -107,12 +107,16 @@ type Bot struct {
 	router        *speech.Router
 	dictCache     *speech.DictCache
 	settingsCache *ttsSettingsCache
+	guildMeta     *guildMetaCache
 	pipeline      *speech.Pipeline
 	logger        *slog.Logger
 	nowFn         func() time.Time
+	startedAt     time.Time
 
 	mu              sync.Mutex
 	client          *bot.Client
+	appID           snowflake.ID
+	appSynced       bool
 	telCancel       context.CancelFunc
 	telDone         chan struct{}
 	healthy         atomic.Bool
@@ -279,21 +283,24 @@ func NewBot(cfg Config, st *store.Store, az *authz.Authorizer, logger *slog.Logg
 		router:        router,
 		dictCache:     dictCache,
 		settingsCache: newTTSSettingsCache(),
+		guildMeta:     newGuildMetaCache(),
 		pipeline:      pipeline,
 		logger:        l,
 		nowFn:         time.Now,
+		startedAt:     time.Now().UTC(),
 	}
 	b.prewarmCoord = newPrewarmCoordinator(pipeline, prewarm, vv, chibi, l, func() time.Time { return b.nowFn() })
 	b.componentRouter = b.newComponentRouter()
 
 	idleManaged := []speech.IdleManagedProvider{ojt, chibi, vv}
-	pipeline.SetOnSessionJoined(func(_ snowflake.ID) {
+	pipeline.SetOnSessionJoined(func(guildID snowflake.ID) {
 		for _, p := range idleManaged {
 			p.CancelIdleStop()
 		}
 		active := pipeline.ActiveSessionCount()
 		residency.OnSessionsChanged(active)
 		telemetry.ObserveActiveVCs(active)
+		telemetry.ObserveGuildSessionJoined(guildID.String())
 	})
 	pipeline.SetOnAllSessionsClosed(func(ctx context.Context) {
 		b.cancelAllPrewarms()
@@ -308,6 +315,7 @@ func NewBot(cfg Config, st *store.Store, az *authz.Authorizer, logger *slog.Logg
 		active := pipeline.ActiveSessionCount()
 		residency.OnSessionsChanged(active)
 		telemetry.ObserveActiveVCs(active)
+		telemetry.ObserveGuildSessionLeft(guildID.String())
 		if b.store == nil {
 			return
 		}
@@ -482,6 +490,9 @@ func (b *Bot) Start(ctx context.Context) error {
 		),
 		bot.WithEventListenerFunc(b.onReady),
 		bot.WithEventListenerFunc(b.onGuildReady),
+		bot.WithEventListenerFunc(b.onGuildJoin),
+		bot.WithEventListenerFunc(b.onGuildUpdate),
+		bot.WithEventListenerFunc(b.onGuildLeave),
 		bot.WithEventListenerFunc(b.handleCommand),
 		bot.WithEventListenerFunc(b.handleComponent),
 		bot.WithEventListenerFunc(b.handleModalSubmit),
@@ -516,6 +527,10 @@ func (b *Bot) Start(ctx context.Context) error {
 		return fmt.Errorf("tts GetCurrentApplication: %w", err)
 	}
 	b.authz.SyncApplication(app)
+	b.mu.Lock()
+	b.appID = app.ID
+	b.appSynced = true
+	b.mu.Unlock()
 	emojiCtx, emojiCancel := context.WithTimeout(ctx, 10*time.Second)
 	_ = b.emojis.Sync(emojiCtx, client.Rest, app.ID, appemoji.Specs())
 	emojiCancel()
@@ -627,6 +642,10 @@ func (b *Bot) onReady(e *events.Ready) {
 		defer cancel()
 		if app, err := client.Rest.GetCurrentApplication(rest.WithCtx(ctx)); err == nil {
 			b.authz.SyncApplication(app)
+			b.mu.Lock()
+			b.appID = app.ID
+			b.appSynced = true
+			b.mu.Unlock()
 		}
 	}()
 }
@@ -635,6 +654,7 @@ func (b *Bot) onGuildReady(e *events.GuildReady) {
 	if e.Guild.ID == 0 {
 		return
 	}
+	b.guildMeta.UpsertCacheGuild(e.Guild)
 	client := e.Client()
 	guildID := e.Guild.ID
 	go func() {
@@ -654,6 +674,27 @@ func (b *Bot) onGuildReady(e *events.GuildReady) {
 			return members
 		})
 	}()
+}
+
+func (b *Bot) onGuildJoin(e *events.GuildJoin) {
+	if e.Guild.ID == 0 {
+		return
+	}
+	b.guildMeta.UpsertCacheGuild(e.Guild)
+}
+
+func (b *Bot) onGuildUpdate(e *events.GuildUpdate) {
+	if e.Guild.ID == 0 {
+		return
+	}
+	b.guildMeta.UpdateGuild(e.Guild)
+}
+
+func (b *Bot) onGuildLeave(e *events.GuildLeave) {
+	if e.GuildID == 0 {
+		return
+	}
+	b.guildMeta.Delete(e.GuildID)
 }
 
 func (b *Bot) autoReconnectGuild(

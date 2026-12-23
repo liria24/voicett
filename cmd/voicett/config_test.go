@@ -191,3 +191,38 @@ func TestLoadConfigOwnerIDs(t *testing.T) {
 		t.Fatal("expected invalid OWNER_GUILD_ID error")
 	}
 }
+
+func TestLoadConfigOIDC(t *testing.T) {
+	t.Setenv("VOICEVOX_MODE", "embedded")
+	t.Setenv("VOICEVOX_VVM_TIER", "commercial")
+	t.Setenv("OIDC_ISSUER", "https://oidc.cloudflare.com/accounts/acc123")
+	t.Setenv("OIDC_AUDIENCE", "")
+	t.Setenv("OIDC_ALLOWED_SUBJECTS", "")
+	if _, err := LoadConfig(); err == nil {
+		t.Fatal("expected error when OIDC_AUDIENCE missing")
+	}
+
+	t.Setenv("OIDC_AUDIENCE", "https://voicett-api.internal")
+	if _, err := LoadConfig(); err == nil {
+		t.Fatal("expected error when OIDC_ALLOWED_SUBJECTS missing")
+	}
+
+	t.Setenv("OIDC_ALLOWED_SUBJECTS", "worker:voicett-web, worker:voicett-ops")
+	t.Setenv("OIDC_JWKS_URL", "not-a-url")
+	if _, err := LoadConfig(); err == nil {
+		t.Fatal("expected error for invalid OIDC_JWKS_URL")
+	}
+
+	t.Setenv("OIDC_JWKS_URL", "https://oidc.cloudflare.com/accounts/acc123/.well-known/jwks.json")
+	t.Setenv("OIDC_ALLOW_STATIC_BEARER", "true")
+	cfg, err := LoadConfig()
+	if err != nil {
+		t.Fatalf("LoadConfig valid OIDC: %v", err)
+	}
+	if cfg.OIDCIssuer != "https://oidc.cloudflare.com/accounts/acc123" ||
+		cfg.OIDCAudience != "https://voicett-api.internal" ||
+		len(cfg.OIDCAllowedSubjects) != 2 ||
+		!cfg.OIDCAllowStaticBearer {
+		t.Fatalf("unexpected OIDC config: %+v", cfg)
+	}
+}

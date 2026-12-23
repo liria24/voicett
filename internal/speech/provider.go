@@ -449,14 +449,15 @@ func (r *Router) Synthesize(ctx context.Context, req SynthesisRequest) ([]byte, 
 	cacheKey, textHash := CacheKeyV3(lookupReq)
 	start := r.nowFn()
 	now := start.UTC()
+	guildID := TelemetryGuildIDFromContext(ctx)
 
 	if cachedBlob, ok := r.lookupCache(ctx, cacheKey, now); ok {
 		if !needsRescale {
-			r.telemetry.Record(norm.Provider, true, nil, r.nowFn().Sub(start).Milliseconds(), nil, cachedBlob)
+			r.telemetry.RecordForGuild(guildID, norm.Provider, true, nil, r.nowFn().Sub(start).Milliseconds(), nil, cachedBlob)
 			return cachedBlob, true, nil
 		}
 		if rescaled, err := r.rescaler.RescaleOpus24kMono(cachedBlob, float64(norm.VolumePercent)/float64(DefaultVolumePercent)); err == nil {
-			r.telemetry.Record(norm.Provider, true, nil, r.nowFn().Sub(start).Milliseconds(), nil, rescaled)
+			r.telemetry.RecordForGuild(guildID, norm.Provider, true, nil, r.nowFn().Sub(start).Milliseconds(), nil, rescaled)
 			return rescaled, true, nil
 		} else if !errors.Is(err, ErrOpusRescaleUnsupported) {
 			r.logger.Warn("failed to rescale cached opus blob; falling back to direct synthesis",
@@ -470,7 +471,7 @@ func (r *Router) Synthesize(ctx context.Context, req SynthesisRequest) ([]byte, 
 		lookupReq = norm
 		cacheKey, textHash = CacheKeyV3(norm)
 		if exactBlob, exactOK := r.lookupCache(ctx, cacheKey, now); exactOK {
-			r.telemetry.Record(norm.Provider, true, nil, r.nowFn().Sub(start).Milliseconds(), nil, exactBlob)
+			r.telemetry.RecordForGuild(guildID, norm.Provider, true, nil, r.nowFn().Sub(start).Milliseconds(), nil, exactBlob)
 			return exactBlob, true, nil
 		}
 	}
@@ -495,7 +496,7 @@ func (r *Router) Synthesize(ctx context.Context, req SynthesisRequest) ([]byte, 
 		rescaleAfter = needsRescale
 	}
 
-	opusBlob, coalescedHit, err := r.synthesizeCoalesced(ctx, flightKey, provider, synthReq, cacheKey, textHash, shouldCache, start, now)
+	opusBlob, coalescedHit, err := r.synthesizeCoalesced(ctx, guildID, flightKey, provider, synthReq, cacheKey, textHash, shouldCache, start, now)
 	if err != nil {
 		return nil, false, err
 	}
@@ -540,6 +541,7 @@ func (r *Router) lookupCache(ctx context.Context, cacheKey string, now time.Time
 
 func (r *Router) synthesizeCoalesced(
 	ctx context.Context,
+	guildID string,
 	flightKey string,
 	provider SpeechProvider,
 	synthReq SynthesisRequest,
@@ -566,7 +568,7 @@ func (r *Router) synthesizeCoalesced(
 			done:    make(chan struct{}),
 		}
 		r.flights[flightKey] = f
-		go r.runSynthFlight(flightKey, f, provider, synthReq, cacheKey, textHash, shouldCache, start, now)
+		go r.runSynthFlight(guildID, flightKey, f, provider, synthReq, cacheKey, textHash, shouldCache, start, now)
 	}
 	r.flightsMu.Unlock()
 
@@ -575,13 +577,13 @@ func (r *Router) synthesizeCoalesced(
 		r.releaseFlightWaiter(flightKey, f)
 		if f.err != nil {
 			if joined {
-				r.telemetry.Record(synthReq.Provider, false, f.err, r.nowFn().Sub(start).Milliseconds(), nil, nil)
+				r.telemetry.RecordForGuild(guildID, synthReq.Provider, false, f.err, r.nowFn().Sub(start).Milliseconds(), nil, nil)
 			}
 			return nil, false, f.err
 		}
 		if joined {
 			// Followers reuse the leader's inference without double-counting SynthMsSum or VVMLoads.
-			r.telemetry.Record(synthReq.Provider, true, nil, r.nowFn().Sub(start).Milliseconds(), nil, f.blob)
+			r.telemetry.RecordForGuild(guildID, synthReq.Provider, true, nil, r.nowFn().Sub(start).Milliseconds(), nil, f.blob)
 			return f.blob, true, nil
 		}
 		return f.blob, false, nil
@@ -606,6 +608,7 @@ func (r *Router) releaseFlightWaiter(flightKey string, f *synthFlight) {
 }
 
 func (r *Router) runSynthFlight(
+	guildID string,
 	flightKey string,
 	f *synthFlight,
 	provider SpeechProvider,
@@ -625,7 +628,7 @@ func (r *Router) runSynthFlight(
 		synthCtx = withMetricsSink(f.ctx, sink)
 	}
 	opusBlob, err := provider.SynthesizeRaw(synthCtx, synthReq)
-	r.telemetry.Record(synthReq.Provider, false, err, r.nowFn().Sub(start).Milliseconds(), sink, opusBlob)
+	r.telemetry.RecordForGuild(guildID, synthReq.Provider, false, err, r.nowFn().Sub(start).Milliseconds(), sink, opusBlob)
 	if err == nil && shouldCache && len(opusBlob) > 0 && len(opusBlob) <= maxCacheableOpusBytes {
 		r.enqueueCacheWrite(f.ctx, synthReq, cacheKey, textHash, opusBlob, now)
 	}
