@@ -45,11 +45,29 @@ type TelemetryStore interface {
 	PruneTelemetryRollup(ctx context.Context, cutoff time.Time) (int64, error)
 	UpsertGuildUsageDaily(ctx context.Context, rows []GuildUsageDailyRow) error
 	QueryGuildUsageSince(ctx context.Context, sinceDayUTC string) ([]GuildUsageAggregate, error)
+	QueryDailyActivitySince(ctx context.Context, sinceDayUTC string) ([]DailyActivityRow, error)
 	PruneGuildUsageDaily(ctx context.Context, cutoffDayUTC string) (int64, error)
+}
+
+// UptimeStore abstracts voicett.db hourly uptime heartbeat persistence.
+type UptimeStore interface {
+	UpsertUptimeHourly(ctx context.Context, row UptimeHourlyRow) error
+	QueryUptimeHourly(ctx context.Context, since time.Time) ([]UptimeHourlyRow, int64, error)
+	PruneUptimeHourly(ctx context.Context, cutoff time.Time) (int64, error)
+}
+
+// FeedbackStore abstracts voicett.db user feedback persistence.
+type FeedbackStore interface {
+	InsertFeedback(ctx context.Context, entry FeedbackEntry) (FeedbackEntry, error)
+	CountFeedback(ctx context.Context) (FeedbackCounts, error)
+	ListFeedback(ctx context.Context, statusFilter string, limit int) ([]FeedbackEntry, FeedbackCounts, error)
+	UpdateFeedbackStatus(ctx context.Context, id int64, status string, now time.Time) (*FeedbackEntry, error)
 }
 
 var (
 	_ AudioCacheStore = (*Store)(nil)
 	_ ConfigStore     = (*Store)(nil)
 	_ TelemetryStore  = (*Store)(nil)
+	_ UptimeStore     = (*Store)(nil)
+	_ FeedbackStore   = (*Store)(nil)
 )

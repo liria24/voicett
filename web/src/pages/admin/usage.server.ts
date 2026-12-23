@@ -1,20 +1,14 @@
-import { defineHandler, defineHead } from "void";
+import { defer, defineHandler, defineHead } from "void";
 import type { EnvRecord } from "../../server/env";
 import { OwnerForbiddenError, requireOwner } from "../../server/owner";
 import {
+    acquireVoicettAuthToken,
+    fetchVoicettDailyActivity,
     fetchVoicettGuilds,
     fetchVoicettOverviewEnvelope,
     fetchVoicettTimeSeries,
 } from "../../server/voicett-client";
-import type { OverviewEnvelope, OwnerProfile } from "../../types/dashboard";
-import type { AdminGuildsResponse, AdminTimeSeriesResponse } from "../../types/voicett";
-
-export interface AdminUsageProps {
-    owner: OwnerProfile;
-    initialOverview: OverviewEnvelope;
-    initialSeries: AdminTimeSeriesResponse | null;
-    initialGuilds: AdminGuildsResponse | null;
-}
+import type { OwnerProfile } from "../../types/dashboard";
 
 export const head = defineHead(() => ({
     title: "Usage - voicett",
@@ -32,16 +26,25 @@ export const loader = defineHandler(async (c) => {
     }
 
     const env = c.env as unknown as EnvRecord;
-    const [initialOverview, initialSeries, initialGuilds] = await Promise.all([
-        fetchVoicettOverviewEnvelope(env),
-        fetchVoicettTimeSeries(env, "7d").catch(() => null),
-        fetchVoicettGuilds(env, "7d", 100).catch(() => null),
-    ]);
+    const tokenPromise = acquireVoicettAuthToken(env).catch(() => undefined);
 
     return {
         owner,
-        initialOverview,
-        initialSeries,
-        initialGuilds,
+        initialOverview: defer(async () => {
+            const token = await tokenPromise;
+            return fetchVoicettOverviewEnvelope(env, { token });
+        }),
+        initialSeries: defer(async () => {
+            const token = await tokenPromise;
+            return fetchVoicettTimeSeries(env, "7d", { token }).catch(() => null);
+        }),
+        initialGuilds: defer(async () => {
+            const token = await tokenPromise;
+            return fetchVoicettGuilds(env, "7d", 100, { token }).catch(() => null);
+        }),
+        initialActivity: defer(async () => {
+            const token = await tokenPromise;
+            return fetchVoicettDailyActivity(env, 365, { token }).catch(() => null);
+        }),
     };
 });

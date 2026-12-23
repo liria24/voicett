@@ -1,11 +1,18 @@
 import type { OverviewEnvelope } from "../types/dashboard";
 import type {
+    AdminDailyActivityResponse,
+    AdminFeedbackListResponse,
+    AdminFeedbackUpdateResponse,
     AdminGuildsResponse,
     AdminOwnersResponse,
     AdminOverviewResponse,
     AdminTimeSeriesResponse,
+    AdminUptimeResponse,
+    FeedbackFilter,
+    FeedbackStatus,
     HealthResponse,
     TimeRange,
+    UptimeWindow,
 } from "../types/voicett";
 import { type EnvRecord, readEnvString, readOidcBinding } from "./env";
 
@@ -25,6 +32,11 @@ export class VoicettApiError extends Error {
 
 export interface FetchLike {
     (input: RequestInfo | URL, init?: RequestInit): Promise<Response>;
+}
+
+export interface VoicettRequestOptions {
+    fetchImpl?: FetchLike;
+    token?: string;
 }
 
 function normalizeBaseUrl(raw: string): string {
@@ -91,9 +103,12 @@ async function requestVoicettJson<T>(
     env: EnvRecord,
     path: string,
     options?: {
+        method?: "GET" | "PATCH";
+        body?: unknown;
         authenticated?: boolean;
         timeoutMs?: number;
         fetchImpl?: FetchLike;
+        token?: string;
     },
 ): Promise<{ data: T; latencyMs: number }> {
     const baseUrl = readEnvString(env, "VOICETT_API_BASE_URL");
@@ -105,8 +120,14 @@ async function requestVoicettJson<T>(
         Accept: "application/json",
     };
     if (options?.authenticated !== false) {
-        const token = await acquireVoicettAuthToken(env);
+        const token = options?.token ?? (await acquireVoicettAuthToken(env));
         headers.Authorization = `Bearer ${token}`;
+    }
+
+    let bodyStr: string | undefined;
+    if (options?.body !== undefined) {
+        headers["Content-Type"] = "application/json";
+        bodyStr = JSON.stringify(options.body);
     }
 
     const fetchImpl = options?.fetchImpl ?? fetch;
@@ -116,7 +137,12 @@ async function requestVoicettJson<T>(
 
     let res: Response;
     try {
-        res = await fetchWithTimeout(fetchImpl, url, { method: "GET", headers }, timeoutMs);
+        res = await fetchWithTimeout(
+            fetchImpl,
+            url,
+            { method: options?.method ?? "GET", headers, body: bodyStr },
+            timeoutMs,
+        );
     } catch (err) {
         const message = err instanceof Error ? err.message : "network error";
         throw new VoicettApiError(502, "upstream_unreachable", `voicett unreachable: ${message}`);
@@ -150,38 +176,52 @@ export async function fetchVoicettHealth(
 export async function fetchVoicettOwners(
     env: EnvRecord,
     fetchImpl?: FetchLike,
+    token?: string,
 ): Promise<AdminOwnersResponse> {
     const { data } = await requestVoicettJson<AdminOwnersResponse>(env, "/v1/admin/owners", {
         authenticated: true,
         timeoutMs: 4000,
         fetchImpl,
+        token,
     });
     return data;
 }
 
 export async function fetchVoicettOverviewEnvelope(
     env: EnvRecord,
-    fetchImpl?: FetchLike,
+    fetchImplOrOpts?: FetchLike | VoicettRequestOptions,
 ): Promise<OverviewEnvelope> {
+    const opts: VoicettRequestOptions =
+        typeof fetchImplOrOpts === "function"
+            ? { fetchImpl: fetchImplOrOpts }
+            : (fetchImplOrOpts ?? {});
     const checkedAt = new Date().toISOString();
     const started = Date.now();
     try {
-        const [overviewRes, healthRes] = await Promise.all([
-            requestVoicettJson<AdminOverviewResponse>(env, "/v1/admin/overview", {
+        const overviewRes = await requestVoicettJson<AdminOverviewResponse>(
+            env,
+            "/v1/admin/overview",
+            {
                 authenticated: true,
-                fetchImpl,
-            }),
-            fetchVoicettHealth(env, fetchImpl).catch(() => null),
-        ]);
+                fetchImpl: opts.fetchImpl,
+                token: opts.token,
+            },
+        );
         return {
             online: true,
             latency_ms: overviewRes.latencyMs,
             checked_at: checkedAt,
-            health: healthRes?.health ?? null,
+            health: {
+                status: "ok",
+                modules: {
+                    http: true,
+                    voicett: overviewRes.data.discord_connected,
+                },
+            },
             overview: overviewRes.data,
         };
     } catch (err) {
-        const healthProbe = await fetchVoicettHealth(env, fetchImpl).catch(() => null);
+        const healthProbe = await fetchVoicettHealth(env, opts.fetchImpl).catch(() => null);
         const message =
             err instanceof VoicettApiError
                 ? `${err.code} (${err.status})`
@@ -202,14 +242,19 @@ export async function fetchVoicettOverviewEnvelope(
 export async function fetchVoicettTimeSeries(
     env: EnvRecord,
     range: TimeRange,
-    fetchImpl?: FetchLike,
+    fetchImplOrOpts?: FetchLike | VoicettRequestOptions,
 ): Promise<AdminTimeSeriesResponse> {
+    const opts: VoicettRequestOptions =
+        typeof fetchImplOrOpts === "function"
+            ? { fetchImpl: fetchImplOrOpts }
+            : (fetchImplOrOpts ?? {});
     const { data } = await requestVoicettJson<AdminTimeSeriesResponse>(
         env,
         `/v1/admin/timeseries?range=${encodeURIComponent(range)}`,
         {
             authenticated: true,
-            fetchImpl,
+            fetchImpl: opts.fetchImpl,
+            token: opts.token,
         },
     );
     return data;
@@ -219,15 +264,98 @@ export async function fetchVoicettGuilds(
     env: EnvRecord,
     range: TimeRange,
     limit = 50,
-    fetchImpl?: FetchLike,
+    fetchImplOrOpts?: FetchLike | VoicettRequestOptions,
 ): Promise<AdminGuildsResponse> {
+    const opts: VoicettRequestOptions =
+        typeof fetchImplOrOpts === "function"
+            ? { fetchImpl: fetchImplOrOpts }
+            : (fetchImplOrOpts ?? {});
     const clamped = Math.max(1, Math.min(200, Math.trunc(limit)));
     const { data } = await requestVoicettJson<AdminGuildsResponse>(
         env,
         `/v1/admin/guilds?range=${encodeURIComponent(range)}&limit=${clamped}`,
         {
             authenticated: true,
-            fetchImpl,
+            fetchImpl: opts.fetchImpl,
+            token: opts.token,
+        },
+    );
+    return data;
+}
+
+export async function fetchVoicettUptime(
+    env: EnvRecord,
+    window: UptimeWindow = "72h",
+    opts?: VoicettRequestOptions,
+): Promise<AdminUptimeResponse> {
+    const { data } = await requestVoicettJson<AdminUptimeResponse>(
+        env,
+        `/v1/admin/uptime?window=${encodeURIComponent(window)}`,
+        {
+            authenticated: true,
+            fetchImpl: opts?.fetchImpl,
+            token: opts?.token,
+        },
+    );
+    return data;
+}
+
+export async function fetchVoicettDailyActivity(
+    env: EnvRecord,
+    days = 365,
+    opts?: VoicettRequestOptions,
+): Promise<AdminDailyActivityResponse> {
+    const clamped = Math.max(30, Math.min(365, Math.trunc(days)));
+    const { data } = await requestVoicettJson<AdminDailyActivityResponse>(
+        env,
+        `/v1/admin/activity?days=${clamped}`,
+        {
+            authenticated: true,
+            fetchImpl: opts?.fetchImpl,
+            token: opts?.token,
+        },
+    );
+    return data;
+}
+
+export async function fetchVoicettFeedback(
+    env: EnvRecord,
+    status: FeedbackFilter = "open",
+    limit = 100,
+    opts?: VoicettRequestOptions,
+): Promise<AdminFeedbackListResponse> {
+    const clamped = Math.max(1, Math.min(200, Math.trunc(limit)));
+    const { data } = await requestVoicettJson<AdminFeedbackListResponse>(
+        env,
+        `/v1/admin/feedback?status=${encodeURIComponent(status)}&limit=${clamped}`,
+        {
+            authenticated: true,
+            fetchImpl: opts?.fetchImpl,
+            token: opts?.token,
+        },
+    );
+    return data;
+}
+
+export async function updateVoicettFeedbackStatus(
+    env: EnvRecord,
+    id: number,
+    status: FeedbackStatus,
+    opts?: VoicettRequestOptions,
+): Promise<AdminFeedbackUpdateResponse> {
+    const safeId = Math.trunc(id);
+    if (!Number.isSafeInteger(safeId) || safeId <= 0) {
+        throw new VoicettApiError(400, "invalid_id", "Feedback id must be a positive integer");
+    }
+    const { data } = await requestVoicettJson<AdminFeedbackUpdateResponse>(
+        env,
+        `/v1/admin/feedback/${safeId}`,
+        {
+            method: "PATCH",
+            body: { status },
+            authenticated: true,
+            fetchImpl: opts?.fetchImpl,
+            token: opts?.token,
         },
     );
     return data;
@@ -241,5 +369,27 @@ export function normalizeTimeRange(raw: string | undefined): TimeRange {
             return "30d";
         default:
             return "24h";
+    }
+}
+
+export function normalizeUptimeWindow(raw: string | undefined): UptimeWindow {
+    switch ((raw ?? "").trim().toLowerCase()) {
+        case "30d":
+            return "30d";
+        case "90d":
+            return "90d";
+        default:
+            return "72h";
+    }
+}
+
+export function normalizeFeedbackFilter(raw: string | undefined): FeedbackFilter {
+    switch ((raw ?? "").trim().toLowerCase()) {
+        case "open":
+            return "open";
+        case "resolved":
+            return "resolved";
+        default:
+            return "all";
     }
 }

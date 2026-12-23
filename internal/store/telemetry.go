@@ -190,3 +190,43 @@ func (s *Store) PruneGuildUsageDaily(ctx context.Context, cutoffDayUTC string) (
 	}
 	return res.RowsAffected()
 }
+
+// DailyActivityRow aggregates total usage across all guilds for one UTC calendar day.
+type DailyActivityRow struct {
+	DayUTC          string `json:"day"`
+	Requests        int64  `json:"requests"`
+	CacheHits       int64  `json:"cache_hits"`
+	Errors          int64  `json:"errors"`
+	AudioMsSum      int64  `json:"audio_ms_sum"`
+	ActiveVCSeconds int64  `json:"active_vc_seconds"`
+	ActiveGuilds    int    `json:"active_guilds"`
+}
+
+// QueryDailyActivitySince returns per-day aggregated usage for all UTC days >= sinceDayUTC (YYYY-MM-DD).
+func (s *Store) QueryDailyActivitySince(ctx context.Context, sinceDayUTC string) ([]DailyActivityRow, error) {
+	rows, err := s.MainReader().QueryContext(ctx, `SELECT
+		day_utc,
+		SUM(requests) AS requests,
+		SUM(cache_hits) AS cache_hits,
+		SUM(errors) AS errors,
+		SUM(audio_ms_sum) AS audio_ms_sum,
+		SUM(active_vc_seconds) AS active_vc_seconds,
+		COUNT(DISTINCT guild_id) AS active_guilds
+		FROM guild_usage_daily
+		WHERE day_utc >= ?
+		GROUP BY day_utc
+		ORDER BY day_utc ASC;`, sinceDayUTC)
+	if err != nil {
+		return nil, err
+	}
+	return collectRows(rows, func(rs *sql.Rows) (DailyActivityRow, error) {
+		var r DailyActivityRow
+		if err := rs.Scan(
+			&r.DayUTC, &r.Requests, &r.CacheHits, &r.Errors,
+			&r.AudioMsSum, &r.ActiveVCSeconds, &r.ActiveGuilds,
+		); err != nil {
+			return DailyActivityRow{}, err
+		}
+		return r, nil
+	})
+}

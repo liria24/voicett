@@ -3,7 +3,6 @@ package ui
 import (
 	"fmt"
 	"strconv"
-	"strings"
 
 	"github.com/disgoorg/disgo/discord"
 	"github.com/liria24/voicett/internal/appemoji"
@@ -119,28 +118,6 @@ func FormatVoiceSourceLabel(source string) string {
 		return "サーバー既定（自動振り分け）"
 	default:
 		return "サーバー既定"
-	}
-}
-
-func NormalizeTelemetryWindow(w string) string {
-	switch strings.ToLower(strings.TrimSpace(w)) {
-	case TelemetryWindow24h:
-		return TelemetryWindow24h
-	case TelemetryWindow7d:
-		return TelemetryWindow7d
-	default:
-		return TelemetryWindowCurrent
-	}
-}
-
-func TelemetryWindowLabel(w string) string {
-	switch NormalizeTelemetryWindow(w) {
-	case TelemetryWindow24h:
-		return "過去24時間"
-	case TelemetryWindow7d:
-		return "過去7日間"
-	default:
-		return "現在ウィンドウ"
 	}
 }
 

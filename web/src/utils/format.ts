@@ -1,5 +1,45 @@
+const numberFormatter = new Intl.NumberFormat("en-US");
+
+const dateTimeFormatter = new Intl.DateTimeFormat("en-US", {
+    month: "short",
+    day: "numeric",
+    hour: "2-digit",
+    minute: "2-digit",
+    hour12: false,
+});
+
+const clockTimeFormatter = new Intl.DateTimeFormat("en-US", {
+    hour: "2-digit",
+    minute: "2-digit",
+    hour12: false,
+});
+
+const shortDateFormatter = new Intl.DateTimeFormat("en-US", {
+    month: "short",
+    day: "numeric",
+});
+
+const shortDateHourFormatter = new Intl.DateTimeFormat("en-US", {
+    month: "short",
+    day: "numeric",
+    hour: "2-digit",
+    hour12: false,
+});
+
+const calendarDateUtcFormatter = new Intl.DateTimeFormat("en-US", {
+    month: "short",
+    day: "numeric",
+    year: "numeric",
+    timeZone: "UTC",
+});
+
+const shortMonthUtcFormatter = new Intl.DateTimeFormat("en-US", {
+    month: "short",
+    timeZone: "UTC",
+});
+
 export function formatNumber(n: number): string {
-    return new Intl.NumberFormat("en-US").format(Math.round(n));
+    return numberFormatter.format(Math.round(n));
 }
 
 export function formatPercent(ratio: number, digits = 1): string {
@@ -49,6 +89,16 @@ export function formatDurationSeconds(totalSeconds: number): string {
     return `${rem}s`;
 }
 
+export function formatDurationMinutes(totalMinutes: number): string {
+    const mins = Math.max(0, Math.round(totalMinutes));
+    if (mins < 60) {
+        return `${mins}m`;
+    }
+    const hours = Math.floor(mins / 60);
+    const rem = mins % 60;
+    return rem > 0 ? `${hours}h ${rem}m` : `${hours}h`;
+}
+
 export function formatAudioMs(ms: number): string {
     return formatDurationSeconds(Math.round(ms / 1000));
 }
@@ -61,13 +111,7 @@ export function formatDateTime(iso: string | undefined): string {
     if (Number.isNaN(d.getTime())) {
         return iso;
     }
-    return new Intl.DateTimeFormat("en-US", {
-        month: "short",
-        day: "numeric",
-        hour: "2-digit",
-        minute: "2-digit",
-        hour12: false,
-    }).format(d);
+    return dateTimeFormatter.format(d);
 }
 
 export function formatClockTime(iso: string | undefined): string {
@@ -78,11 +122,7 @@ export function formatClockTime(iso: string | undefined): string {
     if (Number.isNaN(d.getTime())) {
         return "";
     }
-    return new Intl.DateTimeFormat("en-US", {
-        hour: "2-digit",
-        minute: "2-digit",
-        hour12: false,
-    }).format(d);
+    return clockTimeFormatter.format(d);
 }
 
 export function formatShortTime(unixSeconds: number, range: "24h" | "7d" | "30d"): string {
@@ -91,24 +131,37 @@ export function formatShortTime(unixSeconds: number, range: "24h" | "7d" | "30d"
         return "";
     }
     if (range === "24h") {
-        return new Intl.DateTimeFormat("en-US", {
-            hour: "2-digit",
-            minute: "2-digit",
-            hour12: false,
-        }).format(d);
+        return clockTimeFormatter.format(d);
     }
     if (range === "30d") {
-        return new Intl.DateTimeFormat("en-US", {
-            month: "short",
-            day: "numeric",
-        }).format(d);
+        return shortDateFormatter.format(d);
     }
-    return new Intl.DateTimeFormat("en-US", {
-        month: "short",
-        day: "numeric",
-        hour: "2-digit",
-        hour12: false,
-    }).format(d);
+    return shortDateHourFormatter.format(d);
+}
+
+export function formatCalendarDayUtc(dayIso: string): string {
+    const d = new Date(`${dayIso}T00:00:00Z`);
+    if (Number.isNaN(d.getTime())) {
+        return dayIso;
+    }
+    return calendarDateUtcFormatter.format(d);
+}
+
+export function formatShortMonthUtc(dayIso: string): string {
+    const d = new Date(`${dayIso}T00:00:00Z`);
+    if (Number.isNaN(d.getTime())) {
+        return "";
+    }
+    return shortMonthUtcFormatter.format(d);
+}
+
+export function formatHourRange(startUnix: number, endUnix: number): string {
+    const start = new Date(startUnix * 1000);
+    const end = new Date(endUnix * 1000);
+    if (Number.isNaN(start.getTime()) || Number.isNaN(end.getTime())) {
+        return "";
+    }
+    return `${shortDateFormatter.format(start)}, ${clockTimeFormatter.format(start)}-${clockTimeFormatter.format(end)}`;
 }
 
 export function formatProviderName(provider: string): string {
@@ -163,5 +216,16 @@ export function formatDeploymentStatus(status: string | undefined): string {
             return "Sleeping";
         default:
             return upper.charAt(0) + upper.slice(1).toLowerCase();
+    }
+}
+
+export function formatFeedbackCategory(category: string): string {
+    switch (category.toLowerCase()) {
+        case "bug":
+            return "Bug report";
+        case "feature":
+            return "Feature request";
+        default:
+            return "Other";
     }
 }

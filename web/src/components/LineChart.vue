@@ -1,5 +1,6 @@
 <script setup lang="ts">
-import { type CSSProperties, computed, ref } from "vue";
+import { type CSSProperties, computed, ref, useId } from "vue";
+import { type Point2D, buildMonotoneAreaPath, buildMonotonePath } from "../utils/spline";
 
 export interface ChartSeries {
     id: string;
@@ -22,8 +23,10 @@ const props = defineProps<{
     series: ChartSeries[];
     unit?: string;
     height?: number;
+    loading?: boolean;
 }>();
 
+const chartUid = useId();
 const hoverIndex = ref<number | null>(null);
 
 const svgWidth = 640;
@@ -35,6 +38,7 @@ const padBottom = 24;
 
 const plotWidth = computed(() => svgWidth - padLeft - padRight);
 const plotHeight = computed(() => svgHeight.value - padTop - padBottom);
+const baselineY = computed(() => padTop + plotHeight.value);
 
 const maxValue = computed(() => {
     let max = 0;
@@ -67,6 +71,37 @@ function yFor(value: number): number {
     const clamped = Number.isFinite(value) && value > 0 ? value : 0;
     return padTop + plotHeight.value - (clamped / maxValue.value) * plotHeight.value;
 }
+
+function gradientId(seriesId: string): string {
+    return `area-grad-${chartUid}-${seriesId}`;
+}
+
+function areaTopOpacity(series: ChartSeries, index: number): number {
+    if (props.series.length === 1) {
+        return 0.18;
+    }
+    if (series.dashed) {
+        return 0.06;
+    }
+    return index === 0 ? 0.15 : 0.09;
+}
+
+function pointsFor(values: number[]): Point2D[] {
+    return values.map((v, i) => ({ x: xFor(i), y: yFor(v) }));
+}
+
+const preparedSeries = computed(() =>
+    props.series.map((s, idx) => {
+        const pts = pointsFor(s.values);
+        return {
+            ...s,
+            gradId: gradientId(s.id),
+            topOpacity: areaTopOpacity(s, idx),
+            linePath: buildMonotonePath(pts),
+            areaPath: buildMonotoneAreaPath(pts, baselineY.value),
+        };
+    }),
+);
 
 const hitRegions = computed<HitRegion[]>(() => {
     const count = props.labels.length;
@@ -146,26 +181,6 @@ const xTickIndices = computed(() => {
     return out;
 });
 
-function buildLinePath(values: number[]): string {
-    if (values.length === 0) {
-        return "";
-    }
-    return values
-        .map((v, i) => `${i === 0 ? "M" : "L"}${xFor(i).toFixed(1)},${yFor(v).toFixed(1)}`)
-        .join(" ");
-}
-
-function buildAreaPath(values: number[]): string {
-    if (values.length === 0) {
-        return "";
-    }
-    const line = buildLinePath(values);
-    const baseY = (padTop + plotHeight.value).toFixed(1);
-    const lastX = xFor(values.length - 1).toFixed(1);
-    const firstX = xFor(0).toFixed(1);
-    return `${line} L${lastX},${baseY} L${firstX},${baseY} Z`;
-}
-
 function formatPointValue(v: number): string {
     if (!Number.isFinite(v)) {
         return "0";
@@ -194,14 +209,22 @@ function formatPointValue(v: number): string {
                     :key="s.id"
                     class="inline-flex items-center gap-1.5 text-neutral-500 dark:text-neutral-400"
                 >
-                    <svg width="14" height="6" viewBox="0 0 14 6" aria-hidden="true">
+                    <svg width="14" height="8" viewBox="0 0 14 8" aria-hidden="true">
+                        <rect
+                            x="0"
+                            y="3"
+                            width="14"
+                            height="5"
+                            :fill="s.color"
+                            fill-opacity="0.18"
+                        />
                         <line
                             x1="0"
                             y1="3"
                             x2="14"
                             y2="3"
                             :stroke="s.color"
-                            stroke-width="2"
+                            stroke-width="1.75"
                             :stroke-dasharray="s.dashed ? '3 2' : undefined"
                         />
                     </svg>
@@ -211,7 +234,15 @@ function formatPointValue(v: number): string {
         </div>
 
         <div
-            v-if="labels.length === 0"
+            v-if="loading && labels.length === 0"
+            class="flex h-44 items-end gap-2 px-4 pb-6 pt-4"
+            aria-hidden="true"
+        >
+            <div class="h-full w-full animate-pulse rounded-lg bg-neutral-100 dark:bg-neutral-900" />
+        </div>
+
+        <div
+            v-else-if="labels.length === 0"
             class="flex h-44 items-center justify-center text-[13px] text-neutral-500 dark:text-neutral-400"
         >
             No data for this range.
@@ -224,6 +255,21 @@ function formatPointValue(v: number): string {
                 role="img"
                 :aria-label="title"
             >
+                <defs>
+                    <linearGradient
+                        v-for="s in preparedSeries"
+                        :id="s.gradId"
+                        :key="`grad-${s.id}`"
+                        x1="0"
+                        y1="0"
+                        x2="0"
+                        y2="1"
+                    >
+                        <stop offset="0%" :stop-color="s.color" :stop-opacity="s.topOpacity" />
+                        <stop offset="100%" :stop-color="s.color" stop-opacity="0.01" />
+                    </linearGradient>
+                </defs>
+
                 <g v-for="(tick, idx) in yTicks" :key="`y-${idx}`">
                     <line
                         :x1="padLeft"
@@ -247,15 +293,16 @@ function formatPointValue(v: number): string {
                     </text>
                 </g>
 
-                <g v-for="s in series" :key="s.id">
+                <g v-for="s in preparedSeries" :key="`area-${s.id}`">
                     <path
-                        v-if="s.fill"
-                        :d="buildAreaPath(s.values)"
-                        :fill="s.color"
-                        fill-opacity="0.06"
+                        :d="s.areaPath"
+                        :fill="`url(#${s.gradId})`"
                     />
+                </g>
+
+                <g v-for="s in preparedSeries" :key="`stroke-${s.id}`">
                     <path
-                        :d="buildLinePath(s.values)"
+                        :d="s.linePath"
                         fill="none"
                         :stroke="s.color"
                         stroke-width="1.75"
@@ -270,7 +317,7 @@ function formatPointValue(v: number): string {
                         :x1="xFor(hoverIndex)"
                         :x2="xFor(hoverIndex)"
                         :y1="padTop"
-                        :y2="padTop + plotHeight"
+                        :y2="baselineY"
                         class="stroke-neutral-300 dark:stroke-neutral-700"
                         stroke-dasharray="3 3"
                         stroke-width="1"

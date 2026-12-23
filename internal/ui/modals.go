@@ -6,6 +6,7 @@ import (
 
 	"github.com/disgoorg/disgo/discord"
 	"github.com/liria24/voicett/internal/speech"
+	"github.com/liria24/voicett/internal/store"
 )
 
 func providerRadioLabel(label, current string) discord.LabelComponent {
@@ -147,5 +148,33 @@ func BuildDictRemoveModal(page int) discord.ModalCreate {
 			"削除する単語または ID",
 			discord.NewShortTextInput("target").WithRequired(true).WithPlaceholder("例: 単語名 または #12"),
 		).WithDescription("登録済みの単語、または /dict list の #番号"),
+	)
+}
+
+func BuildFeedbackModal() discord.ModalCreate {
+	return discord.NewModalCreate(
+		CustomIDModalFeedback,
+		"フィードバックを送信",
+		discord.NewLabel(
+			"種別",
+			discord.NewRadioGroup(
+				"category",
+				discord.NewRadioGroupOption(store.FeedbackCategoryBug, "不具合報告").
+					WithDescription("うまく動かない・エラーが出る"),
+				discord.NewRadioGroupOption(store.FeedbackCategoryFeature, "機能要望").
+					WithDescription("ほしい機能や改善のアイデア").
+					WithDefault(true),
+				discord.NewRadioGroupOption(store.FeedbackCategoryOther, "その他").
+					WithDescription("感想・質問など"),
+			).WithRequired(true),
+		),
+		discord.NewLabel(
+			"内容",
+			discord.NewParagraphTextInput("message").
+				WithRequired(true).
+				WithMinLength(5).
+				WithMaxLength(store.MaxFeedbackMessageRunes).
+				WithPlaceholder("再現手順やご要望をできるだけ具体的にご記入ください"),
+		).WithDescription(fmt.Sprintf("最大 %d 文字まで入力できます", store.MaxFeedbackMessageRunes)),
 	)
 }

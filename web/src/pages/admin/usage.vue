@@ -1,11 +1,19 @@
 <script setup lang="ts">
-import { computed, ref } from "vue";
+import type { Deferred } from "@void/vue";
+import { computed, ref, watch } from "vue";
+import ActivityHeatmap from "../../components/ActivityHeatmap.vue";
 import AdminShell from "../../components/AdminShell.vue";
 import BarDistribution, { type DistributionSegment } from "../../components/BarDistribution.vue";
 import LineChart, { type ChartSeries } from "../../components/LineChart.vue";
 import StatCard from "../../components/StatCard.vue";
 import type { OverviewEnvelope, OwnerProfile } from "../../types/dashboard";
-import type { AdminGuildsResponse, AdminTimeSeriesResponse, TimeRange } from "../../types/voicett";
+import type {
+    AdminDailyActivityResponse,
+    AdminGuildsResponse,
+    AdminTimeSeriesResponse,
+    TimeRange,
+} from "../../types/voicett";
+import { adminClientCache } from "../../utils/admin-cache";
 import {
     formatAudioMs,
     formatClockTime,
@@ -18,15 +26,25 @@ import {
 
 const props = defineProps<{
     owner: OwnerProfile;
-    initialOverview: OverviewEnvelope;
-    initialSeries: AdminTimeSeriesResponse | null;
-    initialGuilds: AdminGuildsResponse | null;
+    initialOverview: Deferred<OverviewEnvelope>;
+    initialSeries: Deferred<AdminTimeSeriesResponse | null>;
+    initialGuilds: Deferred<AdminGuildsResponse | null>;
+    initialActivity: Deferred<AdminDailyActivityResponse | null>;
 }>();
 
 const selectedRange = ref<TimeRange>("7d");
-const envelope = ref<OverviewEnvelope>(props.initialOverview);
-const series = ref<AdminTimeSeriesResponse | null>(props.initialSeries);
-const guilds = ref<AdminGuildsResponse | null>(props.initialGuilds);
+const envelope = ref<OverviewEnvelope | null>(
+    props.initialOverview.value ?? adminClientCache.overview,
+);
+const series = ref<AdminTimeSeriesResponse | null>(
+    props.initialSeries.value ?? adminClientCache.seriesByRange["7d"] ?? null,
+);
+const guilds = ref<AdminGuildsResponse | null>(
+    props.initialGuilds.value ?? adminClientCache.guildsByRange["7d"] ?? null,
+);
+const activity = ref<AdminDailyActivityResponse | null>(
+    props.initialActivity.value ?? adminClientCache.dailyActivity,
+);
 const searchQuery = ref("");
 const sortBy = ref<"requests" | "vc_time" | "dict">("requests");
 const loading = ref(false);
@@ -39,30 +57,101 @@ const sortOptions: Array<{ value: "requests" | "vc_time" | "dict"; label: string
     { value: "dict", label: "Dict" },
 ];
 
+watch(
+    () => props.initialOverview.value,
+    (val) => {
+        if (val) {
+            envelope.value = val;
+            adminClientCache.overview = val;
+        }
+    },
+    { immediate: true },
+);
+
+watch(
+    () => props.initialSeries.value,
+    (val) => {
+        if (val) {
+            adminClientCache.seriesByRange[val.range] = val;
+            if (selectedRange.value === val.range) {
+                series.value = val;
+            }
+        }
+    },
+    { immediate: true },
+);
+
+watch(
+    () => props.initialGuilds.value,
+    (val) => {
+        if (val) {
+            adminClientCache.guildsByRange[val.range] = val;
+            if (selectedRange.value === val.range) {
+                guilds.value = val;
+            }
+        }
+    },
+    { immediate: true },
+);
+
+watch(
+    () => props.initialActivity.value,
+    (val) => {
+        if (val) {
+            activity.value = val;
+            adminClientCache.dailyActivity = val;
+        }
+    },
+    { immediate: true },
+);
+
 async function loadRange(range: TimeRange): Promise<void> {
     selectedRange.value = range;
+    if (adminClientCache.seriesByRange[range]) {
+        series.value = adminClientCache.seriesByRange[range] ?? null;
+    }
+    if (adminClientCache.guildsByRange[range]) {
+        guilds.value = adminClientCache.guildsByRange[range] ?? null;
+    }
+
     loading.value = true;
     try {
-        const [ovRes, tsRes, gRes] = await Promise.all([
+        const [ovRes, tsRes, gRes, actRes] = await Promise.all([
             fetch("/api/admin/overview"),
             fetch(`/api/admin/timeseries?range=${range}`),
             fetch(`/api/admin/guilds?range=${range}&limit=100`),
+            fetch("/api/admin/activity?days=365"),
         ]);
         if (ovRes.ok) {
-            envelope.value = (await ovRes.json()) as OverviewEnvelope;
+            const data = (await ovRes.json()) as OverviewEnvelope;
+            envelope.value = data;
+            adminClientCache.overview = data;
         }
         if (tsRes.ok) {
-            series.value = (await tsRes.json()) as AdminTimeSeriesResponse;
+            const data = (await tsRes.json()) as AdminTimeSeriesResponse;
+            adminClientCache.seriesByRange[range] = data;
+            if (selectedRange.value === range) {
+                series.value = data;
+            }
         }
         if (gRes.ok) {
-            guilds.value = (await gRes.json()) as AdminGuildsResponse;
+            const data = (await gRes.json()) as AdminGuildsResponse;
+            adminClientCache.guildsByRange[range] = data;
+            if (selectedRange.value === range) {
+                guilds.value = data;
+            }
+        }
+        if (actRes.ok) {
+            const data = (await actRes.json()) as AdminDailyActivityResponse;
+            activity.value = data;
+            adminClientCache.dailyActivity = data;
         }
     } finally {
         loading.value = false;
     }
 }
 
-const ov = computed(() => envelope.value.overview);
+const ov = computed(() => envelope.value?.overview ?? null);
 const buckets = computed(() => series.value?.buckets ?? []);
 
 const cacheHit7dDetail = computed(() => {
@@ -84,7 +173,6 @@ const providerVolumeSeries = computed<ChartSeries[]>(() => [
         label: "VOICEVOX",
         color: "var(--chart-1)",
         values: buckets.value.map((b) => b.voicevox_requests),
-        fill: true,
     },
     {
         id: "chibi",
@@ -218,6 +306,11 @@ const filteredGuilds = computed(() => {
     });
     return matched;
 });
+
+const seriesPending = computed(() => props.initialSeries.loading && series.value === null);
+const activityPending = computed(() => props.initialActivity.loading && activity.value === null);
+const overviewPending = computed(() => props.initialOverview.loading && envelope.value === null);
+const guildsPending = computed(() => props.initialGuilds.loading && guilds.value === null);
 </script>
 
 <template>
@@ -225,8 +318,8 @@ const filteredGuilds = computed(() => {
         :owner="props.owner"
         active-path="/admin/usage"
         title="Usage"
-        :loading="loading"
-        :last-updated="formatClockTime(guilds?.timestamp ?? envelope.checked_at)"
+        :loading="loading || overviewPending"
+        :last-updated="formatClockTime(guilds?.timestamp ?? envelope?.checked_at)"
         @refresh="loadRange(selectedRange)"
     >
         <template #controls>
@@ -253,28 +346,42 @@ const filteredGuilds = computed(() => {
         </template>
 
         <div
-            v-if="ov"
             class="grid grid-cols-1 gap-px overflow-hidden rounded-xl border border-neutral-200 bg-neutral-200 sm:grid-cols-2 lg:grid-cols-4 dark:border-neutral-800 dark:bg-neutral-800"
         >
             <StatCard
                 label="Guilds"
-                :value="formatNumber(ov.total_guilds)"
-                :detail="`${formatNumber(ov.store.configured_guilds)} configured · ${formatNumber(ov.active_guilds_7d)} active (7d)`"
+                :value="ov ? formatNumber(ov.total_guilds) : '-'"
+                :detail="
+                    ov
+                        ? `${formatNumber(ov.store.configured_guilds)} configured · ${formatNumber(ov.active_guilds_7d)} active (7d)`
+                        : undefined
+                "
             />
             <StatCard
                 label="Voice prefs"
-                :value="formatNumber(ov.store.total_user_prefs)"
-                :detail="`${formatNumber(ov.store.manual_user_prefs)} manual · ${formatNumber(ov.store.auto_user_prefs)} auto`"
+                :value="ov ? formatNumber(ov.store.total_user_prefs) : '-'"
+                :detail="
+                    ov
+                        ? `${formatNumber(ov.store.manual_user_prefs)} manual · ${formatNumber(ov.store.auto_user_prefs)} auto`
+                        : undefined
+                "
             />
             <StatCard
                 label="Dictionary"
-                :value="formatNumber(ov.store.total_dict_entries)"
-                :detail="`${formatNumber(ov.store.dict_guilds)} guilds`"
+                :value="ov ? formatNumber(ov.store.total_dict_entries) : '-'"
+                :detail="ov ? `${formatNumber(ov.store.dict_guilds)} guilds` : undefined"
             />
             <StatCard
                 label="Cache hit (7d)"
-                :value="formatPercent(ov.telemetry.last_7d.cache_hit_rate)"
+                :value="ov ? formatPercent(ov.telemetry.last_7d.cache_hit_rate) : '-'"
                 :detail="cacheHit7dDetail"
+            />
+        </div>
+
+        <div class="mt-6">
+            <ActivityHeatmap
+                :activity="activity"
+                :loading="activityPending"
             />
         </div>
 
@@ -283,12 +390,14 @@ const filteredGuilds = computed(() => {
                 title="Requests by engine"
                 :labels="chartLabels"
                 :series="providerVolumeSeries"
+                :loading="seriesPending"
             />
             <LineChart
                 title="Synthesis latency"
                 :labels="chartLabels"
                 :series="latencySeries"
                 unit="ms"
+                :loading="seriesPending"
             />
         </div>
 
@@ -448,7 +557,13 @@ const filteredGuilds = computed(() => {
             </div>
 
             <div
-                v-if="filteredGuilds.length === 0"
+                v-if="guildsPending"
+                class="h-32 animate-pulse rounded-lg bg-neutral-100 dark:bg-neutral-900"
+                aria-hidden="true"
+            />
+
+            <div
+                v-else-if="filteredGuilds.length === 0"
                 class="py-8 text-center text-[13px] text-neutral-500 dark:text-neutral-400"
             >
                 No matching guilds.

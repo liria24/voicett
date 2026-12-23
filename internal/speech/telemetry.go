@@ -801,7 +801,9 @@ func (c *TelemetryCollector) FlushWindow(ctx context.Context) error {
 			if _, err := c.store.PruneTelemetryRollup(ctx, cutoff); err != nil {
 				c.logger.Warn("failed to prune old tts telemetry rollups", slog.Any("err", err))
 			}
-			if _, err := c.store.PruneGuildUsageDaily(ctx, cutoff.UTC().Format("2006-01-02")); err != nil {
+			dailyDays := max(c.retentionDays, 370)
+			dailyCutoff := now.Add(-time.Duration(dailyDays) * 24 * time.Hour)
+			if _, err := c.store.PruneGuildUsageDaily(ctx, dailyCutoff.UTC().Format("2006-01-02")); err != nil {
 				c.logger.Warn("failed to prune old guild usage daily rows", slog.Any("err", err))
 			}
 		}
@@ -1240,6 +1242,116 @@ func (c *TelemetryCollector) GuildUsageSince(ctx context.Context, since time.Tim
 			return 1
 		}
 		return strings.Compare(a.GuildID, b.GuildID)
+	})
+	return out, nil
+}
+
+// DailyActivitySince returns per-day aggregated usage across all guilds from since through live unflushed activity.
+func (c *TelemetryCollector) DailyActivitySince(ctx context.Context, since time.Time) ([]store.DailyActivityRow, error) {
+	now := c.nowFn().UTC()
+	sinceDay := since.UTC().Format("2006-01-02")
+	byDay := make(map[string]*store.DailyActivityRow)
+
+	if c.store != nil {
+		rows, err := c.store.QueryDailyActivitySince(ctx, sinceDay)
+		if err != nil {
+			return nil, err
+		}
+		for _, r := range rows {
+			cp := r
+			byDay[r.DayUTC] = &cp
+		}
+
+		// Backfill any day where hourly telemetry_rollup recorded usage prior to guild_usage_daily.
+		if rollups, rErr := c.store.QueryTelemetryRollup(ctx, since); rErr == nil {
+			rollupByDay := make(map[string]*store.DailyActivityRow)
+			for _, r := range rollups {
+				day := time.Unix(r.WindowStart, 0).UTC().Format("2006-01-02")
+				if day < sinceDay {
+					continue
+				}
+				agg := rollupByDay[day]
+				if agg == nil {
+					agg = &store.DailyActivityRow{DayUTC: day}
+					rollupByDay[day] = agg
+				}
+				agg.Requests += r.Requests
+				agg.CacheHits += r.CacheHits
+				agg.Errors += r.Errors
+				agg.AudioMsSum += r.AudioMsSum
+			}
+			for day, rAgg := range rollupByDay {
+				cur := byDay[day]
+				if cur == nil {
+					cp := *rAgg
+					byDay[day] = &cp
+				} else if rAgg.Requests > cur.Requests {
+					cur.Requests = rAgg.Requests
+					cur.CacheHits = max(cur.CacheHits, rAgg.CacheHits)
+					cur.Errors = max(cur.Errors, rAgg.Errors)
+					cur.AudioMsSum = max(cur.AudioMsSum, rAgg.AudioMsSum)
+				}
+			}
+		}
+	}
+
+	pendingGuildsByDay := make(map[string]map[string]struct{})
+	c.guildMu.Lock()
+	if len(c.activeGuilds) > 0 {
+		c.creditActiveGuildsLocked(now)
+	}
+	for k, p := range c.guildPending {
+		if k.dayUTC < sinceDay {
+			continue
+		}
+		if p.requests == 0 && p.errors == 0 && p.activeVCSeconds == 0 {
+			continue
+		}
+		agg := byDay[k.dayUTC]
+		if agg == nil {
+			agg = &store.DailyActivityRow{DayUTC: k.dayUTC}
+			byDay[k.dayUTC] = agg
+		}
+		agg.Requests += p.requests
+		agg.CacheHits += p.cacheHits
+		agg.Errors += p.errors
+		agg.AudioMsSum += p.audioMsSum
+		agg.ActiveVCSeconds += p.activeVCSeconds
+		if pendingGuildsByDay[k.dayUTC] == nil {
+			pendingGuildsByDay[k.dayUTC] = make(map[string]struct{})
+		}
+		pendingGuildsByDay[k.dayUTC][k.guildID] = struct{}{}
+	}
+	c.guildMu.Unlock()
+
+	for day, gSet := range pendingGuildsByDay {
+		if agg := byDay[day]; agg != nil && len(gSet) > agg.ActiveGuilds {
+			agg.ActiveGuilds = len(gSet)
+		}
+	}
+
+	// Ensure un-flushed requests without guild context also appear for today.
+	cur := c.currentWindowSummary(now)
+	today := now.Format("2006-01-02")
+	if today >= sinceDay && cur.Requests > 0 {
+		agg := byDay[today]
+		if agg == nil {
+			agg = &store.DailyActivityRow{DayUTC: today}
+			byDay[today] = agg
+		}
+		if cur.Requests > agg.Requests {
+			agg.Requests = cur.Requests
+			agg.CacheHits = max(agg.CacheHits, cur.CacheHits)
+			agg.Errors = max(agg.Errors, cur.Errors)
+		}
+	}
+
+	out := make([]store.DailyActivityRow, 0, len(byDay))
+	for _, r := range byDay {
+		out = append(out, *r)
+	}
+	slices.SortFunc(out, func(a, b store.DailyActivityRow) int {
+		return strings.Compare(a.DayUTC, b.DayUTC)
 	})
 	return out, nil
 }

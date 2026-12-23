@@ -5,6 +5,7 @@ import (
 	"crypto/subtle"
 	"encoding/json"
 	"errors"
+	"io"
 	"log/slog"
 	"net"
 	"net/http"
@@ -15,6 +16,13 @@ import (
 
 	"github.com/liria24/voicett/internal/oidc"
 	"github.com/liria24/voicett/internal/supervisor"
+)
+
+var (
+	// ErrBadRequest maps provider input errors to HTTP 400.
+	ErrBadRequest = errors.New("bad request")
+	// ErrNotFound maps missing resource errors to HTTP 404.
+	ErrNotFound = errors.New("not found")
 )
 
 // HealthProvider supplies current module statuses for GET /health.
@@ -36,14 +44,18 @@ type Config struct {
 // Server serves sleep-safe GET /health, OIDC-protected GET /v1/telemetry,
 // and strictly OIDC-only GET /v1/admin/* observability endpoints.
 type Server struct {
-	cfg               Config
-	healthFn          HealthProvider
-	telemetryFn       atomic.Pointer[func(context.Context) (any, error)]
-	adminOwnersFn     atomic.Pointer[func(context.Context) (any, error)]
-	adminOverviewFn   atomic.Pointer[func(context.Context) (any, error)]
-	adminTimeSeriesFn atomic.Pointer[func(context.Context, string) (any, error)]
-	adminGuildsFn     atomic.Pointer[func(context.Context, string, int) (any, error)]
-	logger            *slog.Logger
+	cfg                   Config
+	healthFn              HealthProvider
+	telemetryFn           atomic.Pointer[func(context.Context) (any, error)]
+	adminOwnersFn         atomic.Pointer[func(context.Context) (any, error)]
+	adminOverviewFn       atomic.Pointer[func(context.Context) (any, error)]
+	adminTimeSeriesFn     atomic.Pointer[func(context.Context, string) (any, error)]
+	adminGuildsFn         atomic.Pointer[func(context.Context, string, int) (any, error)]
+	adminUptimeFn         atomic.Pointer[func(context.Context, string) (any, error)]
+	adminActivityFn       atomic.Pointer[func(context.Context, int) (any, error)]
+	adminFeedbackListFn   atomic.Pointer[func(context.Context, string, int) (any, error)]
+	adminFeedbackUpdateFn atomic.Pointer[func(context.Context, int64, string) (any, error)]
+	logger                *slog.Logger
 
 	server  *http.Server
 	healthy atomic.Bool
@@ -94,6 +106,42 @@ func (s *Server) SetAdminGuildsProvider(fn func(context.Context, string, int) (a
 	s.adminGuildsFn.Store(&fn)
 }
 
+// SetAdminUptimeProvider registers the handler backing GET /v1/admin/uptime.
+func (s *Server) SetAdminUptimeProvider(fn func(context.Context, string) (any, error)) {
+	if fn == nil {
+		s.adminUptimeFn.Store(nil)
+		return
+	}
+	s.adminUptimeFn.Store(&fn)
+}
+
+// SetAdminActivityProvider registers the handler backing GET /v1/admin/activity.
+func (s *Server) SetAdminActivityProvider(fn func(context.Context, int) (any, error)) {
+	if fn == nil {
+		s.adminActivityFn.Store(nil)
+		return
+	}
+	s.adminActivityFn.Store(&fn)
+}
+
+// SetAdminFeedbackListProvider registers the handler backing GET /v1/admin/feedback.
+func (s *Server) SetAdminFeedbackListProvider(fn func(context.Context, string, int) (any, error)) {
+	if fn == nil {
+		s.adminFeedbackListFn.Store(nil)
+		return
+	}
+	s.adminFeedbackListFn.Store(&fn)
+}
+
+// SetAdminFeedbackUpdateProvider registers the handler backing PATCH /v1/admin/feedback/{id}.
+func (s *Server) SetAdminFeedbackUpdateProvider(fn func(context.Context, int64, string) (any, error)) {
+	if fn == nil {
+		s.adminFeedbackUpdateFn.Store(nil)
+		return
+	}
+	s.adminFeedbackUpdateFn.Store(&fn)
+}
+
 // NewServer constructs the lightweight HTTP Server module.
 func NewServer(cfg Config, healthFn HealthProvider, logger *slog.Logger) *Server {
 	if logger == nil {
@@ -136,6 +184,10 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /v1/admin/overview", s.handleAdminOverview)
 	mux.HandleFunc("GET /v1/admin/timeseries", s.handleAdminTimeSeries)
 	mux.HandleFunc("GET /v1/admin/guilds", s.handleAdminGuilds)
+	mux.HandleFunc("GET /v1/admin/uptime", s.handleAdminUptime)
+	mux.HandleFunc("GET /v1/admin/activity", s.handleAdminActivity)
+	mux.HandleFunc("GET /v1/admin/feedback", s.handleAdminFeedbackList)
+	mux.HandleFunc("PATCH /v1/admin/feedback/{id}", s.handleAdminFeedbackUpdate)
 	return mux
 }
 
@@ -283,6 +335,135 @@ func (s *Server) handleAdminGuilds(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, res)
+}
+
+func (s *Server) handleAdminUptime(w http.ResponseWriter, r *http.Request) {
+	if !s.authenticateAdminOIDC(w, r) {
+		return
+	}
+	fnPtr := s.adminUptimeFn.Load()
+	if fnPtr == nil || *fnPtr == nil {
+		writeJSONError(w, http.StatusServiceUnavailable, "admin_unavailable", "admin uptime provider is not configured")
+		return
+	}
+	windowParam := normalizeUptimeWindowParam(r.URL.Query().Get("window"))
+	res, err := (*fnPtr)(r.Context(), windowParam)
+	if err != nil {
+		s.logger.Error("admin uptime snapshot failed", slog.Any("err", err))
+		writeJSONError(w, http.StatusInternalServerError, "admin_error", "failed to read uptime snapshot")
+		return
+	}
+	writeJSON(w, http.StatusOK, res)
+}
+
+func (s *Server) handleAdminActivity(w http.ResponseWriter, r *http.Request) {
+	if !s.authenticateAdminOIDC(w, r) {
+		return
+	}
+	fnPtr := s.adminActivityFn.Load()
+	if fnPtr == nil || *fnPtr == nil {
+		writeJSONError(w, http.StatusServiceUnavailable, "admin_unavailable", "admin activity provider is not configured")
+		return
+	}
+	days := 365
+	if raw := strings.TrimSpace(r.URL.Query().Get("days")); raw != "" {
+		if parsed, err := strconv.Atoi(raw); err == nil && parsed > 0 {
+			days = min(max(parsed, 30), 365)
+		}
+	}
+	res, err := (*fnPtr)(r.Context(), days)
+	if err != nil {
+		s.logger.Error("admin daily activity snapshot failed", slog.Any("err", err))
+		writeJSONError(w, http.StatusInternalServerError, "admin_error", "failed to read daily activity snapshot")
+		return
+	}
+	writeJSON(w, http.StatusOK, res)
+}
+
+func normalizeUptimeWindowParam(raw string) string {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "30d", "90d":
+		return strings.ToLower(strings.TrimSpace(raw))
+	default:
+		return "72h"
+	}
+}
+
+func (s *Server) handleAdminFeedbackList(w http.ResponseWriter, r *http.Request) {
+	if !s.authenticateAdminOIDC(w, r) {
+		return
+	}
+	fnPtr := s.adminFeedbackListFn.Load()
+	if fnPtr == nil || *fnPtr == nil {
+		writeJSONError(w, http.StatusServiceUnavailable, "admin_unavailable", "admin feedback provider is not configured")
+		return
+	}
+	status := normalizeFeedbackStatusFilter(r.URL.Query().Get("status"))
+	limit := 100
+	if raw := strings.TrimSpace(r.URL.Query().Get("limit")); raw != "" {
+		if parsed, err := strconv.Atoi(raw); err == nil && parsed > 0 {
+			limit = min(parsed, 200)
+		}
+	}
+	res, err := (*fnPtr)(r.Context(), status, limit)
+	if err != nil {
+		s.logger.Error("admin feedback list failed", slog.Any("err", err))
+		writeJSONError(w, http.StatusInternalServerError, "admin_error", "failed to load feedback list")
+		return
+	}
+	writeJSON(w, http.StatusOK, res)
+}
+
+func (s *Server) handleAdminFeedbackUpdate(w http.ResponseWriter, r *http.Request) {
+	if !s.authenticateAdminOIDC(w, r) {
+		return
+	}
+	fnPtr := s.adminFeedbackUpdateFn.Load()
+	if fnPtr == nil || *fnPtr == nil {
+		writeJSONError(w, http.StatusServiceUnavailable, "admin_unavailable", "admin feedback update provider is not configured")
+		return
+	}
+	id, err := strconv.ParseInt(strings.TrimSpace(r.PathValue("id")), 10, 64)
+	if err != nil || id <= 0 {
+		writeJSONError(w, http.StatusBadRequest, "invalid_id", "feedback id must be a positive integer")
+		return
+	}
+	var payload struct {
+		Status string `json:"status"`
+	}
+	if err := json.NewDecoder(io.LimitReader(r.Body, 4096)).Decode(&payload); err != nil {
+		writeJSONError(w, http.StatusBadRequest, "invalid_json", "request body must be valid JSON")
+		return
+	}
+	status := strings.ToLower(strings.TrimSpace(payload.Status))
+	if status != "open" && status != "resolved" {
+		writeJSONError(w, http.StatusBadRequest, "invalid_status", "status must be open or resolved")
+		return
+	}
+	res, err := (*fnPtr)(r.Context(), id, status)
+	if err != nil {
+		if errors.Is(err, ErrBadRequest) {
+			writeJSONError(w, http.StatusBadRequest, "invalid_request", "invalid feedback update request")
+			return
+		}
+		if errors.Is(err, ErrNotFound) {
+			writeJSONError(w, http.StatusNotFound, "not_found", "feedback item not found")
+			return
+		}
+		s.logger.Error("admin feedback update failed", slog.Int64("id", id), slog.Any("err", err))
+		writeJSONError(w, http.StatusInternalServerError, "admin_error", "failed to update feedback status")
+		return
+	}
+	writeJSON(w, http.StatusOK, res)
+}
+
+func normalizeFeedbackStatusFilter(raw string) string {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "open", "resolved":
+		return strings.ToLower(strings.TrimSpace(raw))
+	default:
+		return "all"
+	}
 }
 
 func normalizeRangeParam(raw string) string {

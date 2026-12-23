@@ -6,7 +6,7 @@
 
 - **Bot 名プレフィックスのトップレベルコマンド禁止**
   - `/voicett <cmd>`・`/tts <cmd>` のように、Bot 名をトップレベルコマンドにして機能をぶら下げる形式を禁止します。
-  - 各機能は必ずトップレベル `/<command>` として定義してください（例: `/join`, `/leave`, `/skip`, `/voice`, `/dict`, `/settings`, `/profile`, `/help`, `/telemetry`）。
+  - 各機能は必ずトップレベル `/<command>` として定義してください（例: `/join`, `/leave`, `/skip`, `/voice`, `/dict`, `/settings`, `/profile`, `/feedback`, `/help`）。
   - サブコマンドは機能内の CRUD・操作グループ（例: `/dict add|remove|list`）に限定します。
 - **`/help` の単一化**
   - `/help` は常にトップレベルの単一コマンドとして提供し、サブコマンド等に重複配置しません。

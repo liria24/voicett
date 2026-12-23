@@ -121,6 +121,30 @@ var mainMigrations = []migration{
 			`CREATE INDEX IF NOT EXISTS idx_guild_usage_daily_day ON guild_usage_daily (day_utc DESC);`,
 		},
 	},
+	{
+		version: 3,
+		stmts: []string{
+			`CREATE TABLE IF NOT EXISTS feedback (
+				id INTEGER PRIMARY KEY AUTOINCREMENT,
+				category TEXT NOT NULL,
+				message TEXT NOT NULL,
+				status TEXT NOT NULL DEFAULT 'open',
+				guild_id TEXT NOT NULL,
+				guild_name TEXT NOT NULL DEFAULT '',
+				user_id TEXT NOT NULL,
+				user_name TEXT NOT NULL DEFAULT '',
+				created_at INTEGER NOT NULL,
+				resolved_at INTEGER
+			);`,
+			`CREATE INDEX IF NOT EXISTS idx_feedback_status_created ON feedback (status, created_at DESC, id DESC);`,
+			`CREATE TABLE IF NOT EXISTS uptime_hourly (
+				hour_start INTEGER PRIMARY KEY,
+				online_samples INTEGER NOT NULL DEFAULT 0,
+				degraded_samples INTEGER NOT NULL DEFAULT 0,
+				first_sample_at INTEGER NOT NULL DEFAULT 0
+			);`,
+		},
+	},
 }
 
 var audioCacheMigrations = []migration{

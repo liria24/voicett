@@ -60,16 +60,11 @@ func (b *Bot) newComponentRouter() *discordx.ComponentRouter {
 	r.HandleComponentPrefix(ttsui.CustomIDDictPagePrefix, b.handleDictPage)
 	r.HandleComponentPrefix(ttsui.CustomIDDictRefreshPrefix, b.handleDictRefresh)
 
-	// Owner telemetry card
-	r.HandleComponent(ttsui.CustomIDTelemetryWindowCurrent, b.handleTelemetryWindow)
-	r.HandleComponent(ttsui.CustomIDTelemetryWindow24h, b.handleTelemetryWindow)
-	r.HandleComponent(ttsui.CustomIDTelemetryWindow7d, b.handleTelemetryWindow)
-	r.HandleComponentPrefix(ttsui.CustomIDTelemetryRefreshPrefix, b.handleTelemetryRefresh)
-
 	// Modal submissions
 	r.HandleModal(ttsui.CustomIDModalVoiceEdit, b.handleVoiceEditModalSubmit)
 	r.HandleModal(ttsui.CustomIDModalSettingsEdit, b.handleSettingsEditModalSubmit)
 	r.HandleModal(guildprofile.CustomIDModal(voicettProfilePrefix), b.handleProfileModalSubmit)
+	r.HandleModal(ttsui.CustomIDModalFeedback, b.handleFeedbackModalSubmit)
 	r.HandleModalPrefix(ttsui.CustomIDModalDictAddPrefix, b.handleDictAddModalSubmit)
 	r.HandleModalPrefix(ttsui.CustomIDModalDictRemovePrefix, b.handleDictRemoveModalSubmit)
 
@@ -210,7 +205,7 @@ func (b *Bot) handleJoinOpenSettings(e *events.ComponentInteractionCreate) {
 }
 
 func (b *Bot) handleJoinOpenHelp(e *events.ComponentInteractionCreate) {
-	_ = e.CreateMessage(ttsui.BuildHelpMessage(botAvatarURL(e.Client()), b.isOwner(e.User().ID)))
+	_ = e.CreateMessage(ttsui.BuildHelpMessage(botAvatarURL(e.Client())))
 }
 
 func (b *Bot) buildVoicevoxSpeakerSelectOptions(currentStyleID int) ([]discord.StringSelectMenuOption, string, int) {

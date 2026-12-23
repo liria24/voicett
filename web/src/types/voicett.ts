@@ -203,3 +203,82 @@ export interface HealthResponse {
     status: string;
     modules?: Record<string, boolean>;
 }
+
+export type UptimeWindow = "72h" | "30d" | "90d";
+export type UptimeStatus = "operational" | "degraded" | "down" | "no_data";
+
+export interface AdminUptimeBucket {
+    start_unix: number;
+    end_unix: number;
+    label: string;
+    status: UptimeStatus;
+    uptime_pct: number;
+    online_minutes: number;
+    expected_minutes: number;
+    downtime_minutes: number;
+}
+
+export interface AdminUptimeResponse {
+    timestamp: string;
+    window: UptimeWindow;
+    overall_pct: number;
+    has_data: boolean;
+    tracked_since?: string;
+    total_downtime_minutes: number;
+    buckets: AdminUptimeBucket[];
+}
+
+export interface DailyActivityItem {
+    day: string;
+    requests: number;
+    cache_hits: number;
+    errors: number;
+    audio_ms_sum: number;
+    active_vc_seconds: number;
+    active_guilds: number;
+}
+
+export interface AdminDailyActivityResponse {
+    timestamp: string;
+    days: number;
+    total_requests: number;
+    active_days: number;
+    max_requests: number;
+    items: DailyActivityItem[];
+}
+
+export type FeedbackCategory = "bug" | "feature" | "other";
+export type FeedbackStatus = "open" | "resolved";
+export type FeedbackFilter = "open" | "resolved" | "all";
+
+export interface AdminFeedbackCounts {
+    open: number;
+    resolved: number;
+    total: number;
+}
+
+export interface AdminFeedbackItem {
+    id: number;
+    category: FeedbackCategory;
+    message: string;
+    status: FeedbackStatus;
+    guild_id: string;
+    guild_name: string;
+    user_id: string;
+    user_name: string;
+    created_at: string;
+    resolved_at?: string;
+}
+
+export interface AdminFeedbackListResponse {
+    timestamp: string;
+    status: FeedbackFilter;
+    counts: AdminFeedbackCounts;
+    items: AdminFeedbackItem[];
+}
+
+export interface AdminFeedbackUpdateResponse {
+    timestamp: string;
+    item: AdminFeedbackItem;
+    counts: AdminFeedbackCounts;
+}

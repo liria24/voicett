@@ -3,6 +3,7 @@ package bot
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"math"
 	"net/http"
@@ -46,19 +47,19 @@ func TestTTSCommandsStructureAndLicenseAttribution(t *testing.T) {
 		t.Fatalf("unexpected default status message: %q", defaultStatusMessage)
 	}
 
-	cmds := buildSlashCommands(false)
-	if len(cmds) != 8 {
-		t.Fatalf("expected 8 global top-level commands (owner guild mode), got %d", len(cmds))
+	cmds := buildSlashCommands()
+	if len(cmds) != 9 {
+		t.Fatalf("expected 9 global top-level commands, got %d", len(cmds))
 	}
 
 	expectedNames := map[string]bool{
 		"join": false, "leave": false, "skip": false,
-		"voice": false, "dict": false, "settings": false, "profile": false, "help": false,
+		"voice": false, "dict": false, "settings": false, "profile": false, "feedback": false, "help": false,
 	}
 	subCmds := make(map[string]map[string]bool)
 	for _, cmd := range cmds {
 		sc := cmd.(discord.SlashCommandCreate)
-		if sc.Name == "voicett" || sc.Name == "tts" || sc.Name == "speed" || sc.Name == "volume" {
+		if sc.Name == "voicett" || sc.Name == "tts" || sc.Name == "speed" || sc.Name == "volume" || sc.Name == "telemetry" {
 			t.Fatalf("forbidden/removed top-level command /%s must not exist", sc.Name)
 		}
 		if _, ok := expectedNames[sc.Name]; !ok {
@@ -114,29 +115,7 @@ func TestTTSCommandsStructureAndLicenseAttribution(t *testing.T) {
 		}
 	}
 
-	globalWithTel := buildSlashCommands(true)
-	if len(globalWithTel) != 9 {
-		t.Fatalf("expected 9 global commands when telemetry fallback is enabled, got %d", len(globalWithTel))
-	}
-	ownerCmds := buildOwnerSlashCommands()
-	if len(ownerCmds) != 1 {
-		t.Fatalf("expected 1 owner guild command, got %d", len(ownerCmds))
-	}
-	telSC := ownerCmds[0].(discord.SlashCommandCreate)
-	if telSC.Name != "telemetry" {
-		t.Fatalf("expected owner guild command /telemetry, got %q", telSC.Name)
-	}
-	if !telSC.DefaultMemberPermissions.OK || telSC.DefaultMemberPermissions.Value == nil || *telSC.DefaultMemberPermissions.Value != discord.PermissionManageGuild {
-		t.Fatalf("/telemetry must set DefaultMemberPermissions=PermissionManageGuild, got %+v", telSC.DefaultMemberPermissions)
-	}
-	if len(telSC.IntegrationTypes) != 1 || telSC.IntegrationTypes[0] != discord.ApplicationIntegrationTypeGuildInstall {
-		t.Fatalf("/telemetry must force GuildInstall only")
-	}
-	if len(telSC.Contexts) != 1 || telSC.Contexts[0] != discord.InteractionContextTypeGuild {
-		t.Fatalf("/telemetry must force Guild context only")
-	}
-
-	msg := ttsui.BuildHelpMessage("https://cdn.discordapp.com/embed/avatars/0.png", false)
+	msg := ttsui.BuildHelpMessage("https://cdn.discordapp.com/embed/avatars/0.png")
 	if !msg.Flags.Has(discord.MessageFlagIsComponentsV2) {
 		t.Fatal("help message must set MessageFlagIsComponentsV2")
 	}
@@ -155,7 +134,7 @@ func TestTTSCommandsStructureAndLicenseAttribution(t *testing.T) {
 		`"type":24`, `"type":11`, `"size":4`,
 		"CC BY 3.0", "Modified BSD", "MMDAgent Project Team",
 		"Nagoya Institute of Technology", "Nara Institute of Science and Technology",
-		"/skip [all]", "/voice [voice] [speed]",
+		"/skip [all]", "/voice [voice] [speed]", "/feedback",
 	} {
 		if !strings.Contains(text, must) {
 			t.Fatalf("help components missing %q", must)
@@ -163,7 +142,7 @@ func TestTTSCommandsStructureAndLicenseAttribution(t *testing.T) {
 	}
 	for _, forbidden := range []string{"/usr/share/licenses/", "$0", "voicevox-go", "ManageGuild", "RE2", "/telemetry", "/speed", "/volume"} {
 		if strings.Contains(text, forbidden) {
-			t.Fatalf("non-owner help components must not expose %q", forbidden)
+			t.Fatalf("help components must not expose %q", forbidden)
 		}
 	}
 	count, overflowMax := inspectComponents(t, msg.Components)
@@ -172,18 +151,6 @@ func TestTTSCommandsStructureAndLicenseAttribution(t *testing.T) {
 	}
 	if overflowMax > 8 {
 		t.Fatalf("help overflow menu items exceed 8 limit: %d", overflowMax)
-	}
-
-	ownerHelpMsg := ttsui.BuildHelpMessage("https://cdn.discordapp.com/embed/avatars/0.png", true)
-	ownerRaw, err := json.Marshal(ownerHelpMsg.Components)
-	if err != nil {
-		t.Fatalf("marshal owner help components: %v", err)
-	}
-	if !strings.Contains(string(ownerRaw), "/telemetry") {
-		t.Fatal("owner help components must include /telemetry")
-	}
-	if oc, om := inspectComponents(t, ownerHelpMsg.Components); oc > 40 || om > 8 {
-		t.Fatalf("owner help exceeds limits: count=%d overflow=%d", oc, om)
 	}
 }
 
@@ -345,28 +312,6 @@ func TestComponentsV2CardsAndModalsConstraints(t *testing.T) {
 			name:      "disconnected panel",
 			comps:     ttsui.BuildDisconnectedPanelComponents(avatar),
 			wantTypes: []string{`"type":11`},
-		},
-		{
-			name: "telemetry card current with avatar",
-			comps: ttsui.BuildTelemetryCardComponents(speech.TelemetryResponse{
-				Timestamp: "2026-12-21T00:00:00Z",
-				Runtime: speech.TelemetryRuntimeSnapshot{
-					Residency:   speech.ResidencySnapshot{ActiveVCs: 1, Tier: "eco", RecentVVMs: 2, SingleEngineActive: true, Policy: speech.VoicevoxPoolPolicy{MaxSlots: 2, MaxRSSMB: 440}},
-					ParentRSSMB: 85.2,
-				},
-			}, ttsui.TelemetryWindowCurrent, avatar),
-			wantTypes: []string{`"type":24`, `"type":11`, ttsui.CustomIDTelemetryWindowCurrent, ttsui.CustomIDTelemetryRefreshPrefix + ttsui.TelemetryWindowCurrent},
-		},
-		{
-			name:      "telemetry card 24h without avatar",
-			comps:     ttsui.BuildTelemetryCardComponents(speech.TelemetryResponse{Timestamp: "2026-12-21T00:00:00Z"}, ttsui.TelemetryWindow24h, ""),
-			wantTypes: []string{`"type":24`, ttsui.CustomIDTelemetryWindow24h},
-			noSection: true,
-		},
-		{
-			name:      "telemetry card 7d with avatar",
-			comps:     ttsui.BuildTelemetryCardComponents(speech.TelemetryResponse{Timestamp: "2026-12-21T00:00:00Z"}, ttsui.TelemetryWindow7d, avatar),
-			wantTypes: []string{`"type":24`, `"type":11`, ttsui.CustomIDTelemetryWindow7d},
 		},
 	}
 
@@ -1251,7 +1196,7 @@ func TestChibiTTSComponentsV2AndModals(t *testing.T) {
 		t.Fatalf("expected yamato option marked default, got %+v", voiceOpts)
 	}
 
-	helpMsg := ttsui.BuildHelpMessage("https://cdn.discordapp.com/embed/avatars/0.png", false)
+	helpMsg := ttsui.BuildHelpMessage("https://cdn.discordapp.com/embed/avatars/0.png")
 	helpRaw, err := json.Marshal(helpMsg.Components)
 	if err != nil {
 		t.Fatalf("marshal help: %v", err)
@@ -2157,13 +2102,71 @@ func TestComponentRouterModalRoutesNotAutoDeferred(t *testing.T) {
 		ttsui.CustomIDVoiceReroll,
 		ttsui.CustomIDSettingsToggleProvider,
 		ttsui.CustomIDDictPagePrefix + "1",
-		ttsui.CustomIDTelemetryWindow24h,
-		ttsui.CustomIDTelemetryRefreshPrefix + "current",
 	}
 	for _, id := range nonModalRoutes {
 		if b.componentRouter.IsModalRoute(id) {
 			t.Fatalf("expected non-modal route %q marked OpensModal=false", id)
 		}
+	}
+}
+
+func TestFeedbackSubmissionValidationCooldownAndAdminAPI(t *testing.T) {
+	ctx := context.Background()
+	st, err := store.Open(ctx, t.TempDir())
+	if err != nil {
+		t.Fatalf("open store: %v", err)
+	}
+	defer st.Close(ctx)
+
+	now := time.Unix(1750000000, 0).UTC()
+	b := NewBot(Config{Voicevox: VoicevoxConfig{Mode: speech.VoicevoxModeRemote}}, st, nil, nil)
+	b.nowFn = func() time.Time { return now }
+	defer func() { _ = b.Shutdown(ctx) }()
+
+	guildID := snowflake.ID(123456)
+	userID := snowflake.ID(789012)
+	b.guildMeta.UpsertCacheGuild(discord.CacheGuild{
+		Guild: discord.Guild{ID: guildID, Name: "Voice Guild"},
+	})
+
+	// Too short rejected without setting cooldown.
+	if _, msg, err := b.submitFeedback(ctx, guildID, userID, "alice", store.FeedbackCategoryBug, "abc"); err != nil || !strings.Contains(msg, "5 文字以上") {
+		t.Fatalf("expected short feedback rejected, got msg=%q err=%v", msg, err)
+	}
+
+	// Valid submission succeeds.
+	saved, msg, err := b.submitFeedback(ctx, guildID, userID, "Alice (@alice)", store.FeedbackCategoryBug, "VC 切断後に再接続ができません")
+	if err != nil || saved.ID <= 0 || !strings.Contains(msg, "送信しました") {
+		t.Fatalf("expected feedback saved, got saved=%+v msg=%q err=%v", saved, msg, err)
+	}
+
+	// Immediate second submission hits 30s cooldown.
+	if _, msg2, err := b.submitFeedback(ctx, guildID, userID, "Alice (@alice)", store.FeedbackCategoryFeature, "別のフィードバック本文です"); err != nil || !strings.Contains(msg2, "お待ちください") {
+		t.Fatalf("expected cooldown message, got msg=%q err=%v", msg2, err)
+	}
+
+	// After 31 seconds cooldown expires.
+	now = now.Add(31 * time.Second)
+	saved2, _, err := b.submitFeedback(ctx, guildID, userID, "Alice (@alice)", store.FeedbackCategoryFeature, "別のフィードバック本文です")
+	if err != nil || saved2.ID <= saved.ID {
+		t.Fatalf("expected second feedback saved after cooldown, got %+v err=%v", saved2, err)
+	}
+
+	list, err := b.AdminListFeedback(ctx, "open", 50)
+	if err != nil || list.Counts.Open != 2 || len(list.Items) != 2 || list.Items[0].GuildName != "Voice Guild" {
+		t.Fatalf("unexpected AdminListFeedback: %+v err=%v", list, err)
+	}
+
+	upd, err := b.AdminUpdateFeedbackStatus(ctx, saved.ID, store.FeedbackStatusResolved)
+	if err != nil || upd.Item.Status != store.FeedbackStatusResolved || upd.Counts.Open != 1 || upd.Counts.Resolved != 1 {
+		t.Fatalf("unexpected AdminUpdateFeedbackStatus: %+v err=%v", upd, err)
+	}
+
+	if _, err := b.AdminUpdateFeedbackStatus(ctx, 999999, store.FeedbackStatusResolved); !errors.Is(err, ErrFeedbackNotFound) {
+		t.Fatalf("expected ErrFeedbackNotFound, got %v", err)
+	}
+	if _, err := b.AdminUpdateFeedbackStatus(ctx, saved.ID, "bogus"); !errors.Is(err, ErrInvalidFeedbackStatus) {
+		t.Fatalf("expected ErrInvalidFeedbackStatus, got %v", err)
 	}
 }
 

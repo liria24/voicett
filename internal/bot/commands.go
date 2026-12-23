@@ -27,15 +27,12 @@ const voicettProfilePrefix = "voicett"
 const (
 	errMsgGuildOnly         = "このコマンドはサーバー内でのみ利用できます。"
 	errMsgManageRequired    = "⛔ サーバー既定設定の変更には「サーバー管理」権限が必要です。"
-	errMsgOwnerOnly         = "⛔ このコマンドはアプリケーションオーナー専用です。"
-	errMsgOwnerGuildOnly    = "⛔ このコマンドは管理サーバー専用です。"
 	errMsgDictPerm          = "⛔ 辞書の編集には「サーバー管理」権限が必要です。"
 	errMsgDictRegexPerm     = "⛔ 正規表現ルールの削除には「サーバー管理」権限が必要です。"
 	errMsgGenericLoad       = "❌ 設定の取得に失敗しました。時間をおいて再度お試しください。"
 	errMsgGenericSave       = "❌ 設定の保存に失敗しました。時間をおいて再度お試しください。"
 	errMsgGenericDelete     = "❌ 削除に失敗しました。時間をおいて再度お試しください。"
 	errMsgGenericList       = "❌ 一覧の取得に失敗しました。時間をおいて再度お試しください。"
-	errMsgGenericTelemetry  = "❌ 稼働状況の取得に失敗しました。時間をおいて再度お試しください。"
 	errMsgNotConnected      = "現在ボイスチャンネルに接続していません。"
 	errMsgVCControlRequired = "⛔ この操作は同じボイスチャンネルに参加しているメンバー、またはサーバー管理権限を持つメンバーのみ実行できます。"
 )
@@ -44,33 +41,7 @@ func (b *Bot) canControlActiveVC(guildID, userID snowflake.ID, member *discord.R
 	return hasManageGuild(member) || b.pipeline.IsMemberInVC(guildID, userID)
 }
 
-func buildTelemetryCommand() discord.SlashCommandCreate {
-	return discord.SlashCommandCreate{
-		Name:                     "telemetry",
-		Description:              "TTS の稼働状況・メモリ・集計統計を表示（オーナー専用）",
-		DefaultMemberPermissions: omit.NewPtr(discord.PermissionManageGuild),
-		Options: []discord.ApplicationCommandOption{
-			discord.ApplicationCommandOptionString{
-				Name:        "window",
-				Description: "表示する集計期間（既定: 現在ウィンドウ）",
-				Required:    false,
-				Choices: []discord.ApplicationCommandOptionChoiceString{
-					{Name: "現在ウィンドウ", Value: ttsui.TelemetryWindowCurrent},
-					{Name: "過去24時間", Value: ttsui.TelemetryWindow24h},
-					{Name: "過去7日間", Value: ttsui.TelemetryWindow7d},
-				},
-			},
-		},
-	}
-}
-
-func buildOwnerSlashCommands() []discord.ApplicationCommandCreate {
-	return guildguard.EnforceGuildOnlyCommands([]discord.ApplicationCommandCreate{
-		buildTelemetryCommand(),
-	})
-}
-
-func buildSlashCommands(includeTelemetry bool) []discord.ApplicationCommandCreate {
+func buildSlashCommands() []discord.ApplicationCommandCreate {
 	minSpeed := speech.MinSpeedScale
 	maxSpeed := speech.MaxSpeedScale
 	minVolume := speech.MinVolumePercent
@@ -222,12 +193,13 @@ func buildSlashCommands(includeTelemetry bool) []discord.ApplicationCommandCreat
 		},
 		guildprofile.BuildCommand(),
 		discord.SlashCommandCreate{
+			Name:        "feedback",
+			Description: "不具合報告や機能要望を運営へ送信",
+		},
+		discord.SlashCommandCreate{
 			Name:        "help",
 			Description: "使い方・コマンド一覧・ライセンス表記を表示",
 		},
-	}
-	if includeTelemetry {
-		cmds = append(cmds, buildTelemetryCommand())
 	}
 	return guildguard.EnforceGuildOnlyCommands(cmds)
 }
@@ -255,10 +227,10 @@ func (b *Bot) handleCommand(e *events.ApplicationCommandInteractionCreate) {
 		b.handleSettingsCommand(e, data)
 	case "profile":
 		b.handleProfileCommand(e)
-	case "telemetry":
-		b.handleTelemetryCommand(e, data)
+	case "feedback":
+		b.handleFeedbackCommand(e)
 	case "help":
-		_ = e.CreateMessage(ttsui.BuildHelpMessage(botAvatarURL(e.Client()), b.isOwner(e.User().ID)))
+		_ = e.CreateMessage(ttsui.BuildHelpMessage(botAvatarURL(e.Client())))
 	}
 }
 
@@ -880,34 +852,6 @@ func (b *Bot) resolveDictRemovalTarget(entries []store.DictEntry, raw string, ca
 		return regexMatch, ""
 	}
 	return nil, ""
-}
-
-func (b *Bot) handleTelemetryCommand(e *events.ApplicationCommandInteractionCreate, data discord.SlashCommandInteractionData) {
-	if !b.isOwner(e.User().ID) {
-		b.replyEphemeral(e, errMsgOwnerOnly)
-		return
-	}
-	if b.cfg.OwnerGuildID != 0 && *e.GuildID() != b.cfg.OwnerGuildID {
-		b.replyEphemeral(e, errMsgOwnerGuildOnly)
-		return
-	}
-	if err := e.DeferCreateMessage(true); err != nil {
-		return
-	}
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-	defer cancel()
-
-	window := ttsui.TelemetryWindowCurrent
-	if w, ok := data.OptString("window"); ok {
-		window = ttsui.NormalizeTelemetryWindow(w)
-	}
-	snap, err := b.SampleAndTelemetrySnapshot(ctx)
-	if err != nil {
-		b.logger.Error("failed to load telemetry snapshot", slog.Any("err", err))
-		b.editDeferred(e, errMsgGenericTelemetry)
-		return
-	}
-	b.editDeferredV2(e, ttsui.BuildTelemetryCardComponents(snap, window, botAvatarURL(e.Client())))
 }
 
 func (b *Bot) saveDictEntry(ctx context.Context, guildID, userID, pattern, replacement string, isRegex bool, priority int) (store.DictEntry, error) {

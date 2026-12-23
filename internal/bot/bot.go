@@ -104,6 +104,7 @@ type Bot struct {
 	openjtalk     *speech.OpenJTalkProvider
 	residency     *speech.ResidencyController
 	telemetry     *speech.TelemetryCollector
+	uptime        *uptimeTracker
 	router        *speech.Router
 	dictCache     *speech.DictCache
 	settingsCache *ttsSettingsCache
@@ -113,15 +114,18 @@ type Bot struct {
 	nowFn         func() time.Time
 	startedAt     time.Time
 
-	mu              sync.Mutex
-	client          *bot.Client
-	appID           snowflake.ID
-	appSynced       bool
-	telCancel       context.CancelFunc
-	telDone         chan struct{}
-	healthy         atomic.Bool
-	prewarmCoord    *prewarmCoordinator
-	componentRouter *discordx.ComponentRouter
+	mu                sync.Mutex
+	client            *bot.Client
+	appID             snowflake.ID
+	appSynced         bool
+	telCancel         context.CancelFunc
+	telDone           chan struct{}
+	uptimeCancel      context.CancelFunc
+	uptimeDone        chan struct{}
+	feedbackCooldowns map[snowflake.ID]time.Time
+	healthy           atomic.Bool
+	prewarmCoord      *prewarmCoordinator
+	componentRouter   *discordx.ComponentRouter
 }
 
 // NewBot creates a new TTS Bot module wired with Open JTalk, embedded/remote voicevox-go,
@@ -267,27 +271,29 @@ func NewBot(cfg Config, st *store.Store, az *authz.Authorizer, logger *slog.Logg
 	pipeline := speech.NewPipeline(router, l)
 
 	b := &Bot{
-		cfg:           cfg,
-		store:         st,
-		authz:         az,
-		emojis:        appemoji.NewRegistry(l),
-		catalog:       catalog,
-		prewarm:       prewarm,
-		vvSupervisor:  vvSup,
-		wakeup:        wakeup,
-		voicevox:      vv,
-		chibi:         chibi,
-		openjtalk:     ojt,
-		residency:     residency,
-		telemetry:     telemetry,
-		router:        router,
-		dictCache:     dictCache,
-		settingsCache: newTTSSettingsCache(),
-		guildMeta:     newGuildMetaCache(),
-		pipeline:      pipeline,
-		logger:        l,
-		nowFn:         time.Now,
-		startedAt:     time.Now().UTC(),
+		cfg:               cfg,
+		store:             st,
+		authz:             az,
+		emojis:            appemoji.NewRegistry(l),
+		catalog:           catalog,
+		prewarm:           prewarm,
+		vvSupervisor:      vvSup,
+		wakeup:            wakeup,
+		voicevox:          vv,
+		chibi:             chibi,
+		openjtalk:         ojt,
+		residency:         residency,
+		telemetry:         telemetry,
+		uptime:            newUptimeTracker(),
+		router:            router,
+		dictCache:         dictCache,
+		settingsCache:     newTTSSettingsCache(),
+		guildMeta:         newGuildMetaCache(),
+		pipeline:          pipeline,
+		logger:            l,
+		nowFn:             time.Now,
+		startedAt:         time.Now().UTC(),
+		feedbackCooldowns: make(map[snowflake.ID]time.Time),
 	}
 	b.prewarmCoord = newPrewarmCoordinator(pipeline, prewarm, vv, chibi, l, func() time.Time { return b.nowFn() })
 	b.componentRouter = b.newComponentRouter()
@@ -537,13 +543,12 @@ func (b *Bot) Start(ctx context.Context) error {
 	b.pipeline.SetVoiceManager(client.VoiceManager, app.ID)
 	b.pipeline.SetInspector(disgoVoiceInspector{client: client})
 
-	includeGlobalTelemetry := b.cfg.OwnerGuildID == 0
-	if _, err := client.Rest.SetGlobalCommands(app.ID, buildSlashCommands(includeGlobalTelemetry), rest.WithCtx(ctx)); err != nil {
+	if _, err := client.Rest.SetGlobalCommands(app.ID, buildSlashCommands(), rest.WithCtx(ctx)); err != nil {
 		return fmt.Errorf("tts SetGlobalCommands: %w", err)
 	}
 	if b.cfg.OwnerGuildID != 0 {
-		if _, err := client.Rest.SetGuildCommands(app.ID, b.cfg.OwnerGuildID, buildOwnerSlashCommands(), rest.WithCtx(ctx)); err != nil {
-			b.logger.Error("failed to register owner guild slash commands",
+		if _, err := client.Rest.SetGuildCommands(app.ID, b.cfg.OwnerGuildID, []discord.ApplicationCommandCreate{}, rest.WithCtx(ctx)); err != nil {
+			b.logger.Warn("failed to clear legacy owner guild slash commands",
 				slog.String("owner_guild_id", b.cfg.OwnerGuildID.String()),
 				slog.Any("err", err),
 			)
@@ -556,6 +561,21 @@ func (b *Bot) Start(ctx context.Context) error {
 
 	b.healthy.Store(true)
 	defer b.healthy.Store(false)
+
+	upCtx, upCancel := context.WithCancel(ctx)
+	upDone := make(chan struct{})
+	b.mu.Lock()
+	b.uptimeCancel = upCancel
+	b.uptimeDone = upDone
+	b.mu.Unlock()
+	go func() {
+		defer close(upDone)
+		b.runUptimeLoop(upCtx)
+	}()
+	defer func() {
+		upCancel()
+		<-upDone
+	}()
 
 	<-ctx.Done()
 	return nil
@@ -591,7 +611,26 @@ func (b *Bot) Shutdown(ctx context.Context) error {
 	telDone := b.telDone
 	b.telCancel = nil
 	b.telDone = nil
+	upCancel := b.uptimeCancel
+	upDone := b.uptimeDone
+	b.uptimeCancel = nil
+	b.uptimeDone = nil
 	b.mu.Unlock()
+	if upCancel != nil {
+		upCancel()
+	}
+	if upDone != nil {
+		select {
+		case <-upDone:
+		case <-ctx.Done():
+		}
+	}
+	if b.uptime != nil {
+		now := b.nowFn().UTC()
+		if pending := b.uptime.TakePending(now); pending != nil {
+			b.flushUptimeRow(ctx, pending, now)
+		}
+	}
 	if telCancel != nil {
 		telCancel()
 	}

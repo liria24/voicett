@@ -1,12 +1,19 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, onMounted, ref } from "vue";
+import type { Deferred } from "@void/vue";
+import { computed, onBeforeUnmount, onMounted, ref, watch } from "vue";
 import AdminShell from "../../components/AdminShell.vue";
 import BarDistribution, { type DistributionSegment } from "../../components/BarDistribution.vue";
 import LineChart, { type ChartSeries } from "../../components/LineChart.vue";
 import StatCard from "../../components/StatCard.vue";
+import UptimeStrip from "../../components/UptimeStrip.vue";
 import type { OverviewEnvelope, OwnerProfile } from "../../types/dashboard";
 import type { RailwayCostSnapshot } from "../../types/railway";
-import type { AdminTimeSeriesResponse } from "../../types/voicett";
+import type {
+    AdminTimeSeriesResponse,
+    AdminUptimeResponse,
+    UptimeWindow,
+} from "../../types/voicett";
+import { adminClientCache, useAutoRefreshState } from "../../utils/admin-cache";
 import {
     formatBytes,
     formatClockTime,
@@ -20,38 +27,136 @@ import {
 
 const props = defineProps<{
     owner: OwnerProfile;
-    initialOverview: OverviewEnvelope;
-    initialSeries: AdminTimeSeriesResponse | null;
-    initialRailway: RailwayCostSnapshot;
+    initialOverview: Deferred<OverviewEnvelope>;
+    initialSeries: Deferred<AdminTimeSeriesResponse | null>;
+    initialUptime: Deferred<AdminUptimeResponse | null>;
+    initialRailway: Deferred<RailwayCostSnapshot>;
 }>();
 
-const envelope = ref<OverviewEnvelope>(props.initialOverview);
-const series = ref<AdminTimeSeriesResponse | null>(props.initialSeries);
-const railway = ref<RailwayCostSnapshot>(props.initialRailway);
+const envelope = ref<OverviewEnvelope | null>(
+    props.initialOverview.value ?? adminClientCache.overview,
+);
+const series = ref<AdminTimeSeriesResponse | null>(
+    props.initialSeries.value ?? adminClientCache.seriesByRange["24h"] ?? null,
+);
+const selectedUptimeWindow = ref<UptimeWindow>(adminClientCache.selectedUptimeWindow);
+const uptime = ref<AdminUptimeResponse | null>(
+    props.initialUptime.value ??
+        adminClientCache.uptimeByWindow[selectedUptimeWindow.value] ??
+        null,
+);
+const railway = ref<RailwayCostSnapshot | null>(
+    props.initialRailway.value ?? adminClientCache.railwayByRange["24h"] ?? null,
+);
+
 const loading = ref(false);
-const autoRefresh = ref(true);
+const uptimeLoading = ref(false);
+const { autoRefresh, setAutoRefresh } = useAutoRefreshState();
+
+watch(
+    () => props.initialOverview.value,
+    (val) => {
+        if (val) {
+            envelope.value = val;
+            adminClientCache.overview = val;
+        }
+    },
+    { immediate: true },
+);
+
+watch(
+    () => props.initialSeries.value,
+    (val) => {
+        if (val) {
+            series.value = val;
+            adminClientCache.seriesByRange["24h"] = val;
+        }
+    },
+    { immediate: true },
+);
+
+watch(
+    () => props.initialUptime.value,
+    (val) => {
+        if (val) {
+            adminClientCache.uptimeByWindow[val.window] = val;
+            if (selectedUptimeWindow.value === val.window) {
+                uptime.value = val;
+            }
+        }
+    },
+    { immediate: true },
+);
+
+watch(
+    () => props.initialRailway.value,
+    (val) => {
+        if (val) {
+            railway.value = val;
+            adminClientCache.railwayByRange["24h"] = val;
+        }
+    },
+    { immediate: true },
+);
 
 let refreshTimer: ReturnType<typeof setInterval> | null = null;
+
+async function selectUptimeWindow(nextWindow: UptimeWindow): Promise<void> {
+    selectedUptimeWindow.value = nextWindow;
+    adminClientCache.selectedUptimeWindow = nextWindow;
+    const cached = adminClientCache.uptimeByWindow[nextWindow];
+    if (cached) {
+        uptime.value = cached;
+    }
+    uptimeLoading.value = true;
+    try {
+        const res = await fetch(`/api/admin/uptime?window=${nextWindow}`);
+        if (res.ok) {
+            const data = (await res.json()) as AdminUptimeResponse;
+            adminClientCache.uptimeByWindow[nextWindow] = data;
+            if (selectedUptimeWindow.value === nextWindow) {
+                uptime.value = data;
+            }
+        }
+    } finally {
+        uptimeLoading.value = false;
+    }
+}
 
 async function refreshAll(): Promise<void> {
     if (loading.value) {
         return;
     }
     loading.value = true;
+    const activeWindow = selectedUptimeWindow.value;
     try {
-        const [ovRes, tsRes, rwRes] = await Promise.all([
+        const [ovRes, tsRes, upRes, rwRes] = await Promise.all([
             fetch("/api/admin/overview"),
             fetch("/api/admin/timeseries?range=24h"),
+            fetch(`/api/admin/uptime?window=${activeWindow}`),
             fetch("/api/admin/railway?range=24h"),
         ]);
         if (ovRes.ok) {
-            envelope.value = (await ovRes.json()) as OverviewEnvelope;
+            const data = (await ovRes.json()) as OverviewEnvelope;
+            envelope.value = data;
+            adminClientCache.overview = data;
         }
         if (tsRes.ok) {
-            series.value = (await tsRes.json()) as AdminTimeSeriesResponse;
+            const data = (await tsRes.json()) as AdminTimeSeriesResponse;
+            series.value = data;
+            adminClientCache.seriesByRange["24h"] = data;
+        }
+        if (upRes.ok) {
+            const data = (await upRes.json()) as AdminUptimeResponse;
+            adminClientCache.uptimeByWindow[activeWindow] = data;
+            if (selectedUptimeWindow.value === activeWindow) {
+                uptime.value = data;
+            }
         }
         if (rwRes.ok) {
-            railway.value = (await rwRes.json()) as RailwayCostSnapshot;
+            const data = (await rwRes.json()) as RailwayCostSnapshot;
+            railway.value = data;
+            adminClientCache.railwayByRange["24h"] = data;
         }
     } finally {
         loading.value = false;
@@ -59,6 +164,9 @@ async function refreshAll(): Promise<void> {
 }
 
 onMounted(() => {
+    if (selectedUptimeWindow.value !== "72h" && !adminClientCache.uptimeByWindow[selectedUptimeWindow.value]) {
+        void selectUptimeWindow(selectedUptimeWindow.value);
+    }
     refreshTimer = setInterval(() => {
         if (autoRefresh.value) {
             void refreshAll();
@@ -73,13 +181,16 @@ onBeforeUnmount(() => {
     }
 });
 
-const ov = computed(() => envelope.value.overview);
+const ov = computed(() => envelope.value?.overview ?? null);
 const rt = computed(() => ov.value?.telemetry.runtime ?? null);
 const tierLabel = computed(() =>
     rt.value ? formatTierLabel(rt.value.residency.tier) : undefined,
 );
 
 const statusValue = computed(() => {
+    if (!envelope.value) {
+        return "-";
+    }
     if (ov.value?.discord_connected) {
         return "Online";
     }
@@ -89,7 +200,10 @@ const statusValue = computed(() => {
     return "Offline";
 });
 
-const statusDot = computed<"online" | "warn" | "error">(() => {
+const statusDot = computed<"online" | "warn" | "error" | undefined>(() => {
+    if (!envelope.value) {
+        return undefined;
+    }
     if (ov.value?.discord_connected) {
         return "online";
     }
@@ -109,6 +223,9 @@ const requestsDetail = computed(() => {
 });
 
 const monthlyDetail = computed(() => {
+    if (!railway.value) {
+        return "Loading...";
+    }
     if (!railway.value.available) {
         return railway.value.configured ? "Unavailable" : "Not configured";
     }
@@ -129,7 +246,6 @@ const requestChartSeries = computed<ChartSeries[]>(() => [
         label: "Total",
         color: "var(--chart-1)",
         values: (series.value?.buckets ?? []).map((b) => b.requests),
-        fill: true,
     },
     {
         id: "cache_hits",
@@ -246,6 +362,12 @@ const runtimeRows = computed<RuntimeRow[]>(() => {
         },
     ];
 });
+
+const seriesPending = computed(() => props.initialSeries.loading && series.value === null);
+const uptimePending = computed(
+    () => (props.initialUptime.loading || uptimeLoading.value) && uptime.value === null,
+);
+const overviewPending = computed(() => props.initialOverview.loading && envelope.value === null);
 </script>
 
 <template>
@@ -253,15 +375,15 @@ const runtimeRows = computed<RuntimeRow[]>(() => {
         :owner="props.owner"
         active-path="/admin"
         title="Overview"
-        :loading="loading"
+        :loading="loading || overviewPending"
         :show-auto-refresh="true"
         :auto-refresh="autoRefresh"
-        :last-updated="formatClockTime(envelope.checked_at)"
+        :last-updated="formatClockTime(envelope?.checked_at)"
         @refresh="refreshAll"
-        @update:auto-refresh="autoRefresh = $event"
+        @update:auto-refresh="setAutoRefresh"
     >
         <div
-            v-if="!envelope.online || !ov"
+            v-if="envelope && (!envelope.online || !ov)"
             role="alert"
             class="mb-6 rounded-xl border border-rose-200 bg-rose-50 px-4 py-3 text-[13px] text-rose-700 dark:border-rose-900/70 dark:bg-rose-950/50 dark:text-rose-300"
         >
@@ -277,9 +399,11 @@ const runtimeRows = computed<RuntimeRow[]>(() => {
                 :value="statusValue"
                 :status-dot="statusDot"
                 :detail="
-                    ov
+                    ov && envelope
                         ? `${formatDurationSeconds(ov.uptime_seconds)} uptime · ${envelope.latency_ms} ms`
-                        : `${envelope.latency_ms} ms`
+                        : envelope
+                          ? `${envelope.latency_ms} ms`
+                          : 'Loading...'
                 "
             />
             <StatCard
@@ -300,8 +424,17 @@ const runtimeRows = computed<RuntimeRow[]>(() => {
             />
             <StatCard
                 label="Est. monthly"
-                :value="railway.available ? formatUsd(railway.estimated_monthly_usd) : '-'"
+                :value="railway?.available ? formatUsd(railway.estimated_monthly_usd) : '-'"
                 :detail="monthlyDetail"
+            />
+        </div>
+
+        <div class="mt-6">
+            <UptimeStrip
+                :uptime="uptime"
+                :window="selectedUptimeWindow"
+                :loading="uptimePending"
+                @update:window="selectUptimeWindow"
             />
         </div>
 
@@ -387,17 +520,28 @@ const runtimeRows = computed<RuntimeRow[]>(() => {
             />
         </div>
 
+        <div
+            v-else-if="overviewPending"
+            class="mt-6 grid grid-cols-1 gap-6 lg:grid-cols-3"
+            aria-hidden="true"
+        >
+            <div class="h-56 animate-pulse rounded-xl border border-neutral-200 bg-white lg:col-span-2 dark:border-neutral-800 dark:bg-neutral-950" />
+            <div class="h-56 animate-pulse rounded-xl border border-neutral-200 bg-white dark:border-neutral-800 dark:bg-neutral-950" />
+        </div>
+
         <div class="mt-6 grid grid-cols-1 gap-6 lg:grid-cols-2">
             <LineChart
                 title="Requests (24h)"
                 :labels="chartLabels"
                 :series="requestChartSeries"
+                :loading="seriesPending"
             />
             <LineChart
                 title="Peak memory (24h)"
                 :labels="chartLabels"
                 :series="rssChartSeries"
                 unit="MB"
+                :loading="seriesPending"
             />
         </div>
 
