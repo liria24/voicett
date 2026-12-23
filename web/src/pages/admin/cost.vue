@@ -216,7 +216,11 @@ const memSeries = computed<ChartSeries[]>(() => [
                             <tr v-for="row in railway.breakdown" :key="row.measurement">
                                 <td class="py-3 pr-4 font-medium">{{ row.label }}</td>
                                 <td class="py-3 pr-4 tabular-nums text-slate-600 dark:text-slate-300">
-                                    {{ formatNumber(row.current_value) }} {{ row.unit }}
+                                    {{
+                                        row.current_value < 100 && !Number.isInteger(row.current_value)
+                                            ? row.current_value.toFixed(2)
+                                            : formatNumber(row.current_value)
+                                    }} {{ row.unit }}
                                 </td>
                                 <td class="py-3 text-right font-semibold tabular-nums">
                                     {{ formatUsd(row.estimated_usd) }}

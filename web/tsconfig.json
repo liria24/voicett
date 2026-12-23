@@ -19,9 +19,13 @@
     "include": [
         "void.config.ts",
         "vite.config.ts",
+        "vite.preview.config.ts",
         "src/**/*.ts",
         "src/**/*.vue",
+        "preview/**/*.ts",
+        "preview/**/*.vue",
+        "scripts/**/*.ts",
         "tests/**/*.ts"
     ],
-    "exclude": ["node_modules", "dist", ".void"]
+    "exclude": ["node_modules", "dist", ".void", ".cloudflare", "preview-dist", "preview-artifacts"]
 }

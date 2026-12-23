@@ -10,6 +10,7 @@ const props = defineProps<{
     title: string;
     subtitle?: string;
     loading?: boolean;
+    showAutoRefresh?: boolean;
     autoRefresh?: boolean;
     lastUpdated?: string;
 }>();
@@ -131,7 +132,7 @@ async function handleSignOut(): Promise<void> {
                     <slot name="controls" />
 
                     <button
-                        v-if="typeof props.autoRefresh === 'boolean'"
+                        v-if="props.showAutoRefresh"
                         type="button"
                         class="inline-flex items-center gap-1.5 rounded-md border px-2.5 py-1.5 text-xs font-medium transition-colors"
                         :class="

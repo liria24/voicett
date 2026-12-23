@@ -164,6 +164,7 @@ const cacheSegments = computed<DistributionSegment[]>(() => {
         title="稼働状況"
         subtitle="voicett のリアルタイム稼働・メモリ常駐・アクティブ VC・キャッシュ状態を俯瞰します"
         :loading="loading"
+        :show-auto-refresh="true"
         :auto-refresh="autoRefresh"
         :last-updated="formatDateTime(envelope.checked_at)"
         @refresh="refreshAll"
@@ -198,11 +199,11 @@ const cacheSegments = computed<DistributionSegment[]>(() => {
             />
 
             <StatCard
-                label="アクティブ VC / 導入サーバー"
-                :value="ov ? `${ov.active_sessions.length} VC / ${formatNumber(ov.total_guilds)} サーバー` : '-'"
+                label="アクティブ VC"
+                :value="ov ? `${ov.active_sessions.length} VC` : '-'"
                 :subtext="
                     ov
-                        ? `24h 稼働 ${formatNumber(ov.active_guilds_24h)} ・ 7d 稼働 ${formatNumber(ov.active_guilds_7d)}`
+                        ? `導入 ${formatNumber(ov.total_guilds)} ・ 24h稼働 ${formatNumber(ov.active_guilds_24h)} ・ 7d稼働 ${formatNumber(ov.active_guilds_7d)}`
                         : '取得待機中'
                 "
                 icon="i-lucide-headphones"

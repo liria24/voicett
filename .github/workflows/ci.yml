@@ -134,3 +134,21 @@ jobs:
       - run: bun run typecheck
       - run: bun run test
       - run: bun run build
+      - name: Install Japanese fonts for UI preview capture
+        if: github.event_name == 'pull_request'
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends fonts-noto-cjk
+      - name: Capture UI preview screenshots
+        if: github.event_name == 'pull_request'
+        run: |
+          if [ ! -x /usr/bin/google-chrome ] && [ ! -x /usr/bin/chromium ] && [ ! -x /usr/bin/chromium-browser ]; then
+            bunx playwright-core install chromium
+          fi
+          bun run preview:capture
+      - name: Upload UI preview artifact
+        if: github.event_name == 'pull_request'
+        uses: actions/upload-artifact@v4
+        with:
+          name: ui-preview
+          path: web/preview-artifacts
+          retention-days: 14
+          if-no-files-found: error
