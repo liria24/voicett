@@ -52,8 +52,8 @@ async function handleSignOut(): Promise<void> {
         <header
             class="sticky top-0 z-30 border-b border-neutral-200 bg-white/90 backdrop-blur-md dark:border-neutral-800 dark:bg-black/90"
         >
-            <div class="mx-auto flex h-14 max-w-6xl items-center justify-between gap-4 px-4 sm:px-6">
-                <div class="flex h-full min-w-0 items-center gap-4 sm:gap-5">
+            <div class="mx-auto flex h-14 max-w-6xl items-center justify-between gap-2 px-4 sm:gap-4 sm:px-6">
+                <div class="flex h-full min-w-0 items-center gap-2.5 sm:gap-5">
                     <Link
                         href="/admin"
                         prefetch="hover"
@@ -64,12 +64,12 @@ async function handleSignOut(): Promise<void> {
                     </Link>
 
                     <span
-                        class="h-4 w-px shrink-0 bg-neutral-200 dark:bg-neutral-800"
+                        class="hidden h-4 w-px shrink-0 bg-neutral-200 sm:block dark:bg-neutral-800"
                         aria-hidden="true"
                     />
 
                     <nav
-                        class="flex h-full items-center gap-3.5 overflow-x-auto sm:gap-5"
+                        class="flex h-full items-center gap-2.5 overflow-x-auto overflow-y-hidden [scrollbar-width:none] sm:gap-5 [&::-webkit-scrollbar]:hidden"
                         aria-label="Primary navigation"
                     >
                         <Link
@@ -78,7 +78,7 @@ async function handleSignOut(): Promise<void> {
                             :href="item.href"
                             prefetch="hover"
                             cache-for="30s"
-                            class="relative flex h-full shrink-0 items-center text-[14px] font-medium transition-colors duration-150"
+                            class="relative flex h-full shrink-0 items-center text-[13px] font-medium transition-colors duration-150 sm:text-[14px]"
                             :class="
                                 props.activePath === item.href
                                     ? 'text-neutral-950 after:absolute after:inset-x-0 after:-bottom-px after:h-[2px] after:bg-neutral-950 dark:text-white dark:after:bg-white'
