@@ -17,13 +17,13 @@ const iconSrc = computed(() => appConfig.brand?.icon ?? "/icon.png");
 const sizeClass = computed(() => {
     switch (props.size) {
         case "xs":
-            return "h-5 w-5";
+            return "h-5 w-5 rounded";
         case "md":
-            return "h-7 w-7";
+            return "h-7 w-7 rounded-lg";
         case "lg":
-            return "h-9 w-9";
+            return "h-9 w-9 rounded-xl";
         default:
-            return "h-6 w-6";
+            return "h-6 w-6 rounded-md";
     }
 });
 </script>
@@ -33,7 +33,7 @@ const sizeClass = computed(() => {
         :src="iconSrc"
         :alt="props.alt"
         :aria-hidden="props.alt ? undefined : 'true'"
-        class="shrink-0 select-none object-contain"
+        class="shrink-0 select-none overflow-hidden object-contain"
         :class="sizeClass"
         decoding="async"
     />

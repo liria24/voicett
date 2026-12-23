@@ -12,7 +12,6 @@ import type {
 } from "~~/shared/types/voicett";
 import {
     formatAudioMs,
-    formatClockTime,
     formatDurationSeconds,
     formatNumber,
     formatPercent,
@@ -342,7 +341,6 @@ const guildsPending = computed(() => rangeTask.loading.value && guilds.value ===
         id="usage"
         title="Usage"
         :loading="rangeTask.loading.value"
-        :last-updated="formatClockTime(guilds?.timestamp ?? envelope?.checked_at)"
         @refresh="loadAll(true)"
     >
         <template #controls>

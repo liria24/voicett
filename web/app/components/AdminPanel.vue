@@ -5,7 +5,6 @@ const props = defineProps<{
     loading?: boolean;
     showAutoRefresh?: boolean;
     autoRefresh?: boolean;
-    lastUpdated?: string;
 }>();
 
 const emit = defineEmits<{
@@ -89,16 +88,7 @@ onBeforeUnmount(() => {
                             </UButton>
                         </UTooltip>
 
-                        <span
-                            v-if="props.lastUpdated"
-                            class="hidden px-1 text-[13px] text-neutral-500 tabular-nums md:inline dark:text-neutral-400"
-                        >
-                            {{ props.lastUpdated }}
-                        </span>
-
-                        <UTooltip
-                            :text="props.lastUpdated ? `Refresh (${props.lastUpdated})` : 'Refresh'"
-                        >
+                        <UTooltip text="Refresh">
                             <UButton
                                 icon="i-ph-arrows-clockwise"
                                 color="neutral"

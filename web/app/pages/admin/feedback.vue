@@ -9,7 +9,6 @@ import type {
     FeedbackStatus,
 } from "~~/shared/types/voicett";
 import {
-    formatClockTime,
     formatDateTime,
     formatFeedbackCategory,
     formatNumber,
@@ -176,7 +175,6 @@ const emptyMessage = computed(() => {
         id="feedback"
         title="Feedback"
         :loading="filterTask.loading.value"
-        :last-updated="formatClockTime(data?.timestamp)"
         @refresh="loadFeedback(selectedFilter, true)"
     >
         <template #controls>

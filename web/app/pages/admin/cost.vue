@@ -5,7 +5,6 @@ import { adminClientCache } from "~/utils/admin-cache";
 import type { RailwayCostSnapshot } from "~~/shared/types/railway";
 import type { AdminGuildsResponse } from "~~/shared/types/voicett";
 import {
-    formatClockTime,
     formatDateTime,
     formatDeploymentStatus,
     formatNumber,
@@ -361,7 +360,6 @@ const chartsPending = computed(
         id="cost"
         title="Cost"
         :loading="fetchTask.loading.value"
-        :last-updated="formatClockTime(activeRangeSnapshot?.fetched_at ?? railway?.fetched_at)"
         @refresh="refreshAll"
     >
         <template #controls>
