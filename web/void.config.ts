@@ -14,7 +14,14 @@ export default defineConfig({
         meta: [
             { charset: "utf-8" },
             { name: "viewport", content: "width=device-width, initial-scale=1" },
+            { name: "color-scheme", content: "light dark" },
             { name: "robots", content: "noindex, nofollow" },
+        ],
+        script: [
+            {
+                innerHTML:
+                    '(()=>{try{var s=localStorage.getItem("vueuse-color-scheme");var d=s==="dark"||(s!=="light"&&matchMedia("(prefers-color-scheme: dark)").matches);document.documentElement.classList.toggle("dark",d);}catch{}})();',
+            },
         ],
         link: [
             { rel: "preconnect", href: "https://fonts.googleapis.com" },

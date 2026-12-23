@@ -18,6 +18,24 @@
     --chart-ring: #ffffff;
 }
 
+@media (prefers-color-scheme: dark) {
+    :root:not(.light) {
+        color-scheme: dark;
+        --ui-bg: #000000;
+        --ui-bg-elevated: #0a0a0a;
+        --ui-border: #262626;
+        --ui-primary: #ffffff;
+        --ui-text: #fafafa;
+        --ui-text-muted: #a3a3a3;
+        --chart-1: #fafafa;
+        --chart-2: #a3a3a3;
+        --chart-3: #525252;
+        --chart-hit: #34d399;
+        --chart-err: #fb7185;
+        --chart-ring: #0a0a0a;
+    }
+}
+
 .dark {
     color-scheme: dark;
     --ui-bg: #000000;
