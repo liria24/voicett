@@ -12,8 +12,6 @@ dist
 .cloudflare
 .wrangler
 .void-wrangler.jsonc
-preview-dist
-preview-artifacts
 *.tsbuildinfo
 .vscode
 data
