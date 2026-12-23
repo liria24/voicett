@@ -243,7 +243,8 @@ function formatPointValue(v: number): string {
 
         <div
             v-if="loading && labels.length === 0"
-            class="flex h-44 items-end gap-2 px-4 pb-6 pt-4"
+            :style="{ aspectRatio: `${svgWidth} / ${svgHeight}` }"
+            class="flex w-full items-end px-4 pb-6 pt-4"
             aria-hidden="true"
         >
             <div class="h-full w-full animate-pulse rounded-lg bg-neutral-100 dark:bg-neutral-900" />
@@ -251,7 +252,8 @@ function formatPointValue(v: number): string {
 
         <div
             v-else-if="labels.length === 0"
-            class="flex h-44 items-center justify-center text-[13px] text-neutral-500 dark:text-neutral-400"
+            :style="{ aspectRatio: `${svgWidth} / ${svgHeight}` }"
+            class="flex w-full items-center justify-center text-[13px] text-neutral-500 dark:text-neutral-400"
         >
             No data for this range.
         </div>

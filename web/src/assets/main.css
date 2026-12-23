@@ -1,6 +1,46 @@
 @import "tailwindcss";
 @import "@nuxt/ui";
 
+/*
+ * Static SSR fallback for @nuxt/ui color tokens.
+ * @nuxt/ui/vue-plugin injects #nuxt-ui-colors only on client hydration because Void
+ * renders <head> statically; declaring the exact same tokens here guarantees identical
+ * colors from the very first SSR frame with zero hydration color shift.
+ */
+@layer theme {
+    :root,
+    :host {
+        --ui-color-primary-50: oklch(98.5% 0 none);
+        --ui-color-primary-100: oklch(97% 0 none);
+        --ui-color-primary-200: oklch(92.2% 0 none);
+        --ui-color-primary-300: oklch(87% 0 none);
+        --ui-color-primary-400: oklch(70.8% 0 none);
+        --ui-color-primary-500: oklch(55.6% 0 none);
+        --ui-color-primary-600: oklch(43.9% 0 none);
+        --ui-color-primary-700: oklch(37.1% 0 none);
+        --ui-color-primary-800: oklch(26.9% 0 none);
+        --ui-color-primary-900: oklch(20.5% 0 none);
+        --ui-color-primary-950: oklch(14.5% 0 none);
+        --ui-color-neutral-50: oklch(98.5% 0 none);
+        --ui-color-neutral-100: oklch(97% 0 none);
+        --ui-color-neutral-200: oklch(92.2% 0 none);
+        --ui-color-neutral-300: oklch(87% 0 none);
+        --ui-color-neutral-400: oklch(70.8% 0 none);
+        --ui-color-neutral-500: oklch(55.6% 0 none);
+        --ui-color-neutral-600: oklch(43.9% 0 none);
+        --ui-color-neutral-700: oklch(37.1% 0 none);
+        --ui-color-neutral-800: oklch(26.9% 0 none);
+        --ui-color-neutral-900: oklch(20.5% 0 none);
+        --ui-color-neutral-950: oklch(14.5% 0 none);
+        --ui-color-secondary-50: oklch(97% 0.014 254.604);
+        --ui-color-secondary-500: oklch(62.3% 0.214 259.815);
+        --ui-color-success-500: oklch(72.3% 0.219 149.579);
+        --ui-color-info-500: oklch(62.3% 0.214 259.815);
+        --ui-color-warning-500: oklch(79.5% 0.184 86.047);
+        --ui-color-error-500: oklch(63.7% 0.237 25.331);
+    }
+}
+
 :root,
 .light {
     color-scheme: light;

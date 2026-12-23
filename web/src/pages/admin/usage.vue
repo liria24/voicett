@@ -456,6 +456,16 @@ const guildsPending = computed(() => props.initialGuilds.loading && guilds.value
             </section>
         </div>
 
+        <div
+            v-else-if="overviewPending"
+            class="mt-6 grid grid-cols-1 gap-6 lg:grid-cols-3"
+            aria-hidden="true"
+        >
+            <div class="h-44 animate-pulse rounded-xl border border-neutral-200 bg-white dark:border-neutral-800 dark:bg-neutral-950" />
+            <div class="h-44 animate-pulse rounded-xl border border-neutral-200 bg-white dark:border-neutral-800 dark:bg-neutral-950" />
+            <div class="h-44 animate-pulse rounded-xl border border-neutral-200 bg-white dark:border-neutral-800 dark:bg-neutral-950" />
+        </div>
+
         <section
             v-if="ov"
             class="mt-6 rounded-xl border border-neutral-200 bg-white p-5 dark:border-neutral-800 dark:bg-neutral-950"

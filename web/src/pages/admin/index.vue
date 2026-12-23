@@ -327,7 +327,12 @@ interface RuntimeRow {
 
 const runtimeRows = computed<RuntimeRow[]>(() => {
     if (!ov.value || !rt.value) {
-        return [];
+        return [
+            { name: "Core", active: false, state: "-", memory: "-", detail: "-" },
+            { name: "VOICEVOX", active: false, state: "-", memory: "-", detail: "-" },
+            { name: "Open JTalk", active: false, state: "-", memory: "-", detail: "-" },
+            { name: "Chibi-TTS", active: false, state: "-", memory: "-", detail: "-" },
+        ];
     }
     return [
         {
@@ -438,7 +443,7 @@ const overviewPending = computed(() => props.initialOverview.loading && envelope
             />
         </div>
 
-        <div v-if="ov && rt" class="mt-6 grid grid-cols-1 gap-6 lg:grid-cols-3">
+        <div class="mt-6 grid grid-cols-1 gap-6 lg:grid-cols-3">
             <section
                 class="rounded-xl border border-neutral-200 bg-white p-5 lg:col-span-2 dark:border-neutral-800 dark:bg-neutral-950"
             >
@@ -447,7 +452,13 @@ const overviewPending = computed(() => props.initialOverview.loading && envelope
                         Runtime
                     </h2>
                     <span class="text-[13px] text-neutral-500 dark:text-neutral-400">
-                        {{ rt.residency.single_engine_active ? "Single-engine lock" : "384 MB limit" }}
+                        {{
+                            rt
+                                ? rt.residency.single_engine_active
+                                    ? "Single-engine lock"
+                                    : "384 MB limit"
+                                : "\u00A0"
+                        }}
                     </span>
                 </div>
 
@@ -513,20 +524,30 @@ const overviewPending = computed(() => props.initialOverview.loading && envelope
             </section>
 
             <BarDistribution
+                v-if="ov"
                 title="Audio cache"
                 :summary="`${formatBytes(ov.store.audio_cache.total_bytes)} / ${formatBytes(ov.audio_cache_max_bytes)}`"
                 :footnote="`${formatNumber(ov.store.audio_cache.total_entries)} / ${formatNumber(ov.store.audio_cache.max_entries)} entries`"
                 :segments="cacheSegments"
             />
-        </div>
-
-        <div
-            v-else-if="overviewPending"
-            class="mt-6 grid grid-cols-1 gap-6 lg:grid-cols-3"
-            aria-hidden="true"
-        >
-            <div class="h-56 animate-pulse rounded-xl border border-neutral-200 bg-white lg:col-span-2 dark:border-neutral-800 dark:bg-neutral-950" />
-            <div class="h-56 animate-pulse rounded-xl border border-neutral-200 bg-white dark:border-neutral-800 dark:bg-neutral-950" />
+            <section
+                v-else
+                class="flex flex-col rounded-xl border border-neutral-200 bg-white p-5 dark:border-neutral-800 dark:bg-neutral-950"
+                aria-hidden="true"
+            >
+                <div class="mb-4 flex items-baseline justify-between">
+                    <h2 class="text-[14px] font-semibold text-neutral-950 dark:text-white">
+                        Audio cache
+                    </h2>
+                    <span class="text-[13px] text-neutral-500 dark:text-neutral-400">-</span>
+                </div>
+                <div class="h-1.5 w-full animate-pulse rounded-full bg-neutral-100 dark:bg-neutral-900" />
+                <div class="mt-4 flex-1 space-y-3">
+                    <div class="h-4 w-full animate-pulse rounded bg-neutral-100 dark:bg-neutral-900" />
+                    <div class="h-4 w-full animate-pulse rounded bg-neutral-100 dark:bg-neutral-900" />
+                    <div class="h-4 w-full animate-pulse rounded bg-neutral-100 dark:bg-neutral-900" />
+                </div>
+            </section>
         </div>
 
         <div class="mt-6 grid grid-cols-1 gap-6 lg:grid-cols-2">
@@ -546,7 +567,6 @@ const overviewPending = computed(() => props.initialOverview.loading && envelope
         </div>
 
         <section
-            v-if="ov"
             class="mt-6 rounded-xl border border-neutral-200 bg-white p-5 dark:border-neutral-800 dark:bg-neutral-950"
         >
             <div class="mb-4 flex items-baseline justify-between gap-2">
@@ -554,12 +574,19 @@ const overviewPending = computed(() => props.initialOverview.loading && envelope
                     Active sessions
                 </h2>
                 <span class="text-[13px] text-neutral-500 tabular-nums dark:text-neutral-400">
-                    {{ formatNumber(ov.active_sessions.length) }}
+                    {{ ov ? formatNumber(ov.active_sessions.length) : "-" }}
                 </span>
             </div>
 
             <div
-                v-if="ov.active_sessions.length === 0"
+                v-if="!ov"
+                class="py-8 text-center text-[13px] text-neutral-500 dark:text-neutral-400"
+            >
+                Loading...
+            </div>
+
+            <div
+                v-else-if="ov.active_sessions.length === 0"
                 class="py-8 text-center text-[13px] text-neutral-500 dark:text-neutral-400"
             >
                 No active voice sessions.

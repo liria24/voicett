@@ -229,9 +229,17 @@ const legendLevels: Array<0 | 1 | 2 | 3 | 4> = [0, 1, 2, 3, 4];
 
         <div
             v-if="loading && !activity"
-            class="h-[132px] w-full animate-pulse rounded-lg bg-neutral-100 dark:bg-neutral-900"
             aria-hidden="true"
-        />
+        >
+            <div
+                class="w-full animate-pulse rounded-lg bg-neutral-100 dark:bg-neutral-900"
+                style="aspect-ratio: 880 / 132; min-height: 112px"
+            />
+            <div class="mt-2.5 flex items-center justify-between text-[13px] text-neutral-500 dark:text-neutral-400">
+                <span>Past 52 weeks (UTC)</span>
+                <span class="opacity-0">Less More</span>
+            </div>
+        </div>
 
         <div v-else class="relative" @mouseleave="hoveredCell = null">
             <div ref="scrollContainer" class="overflow-x-auto pb-1">
