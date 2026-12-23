@@ -32,7 +32,7 @@ export const GET = defineHandler(async (c) => {
         return c.json(
             {
                 error: "guilds_unavailable",
-                message: "サーバー別の運用統計を取得できませんでした。",
+                message: "Unable to load guild usage stats.",
             },
             status,
         );

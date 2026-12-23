@@ -2,7 +2,7 @@ import { defineHandler, defineHead } from "void";
 import { requireOwner } from "../server/owner";
 
 export const head = defineHead(() => ({
-    title: "ログイン - voicett Admin",
+    title: "Sign in - voicett",
 }));
 
 export const loader = defineHandler(async (c) => {
@@ -16,11 +16,9 @@ export const loader = defineHandler(async (c) => {
     const errorParam = (c.req.query("error") ?? "").trim().toLowerCase();
     let errorMessage: string | null = null;
     if (errorParam === "forbidden" || errorParam === "bot_owner_required") {
-        errorMessage =
-            "この Discord アカウントには voicett の Bot オーナー権限がありません。";
+        errorMessage = "This Discord account does not have owner access.";
     } else if (errorParam.length > 0) {
-        errorMessage =
-            "Discord ログインを完了できませんでした。Bot オーナーのアカウントでもう一度お試しください。";
+        errorMessage = "Sign-in failed. Try again with a bot owner account.";
     }
 
     return {

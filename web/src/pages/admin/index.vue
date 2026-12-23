@@ -9,7 +9,7 @@ import type { RailwayCostSnapshot } from "../../types/railway";
 import type { AdminTimeSeriesResponse } from "../../types/voicett";
 import {
     formatBytes,
-    formatDateTime,
+    formatClockTime,
     formatDurationSeconds,
     formatNumber,
     formatPercent,
@@ -75,7 +75,49 @@ onBeforeUnmount(() => {
 
 const ov = computed(() => envelope.value.overview);
 const rt = computed(() => ov.value?.telemetry.runtime ?? null);
-const tierInfo = computed(() => formatTierLabel(rt.value?.residency.tier ?? ""));
+const tierLabel = computed(() =>
+    rt.value ? formatTierLabel(rt.value.residency.tier) : undefined,
+);
+
+const statusValue = computed(() => {
+    if (ov.value?.discord_connected) {
+        return "Online";
+    }
+    if (envelope.value.online) {
+        return "Standby";
+    }
+    return "Offline";
+});
+
+const statusDot = computed<"online" | "warn" | "error">(() => {
+    if (ov.value?.discord_connected) {
+        return "online";
+    }
+    if (envelope.value.online) {
+        return "warn";
+    }
+    return "error";
+});
+
+const requestsDetail = computed(() => {
+    if (!ov.value) {
+        return undefined;
+    }
+    const last24 = ov.value.telemetry.last_24h;
+    const base = `${formatPercent(last24.cache_hit_rate)} cache · ${last24.p95_ms} ms p95`;
+    return last24.errors > 0 ? `${base} · ${last24.errors} err` : base;
+});
+
+const monthlyDetail = computed(() => {
+    if (!railway.value.available) {
+        return railway.value.configured ? "Unavailable" : "Not configured";
+    }
+    const base = `${formatUsd(railway.value.current_cycle_usd)} MTD`;
+    if (railway.value.volume) {
+        return `${base} · ${Math.round(railway.value.volume.current_size_mb)}/${Math.round(railway.value.volume.size_mb)} MB`;
+    }
+    return base;
+});
 
 const chartLabels = computed(() =>
     (series.value?.buckets ?? []).map((b) => formatShortTime(b.window_start, "24h")),
@@ -84,21 +126,21 @@ const chartLabels = computed(() =>
 const requestChartSeries = computed<ChartSeries[]>(() => [
     {
         id: "requests",
-        label: "リクエスト",
-        color: "#6366f1",
+        label: "Total",
+        color: "var(--chart-1)",
         values: (series.value?.buckets ?? []).map((b) => b.requests),
         fill: true,
     },
     {
         id: "cache_hits",
-        label: "キャッシュヒット",
-        color: "#10b981",
+        label: "Cache hit",
+        color: "var(--chart-hit)",
         values: (series.value?.buckets ?? []).map((b) => b.cache_hits),
     },
     {
         id: "errors",
-        label: "エラー",
-        color: "#f43f5e",
+        label: "Errors",
+        color: "var(--chart-err)",
         values: (series.value?.buckets ?? []).map((b) => b.errors),
     },
 ]);
@@ -106,21 +148,22 @@ const requestChartSeries = computed<ChartSeries[]>(() => [
 const rssChartSeries = computed<ChartSeries[]>(() => [
     {
         id: "parent",
-        label: "本体 Go (MB)",
-        color: "#0ea5e9",
+        label: "Core",
+        color: "var(--chart-1)",
         values: (series.value?.buckets ?? []).map((b) => b.peak_parent_rss_mb),
     },
     {
-        id: "vv",
-        label: "VOICEVOX (MB)",
-        color: "#8b5cf6",
+        id: "voicevox",
+        label: "VOICEVOX",
+        color: "var(--chart-2)",
         values: (series.value?.buckets ?? []).map((b) => b.peak_voicevox_rss_mb),
     },
     {
-        id: "ojt",
-        label: "Open JTalk (MB)",
-        color: "#f59e0b",
+        id: "openjtalk",
+        label: "Open JTalk",
+        color: "var(--chart-3)",
         values: (series.value?.buckets ?? []).map((b) => b.peak_ojt_rss_mb),
+        dashed: true,
     },
 ]);
 
@@ -134,24 +177,72 @@ const cacheSegments = computed<DistributionSegment[]>(() => {
     return [
         {
             id: "main",
-            label: `Main LFU (${formatNumber(cache.main_entries)} 件)`,
+            label: "Main LFU",
+            detail: formatNumber(cache.main_entries),
             value: cache.main_bytes,
             displayValue: formatBytes(cache.main_bytes),
-            colorClass: "bg-indigo-500",
+            colorClass: "bg-neutral-950 dark:bg-white",
         },
         {
             id: "window",
-            label: `Window LRU (${formatNumber(cache.window_entries)} 件)`,
+            label: "Window LRU",
+            detail: formatNumber(cache.window_entries),
             value: cache.window_bytes,
             displayValue: formatBytes(cache.window_bytes),
-            colorClass: "bg-sky-400",
+            colorClass: "bg-neutral-400 dark:bg-neutral-500",
         },
         {
             id: "free",
-            label: "空き容量",
+            label: "Free",
             value: freeBytes,
             displayValue: formatBytes(freeBytes),
-            colorClass: "bg-slate-300 dark:bg-slate-700",
+            colorClass: "bg-neutral-200 dark:bg-neutral-800",
+        },
+    ];
+});
+
+interface RuntimeRow {
+    name: string;
+    active: boolean;
+    state: string;
+    memory: string;
+    detail: string;
+}
+
+const runtimeRows = computed<RuntimeRow[]>(() => {
+    if (!ov.value || !rt.value) {
+        return [];
+    }
+    return [
+        {
+            name: "Core",
+            active: true,
+            state: "Running",
+            memory: `${rt.value.parent_rss_mb.toFixed(1)} MB`,
+            detail: rt.value.residency.child_budget_mb
+                ? `${rt.value.residency.child_budget_mb} MB child budget`
+                : "Auto budget",
+        },
+        {
+            name: "VOICEVOX",
+            active: rt.value.voicevox_running,
+            state: rt.value.voicevox_running ? "Running" : "Sleep",
+            memory: rt.value.voicevox_running ? `${rt.value.voicevox_rss_mb.toFixed(1)} MB` : "-",
+            detail: `${rt.value.voicevox_loaded_slots} / ${rt.value.residency.policy.max_slots} slots · ${rt.value.residency.policy.max_rss_mb} MB cap`,
+        },
+        {
+            name: "Open JTalk",
+            active: rt.value.ojt_running,
+            state: rt.value.ojt_running ? "Running" : "Sleep",
+            memory: rt.value.ojt_running ? `${rt.value.ojt_rss_mb.toFixed(1)} MB` : "-",
+            detail: `${rt.value.residency.recent_vvms} recent VVMs (2m)`,
+        },
+        {
+            name: "Chibi-TTS",
+            active: ov.value.chibi_loaded,
+            state: ov.value.chibi_loaded ? "Loaded" : "Idle",
+            memory: ov.value.chibi_loaded ? "mmap" : "-",
+            detail: `${ov.value.telemetry.current_window.vvm_loads} loads · ${ov.value.telemetry.current_window.vvm_evictions} evictions`,
         },
     ];
 });
@@ -161,235 +252,197 @@ const cacheSegments = computed<DistributionSegment[]>(() => {
     <AdminShell
         :owner="props.owner"
         active-path="/admin"
-        title="稼働状況"
-        subtitle="voicett のリアルタイム稼働・メモリ常駐・アクティブ VC・キャッシュ状態を俯瞰します"
+        title="Overview"
         :loading="loading"
         :show-auto-refresh="true"
         :auto-refresh="autoRefresh"
-        :last-updated="formatDateTime(envelope.checked_at)"
+        :last-updated="formatClockTime(envelope.checked_at)"
         @refresh="refreshAll"
         @update:auto-refresh="autoRefresh = $event"
     >
-        <UAlert
+        <div
             v-if="!envelope.online || !ov"
-            class="mb-6"
-            color="error"
-            variant="subtle"
-            icon="i-lucide-wifi-off"
-            title="voicett バックエンドへ接続できません"
-            :description="
-                envelope.error
-                    ? `上流応答エラー: ${envelope.error}（Railway 側の再起動または設定を確認してください）`
-                    : '現在 voicett API が応答していません。'
-            "
-        />
+            role="alert"
+            class="mb-6 rounded-xl border border-rose-200 bg-rose-50 px-4 py-3 text-[13px] text-rose-700 dark:border-rose-900/70 dark:bg-rose-950/50 dark:text-rose-300"
+        >
+            <span class="font-medium">Backend unreachable.</span>
+            <span v-if="envelope.error" class="ml-1.5">{{ envelope.error }}</span>
+        </div>
 
-        <div class="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-4">
+        <div
+            class="grid grid-cols-1 gap-px overflow-hidden rounded-xl border border-neutral-200 bg-neutral-200 sm:grid-cols-2 lg:grid-cols-4 dark:border-neutral-800 dark:bg-neutral-800"
+        >
             <StatCard
-                label="Bot ステータス"
-                :value="ov?.discord_connected ? 'オンライン' : envelope.online ? '待機中' : 'オフライン'"
-                :subtext="
+                label="Status"
+                :value="statusValue"
+                :status-dot="statusDot"
+                :detail="
                     ov
-                        ? `稼働時間 ${formatDurationSeconds(ov.uptime_seconds)} ・ API ${envelope.latency_ms}ms`
-                        : `応答 ${envelope.latency_ms}ms`
+                        ? `${formatDurationSeconds(ov.uptime_seconds)} uptime · ${envelope.latency_ms} ms`
+                        : `${envelope.latency_ms} ms`
                 "
-                icon="i-lucide-radio"
-                :badge-label="ov?.discord_connected ? 'Discord 接続済' : '未接続'"
-                :badge-color="ov?.discord_connected ? 'success' : 'error'"
             />
-
             <StatCard
-                label="アクティブ VC"
-                :value="ov ? `${ov.active_sessions.length} VC` : '-'"
-                :subtext="
+                label="Active VCs"
+                :value="ov ? formatNumber(ov.active_sessions.length) : '-'"
+                :meta="tierLabel"
+                :detail="
                     ov
-                        ? `導入 ${formatNumber(ov.total_guilds)} ・ 24h稼働 ${formatNumber(ov.active_guilds_24h)} ・ 7d稼働 ${formatNumber(ov.active_guilds_7d)}`
-                        : '取得待機中'
+                        ? `${formatNumber(ov.total_guilds)} guilds · ${formatNumber(ov.active_guilds_7d)} active (7d)`
+                        : undefined
                 "
-                icon="i-lucide-headphones"
-                :badge-label="tierInfo.label"
-                :badge-color="tierInfo.color"
             />
-
             <StatCard
-                label="24時間 読み上げリクエスト"
+                label="Requests (24h)"
                 :value="ov ? formatNumber(ov.telemetry.last_24h.requests) : '-'"
-                :subtext="
-                    ov
-                        ? `ヒット率 ${formatPercent(ov.telemetry.last_24h.cache_hit_rate)} ・ P95 ${ov.telemetry.last_24h.p95_ms}ms ・ エラー ${ov.telemetry.last_24h.errors}`
-                        : '-'
-                "
-                icon="i-lucide-zap"
-                :badge-label="ov ? `RTF ${ov.telemetry.last_24h.rtf.toFixed(3)}` : undefined"
-                badge-color="info"
+                :meta="ov ? `RTF ${ov.telemetry.last_24h.rtf.toFixed(2)}` : undefined"
+                :detail="requestsDetail"
             />
-
             <StatCard
-                label="今月の Railway 見込みコスト"
-                :value="railway.available ? formatUsd(railway.estimated_monthly_usd) : '未取得'"
-                :subtext="
-                    railway.available
-                        ? `当月累計 ${formatUsd(railway.current_cycle_usd)} ${railway.volume ? `・ Vol ${railway.volume.current_size_mb}/${railway.volume.size_mb}MB` : ''}`
-                        : railway.error ?? 'Railway API 未設定'
-                "
-                icon="i-lucide-coins"
-                :badge-label="railway.latest_deployment?.status ?? (railway.configured ? '接続不可' : '未設定')"
-                :badge-color="
-                    railway.latest_deployment?.status === 'SUCCESS'
-                        ? 'success'
-                        : railway.configured
-                          ? 'warning'
-                          : 'neutral'
-                "
+                label="Est. monthly"
+                :value="railway.available ? formatUsd(railway.estimated_monthly_usd) : '-'"
+                :detail="monthlyDetail"
             />
         </div>
 
-        <div v-if="ov && rt" class="mt-6 grid grid-cols-1 gap-4 lg:grid-cols-3">
-            <UCard class="lg:col-span-2">
-                <div class="mb-4 flex items-center justify-between">
-                    <div>
-                        <h2 class="text-sm font-semibold">プロセス常駐 & メモリ状態</h2>
-                        <p class="text-xs text-slate-500 dark:text-slate-400">
-                            スリープ中ワーカーを起動せずに計測（GOMEMLIMIT 384MiB）
-                        </p>
-                    </div>
-                    <UBadge
-                        :color="rt.residency.single_engine_active ? 'info' : 'neutral'"
-                        variant="subtle"
-                        size="xs"
-                    >
-                        単一エンジン排他: {{ rt.residency.single_engine_active ? "ON" : "OFF" }}
-                    </UBadge>
+        <div v-if="ov && rt" class="mt-6 grid grid-cols-1 gap-6 lg:grid-cols-3">
+            <section
+                class="rounded-xl border border-neutral-200 bg-white p-5 lg:col-span-2 dark:border-neutral-800 dark:bg-neutral-950"
+            >
+                <div class="mb-4 flex items-baseline justify-between gap-2">
+                    <h2 class="text-[14px] font-semibold text-neutral-950 dark:text-white">
+                        Runtime
+                    </h2>
+                    <span class="text-[13px] text-neutral-500 dark:text-neutral-400">
+                        {{ rt.residency.single_engine_active ? "Single-engine lock" : "384 MB limit" }}
+                    </span>
                 </div>
 
-                <div class="grid grid-cols-1 gap-3 sm:grid-cols-2">
-                    <div class="rounded-lg border border-slate-200 p-3.5 dark:border-slate-800">
-                        <div class="flex items-center justify-between">
-                            <span class="text-xs font-medium text-slate-500 dark:text-slate-400">本体 Go プロセス</span>
-                            <UBadge color="success" variant="subtle" size="xs">稼働中</UBadge>
-                        </div>
-                        <p class="mt-2 text-xl font-bold tabular-nums">{{ rt.parent_rss_mb.toFixed(1) }} MB</p>
-                        <p class="mt-1 text-xs text-slate-500 dark:text-slate-400">
-                            子プロセス予算目安:
-                            {{ rt.residency.child_budget_mb ? `${rt.residency.child_budget_mb} MB` : "自動" }}
-                        </p>
-                    </div>
-
-                    <div class="rounded-lg border border-slate-200 p-3.5 dark:border-slate-800">
-                        <div class="flex items-center justify-between">
-                            <span class="text-xs font-medium text-slate-500 dark:text-slate-400">VOICEVOX ワーカー</span>
-                            <UBadge
-                                :color="rt.voicevox_running ? 'success' : 'neutral'"
-                                variant="subtle"
-                                size="xs"
+                <div class="overflow-x-auto">
+                    <table class="w-full text-left text-[14px]">
+                        <thead>
+                            <tr
+                                class="border-b border-neutral-200 text-[13px] text-neutral-500 dark:border-neutral-800 dark:text-neutral-400"
                             >
-                                {{ rt.voicevox_running ? "稼働中" : "スリープ" }}
-                            </UBadge>
-                        </div>
-                        <p class="mt-2 text-xl font-bold tabular-nums">
-                            {{ rt.voicevox_running ? `${rt.voicevox_rss_mb.toFixed(1)} MB` : "0.0 MB" }}
-                        </p>
-                        <p class="mt-1 text-xs text-slate-500 dark:text-slate-400">
-                            スロット {{ rt.voicevox_loaded_slots }} / {{ rt.residency.policy.max_slots }} ・ 上限
-                            {{ rt.residency.policy.max_rss_mb }} MB
-                        </p>
-                    </div>
-
-                    <div class="rounded-lg border border-slate-200 p-3.5 dark:border-slate-800">
-                        <div class="flex items-center justify-between">
-                            <span class="text-xs font-medium text-slate-500 dark:text-slate-400">Open JTalk ワーカー</span>
-                            <UBadge
-                                :color="rt.ojt_running ? 'success' : 'neutral'"
-                                variant="subtle"
-                                size="xs"
-                            >
-                                {{ rt.ojt_running ? "稼働中" : "スリープ" }}
-                            </UBadge>
-                        </div>
-                        <p class="mt-2 text-xl font-bold tabular-nums">
-                            {{ rt.ojt_running ? `${rt.ojt_rss_mb.toFixed(1)} MB` : "0.0 MB" }}
-                        </p>
-                        <p class="mt-1 text-xs text-slate-500 dark:text-slate-400">
-                            直近 2 分の VVM 利用数: {{ rt.residency.recent_vvms }}
-                        </p>
-                    </div>
-
-                    <div class="rounded-lg border border-slate-200 p-3.5 dark:border-slate-800">
-                        <div class="flex items-center justify-between">
-                            <span class="text-xs font-medium text-slate-500 dark:text-slate-400">Chibi-TTS (mmap)</span>
-                            <UBadge
-                                :color="ov.chibi_loaded ? 'info' : 'neutral'"
-                                variant="subtle"
-                                size="xs"
-                            >
-                                {{ ov.chibi_loaded ? "ロード済" : "アンロード" }}
-                            </UBadge>
-                        </div>
-                        <p class="mt-2 text-xl font-bold tabular-nums">
-                            {{ ov.chibi_loaded ? "メモリ常駐中" : "待機中" }}
-                        </p>
-                        <p class="mt-1 text-xs text-slate-500 dark:text-slate-400">
-                            現在ウィンドウ VVM 読込 {{ ov.telemetry.current_window.vvm_loads }} / 退避
-                            {{ ov.telemetry.current_window.vvm_evictions }}
-                        </p>
-                    </div>
+                                <th class="pb-2.5 pr-4 font-medium">Process</th>
+                                <th class="pb-2.5 pr-4 font-medium">State</th>
+                                <th class="pb-2.5 text-right font-medium sm:pr-4">Memory</th>
+                                <th class="hidden pb-2.5 text-right font-medium sm:table-cell">
+                                    Detail
+                                </th>
+                            </tr>
+                        </thead>
+                        <tbody class="divide-y divide-neutral-100 dark:divide-neutral-900">
+                            <tr v-for="row in runtimeRows" :key="row.name">
+                                <td class="py-3 pr-4">
+                                    <p class="whitespace-nowrap font-medium text-neutral-950 dark:text-white">
+                                        {{ row.name }}
+                                    </p>
+                                    <p class="mt-0.5 text-[13px] tabular-nums text-neutral-500 sm:hidden dark:text-neutral-400">
+                                        {{ row.detail }}
+                                    </p>
+                                </td>
+                                <td class="whitespace-nowrap py-3 pr-4 text-[13px]">
+                                    <span class="inline-flex items-center gap-1.5">
+                                        <span
+                                            class="h-1.5 w-1.5 rounded-full"
+                                            :class="
+                                                row.active
+                                                    ? 'bg-emerald-500'
+                                                    : 'bg-neutral-300 dark:bg-neutral-700'
+                                            "
+                                        />
+                                        <span
+                                            :class="
+                                                row.active
+                                                    ? 'text-neutral-950 dark:text-white'
+                                                    : 'text-neutral-500 dark:text-neutral-400'
+                                            "
+                                        >
+                                            {{ row.state }}
+                                        </span>
+                                    </span>
+                                </td>
+                                <td
+                                    class="whitespace-nowrap py-3 text-right font-medium tabular-nums text-neutral-950 sm:pr-4 dark:text-white"
+                                >
+                                    {{ row.memory }}
+                                </td>
+                                <td
+                                    class="hidden whitespace-nowrap py-3 text-right text-[13px] tabular-nums text-neutral-500 sm:table-cell dark:text-neutral-400"
+                                >
+                                    {{ row.detail }}
+                                </td>
+                            </tr>
+                        </tbody>
+                    </table>
                 </div>
-            </UCard>
+            </section>
 
             <BarDistribution
-                title="音声キャッシュ使用状況"
-                :subtitle="`上限 ${formatBytes(ov.audio_cache_max_bytes)} ・ 合計 ${formatNumber(ov.store.audio_cache.total_entries)} / ${formatNumber(ov.store.audio_cache.max_entries)} 件`"
+                title="Audio cache"
+                :summary="`${formatBytes(ov.store.audio_cache.total_bytes)} / ${formatBytes(ov.audio_cache_max_bytes)}`"
+                :footnote="`${formatNumber(ov.store.audio_cache.total_entries)} / ${formatNumber(ov.store.audio_cache.max_entries)} entries`"
                 :segments="cacheSegments"
             />
         </div>
 
-        <div class="mt-6 grid grid-cols-1 gap-4 lg:grid-cols-2">
+        <div class="mt-6 grid grid-cols-1 gap-6 lg:grid-cols-2">
             <LineChart
-                title="過去 24 時間 リクエスト推移"
-                subtitle="1 時間ごとの合計リクエスト・キャッシュヒット・エラー数"
+                title="Requests (24h)"
                 :labels="chartLabels"
                 :series="requestChartSeries"
-                unit="件"
             />
             <LineChart
-                title="過去 24 時間 ピークメモリ推移"
-                subtitle="プロセス別ピーク RSS (MB)"
+                title="Peak memory (24h)"
                 :labels="chartLabels"
                 :series="rssChartSeries"
                 unit="MB"
             />
         </div>
 
-        <UCard v-if="ov" class="mt-6">
-            <div class="mb-4 flex items-center justify-between">
-                <div>
-                    <h2 class="text-sm font-semibold">アクティブ VC セッション</h2>
-                    <p class="text-xs text-slate-500 dark:text-slate-400">
-                        現在読み上げ接続中のボイスチャンネル一覧（メッセージ本文は一切保存・表示しません）
-                    </p>
-                </div>
-                <UBadge color="primary" variant="subtle">{{ ov.active_sessions.length }} 接続中</UBadge>
+        <section
+            v-if="ov"
+            class="mt-6 rounded-xl border border-neutral-200 bg-white p-5 dark:border-neutral-800 dark:bg-neutral-950"
+        >
+            <div class="mb-4 flex items-baseline justify-between gap-2">
+                <h2 class="text-[14px] font-semibold text-neutral-950 dark:text-white">
+                    Active sessions
+                </h2>
+                <span class="text-[13px] text-neutral-500 tabular-nums dark:text-neutral-400">
+                    {{ formatNumber(ov.active_sessions.length) }}
+                </span>
             </div>
 
             <div
                 v-if="ov.active_sessions.length === 0"
-                class="rounded-lg border border-dashed border-slate-200 py-8 text-center text-sm text-slate-500 dark:border-slate-800 dark:text-slate-400"
+                class="py-8 text-center text-[13px] text-neutral-500 dark:text-neutral-400"
             >
-                現在アクティブなボイスチャンネル接続はありません（スリープ待機中）
+                No active voice sessions.
             </div>
 
             <div v-else class="overflow-x-auto">
-                <table class="w-full text-left text-sm">
-                    <thead class="border-b border-slate-200 text-xs text-slate-500 dark:border-slate-800 dark:text-slate-400">
-                        <tr>
-                            <th class="pb-2.5 pr-4 font-medium">サーバー</th>
-                            <th class="pb-2.5 pr-4 font-medium">参加人数</th>
-                            <th class="pb-2.5 pr-4 font-medium">待機キュー</th>
-                            <th class="pb-2.5 pr-4 font-medium">VC チャット自動読上げ</th>
-                            <th class="pb-2.5 font-medium">接続時間</th>
+                <table class="w-full text-left text-[14px]">
+                    <thead>
+                        <tr
+                            class="border-b border-neutral-200 text-[13px] text-neutral-500 dark:border-neutral-800 dark:text-neutral-400"
+                        >
+                            <th class="pb-2.5 pr-4 font-medium">Guild</th>
+                            <th class="whitespace-nowrap pb-2.5 pr-4 text-right font-medium">
+                                Members
+                            </th>
+                            <th class="hidden whitespace-nowrap pb-2.5 pr-4 text-right font-medium sm:table-cell">
+                                Queue
+                            </th>
+                            <th class="hidden whitespace-nowrap pb-2.5 pr-4 text-right font-medium sm:table-cell">
+                                VC chat
+                            </th>
+                            <th class="whitespace-nowrap pb-2.5 text-right font-medium">
+                                Duration
+                            </th>
                         </tr>
                     </thead>
-                    <tbody class="divide-y divide-slate-100 dark:divide-slate-800/70">
+                    <tbody class="divide-y divide-neutral-100 dark:divide-neutral-900">
                         <tr v-for="sess in ov.active_sessions" :key="sess.guild_id">
                             <td class="py-3 pr-4">
                                 <div class="flex items-center gap-2.5">
@@ -397,30 +450,39 @@ const cacheSegments = computed<DistributionSegment[]>(() => {
                                         v-if="sess.guild_icon_url"
                                         :src="sess.guild_icon_url"
                                         :alt="sess.guild_name"
-                                        class="h-7 w-7 rounded-full object-cover"
+                                        class="h-6 w-6 rounded-full object-cover ring-1 ring-neutral-200 dark:ring-neutral-800"
                                     />
-                                    <div class="min-w-0">
-                                        <p class="truncate font-medium">{{ sess.guild_name }}</p>
-                                        <p class="font-mono text-xs text-slate-500">{{ sess.guild_id }}</p>
-                                    </div>
+                                    <span
+                                        class="max-w-44 truncate font-medium text-neutral-950 sm:max-w-56 dark:text-white"
+                                        :title="sess.guild_id"
+                                    >
+                                        {{ sess.guild_name }}
+                                    </span>
                                 </div>
                             </td>
-                            <td class="py-3 pr-4 tabular-nums">{{ sess.member_count }} 人</td>
-                            <td class="py-3 pr-4 tabular-nums">{{ sess.queue_depth }} 件</td>
-                            <td class="py-3 pr-4">
-                                <UBadge
-                                    :color="sess.auto_read_vc_chat ? 'success' : 'neutral'"
-                                    variant="subtle"
-                                    size="xs"
-                                >
-                                    {{ sess.auto_read_vc_chat ? "有効" : "無効" }}
-                                </UBadge>
+                            <td class="whitespace-nowrap py-3 pr-4 text-right tabular-nums">
+                                {{ sess.member_count }}
                             </td>
-                            <td class="py-3 tabular-nums">{{ formatDurationSeconds(sess.duration_seconds) }}</td>
+                            <td class="hidden whitespace-nowrap py-3 pr-4 text-right tabular-nums sm:table-cell">
+                                {{ sess.queue_depth }}
+                            </td>
+                            <td
+                                class="hidden whitespace-nowrap py-3 pr-4 text-right text-[13px] sm:table-cell"
+                                :class="
+                                    sess.auto_read_vc_chat
+                                        ? 'text-neutral-950 dark:text-white'
+                                        : 'text-neutral-400 dark:text-neutral-500'
+                                "
+                            >
+                                {{ sess.auto_read_vc_chat ? "On" : "Off" }}
+                            </td>
+                            <td class="whitespace-nowrap py-3 text-right tabular-nums text-neutral-600 dark:text-neutral-300">
+                                {{ formatDurationSeconds(sess.duration_seconds) }}
+                            </td>
                         </tr>
                     </tbody>
                 </table>
             </div>
-        </UCard>
+        </section>
     </AdminShell>
 </template>

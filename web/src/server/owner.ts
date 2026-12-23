@@ -113,7 +113,7 @@ function extractLinkedAccounts(raw: unknown): LinkedAccountEntry[] {
 }
 
 export class OwnerForbiddenError extends Error {
-    constructor(message = "Bot オーナー権限が確認できませんでした。") {
+    constructor(message = "Bot owner permissions could not be verified.") {
         super(message);
         this.name = "OwnerForbiddenError";
     }
@@ -137,13 +137,13 @@ export async function requireOwner(
     const accounts = extractLinkedAccounts(accountsRaw);
     const discordAccount = accounts.find((acc) => acc.providerId === "discord");
     if (!discordAccount) {
-        throw new OwnerForbiddenError("Discord アカウント連携が確認できませんでした。");
+        throw new OwnerForbiddenError("No linked Discord account found.");
     }
 
     const env = c.env as unknown as EnvRecord;
     const allowed = await isBotOwner(env, discordAccount.accountId);
     if (!allowed) {
-        throw new OwnerForbiddenError("このアカウントは voicett の Bot オーナーではありません。");
+        throw new OwnerForbiddenError("This account does not have bot owner access.");
     }
 
     return {

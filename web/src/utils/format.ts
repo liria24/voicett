@@ -1,5 +1,5 @@
 export function formatNumber(n: number): string {
-    return new Intl.NumberFormat("ja-JP").format(Math.round(n));
+    return new Intl.NumberFormat("en-US").format(Math.round(n));
 }
 
 export function formatPercent(ratio: number, digits = 1): string {
@@ -38,15 +38,15 @@ export function formatDurationSeconds(totalSeconds: number): string {
     const mins = Math.floor((sec % 3600) / 60);
     const rem = sec % 60;
     if (days > 0) {
-        return `${days}日 ${hours}時間`;
+        return `${days}d ${hours}h`;
     }
     if (hours > 0) {
-        return `${hours}時間 ${mins}分`;
+        return `${hours}h ${mins}m`;
     }
     if (mins > 0) {
-        return `${mins}分 ${rem}秒`;
+        return `${mins}m ${rem}s`;
     }
-    return `${rem}秒`;
+    return `${rem}s`;
 }
 
 export function formatAudioMs(ms: number): string {
@@ -61,12 +61,26 @@ export function formatDateTime(iso: string | undefined): string {
     if (Number.isNaN(d.getTime())) {
         return iso;
     }
-    return new Intl.DateTimeFormat("ja-JP", {
-        month: "2-digit",
-        day: "2-digit",
+    return new Intl.DateTimeFormat("en-US", {
+        month: "short",
+        day: "numeric",
         hour: "2-digit",
         minute: "2-digit",
-        second: "2-digit",
+        hour12: false,
+    }).format(d);
+}
+
+export function formatClockTime(iso: string | undefined): string {
+    if (!iso) {
+        return "";
+    }
+    const d = new Date(iso);
+    if (Number.isNaN(d.getTime())) {
+        return "";
+    }
+    return new Intl.DateTimeFormat("en-US", {
+        hour: "2-digit",
+        minute: "2-digit",
         hour12: false,
     }).format(d);
 }
@@ -77,15 +91,21 @@ export function formatShortTime(unixSeconds: number, range: "24h" | "7d" | "30d"
         return "";
     }
     if (range === "24h") {
-        return new Intl.DateTimeFormat("ja-JP", {
+        return new Intl.DateTimeFormat("en-US", {
             hour: "2-digit",
             minute: "2-digit",
             hour12: false,
         }).format(d);
     }
-    return new Intl.DateTimeFormat("ja-JP", {
-        month: "2-digit",
-        day: "2-digit",
+    if (range === "30d") {
+        return new Intl.DateTimeFormat("en-US", {
+            month: "short",
+            day: "numeric",
+        }).format(d);
+    }
+    return new Intl.DateTimeFormat("en-US", {
+        month: "short",
+        day: "numeric",
         hour: "2-digit",
         hour12: false,
     }).format(d);
@@ -104,20 +124,44 @@ export function formatProviderName(provider: string): string {
     }
 }
 
-export function formatTierLabel(tier: string): {
-    label: string;
-    color: "neutral" | "info" | "success" | "warning";
-} {
+export function formatTierLabel(tier: string): string {
     switch (tier.toLowerCase()) {
         case "sleep":
-            return { label: "スリープ (sleep)", color: "neutral" };
+            return "Sleep";
         case "eco":
-            return { label: "省電力 (eco)", color: "info" };
+            return "Eco";
         case "warm":
-            return { label: "通常稼働 (warm)", color: "success" };
+            return "Warm";
         case "scale":
-            return { label: "高負荷 (scale)", color: "warning" };
+            return "Scale";
         default:
-            return { label: tier || "不明", color: "neutral" };
+            return tier || "Unknown";
+    }
+}
+
+export function formatDeploymentStatus(status: string | undefined): string {
+    if (!status) {
+        return "Unknown";
+    }
+    const upper = status.toUpperCase();
+    switch (upper) {
+        case "SUCCESS":
+            return "Success";
+        case "DEPLOYING":
+            return "Deploying";
+        case "BUILDING":
+            return "Building";
+        case "INITIALIZING":
+            return "Initializing";
+        case "FAILED":
+            return "Failed";
+        case "CRASHED":
+            return "Crashed";
+        case "REMOVED":
+            return "Removed";
+        case "SLEEPING":
+            return "Sleeping";
+        default:
+            return upper.charAt(0) + upper.slice(1).toLowerCase();
     }
 }

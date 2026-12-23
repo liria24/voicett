@@ -247,7 +247,7 @@ export async function exchangeDiscordInviteCode(
         : undefined;
     return {
         id,
-        name: name || `サーバー (${id})`,
+        name: name || `Server (${id})`,
         iconUrl,
     };
 }

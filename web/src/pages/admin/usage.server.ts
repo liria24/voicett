@@ -17,7 +17,7 @@ export interface AdminUsageProps {
 }
 
 export const head = defineHead(() => ({
-    title: "ユーザー運用 - voicett Admin",
+    title: "Usage - voicett",
 }));
 
 export const loader = defineHandler(async (c) => {

@@ -36,11 +36,11 @@ const RAILWAY_UNIT_META: Record<
     string,
     { label: string; unit: string; usdPerUnit: number }
 > = {
-    CPU_USAGE: { label: "vCPU", unit: "vCPU·分", usdPerUnit: 0.000463 },
-    MEMORY_USAGE_GB: { label: "メモリ", unit: "GB·分", usdPerUnit: 0.000231 },
-    DISK_USAGE_GB: { label: "ボリューム", unit: "GB·分", usdPerUnit: 0.00000347 },
-    NETWORK_TX_GB: { label: "ネットワーク送信", unit: "GB", usdPerUnit: 0.05 },
-    NETWORK_RX_GB: { label: "ネットワーク受信", unit: "GB", usdPerUnit: 0 },
+    CPU_USAGE: { label: "vCPU", unit: "vCPU·min", usdPerUnit: 0.000463 },
+    MEMORY_USAGE_GB: { label: "Memory", unit: "GB·min", usdPerUnit: 0.000231 },
+    DISK_USAGE_GB: { label: "Volume", unit: "GB·min", usdPerUnit: 0.00000347 },
+    NETWORK_TX_GB: { label: "Network egress", unit: "GB", usdPerUnit: 0.05 },
+    NETWORK_RX_GB: { label: "Network ingress", unit: "GB", usdPerUnit: 0 },
 };
 
 interface MemoryCacheEntry {
@@ -314,7 +314,7 @@ export async function fetchRailwayCostSnapshot(
             available: false,
             fetched_at: fetchedAt,
             cached: false,
-            error: "RAILWAY_API_TOKEN / RAILWAY_PROJECT_ID が未設定です",
+            error: "RAILWAY_API_TOKEN and RAILWAY_PROJECT_ID are not configured.",
             range,
             estimated_monthly_usd: 0,
             current_cycle_usd: 0,

@@ -2,44 +2,50 @@
 defineProps<{
     label: string;
     value: string;
-    subtext?: string;
-    icon?: string;
-    badgeLabel?: string;
-    badgeColor?: "primary" | "neutral" | "success" | "info" | "warning" | "error";
+    detail?: string;
+    meta?: string;
+    statusDot?: "online" | "warn" | "error" | "idle";
 }>();
 </script>
 
 <template>
-    <UCard>
-        <div class="flex items-start justify-between gap-2">
-            <p class="text-xs font-medium text-slate-500 dark:text-slate-400">
+    <div class="bg-white p-5 dark:bg-neutral-950">
+        <div class="flex items-baseline justify-between gap-2">
+            <p class="text-[13px] font-medium text-neutral-500 dark:text-neutral-400">
                 {{ label }}
             </p>
             <span
-                v-if="icon"
-                class="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg bg-slate-100 text-slate-600 dark:bg-slate-800 dark:text-slate-300"
+                v-if="meta"
+                class="text-[13px] text-neutral-500 tabular-nums dark:text-neutral-400"
             >
-                <UIcon :name="icon" class="h-4 w-4" />
+                {{ meta }}
             </span>
         </div>
 
-        <div class="mt-1.5 flex flex-wrap items-center gap-2">
-            <p class="text-2xl font-bold tracking-tight tabular-nums">
+        <div class="mt-2.5 flex items-center gap-2">
+            <span
+                v-if="statusDot"
+                class="h-2 w-2 shrink-0 rounded-full"
+                :class="{
+                    'bg-emerald-500': statusDot === 'online',
+                    'bg-amber-500': statusDot === 'warn',
+                    'bg-rose-500': statusDot === 'error',
+                    'bg-neutral-400 dark:bg-neutral-600': statusDot === 'idle',
+                }"
+            />
+            <p
+                class="text-[22px] font-semibold leading-none tracking-[-0.025em] text-neutral-950 tabular-nums dark:text-white"
+            >
                 {{ value }}
             </p>
-            <UBadge
-                v-if="badgeLabel"
-                :color="badgeColor ?? 'neutral'"
-                variant="subtle"
-                size="xs"
-                class="whitespace-nowrap"
-            >
-                {{ badgeLabel }}
-            </UBadge>
         </div>
 
-        <p v-if="subtext" class="mt-1.5 text-xs text-slate-500 dark:text-slate-400">
-            {{ subtext }}
+        <p
+            v-if="detail"
+            class="mt-2.5 truncate text-[13px] text-neutral-500 tabular-nums dark:text-neutral-400"
+            :title="detail"
+        >
+            {{ detail }}
         </p>
-    </UCard>
+    </div>
 </template>

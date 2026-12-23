@@ -26,7 +26,7 @@ export default defineAuth(({ defaults, env, origin }) => {
                     if (!allowed) {
                         throw new APIError("FORBIDDEN", {
                             code: "BOT_OWNER_REQUIRED",
-                            message: "voicett の Bot オーナーのみ管理画面へログインできます。",
+                            message: "Only voicett bot owners can access this console.",
                         });
                     }
                     const displayName =

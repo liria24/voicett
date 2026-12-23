@@ -18,7 +18,7 @@ export interface AdminIndexProps {
 }
 
 export const head = defineHead(() => ({
-    title: "稼働状況 - voicett Admin",
+    title: "Overview - voicett",
 }));
 
 export const loader = defineHandler(async (c) => {

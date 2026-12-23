@@ -7,11 +7,11 @@ export interface ChartSeries {
     color: string;
     values: number[];
     fill?: boolean;
+    dashed?: boolean;
 }
 
 const props = defineProps<{
     title: string;
-    subtitle?: string;
     labels: string[];
     series: ChartSeries[];
     unit?: string;
@@ -21,11 +21,11 @@ const props = defineProps<{
 const hoverIndex = ref<number | null>(null);
 
 const svgWidth = 640;
-const svgHeight = computed(() => props.height ?? 210);
-const padLeft = 44;
-const padRight = 14;
-const padTop = 14;
-const padBottom = 26;
+const svgHeight = computed(() => props.height ?? 196);
+const padLeft = 42;
+const padRight = 10;
+const padTop = 10;
+const padBottom = 24;
 
 const plotWidth = computed(() => svgWidth - padLeft - padRight);
 const plotHeight = computed(() => svgHeight.value - padTop - padBottom);
@@ -39,7 +39,14 @@ const maxValue = computed(() => {
             }
         }
     }
-    return max > 0 ? max * 1.12 : 1;
+    if (max <= 0) {
+        return 1;
+    }
+    const rawStep = (max * 1.1) / 4;
+    const mag = 10 ** Math.floor(Math.log10(rawStep));
+    const norm = rawStep / mag;
+    const niceNorm = norm <= 1 ? 1 : norm <= 2 ? 2 : norm <= 2.5 ? 2.5 : norm <= 5 ? 5 : 10;
+    return niceNorm * mag * 4;
 });
 
 function xFor(index: number): number {
@@ -58,10 +65,19 @@ function yFor(value: number): number {
 const yTicks = computed(() => {
     const ticks: Array<{ y: number; label: string }> = [];
     const steps = 4;
+    const maxVal = maxValue.value;
     for (let i = 0; i <= steps; i++) {
-        const val = (maxValue.value / steps) * (steps - i);
-        const formatted =
-            val >= 100 ? Math.round(val).toString() : val >= 10 ? val.toFixed(1) : val.toFixed(2);
+        const val = (maxVal / steps) * (steps - i);
+        let formatted: string;
+        if (val === 0) {
+            formatted = "0";
+        } else if (maxVal >= 10) {
+            formatted = Math.round(val).toString();
+        } else if (maxVal >= 1) {
+            formatted = val.toFixed(1);
+        } else {
+            formatted = val.toFixed(2);
+        }
         ticks.push({
             y: padTop + (plotHeight.value / steps) * i,
             label: formatted,
@@ -113,27 +129,41 @@ function formatPointValue(v: number): string {
     if (!Number.isFinite(v)) {
         return "0";
     }
-    const formatted = Number.isInteger(v) ? String(v) : v >= 10 ? v.toFixed(1) : v.toFixed(3);
+    const formatted = Number.isInteger(v)
+        ? String(v)
+        : v >= 10
+          ? v.toFixed(1)
+          : v.toFixed(2);
     return props.unit ? `${formatted} ${props.unit}` : formatted;
 }
 </script>
 
 <template>
-    <UCard>
-        <div class="mb-3 flex flex-wrap items-start justify-between gap-2">
-            <div>
-                <h3 class="text-sm font-semibold">{{ title }}</h3>
-                <p v-if="subtitle" class="text-xs text-slate-500 dark:text-slate-400">
-                    {{ subtitle }}
-                </p>
-            </div>
-            <div class="flex flex-wrap items-center gap-3 text-xs">
+    <section
+        class="rounded-xl border border-neutral-200 bg-white p-5 dark:border-neutral-800 dark:bg-neutral-950"
+    >
+        <div class="mb-4 flex flex-wrap items-baseline justify-between gap-2">
+            <h2 class="text-[14px] font-semibold text-neutral-950 dark:text-white">
+                {{ title }}
+            </h2>
+
+            <div class="flex flex-wrap items-center gap-4 text-[13px]">
                 <span
                     v-for="s in series"
                     :key="s.id"
-                    class="inline-flex items-center gap-1.5 text-slate-600 dark:text-slate-300"
+                    class="inline-flex items-center gap-1.5 text-neutral-500 dark:text-neutral-400"
                 >
-                    <span class="h-2.5 w-2.5 rounded-full" :style="{ backgroundColor: s.color }" />
+                    <svg width="14" height="6" viewBox="0 0 14 6" aria-hidden="true">
+                        <line
+                            x1="0"
+                            y1="3"
+                            x2="14"
+                            y2="3"
+                            :stroke="s.color"
+                            stroke-width="2"
+                            :stroke-dasharray="s.dashed ? '3 2' : undefined"
+                        />
+                    </svg>
                     <span>{{ s.label }}</span>
                 </span>
             </div>
@@ -141,9 +171,9 @@ function formatPointValue(v: number): string {
 
         <div
             v-if="labels.length === 0"
-            class="flex h-44 items-center justify-center rounded-lg border border-dashed border-slate-200 text-xs text-slate-500 dark:border-slate-800 dark:text-slate-400"
+            class="flex h-44 items-center justify-center text-[13px] text-neutral-500 dark:text-neutral-400"
         >
-            対象期間のデータがまだありません
+            No data for this range.
         </div>
 
         <div v-else class="relative">
@@ -160,14 +190,18 @@ function formatPointValue(v: number): string {
                         :x2="svgWidth - padRight"
                         :y1="tick.y"
                         :y2="tick.y"
-                        class="stroke-slate-200 dark:stroke-slate-800"
+                        :class="
+                            idx === yTicks.length - 1
+                                ? 'stroke-neutral-200 dark:stroke-neutral-800'
+                                : 'stroke-neutral-100 dark:stroke-neutral-900'
+                        "
                         stroke-width="1"
                     />
                     <text
-                        :x="padLeft - 6"
-                        :y="tick.y + 3"
+                        :x="padLeft - 8"
+                        :y="tick.y + 3.5"
                         text-anchor="end"
-                        class="fill-slate-400 text-[10px] tabular-nums"
+                        class="fill-neutral-500 text-[12px] tabular-nums dark:fill-neutral-400"
                     >
                         {{ tick.label }}
                     </text>
@@ -178,13 +212,14 @@ function formatPointValue(v: number): string {
                         v-if="s.fill"
                         :d="buildAreaPath(s.values)"
                         :fill="s.color"
-                        fill-opacity="0.12"
+                        fill-opacity="0.06"
                     />
                     <path
                         :d="buildLinePath(s.values)"
                         fill="none"
                         :stroke="s.color"
-                        stroke-width="2"
+                        stroke-width="1.75"
+                        :stroke-dasharray="s.dashed ? '4 3' : undefined"
                         stroke-linejoin="round"
                         stroke-linecap="round"
                     />
@@ -196,7 +231,7 @@ function formatPointValue(v: number): string {
                         :x2="xFor(hoverIndex)"
                         :y1="padTop"
                         :y2="padTop + plotHeight"
-                        class="stroke-slate-400 dark:stroke-slate-500"
+                        class="stroke-neutral-300 dark:stroke-neutral-700"
                         stroke-dasharray="3 3"
                         stroke-width="1"
                     />
@@ -207,17 +242,23 @@ function formatPointValue(v: number): string {
                         :cy="yFor(s.values[hoverIndex] ?? 0)"
                         r="3.5"
                         :fill="s.color"
-                        stroke="white"
+                        stroke="var(--chart-ring)"
                         stroke-width="1.5"
                     />
                 </g>
 
-                <g v-for="idx in xTickIndices" :key="`x-${idx}`">
+                <g v-for="(idx, pos) in xTickIndices" :key="`x-${idx}`">
                     <text
                         :x="xFor(idx)"
-                        :y="svgHeight - 6"
-                        text-anchor="middle"
-                        class="fill-slate-400 text-[10px] tabular-nums"
+                        :y="svgHeight - 4"
+                        :text-anchor="
+                            pos === 0
+                                ? 'start'
+                                : pos === xTickIndices.length - 1
+                                  ? 'end'
+                                  : 'middle'
+                        "
+                        class="fill-neutral-500 text-[12px] tabular-nums dark:fill-neutral-400"
                     >
                         {{ labels[idx] }}
                     </text>
@@ -245,21 +286,23 @@ function formatPointValue(v: number): string {
 
             <div
                 v-if="hoverIndex !== null"
-                class="mt-2 flex flex-wrap items-center gap-x-4 gap-y-1 rounded-md bg-slate-100 px-3 py-1.5 text-xs dark:bg-slate-800/80"
+                class="mt-3 flex flex-wrap items-center gap-x-4 gap-y-1 border-t border-neutral-100 pt-2.5 text-[13px] tabular-nums dark:border-neutral-900"
             >
-                <span class="font-medium text-slate-700 dark:text-slate-200">
+                <span class="font-medium text-neutral-950 dark:text-white">
                     {{ labels[hoverIndex] }}
                 </span>
                 <span
                     v-for="s in series"
                     :key="`tip-${s.id}`"
-                    class="inline-flex items-center gap-1.5 tabular-nums"
+                    class="inline-flex items-center gap-1.5"
                 >
-                    <span class="h-2 w-2 rounded-full" :style="{ backgroundColor: s.color }" />
-                    <span class="text-slate-500 dark:text-slate-400">{{ s.label }}:</span>
-                    <span class="font-semibold">{{ formatPointValue(s.values[hoverIndex] ?? 0) }}</span>
+                    <span class="h-1.5 w-1.5 rounded-full" :style="{ backgroundColor: s.color }" />
+                    <span class="text-neutral-500 dark:text-neutral-400">{{ s.label }}</span>
+                    <span class="font-medium text-neutral-950 dark:text-white">
+                        {{ formatPointValue(s.values[hoverIndex] ?? 0) }}
+                    </span>
                 </span>
             </div>
         </div>
-    </UCard>
+    </section>
 </template>

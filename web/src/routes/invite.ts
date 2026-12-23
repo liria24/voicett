@@ -11,7 +11,7 @@ export const GET = defineHandler(async (c) => {
     const env = c.env as unknown as EnvRecord;
     const clientId = readDiscordClientId(env);
     if (!clientId) {
-        return c.text("招待機能の準備が完了していません。しばらく経ってからお試しください。", 503);
+        return c.text("Invite is currently unavailable. Please try again later.", 503);
     }
 
     const reqUrl = new URL(c.req.url);

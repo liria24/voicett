@@ -28,7 +28,7 @@ export const GET = defineHandler(async (c) => {
         return c.json(
             {
                 error: "timeseries_unavailable",
-                message: "時系列テレメトリを取得できませんでした。",
+                message: "Unable to load time-series metrics.",
             },
             status,
         );

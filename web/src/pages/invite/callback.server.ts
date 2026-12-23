@@ -13,10 +13,10 @@ import type { InviteCallbackProps } from "../../types/dashboard";
 export const head = defineHead<InviteCallbackProps>((_c, props) => {
     const prefix =
         props.status === "success"
-            ? "追加完了"
+            ? "Added"
             : props.status === "cancelled"
-              ? "追加キャンセル"
-              : "招待エラー";
+              ? "Cancelled"
+              : "Invite error";
     return {
         title: `${prefix} - voicett`,
     };
@@ -35,17 +35,15 @@ export const loader = defineHandler(async (c): Promise<InviteCallbackProps> => {
     if (errorParam === "access_denied") {
         return {
             status: "cancelled",
-            heading: "Bot の追加をキャンセルしました",
-            message:
-                "Discord 側で追加がキャンセルされました。いつでも下のボタンからやり直せます。",
+            heading: "Invite cancelled",
+            message: "No changes were made.",
         };
     }
     if (errorParam.length > 0) {
         return {
             status: "error",
-            heading: "Bot を追加できませんでした",
-            message:
-                "認証を完了できませんでした。時間をおいてもう一度お試しください。",
+            heading: "Unable to add bot",
+            message: "Authorization did not complete. Try again.",
         };
     }
 
@@ -55,9 +53,8 @@ export const loader = defineHandler(async (c): Promise<InviteCallbackProps> => {
     if (!stateValid) {
         return {
             status: "error",
-            heading: "セッションの有効期限が切れました",
-            message:
-                "安全のため確認用セッションが無効になっています。お手数ですがもう一度招待リンクを開き直してください。",
+            heading: "Session expired",
+            message: "Open the invite link again to continue.",
         };
     }
 
@@ -68,9 +65,8 @@ export const loader = defineHandler(async (c): Promise<InviteCallbackProps> => {
     if (!code) {
         return {
             status: "error",
-            heading: "認証コードが確認できませんでした",
-            message:
-                "Discord からの応答が不完全でした。お手数ですがもう一度招待をお試しください。",
+            heading: "Missing authorization code",
+            message: "Discord returned an incomplete response. Try again.",
         };
     }
 
@@ -81,9 +77,8 @@ export const loader = defineHandler(async (c): Promise<InviteCallbackProps> => {
 
     return {
         status: "success",
-        heading: guildName ? `${guildName} に voicett を追加しました！` : "voicett を追加しました！",
-        message:
-            "準備は完了です。Discord のボイスチャンネルへ参加した状態でコマンドを実行すると、すぐに読み上げを始められます。",
+        heading: guildName ? `Added to ${guildName}` : "Added to server",
+        message: "Join a voice channel and run /join to start.",
         guildName,
         guildId,
         guildIconUrl: exchanged?.iconUrl,

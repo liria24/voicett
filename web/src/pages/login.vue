@@ -19,74 +19,63 @@ async function signInWithDiscord(): Promise<void> {
             errorCallbackURL: "/login?error=forbidden",
         });
         if (res?.error) {
-            clientError.value =
-                "ログインを開始できませんでした。しばらく待ってから再度お試しください。";
+            clientError.value = "Unable to start sign-in. Try again.";
             loading.value = false;
         }
     } catch {
-        clientError.value =
-            "ログイン処理中に問題が発生しました。しばらく待ってから再度お試しください。";
+        clientError.value = "Sign-in failed. Try again.";
         loading.value = false;
     }
 }
 </script>
 
 <template>
-    <div
-        class="flex min-h-screen items-center justify-center bg-slate-50 px-4 py-12 dark:bg-slate-950"
+    <main
+        class="flex min-h-screen flex-col items-center justify-center bg-neutral-50 px-4 py-12 dark:bg-black"
     >
-        <div class="w-full max-w-md">
-            <UCard>
-                <div class="text-center">
-                    <div
-                        class="mx-auto mb-4 flex h-12 w-12 items-center justify-center rounded-2xl bg-indigo-600 text-white shadow-sm"
-                    >
-                        <UIcon name="i-lucide-shield-check" class="h-6 w-6" />
-                    </div>
-                    <h1 class="text-xl font-bold tracking-tight">voicett 管理コンソール</h1>
-                    <p class="mt-2 text-sm text-slate-600 dark:text-slate-400">
-                        Discord OAuth で認証し、Bot のオーナー権限を確認して管理画面を開きます。
-                    </p>
-                </div>
-
-                <UAlert
-                    v-if="props.errorMessage || clientError"
-                    class="mt-5"
-                    color="error"
-                    variant="subtle"
-                    icon="i-lucide-alert-circle"
-                    :description="clientError ?? props.errorMessage ?? ''"
-                />
-
-                <div class="mt-6 space-y-3">
-                    <UButton
-                        block
-                        size="lg"
-                        color="primary"
-                        icon="i-lucide-log-in"
-                        :loading="loading"
-                        @click="signInWithDiscord"
-                    >
-                        Discord でログイン
-                    </UButton>
-
-                    <UButton
-                        as="a"
-                        href="/invite"
-                        block
-                        size="sm"
-                        color="neutral"
-                        variant="ghost"
-                        icon="i-lucide-user-plus"
-                    >
-                        サーバーへ Bot を招待する
-                    </UButton>
-                </div>
-
-                <p class="mt-6 text-center text-xs text-slate-500 dark:text-slate-400">
-                    許可されるのは Discord Application のオーナーおよび承認済み Team 管理者のみです。
+        <div class="w-full max-w-[360px]">
+            <div
+                class="rounded-2xl border border-neutral-200 bg-white p-8 dark:border-neutral-800 dark:bg-neutral-950"
+            >
+                <h1 class="text-[26px] font-semibold leading-tight tracking-[-0.03em] text-neutral-950 dark:text-white">
+                    voicett
+                </h1>
+                <p class="mt-1.5 text-[14px] text-neutral-500 dark:text-neutral-400">
+                    Owner console
                 </p>
-            </UCard>
+
+                <div
+                    v-if="props.errorMessage || clientError"
+                    role="alert"
+                    class="mt-6 rounded-lg border border-rose-200 bg-rose-50 px-3.5 py-2.5 text-[13px] text-rose-700 dark:border-rose-900/70 dark:bg-rose-950/50 dark:text-rose-300"
+                >
+                    {{ clientError ?? props.errorMessage }}
+                </div>
+
+                <button
+                    type="button"
+                    :disabled="loading"
+                    class="mt-7 inline-flex h-10 w-full items-center justify-center rounded-lg bg-neutral-950 px-4 text-[14px] font-medium text-white transition-colors duration-150 hover:bg-neutral-800 disabled:opacity-50 dark:bg-white dark:text-neutral-950 dark:hover:bg-neutral-200"
+                    @click="signInWithDiscord"
+                >
+                    <UIcon
+                        v-if="loading"
+                        name="i-lucide-loader-2"
+                        class="mr-2 h-4 w-4 animate-spin"
+                    />
+                    <span>Continue with Discord</span>
+                </button>
+            </div>
+
+            <div class="mt-4 text-center">
+                <a
+                    href="/invite"
+                    class="inline-flex items-center gap-1 text-[13px] text-neutral-500 transition-colors duration-150 hover:text-neutral-950 dark:text-neutral-400 dark:hover:text-white"
+                >
+                    <span>Invite bot</span>
+                    <UIcon name="i-lucide-arrow-up-right" class="h-3.5 w-3.5" />
+                </a>
+            </div>
         </div>
-    </div>
+    </main>
 </template>

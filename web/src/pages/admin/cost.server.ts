@@ -15,7 +15,7 @@ export interface AdminCostProps {
 }
 
 export const head = defineHead(() => ({
-    title: "コスト & Railway - voicett Admin",
+    title: "Cost - voicett",
 }));
 
 export const loader = defineHandler(async (c) => {

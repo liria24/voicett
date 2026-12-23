@@ -2,107 +2,92 @@
 import type { InviteCallbackProps } from "../../types/dashboard";
 
 const props = defineProps<InviteCallbackProps>();
+
+const quickCommands = [
+    { command: "/join", description: "Start reading in your voice channel" },
+    { command: "/voice", description: "Change voice and speaking speed" },
+    { command: "/settings", description: "Configure server defaults" },
+    { command: "/dict", description: "Manage custom pronunciations" },
+];
 </script>
 
 <template>
-    <div
-        class="flex min-h-screen items-center justify-center bg-slate-50 px-4 py-12 dark:bg-slate-950"
+    <main
+        class="flex min-h-screen items-center justify-center bg-neutral-50 px-4 py-12 dark:bg-black"
     >
-        <div class="w-full max-w-lg">
-            <UCard>
-                <div class="text-center">
-                    <div
+        <div class="w-full max-w-[440px]">
+            <div
+                class="rounded-2xl border border-neutral-200 bg-white p-8 dark:border-neutral-800 dark:bg-neutral-950"
+            >
+                <div class="mb-5">
+                    <img
                         v-if="props.guildIconUrl && props.status === 'success'"
-                        class="mx-auto mb-4 h-16 w-16 overflow-hidden rounded-2xl border border-slate-200 shadow-sm dark:border-slate-700"
-                    >
-                        <img
-                            :src="props.guildIconUrl"
-                            :alt="props.guildName ?? 'Discord サーバー'"
-                            class="h-full w-full object-cover"
-                        />
-                    </div>
-                    <div
+                        :src="props.guildIconUrl"
+                        :alt="props.guildName ?? 'Discord server'"
+                        class="h-12 w-12 rounded-xl object-cover ring-1 ring-neutral-200 dark:ring-neutral-800"
+                    />
+                    <UIcon
                         v-else
-                        class="mx-auto mb-4 flex h-14 w-14 items-center justify-center rounded-full"
+                        :name="
+                            props.status === 'success'
+                                ? 'i-lucide-check-circle-2'
+                                : props.status === 'cancelled'
+                                  ? 'i-lucide-minus-circle'
+                                  : 'i-lucide-alert-circle'
+                        "
+                        class="h-6 w-6"
                         :class="{
-                            'bg-emerald-100 text-emerald-600 dark:bg-emerald-950/70 dark:text-emerald-400':
-                                props.status === 'success',
-                            'bg-sky-100 text-sky-600 dark:bg-sky-950/70 dark:text-sky-400':
-                                props.status === 'cancelled',
-                            'bg-rose-100 text-rose-600 dark:bg-rose-950/70 dark:text-rose-400':
-                                props.status === 'error',
+                            'text-emerald-600 dark:text-emerald-400': props.status === 'success',
+                            'text-neutral-500 dark:text-neutral-400': props.status === 'cancelled',
+                            'text-rose-600 dark:text-rose-400': props.status === 'error',
                         }"
-                    >
-                        <UIcon
-                            :name="
-                                props.status === 'success'
-                                    ? 'i-lucide-check-circle-2'
-                                    : props.status === 'cancelled'
-                                      ? 'i-lucide-info'
-                                      : 'i-lucide-alert-triangle'
-                            "
-                            class="h-7 w-7"
-                        />
-                    </div>
-
-                    <h1 class="text-xl font-bold tracking-tight">{{ props.heading }}</h1>
-                    <p class="mt-2 text-sm leading-relaxed text-slate-600 dark:text-slate-400">
-                        {{ props.message }}
-                    </p>
+                    />
                 </div>
 
-                <div
+                <h1 class="text-[22px] font-semibold leading-snug tracking-[-0.025em] text-neutral-950 dark:text-white">
+                    {{ props.heading }}
+                </h1>
+                <p class="mt-2 text-[14px] leading-relaxed text-neutral-500 dark:text-neutral-400">
+                    {{ props.message }}
+                </p>
+
+                <dl
                     v-if="props.status === 'success'"
-                    class="mt-6 space-y-2.5 rounded-xl bg-slate-100/80 p-4 text-left text-sm dark:bg-slate-900"
+                    class="mt-6 divide-y divide-neutral-100 border-y border-neutral-200 dark:divide-neutral-900 dark:border-neutral-800"
                 >
-                    <p class="text-xs font-semibold uppercase tracking-wider text-slate-500 dark:text-slate-400">
-                        はじめの 3 ステップ
-                    </p>
-                    <div class="flex items-start gap-2.5">
-                        <UBadge color="primary" variant="subtle" size="xs">1</UBadge>
-                        <p class="text-slate-700 dark:text-slate-300">
-                            ボイスチャンネルに入って <code class="rounded bg-slate-200/80 px-1.5 py-0.5 text-xs dark:bg-slate-800">/join</code> を実行すると読み上げが始まります。
-                        </p>
+                    <div
+                        v-for="item in quickCommands"
+                        :key="item.command"
+                        class="flex items-baseline justify-between gap-4 py-2.5 text-[13px]"
+                    >
+                        <dt class="shrink-0 font-mono font-medium text-neutral-950 dark:text-white">
+                            {{ item.command }}
+                        </dt>
+                        <dd class="text-right text-neutral-500 dark:text-neutral-400">
+                            {{ item.description }}
+                        </dd>
                     </div>
-                    <div class="flex items-start gap-2.5">
-                        <UBadge color="primary" variant="subtle" size="xs">2</UBadge>
-                        <p class="text-slate-700 dark:text-slate-300">
-                            自分の声や速度は <code class="rounded bg-slate-200/80 px-1.5 py-0.5 text-xs dark:bg-slate-800">/voice</code> からいつでも変更できます。
-                        </p>
-                    </div>
-                    <div class="flex items-start gap-2.5">
-                        <UBadge color="primary" variant="subtle" size="xs">3</UBadge>
-                        <p class="text-slate-700 dark:text-slate-300">
-                            サーバー全体の既定エンジンや音量・辞書は <code class="rounded bg-slate-200/80 px-1.5 py-0.5 text-xs dark:bg-slate-800">/settings</code>・<code class="rounded bg-slate-200/80 px-1.5 py-0.5 text-xs dark:bg-slate-800">/dict list</code> で管理できます。
-                        </p>
-                    </div>
-                </div>
+                </dl>
 
-                <div class="mt-6 flex flex-col gap-2.5 sm:flex-row sm:justify-center">
-                    <UButton
+                <div class="mt-6">
+                    <a
                         v-if="props.status === 'success' && props.discordServerUrl"
-                        as="a"
                         :href="props.discordServerUrl"
                         target="_blank"
                         rel="noopener noreferrer"
-                        color="primary"
-                        size="lg"
-                        icon="i-lucide-external-link"
+                        class="inline-flex h-10 w-full items-center justify-center rounded-lg bg-neutral-950 px-4 text-[14px] font-medium text-white transition-colors duration-150 hover:bg-neutral-800 dark:bg-white dark:text-neutral-950 dark:hover:bg-neutral-200"
                     >
-                        Discord でサーバーを開く
-                    </UButton>
-                    <UButton
+                        Open Discord
+                    </a>
+                    <a
                         v-else
-                        as="a"
                         href="/invite"
-                        color="primary"
-                        size="lg"
-                        icon="i-lucide-rotate-cw"
+                        class="inline-flex h-10 w-full items-center justify-center rounded-lg bg-neutral-950 px-4 text-[14px] font-medium text-white transition-colors duration-150 hover:bg-neutral-800 dark:bg-white dark:text-neutral-950 dark:hover:bg-neutral-200"
                     >
-                        もう一度招待する
-                    </UButton>
+                        Try again
+                    </a>
                 </div>
-            </UCard>
+            </div>
         </div>
-    </div>
+    </main>
 </template>

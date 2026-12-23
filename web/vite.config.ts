@@ -20,8 +20,8 @@ export default defineConfig({
             },
             ui: {
                 colors: {
-                    primary: "indigo",
-                    neutral: "slate",
+                    primary: "neutral",
+                    neutral: "neutral",
                 },
             },
         }),
