@@ -1,0 +1,125 @@
+<script setup lang="ts">
+useHead({
+    title: "Sign in - voicett",
+});
+
+const route = useRoute();
+const { signIn, loggedIn, ready } = useUserSession();
+
+const loading = ref(false);
+const clientError = ref<string | null>(null);
+
+const hasOAuthQuery = computed(
+    () => typeof route.query.sig === "string" && route.query.sig.length > 0,
+);
+
+const safeRedirectTarget = computed(() => {
+    const raw = route.query.redirect;
+    if (typeof raw === "string" && raw.startsWith("/") && !raw.startsWith("//")) {
+        return raw;
+    }
+    return "/admin";
+});
+
+const queryErrorMessage = computed<string | null>(() => {
+    const raw = route.query.error;
+    const code = typeof raw === "string" ? raw.trim().toLowerCase() : "";
+    if (!code) {
+        return null;
+    }
+    if (code === "forbidden" || code === "bot_owner_required" || code === "auth_not_member") {
+        return "This Discord account does not have bot owner access.";
+    }
+    if (code === "access_denied") {
+        return "Sign-in cancelled.";
+    }
+    return "Sign-in failed. Try again.";
+});
+
+watch(
+    [ready, loggedIn],
+    async ([isReady, isLoggedIn]) => {
+        if (!import.meta.client || !isReady || !isLoggedIn) {
+            return;
+        }
+        if (hasOAuthQuery.value) {
+            await navigateTo(`/oauth/consent${window.location.search}`, { replace: true });
+            return;
+        }
+        await navigateTo(safeRedirectTarget.value, { replace: true });
+    },
+    { immediate: true },
+);
+
+async function signInWithDiscord(): Promise<void> {
+    loading.value = true;
+    clientError.value = null;
+    try {
+        const res = await signIn.social({
+            provider: "discord",
+            callbackURL: safeRedirectTarget.value,
+            errorCallbackURL: "/login?error=forbidden",
+        });
+        if (res?.error) {
+            clientError.value = "Unable to start sign-in. Try again.";
+            loading.value = false;
+        }
+    } catch {
+        clientError.value = "Sign-in failed. Try again.";
+        loading.value = false;
+    }
+}
+</script>
+
+<template>
+    <main
+        class="flex min-h-screen flex-col items-center justify-center bg-neutral-50 px-4 py-12 dark:bg-black"
+    >
+        <div class="w-full max-w-[360px]">
+            <div
+                class="rounded-2xl border border-neutral-200 bg-white p-8 dark:border-neutral-800 dark:bg-neutral-950"
+            >
+                <h1
+                    class="text-[26px] font-semibold leading-tight tracking-[-0.03em] text-neutral-950 dark:text-white"
+                >
+                    voicett
+                </h1>
+                <p class="mt-1.5 text-[14px] text-neutral-500 dark:text-neutral-400">
+                    {{ hasOAuthQuery ? "Authorize MCP client" : "Owner console" }}
+                </p>
+
+                <UAlert
+                    v-if="clientError || queryErrorMessage"
+                    color="error"
+                    variant="subtle"
+                    :description="clientError ?? queryErrorMessage ?? undefined"
+                    class="mt-6"
+                />
+
+                <UButton
+                    color="primary"
+                    variant="solid"
+                    size="lg"
+                    block
+                    :loading="loading"
+                    label="Continue with Discord"
+                    class="mt-7 h-10 justify-center text-[14px]"
+                    @click="signInWithDiscord"
+                />
+            </div>
+
+            <div class="mt-4 text-center">
+                <UButton
+                    to="/invite"
+                    external
+                    color="neutral"
+                    variant="link"
+                    size="sm"
+                    trailing-icon="i-ph-arrow-up-right"
+                    label="Invite bot"
+                    class="text-neutral-500 hover:text-neutral-950 dark:text-neutral-400 dark:hover:text-white"
+                />
+            </div>
+        </div>
+    </main>
+</template>

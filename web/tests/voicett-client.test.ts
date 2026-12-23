@@ -1,5 +1,5 @@
 import { beforeEach, describe, expect, test } from "bun:test";
-import type { EnvRecord } from "../src/server/env";
+import type { EnvRecord } from "../server/utils/env";
 import {
     VoicettApiError,
     acquireVoicettAuthToken,
@@ -11,8 +11,8 @@ import {
     normalizeUptimeWindow,
     resetVoicettCacheForTest,
     updateVoicettFeedbackStatus,
-} from "../src/server/voicett-client";
-import type { FetchLike } from "../src/server/voicett-client";
+} from "../server/utils/voicett-client";
+import type { FetchLike } from "../server/utils/voicett-client";
 
 function makeJwt(expUnixSec: number, sub = "worker"): string {
     const encode = (obj: object) =>

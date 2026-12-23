@@ -1,0 +1,432 @@
+<script setup lang="ts">
+import { type CSSProperties, computed, nextTick, onMounted, ref, watch } from "vue";
+import type { AdminDailyActivityResponse, DailyActivityItem } from "~~/shared/types/voicett";
+import {
+    formatAudioMs,
+    formatCalendarDayUtc,
+    formatDurationSeconds,
+    formatNumber,
+    formatPercent,
+    formatShortMonthUtc,
+} from "~~/shared/utils/format";
+
+const props = defineProps<{
+    activity: AdminDailyActivityResponse | null;
+    loading?: boolean;
+}>();
+
+interface HeatmapCell {
+    day: string;
+    col: number;
+    row: number;
+    level: 0 | 1 | 2 | 3 | 4;
+    requests: number;
+    cacheHits: number;
+    errors: number;
+    audioMsSum: number;
+    activeVcSeconds: number;
+    activeGuilds: number;
+    inFuture: boolean;
+}
+
+const cellSize = 13;
+const cellGap = 3;
+const step = cellSize + cellGap;
+const leftPad = 32;
+const topPad = 20;
+
+const hoveredCell = ref<HeatmapCell | null>(null);
+const scrollContainer = ref<HTMLDivElement | null>(null);
+const svgRef = ref<SVGSVGElement | null>(null);
+const scrollLeftPx = ref(0);
+const containerWidthPx = ref(0);
+
+function syncScrollMetrics(): void {
+    const el = scrollContainer.value;
+    if (!el) {
+        return;
+    }
+    scrollLeftPx.value = el.scrollLeft;
+    containerWidthPx.value = el.clientWidth;
+}
+
+function scrollToLatest(): void {
+    const el = scrollContainer.value;
+    if (el && el.scrollWidth > el.clientWidth) {
+        el.scrollLeft = el.scrollWidth;
+    }
+    syncScrollMetrics();
+}
+
+onMounted(() => {
+    void nextTick(scrollToLatest);
+});
+
+watch(
+    () => props.activity,
+    () => {
+        hoveredCell.value = null;
+        void nextTick(scrollToLatest);
+    },
+);
+
+function isoDayUtc(d: Date): string {
+    return d.toISOString().slice(0, 10);
+}
+
+function intensityLevel(requests: number, maxRequests: number): 0 | 1 | 2 | 3 | 4 {
+    if (requests <= 0) {
+        return 0;
+    }
+    if (maxRequests <= 4) {
+        return Math.min(4, Math.max(1, requests)) as 1 | 2 | 3 | 4;
+    }
+    const ratio = Math.sqrt(requests / maxRequests);
+    if (ratio <= 0.28) {
+        return 1;
+    }
+    if (ratio <= 0.54) {
+        return 2;
+    }
+    if (ratio <= 0.78) {
+        return 3;
+    }
+    return 4;
+}
+
+const calendarData = computed(() => {
+    const itemsMap = new Map<string, DailyActivityItem>();
+    for (const item of props.activity?.items ?? []) {
+        itemsMap.set(item.day, item);
+    }
+
+    const refNow = props.activity?.timestamp ? new Date(props.activity.timestamp) : new Date();
+    const todayUtc = new Date(
+        Date.UTC(refNow.getUTCFullYear(), refNow.getUTCMonth(), refNow.getUTCDate()),
+    );
+    const todayMs = todayUtc.getTime();
+    const totalDays = Math.min(365, Math.max(90, props.activity?.days ?? 365));
+
+    const rawStart = new Date(todayUtc);
+    rawStart.setUTCDate(rawStart.getUTCDate() - (totalDays - 1));
+    // Align first column to Sunday so every column is a clean Sun-Sat week.
+    const startUtc = new Date(rawStart);
+    startUtc.setUTCDate(startUtc.getUTCDate() - startUtc.getUTCDay());
+
+    const endUtc = new Date(todayUtc);
+    endUtc.setUTCDate(endUtc.getUTCDate() + (6 - endUtc.getUTCDay()));
+
+    const maxRequests = props.activity?.max_requests ?? 0;
+    const cells: HeatmapCell[] = [];
+    const cellLookup = new Map<string, HeatmapCell>();
+    const monthLabels: Array<{ col: number; label: string }> = [];
+
+    const cursor = new Date(startUtc);
+    let col = 0;
+    let lastMonth = -1;
+    let lastMonthCol = -4;
+
+    while (cursor.getTime() <= endUtc.getTime()) {
+        for (let row = 0; row < 7; row++) {
+            const d = new Date(cursor);
+            const dayStr = isoDayUtc(d);
+            const inFuture = d.getTime() > todayMs;
+            const month = d.getUTCMonth();
+
+            if (row === 0 && !inFuture && month !== lastMonth) {
+                if (col - lastMonthCol >= 3) {
+                    monthLabels.push({
+                        col,
+                        label: formatShortMonthUtc(dayStr),
+                    });
+                    lastMonthCol = col;
+                }
+                lastMonth = month;
+            }
+
+            const rec = itemsMap.get(dayStr);
+            const requests = rec?.requests ?? 0;
+            const cell: HeatmapCell = {
+                day: dayStr,
+                col,
+                row,
+                level: inFuture ? 0 : intensityLevel(requests, maxRequests),
+                requests,
+                cacheHits: rec?.cache_hits ?? 0,
+                errors: rec?.errors ?? 0,
+                audioMsSum: rec?.audio_ms_sum ?? 0,
+                activeVcSeconds: rec?.active_vc_seconds ?? 0,
+                activeGuilds: rec?.active_guilds ?? 0,
+                inFuture,
+            };
+            cells.push(cell);
+            if (!inFuture) {
+                cellLookup.set(`${col}:${row}`, cell);
+            }
+            cursor.setUTCDate(cursor.getUTCDate() + 1);
+        }
+        col++;
+    }
+
+    return {
+        weeks: col,
+        cells,
+        cellLookup,
+        monthLabels,
+    };
+});
+
+const svgWidth = computed(() => leftPad + calendarData.value.weeks * step);
+const svgHeight = topPad + 7 * step;
+
+function cellFill(level: 0 | 1 | 2 | 3 | 4): string {
+    return `var(--heat-${level})`;
+}
+
+function onSvgPointerMove(event: PointerEvent): void {
+    const svg = svgRef.value;
+    if (!svg) {
+        return;
+    }
+    const rect = svg.getBoundingClientRect();
+    if (rect.width <= 0 || rect.height <= 0) {
+        return;
+    }
+    const svgX = ((event.clientX - rect.left) / rect.width) * svgWidth.value;
+    const svgY = ((event.clientY - rect.top) / rect.height) * svgHeight;
+    const col = Math.floor((svgX - leftPad) / step);
+    const row = Math.floor((svgY - topPad) / step);
+    const localX = svgX - leftPad - col * step;
+    const localY = svgY - topPad - row * step;
+
+    if (
+        col < 0 ||
+        row < 0 ||
+        row >= 7 ||
+        localX < 0 ||
+        localX > cellSize ||
+        localY < 0 ||
+        localY > cellSize
+    ) {
+        hoveredCell.value = null;
+        return;
+    }
+    const match = calendarData.value.cellLookup.get(`${col}:${row}`) ?? null;
+    if (hoveredCell.value?.day !== match?.day) {
+        syncScrollMetrics();
+        hoveredCell.value = match;
+    }
+}
+
+const tooltipStyle = computed<CSSProperties>(() => {
+    const cell = hoveredCell.value;
+    if (!cell || svgWidth.value <= 0) {
+        return {};
+    }
+    const svg = svgRef.value;
+    const renderedSvgWidth = svg?.getBoundingClientRect().width ?? 0;
+    const visibleWidth = containerWidthPx.value || renderedSvgWidth;
+    if (renderedSvgWidth > 0 && visibleWidth > 0) {
+        const cellCenterPx =
+            ((leftPad + cell.col * step + cellSize / 2) / svgWidth.value) * renderedSvgWidth -
+            scrollLeftPx.value;
+        const xPct = Math.max(0, Math.min(100, (cellCenterPx / visibleWidth) * 100));
+        if (xPct > 60) {
+            const rightPct = Math.min(82, Math.max(1, 100 - xPct + 1.5));
+            return { right: `${rightPct.toFixed(1)}%` };
+        }
+        const leftPct = Math.min(70, Math.max(1, xPct + 1.5));
+        return { left: `${leftPct.toFixed(1)}%` };
+    }
+    const fallbackPct = ((leftPad + cell.col * step + cellSize / 2) / svgWidth.value) * 100;
+    return fallbackPct > 60
+        ? { right: `${Math.min(82, Math.max(1, 100 - fallbackPct + 1.5)).toFixed(1)}%` }
+        : { left: `${Math.min(70, Math.max(1, fallbackPct + 1.5)).toFixed(1)}%` };
+});
+
+const summaryLabel = computed(() => {
+    if (!props.activity) {
+        return "";
+    }
+    const reqs = formatNumber(props.activity.total_requests);
+    const active = formatNumber(props.activity.active_days);
+    return `${reqs} requests · ${active} active days`;
+});
+
+const hoveredCellDetail = computed(() => {
+    const cell = hoveredCell.value;
+    if (!cell) {
+        return "";
+    }
+    const parts: string[] = [];
+    if (cell.activeGuilds > 0) {
+        parts.push(`${cell.activeGuilds} ${cell.activeGuilds === 1 ? "guild" : "guilds"}`);
+    }
+    if (cell.audioMsSum > 0) {
+        parts.push(`${formatAudioMs(cell.audioMsSum)} audio`);
+    } else if (cell.activeVcSeconds > 0) {
+        parts.push(`${formatDurationSeconds(cell.activeVcSeconds)} VC`);
+    }
+    if (cell.requests > 0) {
+        parts.push(`${formatPercent(cell.cacheHits / cell.requests, 0)} cache`);
+    }
+    return parts.join(" · ");
+});
+
+const weekdayLabels: Array<{ row: number; label: string }> = [
+    { row: 1, label: "Mon" },
+    { row: 3, label: "Wed" },
+    { row: 5, label: "Fri" },
+];
+
+const legendLevels: Array<0 | 1 | 2 | 3 | 4> = [0, 1, 2, 3, 4];
+</script>
+
+<template>
+    <section
+        class="rounded-xl border border-neutral-200 bg-white p-5 dark:border-neutral-800 dark:bg-neutral-950"
+    >
+        <div class="mb-4 flex flex-wrap items-baseline justify-between gap-2">
+            <h2 class="text-[14px] font-semibold text-neutral-950 dark:text-white">
+                Daily activity
+            </h2>
+            <span
+                v-if="summaryLabel"
+                class="text-[13px] tabular-nums text-neutral-500 dark:text-neutral-400"
+            >
+                {{ summaryLabel }}
+            </span>
+        </div>
+
+        <div v-if="loading && !activity" aria-hidden="true">
+            <USkeleton
+                class="w-full rounded-lg"
+                style="aspect-ratio: 880 / 132; min-height: 112px"
+            />
+            <div
+                class="mt-2.5 flex items-center justify-between text-[13px] text-neutral-500 dark:text-neutral-400"
+            >
+                <span>Past 52 weeks (UTC)</span>
+                <span class="opacity-0">Less More</span>
+            </div>
+        </div>
+
+        <div v-else class="relative" @pointerleave="hoveredCell = null">
+            <div
+                ref="scrollContainer"
+                class="overflow-x-auto pb-1"
+                @scroll.passive="syncScrollMetrics"
+            >
+                <svg
+                    ref="svgRef"
+                    :viewBox="`0 0 ${svgWidth} ${svgHeight}`"
+                    class="block h-auto w-full min-w-[700px] select-none"
+                    role="img"
+                    aria-label="Daily usage contribution heatmap"
+                    @pointermove="onSvgPointerMove"
+                >
+                    <g v-memo="[calendarData]">
+                        <text
+                            v-for="m in calendarData.monthLabels"
+                            :key="`m-${m.col}-${m.label}`"
+                            :x="leftPad + m.col * step"
+                            :y="12"
+                            class="fill-neutral-500 text-[11px] dark:fill-neutral-400"
+                        >
+                            {{ m.label }}
+                        </text>
+
+                        <text
+                            v-for="wd in weekdayLabels"
+                            :key="wd.label"
+                            x="0"
+                            :y="topPad + wd.row * step + 10"
+                            class="fill-neutral-500 text-[11px] dark:fill-neutral-400"
+                        >
+                            {{ wd.label }}
+                        </text>
+
+                        <template v-for="cell in calendarData.cells" :key="cell.day">
+                            <rect
+                                v-if="!cell.inFuture"
+                                :x="leftPad + cell.col * step"
+                                :y="topPad + cell.row * step"
+                                :width="cellSize"
+                                :height="cellSize"
+                                rx="2.5"
+                                ry="2.5"
+                                :fill="cellFill(cell.level)"
+                                :stroke="cell.level === 0 ? 'var(--heat-0-stroke)' : 'none'"
+                                stroke-width="1"
+                                class="cursor-default"
+                            />
+                        </template>
+                    </g>
+
+                    <rect
+                        v-if="hoveredCell"
+                        :x="leftPad + hoveredCell.col * step"
+                        :y="topPad + hoveredCell.row * step"
+                        :width="cellSize"
+                        :height="cellSize"
+                        rx="2.5"
+                        ry="2.5"
+                        fill="none"
+                        stroke="var(--ui-text)"
+                        stroke-width="1.25"
+                        class="pointer-events-none"
+                    />
+                </svg>
+            </div>
+
+            <div
+                v-if="hoveredCell"
+                :style="tooltipStyle"
+                class="pointer-events-none absolute bottom-[calc(100%+8px)] z-20 min-w-[172px] rounded-lg border border-neutral-200 bg-white/95 px-3 py-2 text-[13px] shadow-sm backdrop-blur-sm dark:border-neutral-800 dark:bg-neutral-950/95"
+            >
+                <p class="font-medium tabular-nums text-neutral-950 dark:text-white">
+                    {{ formatCalendarDayUtc(hoveredCell.day) }}
+                </p>
+                <p class="mt-0.5 tabular-nums text-neutral-700 dark:text-neutral-200">
+                    {{
+                        hoveredCell.requests > 0
+                            ? `${formatNumber(hoveredCell.requests)} ${hoveredCell.requests === 1 ? "request" : "requests"}`
+                            : "No requests"
+                    }}
+                </p>
+                <p
+                    v-if="hoveredCellDetail"
+                    class="mt-0.5 tabular-nums text-neutral-500 dark:text-neutral-400"
+                >
+                    {{ hoveredCellDetail }}
+                </p>
+            </div>
+
+            <div
+                class="mt-2.5 flex flex-wrap items-center justify-between gap-2 text-[13px] text-neutral-500 dark:text-neutral-400"
+            >
+                <span>Past 52 weeks (UTC)</span>
+
+                <div class="inline-flex items-center gap-1.5">
+                    <span>Less</span>
+                    <svg width="74" height="12" viewBox="0 0 74 12" aria-hidden="true">
+                        <rect
+                            v-for="(lvl, idx) in legendLevels"
+                            :key="lvl"
+                            :x="idx * 15 + 1"
+                            y="1"
+                            width="10"
+                            height="10"
+                            rx="2"
+                            ry="2"
+                            :fill="cellFill(lvl)"
+                            :stroke="lvl === 0 ? 'var(--heat-0-stroke)' : 'none'"
+                            stroke-width="1"
+                        />
+                    </svg>
+                    <span>More</span>
+                </div>
+            </div>
+        </div>
+    </section>
+</template>
