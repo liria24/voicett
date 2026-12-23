@@ -11,16 +11,10 @@ interface CachedOwners {
 }
 
 let cachedOwners: CachedOwners | null = null;
-let inFlightOwners: Promise<{
-    ids: ReadonlySet<string>;
-    source: "voicett" | "cache" | "fallback";
-}> | null = null;
-
-const hmacKeyCache = new Map<string, Promise<CryptoKey>>();
+const hmacKeyCache = new Map<string, CryptoKey>();
 
 export function resetOwnerCacheForTest(): void {
     cachedOwners = null;
-    inFlightOwners = null;
     hmacKeyCache.clear();
 }
 
@@ -43,20 +37,20 @@ function constantTimeEqual(a: string, b: string): boolean {
     return diff === 0;
 }
 
-function getHmacKey(secret: string): Promise<CryptoKey> {
+async function getHmacKey(secret: string): Promise<CryptoKey> {
     const existing = hmacKeyCache.get(secret);
     if (existing) {
         return existing;
     }
-    const promise = crypto.subtle.importKey(
+    const key = await crypto.subtle.importKey(
         "raw",
         new TextEncoder().encode(secret),
         { name: "HMAC", hash: "SHA-256" },
         false,
         ["sign"],
     );
-    hmacKeyCache.set(secret, promise);
-    return promise;
+    hmacKeyCache.set(secret, key);
+    return key;
 }
 
 async function signPayload(secret: string, payload: string): Promise<string> {
@@ -117,8 +111,8 @@ export async function verifyOwnerCookieValue(
 /**
  * Resolves the authoritative set of Discord Bot owner snowflake IDs:
  * 1. Dynamically queries voicett's OIDC-protected GET /v1/admin/owners (Discord Application Owner +
- *    accepted Team Owners/Admins from internal/authz) with a 60s in-memory cache and in-flight
- *    request coalescing.
+ *    accepted Team Owners/Admins from internal/authz) with a 60s resolved-value cache.
+ *    (Never shares in-flight fetch Promises across requests to respect Cloudflare Workers I/O isolation.)
  * 2. Falls back to the last cached set and optional OWNER_USER_IDS env var ONLY when voicett is
  *    unreachable, allowing owners to inspect outage/Railway status even while the bot is down.
  */
@@ -141,53 +135,33 @@ export async function resolveBotOwnerIds(
         return { ids: cachedOwners.ids, source: "cache" };
     }
 
-    if (!options?.forceRefresh && !options?.fetchImpl && inFlightOwners) {
-        return inFlightOwners;
-    }
-
-    const work = (async (): Promise<{
-        ids: ReadonlySet<string>;
-        source: "voicett" | "cache" | "fallback";
-    }> => {
-        try {
-            const remote = await fetchVoicettOwners(env, options?.fetchImpl);
-            const merged = new Set<string>();
-            for (const id of remote.owner_ids) {
-                const trimmed = id.trim();
-                if (trimmed.length > 0) {
-                    merged.add(trimmed);
-                }
+    try {
+        const remote = await fetchVoicettOwners(env, options?.fetchImpl);
+        const merged = new Set<string>();
+        for (const id of remote.owner_ids) {
+            const trimmed = id.trim();
+            if (trimmed.length > 0) {
+                merged.add(trimmed);
             }
-            for (const id of fallbackIds) {
+        }
+        for (const id of fallbackIds) {
+            merged.add(id);
+        }
+        cachedOwners = {
+            ids: merged,
+            fetchedAt: nowMs,
+            synced: remote.synced,
+        };
+        return { ids: merged, source: "voicett" };
+    } catch {
+        const merged = new Set<string>(fallbackIds);
+        if (cachedOwners !== null) {
+            for (const id of cachedOwners.ids) {
                 merged.add(id);
             }
-            cachedOwners = {
-                ids: merged,
-                fetchedAt: nowMs,
-                synced: remote.synced,
-            };
-            return { ids: merged, source: "voicett" };
-        } catch {
-            const merged = new Set<string>(fallbackIds);
-            if (cachedOwners !== null) {
-                for (const id of cachedOwners.ids) {
-                    merged.add(id);
-                }
-            }
-            return { ids: merged, source: "fallback" };
         }
-    })();
-
-    if (!options?.fetchImpl) {
-        inFlightOwners = work;
-        void work.finally(() => {
-            if (inFlightOwners === work) {
-                inFlightOwners = null;
-            }
-        });
+        return { ids: merged, source: "fallback" };
     }
-
-    return work;
 }
 
 export async function isBotOwner(

@@ -52,15 +52,11 @@ interface ReadCacheEntry {
 }
 
 const oidcTokenCache = new Map<string, CachedTokenEntry>();
-const inFlightOidcToken = new Map<string, Promise<string>>();
 const readCache = new Map<string, ReadCacheEntry>();
-const inFlightReads = new Map<string, Promise<unknown>>();
 
 export function resetVoicettCacheForTest(): void {
     oidcTokenCache.clear();
-    inFlightOidcToken.clear();
     readCache.clear();
-    inFlightReads.clear();
 }
 
 function normalizeBaseUrl(raw: string): string {
@@ -109,7 +105,7 @@ function invalidateCachedOidcToken(env: EnvRecord): void {
 
 /**
  * Acquires a short-lived Cloudflare Workers OIDC JWT from the VOICETT_OIDC binding.
- * Reuses cached JWTs until 60s before `exp` and coalesces concurrent mints.
+ * Reuses resolved JWT strings until 60s before `exp` (no cross-request Promise sharing).
  * Never falls back to static tokens in production.
  */
 export async function acquireVoicettAuthToken(
@@ -125,44 +121,29 @@ export async function acquireVoicettAuthToken(
             if (cached && cached.expiresAtMs > nowMs) {
                 return cached.token;
             }
-            const pending = inFlightOidcToken.get(key);
-            if (pending) {
-                return pending;
-            }
         }
 
         const audience = readEnvString(env, "OIDC_AUDIENCE");
-        const mintPromise = (async () => {
-            const raw = audience
-                ? await binding.getToken({ aud: audience })
-                : await binding.getToken();
-            const token = typeof raw === "string" ? raw : raw.token;
-            if (!token || token.trim().length === 0) {
-                throw new VoicettApiError(
-                    503,
-                    "oidc_empty_token",
-                    "OIDC token binding returned empty token",
-                );
-            }
-            const trimmed = token.trim();
-            const expMs = parseJwtExpiryMs(trimmed);
-            if (expMs !== null && expMs - OIDC_EXPIRY_BUFFER_MS > nowMs) {
-                oidcTokenCache.set(key, {
-                    token: trimmed,
-                    expiresAtMs: expMs - OIDC_EXPIRY_BUFFER_MS,
-                });
-            }
-            return trimmed;
-        })();
-
-        inFlightOidcToken.set(key, mintPromise);
-        try {
-            return await mintPromise;
-        } finally {
-            if (inFlightOidcToken.get(key) === mintPromise) {
-                inFlightOidcToken.delete(key);
-            }
+        const raw = audience
+            ? await binding.getToken({ aud: audience })
+            : await binding.getToken();
+        const token = typeof raw === "string" ? raw : raw.token;
+        if (!token || token.trim().length === 0) {
+            throw new VoicettApiError(
+                503,
+                "oidc_empty_token",
+                "OIDC token binding returned empty token",
+            );
         }
+        const trimmed = token.trim();
+        const expMs = parseJwtExpiryMs(trimmed);
+        if (expMs !== null && expMs - OIDC_EXPIRY_BUFFER_MS > nowMs) {
+            oidcTokenCache.set(key, {
+                token: trimmed,
+                expiresAtMs: expMs - OIDC_EXPIRY_BUFFER_MS,
+            });
+        }
+        return trimmed;
     }
 
     if (!isProductionEnv(env)) {
@@ -304,30 +285,16 @@ async function cachedRead<T>(
         if (hit && hit.expiresAtMs > nowMs) {
             return hit.value as T;
         }
-        const pending = inFlightReads.get(fullKey);
-        if (pending) {
-            return pending as Promise<T>;
-        }
     }
 
-    const work = fetcher().then((val) => {
-        if (shouldCache(val)) {
-            readCache.set(fullKey, {
-                value: val,
-                expiresAtMs: Date.now() + VOICETT_READ_CACHE_TTL_MS,
-            });
-        }
-        return val;
-    });
-
-    inFlightReads.set(fullKey, work);
-    try {
-        return await work;
-    } finally {
-        if (inFlightReads.get(fullKey) === work) {
-            inFlightReads.delete(fullKey);
-        }
+    const val = await fetcher();
+    if (shouldCache(val)) {
+        readCache.set(fullKey, {
+            value: val,
+            expiresAtMs: Date.now() + VOICETT_READ_CACHE_TTL_MS,
+        });
     }
+    return val;
 }
 
 function invalidateReadPrefix(env: EnvRecord, prefix: string): void {

@@ -186,13 +186,16 @@ describe("Public uptime backed by D1 monitor", () => {
             );
         };
 
-        // Empty DB -> probes /health once (coalesced across concurrent callers)
-        const results = await Promise.all([
-            fetchPublicUptime(env, "30d", { nowMs: baseMs, fetchImpl: mockFetch }),
-            fetchPublicUptime(env, "30d", { nowMs: baseMs, fetchImpl: mockFetch }),
-        ]);
+        // Empty DB -> probes /health once and serves subsequent hits from resolved-value cache
+        const first = await fetchPublicUptime(env, "30d", { nowMs: baseMs, fetchImpl: mockFetch });
+        const second = await fetchPublicUptime(env, "30d", {
+            nowMs: baseMs + 5_000,
+            fetchImpl: mockFetch,
+        });
         expect(healthCalls).toBe(1);
-        expect(results.every((r) => r.status === "degraded" && r.stale === false)).toBe(true);
+        expect(first.status).toBe("degraded");
+        expect(first.stale).toBe(false);
+        expect(second.checked_at).toBe(first.checked_at);
 
         // Seed an old monitor row (>5m old) -> triggers fallback and marks stale: true
         resetPublicUptimeCacheForTest();
