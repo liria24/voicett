@@ -236,4 +236,72 @@ describe("voicett OIDC client", () => {
         expect(fb.counts.open).toBe(1);
         expect(upd.item.status).toBe("resolved");
     });
+
+    test("revalidates with If-None-Match on refresh and reuses cached JSON on 304 Not Modified", async () => {
+        const seenIfNoneMatch: Array<string | null> = [];
+        const mockFetch: FetchLike = async (_input, init) => {
+            const inm = new Headers(init?.headers).get("if-none-match");
+            seenIfNoneMatch.push(inm);
+            if (inm === 'W/"ts-v1"') {
+                return new Response(null, {
+                    status: 304,
+                    headers: { ETag: 'W/"ts-v1"' },
+                });
+            }
+            return new Response(
+                JSON.stringify({
+                    timestamp: "2026-12-23T00:00:00Z",
+                    range: "7d",
+                    buckets: [],
+                }),
+                { status: 200, headers: { ETag: 'W/"ts-v1"' } },
+            );
+        };
+
+        const env: EnvRecord = {
+            VOICETT_API_BASE_URL: "https://api.voicett.liria.me",
+            VOICETT_OIDC: {
+                getToken: async () => "shared-jwt",
+            },
+        };
+
+        const first = await fetchVoicettTimeSeries(env, "7d", { fetchImpl: mockFetch, token: "shared-jwt" });
+        const refreshed = await fetchVoicettTimeSeries(env, "7d", {
+            fetchImpl: mockFetch,
+            token: "shared-jwt",
+            refresh: true,
+        });
+
+        expect(first.range).toBe("7d");
+        expect(refreshed).toEqual(first);
+        expect(seenIfNoneMatch).toEqual([null, 'W/"ts-v1"']);
+    });
+
+    test("negative-caches failed overview envelope briefly and bypasses negative cache on refresh", async () => {
+        let calls = 0;
+        const mockFetch: FetchLike = async () => {
+            calls++;
+            throw new Error("upstream unreachable");
+        };
+
+        const env: EnvRecord = {
+            VOICETT_API_BASE_URL: "https://api.voicett.liria.me",
+            VOICETT_OIDC: {
+                getToken: async () => "shared-jwt",
+            },
+        };
+
+        const first = await fetchVoicettOverviewEnvelope(env, { fetchImpl: mockFetch, token: "shared-jwt" });
+        const second = await fetchVoicettOverviewEnvelope(env, { fetchImpl: mockFetch, token: "shared-jwt" });
+        const forced = await fetchVoicettOverviewEnvelope(env, {
+            fetchImpl: mockFetch,
+            token: "shared-jwt",
+            refresh: true,
+        });
+
+        expect(first.online).toBe(false);
+        expect(second.online).toBe(false);
+        expect(forced.online).toBe(false);
+        expect(calls).toBe(2);
+    });
 });

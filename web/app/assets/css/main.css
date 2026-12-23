@@ -1,8 +1,8 @@
 @import "tailwindcss";
 @import "@nuxt/ui";
+@custom-variant dark (@media (prefers-color-scheme: dark));
 
-:root,
-.light {
+:root {
     color-scheme: light;
     --ui-header-height: 3.5rem;
     --ui-bg: #fafafa;
@@ -36,7 +36,7 @@
 }
 
 @media (prefers-color-scheme: dark) {
-    :root:not(.light) {
+    :root {
         color-scheme: dark;
         --ui-bg: #000000;
         --ui-bg-muted: #0a0a0a;
@@ -48,6 +48,11 @@
         --ui-border-accented: #404040;
         --ui-border-inverted: #ffffff;
         --ui-primary: #ffffff;
+        --ui-secondary: var(--ui-color-secondary-400);
+        --ui-info: var(--ui-color-info-400);
+        --ui-success: var(--ui-color-success-400);
+        --ui-warning: var(--ui-color-warning-400);
+        --ui-error: var(--ui-color-error-400);
         --ui-text: #fafafa;
         --ui-text-highlighted: #ffffff;
         --ui-text-toned: #d4d4d4;
@@ -69,38 +74,6 @@
     }
 }
 
-.dark {
-    color-scheme: dark;
-    --ui-bg: #000000;
-    --ui-bg-muted: #0a0a0a;
-    --ui-bg-elevated: #171717;
-    --ui-bg-accented: #262626;
-    --ui-bg-inverted: #ffffff;
-    --ui-border: #262626;
-    --ui-border-muted: #171717;
-    --ui-border-accented: #404040;
-    --ui-border-inverted: #ffffff;
-    --ui-primary: #ffffff;
-    --ui-text: #fafafa;
-    --ui-text-highlighted: #ffffff;
-    --ui-text-toned: #d4d4d4;
-    --ui-text-muted: #a3a3a3;
-    --ui-text-dimmed: #737373;
-    --ui-text-inverted: #0a0a0a;
-    --chart-1: #fafafa;
-    --chart-2: #a3a3a3;
-    --chart-3: #525252;
-    --chart-hit: #34d399;
-    --chart-err: #fb7185;
-    --chart-ring: #0a0a0a;
-    --heat-0: #141414;
-    --heat-0-stroke: #262626;
-    --heat-1: #3f3f46;
-    --heat-2: #71717a;
-    --heat-3: #a1a1aa;
-    --heat-4: #fafafa;
-}
-
 body {
     font-family:
         "Inter",
@@ -111,7 +84,6 @@ body {
     background-color: var(--ui-bg);
     color: var(--ui-text);
     -webkit-font-smoothing: antialiased;
-    text-rendering: optimizeLegibility;
 }
 
 @media (prefers-reduced-motion: reduce) {

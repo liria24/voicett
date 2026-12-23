@@ -1,13 +1,18 @@
 package server
 
 import (
+	"compress/gzip"
 	"context"
 	"encoding/json"
 	"errors"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/liria24/voicett/internal/oidc"
 )
@@ -246,5 +251,136 @@ func TestAdminEndpointsStrictlyRequireOIDC(t *testing.T) {
 	srv.Handler().ServeHTTP(recPatchNoAuth, reqPatchNoAuth)
 	if recPatchNoAuth.Code != http.StatusUnauthorized {
 		t.Fatalf("PATCH static bearer: expected 401, got %d", recPatchNoAuth.Code)
+	}
+}
+
+func TestAdminGzipETagSingleflightAndFeedbackInvalidation(t *testing.T) {
+	srv := NewServer(Config{
+		OIDCVerifier: stubVerifier{validToken: "oidc-jwt"},
+	}, nil, nil)
+
+	var overviewCalls atomic.Int32
+	srv.SetAdminOverviewProvider(func(_ context.Context) (any, error) {
+		overviewCalls.Add(1)
+		time.Sleep(15 * time.Millisecond)
+		// Exceed minGzipBytes (512B) to exercise gzip compression path.
+		return map[string]any{
+			"status":  "ok",
+			"padding": strings.Repeat("voicett-overview-", 64),
+		}, nil
+	})
+
+	var feedbackCalls atomic.Int32
+	srv.SetAdminFeedbackListProvider(func(_ context.Context, status string, limit int) (any, error) {
+		n := feedbackCalls.Add(1)
+		return map[string]any{
+			"status": status,
+			"limit":  limit,
+			"rev":    n,
+		}, nil
+	})
+	srv.SetAdminFeedbackUpdateProvider(func(_ context.Context, id int64, status string) (any, error) {
+		return map[string]any{"id": id, "status": status}, nil
+	})
+
+	// 1. Concurrent GET /v1/admin/overview requests coalesce via singleflight + snapshot cache.
+	const workers = 6
+	var wg sync.WaitGroup
+	etags := make([]string, workers)
+	for i := range workers {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			req := httptest.NewRequest(http.MethodGet, "/v1/admin/overview", nil)
+			req.Header.Set("Authorization", "Bearer oidc-jwt")
+			req.Header.Set("Accept-Encoding", "gzip")
+			rec := httptest.NewRecorder()
+			srv.Handler().ServeHTTP(rec, req)
+			if rec.Code != http.StatusOK {
+				t.Errorf("worker %d: expected 200, got %d", idx, rec.Code)
+				return
+			}
+			if rec.Header().Get("Content-Encoding") != "gzip" {
+				t.Errorf("worker %d: expected Content-Encoding=gzip, got %q", idx, rec.Header().Get("Content-Encoding"))
+			}
+			if !strings.Contains(rec.Header().Get("Vary"), "Accept-Encoding") {
+				t.Errorf("worker %d: expected Vary to contain Accept-Encoding, got %q", idx, rec.Header().Get("Vary"))
+			}
+			gr, err := gzip.NewReader(rec.Body)
+			if err != nil {
+				t.Errorf("worker %d: gzip reader: %v", idx, err)
+				return
+			}
+			raw, err := io.ReadAll(gr)
+			_ = gr.Close()
+			if err != nil {
+				t.Errorf("worker %d: gunzip: %v", idx, err)
+				return
+			}
+			var decoded map[string]any
+			if err := json.Unmarshal(raw, &decoded); err != nil || decoded["status"] != "ok" {
+				t.Errorf("worker %d: unexpected decoded payload: %v %s", idx, err, string(raw))
+			}
+			etags[idx] = rec.Header().Get("ETag")
+		}(i)
+	}
+	wg.Wait()
+
+	if overviewCalls.Load() != 1 {
+		t.Fatalf("expected singleflight + cache to invoke provider once, got %d", overviewCalls.Load())
+	}
+	etag := etags[0]
+	if etag == "" || !strings.HasPrefix(etag, `W/"`) {
+		t.Fatalf("expected weak ETag, got %q", etag)
+	}
+
+	// 2. Conditional GET with matching If-None-Match returns 304 Not Modified with empty body.
+	req304 := httptest.NewRequest(http.MethodGet, "/v1/admin/overview", nil)
+	req304.Header.Set("Authorization", "Bearer oidc-jwt")
+	req304.Header.Set("If-None-Match", etag)
+	rec304 := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(rec304, req304)
+	if rec304.Code != http.StatusNotModified {
+		t.Fatalf("expected 304 Not Modified, got %d", rec304.Code)
+	}
+	if rec304.Body.Len() != 0 {
+		t.Fatalf("expected empty body on 304, got %d bytes", rec304.Body.Len())
+	}
+
+	// 3. PATCH /v1/admin/feedback/{id} invalidates cached GET /v1/admin/feedback responses.
+	getFeedback := func() int {
+		req := httptest.NewRequest(http.MethodGet, "/v1/admin/feedback?status=open&limit=25", nil)
+		req.Header.Set("Authorization", "Bearer oidc-jwt")
+		rec := httptest.NewRecorder()
+		srv.Handler().ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("GET feedback: expected 200, got %d", rec.Code)
+		}
+		var out struct {
+			Rev int `json:"rev"`
+		}
+		if err := json.Unmarshal(rec.Body.Bytes(), &out); err != nil {
+			t.Fatalf("unmarshal feedback: %v", err)
+		}
+		return out.Rev
+	}
+
+	if rev1 := getFeedback(); rev1 != 1 {
+		t.Fatalf("expected rev=1 on initial feedback GET, got %d", rev1)
+	}
+	if revCached := getFeedback(); revCached != 1 {
+		t.Fatalf("expected cached rev=1 on repeat feedback GET, got %d", revCached)
+	}
+
+	reqPatch := httptest.NewRequest(http.MethodPatch, "/v1/admin/feedback/9", strings.NewReader(`{"status":"resolved"}`))
+	reqPatch.Header.Set("Authorization", "Bearer oidc-jwt")
+	recPatch := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(recPatch, reqPatch)
+	if recPatch.Code != http.StatusOK {
+		t.Fatalf("PATCH feedback: expected 200, got %d", recPatch.Code)
+	}
+
+	if revAfterPatch := getFeedback(); revAfterPatch != 2 {
+		t.Fatalf("expected rev=2 after PATCH cache invalidation, got %d", revAfterPatch)
 	}
 }

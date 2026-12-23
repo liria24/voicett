@@ -20,12 +20,15 @@ import {
 import type { FetchLike } from "./voicett-client";
 
 export const PACKAGE_AUDIT_CACHE_TTL_MS = 6 * 60 * 60 * 1000; // 6 hours
+export const PACKAGE_AUDIT_DEGRADED_CACHE_TTL_MS = 5 * 60 * 1000; // 5 minutes for partial failures
 export const MAX_REGISTRY_LOOKUPS = 34;
 const MAX_OSV_DETAIL_FETCHES = 8;
-const REGISTRY_CONCURRENCY = 6;
+const OSV_DETAIL_CACHE_TTL_MS = 24 * 60 * 60 * 1000; // 24 hours
+const REGISTRY_CONCURRENCY = 10;
 const REGISTRY_TIMEOUT_MS = 4_000;
 const OSV_TIMEOUT_MS = 6_000;
 const DEFAULT_EDGE_CACHE_ORIGIN = "https://voicett.liria.me";
+const MAX_OSV_DETAIL_CACHE_ENTRIES = 128;
 
 const MANIFEST_SPECS = [
     { path: "go.mod", kind: "gomod" },
@@ -55,6 +58,7 @@ interface MemoryCacheEntry<T> {
 }
 
 const packageAuditMemoryCache = new Map<string, MemoryCacheEntry<SourceControlPackagesSnapshot>>();
+const osvDetailMemoryCache = new Map<string, MemoryCacheEntry<Record<string, unknown>>>();
 
 interface WorkerCacheStorage {
     default?: Cache;
@@ -68,16 +72,15 @@ function getEdgeCache(): Cache | null {
     return storage.default ?? null;
 }
 
-function edgeCacheRequest(cacheKey: string, origin: string): Request {
+function edgeCacheRequest(namespace: string, cacheKey: string): Request {
     return new Request(
-        `${origin}/__internal-cache/source-control-v1/packages/${encodeURIComponent(cacheKey)}`,
+        `${DEFAULT_EDGE_CACHE_ORIGIN}/__internal-cache/source-control-v2/${namespace}/${encodeURIComponent(cacheKey)}`,
     );
 }
 
 async function readPackageCache(
     cacheKey: string,
     edgeCache: Cache | null,
-    cacheOrigin: string,
     nowMs: number,
 ): Promise<SourceControlPackagesSnapshot | null> {
     const hit = packageAuditMemoryCache.get(cacheKey);
@@ -86,13 +89,14 @@ async function readPackageCache(
     }
     if (edgeCache) {
         try {
-            const cachedRes = await edgeCache.match(edgeCacheRequest(cacheKey, cacheOrigin));
+            const cachedRes = await edgeCache.match(edgeCacheRequest("packages", cacheKey));
             if (cachedRes) {
                 const parsed = (await cachedRes.json()) as SourceControlPackagesSnapshot;
+                const ttlMs = isDegradedPackageSnapshot(parsed)
+                    ? PACKAGE_AUDIT_DEGRADED_CACHE_TTL_MS
+                    : PACKAGE_AUDIT_CACHE_TTL_MS;
                 const parsedTs = Date.parse(parsed.fetched_at);
-                const expiresAt = Number.isFinite(parsedTs)
-                    ? parsedTs + PACKAGE_AUDIT_CACHE_TTL_MS
-                    : nowMs + PACKAGE_AUDIT_CACHE_TTL_MS;
+                const expiresAt = Number.isFinite(parsedTs) ? parsedTs + ttlMs : nowMs + ttlMs;
                 if (expiresAt > nowMs) {
                     packageAuditMemoryCache.set(cacheKey, { value: parsed, expiresAt });
                     return parsed;
@@ -105,21 +109,105 @@ async function readPackageCache(
     return null;
 }
 
+function isDegradedPackageSnapshot(snapshot: SourceControlPackagesSnapshot): boolean {
+    if (snapshot.error || snapshot.osv_status.status === "error") {
+        return true;
+    }
+    if (snapshot.dependencies.length === 0) {
+        return false;
+    }
+    let lookupErrors = 0;
+    for (const dep of snapshot.dependencies) {
+        if (dep.error && dep.error !== "Skipped to stay within subrequest budget") {
+            lookupErrors++;
+        }
+    }
+    return lookupErrors / snapshot.dependencies.length > 0.2;
+}
+
 function writePackageCache(
     cacheKey: string,
     edgeCache: Cache | null,
-    cacheOrigin: string,
     value: SourceControlPackagesSnapshot,
     nowMs: number,
     waitUntilFn?: (promise: Promise<unknown>) => void,
 ): void {
-    const expiresAt = nowMs + PACKAGE_AUDIT_CACHE_TTL_MS;
+    const ttlMs = isDegradedPackageSnapshot(value)
+        ? PACKAGE_AUDIT_DEGRADED_CACHE_TTL_MS
+        : PACKAGE_AUDIT_CACHE_TTL_MS;
+    const expiresAt = nowMs + ttlMs;
     packageAuditMemoryCache.set(cacheKey, { value, expiresAt });
     if (edgeCache) {
-        const maxAgeSeconds = Math.max(1, Math.floor(PACKAGE_AUDIT_CACHE_TTL_MS / 1000));
+        const maxAgeSeconds = Math.max(1, Math.floor(ttlMs / 1000));
         const putWork = edgeCache
             .put(
-                edgeCacheRequest(cacheKey, cacheOrigin),
+                edgeCacheRequest("packages", cacheKey),
+                new Response(JSON.stringify(value), {
+                    headers: {
+                        "Content-Type": "application/json",
+                        "Cache-Control": `public, max-age=${maxAgeSeconds}`,
+                    },
+                }),
+            )
+            .catch(() => undefined);
+        if (waitUntilFn) {
+            waitUntilFn(putWork);
+        } else {
+            void putWork;
+        }
+    }
+}
+
+async function readOsvDetailCache(
+    vulnId: string,
+    edgeCache: Cache | null,
+    nowMs: number,
+): Promise<Record<string, unknown> | null> {
+    const mem = osvDetailMemoryCache.get(vulnId);
+    if (mem && mem.expiresAt > nowMs) {
+        return mem.value;
+    }
+    if (edgeCache) {
+        try {
+            const cachedRes = await edgeCache.match(edgeCacheRequest("osv-vuln", vulnId));
+            if (cachedRes) {
+                const parsed: unknown = await cachedRes.json();
+                if (isRecord(parsed)) {
+                    osvDetailMemoryCache.set(vulnId, {
+                        value: parsed,
+                        expiresAt: nowMs + OSV_DETAIL_CACHE_TTL_MS,
+                    });
+                    return parsed;
+                }
+            }
+        } catch {
+            // Fall through to live OSV detail lookup.
+        }
+    }
+    return null;
+}
+
+function writeOsvDetailCache(
+    vulnId: string,
+    edgeCache: Cache | null,
+    value: Record<string, unknown>,
+    nowMs: number,
+    waitUntilFn?: (promise: Promise<unknown>) => void,
+): void {
+    osvDetailMemoryCache.delete(vulnId);
+    osvDetailMemoryCache.set(vulnId, { value, expiresAt: nowMs + OSV_DETAIL_CACHE_TTL_MS });
+    while (osvDetailMemoryCache.size > MAX_OSV_DETAIL_CACHE_ENTRIES) {
+        const oldest = osvDetailMemoryCache.keys().next().value;
+        if (oldest === undefined) {
+            break;
+        }
+        osvDetailMemoryCache.delete(oldest);
+    }
+    if (edgeCache) {
+        const maxAgeSeconds = Math.floor(OSV_DETAIL_CACHE_TTL_MS / 1000);
+        const putWork = edgeCache
+            .put(
+                edgeCacheRequest("osv-vuln", vulnId),
                 new Response(JSON.stringify(value), {
                     headers: {
                         "Content-Type": "application/json",
@@ -138,6 +226,7 @@ function writePackageCache(
 
 export function resetPackageAuditCacheForTest(): void {
     packageAuditMemoryCache.clear();
+    osvDetailMemoryCache.clear();
 }
 
 export function escapeGoModulePath(modulePath: string): string {
@@ -552,6 +641,11 @@ function extractOsvFixedVersion(
 export async function queryOsvVulnerabilities(
     deps: readonly ParsedManifestDependency[],
     fetchImpl: FetchLike,
+    options?: {
+        edgeCache?: Cache | null;
+        nowMs?: number;
+        waitUntil?: (promise: Promise<unknown>) => void;
+    },
 ): Promise<{ alerts: SourceControlSecurityAlert[]; status: SecurityScannerStatus }> {
     // Deduplicate (ecosystem, name, version) before sending batch query.
     const uniqueTargets: Array<{
@@ -679,8 +773,15 @@ export async function queryOsvVulnerabilities(
     ).slice(0, MAX_OSV_DETAIL_FETCHES);
 
     const detailMap = new Map<string, Record<string, unknown>>();
+    const nowMs = options?.nowMs ?? Date.now();
+    const edgeCache = options?.edgeCache ?? null;
     await runWithConcurrency(uniqueVulnIds, 4, async (vulnId) => {
         try {
+            const cachedDetail = await readOsvDetailCache(vulnId, edgeCache, nowMs);
+            if (cachedDetail) {
+                detailMap.set(vulnId, cachedDetail);
+                return;
+            }
             const res = await fetchJsonWithTimeout(
                 `https://api.osv.dev/v1/vulns/${encodeURIComponent(vulnId)}`,
                 { method: "GET", headers: { Accept: "application/json" } },
@@ -689,6 +790,7 @@ export async function queryOsvVulnerabilities(
             );
             if (res.ok && isRecord(res.data)) {
                 detailMap.set(vulnId, res.data);
+                writeOsvDetailCache(vulnId, edgeCache, res.data, nowMs, options?.waitUntil);
             }
         } catch {
             // Keep minimal batch entry when detail lookup fails.
@@ -846,18 +948,21 @@ export async function fetchSourceControlPackagesSnapshot(
     }
 
     const cacheKey = config.repoFullName;
-    const cacheOrigin = options?.cacheOrigin ?? DEFAULT_EDGE_CACHE_ORIGIN;
     const edgeCache = options?.provider || options?.fetchImpl ? null : getEdgeCache();
 
     if (!options?.refresh) {
-        const hit = await readPackageCache(cacheKey, edgeCache, cacheOrigin, nowMs);
+        const hit = await readPackageCache(cacheKey, edgeCache, nowMs);
         if (hit) {
             return { ...hit, cached: true };
         }
     }
 
     const provider =
-        options?.provider ?? createSourceControlProvider(config, { readOnly: true });
+        options?.provider ??
+        createSourceControlProvider(config, {
+            readOnly: true,
+            waitUntil: options?.waitUntil,
+        });
     const repoRef = makeRepoRef(provider, config.repoOwner, config.repoName);
     const fetchImpl = options?.fetchImpl ?? fetch;
 
@@ -925,7 +1030,11 @@ export async function fetchSourceControlPackagesSnapshot(
     const overflow = directDeps.slice(lookupCap);
 
     const [osvResult, lookupResults] = await Promise.all([
-        queryOsvVulnerabilities(allParsed, fetchImpl),
+        queryOsvVulnerabilities(allParsed, fetchImpl, {
+            edgeCache,
+            nowMs,
+            waitUntil: options?.waitUntil,
+        }),
         runWithConcurrency(toLookup, REGISTRY_CONCURRENCY, async (dep) => {
             const lookup = await lookupLatestVersion(dep, fetchImpl);
             const updateKind = classifyPackageUpdate(
@@ -986,6 +1095,6 @@ export async function fetchSourceControlPackagesSnapshot(
         truncated_lookups: overflow.length > 0,
     };
 
-    writePackageCache(cacheKey, edgeCache, cacheOrigin, snapshot, nowMs, options?.waitUntil);
+    writePackageCache(cacheKey, edgeCache, snapshot, nowMs, options?.waitUntil);
     return snapshot;
 }

@@ -73,9 +73,9 @@ export default defineMcpTool({
             issue_title: created.title,
             created_at: created.created_at,
         };
-        await saveFeedbackIssueLink(env, linkedIssue);
 
         if (!resolve_feedback) {
+            await saveFeedbackIssueLink(env, linkedIssue);
             return {
                 linked_issue: linkedIssue,
                 already_existed: false,
@@ -83,22 +83,25 @@ export default defineMcpTool({
             };
         }
 
-        try {
-            const feedbackUpdate = await updateVoicettFeedbackStatus(env, feedback_id, "resolved");
+        const [, updateRes] = await Promise.allSettled([
+            saveFeedbackIssueLink(env, linkedIssue),
+            updateVoicettFeedbackStatus(env, feedback_id, "resolved"),
+        ]);
+
+        if (updateRes.status === "fulfilled") {
             return {
                 linked_issue: linkedIssue,
                 already_existed: false,
                 resolved_feedback: true,
-                feedback_update: feedbackUpdate,
-            };
-        } catch {
-            return {
-                linked_issue: linkedIssue,
-                already_existed: false,
-                resolved_feedback: false,
-                resolve_warning:
-                    "GitHub issue was created, but resolving the feedback item failed.",
+                feedback_update: updateRes.value,
             };
         }
+        return {
+            linked_issue: linkedIssue,
+            already_existed: false,
+            resolved_feedback: false,
+            resolve_warning:
+                "GitHub issue was created, but resolving the feedback item failed.",
+        };
     },
 });

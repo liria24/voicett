@@ -34,6 +34,12 @@ export interface D1AllResult<T> {
     results?: T[];
 }
 
+export interface D1BatchResult<T = Record<string, unknown>> {
+    results?: T[];
+    success?: boolean;
+    meta?: D1RunMeta;
+}
+
 export interface D1PreparedStatementLike {
     bind(...values: unknown[]): D1PreparedStatementLike;
     first<T = Record<string, unknown>>(): Promise<T | null>;
@@ -43,6 +49,9 @@ export interface D1PreparedStatementLike {
 
 export interface D1DatabaseLike {
     prepare(query: string): D1PreparedStatementLike;
+    batch?<T = Record<string, unknown>>(
+        statements: readonly D1PreparedStatementLike[],
+    ): Promise<D1BatchResult<T>[]>;
 }
 
 export interface UptimeMonitorStateRow {
@@ -94,6 +103,7 @@ export interface RunUptimeCronResult {
     bootId?: string | null;
     latencyMs?: number | null;
     retried?: boolean;
+    crossedDayBoundary?: boolean;
 }
 
 function defaultSleep(ms: number): Promise<void> {
@@ -355,6 +365,19 @@ export async function runUptimeCronCheck(
     const hourUnix = Math.floor(minuteUnix / 3600) * 3600;
 
     const prevState = await queryD1MonitorState(db);
+    if (prevState !== null && prevState.last_minute_unix === minuteUnix) {
+        return {
+            recorded: false,
+            skipped: "duplicate_minute",
+            minuteUnix,
+            status: prevState.last_status,
+            reason: prevState.last_reason,
+            bootId: prevState.last_boot_id,
+            latencyMs: prevState.last_latency_ms,
+            retried: false,
+        };
+    }
+
     const probe = await probeBotHealth(baseUrl, {
         fetchImpl: options?.fetchImpl,
         sleepImpl: options?.sleepImpl,
@@ -404,8 +427,14 @@ export async function runUptimeCronCheck(
         };
     }
 
-    // Recompute the single UTC hour directly from immutable minute rows (<= 60 PK-indexed rows).
-    await db
+    const opInc = finalStatus === "operational" ? 1 : 0;
+    const degInc = finalStatus === "degraded" ? 1 : 0;
+    const downInc = finalStatus === "down" ? 1 : 0;
+    const restartInc = finalReason === "restart" ? 1 : 0;
+
+    // O(1) incremental hourly rollup: safe because `INSERT OR IGNORE` into `uptime_minutes`
+    // guarantees each `minute_unix` reaches this step at most once.
+    const rollupStmt = db
         .prepare(
             `INSERT INTO uptime_hourly (
                 hour_unix,
@@ -415,30 +444,19 @@ export async function runUptimeCronCheck(
                 down_minutes,
                 restart_count,
                 first_minute_unix
-            )
-            SELECT
-                ?,
-                COUNT(*),
-                COALESCE(SUM(CASE WHEN status = 'operational' THEN 1 ELSE 0 END), 0),
-                COALESCE(SUM(CASE WHEN status = 'degraded' THEN 1 ELSE 0 END), 0),
-                COALESCE(SUM(CASE WHEN status = 'down' THEN 1 ELSE 0 END), 0),
-                COALESCE(SUM(CASE WHEN reason = 'restart' THEN 1 ELSE 0 END), 0),
-                MIN(minute_unix)
-            FROM uptime_minutes
-            WHERE minute_unix >= ? AND minute_unix < ?
+            ) VALUES (?, 1, ?, ?, ?, ?, ?)
             ON CONFLICT(hour_unix) DO UPDATE SET
-                total_minutes = excluded.total_minutes,
-                operational_minutes = excluded.operational_minutes,
-                degraded_minutes = excluded.degraded_minutes,
-                down_minutes = excluded.down_minutes,
-                restart_count = excluded.restart_count,
-                first_minute_unix = excluded.first_minute_unix`,
+                total_minutes = uptime_hourly.total_minutes + 1,
+                operational_minutes = uptime_hourly.operational_minutes + excluded.operational_minutes,
+                degraded_minutes = uptime_hourly.degraded_minutes + excluded.degraded_minutes,
+                down_minutes = uptime_hourly.down_minutes + excluded.down_minutes,
+                restart_count = uptime_hourly.restart_count + excluded.restart_count,
+                first_minute_unix = MIN(uptime_hourly.first_minute_unix, excluded.first_minute_unix)`,
         )
-        .bind(hourUnix, hourUnix, hourUnix + 3600)
-        .run();
+        .bind(hourUnix, opInc, degInc, downInc, restartInc, minuteUnix);
 
     // Advance monitor state while preserving last known boot_id across outages.
-    await db
+    const stateStmt = db
         .prepare(
             `INSERT INTO uptime_monitor_state (
                 id,
@@ -475,22 +493,42 @@ export async function runUptimeCronCheck(
                     ELSE uptime_monitor_state.last_latency_ms
                 END`,
         )
-        .bind(minuteUnix, finalStatus, finalReason, probe.bootId, checkedAt, probe.latencyMs)
-        .run();
+        .bind(minuteUnix, finalStatus, finalReason, probe.bootId, checkedAt, probe.latencyMs);
 
-    // Periodic lightweight pruning keeps D1 compact without running DELETE on every single tick.
-    if (minuteUnix % 3600 === 0) {
-        await db
-            .prepare(`DELETE FROM uptime_minutes WHERE minute_unix < ?`)
-            .bind(minuteUnix - MINUTE_RETENTION_SECONDS)
-            .run();
+    const crossedHour =
+        prevState === null ||
+        Math.floor(prevState.last_minute_unix / 3600) !== Math.floor(minuteUnix / 3600) ||
+        minuteUnix % 3600 === 0;
+    const crossedDay =
+        prevState === null ||
+        Math.floor(prevState.last_minute_unix / 86400) !== Math.floor(minuteUnix / 86400) ||
+        minuteUnix % 86400 === 0;
+
+    const batchStatements: D1PreparedStatementLike[] = [rollupStmt, stateStmt];
+    if (crossedHour) {
+        batchStatements.push(
+            db
+                .prepare(`DELETE FROM uptime_minutes WHERE minute_unix < ?`)
+                .bind(minuteUnix - MINUTE_RETENTION_SECONDS),
+        );
     }
-    if (minuteUnix % 86400 === 0) {
-        await db
-            .prepare(`DELETE FROM uptime_hourly WHERE hour_unix < ?`)
-            .bind(hourUnix - HOURLY_RETENTION_SECONDS)
-            .run();
+    if (crossedDay) {
+        batchStatements.push(
+            db
+                .prepare(`DELETE FROM uptime_hourly WHERE hour_unix < ?`)
+                .bind(hourUnix - HOURLY_RETENTION_SECONDS),
+        );
     }
+
+    if (typeof db.batch === "function") {
+        await db.batch(batchStatements);
+    } else {
+        for (const stmt of batchStatements) {
+            await stmt.run();
+        }
+    }
+
+    adminUptimeCache.clear();
 
     return {
         recorded: true,
@@ -500,6 +538,7 @@ export async function runUptimeCronCheck(
         bootId: probe.bootId,
         latencyMs: probe.latencyMs,
         retried: probe.retried,
+        crossedDayBoundary: crossedDay,
     };
 }
 
@@ -579,30 +618,43 @@ export async function queryD1UptimeSnapshot(
         sinceUnix = curHourStart - (numBuckets - 1) * 3600;
     }
 
-    const [earliestRow, hourlyResult] = await Promise.all([
-        db
-            .prepare(`SELECT MIN(first_minute_unix) AS earliest FROM uptime_hourly`)
-            .first<EarliestDbRow>(),
-        db
-            .prepare(
-                `SELECT
-                    hour_unix,
-                    total_minutes,
-                    operational_minutes,
-                    degraded_minutes,
-                    down_minutes,
-                    restart_count,
-                    first_minute_unix
-                 FROM uptime_hourly
-                 WHERE hour_unix >= ?
-                 ORDER BY hour_unix ASC`,
-            )
-            .bind(sinceUnix)
-            .all<UptimeHourlyDbRow>(),
-    ]);
+    const earliestStmt = db.prepare(
+        `SELECT first_minute_unix AS earliest FROM uptime_hourly ORDER BY hour_unix ASC LIMIT 1`,
+    );
+    const hourlyStmt = db
+        .prepare(
+            `SELECT
+                hour_unix,
+                total_minutes,
+                operational_minutes,
+                degraded_minutes,
+                down_minutes,
+                restart_count,
+                first_minute_unix
+             FROM uptime_hourly
+             WHERE hour_unix >= ?
+             ORDER BY hour_unix ASC`,
+        )
+        .bind(sinceUnix);
+
+    let earliestRow: EarliestDbRow | null;
+    let hourlyRows: UptimeHourlyDbRow[];
+
+    if (typeof db.batch === "function") {
+        const [earliestRes, hourlyRes] = await db.batch([earliestStmt, hourlyStmt]);
+        earliestRow = (earliestRes?.results?.[0] as EarliestDbRow | undefined) ?? null;
+        hourlyRows = (hourlyRes?.results as UptimeHourlyDbRow[] | undefined) ?? [];
+    } else {
+        const [eRow, hRes] = await Promise.all([
+            earliestStmt.first<EarliestDbRow>(),
+            hourlyStmt.all<UptimeHourlyDbRow>(),
+        ]);
+        earliestRow = eRow;
+        hourlyRows = hRes.results ?? [];
+    }
 
     const hourMap = new Map<number, UptimeHourlyDbRow>();
-    for (const row of hourlyResult.results ?? []) {
+    for (const row of hourlyRows) {
         hourMap.set(Number(row.hour_unix), {
             hour_unix: Number(row.hour_unix),
             total_minutes: Number(row.total_minutes),
@@ -696,4 +748,74 @@ export function monitorStatusToPublicStatus(status: MinuteCheckStatus): PublicSe
         return "degraded";
     }
     return "operational";
+}
+
+const ADMIN_UPTIME_CACHE_TTL_MS = 30_000;
+const adminUptimeCache = new Map<UptimeWindow, { value: AdminUptimeResponse; expiresAt: number }>();
+
+export function resetAdminUptimeCacheForTest(): void {
+    adminUptimeCache.clear();
+}
+
+/**
+ * Short-TTL per-isolate cache wrapper over `queryD1UptimeSnapshot` so 30s admin dashboard
+ * polling avoids repeated 90d D1 range scans while still honoring explicit `?refresh=1`.
+ */
+export async function queryCachedAdminUptimeSnapshot(
+    db: D1DatabaseLike,
+    window: UptimeWindow,
+    options?: { refresh?: boolean; nowMs?: number },
+): Promise<AdminUptimeResponse> {
+    const nowMs = options?.nowMs ?? Date.now();
+    if (!options?.refresh) {
+        const hit = adminUptimeCache.get(window);
+        if (hit && hit.expiresAt > nowMs) {
+            return hit.value;
+        }
+    }
+    const snapshot = await queryD1UptimeSnapshot(db, window, nowMs);
+    adminUptimeCache.set(window, {
+        value: snapshot,
+        expiresAt: nowMs + ADMIN_UPTIME_CACHE_TTL_MS,
+    });
+    return snapshot;
+}
+
+const RATE_LIMIT_RETENTION_MS = 24 * 3600 * 1000;
+
+/**
+ * Prunes expired Better Auth / OAuth / rate_limit rows (epoch milliseconds) using the
+ * expiry indexes so D1 storage stays bounded without full-table scans.
+ */
+export async function pruneExpiredAuthRows(db: D1DatabaseLike, nowMs = Date.now()): Promise<void> {
+    const rateLimitCutoff = nowMs - RATE_LIMIT_RETENTION_MS;
+    const statements: D1PreparedStatementLike[] = [
+        db.prepare(`DELETE FROM session WHERE expires_at < ?`).bind(nowMs),
+        db.prepare(`DELETE FROM verification WHERE expires_at < ?`).bind(nowMs),
+        db
+            .prepare(`DELETE FROM oauth_access_token WHERE expires_at IS NOT NULL AND expires_at < ?`)
+            .bind(nowMs),
+        db
+            .prepare(`DELETE FROM oauth_refresh_token WHERE expires_at IS NOT NULL AND expires_at < ?`)
+            .bind(nowMs),
+        db.prepare(`DELETE FROM oauth_client_assertion WHERE expires_at < ?`).bind(nowMs),
+        db.prepare(`DELETE FROM rate_limit WHERE last_request < ?`).bind(rateLimitCutoff),
+    ];
+
+    if (typeof db.batch === "function") {
+        try {
+            await db.batch(statements);
+            return;
+        } catch {
+            // Fall back to best-effort per-table deletes if any table is absent in local/test DBs.
+        }
+    }
+
+    for (const stmt of statements) {
+        try {
+            await stmt.run();
+        } catch {
+            // Ignore missing-table errors gracefully.
+        }
+    }
 }

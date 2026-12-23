@@ -36,18 +36,24 @@ const { data: initialData } = await useFetch<PublicUptimeResponse>("/api/public/
     key: "public-uptime-72h",
 });
 
+if (import.meta.server) {
+    const cacheControl = useResponseHeader("Cache-Control");
+    const cdnCacheControl = useResponseHeader("CDN-Cache-Control");
+    if (initialData.value?.status === "outage") {
+        cacheControl.value = "public, max-age=15, s-maxage=15, stale-while-revalidate=60";
+        cdnCacheControl.value = "public, max-age=15, stale-while-revalidate=60";
+    } else {
+        cacheControl.value = "public, max-age=30, s-maxage=60, stale-while-revalidate=300";
+        cdnCacheControl.value = "public, max-age=60, stale-while-revalidate=300";
+    }
+}
+
 const currentData = ref<PublicUptimeResponse | null>(initialData.value ?? null);
 if (initialData.value && import.meta.client) {
     windowCache.set("72h", { data: initialData.value, storedAt: Date.now() });
 }
 
 const fetchTask = useAbortableTask();
-
-onMounted(() => {
-    if (currentData.value && !windowCache.has("72h")) {
-        windowCache.set("72h", { data: currentData.value, storedAt: Date.now() });
-    }
-});
 
 async function loadWindow(nextWindow: UptimeWindow, force = false): Promise<void> {
     selectedWindow.value = nextWindow;

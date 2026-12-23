@@ -23,6 +23,41 @@ function rowToLinkedIssue(row: FeedbackIssueDbRow): FeedbackLinkedIssue {
 }
 
 /**
+ * Fetches up to `limit` most-recent feedback-to-issue links in a single D1 query so callers can
+ * overlap the D1 read with an upstream feedback list request without waiting for item IDs first.
+ */
+export async function listRecentFeedbackIssueLinks(
+    env: EnvRecord,
+    limit = 500,
+): Promise<{ links: Map<number, FeedbackLinkedIssue>; truncated: boolean }> {
+    const links = new Map<number, FeedbackLinkedIssue>();
+    const db = readD1Database(env);
+    if (!db) {
+        return { links, truncated: false };
+    }
+    const clamped = Math.max(1, Math.min(1000, Math.trunc(limit)));
+    try {
+        const res = await db
+            .prepare(
+                `SELECT feedback_id, repo, issue_number, issue_url, issue_title, created_at
+                 FROM feedback_issues
+                 ORDER BY feedback_id DESC
+                 LIMIT ?`,
+            )
+            .bind(clamped)
+            .all<FeedbackIssueDbRow>();
+        const rows = res.results ?? [];
+        for (const row of rows) {
+            const link = rowToLinkedIssue(row);
+            links.set(link.feedback_id, link);
+        }
+        return { links, truncated: rows.length >= clamped };
+    } catch {
+        return { links, truncated: false };
+    }
+}
+
+/**
  * Looks up persisted GitHub Issue links for a batch of feedback IDs from Cloudflare D1.
  * Gracefully returns an empty map when D1 is unavailable or the table is not yet migrated.
  */

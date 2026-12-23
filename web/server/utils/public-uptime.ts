@@ -15,6 +15,8 @@ import { type FetchLike, fetchVoicettHealth } from "./voicett-client";
 
 export const PUBLIC_UPTIME_FRESH_TTL_MS = 60_000;
 export const PUBLIC_UPTIME_OUTAGE_TTL_MS = 15_000;
+const PUBLIC_UPTIME_SWR_MS = 300_000;
+const PUBLIC_UPTIME_OUTAGE_SWR_MS = 60_000;
 export const MONITOR_STATE_MAX_AGE_SECONDS = 5 * 60;
 
 interface MemoryCacheEntry<T> {
@@ -38,9 +40,9 @@ function getEdgeCache(): Cache | null {
 
 const DEFAULT_CACHE_ORIGIN = "https://voicett.liria.me";
 
-function edgeCacheRequest(key: string, origin: string): Request {
+function edgeCacheRequest(key: string): Request {
     return new Request(
-        `${origin}/__internal-cache/public-uptime-v2/fresh/${encodeURIComponent(key)}`,
+        `${DEFAULT_CACHE_ORIGIN}/__internal-cache/public-uptime-v3/fresh/${encodeURIComponent(key)}`,
     );
 }
 
@@ -74,28 +76,44 @@ function ttlForStatus(status: PublicServiceStatus): number {
     return status === "outage" ? PUBLIC_UPTIME_OUTAGE_TTL_MS : PUBLIC_UPTIME_FRESH_TTL_MS;
 }
 
-async function readFreshCache(
+function swrForStatus(status: PublicServiceStatus): number {
+    return status === "outage" ? PUBLIC_UPTIME_OUTAGE_SWR_MS : PUBLIC_UPTIME_SWR_MS;
+}
+
+interface CacheLookupResult {
+    value: PublicUptimeResponse;
+    isStale: boolean;
+}
+
+async function readCacheEntry(
     edgeCache: Cache | null,
     cacheKey: string,
-    cacheOrigin: string,
     nowMs: number,
-): Promise<PublicUptimeResponse | null> {
+    allowSwr: boolean,
+): Promise<CacheLookupResult | null> {
     const mem = responseMemoryCache.get(cacheKey);
     if (mem && mem.expiresAt > nowMs) {
-        return mem.value;
+        return { value: mem.value, isStale: false };
     }
     if (edgeCache) {
         try {
-            const cachedRes = await edgeCache.match(edgeCacheRequest(cacheKey, cacheOrigin));
+            const cachedRes = await edgeCache.match(edgeCacheRequest(cacheKey));
             if (cachedRes) {
                 const parsed = (await cachedRes.json()) as PublicUptimeResponse;
                 const checkedMs = Date.parse(parsed.checked_at);
-                const expiresAt = Number.isFinite(checkedMs)
-                    ? checkedMs + ttlForStatus(parsed.status)
-                    : nowMs + PUBLIC_UPTIME_FRESH_TTL_MS;
-                if (expiresAt > nowMs) {
-                    responseMemoryCache.set(cacheKey, { value: parsed, expiresAt });
-                    return parsed;
+                const freshTtl = ttlForStatus(parsed.status);
+                const freshUntil = Number.isFinite(checkedMs)
+                    ? checkedMs + freshTtl
+                    : nowMs + freshTtl;
+                if (freshUntil > nowMs) {
+                    responseMemoryCache.set(cacheKey, { value: parsed, expiresAt: freshUntil });
+                    return { value: parsed, isStale: false };
+                }
+                if (allowSwr) {
+                    const swrUntil = freshUntil + swrForStatus(parsed.status);
+                    if (swrUntil > nowMs) {
+                        return { value: parsed, isStale: true };
+                    }
                 }
             }
         } catch {
@@ -108,7 +126,6 @@ async function readFreshCache(
 function writeEdgeCache(
     edgeCache: Cache | null,
     cacheKey: string,
-    cacheOrigin: string,
     payload: PublicUptimeResponse,
     maxAgeSeconds: number,
     waitUntilFn?: (promise: Promise<unknown>) => void,
@@ -118,7 +135,7 @@ function writeEdgeCache(
     }
     const work = edgeCache
         .put(
-            edgeCacheRequest(cacheKey, cacheOrigin),
+            edgeCacheRequest(cacheKey),
             new Response(JSON.stringify(payload), {
                 headers: {
                     "Content-Type": "application/json",
@@ -159,31 +176,15 @@ async function probeLiveStatusFallback(
     }
 }
 
-/**
- * Fetches a sanitized public uptime snapshot backed directly by D1 finalized Cron records:
- * 1. Per-isolate resolved-value memory cache (60s operational/degraded, 15s outage)
- * 2. Cloudflare Edge Cache (`caches.default`) per PoP
- * 3. Zero Railway HTTP traffic while D1 Cron monitor state is fresh (<= 5 min),
- *    with automatic live `/health` fallback only during initial bootstrap or monitor stalls.
- *    (No cross-request in-flight Promise sharing to respect Cloudflare Workers I/O isolation.)
- */
-export async function fetchPublicUptime(
+async function computeFreshPublicUptime(
     env: EnvRecord,
-    window: UptimeWindow = "72h",
+    window: UptimeWindow,
+    cacheKey: string,
+    edgeCache: Cache | null,
+    nowMs: number,
     options?: FetchPublicUptimeOptions,
 ): Promise<PublicUptimeResponse> {
-    const nowMs = options?.nowMs ?? Date.now();
     const nowSec = Math.floor(nowMs / 1000);
-    const baseUrl = readEnvString(env, "VOICETT_API_BASE_URL") ?? "";
-    const cacheKey = `${baseUrl}|${window}`;
-    const cacheOrigin = options?.cacheOrigin ?? DEFAULT_CACHE_ORIGIN;
-    const edgeCache = options?.fetchImpl ? null : getEdgeCache();
-
-    const cached = await readFreshCache(edgeCache, cacheKey, cacheOrigin, nowMs);
-    if (cached) {
-        return cached;
-    }
-
     const checkedAt = new Date(nowMs).toISOString();
     const db = readD1Database(env);
 
@@ -192,22 +193,27 @@ export async function fetchPublicUptime(
     let stale = false;
 
     if (db) {
-        const [snapshot, monitorState] = await Promise.all([
-            queryD1UptimeSnapshot(db, window, nowMs),
-            queryD1MonitorState(db),
-        ]);
-        uptimePayload = sanitizeUptime(snapshot);
+        try {
+            const [snapshot, monitorState] = await Promise.all([
+                queryD1UptimeSnapshot(db, window, nowMs),
+                queryD1MonitorState(db),
+            ]);
+            uptimePayload = sanitizeUptime(snapshot);
 
-        const stateFresh =
-            monitorState !== null &&
-            nowSec - monitorState.last_checked_at <= MONITOR_STATE_MAX_AGE_SECONDS;
+            const stateFresh =
+                monitorState !== null &&
+                nowSec - monitorState.last_checked_at <= MONITOR_STATE_MAX_AGE_SECONDS;
 
-        if (stateFresh && monitorState) {
-            status = monitorStatusToPublicStatus(monitorState.last_status);
-            stale = false;
-        } else {
+            if (stateFresh && monitorState) {
+                status = monitorStatusToPublicStatus(monitorState.last_status);
+                stale = false;
+            } else {
+                status = await probeLiveStatusFallback(env, options?.fetchImpl);
+                stale = monitorState !== null;
+            }
+        } catch {
+            // Gracefully degrade (e.g. unmigrated local D1) instead of returning HTTP 500.
             status = await probeLiveStatusFallback(env, options?.fetchImpl);
-            stale = monitorState !== null;
         }
     } else {
         status = await probeLiveStatusFallback(env, options?.fetchImpl);
@@ -222,18 +228,45 @@ export async function fetchPublicUptime(
     };
 
     const ttlMs = ttlForStatus(status);
+    const edgeStoreSeconds = Math.floor((ttlMs + swrForStatus(status)) / 1000);
     responseMemoryCache.set(cacheKey, {
         value: response,
         expiresAt: nowMs + ttlMs,
     });
-    writeEdgeCache(
-        edgeCache,
-        cacheKey,
-        cacheOrigin,
-        response,
-        Math.floor(ttlMs / 1000),
-        options?.waitUntil,
-    );
+    writeEdgeCache(edgeCache, cacheKey, response, edgeStoreSeconds, options?.waitUntil);
 
     return response;
+}
+
+/**
+ * Fetches a sanitized public uptime snapshot backed directly by D1 finalized Cron records:
+ * 1. Per-isolate resolved-value memory cache (60s operational/degraded, 15s outage)
+ * 2. Cloudflare Edge Cache (`caches.default`) per PoP with canonical origin & SWR refresh
+ * 3. Zero Railway HTTP traffic while D1 Cron monitor state is fresh (<= 5 min),
+ *    with automatic live `/health` fallback only during initial bootstrap or monitor stalls.
+ *    (No cross-request in-flight Promise sharing to respect Cloudflare Workers I/O isolation.)
+ */
+export async function fetchPublicUptime(
+    env: EnvRecord,
+    window: UptimeWindow = "72h",
+    options?: FetchPublicUptimeOptions,
+): Promise<PublicUptimeResponse> {
+    const nowMs = options?.nowMs ?? Date.now();
+    const baseUrl = readEnvString(env, "VOICETT_API_BASE_URL") ?? "";
+    const cacheKey = `${baseUrl}|${window}`;
+    const edgeCache = options?.fetchImpl ? null : getEdgeCache();
+
+    const cached = await readCacheEntry(edgeCache, cacheKey, nowMs, Boolean(options?.waitUntil));
+    if (cached) {
+        if (cached.isStale && options?.waitUntil) {
+            options.waitUntil(
+                computeFreshPublicUptime(env, window, cacheKey, edgeCache, nowMs, options).catch(
+                    () => undefined,
+                ),
+            );
+        }
+        return cached.value;
+    }
+
+    return computeFreshPublicUptime(env, window, cacheKey, edgeCache, nowMs, options);
 }

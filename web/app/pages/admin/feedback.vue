@@ -47,7 +47,30 @@ const filterOptions: readonly SegmentedOption<FeedbackFilter>[] = [
     { value: "all", label: "All" },
 ];
 
-const data = ref<AdminFeedbackListResponse | null>(adminClientCache.getFeedback("open"));
+const reqFetch = useRequestFetch();
+
+const { data: initialFeedback } = await useAsyncData<AdminFeedbackListResponse | null>(
+    "admin-feedback-open",
+    () =>
+        adminClientCache.isFeedbackFresh("open", FEEDBACK_CACHE_TTL_MS)
+            ? Promise.resolve(adminClientCache.getFeedback("open"))
+            : adminClientCache.dedup("feedback:open:100", () =>
+                  reqFetch<AdminFeedbackListResponse>("/api/admin/feedback", {
+                      query: { status: "open", limit: 100 },
+                  }).catch(() => null),
+              ),
+);
+
+const data = ref<AdminFeedbackListResponse | null>(
+    initialFeedback.value ?? adminClientCache.getFeedback("open"),
+);
+if (
+    import.meta.client &&
+    initialFeedback.value &&
+    !adminClientCache.isFeedbackFresh("open", FEEDBACK_CACHE_TTL_MS)
+) {
+    adminClientCache.setFeedback("open", initialFeedback.value);
+}
 const filterTask = useAbortableTask();
 
 function handleAuthFailure(res: Response): boolean {
@@ -348,7 +371,9 @@ async function toggleStatus(item: AdminFeedbackItem): Promise<void> {
 }
 
 onMounted(() => {
-    void loadFeedback(selectedFilter.value, false);
+    if (!data.value || !adminClientCache.isFeedbackFresh(selectedFilter.value, FEEDBACK_CACHE_TTL_MS)) {
+        void loadFeedback(selectedFilter.value, false);
+    }
 });
 
 const counts = computed(() => data.value?.counts ?? { open: 0, resolved: 0, total: 0 });

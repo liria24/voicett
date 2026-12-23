@@ -179,9 +179,9 @@ async function refreshAll(force = true): Promise<void> {
     await Promise.all([loadSnapshot(selectedThreadState.value, force), loadPackages(force)]);
 }
 
-onMounted(() => {
+if (import.meta.client) {
     void Promise.all([loadSnapshot(selectedThreadState.value, false), loadPackages(false)]);
-});
+}
 
 const activeSnapshot = computed<SourceControlSnapshot | null>(
     () => snapshotsByState.value[selectedThreadState.value] ?? null,
@@ -974,6 +974,7 @@ function safeHexColor(raw: string | undefined): string | undefined {
                             <tr
                                 v-for="dep in filteredDependencies"
                                 :key="`${dep.manifest}:${dep.name}`"
+                                class="[content-visibility:auto] [contain-intrinsic-size:auto_48px]"
                             >
                                 <td class="py-2.5 pr-4">
                                     <a
@@ -1082,7 +1083,11 @@ function safeHexColor(raw: string | undefined): string | undefined {
                         </tr>
                     </thead>
                     <tbody class="divide-y divide-neutral-100 dark:divide-neutral-900">
-                        <tr v-for="run in openSnapshot.ci_runs" :key="run.id">
+                        <tr
+                            v-for="run in openSnapshot.ci_runs"
+                            :key="run.id"
+                            class="[content-visibility:auto] [contain-intrinsic-size:auto_48px]"
+                        >
                             <td class="py-2.5 pr-4">
                                 <a
                                     v-if="run.url"

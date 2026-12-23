@@ -33,7 +33,8 @@ type pendingCacheTouch struct {
 }
 
 const (
-	mainCacheSizeKB     = -1000 // ~1 MiB per conn
+	mainCacheSizeKB     = -1000            // ~1 MiB per conn
+	mainMmapSizeBytes   = 16 * 1024 * 1024 // 16 MiB mmap for compact metadata/stats DB
 	mainReaderMaxConns  = 4
 	audioCacheSizeKB    = -1000 // ~1 MiB per conn
 	audioReaderMaxConns = 4
@@ -81,12 +82,12 @@ func Open(ctx context.Context, dataDir string) (*Store, error) {
 	mainPath := filepath.Join(absDir, "voicett.db")
 	cachePath := filepath.Join(absDir, "audio_cache.db")
 
-	mainPair, err := openPair(ctx, mainPath, migrateMainDB, mainCacheSizeKB, mainReaderMaxConns)
+	mainPair, err := openPair(ctx, mainPath, migrateMainDB, mainCacheSizeKB, mainMmapSizeBytes, mainReaderMaxConns)
 	if err != nil {
 		return nil, fmt.Errorf("store: open voicett.db: %w", err)
 	}
 
-	cachePair, err := openPair(ctx, cachePath, migrateAudioCacheDB, audioCacheSizeKB, audioReaderMaxConns)
+	cachePair, err := openPair(ctx, cachePath, migrateAudioCacheDB, audioCacheSizeKB, 0, audioReaderMaxConns)
 	if err != nil {
 		_ = closePair(ctx, &mainPair)
 		return nil, fmt.Errorf("store: open audio_cache.db: %w", err)
@@ -127,8 +128,8 @@ func (s *Store) runTouchFlusher() {
 	}
 }
 
-func openPair(ctx context.Context, dbPath string, migrateFn func(context.Context, *sql.DB) error, cacheSizeKB, readerMaxConns int) (dbPair, error) {
-	writerDSN := buildSQLiteDSNWithCache(dbPath, true, cacheSizeKB)
+func openPair(ctx context.Context, dbPath string, migrateFn func(context.Context, *sql.DB) error, cacheSizeKB, mmapSizeBytes, readerMaxConns int) (dbPair, error) {
+	writerDSN := buildSQLiteDSNWithOptions(dbPath, true, cacheSizeKB, mmapSizeBytes)
 	writer, err := sql.Open("sqlite", writerDSN)
 	if err != nil {
 		return dbPair{}, fmt.Errorf("open writer: %w", err)
@@ -144,15 +145,16 @@ func openPair(ctx context.Context, dbPath string, migrateFn func(context.Context
 		_ = writer.Close()
 		return dbPair{}, fmt.Errorf("migrate: %w", err)
 	}
+	_, _ = writer.ExecContext(ctx, "PRAGMA optimize;")
 
-	readerDSN := buildSQLiteDSNWithCache(dbPath, false, cacheSizeKB)
+	readerDSN := buildSQLiteDSNWithOptions(dbPath, false, cacheSizeKB, mmapSizeBytes)
 	reader, err := sql.Open("sqlite", readerDSN)
 	if err != nil {
 		_ = writer.Close()
 		return dbPair{}, fmt.Errorf("open reader: %w", err)
 	}
 	reader.SetMaxOpenConns(readerMaxConns)
-	reader.SetMaxIdleConns(min(readerMaxConns, 2))
+	reader.SetMaxIdleConns(readerMaxConns)
 
 	if err := reader.PingContext(ctx); err != nil {
 		_ = reader.Close()
@@ -179,6 +181,10 @@ func buildSQLiteDSN(dbPath string, isWriter bool) string {
 }
 
 func buildSQLiteDSNWithCache(dbPath string, isWriter bool, cacheSizeKB int) string {
+	return buildSQLiteDSNWithOptions(dbPath, isWriter, cacheSizeKB, 0)
+}
+
+func buildSQLiteDSNWithOptions(dbPath string, isWriter bool, cacheSizeKB, mmapSizeBytes int) string {
 	slash := filepath.ToSlash(dbPath)
 	// Ensure Windows drive paths become valid SQLite file URIs (e.g. file:///E:/path/db).
 	u := url.URL{
@@ -198,6 +204,9 @@ func buildSQLiteDSNWithCache(dbPath string, isWriter bool, cacheSizeKB int) stri
 	q.Add("_pragma", "journal_size_limit(16777216)")
 	if cacheSizeKB != 0 {
 		q.Add("_pragma", fmt.Sprintf("cache_size(%d)", cacheSizeKB))
+	}
+	if mmapSizeBytes > 0 {
+		q.Add("_pragma", fmt.Sprintf("mmap_size(%d)", mmapSizeBytes))
 	}
 	if !isWriter {
 		q.Add("_pragma", "query_only(ON)")
@@ -256,6 +265,7 @@ func closePair(ctx context.Context, pair *dbPair) error {
 		}
 	}
 	if pair.writer != nil {
+		_, _ = pair.writer.ExecContext(ctx, "PRAGMA optimize;")
 		if _, err := pair.writer.ExecContext(ctx, "PRAGMA wal_checkpoint(TRUNCATE);"); err != nil {
 			errs = append(errs, fmt.Errorf("wal_checkpoint: %w", err))
 		}

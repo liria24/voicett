@@ -76,7 +76,9 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 
 COPY csrc/chibi-capi /build/chibi-runtime/crates/capi
 
-RUN set -eux; \
+RUN --mount=type=cache,target=/usr/local/cargo/registry \
+    --mount=type=cache,target=/usr/local/cargo/git \
+    set -eux; \
     cd /build/chibi-runtime; \
     if [ "${TARGETARCH}" = "amd64" ]; then \
       export RUSTFLAGS="-C target-cpu=${CHIBI_AMD64_CPU}"; \
@@ -192,11 +194,14 @@ ENV PKG_CONFIG_PATH=/usr/local/lib/pkgconfig
 WORKDIR /src
 
 COPY go.mod go.sum ./
-RUN go mod download
+RUN --mount=type=cache,target=/go/pkg/mod \
+    go mod download
 
 COPY . .
 
-RUN CGO_ENABLED=1 go build -trimpath -ldflags="-s -w" -o /out/voicett ./cmd/voicett \
+RUN --mount=type=cache,target=/go/pkg/mod \
+    --mount=type=cache,target=/root/.cache/go-build \
+    CGO_ENABLED=1 go build -trimpath -ldflags="-s -w" -o /out/voicett ./cmd/voicett \
  && CGO_ENABLED=1 go build -trimpath -ldflags="-s -w" -o /out/ojt-worker ./cmd/ojt-worker
 
 FROM debian:trixie-slim AS runtime

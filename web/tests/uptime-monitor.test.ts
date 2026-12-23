@@ -5,6 +5,7 @@ import {
     type D1DatabaseLike,
     type D1PreparedStatementLike,
     classifyD1Bucket,
+    pruneExpiredAuthRows,
     queryD1MonitorState,
     queryD1UptimeSnapshot,
     runUptimeCronCheck,
@@ -58,33 +59,60 @@ function toSqlParams(values: unknown[]): SqlParam[] {
     });
 }
 
-function createSqliteD1(sqlite: Database): D1DatabaseLike {
-    const makeStmt = (query: string, bound: SqlParam[]): D1PreparedStatementLike => ({
-        bind(...values: unknown[]) {
-            return makeStmt(query, toSqlParams(values));
-        },
-        async first<T = Record<string, unknown>>() {
-            const row = sqlite.query(query).get(...bound) as T | null | undefined;
-            return row ?? null;
-        },
-        async all<T = Record<string, unknown>>() {
-            const results = sqlite.query(query).all(...bound) as T[];
-            return { results };
-        },
-        async run() {
-            const res = sqlite.query(query).run(...bound);
-            return {
-                success: true,
-                meta: { changes: Number(res.changes ?? 0) },
-            };
-        },
-    });
+function createSqliteD1(sqlite: Database): D1DatabaseLike & { batchCalls: number } {
+    const stmtMeta = new WeakMap<D1PreparedStatementLike, { query: string; bound: SqlParam[] }>();
+    const makeStmt = (query: string, bound: SqlParam[]): D1PreparedStatementLike => {
+        const stmt: D1PreparedStatementLike = {
+            bind(...values: unknown[]) {
+                return makeStmt(query, toSqlParams(values));
+            },
+            async first<T = Record<string, unknown>>() {
+                const row = sqlite.query(query).get(...bound) as T | null | undefined;
+                return row ?? null;
+            },
+            async all<T = Record<string, unknown>>() {
+                const results = sqlite.query(query).all(...bound) as T[];
+                return { results };
+            },
+            async run() {
+                const res = sqlite.query(query).run(...bound);
+                return {
+                    success: true,
+                    meta: { changes: Number(res.changes ?? 0) },
+                };
+            },
+        };
+        stmtMeta.set(stmt, { query, bound });
+        return stmt;
+    };
 
-    return {
+    const adapter: D1DatabaseLike & { batchCalls: number } = {
+        batchCalls: 0,
         prepare(query: string) {
             return makeStmt(query, []);
         },
+        async batch<T = Record<string, unknown>>(statements: D1PreparedStatementLike[]) {
+            adapter.batchCalls++;
+            const out: Array<{ results?: T[]; success?: boolean; meta?: { changes?: number } }> = [];
+            for (const stmt of statements) {
+                const meta = stmtMeta.get(stmt);
+                if (!meta) {
+                    throw new Error("unknown statement passed to batch");
+                }
+                const trimmed = meta.query.trimStart().toUpperCase();
+                if (trimmed.startsWith("SELECT")) {
+                    const results = sqlite.query(meta.query).all(...meta.bound) as T[];
+                    out.push({ results, success: true });
+                } else {
+                    const res = sqlite.query(meta.query).run(...meta.bound);
+                    out.push({ success: true, meta: { changes: Number(res.changes ?? 0) } });
+                }
+            }
+            return out;
+        },
     };
+
+    return adapter;
 }
 
 function healthResponse(bootId: string, discordOk = true): Response {
@@ -392,5 +420,43 @@ describe("Hybrid D1 uptime monitor (Cron + boot_id)", () => {
             .first<{ c: number }>();
         expect(minCount?.c).toBe(1);
         expect(hourCount?.c).toBe(1);
+    });
+
+    test("prunes expired millisecond-epoch Better Auth rows while keeping active rows", async () => {
+        sqlite.exec(`
+            CREATE TABLE session (id TEXT PRIMARY KEY, expires_at INTEGER NOT NULL);
+            CREATE TABLE verification (id TEXT PRIMARY KEY, expires_at INTEGER NOT NULL);
+            CREATE TABLE oauth_access_token (id TEXT PRIMARY KEY, expires_at INTEGER);
+            CREATE TABLE oauth_refresh_token (id TEXT PRIMARY KEY, expires_at INTEGER);
+            CREATE TABLE oauth_client_assertion (id TEXT PRIMARY KEY, expires_at INTEGER NOT NULL);
+            CREATE TABLE rate_limit (id TEXT PRIMARY KEY, last_request INTEGER NOT NULL);
+        `);
+
+        const nowMs = Date.UTC(2026, 11, 23, 0, 0, 0);
+        sqlite.query(`INSERT INTO session VALUES ('old', ?), ('fresh', ?)`).run(nowMs - 1_000, nowMs + 60_000);
+        sqlite
+            .query(`INSERT INTO verification VALUES ('old', ?), ('fresh', ?)`)
+            .run(nowMs - 5_000, nowMs + 60_000);
+        sqlite
+            .query(`INSERT INTO oauth_access_token VALUES ('old', ?), ('fresh', ?), ('null', NULL)`)
+            .run(nowMs - 1, nowMs + 60_000);
+        sqlite
+            .query(`INSERT INTO oauth_refresh_token VALUES ('old', ?), ('fresh', ?)`)
+            .run(nowMs - 1, nowMs + 60_000);
+        sqlite
+            .query(`INSERT INTO oauth_client_assertion VALUES ('old', ?), ('fresh', ?)`)
+            .run(nowMs - 1, nowMs + 60_000);
+        sqlite
+            .query(`INSERT INTO rate_limit VALUES ('old', ?), ('fresh', ?)`)
+            .run(nowMs - 8 * 86_400_000, nowMs - 60_000);
+
+        await pruneExpiredAuthRows(db, nowMs);
+
+        expect((sqlite.query(`SELECT COUNT(*) AS c FROM session`).get() as { c: number }).c).toBe(1);
+        expect((sqlite.query(`SELECT COUNT(*) AS c FROM verification`).get() as { c: number }).c).toBe(1);
+        expect((sqlite.query(`SELECT COUNT(*) AS c FROM oauth_access_token`).get() as { c: number }).c).toBe(2);
+        expect((sqlite.query(`SELECT COUNT(*) AS c FROM oauth_refresh_token`).get() as { c: number }).c).toBe(1);
+        expect((sqlite.query(`SELECT COUNT(*) AS c FROM oauth_client_assertion`).get() as { c: number }).c).toBe(1);
+        expect((sqlite.query(`SELECT COUNT(*) AS c FROM rate_limit`).get() as { c: number }).c).toBe(1);
     });
 });

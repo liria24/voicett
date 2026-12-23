@@ -16,8 +16,12 @@ import type {
 import { type EnvRecord, isRecord, readEnvString, readOidcBinding } from "./env";
 
 const DEFAULT_TIMEOUT_MS = 6000;
+const FALLBACK_HEALTH_TIMEOUT_MS = 1500;
 const OIDC_EXPIRY_BUFFER_MS = 60_000;
+const OIDC_FALLBACK_CACHE_TTL_MS = 60_000;
 const VOICETT_READ_CACHE_TTL_MS = 10_000;
+const VOICETT_NEGATIVE_CACHE_TTL_MS = 4_000;
+const MAX_READ_CACHE_ENTRIES = 128;
 
 export class VoicettApiError extends Error {
     readonly status: number;
@@ -49,10 +53,31 @@ interface CachedTokenEntry {
 interface ReadCacheEntry {
     value: unknown;
     expiresAtMs: number;
+    etag?: string;
 }
 
 const oidcTokenCache = new Map<string, CachedTokenEntry>();
 const readCache = new Map<string, ReadCacheEntry>();
+
+function setBoundedReadCache(key: string, entry: ReadCacheEntry, nowMs: number): void {
+    readCache.delete(key);
+    readCache.set(key, entry);
+    if (readCache.size <= MAX_READ_CACHE_ENTRIES) {
+        return;
+    }
+    for (const [candidateKey, candidate] of readCache) {
+        if (candidate.expiresAtMs <= nowMs) {
+            readCache.delete(candidateKey);
+        }
+    }
+    while (readCache.size > MAX_READ_CACHE_ENTRIES) {
+        const oldest = readCache.keys().next().value;
+        if (oldest === undefined) {
+            break;
+        }
+        readCache.delete(oldest);
+    }
+}
 
 export function resetVoicettCacheForTest(): void {
     oidcTokenCache.clear();
@@ -142,6 +167,11 @@ export async function acquireVoicettAuthToken(
                 token: trimmed,
                 expiresAtMs: expMs - OIDC_EXPIRY_BUFFER_MS,
             });
+        } else if (expMs === null) {
+            oidcTokenCache.set(key, {
+                token: trimmed,
+                expiresAtMs: nowMs + OIDC_FALLBACK_CACHE_TTL_MS,
+            });
         }
         return trimmed;
     }
@@ -175,6 +205,13 @@ async function fetchWithTimeout(
     }
 }
 
+interface RequestVoicettResult<T> {
+    data: T;
+    latencyMs: number;
+    etag?: string;
+    notModified: boolean;
+}
+
 async function requestVoicettJson<T>(
     env: EnvRecord,
     path: string,
@@ -185,8 +222,10 @@ async function requestVoicettJson<T>(
         timeoutMs?: number;
         fetchImpl?: FetchLike;
         token?: string;
+        ifNoneMatch?: string;
+        cachedValue?: T;
     },
-): Promise<{ data: T; latencyMs: number }> {
+): Promise<RequestVoicettResult<T>> {
     const baseUrl = readEnvString(env, "VOICETT_API_BASE_URL");
     if (!baseUrl) {
         throw new VoicettApiError(
@@ -202,10 +241,13 @@ async function requestVoicettJson<T>(
     const method = options?.method ?? "GET";
     const authenticated = options?.authenticated !== false;
 
-    const execute = async (forceRefreshToken: boolean): Promise<{ data: T; latencyMs: number }> => {
+    const execute = async (forceRefreshToken: boolean): Promise<RequestVoicettResult<T>> => {
         const headers: Record<string, string> = {
             Accept: "application/json",
         };
+        if (method === "GET" && options?.ifNoneMatch) {
+            headers["If-None-Match"] = options.ifNoneMatch;
+        }
         if (authenticated) {
             const token =
                 !forceRefreshToken && options?.token
@@ -239,6 +281,15 @@ async function requestVoicettJson<T>(
         }
 
         const latencyMs = Math.max(0, Date.now() - started);
+        const etag = res.headers.get("etag") ?? undefined;
+        if (res.status === 304 && options?.cachedValue !== undefined) {
+            return {
+                data: options.cachedValue,
+                latencyMs,
+                etag: etag ?? options.ifNoneMatch,
+                notModified: true,
+            };
+        }
         if (!res.ok) {
             throw new VoicettApiError(
                 res.status,
@@ -248,7 +299,7 @@ async function requestVoicettJson<T>(
         }
 
         const data = (await res.json()) as T;
-        return { data, latencyMs };
+        return { data, latencyMs, etag, notModified: false };
     };
 
     try {
@@ -273,28 +324,37 @@ async function cachedRead<T>(
     env: EnvRecord,
     cacheKey: string,
     opts: VoicettRequestOptions,
-    fetcher: () => Promise<T>,
-    shouldCache: (val: T) => boolean = () => true,
+    fetcher: (previous?: { value: T; etag?: string }) => Promise<{ value: T; etag?: string }>,
+    ttlResolver: (val: T) => number = () => VOICETT_READ_CACHE_TTL_MS,
 ): Promise<T> {
     const baseUrl = readEnvString(env, "VOICETT_API_BASE_URL") ?? "";
     const fullKey = `${baseUrl}|${cacheKey}`;
     const nowMs = Date.now();
+    const hit = readCache.get(fullKey);
 
-    if (!opts.refresh) {
-        const hit = readCache.get(fullKey);
-        if (hit && hit.expiresAtMs > nowMs) {
-            return hit.value as T;
-        }
+    if (!opts.refresh && hit && hit.expiresAtMs > nowMs) {
+        return hit.value as T;
     }
 
-    const val = await fetcher();
-    if (shouldCache(val)) {
-        readCache.set(fullKey, {
-            value: val,
-            expiresAtMs: Date.now() + VOICETT_READ_CACHE_TTL_MS,
-        });
+    const previous =
+        hit && hit.etag
+            ? { value: hit.value as T, etag: hit.etag }
+            : undefined;
+    const fetched = await fetcher(previous);
+    const ttlMs = ttlResolver(fetched.value);
+    if (ttlMs > 0) {
+        const storedAt = Date.now();
+        setBoundedReadCache(
+            fullKey,
+            {
+                value: fetched.value,
+                expiresAtMs: storedAt + ttlMs,
+                etag: fetched.etag,
+            },
+            storedAt,
+        );
     }
-    return val;
+    return fetched.value;
 }
 
 function invalidateReadPrefix(env: EnvRecord, prefix: string): void {
@@ -310,10 +370,11 @@ function invalidateReadPrefix(env: EnvRecord, prefix: string): void {
 export async function fetchVoicettHealth(
     env: EnvRecord,
     fetchImpl?: FetchLike,
+    timeoutMs = 4000,
 ): Promise<{ health: HealthResponse; latencyMs: number }> {
     const { data, latencyMs } = await requestVoicettJson<HealthResponse>(env, "/health", {
         authenticated: false,
-        timeoutMs: 4000,
+        timeoutMs,
         fetchImpl,
     });
     return { health: data, latencyMs };
@@ -346,7 +407,7 @@ export async function fetchVoicettOverviewEnvelope(
         env,
         "overview",
         opts,
-        async () => {
+        async (previous) => {
             const checkedAt = new Date().toISOString();
             const started = Date.now();
             try {
@@ -357,27 +418,36 @@ export async function fetchVoicettOverviewEnvelope(
                         authenticated: true,
                         fetchImpl: opts.fetchImpl,
                         token: opts.token,
+                        ifNoneMatch: previous?.value.overview ? previous.etag : undefined,
+                        cachedValue: previous?.value.overview ?? undefined,
                     },
                 );
                 return {
-                    online: true,
-                    latency_ms: overviewRes.latencyMs,
-                    checked_at: checkedAt,
-                    health: {
-                        status: "ok",
-                        modules: {
-                            http: true,
-                            voicett: overviewRes.data.discord_connected,
+                    value: {
+                        online: true,
+                        latency_ms: overviewRes.latencyMs,
+                        checked_at: checkedAt,
+                        health: {
+                            status: "ok",
+                            modules: {
+                                http: true,
+                                voicett: overviewRes.data.discord_connected,
+                            },
                         },
+                        overview: overviewRes.data,
                     },
-                    overview: overviewRes.data,
+                    etag: overviewRes.etag,
                 };
             } catch (err) {
                 const isUnreachable =
                     err instanceof VoicettApiError && err.code === "upstream_unreachable";
                 const healthProbe = isUnreachable
                     ? null
-                    : await fetchVoicettHealth(env, opts.fetchImpl).catch(() => null);
+                    : await fetchVoicettHealth(
+                          env,
+                          opts.fetchImpl,
+                          FALLBACK_HEALTH_TIMEOUT_MS,
+                      ).catch(() => null);
                 const message =
                     err instanceof VoicettApiError
                         ? `${err.code} (${err.status})`
@@ -385,16 +455,21 @@ export async function fetchVoicettOverviewEnvelope(
                           ? err.message
                           : "unknown error";
                 return {
-                    online: healthProbe !== null,
-                    latency_ms: healthProbe?.latencyMs ?? Math.max(0, Date.now() - started),
-                    checked_at: checkedAt,
-                    error: message,
-                    health: healthProbe?.health ?? null,
-                    overview: null,
+                    value: {
+                        online: healthProbe !== null,
+                        latency_ms: healthProbe?.latencyMs ?? Math.max(0, Date.now() - started),
+                        checked_at: checkedAt,
+                        error: message,
+                        health: healthProbe?.health ?? null,
+                        overview: null,
+                    },
                 };
             }
         },
-        (res) => res.online && res.overview !== null,
+        (res) =>
+            res.online && res.overview !== null
+                ? VOICETT_READ_CACHE_TTL_MS
+                : VOICETT_NEGATIVE_CACHE_TTL_MS,
     );
 }
 
@@ -407,17 +482,19 @@ export async function fetchVoicettTimeSeries(
         typeof fetchImplOrOpts === "function"
             ? { fetchImpl: fetchImplOrOpts }
             : (fetchImplOrOpts ?? {});
-    return cachedRead(env, `timeseries:${range}`, opts, async () => {
-        const { data } = await requestVoicettJson<AdminTimeSeriesResponse>(
+    return cachedRead(env, `timeseries:${range}`, opts, async (previous) => {
+        const { data, etag } = await requestVoicettJson<AdminTimeSeriesResponse>(
             env,
             `/v1/admin/timeseries?range=${encodeURIComponent(range)}`,
             {
                 authenticated: true,
                 fetchImpl: opts.fetchImpl,
                 token: opts.token,
+                ifNoneMatch: previous?.etag,
+                cachedValue: previous?.value,
             },
         );
-        return data;
+        return { value: data, etag };
     });
 }
 
@@ -432,17 +509,19 @@ export async function fetchVoicettGuilds(
             ? { fetchImpl: fetchImplOrOpts }
             : (fetchImplOrOpts ?? {});
     const clamped = Math.max(1, Math.min(200, Math.trunc(limit)));
-    return cachedRead(env, `guilds:${range}:${clamped}`, opts, async () => {
-        const { data } = await requestVoicettJson<AdminGuildsResponse>(
+    return cachedRead(env, `guilds:${range}:${clamped}`, opts, async (previous) => {
+        const { data, etag } = await requestVoicettJson<AdminGuildsResponse>(
             env,
             `/v1/admin/guilds?range=${encodeURIComponent(range)}&limit=${clamped}`,
             {
                 authenticated: true,
                 fetchImpl: opts.fetchImpl,
                 token: opts.token,
+                ifNoneMatch: previous?.etag,
+                cachedValue: previous?.value,
             },
         );
-        return data;
+        return { value: data, etag };
     });
 }
 
@@ -453,17 +532,19 @@ export async function fetchVoicettDailyActivity(
 ): Promise<AdminDailyActivityResponse> {
     const resolved = opts ?? {};
     const clamped = Math.max(30, Math.min(365, Math.trunc(days)));
-    return cachedRead(env, `activity:${clamped}`, resolved, async () => {
-        const { data } = await requestVoicettJson<AdminDailyActivityResponse>(
+    return cachedRead(env, `activity:${clamped}`, resolved, async (previous) => {
+        const { data, etag } = await requestVoicettJson<AdminDailyActivityResponse>(
             env,
             `/v1/admin/activity?days=${clamped}`,
             {
                 authenticated: true,
                 fetchImpl: resolved.fetchImpl,
                 token: resolved.token,
+                ifNoneMatch: previous?.etag,
+                cachedValue: previous?.value,
             },
         );
-        return data;
+        return { value: data, etag };
     });
 }
 
@@ -475,17 +556,19 @@ export async function fetchVoicettFeedback(
 ): Promise<AdminFeedbackListResponse> {
     const resolved = opts ?? {};
     const clamped = Math.max(1, Math.min(200, Math.trunc(limit)));
-    return cachedRead(env, `feedback:${status}:${clamped}`, resolved, async () => {
-        const { data } = await requestVoicettJson<AdminFeedbackListResponse>(
+    return cachedRead(env, `feedback:${status}:${clamped}`, resolved, async (previous) => {
+        const { data, etag } = await requestVoicettJson<AdminFeedbackListResponse>(
             env,
             `/v1/admin/feedback?status=${encodeURIComponent(status)}&limit=${clamped}`,
             {
                 authenticated: true,
                 fetchImpl: resolved.fetchImpl,
                 token: resolved.token,
+                ifNoneMatch: previous?.etag,
+                cachedValue: previous?.value,
             },
         );
-        return data;
+        return { value: data, etag };
     });
 }
 

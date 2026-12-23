@@ -48,6 +48,10 @@ useHead({
                   : "Invite error";
         return `${prefix} - voicett`;
     }),
+    link: [
+        { rel: "dns-prefetch", href: "https://cdn.discordapp.com" },
+        { rel: "preconnect", href: "https://cdn.discordapp.com", crossorigin: "" },
+    ],
 });
 
 const quickCommands = [

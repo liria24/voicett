@@ -34,6 +34,7 @@ interface AdminClientCacheStore {
     guildsByRange: Partial<Record<TimeRange, TimedCacheEntry<AdminGuildsResponse>>>;
     uptimeByWindow: Partial<Record<UptimeWindow, TimedCacheEntry<AdminUptimeResponse>>>;
     dailyActivity: TimedCacheEntry<AdminDailyActivityResponse> | null;
+    railwaySummary: TimedCacheEntry<RailwayCostSnapshot> | null;
     railwayByRange: Partial<Record<"24h" | "7d", TimedCacheEntry<RailwayCostSnapshot>>>;
     feedbackByFilter: Partial<Record<FeedbackFilter, TimedCacheEntry<AdminFeedbackListResponse>>>;
     sourceControlByState: Partial<
@@ -49,12 +50,15 @@ const store: AdminClientCacheStore = {
     guildsByRange: {},
     uptimeByWindow: {},
     dailyActivity: null,
+    railwaySummary: null,
     railwayByRange: {},
     feedbackByFilter: {},
     sourceControlByState: {},
     sourceControlPackages: null,
     selectedUptimeWindow: "72h",
 };
+
+const inFlightRequests = new Map<string, Promise<unknown>>();
 
 const isBrowser = (): boolean => typeof window !== "undefined";
 
@@ -127,13 +131,50 @@ export const adminClientCache = {
         }
     },
 
+    /**
+     * Deduplicates concurrent client-side fetches sharing the same cache key so rapid
+     * tab switches never fire overlapping requests for identical admin endpoints.
+     */
+    dedup<T>(key: string, factory: () => Promise<T>): Promise<T> {
+        if (!isBrowser()) {
+            return factory();
+        }
+        const existing = inFlightRequests.get(key);
+        if (existing) {
+            return existing as Promise<T>;
+        }
+        const work = factory().finally(() => {
+            if (inFlightRequests.get(key) === work) {
+                inFlightRequests.delete(key);
+            }
+        });
+        inFlightRequests.set(key, work);
+        return work;
+    },
+
+    getRailwaySummary: (): RailwayCostSnapshot | null =>
+        readTimed(store.railwaySummary) ??
+        readTimed(store.railwayByRange["24h"]) ??
+        readTimed(store.railwayByRange["7d"]),
+    isRailwaySummaryFresh: (maxAgeMs: number): boolean =>
+        isFresh(store.railwaySummary, maxAgeMs) ||
+        isFresh(store.railwayByRange["24h"], maxAgeMs) ||
+        isFresh(store.railwayByRange["7d"], maxAgeMs),
+    setRailwaySummary(value: RailwayCostSnapshot): void {
+        if (isBrowser()) {
+            store.railwaySummary = wrapEntry(value);
+        }
+    },
+
     getRailway: (range: "24h" | "7d"): RailwayCostSnapshot | null =>
         readTimed(store.railwayByRange[range]),
     isRailwayFresh: (range: "24h" | "7d", maxAgeMs: number): boolean =>
         isFresh(store.railwayByRange[range], maxAgeMs),
     setRailway(range: "24h" | "7d", value: RailwayCostSnapshot): void {
         if (isBrowser()) {
-            store.railwayByRange[range] = wrapEntry(value);
+            const wrapped = wrapEntry(value);
+            store.railwayByRange[range] = wrapped;
+            store.railwaySummary = wrapped;
         }
     },
     clearRailway(range?: "24h" | "7d"): void {
@@ -144,6 +185,7 @@ export const adminClientCache = {
             delete store.railwayByRange[range];
         } else {
             store.railwayByRange = {};
+            store.railwaySummary = null;
         }
     },
 

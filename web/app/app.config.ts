@@ -1,6 +1,6 @@
 export default defineAppConfig({
     brand: {
-        icon: "/icon.png",
+        icon: "/icon-96.webp",
     },
     ui: {
         colors: {

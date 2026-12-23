@@ -11,7 +11,7 @@ import type { FetchLike } from "./voicett-client";
 export const INVITE_STATE_COOKIE_NAME = "voicett_invite_state";
 const INVITE_STATE_TTL_SECONDS = 600;
 const DISCORD_TOKEN_TIMEOUT_MS = 6000;
-const inviteHmacKeyCache = new Map<string, Promise<CryptoKey>>();
+const inviteHmacKeyCache = new Map<string, CryptoKey>();
 // Minimal permissions required for voicett slash commands & voice playback:
 // View Channels (1024) + Send Messages (2048) + Connect (1048576) + Speak (2097152) = 3148800
 export const VOICETT_BOT_PERMISSIONS = "3148800";
@@ -52,20 +52,20 @@ function constantTimeEqual(a: Uint8Array, b: Uint8Array): boolean {
     return diff === 0;
 }
 
-function importHmacKey(secret: string): Promise<CryptoKey> {
+async function importHmacKey(secret: string): Promise<CryptoKey> {
     const existing = inviteHmacKeyCache.get(secret);
     if (existing) {
         return existing;
     }
-    const promise = crypto.subtle.importKey(
+    const key = await crypto.subtle.importKey(
         "raw",
         new TextEncoder().encode(secret),
         { name: "HMAC", hash: "SHA-256" },
         false,
         ["sign", "verify"],
     );
-    inviteHmacKeyCache.set(secret, promise);
-    return promise;
+    inviteHmacKeyCache.set(secret, key);
+    return key;
 }
 
 function resolveStateSecret(env: EnvRecord): string {

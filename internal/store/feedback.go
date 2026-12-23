@@ -219,55 +219,44 @@ func (s *Store) UpdateFeedbackStatus(ctx context.Context, id int64, status strin
 		resolvedArg = now.Unix()
 	}
 
-	var updated bool
+	var (
+		ent        FeedbackEntry
+		createdSec int64
+		resolved   sql.NullInt64
+		found      bool
+	)
 	err := withImmediateTx(ctx, s.MainWriter(), func(tx *sql.Tx) error {
-		res, execErr := tx.ExecContext(ctx, `
+		scanErr := tx.QueryRowContext(ctx, `
 			UPDATE feedback
 			SET status = ?, resolved_at = ?
-			WHERE id = ?;
-		`, normStatus, resolvedArg, id)
-		if execErr != nil {
-			return fmt.Errorf("update feedback status: %w", execErr)
+			WHERE id = ?
+			RETURNING id, category, message, status, guild_id, guild_name, user_id, user_name, created_at, resolved_at;
+		`, normStatus, resolvedArg, id).Scan(
+			&ent.ID,
+			&ent.Category,
+			&ent.Message,
+			&ent.Status,
+			&ent.GuildID,
+			&ent.GuildName,
+			&ent.UserID,
+			&ent.UserName,
+			&createdSec,
+			&resolved,
+		)
+		if scanErr == sql.ErrNoRows {
+			return nil
 		}
-		n, nErr := res.RowsAffected()
-		if nErr != nil {
-			return fmt.Errorf("feedback rows affected: %w", nErr)
+		if scanErr != nil {
+			return fmt.Errorf("update feedback status: %w", scanErr)
 		}
-		updated = n > 0
+		found = true
 		return nil
 	})
 	if err != nil {
 		return nil, err
 	}
-	if !updated {
+	if !found {
 		return nil, nil
-	}
-
-	var (
-		ent        FeedbackEntry
-		createdSec int64
-		resolved   sql.NullInt64
-	)
-	if err := s.MainReader().QueryRowContext(ctx, `
-		SELECT id, category, message, status, guild_id, guild_name, user_id, user_name, created_at, resolved_at
-		FROM feedback
-		WHERE id = ?;
-	`, id).Scan(
-		&ent.ID,
-		&ent.Category,
-		&ent.Message,
-		&ent.Status,
-		&ent.GuildID,
-		&ent.GuildName,
-		&ent.UserID,
-		&ent.UserName,
-		&createdSec,
-		&resolved,
-	); err != nil {
-		if err == sql.ErrNoRows {
-			return nil, nil
-		}
-		return nil, fmt.Errorf("reload feedback row: %w", err)
 	}
 	ent.CreatedAt = time.Unix(createdSec, 0).UTC()
 	if resolved.Valid {

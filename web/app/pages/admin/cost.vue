@@ -2,6 +2,7 @@
 import type { ChartSeries } from "~/components/LineChart.vue";
 import type { SegmentedOption } from "~/components/SegmentedControl.vue";
 import { adminClientCache } from "~/utils/admin-cache";
+import type { OverviewEnvelope } from "~~/shared/types/dashboard";
 import type { RailwayCostSnapshot } from "~~/shared/types/railway";
 import type { AdminGuildsResponse } from "~~/shared/types/voicett";
 import {
@@ -28,6 +29,7 @@ useHead({
 type CostRange = "24h" | "7d";
 
 const COST_CACHE_TTL_MS = 120_000;
+const OVERVIEW_CACHE_TTL_MS = 30_000;
 
 const selectedRange = ref<CostRange>("24h");
 const errorMessage = ref<string | null>(null);
@@ -37,11 +39,34 @@ const rangeOptions: readonly SegmentedOption<CostRange>[] = [
     { value: "7d", label: "7d" },
 ];
 
+const reqFetch = useRequestFetch();
+
+// SSR-embed the lightweight overview snapshot (includes `usage_30d` scalar totals), avoiding
+// the old 200-guild payload fetch while keeping slow Railway GraphQL off the SSR critical path.
+const { data: initialOverview } = await useAsyncData<OverviewEnvelope | null>(
+    "admin-cost-overview",
+    () =>
+        adminClientCache.isOverviewFresh(OVERVIEW_CACHE_TTL_MS)
+            ? Promise.resolve(adminClientCache.getOverview())
+            : adminClientCache.dedup("overview", () =>
+                  reqFetch<OverviewEnvelope>("/api/admin/overview").catch(() => null),
+              ),
+);
+
+const overview = ref<OverviewEnvelope | null>(
+    initialOverview.value ?? adminClientCache.getOverview(),
+);
+if (import.meta.client && initialOverview.value && !adminClientCache.isOverviewFresh(OVERVIEW_CACHE_TTL_MS)) {
+    adminClientCache.setOverview(initialOverview.value);
+}
+
 const snapshotsByRange = ref<Partial<Record<CostRange, RailwayCostSnapshot>>>({
     "24h": adminClientCache.getRailway("24h") ?? undefined,
     "7d": adminClientCache.getRailway("7d") ?? undefined,
 });
 
+const railwaySummary = ref<RailwayCostSnapshot | null>(adminClientCache.getRailwaySummary());
+// Fallback only when talking to an older Go backend without `overview.usage_30d`.
 const guilds30d = ref<AdminGuildsResponse | null>(adminClientCache.getGuilds("30d"));
 
 const fetchTask = useAbortableTask();
@@ -59,10 +84,17 @@ function handleAuthFailure(res: Response): boolean {
 
 function storeSnapshot(snap: RailwayCostSnapshot): void {
     adminClientCache.setRailway(snap.range, snap);
+    railwaySummary.value = snap;
     snapshotsByRange.value = {
         ...snapshotsByRange.value,
         [snap.range]: snap,
     };
+}
+
+function handleRangeHover(range: CostRange): void {
+    if (range !== selectedRange.value) {
+        void prefetchRange(range);
+    }
 }
 
 function prefetchRange(range: CostRange): Promise<RailwayCostSnapshot | null> {
@@ -160,25 +192,29 @@ async function loadInitial(): Promise<void> {
     const hasFreshRange =
         Boolean(snapshotsByRange.value[range]?.metrics.length) &&
         adminClientCache.isRailwayFresh(range, COST_CACHE_TTL_MS);
-    const hasFreshGuilds =
-        Boolean(guilds30d.value) && adminClientCache.isGuildsFresh("30d", COST_CACHE_TTL_MS);
+    const hasUsage30d = Boolean(overview.value?.overview?.usage_30d);
+    const needOverview = !overview.value && !adminClientCache.isOverviewFresh(OVERVIEW_CACHE_TTL_MS);
+    const needFallbackGuilds =
+        !hasUsage30d &&
+        Boolean(overview.value?.overview) &&
+        (!guilds30d.value || !adminClientCache.isGuildsFresh("30d", COST_CACHE_TTL_MS));
 
-    if (hasFreshRange && hasFreshGuilds) {
-        void prefetchRange(range === "24h" ? "7d" : "24h");
+    if (hasFreshRange && !needOverview && !needFallbackGuilds) {
         return;
     }
 
     await fetchTask.run(async ({ signal, isCurrent }) => {
         try {
-            const [rwRes, guildsRes] = await Promise.all([
+            const [rwRes, ovRes, guildsRes] = await Promise.all([
                 hasFreshRange
                     ? Promise.resolve(null)
                     : fetch(`/api/admin/railway?range=${range}&refresh=0`, { signal }),
-                hasFreshGuilds
-                    ? Promise.resolve(null)
-                    : fetch("/api/admin/guilds?range=30d&limit=200", { signal }),
+                needOverview ? fetch("/api/admin/overview", { signal }) : Promise.resolve(null),
+                needFallbackGuilds
+                    ? fetch("/api/admin/guilds?range=30d&limit=200", { signal })
+                    : Promise.resolve(null),
             ]);
-            for (const res of [rwRes, guildsRes]) {
+            for (const res of [rwRes, ovRes, guildsRes]) {
                 if (res && handleAuthFailure(res)) {
                     return;
                 }
@@ -192,6 +228,13 @@ async function loadInitial(): Promise<void> {
                     storeSnapshot(data);
                 }
             }
+            if (ovRes && ovRes.ok) {
+                const ovData = (await ovRes.json()) as OverviewEnvelope;
+                if (isCurrent()) {
+                    overview.value = ovData;
+                    adminClientCache.setOverview(ovData);
+                }
+            }
             if (guildsRes && guildsRes.ok) {
                 const gData = (await guildsRes.json()) as AdminGuildsResponse;
                 if (isCurrent()) {
@@ -203,9 +246,6 @@ async function loadInitial(): Promise<void> {
             // Handled cleanly on manual refresh.
         }
     });
-
-    // Warm the sibling range only after initial core snapshot resolves so Railway core cache is hit.
-    void prefetchRange(range === "24h" ? "7d" : "24h");
 }
 
 async function refreshAll(): Promise<void> {
@@ -217,11 +257,11 @@ async function refreshAll(): Promise<void> {
 
     await fetchTask.run(async ({ signal, isCurrent }) => {
         try {
-            const [rwRes, guildsRes] = await Promise.all([
+            const [rwRes, ovRes] = await Promise.all([
                 fetch(`/api/admin/railway?range=${range}&refresh=1`, { signal }),
-                fetch("/api/admin/guilds?range=30d&limit=200&refresh=1", { signal }),
+                fetch("/api/admin/overview?refresh=1", { signal }),
             ]);
-            for (const res of [rwRes, guildsRes]) {
+            for (const res of [rwRes, ovRes]) {
                 if (handleAuthFailure(res)) {
                     return;
                 }
@@ -236,14 +276,14 @@ async function refreshAll(): Promise<void> {
                 if (isCurrent() && data.range === range) {
                     adminClientCache.clearRailway(sibling);
                     snapshotsByRange.value = { [range]: data };
-                    adminClientCache.setRailway(range, data);
+                    storeSnapshot(data);
                 }
             }
-            if (guildsRes.ok) {
-                const gData = (await guildsRes.json()) as AdminGuildsResponse;
+            if (ovRes.ok) {
+                const ovData = (await ovRes.json()) as OverviewEnvelope;
                 if (isCurrent()) {
-                    guilds30d.value = gData;
-                    adminClientCache.setGuilds("30d", gData);
+                    overview.value = ovData;
+                    adminClientCache.setOverview(ovData);
                 }
             }
         } catch {
@@ -254,9 +294,9 @@ async function refreshAll(): Promise<void> {
     });
 }
 
-onMounted(() => {
+if (import.meta.client) {
     void loadInitial();
-});
+}
 
 onBeforeUnmount(() => {
     prefetchController?.abort();
@@ -267,16 +307,23 @@ const activeRangeSnapshot = computed<RailwayCostSnapshot | null>(
     () => snapshotsByRange.value[selectedRange.value] ?? null,
 );
 
-// Range-independent billing/volume/deployment summary falls back cleanly to the sibling cache.
+// Range-independent billing/volume/deployment summary falls back cleanly to summary/sibling cache.
 const railway = computed<RailwayCostSnapshot | null>(
     () =>
         activeRangeSnapshot.value ??
         snapshotsByRange.value["24h"] ??
         snapshotsByRange.value["7d"] ??
-        null,
+        railwaySummary.value,
 );
 
 const total30dStats = computed(() => {
+    const direct = overview.value?.overview?.usage_30d;
+    if (direct) {
+        return {
+            requests: direct.requests,
+            vcHours: direct.active_vc_seconds / 3600,
+        };
+    }
     const list = guilds30d.value?.guilds ?? [];
     let reqs = 0;
     let vcSeconds = 0;
@@ -398,6 +445,7 @@ const chartsPending = computed(
                 :options="rangeOptions"
                 label="Time range"
                 @update:model-value="selectRange($event)"
+                @hover="handleRangeHover($event)"
             />
         </template>
 

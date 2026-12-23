@@ -357,9 +357,15 @@ type TelemetryCollector struct {
 	windowStartUnix atomic.Int64
 
 	sampleMu        sync.Mutex
+	lastSampleAt    time.Time
 	lastVVPID       int
 	lastVVEvictions uint64
 	lastPruneUnix   int64
+
+	rollupBackfillMu    sync.Mutex
+	rollupBackfillAt    time.Time
+	rollupBackfillSince string
+	rollupBackfillByDay map[string]store.DailyActivityRow
 
 	guildMu      sync.Mutex
 	guildPending map[guildDayKey]*guildUsagePending
@@ -1183,6 +1189,108 @@ func (c *TelemetryCollector) TimeSeries(ctx context.Context, since time.Time) ([
 	return out, nil
 }
 
+// SampleOnceBounded samples running processes at most once per minInterval with a bounded
+// context timeout so admin API snapshots never stall waiting on a busy voicevox-go UDS probe.
+func (c *TelemetryCollector) SampleOnceBounded(ctx context.Context, minInterval, probeTimeout time.Duration) {
+	now := c.nowFn().UTC()
+	c.sampleMu.Lock()
+	recent := !c.lastSampleAt.IsZero() && now.Sub(c.lastSampleAt) < minInterval
+	c.sampleMu.Unlock()
+	if recent {
+		return
+	}
+	sCtx := ctx
+	var cancel context.CancelFunc
+	if probeTimeout > 0 {
+		sCtx, cancel = context.WithTimeout(ctx, probeTimeout)
+		defer cancel()
+	}
+	c.SampleOnce(sCtx)
+	c.sampleMu.Lock()
+	c.lastSampleAt = c.nowFn().UTC()
+	c.sampleMu.Unlock()
+}
+
+type guildActivityOverviewQuerier interface {
+	QueryGuildActivityOverview(ctx context.Context, since24h, since7d, since30d string) (store.GuildActivityOverviewRow, error)
+}
+
+// GuildActivityOverviewResult summarizes distinct active guild counts (24h/7d) and 30d scalar totals.
+type GuildActivityOverviewResult struct {
+	ActiveGuilds24h   int
+	ActiveGuilds7d    int
+	Requests30d       int64
+	ActiveVCSeconds30 int64
+}
+
+// GuildActivityOverview computes 24h/7d distinct active guild counts and 30d request/VC totals
+// in a single pass over guild_usage_daily + live unflushed activity without per-guild sorting.
+func (c *TelemetryCollector) GuildActivityOverview(ctx context.Context, now time.Time) (GuildActivityOverviewResult, error) {
+	now = now.UTC()
+	since24h := now.Add(-24 * time.Hour).Format("2006-01-02")
+	since7d := now.Add(-7 * 24 * time.Hour).Format("2006-01-02")
+	since30d := now.Add(-30 * 24 * time.Hour).Format("2006-01-02")
+
+	active24h := make(map[string]struct{})
+	active7d := make(map[string]struct{})
+	var req30d int64
+	var vcSec30d int64
+
+	if c.store != nil {
+		if fast, ok := c.store.(guildActivityOverviewQuerier); ok {
+			row, err := fast.QueryGuildActivityOverview(ctx, since24h, since7d, since30d)
+			if err != nil {
+				return GuildActivityOverviewResult{}, err
+			}
+			active24h = row.ActiveGuilds24h
+			active7d = row.ActiveGuilds7d
+			req30d = row.Requests30d
+			vcSec30d = row.ActiveVCSeconds30
+		} else {
+			rows30d, err := c.store.QueryGuildUsageSince(ctx, since30d)
+			if err != nil {
+				return GuildActivityOverviewResult{}, err
+			}
+			for _, r := range rows30d {
+				req30d += r.Requests
+				vcSec30d += r.ActiveVCSeconds
+				if r.LastActiveDay >= since7d {
+					active7d[r.GuildID] = struct{}{}
+					if r.LastActiveDay >= since24h {
+						active24h[r.GuildID] = struct{}{}
+					}
+				}
+			}
+		}
+	}
+
+	c.guildMu.Lock()
+	if len(c.activeGuilds) > 0 {
+		c.creditActiveGuildsLocked(now)
+	}
+	for k, p := range c.guildPending {
+		if k.dayUTC < since30d {
+			continue
+		}
+		req30d += p.requests
+		vcSec30d += p.activeVCSeconds
+		if k.dayUTC >= since7d {
+			active7d[k.guildID] = struct{}{}
+			if k.dayUTC >= since24h {
+				active24h[k.guildID] = struct{}{}
+			}
+		}
+	}
+	c.guildMu.Unlock()
+
+	return GuildActivityOverviewResult{
+		ActiveGuilds24h:   len(active24h),
+		ActiveGuilds7d:    len(active7d),
+		Requests30d:       req30d,
+		ActiveVCSeconds30: vcSec30d,
+	}, nil
+}
+
 // GuildUsageSince returns per-guild daily usage aggregates from sinceDayUTC through live unflushed activity.
 func (c *TelemetryCollector) GuildUsageSince(ctx context.Context, since time.Time) ([]store.GuildUsageAggregate, error) {
 	now := c.nowFn().UTC()
@@ -1263,34 +1371,21 @@ func (c *TelemetryCollector) DailyActivitySince(ctx context.Context, since time.
 		}
 
 		// Backfill any day where hourly telemetry_rollup recorded usage prior to guild_usage_daily.
-		if rollups, rErr := c.store.QueryTelemetryRollup(ctx, since); rErr == nil {
-			rollupByDay := make(map[string]*store.DailyActivityRow)
-			for _, r := range rollups {
-				day := time.Unix(r.WindowStart, 0).UTC().Format("2006-01-02")
-				if day < sinceDay {
-					continue
-				}
-				agg := rollupByDay[day]
-				if agg == nil {
-					agg = &store.DailyActivityRow{DayUTC: day}
-					rollupByDay[day] = agg
-				}
-				agg.Requests += r.Requests
-				agg.CacheHits += r.CacheHits
-				agg.Errors += r.Errors
-				agg.AudioMsSum += r.AudioMsSum
+		// Cached for 10m to avoid re-scanning up to 6,480 rollup rows on every /v1/admin/activity request.
+		rollupByDay := c.cachedRollupBackfillByDay(ctx, since, sinceDay, now)
+		for day, rAgg := range rollupByDay {
+			if day < sinceDay {
+				continue
 			}
-			for day, rAgg := range rollupByDay {
-				cur := byDay[day]
-				if cur == nil {
-					cp := *rAgg
-					byDay[day] = &cp
-				} else if rAgg.Requests > cur.Requests {
-					cur.Requests = rAgg.Requests
-					cur.CacheHits = max(cur.CacheHits, rAgg.CacheHits)
-					cur.Errors = max(cur.Errors, rAgg.Errors)
-					cur.AudioMsSum = max(cur.AudioMsSum, rAgg.AudioMsSum)
-				}
+			cur := byDay[day]
+			if cur == nil {
+				cp := rAgg
+				byDay[day] = &cp
+			} else if rAgg.Requests > cur.Requests {
+				cur.Requests = rAgg.Requests
+				cur.CacheHits = max(cur.CacheHits, rAgg.CacheHits)
+				cur.Errors = max(cur.Errors, rAgg.Errors)
+				cur.AudioMsSum = max(cur.AudioMsSum, rAgg.AudioMsSum)
 			}
 		}
 	}
@@ -1354,4 +1449,44 @@ func (c *TelemetryCollector) DailyActivitySince(ctx context.Context, since time.
 		return strings.Compare(a.DayUTC, b.DayUTC)
 	})
 	return out, nil
+}
+
+func (c *TelemetryCollector) cachedRollupBackfillByDay(ctx context.Context, since time.Time, sinceDay string, now time.Time) map[string]store.DailyActivityRow {
+	const backfillCacheTTL = 10 * time.Minute
+	c.rollupBackfillMu.Lock()
+	if c.rollupBackfillByDay != nil &&
+		!c.rollupBackfillAt.IsZero() &&
+		now.Sub(c.rollupBackfillAt) < backfillCacheTTL &&
+		c.rollupBackfillSince <= sinceDay {
+		cached := c.rollupBackfillByDay
+		c.rollupBackfillMu.Unlock()
+		return cached
+	}
+	c.rollupBackfillMu.Unlock()
+
+	rollups, err := c.store.QueryTelemetryRollup(ctx, since)
+	if err != nil {
+		return nil
+	}
+	aggByDay := make(map[string]store.DailyActivityRow)
+	for _, r := range rollups {
+		day := time.Unix(r.WindowStart, 0).UTC().Format("2006-01-02")
+		if day < sinceDay {
+			continue
+		}
+		agg := aggByDay[day]
+		agg.DayUTC = day
+		agg.Requests += r.Requests
+		agg.CacheHits += r.CacheHits
+		agg.Errors += r.Errors
+		agg.AudioMsSum += r.AudioMsSum
+		aggByDay[day] = agg
+	}
+
+	c.rollupBackfillMu.Lock()
+	c.rollupBackfillByDay = aggByDay
+	c.rollupBackfillAt = now
+	c.rollupBackfillSince = sinceDay
+	c.rollupBackfillMu.Unlock()
+	return aggByDay
 }

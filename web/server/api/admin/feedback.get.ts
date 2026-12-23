@@ -1,5 +1,8 @@
 import { defineAdminApiHandler } from "../../utils/admin-api";
-import { listFeedbackIssueLinks } from "../../utils/feedback-issues";
+import {
+    listFeedbackIssueLinks,
+    listRecentFeedbackIssueLinks,
+} from "../../utils/feedback-issues";
 import { resolveSourceControlConfig } from "../../utils/source-control-client";
 import { fetchVoicettFeedback, normalizeFeedbackFilter } from "../../utils/voicett-client";
 
@@ -9,12 +12,23 @@ export default defineAdminApiHandler(
         const rawLimit = Number(query.get("limit") ?? "100");
         const limit =
             Number.isFinite(rawLimit) && rawLimit > 0 ? Math.min(200, Math.trunc(rawLimit)) : 100;
-        const response = await fetchVoicettFeedback(env, status, limit, { refresh });
         const scConfig = resolveSourceControlConfig(env);
-        const links = await listFeedbackIssueLinks(
-            env,
-            response.items.map((item) => item.id),
-        );
+        const [response, recent] = await Promise.all([
+            fetchVoicettFeedback(env, status, limit, { refresh }),
+            listRecentFeedbackIssueLinks(env, 500),
+        ]);
+        const links = recent.links;
+        if (recent.truncated) {
+            const missingIds = response.items
+                .map((item) => item.id)
+                .filter((id) => !links.has(id));
+            if (missingIds.length > 0) {
+                const extra = await listFeedbackIssueLinks(env, missingIds);
+                for (const [id, link] of extra) {
+                    links.set(id, link);
+                }
+            }
+        }
         return {
             ...response,
             issue_creation_enabled: scConfig.configured && !scConfig.readOnly,
