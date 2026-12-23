@@ -40,6 +40,14 @@ export default defineConfig({
                 custom_domain: true,
             },
         ],
+        d1_databases: [
+            {
+                binding: "DB",
+                database_name: "voicett-web",
+                database_id: "047f929a-6fcd-4897-b4f6-f5f46e00fbaf",
+                migrations_dir: "src/db/migrations",
+            },
+        ],
         oidc_tokens: [
             {
                 binding: "VOICETT_OIDC",
