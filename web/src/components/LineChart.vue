@@ -151,8 +151,12 @@ const yTicks = computed(() => {
             formatted = Math.round(val).toString();
         } else if (maxVal >= 1) {
             formatted = val.toFixed(1);
-        } else {
+        } else if (maxVal >= 0.05) {
             formatted = val.toFixed(2);
+        } else if (maxVal >= 0.005) {
+            formatted = val.toFixed(3);
+        } else {
+            formatted = val.toFixed(4);
         }
         ticks.push({
             y: padTop + (plotHeight.value / steps) * i,
@@ -189,7 +193,11 @@ function formatPointValue(v: number): string {
         ? String(v)
         : v >= 10
           ? v.toFixed(1)
-          : v.toFixed(2);
+          : v >= 0.05
+            ? v.toFixed(2)
+            : v >= 0.005
+              ? v.toFixed(3)
+              : v.toFixed(4);
     return props.unit ? `${formatted} ${props.unit}` : formatted;
 }
 </script>

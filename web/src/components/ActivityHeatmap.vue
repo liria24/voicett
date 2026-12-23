@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { type CSSProperties, computed, ref } from "vue";
+import { type CSSProperties, computed, nextTick, onMounted, ref, watch } from "vue";
 import type { AdminDailyActivityResponse, DailyActivityItem } from "../types/voicett";
 import {
     formatAudioMs,
@@ -36,6 +36,25 @@ const leftPad = 32;
 const topPad = 20;
 
 const hoveredCell = ref<HeatmapCell | null>(null);
+const scrollContainer = ref<HTMLDivElement | null>(null);
+
+function scrollToLatest(): void {
+    const el = scrollContainer.value;
+    if (el && el.scrollWidth > el.clientWidth) {
+        el.scrollLeft = el.scrollWidth;
+    }
+}
+
+onMounted(() => {
+    void nextTick(scrollToLatest);
+});
+
+watch(
+    () => props.activity,
+    () => {
+        void nextTick(scrollToLatest);
+    },
+);
 
 function isoDayUtc(d: Date): string {
     return d.toISOString().slice(0, 10);
@@ -215,7 +234,7 @@ const legendLevels: Array<0 | 1 | 2 | 3 | 4> = [0, 1, 2, 3, 4];
         />
 
         <div v-else class="relative" @mouseleave="hoveredCell = null">
-            <div class="overflow-x-auto pb-1">
+            <div ref="scrollContainer" class="overflow-x-auto pb-1">
                 <svg
                     :viewBox="`0 0 ${svgWidth} ${svgHeight}`"
                     class="block h-auto w-full min-w-[700px] select-none"
