@@ -6,10 +6,11 @@ import { normalizeUptimeWindow } from "../../utils/voicett-client";
 
 export default defineHandler(async (event): Promise<PublicUptimeResponse> => {
     const env = getRuntimeEnv(event);
-    const query = new URL(event.req.url).searchParams;
-    const window = normalizeUptimeWindow(query.get("window") ?? undefined);
+    const reqUrl = new URL(event.req.url);
+    const window = normalizeUptimeWindow(reqUrl.searchParams.get("window") ?? undefined);
 
     const payload = await fetchPublicUptime(env, window, {
+        cacheOrigin: reqUrl.origin,
         waitUntil: (promise) => scheduleWaitUntil(event, promise),
     });
 

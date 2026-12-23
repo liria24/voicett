@@ -32,9 +32,11 @@ function getEdgeCache(): Cache | null {
     return storage.default ?? null;
 }
 
-function edgeCacheRequest(kind: "fresh" | "fallback", key: string): Request {
+const DEFAULT_CACHE_ORIGIN = "https://voicett.liria.me";
+
+function edgeCacheRequest(kind: "fresh" | "fallback", key: string, origin: string): Request {
     return new Request(
-        `https://voicett-cache.internal/public-uptime-v1/${kind}/${encodeURIComponent(key)}`,
+        `${origin}/__internal-cache/public-uptime-v1/${kind}/${encodeURIComponent(key)}`,
     );
 }
 
@@ -66,6 +68,7 @@ function ttlForStatus(status: PublicServiceStatus): number {
 async function readFreshCache(
     edgeCache: Cache | null,
     cacheKey: string,
+    cacheOrigin: string,
     nowMs: number,
 ): Promise<PublicUptimeResponse | null> {
     const mem = responseMemoryCache.get(cacheKey);
@@ -74,7 +77,9 @@ async function readFreshCache(
     }
     if (edgeCache) {
         try {
-            const cachedRes = await edgeCache.match(edgeCacheRequest("fresh", cacheKey));
+            const cachedRes = await edgeCache.match(
+                edgeCacheRequest("fresh", cacheKey, cacheOrigin),
+            );
             if (cachedRes) {
                 const parsed = (await cachedRes.json()) as PublicUptimeResponse;
                 const checkedMs = Date.parse(parsed.checked_at);
@@ -99,6 +104,7 @@ async function readFreshCache(
 async function readFallbackUptime(
     edgeCache: Cache | null,
     cacheKey: string,
+    cacheOrigin: string,
 ): Promise<AdminUptimeResponse | null> {
     const mem = fallbackUptimeCache.get(cacheKey);
     if (mem) {
@@ -106,7 +112,9 @@ async function readFallbackUptime(
     }
     if (edgeCache) {
         try {
-            const cachedRes = await edgeCache.match(edgeCacheRequest("fallback", cacheKey));
+            const cachedRes = await edgeCache.match(
+                edgeCacheRequest("fallback", cacheKey, cacheOrigin),
+            );
             if (cachedRes) {
                 const parsed = (await cachedRes.json()) as AdminUptimeResponse;
                 fallbackUptimeCache.set(cacheKey, parsed);
@@ -123,6 +131,7 @@ function writeEdgeCache(
     edgeCache: Cache | null,
     kind: "fresh" | "fallback",
     cacheKey: string,
+    cacheOrigin: string,
     payload: unknown,
     maxAgeSeconds: number,
     waitUntilFn?: (promise: Promise<unknown>) => void,
@@ -132,7 +141,7 @@ function writeEdgeCache(
     }
     const work = edgeCache
         .put(
-            edgeCacheRequest(kind, cacheKey),
+            edgeCacheRequest(kind, cacheKey, cacheOrigin),
             new Response(JSON.stringify(payload), {
                 headers: {
                     "Content-Type": "application/json",
@@ -158,6 +167,7 @@ export interface FetchPublicUptimeOptions {
     nowMs?: number;
     fetchImpl?: FetchLike;
     waitUntil?: (promise: Promise<unknown>) => void;
+    cacheOrigin?: string;
 }
 
 /**
@@ -175,9 +185,10 @@ export async function fetchPublicUptime(
     const nowMs = options?.nowMs ?? Date.now();
     const baseUrl = readEnvString(env, "VOICETT_API_BASE_URL") ?? "";
     const cacheKey = `${baseUrl}|${window}`;
+    const cacheOrigin = options?.cacheOrigin ?? DEFAULT_CACHE_ORIGIN;
     const edgeCache = options?.fetchImpl ? null : getEdgeCache();
 
-    const cached = await readFreshCache(edgeCache, cacheKey, nowMs);
+    const cached = await readFreshCache(edgeCache, cacheKey, cacheOrigin, nowMs);
     if (cached) {
         return cached;
     }
@@ -221,12 +232,13 @@ export async function fetchPublicUptime(
                 edgeCache,
                 "fallback",
                 cacheKey,
+                cacheOrigin,
                 uptimePayload,
                 PUBLIC_UPTIME_FALLBACK_TTL_SECONDS,
                 options?.waitUntil,
             );
         } else {
-            const fallback = await readFallbackUptime(edgeCache, cacheKey);
+            const fallback = await readFallbackUptime(edgeCache, cacheKey, cacheOrigin);
             if (fallback) {
                 uptimePayload = fallback;
                 stale = true;
@@ -250,6 +262,7 @@ export async function fetchPublicUptime(
             edgeCache,
             "fresh",
             cacheKey,
+            cacheOrigin,
             response,
             Math.floor(ttlMs / 1000),
             options?.waitUntil,
