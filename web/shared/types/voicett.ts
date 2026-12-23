@@ -1,3 +1,5 @@
+import type { FeedbackLinkedIssue } from "./source-control";
+
 export type TimeRange = "24h" | "7d" | "30d";
 
 export interface VoicevoxPoolPolicy {
@@ -282,6 +284,7 @@ export interface AdminFeedbackItem {
     user_name: string;
     created_at: string;
     resolved_at?: string;
+    linked_issue?: FeedbackLinkedIssue;
 }
 
 export interface AdminFeedbackListResponse {
@@ -289,10 +292,20 @@ export interface AdminFeedbackListResponse {
     status: FeedbackFilter;
     counts: AdminFeedbackCounts;
     items: AdminFeedbackItem[];
+    issue_creation_enabled?: boolean;
+    issue_repo?: string;
 }
 
 export interface AdminFeedbackUpdateResponse {
     timestamp: string;
     item: AdminFeedbackItem;
     counts: AdminFeedbackCounts;
+}
+
+export interface AdminFeedbackIssueCreateResponse {
+    linked_issue: FeedbackLinkedIssue;
+    already_existed: boolean;
+    resolved_feedback: boolean;
+    resolve_warning?: string;
+    feedback_update?: AdminFeedbackUpdateResponse;
 }

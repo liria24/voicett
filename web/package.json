@@ -20,6 +20,7 @@
         "@vite-hub/mcp": "0.17.0",
         "better-auth": "1.7.31",
         "drizzle-orm": "1.0.0-rc.6",
+        "forges": "^0.4.1",
         "nitro": "3.0.261221-rc",
         "nuxt": "5.0.0-alpha.0",
         "vite-hub": "0.17.0",

@@ -2,6 +2,11 @@ import { onMounted, ref } from "vue";
 import type { OverviewEnvelope } from "~~/shared/types/dashboard";
 import type { RailwayCostSnapshot } from "~~/shared/types/railway";
 import type {
+    SourceControlPackagesSnapshot,
+    SourceControlSnapshot,
+    SourceControlThreadState,
+} from "~~/shared/types/source-control";
+import type {
     AdminDailyActivityResponse,
     AdminFeedbackListResponse,
     AdminGuildsResponse,
@@ -31,6 +36,10 @@ interface AdminClientCacheStore {
     dailyActivity: TimedCacheEntry<AdminDailyActivityResponse> | null;
     railwayByRange: Partial<Record<"24h" | "7d", TimedCacheEntry<RailwayCostSnapshot>>>;
     feedbackByFilter: Partial<Record<FeedbackFilter, TimedCacheEntry<AdminFeedbackListResponse>>>;
+    sourceControlByState: Partial<
+        Record<SourceControlThreadState, TimedCacheEntry<SourceControlSnapshot>>
+    >;
+    sourceControlPackages: TimedCacheEntry<SourceControlPackagesSnapshot> | null;
     selectedUptimeWindow: UptimeWindow;
 }
 
@@ -42,6 +51,8 @@ const store: AdminClientCacheStore = {
     dailyActivity: null,
     railwayByRange: {},
     feedbackByFilter: {},
+    sourceControlByState: {},
+    sourceControlPackages: null,
     selectedUptimeWindow: "72h",
 };
 
@@ -161,6 +172,41 @@ export const adminClientCache = {
     setSelectedUptimeWindow(window: UptimeWindow): void {
         if (isBrowser()) {
             store.selectedUptimeWindow = window;
+        }
+    },
+
+    getSourceControl: (state: SourceControlThreadState): SourceControlSnapshot | null =>
+        readTimed(store.sourceControlByState[state]),
+    isSourceControlFresh: (state: SourceControlThreadState, maxAgeMs: number): boolean =>
+        isFresh(store.sourceControlByState[state], maxAgeMs),
+    setSourceControl(state: SourceControlThreadState, value: SourceControlSnapshot): void {
+        if (isBrowser()) {
+            store.sourceControlByState[state] = wrapEntry(value);
+        }
+    },
+    clearSourceControl(state?: SourceControlThreadState): void {
+        if (!isBrowser()) {
+            return;
+        }
+        if (state) {
+            delete store.sourceControlByState[state];
+        } else {
+            store.sourceControlByState = {};
+        }
+    },
+
+    getSourceControlPackages: (): SourceControlPackagesSnapshot | null =>
+        readTimed(store.sourceControlPackages),
+    isSourceControlPackagesFresh: (maxAgeMs: number): boolean =>
+        isFresh(store.sourceControlPackages, maxAgeMs),
+    setSourceControlPackages(value: SourceControlPackagesSnapshot): void {
+        if (isBrowser()) {
+            store.sourceControlPackages = wrapEntry(value);
+        }
+    },
+    clearSourceControlPackages(): void {
+        if (isBrowser()) {
+            store.sourceControlPackages = null;
         }
     },
 };

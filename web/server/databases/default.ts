@@ -30,6 +30,15 @@ export const uptimeMonitorState = sqliteTable("uptime_monitor_state", {
     lastLatencyMs: integer("last_latency_ms"),
 });
 
+export const feedbackIssues = sqliteTable("feedback_issues", {
+    feedbackId: integer("feedback_id").primaryKey(),
+    repo: text("repo").notNull(),
+    issueNumber: integer("issue_number").notNull(),
+    issueUrl: text("issue_url").notNull(),
+    issueTitle: text("issue_title").notNull(),
+    createdAt: integer("created_at").notNull(),
+});
+
 export default defineDatabase({
     cloudflare: {
         binding: "DB",
@@ -40,5 +49,6 @@ export default defineDatabase({
         uptimeMinutes,
         uptimeHourly,
         uptimeMonitorState,
+        feedbackIssues,
     },
 });
