@@ -1,0 +1,704 @@
+import type {
+    RailwayCostBreakdownItem,
+    RailwayCostSnapshot,
+    RailwayDeploymentInfo,
+    RailwayMetricPoint,
+    RailwayMetricSeries,
+    RailwayVolumeStatus,
+} from "../../shared/types/railway";
+import { type EnvRecord, isRecord, readEnvString } from "./env";
+import type { FetchLike } from "./voicett-client";
+
+const RAILWAY_GRAPHQL_ENDPOINT = "https://backboard.railway.com/graphql/v2";
+const RAILWAY_TIMEOUT_MS = 8000;
+const RAILWAY_CACHE_TTL_MS = 120_000;
+const MAX_CHART_POINTS = 180;
+
+const USAGE_MEASUREMENTS = [
+    "CPU_USAGE",
+    "MEMORY_USAGE_GB",
+    "DISK_USAGE_GB",
+    "NETWORK_TX_GB",
+] as const;
+
+// Only request the two series actually plotted on the Cost dashboard.
+const METRIC_MEASUREMENTS = ["CPU_USAGE", "MEMORY_USAGE_GB"] as const;
+
+// Railway published Hobby/Pro metered rates (USD per usage unit returned by usage / estimatedUsage):
+// 30-day month = 43,200 minutes
+// CPU_USAGE: vCPU-min ($20/vCPU/mo = 20 / 43200)
+// MEMORY_USAGE_GB: GB-min ($10/GB/mo = 10 / 43200)
+// DISK_USAGE_GB: GB-min ($0.15/GB/mo = 0.15 / 43200)
+// NETWORK_TX_GB: GB egress ($0.05/GB)
+const MINUTES_PER_MONTH = 30 * 24 * 60;
+const RAILWAY_UNIT_META: Record<
+    string,
+    { label: string; unit: string; usdPerUnit: number }
+> = {
+    CPU_USAGE: { label: "vCPU", unit: "vCPU·min", usdPerUnit: 20 / MINUTES_PER_MONTH },
+    MEMORY_USAGE_GB: { label: "Memory", unit: "GB·min", usdPerUnit: 10 / MINUTES_PER_MONTH },
+    DISK_USAGE_GB: { label: "Volume", unit: "GB·min", usdPerUnit: 0.15 / MINUTES_PER_MONTH },
+    NETWORK_TX_GB: { label: "Network egress", unit: "GB", usdPerUnit: 0.05 },
+    NETWORK_RX_GB: { label: "Network ingress", unit: "GB", usdPerUnit: 0 },
+};
+
+interface CachedCoreSnapshot {
+    fetched_at: string;
+    available: boolean;
+    error?: string;
+    estimated_monthly_usd: number;
+    current_cycle_usd: number;
+    breakdown: RailwayCostBreakdownItem[];
+    volume: RailwayVolumeStatus | null;
+    latest_deployment: RailwayDeploymentInfo | null;
+}
+
+interface CachedMetricsSnapshot {
+    fetched_at: string;
+    metrics: RailwayMetricSeries[];
+    error?: string;
+}
+
+interface MemoryCacheEntry<T> {
+    value: T;
+    expiresAt: number;
+}
+
+const coreMemoryCache = new Map<string, MemoryCacheEntry<CachedCoreSnapshot>>();
+const metricsMemoryCache = new Map<string, MemoryCacheEntry<CachedMetricsSnapshot>>();
+const inFlightCore = new Map<string, Promise<CachedCoreSnapshot>>();
+const inFlightMetrics = new Map<string, Promise<CachedMetricsSnapshot>>();
+
+interface WorkerCacheStorage {
+    default?: Cache;
+}
+
+function getEdgeCache(): Cache | null {
+    if (typeof caches === "undefined") {
+        return null;
+    }
+    const storage = caches as unknown as WorkerCacheStorage;
+    return storage.default ?? null;
+}
+
+function edgeCacheRequest(namespace: string, cacheKey: string): Request {
+    return new Request(
+        `https://voicett-cache.internal/railway-v3/${namespace}/${encodeURIComponent(cacheKey)}`,
+    );
+}
+
+function computeRemainingExpiry(fetchedAtIso: string | undefined, nowMs: number): number {
+    if (!fetchedAtIso) {
+        return nowMs + RAILWAY_CACHE_TTL_MS;
+    }
+    const parsed = Date.parse(fetchedAtIso);
+    if (!Number.isFinite(parsed)) {
+        return nowMs + RAILWAY_CACHE_TTL_MS;
+    }
+    return parsed + RAILWAY_CACHE_TTL_MS;
+}
+
+async function readCache<T extends { fetched_at: string }>(
+    memMap: Map<string, MemoryCacheEntry<T>>,
+    edgeCache: Cache | null,
+    namespace: string,
+    cacheKey: string,
+    nowMs: number,
+): Promise<T | null> {
+    const hit = memMap.get(cacheKey);
+    if (hit && hit.expiresAt > nowMs) {
+        return hit.value;
+    }
+    if (edgeCache) {
+        try {
+            const cachedRes = await edgeCache.match(edgeCacheRequest(namespace, cacheKey));
+            if (cachedRes) {
+                const parsed = (await cachedRes.json()) as T;
+                const expiresAt = computeRemainingExpiry(parsed.fetched_at, nowMs);
+                if (expiresAt > nowMs) {
+                    memMap.set(cacheKey, {
+                        value: parsed,
+                        expiresAt,
+                    });
+                    return parsed;
+                }
+            }
+        } catch {
+            // Fall through to live fetch on edge cache read errors.
+        }
+    }
+    return null;
+}
+
+function writeCache<T>(
+    memMap: Map<string, MemoryCacheEntry<T>>,
+    edgeCache: Cache | null,
+    namespace: string,
+    cacheKey: string,
+    value: T,
+    nowMs: number,
+    waitUntilFn?: (promise: Promise<unknown>) => void,
+): void {
+    memMap.set(cacheKey, {
+        value,
+        expiresAt: nowMs + RAILWAY_CACHE_TTL_MS,
+    });
+    if (edgeCache) {
+        const putWork = edgeCache
+            .put(
+                edgeCacheRequest(namespace, cacheKey),
+                new Response(JSON.stringify(value), {
+                    headers: {
+                        "Content-Type": "application/json",
+                        "Cache-Control": `public, max-age=${Math.floor(RAILWAY_CACHE_TTL_MS / 1000)}`,
+                    },
+                }),
+            )
+            .catch(() => undefined);
+        if (waitUntilFn) {
+            waitUntilFn(putWork);
+        } else {
+            void putWork;
+        }
+    }
+}
+
+export function resetRailwayCacheForTest(): void {
+    coreMemoryCache.clear();
+    metricsMemoryCache.clear();
+    inFlightCore.clear();
+    inFlightMetrics.clear();
+}
+
+interface GraphQLResult {
+    data?: Record<string, unknown>;
+    errors?: Array<{ message?: string }>;
+}
+
+async function executeRailwayGraphQL(
+    token: string,
+    query: string,
+    variables: Record<string, unknown>,
+    fetchImpl: FetchLike,
+): Promise<GraphQLResult> {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), RAILWAY_TIMEOUT_MS);
+    try {
+        const res = await fetchImpl(RAILWAY_GRAPHQL_ENDPOINT, {
+            method: "POST",
+            headers: {
+                "Content-Type": "application/json",
+                Accept: "application/json",
+                Authorization: `Bearer ${token}`,
+            },
+            body: JSON.stringify({ query, variables }),
+            signal: controller.signal,
+        });
+        if (!res.ok) {
+            throw new Error(`Railway GraphQL HTTP ${res.status}`);
+        }
+        const raw: unknown = await res.json();
+        if (!isRecord(raw)) {
+            throw new Error("Railway GraphQL returned non-object response");
+        }
+        const result: GraphQLResult = {};
+        if (isRecord(raw.data)) {
+            result.data = raw.data;
+        }
+        if (Array.isArray(raw.errors)) {
+            result.errors = raw.errors
+                .filter((item): item is Record<string, unknown> => isRecord(item))
+                .map((item) => ({
+                    message:
+                        typeof item.message === "string"
+                            ? item.message
+                            : "unknown graphql error",
+                }));
+        }
+        return result;
+    } finally {
+        clearTimeout(timer);
+    }
+}
+
+function readNumber(val: unknown): number {
+    return typeof val === "number" && Number.isFinite(val) ? val : 0;
+}
+
+function roundUsd(v: number): number {
+    return Math.round(v * 10000) / 10000;
+}
+
+export function parseRailwayBreakdown(
+    estimatedRaw: unknown,
+    usageRaw: unknown,
+): {
+    estimatedMonthlyUsd: number;
+    currentCycleUsd: number;
+    breakdown: RailwayCostBreakdownItem[];
+} {
+    const estMap = new Map<string, number>();
+    if (Array.isArray(estimatedRaw)) {
+        for (const item of estimatedRaw) {
+            if (!isRecord(item) || typeof item.measurement !== "string") {
+                continue;
+            }
+            const val = readNumber(item.estimatedValue);
+            estMap.set(item.measurement, (estMap.get(item.measurement) ?? 0) + val);
+        }
+    }
+
+    const usageMap = new Map<string, number>();
+    if (Array.isArray(usageRaw)) {
+        for (const item of usageRaw) {
+            if (!isRecord(item) || typeof item.measurement !== "string") {
+                continue;
+            }
+            const val = readNumber(item.value);
+            usageMap.set(item.measurement, (usageMap.get(item.measurement) ?? 0) + val);
+        }
+    }
+
+    const keys = new Set<string>([...USAGE_MEASUREMENTS, ...estMap.keys(), ...usageMap.keys()]);
+    const breakdown: RailwayCostBreakdownItem[] = [];
+    let estimatedMonthlyUsd = 0;
+    let currentCycleUsd = 0;
+
+    for (const measurement of keys) {
+        const meta = RAILWAY_UNIT_META[measurement] ?? {
+            label: measurement,
+            unit: "",
+            usdPerUnit: 0,
+        };
+        const estUnits = estMap.get(measurement) ?? 0;
+        const estUsd = estUnits * meta.usdPerUnit;
+        const currentVal = usageMap.get(measurement) ?? 0;
+        estimatedMonthlyUsd += estUsd;
+        currentCycleUsd += currentVal * meta.usdPerUnit;
+        breakdown.push({
+            measurement,
+            label: meta.label,
+            estimated_usd: roundUsd(estUsd),
+            current_value: Math.round(currentVal * 100) / 100,
+            unit: meta.unit,
+        });
+    }
+
+    return {
+        estimatedMonthlyUsd: roundUsd(estimatedMonthlyUsd),
+        currentCycleUsd: roundUsd(currentCycleUsd),
+        breakdown,
+    };
+}
+
+/**
+ * Downsamples dense time-series arrays into at most maxPoints buckets while preserving
+ * bucket peak values so CPU/memory spikes stay clearly visible.
+ */
+export function downsampleRailwayPoints(
+    points: readonly RailwayMetricPoint[],
+    maxPoints = MAX_CHART_POINTS,
+): RailwayMetricPoint[] {
+    if (points.length <= maxPoints || maxPoints < 2) {
+        return [...points];
+    }
+    const out: RailwayMetricPoint[] = [];
+    const bucketSize = points.length / maxPoints;
+    for (let i = 0; i < maxPoints; i++) {
+        const start = Math.floor(i * bucketSize);
+        const end = Math.min(points.length, Math.floor((i + 1) * bucketSize));
+        let best = points[start];
+        if (!best) {
+            continue;
+        }
+        for (let j = start + 1; j < end; j++) {
+            const candidate = points[j];
+            if (candidate && candidate.value > best.value) {
+                best = candidate;
+            }
+        }
+        out.push(best);
+    }
+    return out;
+}
+
+export function parseRailwayMetrics(raw: unknown): RailwayMetricSeries[] {
+    if (!Array.isArray(raw)) {
+        return [];
+    }
+    const series: RailwayMetricSeries[] = [];
+    for (const item of raw) {
+        if (
+            !isRecord(item) ||
+            typeof item.measurement !== "string" ||
+            !Array.isArray(item.values)
+        ) {
+            continue;
+        }
+        const points: RailwayMetricPoint[] = [];
+        for (const pt of item.values) {
+            if (!isRecord(pt)) {
+                continue;
+            }
+            const ts = readNumber(pt.ts);
+            const value = readNumber(pt.value);
+            if (ts > 0) {
+                points.push({ ts, value });
+            }
+        }
+        points.sort((a, b) => a.ts - b.ts);
+        series.push({
+            measurement: item.measurement,
+            points: downsampleRailwayPoints(points, MAX_CHART_POINTS),
+        });
+    }
+    return series;
+}
+
+function parseVolumeInstance(raw: unknown): RailwayVolumeStatus | null {
+    if (!isRecord(raw) || typeof raw.id !== "string") {
+        return null;
+    }
+    const currentSizeMb = readNumber(raw.currentSizeMB);
+    const sizeMb = readNumber(raw.sizeMB);
+    const usageRatio = sizeMb > 0 ? Math.round((currentSizeMb / sizeMb) * 1000) / 1000 : 0;
+    return {
+        id: raw.id,
+        current_size_mb: Math.round(currentSizeMb * 10) / 10,
+        size_mb: Math.round(sizeMb * 10) / 10,
+        usage_ratio: usageRatio,
+    };
+}
+
+function parseLatestDeployment(raw: unknown): RailwayDeploymentInfo | null {
+    if (!isRecord(raw) || !Array.isArray(raw.edges) || raw.edges.length === 0) {
+        return null;
+    }
+    const first = raw.edges[0];
+    if (!isRecord(first) || !isRecord(first.node)) {
+        return null;
+    }
+    const node = first.node;
+    if (typeof node.id !== "string" || typeof node.status !== "string") {
+        return null;
+    }
+    return {
+        id: node.id,
+        status: node.status,
+        created_at: typeof node.createdAt === "string" ? node.createdAt : "",
+        region: typeof node.region === "string" ? node.region : undefined,
+    };
+}
+
+/**
+ * Consolidates billing, volume, and deployment metadata into a single Railway GraphQL query
+ * so core snapshots consume only 1 outbound connection instead of 4.
+ */
+function buildConsolidatedCoreQuery(params: {
+    projectId: string;
+    environmentId?: string;
+    serviceId?: string;
+    volumeId?: string;
+}): { query: string; variables: Record<string, unknown> } {
+    const varDecls = ["$projectId: String!", "$measurements: [MetricMeasurement!]!"];
+    const fields = [
+        `  estimatedUsage(projectId: $projectId, measurements: $measurements) {
+    measurement
+    estimatedValue
+    projectId
+  }`,
+        `  usage(projectId: $projectId, measurements: $measurements) {
+    measurement
+    value
+  }`,
+    ];
+    const variables: Record<string, unknown> = {
+        projectId: params.projectId,
+        measurements: [...USAGE_MEASUREMENTS],
+    };
+
+    if (params.volumeId) {
+        varDecls.push("$volumeId: String!");
+        fields.push(`  volumeInstance(id: $volumeId) {
+    id
+    currentSizeMB
+    sizeMB
+  }`);
+        variables.volumeId = params.volumeId;
+    }
+
+    if (params.environmentId && params.serviceId) {
+        varDecls.push("$environmentId: String!", "$serviceId: String!");
+        fields.push(`  deployments(first: 1, input: { projectId: $projectId, environmentId: $environmentId, serviceId: $serviceId }) {
+    edges {
+      node {
+        id
+        status
+        createdAt
+      }
+    }
+  }`);
+        variables.environmentId = params.environmentId;
+        variables.serviceId = params.serviceId;
+    }
+
+    const query = `query RailwayCoreSnapshot(${varDecls.join(", ")}) {\n${fields.join("\n")}\n}`;
+    return { query, variables };
+}
+
+const METRICS_QUERY = `
+query ServiceMetrics($environmentId: String!, $serviceId: String, $startDate: DateTime!, $sampleRateSeconds: Int, $measurements: [MetricMeasurement!]!) {
+  metrics(environmentId: $environmentId, serviceId: $serviceId, startDate: $startDate, sampleRateSeconds: $sampleRateSeconds, measurements: $measurements) {
+    measurement
+    values {
+      ts
+      value
+    }
+  }
+}`;
+
+export function normalizeRailwayRange(raw: string | undefined): "24h" | "7d" {
+    return (raw ?? "").trim().toLowerCase() === "7d" ? "7d" : "24h";
+}
+
+function sampleRateForRange(range: "24h" | "7d"): number {
+    // 24h -> 15-minute buckets (~96 pts), 7d -> 1-hour buckets (~168 pts)
+    return range === "7d" ? 3600 : 900;
+}
+
+export async function fetchRailwayCostSnapshot(
+    env: EnvRecord,
+    options?: {
+        range?: "24h" | "7d";
+        includeMetrics?: boolean;
+        refresh?: boolean;
+        nowMs?: number;
+        fetchImpl?: FetchLike;
+        waitUntil?: (promise: Promise<unknown>) => void;
+    },
+): Promise<RailwayCostSnapshot> {
+    const range = options?.range ?? "24h";
+    const includeMetrics = options?.includeMetrics !== false;
+    const nowMs = options?.nowMs ?? Date.now();
+    const fetchedAt = new Date(nowMs).toISOString();
+
+    const token = readEnvString(env, "RAILWAY_API_TOKEN");
+    const projectId = readEnvString(env, "RAILWAY_PROJECT_ID");
+    const environmentId = readEnvString(env, "RAILWAY_ENVIRONMENT_ID");
+    const serviceId = readEnvString(env, "RAILWAY_SERVICE_ID");
+    const volumeId = readEnvString(env, "RAILWAY_VOLUME_ID");
+
+    if (!token || !projectId) {
+        return {
+            configured: false,
+            available: false,
+            fetched_at: fetchedAt,
+            cached: false,
+            error: "RAILWAY_API_TOKEN and RAILWAY_PROJECT_ID are not configured.",
+            range,
+            estimated_monthly_usd: 0,
+            current_cycle_usd: 0,
+            breakdown: [],
+            metrics: [],
+            volume: null,
+            latest_deployment: null,
+        };
+    }
+
+    const coreKey = `${projectId}:${environmentId ?? ""}:${serviceId ?? ""}:${volumeId ?? ""}`;
+    const metricsKey = `${coreKey}:${range}`;
+    const edgeCache = options?.fetchImpl ? null : getEdgeCache();
+
+    let cachedCore: CachedCoreSnapshot | null = null;
+    let cachedMetrics: CachedMetricsSnapshot | null = null;
+    if (!options?.refresh) {
+        [cachedCore, cachedMetrics] = await Promise.all([
+            readCache(coreMemoryCache, edgeCache, "core", coreKey, nowMs),
+            includeMetrics
+                ? readCache(metricsMemoryCache, edgeCache, "metrics", metricsKey, nowMs)
+                : Promise.resolve(null),
+        ]);
+        if (cachedCore && (!includeMetrics || cachedMetrics)) {
+            const metricsList = includeMetrics ? (cachedMetrics?.metrics ?? []) : [];
+            return {
+                configured: true,
+                available: cachedCore.available || metricsList.length > 0,
+                fetched_at:
+                    (includeMetrics ? cachedMetrics?.fetched_at : undefined) ||
+                    cachedCore.fetched_at,
+                cached: true,
+                error: cachedCore.error ?? (includeMetrics ? cachedMetrics?.error : undefined),
+                range,
+                estimated_monthly_usd: cachedCore.estimated_monthly_usd,
+                current_cycle_usd: cachedCore.current_cycle_usd,
+                breakdown: cachedCore.breakdown,
+                metrics: metricsList,
+                volume: cachedCore.volume,
+                latest_deployment: cachedCore.latest_deployment,
+            };
+        }
+    }
+
+    const fetchImpl = options?.fetchImpl ?? fetch;
+
+    const loadCore = (): Promise<CachedCoreSnapshot> => {
+        if (cachedCore) {
+            return Promise.resolve(cachedCore);
+        }
+        if (!options?.refresh) {
+            const existing = inFlightCore.get(coreKey);
+            if (existing) {
+                return existing;
+            }
+        }
+        const { query, variables } = buildConsolidatedCoreQuery({
+            projectId,
+            environmentId,
+            serviceId,
+            volumeId,
+        });
+        const work = (async (): Promise<CachedCoreSnapshot> => {
+            const coreErrors: string[] = [];
+            const res = await executeRailwayGraphQL(token, query, variables, fetchImpl).catch(
+                (err: unknown) => {
+                    coreErrors.push(
+                        err instanceof Error ? err.message : "railway core query failed",
+                    );
+                    return null;
+                },
+            );
+            if (res?.errors && res.errors.length > 0) {
+                for (const e of res.errors) {
+                    if (e.message) {
+                        coreErrors.push(e.message);
+                    }
+                }
+            }
+            const parsedCost = parseRailwayBreakdown(res?.data?.estimatedUsage, res?.data?.usage);
+            const volume = parseVolumeInstance(res?.data?.volumeInstance);
+            const latestDeployment = parseLatestDeployment(res?.data?.deployments);
+            const coreAvailable = Boolean(
+                res?.data?.estimatedUsage || res?.data?.usage || volume || latestDeployment,
+            );
+            const result: CachedCoreSnapshot = {
+                fetched_at: fetchedAt,
+                available: coreAvailable,
+                error: coreErrors.length > 0 ? coreErrors[0] : undefined,
+                estimated_monthly_usd: parsedCost.estimatedMonthlyUsd,
+                current_cycle_usd: parsedCost.currentCycleUsd,
+                breakdown: parsedCost.breakdown,
+                volume,
+                latest_deployment: latestDeployment,
+            };
+            if (coreAvailable) {
+                writeCache(
+                    coreMemoryCache,
+                    edgeCache,
+                    "core",
+                    coreKey,
+                    result,
+                    nowMs,
+                    options?.waitUntil,
+                );
+            }
+            return result;
+        })();
+
+        inFlightCore.set(coreKey, work);
+        void work.finally(() => {
+            if (inFlightCore.get(coreKey) === work) {
+                inFlightCore.delete(coreKey);
+            }
+        });
+        return work;
+    };
+
+    const loadMetrics = (): Promise<CachedMetricsSnapshot> => {
+        if (!includeMetrics) {
+            return Promise.resolve({ fetched_at: fetchedAt, metrics: [] });
+        }
+        if (cachedMetrics) {
+            return Promise.resolve(cachedMetrics);
+        }
+        if (!options?.refresh) {
+            const existing = inFlightMetrics.get(metricsKey);
+            if (existing) {
+                return existing;
+            }
+        }
+        const metricWindowMs = range === "7d" ? 7 * 24 * 3600 * 1000 : 24 * 3600 * 1000;
+        const metricStart = new Date(nowMs - metricWindowMs).toISOString();
+        const sampleRateSeconds = sampleRateForRange(range);
+
+        const work = (async (): Promise<CachedMetricsSnapshot> => {
+            const metricsErrors: string[] = [];
+            const metricsRes = environmentId
+                ? await executeRailwayGraphQL(
+                      token,
+                      METRICS_QUERY,
+                      {
+                          environmentId,
+                          serviceId,
+                          startDate: metricStart,
+                          sampleRateSeconds,
+                          measurements: [...METRIC_MEASUREMENTS],
+                      },
+                      fetchImpl,
+                  ).catch((err: unknown) => {
+                      metricsErrors.push(err instanceof Error ? err.message : "metrics failed");
+                      return null;
+                  })
+                : null;
+            if (metricsRes?.errors && metricsRes.errors.length > 0) {
+                for (const e of metricsRes.errors) {
+                    if (e.message) {
+                        metricsErrors.push(e.message);
+                    }
+                }
+            }
+            const metrics = parseRailwayMetrics(metricsRes?.data?.metrics);
+            const result: CachedMetricsSnapshot = {
+                fetched_at: fetchedAt,
+                metrics,
+                error: metricsErrors.length > 0 ? metricsErrors[0] : undefined,
+            };
+            if (metrics.length > 0 || !environmentId) {
+                writeCache(
+                    metricsMemoryCache,
+                    edgeCache,
+                    "metrics",
+                    metricsKey,
+                    result,
+                    nowMs,
+                    options?.waitUntil,
+                );
+            }
+            return result;
+        })();
+
+        inFlightMetrics.set(metricsKey, work);
+        void work.finally(() => {
+            if (inFlightMetrics.get(metricsKey) === work) {
+                inFlightMetrics.delete(metricsKey);
+            }
+        });
+        return work;
+    };
+
+    const [core, metricsSnap] = await Promise.all([loadCore(), loadMetrics()]);
+
+    return {
+        configured: true,
+        available: core.available || metricsSnap.metrics.length > 0,
+        fetched_at: fetchedAt,
+        cached: false,
+        error: core.error ?? metricsSnap.error,
+        range,
+        estimated_monthly_usd: core.estimated_monthly_usd,
+        current_cycle_usd: core.current_cycle_usd,
+        breakdown: core.breakdown,
+        metrics: metricsSnap.metrics,
+        volume: core.volume,
+        latest_deployment: core.latest_deployment,
+    };
+}

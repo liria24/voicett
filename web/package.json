@@ -3,28 +3,37 @@
     "private": true,
     "type": "module",
     "scripts": {
-        "dev": "void dev",
-        "build": "vite build",
-        "deploy": "void deploy --platform cloudflare",
-        "typecheck": "vue-tsc --noEmit",
-        "lint": "oxlint --deny typescript/no-explicit-any src tests void.config.ts vite.config.ts",
+        "dev": "nuxt dev",
+        "build": "nuxt build",
+        "prepare": "nuxt prepare",
+        "typecheck": "nuxt typecheck",
+        "lint": "oxlint --deny typescript/no-explicit-any app server shared tests nuxt.config.ts",
         "test": "bun test tests"
     },
     "dependencies": {
+        "@better-auth/oauth-provider": "1.7.31",
         "@iconify-json/ph": "^1.2.2",
         "@nuxt/ui": "^4.13.3",
         "@tanstack/charts": "^1.6.1",
-        "@void/vue": "1.19.1",
-        "hono": "^4.13.26",
-        "tailwindcss": "^4.3.5",
-        "void": "1.19.1",
-        "vue": "^3.5.48"
+        "@vite-hub/auth": "0.17.0",
+        "@vite-hub/database": "0.17.0",
+        "@vite-hub/mcp": "0.17.0",
+        "better-auth": "1.7.31",
+        "drizzle-orm": "1.0.0-rc.6",
+        "nitro": "3.0.261221-rc",
+        "nuxt": "5.0.0-alpha.0",
+        "vite-hub": "0.17.0",
+        "vue": "^3.5.48",
+        "vue-router": "^5.5.1",
+        "zod": "^4.6.6"
     },
     "devDependencies": {
+        "@cloudflare/workers-types": "^4",
         "@types/bun": "latest",
+        "drizzle-kit": "1.0.0-rc.6",
         "oxlint": "^1.99.0",
         "typescript": "^5.9.3",
-        "vite": "^8.4.5",
-        "vue-tsc": "^3.4.4"
+        "vue-tsc": "^3.4.4",
+        "wrangler": "^4"
     }
 }

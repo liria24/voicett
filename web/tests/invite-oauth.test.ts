@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import type { EnvRecord } from "../src/server/env";
+import type { EnvRecord } from "../server/utils/env";
 import {
     INVITE_STATE_COOKIE_NAME,
     buildDiscordInviteUrl,
@@ -8,9 +8,9 @@ import {
     exchangeDiscordInviteCode,
     parseCookieValue,
     verifySignedInviteState,
-} from "../src/server/invite-oauth";
-import { resolvePublicOrigin, resolveTrustedOrigins } from "../src/server/origin";
-import type { FetchLike } from "../src/server/voicett-client";
+} from "../server/utils/invite-oauth";
+import { resolvePublicOrigin, resolveTrustedOrigins } from "../server/utils/origin";
+import type { FetchLike } from "../server/utils/voicett-client";
 
 describe("Discord invite OAuth & domain-agnostic origin", () => {
     const env: EnvRecord = {

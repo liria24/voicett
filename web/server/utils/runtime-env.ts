@@ -1,0 +1,71 @@
+import { getHostBinding, getRuntimeContext } from "vite-hub/runtime";
+import type { H3Event } from "vite-hub/server";
+import type { EnvRecord } from "./env";
+
+const KNOWN_BINDING_KEYS = [
+    "VOICETT_OIDC",
+    "VOICETT_API_BASE_URL",
+    "OIDC_AUDIENCE",
+    "AUTH_DISCORD_CLIENT_ID",
+    "DISCORD_CLIENT_ID",
+    "AUTH_DISCORD_CLIENT_SECRET",
+    "DISCORD_CLIENT_SECRET",
+    "BETTER_AUTH_SECRET",
+    "VITEHUB_SECRET",
+    "OAUTH_STATE_SECRET",
+    "PUBLIC_BASE_URL",
+    "OWNER_USER_IDS",
+    "RAILWAY_API_TOKEN",
+    "RAILWAY_PROJECT_ID",
+    "RAILWAY_ENVIRONMENT_ID",
+    "RAILWAY_SERVICE_ID",
+    "RAILWAY_VOLUME_ID",
+    "DEV_LOCAL_BEARER_TOKEN",
+    "NODE_ENV",
+] as const;
+
+/**
+ * Collects runtime environment variables and Cloudflare Worker bindings (such as `VOICETT_OIDC`)
+ * via ViteHub's host-neutral `getHostBinding()` helper, falling back to `process.env` in local dev.
+ */
+export function getRuntimeEnv(eventOrRequest?: object): EnvRecord {
+    const out: EnvRecord = {};
+    const procEnv = typeof process !== "undefined" ? process.env : undefined;
+
+    for (const key of KNOWN_BINDING_KEYS) {
+        const [error, value] = getHostBinding<unknown>(key, eventOrRequest);
+        if (!error && value !== undefined) {
+            out[key] = value;
+            continue;
+        }
+        if (procEnv && procEnv[key] !== undefined) {
+            out[key] = procEnv[key];
+        }
+    }
+
+    return out;
+}
+
+/**
+ * Schedules a non-blocking background task (such as edge cache population) on Cloudflare Workers'
+ * `waitUntil()` lifecycle when available, or detaches safely in local/test runtimes.
+ */
+export function scheduleWaitUntil(event: H3Event | undefined, promise: Promise<unknown>): void {
+    const safePromise = promise.catch(() => undefined);
+    if (event) {
+        const eventWithWaitUntil = event as H3Event & {
+            waitUntil?: (p: Promise<unknown>) => void;
+        };
+        if (typeof eventWithWaitUntil.waitUntil === "function") {
+            eventWithWaitUntil.waitUntil(safePromise);
+            return;
+        }
+        try {
+            getRuntimeContext(event).waitUntil(safePromise);
+            return;
+        } catch {
+            // Fall through when Standard Context is unavailable.
+        }
+    }
+    void safePromise;
+}

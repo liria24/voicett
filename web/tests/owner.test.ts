@@ -1,13 +1,13 @@
 import { beforeEach, describe, expect, test } from "bun:test";
-import type { EnvRecord } from "../src/server/env";
+import type { EnvRecord } from "../server/utils/env";
 import {
     createOwnerCookieValue,
     isBotOwner,
     resetOwnerCacheForTest,
     resolveBotOwnerIds,
     verifyOwnerCookieValue,
-} from "../src/server/owner";
-import type { FetchLike } from "../src/server/voicett-client";
+} from "../server/utils/owner";
+import type { FetchLike } from "../server/utils/voicett-client";
 
 function jsonResponse(body: unknown, status = 200): Response {
     return new Response(JSON.stringify(body), {
