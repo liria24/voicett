@@ -87,7 +87,7 @@ async function handleSignOut(): Promise<void> {
                         title="Invite bot"
                         class="inline-flex h-8 w-8 items-center justify-center rounded-lg text-neutral-500 transition-colors duration-150 hover:bg-neutral-100 hover:text-neutral-950 dark:text-neutral-400 dark:hover:bg-neutral-900 dark:hover:text-white"
                     >
-                        <UIcon name="i-lucide-user-plus" class="h-4 w-4" />
+                        <UIcon name="i-ph-user-plus" class="h-4 w-4" />
                     </a>
 
                     <span
@@ -115,7 +115,7 @@ async function handleSignOut(): Promise<void> {
                         class="inline-flex h-8 w-8 items-center justify-center rounded-lg text-neutral-500 transition-colors duration-150 hover:bg-neutral-100 hover:text-neutral-950 disabled:opacity-40 dark:text-neutral-400 dark:hover:bg-neutral-900 dark:hover:text-white"
                         @click="handleSignOut"
                     >
-                        <UIcon name="i-lucide-log-out" class="h-4 w-4" />
+                        <UIcon name="i-ph-sign-out" class="h-4 w-4" />
                     </button>
                 </div>
             </div>
@@ -170,7 +170,7 @@ async function handleSignOut(): Promise<void> {
                         @click="emit('refresh')"
                     >
                         <UIcon
-                            name="i-lucide-refresh-cw"
+                            name="i-ph-arrows-clockwise"
                             class="h-3.5 w-3.5"
                             :class="props.loading ? 'animate-spin' : ''"
                         />

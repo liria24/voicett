@@ -5,7 +5,7 @@
     "": {
       "name": "voicett-web",
       "dependencies": {
-        "@iconify-json/lucide": "^1.2.169",
+        "@iconify-json/ph": "^1.2.2",
         "@nuxt/ui": "^4.13.3",
         "@void/vue": "1.19.1",
         "hono": "^4.13.26",
@@ -159,7 +159,7 @@
 
     "@hono/deno": ["@hono/deno@1.0.6", "", { "peerDependencies": { "hono": ">=4.13.9 || ^5.0.0-0" } }, "sha512-4PUDGMnleYXj18UBZtKw0Fjx8rGDzaR4vSots01XJ6lWjH1tE1YmhdWUUrI8rMuYwcaUj+6THtLa6X8YnHEoBA=="],
 
-    "@iconify-json/lucide": ["@iconify-json/lucide@1.2.169", "", { "dependencies": { "@iconify/types": "*" } }, "sha512-GnhLzCgHttslo1V6BpHHDVh12jlEoG0xkpSxrCjMU4k3iJBBeWrOudNNgc6xmfDZ3NDc8LSy2kOrsGmwNgI9TQ=="],
+    "@iconify-json/ph": ["@iconify-json/ph@1.2.2", "", { "dependencies": { "@iconify/types": "*" } }, "sha512-PgkEZNtqa8hBGjHXQa4pMwZa93hmfu8FUSjs/nv4oUU6yLsgv+gh9nu28Kqi8Fz9CCVu4hj1MZs9/60J57IzFw=="],
 
     "@iconify/collections": ["@iconify/collections@1.0.781", "", { "dependencies": { "@iconify/types": "*" } }, "sha512-XRuOvzkeKfIRh+obxVPythGdNmJ1+A4IFyPM0qdaNqSMT2WLhdktG/F17p1SLuLvh38tkuGpRvHIpQu6l29Z0Q=="],
 

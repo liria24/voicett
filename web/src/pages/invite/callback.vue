@@ -30,10 +30,10 @@ const quickCommands = [
                         v-else
                         :name="
                             props.status === 'success'
-                                ? 'i-lucide-check-circle-2'
+                                ? 'i-ph-check-circle'
                                 : props.status === 'cancelled'
-                                  ? 'i-lucide-minus-circle'
-                                  : 'i-lucide-alert-circle'
+                                  ? 'i-ph-minus-circle'
+                                  : 'i-ph-warning-circle'
                         "
                         class="h-6 w-6"
                         :class="{

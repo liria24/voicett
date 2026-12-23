@@ -60,7 +60,7 @@ async function signInWithDiscord(): Promise<void> {
                 >
                     <UIcon
                         v-if="loading"
-                        name="i-lucide-loader-2"
+                        name="i-ph-spinner-gap"
                         class="mr-2 h-4 w-4 animate-spin"
                     />
                     <span>Continue with Discord</span>
@@ -73,7 +73,7 @@ async function signInWithDiscord(): Promise<void> {
                     class="inline-flex items-center gap-1 text-[13px] text-neutral-500 transition-colors duration-150 hover:text-neutral-950 dark:text-neutral-400 dark:hover:text-white"
                 >
                     <span>Invite bot</span>
-                    <UIcon name="i-lucide-arrow-up-right" class="h-3.5 w-3.5" />
+                    <UIcon name="i-ph-arrow-up-right" class="h-3.5 w-3.5" />
                 </a>
             </div>
         </div>
