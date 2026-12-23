@@ -81,9 +81,11 @@ function getEdgeCache(): Cache | null {
     return storage.default ?? null;
 }
 
-function edgeCacheRequest(namespace: string, cacheKey: string): Request {
+const DEFAULT_EDGE_CACHE_ORIGIN = "https://voicett.liria.me";
+
+function edgeCacheRequest(namespace: string, cacheKey: string, origin: string): Request {
     return new Request(
-        `https://voicett-cache.internal/railway-v3/${namespace}/${encodeURIComponent(cacheKey)}`,
+        `${origin}/__internal-cache/railway-v3/${namespace}/${encodeURIComponent(cacheKey)}`,
     );
 }
 
@@ -103,6 +105,7 @@ async function readCache<T extends { fetched_at: string }>(
     edgeCache: Cache | null,
     namespace: string,
     cacheKey: string,
+    cacheOrigin: string,
     nowMs: number,
 ): Promise<T | null> {
     const hit = memMap.get(cacheKey);
@@ -111,7 +114,9 @@ async function readCache<T extends { fetched_at: string }>(
     }
     if (edgeCache) {
         try {
-            const cachedRes = await edgeCache.match(edgeCacheRequest(namespace, cacheKey));
+            const cachedRes = await edgeCache.match(
+                edgeCacheRequest(namespace, cacheKey, cacheOrigin),
+            );
             if (cachedRes) {
                 const parsed = (await cachedRes.json()) as T;
                 const expiresAt = computeRemainingExpiry(parsed.fetched_at, nowMs);
@@ -135,6 +140,7 @@ function writeCache<T>(
     edgeCache: Cache | null,
     namespace: string,
     cacheKey: string,
+    cacheOrigin: string,
     value: T,
     nowMs: number,
     waitUntilFn?: (promise: Promise<unknown>) => void,
@@ -146,7 +152,7 @@ function writeCache<T>(
     if (edgeCache) {
         const putWork = edgeCache
             .put(
-                edgeCacheRequest(namespace, cacheKey),
+                edgeCacheRequest(namespace, cacheKey, cacheOrigin),
                 new Response(JSON.stringify(value), {
                     headers: {
                         "Content-Type": "application/json",
@@ -475,6 +481,7 @@ export async function fetchRailwayCostSnapshot(
         nowMs?: number;
         fetchImpl?: FetchLike;
         waitUntil?: (promise: Promise<unknown>) => void;
+        cacheOrigin?: string;
     },
 ): Promise<RailwayCostSnapshot> {
     const range = options?.range ?? "24h";
@@ -507,15 +514,16 @@ export async function fetchRailwayCostSnapshot(
 
     const coreKey = `${projectId}:${environmentId ?? ""}:${serviceId ?? ""}:${volumeId ?? ""}`;
     const metricsKey = `${coreKey}:${range}`;
+    const cacheOrigin = options?.cacheOrigin ?? DEFAULT_EDGE_CACHE_ORIGIN;
     const edgeCache = options?.fetchImpl ? null : getEdgeCache();
 
     let cachedCore: CachedCoreSnapshot | null = null;
     let cachedMetrics: CachedMetricsSnapshot | null = null;
     if (!options?.refresh) {
         [cachedCore, cachedMetrics] = await Promise.all([
-            readCache(coreMemoryCache, edgeCache, "core", coreKey, nowMs),
+            readCache(coreMemoryCache, edgeCache, "core", coreKey, cacheOrigin, nowMs),
             includeMetrics
-                ? readCache(metricsMemoryCache, edgeCache, "metrics", metricsKey, nowMs)
+                ? readCache(metricsMemoryCache, edgeCache, "metrics", metricsKey, cacheOrigin, nowMs)
                 : Promise.resolve(null),
         ]);
         if (cachedCore && (!includeMetrics || cachedMetrics)) {
@@ -596,6 +604,7 @@ export async function fetchRailwayCostSnapshot(
                     edgeCache,
                     "core",
                     coreKey,
+                    cacheOrigin,
                     result,
                     nowMs,
                     options?.waitUntil,
@@ -668,6 +677,7 @@ export async function fetchRailwayCostSnapshot(
                     edgeCache,
                     "metrics",
                     metricsKey,
+                    cacheOrigin,
                     result,
                     nowMs,
                     options?.waitUntil,
