@@ -6,17 +6,83 @@ on:
     branches: [main]
 
 jobs:
+  changes:
+    runs-on: ubuntu-latest
+    outputs:
+      backend: ${{ steps.filter.outputs.backend }}
+      railway_iac: ${{ steps.filter.outputs.railway_iac }}
+      web: ${{ steps.filter.outputs.web }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+      - id: filter
+        shell: bash
+        run: |
+          if [ "${{ github.event_name }}" = "pull_request" ]; then
+            BASE="${{ github.event.pull_request.base.sha }}"
+            HEAD="${{ github.event.pull_request.head.sha }}"
+          else
+            BASE="${{ github.event.before }}"
+            HEAD="${{ github.sha }}"
+          fi
+
+          if [ -z "${BASE}" ] || [ "${BASE}" = "0000000000000000000000000000000000000000" ] || ! git cat-file -e "${BASE}^{commit}" 2>/dev/null; then
+            echo "backend=true" >> "${GITHUB_OUTPUT}"
+            echo "railway_iac=true" >> "${GITHUB_OUTPUT}"
+            echo "web=true" >> "${GITHUB_OUTPUT}"
+            exit 0
+          fi
+
+          FILES="$(git diff --name-only "${BASE}" "${HEAD}")"
+          echo "Changed files:"
+          echo "${FILES}"
+
+          backend=false
+          railway_iac=false
+          web=false
+
+          while IFS= read -r f; do
+            [ -z "$f" ] && continue
+            case "$f" in
+              cmd/*|csrc/*|internal/*|Dockerfile|.dockerignore|go.mod|go.sum|THIRD_PARTY_NOTICES.md|.github/workflows/ci.yml)
+                backend=true
+                ;;
+            esac
+            case "$f" in
+              .railway/*|package.json|bun.lock|.github/workflows/ci.yml|.github/workflows/railway-config.yml)
+                railway_iac=true
+                ;;
+            esac
+            case "$f" in
+              web/*|.github/workflows/ci.yml)
+                web=true
+                ;;
+            esac
+          done <<< "${FILES}"
+
+          echo "backend=${backend}" >> "${GITHUB_OUTPUT}"
+          echo "railway_iac=${railway_iac}" >> "${GITHUB_OUTPUT}"
+          echo "web=${web}" >> "${GITHUB_OUTPUT}"
+
   go-test:
+    needs: changes
     runs-on: ubuntu-latest
     env:
       CGO_ENABLED: "0"
     steps:
+      - name: Skip when no backend files changed
+        if: needs.changes.outputs.backend != 'true'
+        run: echo "No backend changes detected; skipping go-test."
       - uses: actions/checkout@v7
+        if: needs.changes.outputs.backend == 'true'
       - uses: actions/setup-go@v7
+        if: needs.changes.outputs.backend == 'true'
         with:
           go-version-file: go.mod
           cache-dependency-path: 'go.sum'
       - name: Check gofmt
+        if: needs.changes.outputs.backend == 'true'
         run: |
           unformatted="$(gofmt -l .)"
           if [ -n "${unformatted}" ]; then
@@ -24,19 +90,28 @@ jobs:
             echo "${unformatted}"
             exit 1
           fi
-      - run: go vet ./...
-      - run: go test -count=1 -v ./...
+      - if: needs.changes.outputs.backend == 'true'
+        run: go vet ./...
+      - if: needs.changes.outputs.backend == 'true'
+        run: go test -count=1 -v ./...
 
   docker-cgo:
+    needs: changes
     runs-on: ubuntu-latest
     steps:
+      - name: Skip when no backend files changed
+        if: needs.changes.outputs.backend != 'true'
+        run: echo "No backend changes detected; skipping docker-cgo."
       - uses: actions/checkout@v7
+        if: needs.changes.outputs.backend == 'true'
       - name: Build CGO builder target and run CGO tests
+        if: needs.changes.outputs.backend == 'true'
         run: |
           docker build --target builder -t voicett:builder .
           docker run --rm -e CGO_ENABLED=1 voicett:builder go vet ./...
           docker run --rm -e CGO_ENABLED=1 voicett:builder go test -race -count=1 ./...
       - name: Build slim runtime image and verify linkage, Open JTalk, Chibi-TTS, and embedded voicevox-go
+        if: needs.changes.outputs.backend == 'true'
         run: |
           docker build -t voicett:ci .
           docker run --rm --entrypoint sh voicett:ci -c "ldd /usr/local/bin/voicett | tee /dev/stderr | grep -q libdave.so"
@@ -86,16 +161,25 @@ jobs:
           docker run --rm --user 1000:1000 -e DATA_DIR=/tmp/smoke-nonroot -e VOICEVOX_STOP_GRACE=1s -e OPEN_JTALK_STOP_GRACE=1s -e DISCORD_TOKEN=smoke-secret-token -e TELEMETRY_BEARER_TOKEN=smoke-tel-token voicett:ci smoke
 
   railway-iac:
+    needs: changes
     runs-on: ubuntu-latest
     steps:
+      - name: Skip when no Railway IaC files changed
+        if: needs.changes.outputs.railway_iac != 'true'
+        run: echo "No Railway IaC changes detected; skipping railway-iac."
       - uses: actions/checkout@v7
+        if: needs.changes.outputs.railway_iac == 'true'
       - uses: actions/setup-node@v7
+        if: needs.changes.outputs.railway_iac == 'true'
         with:
           node-version: '24'
           package-manager-cache: false
       - uses: oven-sh/setup-bun@v2
-      - run: bun install --frozen-lockfile
+        if: needs.changes.outputs.railway_iac == 'true'
+      - if: needs.changes.outputs.railway_iac == 'true'
+        run: bun install --frozen-lockfile
       - name: Evaluate .railway/railway.ts
+        if: needs.changes.outputs.railway_iac == 'true'
         run: |
           node --experimental-strip-types --input-type=module -e '
             import assert from "node:assert/strict";
@@ -115,22 +199,36 @@ jobs:
             assert.deepEqual(svc.variables.OIDC_AUDIENCE, { type: "literal", value: "https://voicett-api.internal" }, "OIDC_AUDIENCE must be declared");
             assert.equal("OIDC_ISSUER" in svc.variables, true, "OIDC_ISSUER must be declared");
             assert.equal("OIDC_ALLOWED_SUBJECTS" in svc.variables, true, "OIDC_ALLOWED_SUBJECTS must be declared");
+            assert.ok(Array.isArray(svc.build?.watchPatterns) && svc.build.watchPatterns.length > 0, "watchPatterns must restrict Railway deploys to backend paths");
+            assert.equal(svc.build.watchPatterns.some((p) => p.includes("web")), false, "watchPatterns must not include web/");
           '
 
   web:
+    needs: changes
     runs-on: ubuntu-latest
     defaults:
       run:
         working-directory: web
     steps:
+      - name: Skip when no web files changed
+        if: needs.changes.outputs.web != 'true'
+        run: echo "No web changes detected; skipping web checks."
       - uses: actions/checkout@v7
+        if: needs.changes.outputs.web == 'true'
       - uses: actions/setup-node@v7
+        if: needs.changes.outputs.web == 'true'
         with:
           node-version: '24'
           package-manager-cache: false
       - uses: oven-sh/setup-bun@v2
-      - run: bun install --frozen-lockfile
-      - run: bun run lint
-      - run: bun run typecheck
-      - run: bun run test
-      - run: bun run build
+        if: needs.changes.outputs.web == 'true'
+      - if: needs.changes.outputs.web == 'true'
+        run: bun install --frozen-lockfile
+      - if: needs.changes.outputs.web == 'true'
+        run: bun run lint
+      - if: needs.changes.outputs.web == 'true'
+        run: bun run typecheck
+      - if: needs.changes.outputs.web == 'true'
+        run: bun run test
+      - if: needs.changes.outputs.web == 'true'
+        run: bun run build

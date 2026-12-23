@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import type { Deferred } from "@void/vue";
-import { computed, ref, watch } from "vue";
+import { computed, onBeforeUnmount, ref, watch } from "vue";
 import AdminShell from "../../components/AdminShell.vue";
 import StatCard from "../../components/StatCard.vue";
 import type { OwnerProfile } from "../../types/dashboard";
@@ -51,30 +51,50 @@ watch(
     { immediate: true },
 );
 
+let filterController: AbortController | null = null;
+let filterSeq = 0;
+
+onBeforeUnmount(() => {
+    filterController?.abort();
+});
+
 async function loadFeedback(filter: FeedbackFilter): Promise<void> {
     selectedFilter.value = filter;
     errorMessage.value = null;
-    const cached = adminClientCache.feedbackByFilter[filter];
-    if (cached) {
-        data.value = cached;
-    }
+    data.value = adminClientCache.feedbackByFilter[filter] ?? null;
 
+    filterController?.abort();
+    const controller = new AbortController();
+    filterController = controller;
+    const seq = ++filterSeq;
     loading.value = true;
     try {
-        const res = await fetch(`/api/admin/feedback?status=${filter}&limit=100`);
+        const res = await fetch(`/api/admin/feedback?status=${filter}&limit=100`, {
+            signal: controller.signal,
+        });
+        if (controller.signal.aborted || seq !== filterSeq) {
+            return;
+        }
         if (!res.ok) {
             errorMessage.value = "Failed to load feedback submissions.";
             return;
         }
         const json = (await res.json()) as AdminFeedbackListResponse;
+        if (controller.signal.aborted || seq !== filterSeq) {
+            return;
+        }
         adminClientCache.feedbackByFilter[filter] = json;
         if (selectedFilter.value === filter) {
             data.value = json;
         }
     } catch {
-        errorMessage.value = "Failed to load feedback submissions.";
+        if (!controller.signal.aborted && seq === filterSeq) {
+            errorMessage.value = "Failed to load feedback submissions.";
+        }
     } finally {
-        loading.value = false;
+        if (seq === filterSeq) {
+            loading.value = false;
+        }
     }
 }
 

@@ -1,6 +1,7 @@
 import { beforeEach, describe, expect, test } from "bun:test";
 import type { EnvRecord } from "../src/server/env";
 import {
+    downsampleRailwayPoints,
     fetchRailwayCostSnapshot,
     parseRailwayBreakdown,
     resetRailwayCacheForTest,
@@ -21,9 +22,13 @@ describe("Railway GraphQL cost client", () => {
 
     test("parses estimatedUsage, usage, metrics, volume, and deployment and caches result", async () => {
         let requests = 0;
+        const sampleRatesSeen: number[] = [];
         const mockFetch: FetchLike = async (_url, init) => {
             requests++;
-            const body = JSON.parse(String(init?.body)) as { query: string };
+            const body = JSON.parse(String(init?.body)) as {
+                query: string;
+                variables?: { sampleRateSeconds?: number; measurements?: string[] };
+            };
             if (body.query.includes("estimatedUsage")) {
                 return new Response(
                     JSON.stringify({
@@ -52,6 +57,10 @@ describe("Railway GraphQL cost client", () => {
                 );
             }
             if (body.query.includes("metrics(")) {
+                if (typeof body.variables?.sampleRateSeconds === "number") {
+                    sampleRatesSeen.push(body.variables.sampleRateSeconds);
+                }
+                expect(body.variables?.measurements).toEqual(["CPU_USAGE", "MEMORY_USAGE_GB"]);
                 return new Response(
                     JSON.stringify({
                         data: {
@@ -113,6 +122,7 @@ describe("Railway GraphQL cost client", () => {
         // Metric points sorted ascending by timestamp
         expect(snap1.metrics[0]?.points[0]?.ts).toBe(1700000000);
         expect(requests).toBe(5);
+        expect(sampleRatesSeen).toEqual([900]);
 
         // Cache hit avoids additional GraphQL calls
         const snap2 = await fetchRailwayCostSnapshot(env, {
@@ -122,6 +132,27 @@ describe("Railway GraphQL cost client", () => {
         });
         expect(snap2.cached).toBe(true);
         expect(requests).toBe(5);
+
+        // Switching to 7d reuses cached core billing/volume/deployment and only fetches 1 metrics query
+        const snap7d = await fetchRailwayCostSnapshot(env, {
+            range: "7d",
+            nowMs: 1_040_000,
+            fetchImpl: mockFetch,
+        });
+        expect(snap7d.range).toBe("7d");
+        expect(snap7d.estimated_monthly_usd).toBe(3.15);
+        expect(requests).toBe(6);
+        expect(sampleRatesSeen).toEqual([900, 3600]);
+    });
+
+    test("downsamples dense metric arrays while preserving peak spikes", () => {
+        const dense = Array.from({ length: 1000 }, (_, i) => ({
+            ts: 1700000000 + i * 60,
+            value: i === 503 ? 0.99 : 0.01,
+        }));
+        const sampled = downsampleRailwayPoints(dense, 100);
+        expect(sampled.length).toBe(100);
+        expect(sampled.some((p) => p.value === 0.99)).toBe(true);
     });
 
     test("surfaces GraphQL 200 errors array cleanly", async () => {

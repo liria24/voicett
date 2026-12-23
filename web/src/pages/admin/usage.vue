@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import type { Deferred } from "@void/vue";
-import { computed, ref, watch } from "vue";
+import { computed, onBeforeUnmount, ref, watch } from "vue";
 import ActivityHeatmap from "../../components/ActivityHeatmap.vue";
 import AdminShell from "../../components/AdminShell.vue";
 import BarDistribution, { type DistributionSegment } from "../../components/BarDistribution.vue";
@@ -105,49 +105,71 @@ watch(
     { immediate: true },
 );
 
+let rangeController: AbortController | null = null;
+let rangeSeq = 0;
+
+onBeforeUnmount(() => {
+    rangeController?.abort();
+});
+
 async function loadRange(range: TimeRange): Promise<void> {
     selectedRange.value = range;
-    if (adminClientCache.seriesByRange[range]) {
-        series.value = adminClientCache.seriesByRange[range] ?? null;
-    }
-    if (adminClientCache.guildsByRange[range]) {
-        guilds.value = adminClientCache.guildsByRange[range] ?? null;
-    }
+    series.value = adminClientCache.seriesByRange[range] ?? null;
+    guilds.value = adminClientCache.guildsByRange[range] ?? null;
 
+    rangeController?.abort();
+    const controller = new AbortController();
+    rangeController = controller;
+    const seq = ++rangeSeq;
     loading.value = true;
     try {
         const [ovRes, tsRes, gRes, actRes] = await Promise.all([
-            fetch("/api/admin/overview"),
-            fetch(`/api/admin/timeseries?range=${range}`),
-            fetch(`/api/admin/guilds?range=${range}&limit=100`),
-            fetch("/api/admin/activity?days=365"),
+            fetch("/api/admin/overview", { signal: controller.signal }),
+            fetch(`/api/admin/timeseries?range=${range}`, { signal: controller.signal }),
+            fetch(`/api/admin/guilds?range=${range}&limit=100`, { signal: controller.signal }),
+            fetch("/api/admin/activity?days=365", { signal: controller.signal }),
         ]);
+        if (controller.signal.aborted || seq !== rangeSeq) {
+            return;
+        }
         if (ovRes.ok) {
             const data = (await ovRes.json()) as OverviewEnvelope;
-            envelope.value = data;
-            adminClientCache.overview = data;
+            if (!controller.signal.aborted && seq === rangeSeq) {
+                envelope.value = data;
+                adminClientCache.overview = data;
+            }
         }
         if (tsRes.ok) {
             const data = (await tsRes.json()) as AdminTimeSeriesResponse;
-            adminClientCache.seriesByRange[range] = data;
-            if (selectedRange.value === range) {
-                series.value = data;
+            if (!controller.signal.aborted && seq === rangeSeq) {
+                adminClientCache.seriesByRange[range] = data;
+                if (selectedRange.value === range) {
+                    series.value = data;
+                }
             }
         }
         if (gRes.ok) {
             const data = (await gRes.json()) as AdminGuildsResponse;
-            adminClientCache.guildsByRange[range] = data;
-            if (selectedRange.value === range) {
-                guilds.value = data;
+            if (!controller.signal.aborted && seq === rangeSeq) {
+                adminClientCache.guildsByRange[range] = data;
+                if (selectedRange.value === range) {
+                    guilds.value = data;
+                }
             }
         }
         if (actRes.ok) {
             const data = (await actRes.json()) as AdminDailyActivityResponse;
-            activity.value = data;
-            adminClientCache.dailyActivity = data;
+            if (!controller.signal.aborted && seq === rangeSeq) {
+                activity.value = data;
+                adminClientCache.dailyActivity = data;
+            }
         }
+    } catch {
+        // Ignore AbortError when switching ranges rapidly.
     } finally {
-        loading.value = false;
+        if (seq === rangeSeq) {
+            loading.value = false;
+        }
     }
 }
 

@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { type CSSProperties, computed, ref, useId } from "vue";
+import { type CSSProperties, computed, ref, useId, watch } from "vue";
 import { type Point2D, buildMonotoneAreaPath, buildMonotonePath } from "../utils/spline";
 
 export interface ChartSeries {
@@ -9,12 +9,6 @@ export interface ChartSeries {
     values: number[];
     fill?: boolean;
     dashed?: boolean;
-}
-
-interface HitRegion {
-    idx: number;
-    x: number;
-    width: number;
 }
 
 const props = defineProps<{
@@ -27,7 +21,15 @@ const props = defineProps<{
 }>();
 
 const chartUid = useId();
+const svgRef = ref<SVGSVGElement | null>(null);
 const hoverIndex = ref<number | null>(null);
+
+watch(
+    () => props.labels,
+    () => {
+        hoverIndex.value = null;
+    },
+);
 
 const svgWidth = 640;
 const svgHeight = computed(() => props.height ?? 196);
@@ -103,27 +105,26 @@ const preparedSeries = computed(() =>
     }),
 );
 
-const hitRegions = computed<HitRegion[]>(() => {
+function onPlotMouseMove(event: MouseEvent): void {
     const count = props.labels.length;
-    if (count === 0) {
-        return [];
+    const svg = svgRef.value;
+    if (count === 0 || !svg) {
+        hoverIndex.value = null;
+        return;
     }
     if (count === 1) {
-        return [{ idx: 0, x: padLeft, width: plotWidth.value }];
+        hoverIndex.value = 0;
+        return;
     }
-    const rightBound = svgWidth - padRight;
-    const regions: HitRegion[] = [];
-    for (let idx = 0; idx < count; idx++) {
-        const left = idx === 0 ? padLeft : (xFor(idx - 1) + xFor(idx)) / 2;
-        const right = idx === count - 1 ? rightBound : (xFor(idx) + xFor(idx + 1)) / 2;
-        regions.push({
-            idx,
-            x: left,
-            width: Math.max(0, right - left),
-        });
+    const rect = svg.getBoundingClientRect();
+    if (rect.width <= 0) {
+        return;
     }
-    return regions;
-});
+    const svgX = ((event.clientX - rect.left) / rect.width) * svgWidth;
+    const ratio = (svgX - padLeft) / plotWidth.value;
+    const clampedIdx = Math.max(0, Math.min(count - 1, Math.round(ratio * (count - 1))));
+    hoverIndex.value = clampedIdx;
+}
 
 const tooltipStyle = computed<CSSProperties>(() => {
     if (hoverIndex.value === null) {
@@ -260,6 +261,7 @@ function formatPointValue(v: number): string {
 
         <div v-else class="relative" @mouseleave="hoverIndex = null">
             <svg
+                ref="svgRef"
                 :viewBox="`0 0 ${svgWidth} ${svgHeight}`"
                 class="block h-auto w-full select-none overflow-hidden"
                 role="img"
@@ -362,14 +364,13 @@ function formatPointValue(v: number): string {
                 </g>
 
                 <rect
-                    v-for="region in hitRegions"
-                    :key="`hit-${region.idx}`"
-                    :x="region.x"
+                    :x="padLeft"
                     :y="padTop"
-                    :width="region.width"
+                    :width="plotWidth"
                     :height="plotHeight"
                     fill="transparent"
-                    @mouseenter="hoverIndex = region.idx"
+                    @mousemove="onPlotMouseMove"
+                    @mouseleave="hoverIndex = null"
                 />
             </svg>
 
