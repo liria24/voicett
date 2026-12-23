@@ -51,13 +51,12 @@ func TestCardsAndModalsRespectDiscordLimits(t *testing.T) {
 	}
 
 	cards := [][]discord.LayoutComponent{
-		BuildHelpComponents("https://example.com/a.png", true),
+		BuildHelpComponents("https://example.com/a.png"),
 		BuildJoinPanelComponents(1, 2, cfg, "https://example.com/a.png"),
 		BuildDisconnectedPanelComponents("https://example.com/a.png"),
 		BuildVoiceCard(req, cfg, "guild_override", "メイ", "https://example.com/a.png", "", voiceOpts, nil, 0, nil),
 		BuildSettingsCard(cfg, "メイ", "https://example.com/a.png", true, "", voiceOpts, nil, 0, nil),
 		BuildDictListComponents(dictEntries, 0, true, true, ""),
-		BuildTelemetryCardComponents(speech.TelemetryResponse{Timestamp: "2026-12-22T00:00:00Z"}, TelemetryWindowCurrent, "https://example.com/a.png"),
 	}
 	for i, comps := range cards {
 		if len(comps) == 0 || len(comps) > 40 {
@@ -71,6 +70,7 @@ func TestCardsAndModalsRespectDiscordLimits(t *testing.T) {
 		BuildDictAddModal(0, true),
 		BuildDictAddModal(0, false),
 		BuildDictRemoveModal(0),
+		BuildFeedbackModal(),
 	}
 	for _, m := range modals {
 		if utf8.RuneCountInString(m.Title) > 45 {
@@ -93,7 +93,7 @@ func TestCardsAndModalsRespectDiscordLimits(t *testing.T) {
 		}
 	}
 
-	// VOICEVOX is labeled as the default provider and telemetry card shows 2-minute recent VVM window.
+	// VOICEVOX is labeled as the default provider.
 	provOpts := BuildProviderSelectOptions(speech.ProviderVoicevox, nil)
 	var sawVVDefault, sawOJTDefault bool
 	for _, opt := range provOpts {
@@ -108,12 +108,11 @@ func TestCardsAndModalsRespectDiscordLimits(t *testing.T) {
 		t.Fatalf("expected （既定） on VOICEVOX only, got %+v", provOpts)
 	}
 
-	telCard := BuildTelemetryCardComponents(speech.TelemetryResponse{Timestamp: "2026-12-23T00:00:00Z"}, TelemetryWindowCurrent, "")
-	rawTel, err := json.Marshal(telCard)
+	helpRaw, err := json.Marshal(BuildHelpComponents(""))
 	if err != nil {
-		t.Fatalf("marshal telemetry card: %v", err)
+		t.Fatalf("marshal help card: %v", err)
 	}
-	if !strings.Contains(string(rawTel), "直近2分モデル") || strings.Contains(string(rawTel), "直近5分モデル") {
-		t.Fatalf("expected telemetry card to show 直近2分モデル, got %s", string(rawTel))
+	if !strings.Contains(string(helpRaw), "/feedback") || strings.Contains(string(helpRaw), "/telemetry") {
+		t.Fatalf("expected help card to include /feedback and exclude /telemetry, got %s", string(helpRaw))
 	}
 }

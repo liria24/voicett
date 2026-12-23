@@ -1,11 +1,13 @@
 <script setup lang="ts">
-import { computed, ref } from "vue";
+import type { Deferred } from "@void/vue";
+import { computed, ref, watch } from "vue";
 import AdminShell from "../../components/AdminShell.vue";
 import LineChart, { type ChartSeries } from "../../components/LineChart.vue";
 import StatCard from "../../components/StatCard.vue";
 import type { OverviewEnvelope, OwnerProfile } from "../../types/dashboard";
 import type { RailwayCostSnapshot } from "../../types/railway";
 import type { AdminGuildsResponse } from "../../types/voicett";
+import { adminClientCache } from "../../utils/admin-cache";
 import {
     formatClockTime,
     formatDateTime,
@@ -18,28 +20,76 @@ import {
 
 const props = defineProps<{
     owner: OwnerProfile;
-    initialRailway: RailwayCostSnapshot;
-    initialOverview: OverviewEnvelope;
-    initialGuilds30d: AdminGuildsResponse | null;
+    initialRailway: Deferred<RailwayCostSnapshot>;
+    initialOverview: Deferred<OverviewEnvelope>;
+    initialGuilds30d: Deferred<AdminGuildsResponse | null>;
 }>();
 
 const selectedRange = ref<"24h" | "7d">("24h");
-const railway = ref<RailwayCostSnapshot>(props.initialRailway);
-const overview = ref<OverviewEnvelope>(props.initialOverview);
-const guilds30d = ref<AdminGuildsResponse | null>(props.initialGuilds30d);
+const railway = ref<RailwayCostSnapshot | null>(
+    props.initialRailway.value ?? adminClientCache.railwayByRange["24h"] ?? null,
+);
+const overview = ref<OverviewEnvelope | null>(
+    props.initialOverview.value ?? adminClientCache.overview,
+);
+const guilds30d = ref<AdminGuildsResponse | null>(
+    props.initialGuilds30d.value ?? adminClientCache.guildsByRange["30d"] ?? null,
+);
 const loading = ref(false);
 
 const ranges: Array<"24h" | "7d"> = ["24h", "7d"];
 
+watch(
+    () => props.initialRailway.value,
+    (val) => {
+        if (val) {
+            adminClientCache.railwayByRange[val.range] = val;
+            if (selectedRange.value === val.range) {
+                railway.value = val;
+            }
+        }
+    },
+    { immediate: true },
+);
+
+watch(
+    () => props.initialOverview.value,
+    (val) => {
+        if (val) {
+            overview.value = val;
+            adminClientCache.overview = val;
+        }
+    },
+    { immediate: true },
+);
+
+watch(
+    () => props.initialGuilds30d.value,
+    (val) => {
+        if (val) {
+            guilds30d.value = val;
+            adminClientCache.guildsByRange["30d"] = val;
+        }
+    },
+    { immediate: true },
+);
+
 async function fetchCost(range: "24h" | "7d", forceRefresh = false): Promise<void> {
     selectedRange.value = range;
+    if (!forceRefresh && adminClientCache.railwayByRange[range]) {
+        railway.value = adminClientCache.railwayByRange[range] ?? null;
+    }
     loading.value = true;
     try {
         const res = await fetch(
             `/api/admin/railway?range=${range}&refresh=${forceRefresh ? "1" : "0"}`,
         );
         if (res.ok) {
-            railway.value = (await res.json()) as RailwayCostSnapshot;
+            const data = (await res.json()) as RailwayCostSnapshot;
+            adminClientCache.railwayByRange[range] = data;
+            if (selectedRange.value === range) {
+                railway.value = data;
+            }
         }
     } finally {
         loading.value = false;
@@ -62,7 +112,7 @@ const total30dStats = computed(() => {
 
 const costPer1kRequests = computed(() => {
     const reqs = total30dStats.value.requests;
-    if (!railway.value.available || reqs <= 0) {
+    if (!railway.value?.available || reqs <= 0) {
         return null;
     }
     return (railway.value.estimated_monthly_usd / reqs) * 1000;
@@ -70,14 +120,14 @@ const costPer1kRequests = computed(() => {
 
 const costPerVcHour = computed(() => {
     const hrs = total30dStats.value.vcHours;
-    if (!railway.value.available || hrs <= 0.05) {
+    if (!railway.value?.available || hrs <= 0.05) {
         return null;
     }
     return railway.value.estimated_monthly_usd / hrs;
 });
 
 function seriesByMeasurement(measurement: string) {
-    return railway.value.metrics.find((m) => m.measurement === measurement)?.points ?? [];
+    return railway.value?.metrics.find((m) => m.measurement === measurement)?.points ?? [];
 }
 
 const cpuPoints = computed(() => seriesByMeasurement("CPU_USAGE"));
@@ -92,7 +142,6 @@ const cpuSeries = computed<ChartSeries[]>(() => [
         label: "vCPU",
         color: "var(--chart-1)",
         values: cpuPoints.value.map((p) => p.value),
-        fill: true,
     },
 ]);
 
@@ -105,7 +154,6 @@ const memSeries = computed<ChartSeries[]>(() => [
         label: "GB",
         color: "var(--chart-1)",
         values: memPoints.value.map((p) => p.value),
-        fill: true,
     },
 ]);
 
@@ -117,8 +165,10 @@ function formatUsageValue(value: number): string {
 }
 
 const deploymentHealthy = computed(
-    () => railway.value.latest_deployment?.status.toUpperCase() === "SUCCESS",
+    () => railway.value?.latest_deployment?.status.toUpperCase() === "SUCCESS",
 );
+
+const railwayPending = computed(() => props.initialRailway.loading && railway.value === null);
 </script>
 
 <template>
@@ -126,8 +176,8 @@ const deploymentHealthy = computed(
         :owner="props.owner"
         active-path="/admin/cost"
         title="Cost"
-        :loading="loading"
-        :last-updated="formatClockTime(railway.fetched_at)"
+        :loading="loading || railwayPending"
+        :last-updated="formatClockTime(railway?.fetched_at)"
         @refresh="fetchCost(selectedRange, true)"
     >
         <template #controls>
@@ -154,7 +204,7 @@ const deploymentHealthy = computed(
         </template>
 
         <div
-            v-if="!railway.configured"
+            v-if="railway && !railway.configured"
             role="status"
             class="mb-6 rounded-xl border border-neutral-200 bg-white px-4 py-3 text-[13px] text-neutral-600 dark:border-neutral-800 dark:bg-neutral-950 dark:text-neutral-400"
         >
@@ -165,7 +215,7 @@ const deploymentHealthy = computed(
         </div>
 
         <div
-            v-else-if="railway.error"
+            v-else-if="railway?.error"
             role="alert"
             class="mb-6 rounded-xl border border-amber-200 bg-amber-50 px-4 py-3 text-[13px] text-amber-800 dark:border-amber-900/70 dark:bg-amber-950/40 dark:text-amber-300"
         >
@@ -178,12 +228,12 @@ const deploymentHealthy = computed(
         >
             <StatCard
                 label="Est. monthly"
-                :value="railway.available ? formatUsd(railway.estimated_monthly_usd) : '-'"
+                :value="railway?.available ? formatUsd(railway.estimated_monthly_usd) : '-'"
                 detail="Railway projection"
             />
             <StatCard
                 label="Month to date"
-                :value="railway.available ? formatUsd(railway.current_cycle_usd) : '-'"
+                :value="railway?.available ? formatUsd(railway.current_cycle_usd) : '-'"
                 detail="Current billing cycle"
             />
             <StatCard
@@ -207,7 +257,13 @@ const deploymentHealthy = computed(
                 </h2>
 
                 <div
-                    v-if="railway.breakdown.length === 0"
+                    v-if="railwayPending"
+                    class="h-40 animate-pulse rounded-lg bg-neutral-100 dark:bg-neutral-900"
+                    aria-hidden="true"
+                />
+
+                <div
+                    v-else-if="!railway || railway.breakdown.length === 0"
                     class="py-8 text-center text-[13px] text-neutral-500 dark:text-neutral-400"
                 >
                     No billing data.
@@ -254,7 +310,7 @@ const deploymentHealthy = computed(
                             Volume (/data)
                         </h2>
                         <span
-                            v-if="railway.volume"
+                            v-if="railway?.volume"
                             class="text-[13px] font-medium tabular-nums"
                             :class="
                                 railway.volume.usage_ratio > 0.85
@@ -266,7 +322,12 @@ const deploymentHealthy = computed(
                         </span>
                     </div>
 
-                    <template v-if="railway.volume">
+                    <div
+                        v-if="railwayPending"
+                        class="h-12 animate-pulse rounded-lg bg-neutral-100 dark:bg-neutral-900"
+                        aria-hidden="true"
+                    />
+                    <template v-else-if="railway?.volume">
                         <p class="text-[22px] font-semibold leading-none tracking-[-0.025em] tabular-nums text-neutral-950 dark:text-white">
                             {{ formatNumber(railway.volume.current_size_mb) }}
                             <span class="text-[14px] font-normal text-neutral-500 dark:text-neutral-400">
@@ -295,7 +356,12 @@ const deploymentHealthy = computed(
                         Deployment
                     </h2>
 
-                    <dl v-if="railway.latest_deployment" class="space-y-2 text-[13px]">
+                    <div
+                        v-if="railwayPending"
+                        class="h-24 animate-pulse rounded-lg bg-neutral-100 dark:bg-neutral-900"
+                        aria-hidden="true"
+                    />
+                    <dl v-else-if="railway?.latest_deployment" class="space-y-2 text-[13px]">
                         <div class="flex items-center justify-between gap-2">
                             <dt class="text-neutral-500 dark:text-neutral-400">Status</dt>
                             <dd class="inline-flex items-center gap-1.5 font-medium text-neutral-950 dark:text-white">
@@ -324,7 +390,7 @@ const deploymentHealthy = computed(
                         </div>
                     </dl>
                     <p v-else class="text-[13px] text-neutral-500 dark:text-neutral-400">
-                        Unavailable · Bot {{ overview.online ? "online" : "offline" }}
+                        Unavailable · Bot {{ overview?.online ? "online" : "offline" }}
                     </p>
                 </div>
             </section>
@@ -336,12 +402,14 @@ const deploymentHealthy = computed(
                 :labels="cpuLabels"
                 :series="cpuSeries"
                 unit="vCPU"
+                :loading="railwayPending"
             />
             <LineChart
                 title="Memory"
                 :labels="memLabels"
                 :series="memSeries"
                 unit="GB"
+                :loading="railwayPending"
             />
         </div>
     </AdminShell>

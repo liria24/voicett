@@ -31,14 +31,15 @@ func headerBlock(avatarURL string, texts ...discord.TextDisplayComponent) []disc
 	}
 }
 
-func BuildHelpComponents(avatarURL string, isOwner bool) []discord.LayoutComponent {
+func BuildHelpComponents(avatarURL string) []discord.LayoutComponent {
 	collapsibleItems := []discord.CollapsibleItem{
 		discord.NewCollapsibleItem(
 			"基本操作",
 			discord.NewTextDisplay(
 				"`/join [text_channel]` 参加中の VC へ接続してチャットを読み上げ\n"+
 					"`/leave` ボイスチャンネルから切断\n"+
-					"`/skip [all]` 現在再生中の 1 件をスキップ（`all` で待機キューも全消去）",
+					"`/skip [all]` 現在再生中の 1 件をスキップ（`all` で待機キューも全消去）\n"+
+					"`/feedback` 不具合報告や機能要望を運営へ送信",
 			),
 		).WithExpanded(true),
 		discord.NewCollapsibleItem(
@@ -79,15 +80,6 @@ func BuildHelpComponents(avatarURL string, isOwner bool) []discord.LayoutCompone
 			),
 		),
 	}
-	if isOwner {
-		collapsibleItems = append(collapsibleItems, discord.NewCollapsibleItem(
-			"オーナー管理コマンド",
-			discord.NewTextDisplay(
-				"`/telemetry [window]` 稼働状態・メモリ使用量・期間別集計を確認",
-			),
-		))
-	}
-
 	items := make([]discord.ContainerSubComponent, 0, 4)
 	items = append(items, headerBlock(
 		avatarURL,
@@ -103,8 +95,8 @@ func BuildHelpComponents(avatarURL string, isOwner bool) []discord.LayoutCompone
 	}
 }
 
-func BuildHelpMessage(avatarURL string, isOwner bool) discord.MessageCreate {
-	return discord.NewMessageCreateV2(BuildHelpComponents(avatarURL, isOwner)...).WithEphemeral(true)
+func BuildHelpMessage(avatarURL string) discord.MessageCreate {
+	return discord.NewMessageCreateV2(BuildHelpComponents(avatarURL)...).WithEphemeral(true)
 }
 
 func BuildJoinPanelComponents(vcID, textChID snowflake.ID, cfg GuildSettingsView, avatarURL string) []discord.LayoutComponent {
@@ -449,117 +441,5 @@ func BuildSettingsCard(
 
 	return []discord.LayoutComponent{
 		discord.NewContainer(items...).WithAccentColor(AccentColor),
-	}
-}
-
-func formatTelemetryWindowBlock(sum speech.TelemetryWindowSummary) string {
-	hitPct := sum.CacheHitRate * 100
-	return fmt.Sprintf(
-		"リクエスト: `%d`（ヒット率 `%.1f%%` / エラー `%d`）\nRTF: `%.3f` / レイテンシ P50 `%dms` ・ P95 `%dms`\nモデル読込: `%d` / 退避: `%d`\nピーク VC: `%d` / ピーク RSS: 本体 `%.1fMB` ・ VV `%.1fMB` ・ OJT `%.1fMB`",
-		sum.Requests, hitPct, sum.Errors,
-		sum.RTF, sum.P50Ms, sum.P95Ms,
-		sum.VVMLoads, sum.VVMEvictions,
-		sum.PeakActiveVCs, sum.PeakParentRSSMB, sum.PeakVoicevoxRSSMB, sum.PeakOJTRSSMB,
-	)
-}
-
-func formatTelemetryProvidersBlock(sum speech.TelemetryWindowSummary) string {
-	order := []string{speech.ProviderOpenJTalk, speech.ProviderChibi, speech.ProviderVoicevox}
-	var b strings.Builder
-	for i, key := range order {
-		ps := sum.Providers[key]
-		if i > 0 {
-			b.WriteByte('\n')
-		}
-		fmt.Fprintf(&b,
-			"• **%s**: `%d` 件 / ヒット `%.1f%%` / RTF `%.3f` / P50 `%dms` ・ P95 `%dms` / エラー `%d`",
-			FormatProviderName(key), ps.Requests, ps.CacheHitRate*100, ps.RTF, ps.P50Ms, ps.P95Ms, ps.Errors,
-		)
-	}
-	return b.String()
-}
-
-func selectTelemetryWindow(snap speech.TelemetryResponse, window string) speech.TelemetryWindowSummary {
-	switch NormalizeTelemetryWindow(window) {
-	case TelemetryWindow24h:
-		return snap.Last24h
-	case TelemetryWindow7d:
-		return snap.Last7d
-	default:
-		return snap.CurrentWindow
-	}
-}
-
-func BuildTelemetryCardComponents(snap speech.TelemetryResponse, window string, avatarURL string) []discord.LayoutComponent {
-	win := NormalizeTelemetryWindow(window)
-	winLabel := TelemetryWindowLabel(win)
-	selected := selectTelemetryWindow(snap, win)
-
-	res := snap.Runtime.Residency
-	vvState := "停止中"
-	if snap.Runtime.VoicevoxRunning {
-		vvState = fmt.Sprintf("稼働中（`%.1fMB` / スロット `%d/%d`）", snap.Runtime.VoicevoxRSSMB, snap.Runtime.VoicevoxLoadedSlot, res.Policy.MaxSlots)
-	}
-	ojtState := "停止中"
-	if snap.Runtime.OJTRunning {
-		ojtState = fmt.Sprintf("稼働中（`%.1fMB`）", snap.Runtime.OJTRSSMB)
-	}
-	budgetNote := ""
-	if res.ChildBudgetMB > 0 {
-		budgetNote = fmt.Sprintf("（上限目安 `%dMB`）", res.ChildBudgetMB)
-	}
-	headerSummary := fmt.Sprintf(
-		"Tier: `%s` / アクティブ VC: `%d` / 直近2分モデル: `%d` / 単一エンジン排他: `%s`\n本体プロセス: `%.1fMB`%s\nVOICEVOX ワーカー: %s（上限 `%dMB`）\nOpen JTalk ワーカー: %s",
-		res.Tier, res.ActiveVCs, res.RecentVVMs, FormatBoolOnOff(res.SingleEngineActive),
-		snap.Runtime.ParentRSSMB, budgetNote,
-		vvState, res.Policy.MaxRSSMB,
-		ojtState,
-	)
-
-	compareText := fmt.Sprintf(
-		"• **現在ウィンドウ**: `%d` 件 / ヒット `%.1f%%` / エラー `%d` / P95 `%dms`\n"+
-			"• **過去24時間**: `%d` 件 / ヒット `%.1f%%` / エラー `%d` / P95 `%dms`\n"+
-			"• **過去7日間**: `%d` 件 / ヒット `%.1f%%` / エラー `%d` / P95 `%dms`",
-		snap.CurrentWindow.Requests, snap.CurrentWindow.CacheHitRate*100, snap.CurrentWindow.Errors, snap.CurrentWindow.P95Ms,
-		snap.Last24h.Requests, snap.Last24h.CacheHitRate*100, snap.Last24h.Errors, snap.Last24h.P95Ms,
-		snap.Last7d.Requests, snap.Last7d.CacheHitRate*100, snap.Last7d.Errors, snap.Last7d.P95Ms,
-	)
-
-	winBtn := func(label, customID string, active bool) discord.ButtonComponent {
-		if active {
-			return discord.NewPrimaryButton(label, customID)
-		}
-		return discord.NewSecondaryButton(label, customID)
-	}
-
-	items := make([]discord.ContainerSubComponent, 0, 8)
-	items = append(items, headerBlock(
-		avatarURL,
-		discord.NewTextDisplay("### 📊 voicett テレメトリ"),
-		discord.NewTextDisplay(headerSummary),
-	)...)
-	items = append(items,
-		discord.NewSmallSeparator(),
-		discord.NewTextDisplay(fmt.Sprintf("**%s**\n%s\n-# 更新時刻: %s", winLabel, formatTelemetryWindowBlock(selected), snap.Timestamp)),
-		discord.NewCollapsible(
-			discord.NewCollapsibleItem(
-				fmt.Sprintf("エンジン別内訳（%s）", winLabel),
-				discord.NewTextDisplay(formatTelemetryProvidersBlock(selected)),
-			),
-			discord.NewCollapsibleItem(
-				"3期間クイック比較（現在 / 24時間 / 7日間）",
-				discord.NewTextDisplay(compareText),
-			),
-		),
-		discord.NewSmallSeparator(),
-		discord.NewActionRow(
-			winBtn("現在", CustomIDTelemetryWindowCurrent, win == TelemetryWindowCurrent),
-			winBtn("24時間", CustomIDTelemetryWindow24h, win == TelemetryWindow24h),
-			winBtn("7日間", CustomIDTelemetryWindow7d, win == TelemetryWindow7d),
-			discord.NewSecondaryButton("更新", CustomIDTelemetryRefreshPrefix+win).WithEmoji(discord.NewComponentEmoji("🔄")),
-		),
-	)
-	return []discord.LayoutComponent{
-		discord.NewContainer(items...).WithAccentColor(TelemetryAccent),
 	}
 }

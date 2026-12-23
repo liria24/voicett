@@ -6,6 +6,7 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 
 	"github.com/liria24/voicett/internal/oidc"
@@ -133,6 +134,21 @@ func TestAdminEndpointsStrictlyRequireOIDC(t *testing.T) {
 	srv.SetAdminGuildsProvider(func(_ context.Context, r string, limit int) (any, error) {
 		return map[string]any{"range": r, "limit": limit}, nil
 	})
+	srv.SetAdminUptimeProvider(func(_ context.Context, w string) (any, error) {
+		return map[string]any{"window": w}, nil
+	})
+	srv.SetAdminActivityProvider(func(_ context.Context, days int) (any, error) {
+		return map[string]any{"days": days}, nil
+	})
+	srv.SetAdminFeedbackListProvider(func(_ context.Context, status string, limit int) (any, error) {
+		return map[string]any{"status": status, "limit": limit}, nil
+	})
+	srv.SetAdminFeedbackUpdateProvider(func(_ context.Context, id int64, status string) (any, error) {
+		if id == 404 {
+			return nil, ErrNotFound
+		}
+		return map[string]any{"id": id, "status": status}, nil
+	})
 
 	// Static bearer rejected even when AllowStaticBearer=true.
 	reqBad := httptest.NewRequest(http.MethodGet, "/v1/admin/owners", nil)
@@ -151,6 +167,9 @@ func TestAdminEndpointsStrictlyRequireOIDC(t *testing.T) {
 		{"/v1/admin/overview", "ok"},
 		{"/v1/admin/timeseries?range=7d", "7d"},
 		{"/v1/admin/guilds?range=30d&limit=25", "30d"},
+		{"/v1/admin/uptime?window=72h", "72h"},
+		{"/v1/admin/activity?days=365", "365"},
+		{"/v1/admin/feedback?status=open&limit=25", "open"},
 	} {
 		req := httptest.NewRequest(http.MethodGet, tc.path, nil)
 		req.Header.Set("Authorization", "Bearer oidc-jwt")
@@ -159,5 +178,46 @@ func TestAdminEndpointsStrictlyRequireOIDC(t *testing.T) {
 		if rec.Code != http.StatusOK {
 			t.Fatalf("%s: expected 200, got %d: %s", tc.path, rec.Code, rec.Body.String())
 		}
+	}
+
+	// PATCH /v1/admin/feedback/{id} validation & status codes.
+	reqPatchOK := httptest.NewRequest(http.MethodPatch, "/v1/admin/feedback/42", strings.NewReader(`{"status":"resolved"}`))
+	reqPatchOK.Header.Set("Authorization", "Bearer oidc-jwt")
+	recPatchOK := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(recPatchOK, reqPatchOK)
+	if recPatchOK.Code != http.StatusOK {
+		t.Fatalf("PATCH valid feedback: expected 200, got %d: %s", recPatchOK.Code, recPatchOK.Body.String())
+	}
+
+	reqPatch404 := httptest.NewRequest(http.MethodPatch, "/v1/admin/feedback/404", strings.NewReader(`{"status":"resolved"}`))
+	reqPatch404.Header.Set("Authorization", "Bearer oidc-jwt")
+	recPatch404 := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(recPatch404, reqPatch404)
+	if recPatch404.Code != http.StatusNotFound {
+		t.Fatalf("PATCH missing feedback: expected 404, got %d", recPatch404.Code)
+	}
+
+	reqPatchBadStatus := httptest.NewRequest(http.MethodPatch, "/v1/admin/feedback/42", strings.NewReader(`{"status":"deleted"}`))
+	reqPatchBadStatus.Header.Set("Authorization", "Bearer oidc-jwt")
+	recPatchBadStatus := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(recPatchBadStatus, reqPatchBadStatus)
+	if recPatchBadStatus.Code != http.StatusBadRequest {
+		t.Fatalf("PATCH invalid status: expected 400, got %d", recPatchBadStatus.Code)
+	}
+
+	reqPatchBadID := httptest.NewRequest(http.MethodPatch, "/v1/admin/feedback/not-a-num", strings.NewReader(`{"status":"open"}`))
+	reqPatchBadID.Header.Set("Authorization", "Bearer oidc-jwt")
+	recPatchBadID := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(recPatchBadID, reqPatchBadID)
+	if recPatchBadID.Code != http.StatusBadRequest {
+		t.Fatalf("PATCH invalid id: expected 400, got %d", recPatchBadID.Code)
+	}
+
+	reqPatchNoAuth := httptest.NewRequest(http.MethodPatch, "/v1/admin/feedback/42", strings.NewReader(`{"status":"open"}`))
+	reqPatchNoAuth.Header.Set("Authorization", "Bearer secret-token")
+	recPatchNoAuth := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(recPatchNoAuth, reqPatchNoAuth)
+	if recPatchNoAuth.Code != http.StatusUnauthorized {
+		t.Fatalf("PATCH static bearer: expected 401, got %d", recPatchNoAuth.Code)
 	}
 }

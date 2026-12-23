@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log/slog"
 	"os"
@@ -111,6 +112,28 @@ func runServer() error {
 	})
 	httpMod.SetAdminGuildsProvider(func(ctx context.Context, rangeParam string, limit int) (any, error) {
 		return voiceBot.AdminGuildsSnapshot(ctx, rangeParam, limit)
+	})
+	httpMod.SetAdminUptimeProvider(func(ctx context.Context, windowParam string) (any, error) {
+		return voiceBot.AdminUptimeSnapshot(ctx, windowParam)
+	})
+	httpMod.SetAdminActivityProvider(func(ctx context.Context, days int) (any, error) {
+		return voiceBot.AdminDailyActivitySnapshot(ctx, days)
+	})
+	httpMod.SetAdminFeedbackListProvider(func(ctx context.Context, status string, limit int) (any, error) {
+		return voiceBot.AdminListFeedback(ctx, status, limit)
+	})
+	httpMod.SetAdminFeedbackUpdateProvider(func(ctx context.Context, id int64, status string) (any, error) {
+		res, err := voiceBot.AdminUpdateFeedbackStatus(ctx, id, status)
+		if err != nil {
+			if errors.Is(err, bot.ErrFeedbackNotFound) {
+				return nil, fmt.Errorf("%w: %v", server.ErrNotFound, err)
+			}
+			if errors.Is(err, bot.ErrInvalidFeedbackStatus) {
+				return nil, fmt.Errorf("%w: %v", server.ErrBadRequest, err)
+			}
+			return nil, err
+		}
+		return res, nil
 	})
 
 	sup = supervisor.NewSupervisor(

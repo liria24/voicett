@@ -52,6 +52,22 @@ interface MemoryCacheEntry {
 
 const memoryCache = new Map<string, MemoryCacheEntry>();
 
+interface WorkerCacheStorage {
+    default?: Cache;
+}
+
+function getEdgeCache(): Cache | null {
+    if (typeof caches === "undefined") {
+        return null;
+    }
+    const storage = caches as unknown as WorkerCacheStorage;
+    return storage.default ?? null;
+}
+
+function edgeCacheRequest(cacheKey: string): Request {
+    return new Request(`https://voicett-cache.internal/railway/${encodeURIComponent(cacheKey)}`);
+}
+
 export function resetRailwayCacheForTest(): void {
     memoryCache.clear();
 }
@@ -329,10 +345,26 @@ export async function fetchRailwayCostSnapshot(
     }
 
     const cacheKey = `${projectId}:${environmentId ?? ""}:${serviceId ?? ""}:${range}`;
+    const edgeCache = options?.fetchImpl ? null : getEdgeCache();
     if (!options?.refresh) {
         const hit = memoryCache.get(cacheKey);
         if (hit && hit.expiresAt > nowMs) {
             return { ...hit.snapshot, cached: true };
+        }
+        if (edgeCache) {
+            try {
+                const cachedRes = await edgeCache.match(edgeCacheRequest(cacheKey));
+                if (cachedRes) {
+                    const cachedSnap = (await cachedRes.json()) as RailwayCostSnapshot;
+                    memoryCache.set(cacheKey, {
+                        snapshot: cachedSnap,
+                        expiresAt: nowMs + RAILWAY_CACHE_TTL_MS,
+                    });
+                    return { ...cachedSnap, cached: true };
+                }
+            } catch {
+                // Fall through to live Railway fetch if edge cache read fails.
+            }
         }
     }
 
@@ -444,6 +476,21 @@ export async function fetchRailwayCostSnapshot(
             snapshot,
             expiresAt: nowMs + RAILWAY_CACHE_TTL_MS,
         });
+        if (edgeCache) {
+            try {
+                await edgeCache.put(
+                    edgeCacheRequest(cacheKey),
+                    new Response(JSON.stringify(snapshot), {
+                        headers: {
+                            "Content-Type": "application/json",
+                            "Cache-Control": `public, max-age=${Math.floor(RAILWAY_CACHE_TTL_MS / 1000)}`,
+                        },
+                    }),
+                );
+            } catch {
+                // Ignore edge cache write failures.
+            }
+        }
     }
 
     return snapshot;

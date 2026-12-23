@@ -1,0 +1,252 @@
+<script setup lang="ts">
+import { type CSSProperties, computed, ref } from "vue";
+import type {
+    AdminUptimeBucket,
+    AdminUptimeResponse,
+    UptimeStatus,
+    UptimeWindow,
+} from "../types/voicett";
+import {
+    formatCalendarDayUtc,
+    formatDurationMinutes,
+    formatHourRange,
+} from "../utils/format";
+
+const props = defineProps<{
+    uptime: AdminUptimeResponse | null;
+    window: UptimeWindow;
+    loading?: boolean;
+}>();
+
+const emit = defineEmits<{
+    "update:window": [value: UptimeWindow];
+}>();
+
+const windows: UptimeWindow[] = ["72h", "30d", "90d"];
+const hoverIndex = ref<number | null>(null);
+
+const buckets = computed(() => props.uptime?.buckets ?? []);
+
+const hoveredBucket = computed<AdminUptimeBucket | null>(() => {
+    if (hoverIndex.value === null) {
+        return null;
+    }
+    return buckets.value[hoverIndex.value] ?? null;
+});
+
+const tooltipStyle = computed<CSSProperties>(() => {
+    const count = buckets.value.length;
+    if (hoverIndex.value === null || count === 0) {
+        return {};
+    }
+    const pct = ((hoverIndex.value + 0.5) / count) * 100;
+    if (pct > 62) {
+        const rightPct = Math.min(82, Math.max(0, 100 - pct));
+        return { right: `${rightPct.toFixed(1)}%` };
+    }
+    const leftPct = Math.min(72, Math.max(0, pct));
+    return { left: `${leftPct.toFixed(1)}%` };
+});
+
+const startAxisLabel = computed(() => {
+    if (props.window === "72h") {
+        return "72 hours ago";
+    }
+    if (props.window === "30d") {
+        return "30 days ago";
+    }
+    return "90 days ago";
+});
+
+const endAxisLabel = computed(() => (props.window === "72h" ? "Now" : "Today"));
+
+const centerAxisSummary = computed(() => {
+    if (!props.uptime || !props.uptime.has_data) {
+        return "Collecting heartbeat data";
+    }
+    if (props.uptime.total_downtime_minutes <= 0) {
+        return `${props.uptime.overall_pct.toFixed(2)}% uptime`;
+    }
+    return `${props.uptime.overall_pct.toFixed(2)}% uptime · ${formatDurationMinutes(props.uptime.total_downtime_minutes)} down`;
+});
+
+function barColorClass(status: UptimeStatus): string {
+    switch (status) {
+        case "operational":
+            return "bg-emerald-500/85 dark:bg-emerald-500/80";
+        case "degraded":
+            return "bg-amber-500/90 dark:bg-amber-400/85";
+        case "down":
+            return "bg-rose-500 dark:bg-rose-500";
+        default:
+            return "bg-neutral-200/85 dark:bg-neutral-800/85";
+    }
+}
+
+function statusDotClass(status: UptimeStatus): string {
+    switch (status) {
+        case "operational":
+            return "bg-emerald-500";
+        case "degraded":
+            return "bg-amber-500";
+        case "down":
+            return "bg-rose-500";
+        default:
+            return "bg-neutral-400 dark:bg-neutral-600";
+    }
+}
+
+function statusText(status: UptimeStatus): string {
+    switch (status) {
+        case "operational":
+            return "Operational";
+        case "degraded":
+            return "Degraded";
+        case "down":
+            return "Downtime";
+        default:
+            return "No data";
+    }
+}
+
+function bucketHeading(bucket: AdminUptimeBucket): string {
+    if (props.window === "72h") {
+        return formatHourRange(bucket.start_unix, bucket.end_unix);
+    }
+    return formatCalendarDayUtc(bucket.label);
+}
+
+const placeholderBars = computed(() => (props.window === "30d" ? 30 : props.window === "90d" ? 90 : 72));
+</script>
+
+<template>
+    <section
+        class="rounded-xl border border-neutral-200 bg-white p-5 dark:border-neutral-800 dark:bg-neutral-950"
+    >
+        <div class="mb-4 flex flex-wrap items-center justify-between gap-3">
+            <div class="flex items-baseline gap-2.5">
+                <h2 class="text-[14px] font-semibold text-neutral-950 dark:text-white">
+                    Uptime
+                </h2>
+                <span
+                    v-if="uptime?.has_data"
+                    class="text-[13px] font-medium tabular-nums text-neutral-600 dark:text-neutral-300"
+                >
+                    {{ uptime.overall_pct.toFixed(2) }}%
+                </span>
+            </div>
+
+            <div class="flex items-center gap-3">
+                <div class="hidden items-center gap-3 text-[13px] text-neutral-500 sm:flex dark:text-neutral-400">
+                    <span class="inline-flex items-center gap-1.5">
+                        <span class="h-2.5 w-1 rounded-[1px] bg-emerald-500/85" />
+                        <span>Up</span>
+                    </span>
+                    <span class="inline-flex items-center gap-1.5">
+                        <span class="h-2.5 w-1 rounded-[1px] bg-amber-500/90" />
+                        <span>Degraded</span>
+                    </span>
+                    <span class="inline-flex items-center gap-1.5">
+                        <span class="h-2.5 w-1 rounded-[1px] bg-rose-500" />
+                        <span>Down</span>
+                    </span>
+                </div>
+
+                <div
+                    role="group"
+                    aria-label="Uptime window"
+                    class="inline-flex h-7 items-center rounded-lg border border-neutral-200 bg-white p-0.5 dark:border-neutral-800 dark:bg-neutral-950"
+                >
+                    <button
+                        v-for="w in windows"
+                        :key="w"
+                        type="button"
+                        class="h-full rounded-md px-2 text-[13px] font-medium tabular-nums transition-colors duration-150"
+                        :class="
+                            props.window === w
+                                ? 'bg-neutral-950 text-white dark:bg-white dark:text-neutral-950'
+                                : 'text-neutral-500 hover:text-neutral-950 dark:text-neutral-400 dark:hover:text-white'
+                        "
+                        @click="emit('update:window', w)"
+                    >
+                        {{ w }}
+                    </button>
+                </div>
+            </div>
+        </div>
+
+        <div
+            v-if="loading && buckets.length === 0"
+            class="flex h-8 items-stretch gap-[2px] sm:gap-[3px]"
+            aria-hidden="true"
+        >
+            <div
+                v-for="i in placeholderBars"
+                :key="i"
+                class="flex-1 animate-pulse rounded-[2px] bg-neutral-100 dark:bg-neutral-900"
+            />
+        </div>
+
+        <div
+            v-else
+            class="relative"
+            @mouseleave="hoverIndex = null"
+        >
+            <div
+                class="flex h-8 items-stretch gap-[2px] sm:gap-[3px]"
+                role="img"
+                aria-label="Service uptime history"
+            >
+                <div
+                    v-for="(bucket, idx) in buckets"
+                    :key="bucket.start_unix"
+                    class="flex-1 cursor-default rounded-[2px] transition-opacity duration-150"
+                    :class="[
+                        barColorClass(bucket.status),
+                        hoverIndex !== null && hoverIndex !== idx ? 'opacity-35' : 'opacity-100',
+                    ]"
+                    @mouseenter="hoverIndex = idx"
+                />
+            </div>
+
+            <div
+                v-if="hoveredBucket"
+                :style="tooltipStyle"
+                class="pointer-events-none absolute bottom-[calc(100%+10px)] z-20 min-w-[172px] rounded-lg border border-neutral-200 bg-white/95 px-3 py-2 text-[13px] shadow-sm backdrop-blur-sm dark:border-neutral-800 dark:bg-neutral-950/95"
+            >
+                <p class="font-medium tabular-nums text-neutral-950 dark:text-white">
+                    {{ bucketHeading(hoveredBucket) }}
+                </p>
+                <div class="mt-1 flex items-center justify-between gap-4 tabular-nums">
+                    <span class="inline-flex items-center gap-1.5 text-neutral-600 dark:text-neutral-300">
+                        <span
+                            class="h-1.5 w-1.5 shrink-0 rounded-full"
+                            :class="statusDotClass(hoveredBucket.status)"
+                        />
+                        <span>{{ statusText(hoveredBucket.status) }}</span>
+                    </span>
+                    <span
+                        v-if="hoveredBucket.status !== 'no_data'"
+                        class="font-medium text-neutral-950 dark:text-white"
+                    >
+                        {{ hoveredBucket.uptime_pct.toFixed(1) }}%
+                    </span>
+                </div>
+                <p
+                    v-if="hoveredBucket.downtime_minutes > 0"
+                    class="mt-0.5 tabular-nums text-rose-600 dark:text-rose-400"
+                >
+                    {{ formatDurationMinutes(hoveredBucket.downtime_minutes) }} downtime
+                </p>
+            </div>
+        </div>
+
+        <div class="mt-2.5 flex items-center gap-3 text-[13px] text-neutral-500 tabular-nums dark:text-neutral-400">
+            <span class="shrink-0">{{ startAxisLabel }}</span>
+            <span class="h-px flex-1 bg-neutral-200 dark:bg-neutral-800" aria-hidden="true" />
+            <span class="shrink-0">{{ centerAxisSummary }}</span>
+            <span class="hidden h-px flex-1 bg-neutral-200 sm:block dark:bg-neutral-800" aria-hidden="true" />
+            <span class="shrink-0">{{ endAxisLabel }}</span>
+        </div>
+    </section>
+</template>
