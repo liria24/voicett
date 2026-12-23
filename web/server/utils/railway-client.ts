@@ -1,4 +1,5 @@
 import type {
+    RailwayBillingMeta,
     RailwayCostBreakdownItem,
     RailwayCostSnapshot,
     RailwayDeploymentInfo,
@@ -12,6 +13,12 @@ import type { FetchLike } from "./voicett-client";
 const RAILWAY_GRAPHQL_ENDPOINT = "https://backboard.railway.com/graphql/v2";
 const RAILWAY_TIMEOUT_MS = 8000;
 const RAILWAY_CACHE_TTL_MS = 120_000;
+// Plan & billing cycle metadata rarely changes, so cache for 6 hours (auto-invalidated on cycle rollover).
+export const RAILWAY_META_CACHE_TTL_MS = 6 * 60 * 60 * 1000;
+const ROLLING_RUN_RATE_WINDOW_MS = 7 * 24 * 3600 * 1000;
+const MIN_OBSERVED_WINDOW_MS = 15 * 60 * 1000;
+const DEFAULT_CYCLE_DAYS = 30;
+const DAY_MS = 24 * 3600 * 1000;
 const MAX_CHART_POINTS = 180;
 
 const USAGE_MEASUREMENTS = [
@@ -24,23 +31,33 @@ const USAGE_MEASUREMENTS = [
 // Only request the two series actually plotted on the Cost dashboard.
 const METRIC_MEASUREMENTS = ["CPU_USAGE", "MEMORY_USAGE_GB"] as const;
 
-// Railway published Hobby/Pro metered rates (USD per usage unit returned by usage / estimatedUsage):
-// 30-day month = 43,200 minutes
+// Railway published Hobby/Pro container metered rates (USD per usage unit returned by `usage`):
+// 30-day baseline = 43,200 minutes
 // CPU_USAGE: vCPU-min ($20/vCPU/mo = 20 / 43200)
 // MEMORY_USAGE_GB: GB-min ($10/GB/mo = 10 / 43200)
 // DISK_USAGE_GB: GB-min ($0.15/GB/mo = 0.15 / 43200)
 // NETWORK_TX_GB: GB egress ($0.05/GB)
-const MINUTES_PER_MONTH = 30 * 24 * 60;
+const MINUTES_PER_30D_MONTH = 30 * 24 * 60;
 const RAILWAY_UNIT_META: Record<
     string,
     { label: string; unit: string; usdPerUnit: number }
 > = {
-    CPU_USAGE: { label: "vCPU", unit: "vCPU·min", usdPerUnit: 20 / MINUTES_PER_MONTH },
-    MEMORY_USAGE_GB: { label: "Memory", unit: "GB·min", usdPerUnit: 10 / MINUTES_PER_MONTH },
-    DISK_USAGE_GB: { label: "Volume", unit: "GB·min", usdPerUnit: 0.15 / MINUTES_PER_MONTH },
+    CPU_USAGE: { label: "vCPU", unit: "vCPU·min", usdPerUnit: 20 / MINUTES_PER_30D_MONTH },
+    MEMORY_USAGE_GB: { label: "Memory", unit: "GB·min", usdPerUnit: 10 / MINUTES_PER_30D_MONTH },
+    DISK_USAGE_GB: { label: "Volume", unit: "GB·min", usdPerUnit: 0.15 / MINUTES_PER_30D_MONTH },
     NETWORK_TX_GB: { label: "Network egress", unit: "GB", usdPerUnit: 0.05 },
     NETWORK_RX_GB: { label: "Network ingress", unit: "GB", usdPerUnit: 0 },
 };
+
+interface CachedProjectMeta {
+    fetched_at: string;
+    plan: string | null;
+    included_credit_usd: number | null;
+    cycle_start: string | null;
+    cycle_end: string | null;
+    cycle_days: number;
+    project_created_at: string | null;
+}
 
 interface CachedCoreSnapshot {
     fetched_at: string;
@@ -48,6 +65,7 @@ interface CachedCoreSnapshot {
     error?: string;
     estimated_monthly_usd: number;
     current_cycle_usd: number;
+    billing: RailwayBillingMeta;
     breakdown: RailwayCostBreakdownItem[];
     volume: RailwayVolumeStatus | null;
     latest_deployment: RailwayDeploymentInfo | null;
@@ -64,8 +82,10 @@ interface MemoryCacheEntry<T> {
     expiresAt: number;
 }
 
+const metaMemoryCache = new Map<string, MemoryCacheEntry<CachedProjectMeta>>();
 const coreMemoryCache = new Map<string, MemoryCacheEntry<CachedCoreSnapshot>>();
 const metricsMemoryCache = new Map<string, MemoryCacheEntry<CachedMetricsSnapshot>>();
+const inFlightMeta = new Map<string, Promise<CachedProjectMeta | null>>();
 const inFlightCore = new Map<string, Promise<CachedCoreSnapshot>>();
 const inFlightMetrics = new Map<string, Promise<CachedMetricsSnapshot>>();
 
@@ -85,19 +105,35 @@ const DEFAULT_EDGE_CACHE_ORIGIN = "https://voicett.liria.me";
 
 function edgeCacheRequest(namespace: string, cacheKey: string, origin: string): Request {
     return new Request(
-        `${origin}/__internal-cache/railway-v3/${namespace}/${encodeURIComponent(cacheKey)}`,
+        `${origin}/__internal-cache/railway-v4/${namespace}/${encodeURIComponent(cacheKey)}`,
     );
 }
 
-function computeRemainingExpiry(fetchedAtIso: string | undefined, nowMs: number): number {
+function computeRemainingExpiry(
+    fetchedAtIso: string | undefined,
+    ttlMs: number,
+    nowMs: number,
+): number {
     if (!fetchedAtIso) {
-        return nowMs + RAILWAY_CACHE_TTL_MS;
+        return nowMs + ttlMs;
     }
     const parsed = Date.parse(fetchedAtIso);
     if (!Number.isFinite(parsed)) {
-        return nowMs + RAILWAY_CACHE_TTL_MS;
+        return nowMs + ttlMs;
     }
-    return parsed + RAILWAY_CACHE_TTL_MS;
+    return parsed + ttlMs;
+}
+
+function computeMetaExpiry(meta: CachedProjectMeta, nowMs: number): number {
+    const ttlExpiry = computeRemainingExpiry(meta.fetched_at, RAILWAY_META_CACHE_TTL_MS, nowMs);
+    if (meta.cycle_end) {
+        const cycleEndMs = Date.parse(meta.cycle_end);
+        // Auto-expire shortly after billing cycle rollover so new cycle boundaries apply promptly.
+        if (Number.isFinite(cycleEndMs)) {
+            return Math.min(ttlExpiry, cycleEndMs + 60_000);
+        }
+    }
+    return ttlExpiry;
 }
 
 async function readCache<T extends { fetched_at: string }>(
@@ -107,6 +143,8 @@ async function readCache<T extends { fetched_at: string }>(
     cacheKey: string,
     cacheOrigin: string,
     nowMs: number,
+    computeExpiry: (value: T) => number = (v) =>
+        computeRemainingExpiry(v.fetched_at, RAILWAY_CACHE_TTL_MS, nowMs),
 ): Promise<T | null> {
     const hit = memMap.get(cacheKey);
     if (hit && hit.expiresAt > nowMs) {
@@ -119,7 +157,7 @@ async function readCache<T extends { fetched_at: string }>(
             );
             if (cachedRes) {
                 const parsed = (await cachedRes.json()) as T;
-                const expiresAt = computeRemainingExpiry(parsed.fetched_at, nowMs);
+                const expiresAt = computeExpiry(parsed);
                 if (expiresAt > nowMs) {
                     memMap.set(cacheKey, {
                         value: parsed,
@@ -142,21 +180,23 @@ function writeCache<T>(
     cacheKey: string,
     cacheOrigin: string,
     value: T,
+    expiresAt: number,
     nowMs: number,
     waitUntilFn?: (promise: Promise<unknown>) => void,
 ): void {
     memMap.set(cacheKey, {
         value,
-        expiresAt: nowMs + RAILWAY_CACHE_TTL_MS,
+        expiresAt,
     });
     if (edgeCache) {
+        const maxAgeSeconds = Math.max(1, Math.floor((expiresAt - nowMs) / 1000));
         const putWork = edgeCache
             .put(
                 edgeCacheRequest(namespace, cacheKey, cacheOrigin),
                 new Response(JSON.stringify(value), {
                     headers: {
                         "Content-Type": "application/json",
-                        "Cache-Control": `public, max-age=${Math.floor(RAILWAY_CACHE_TTL_MS / 1000)}`,
+                        "Cache-Control": `public, max-age=${maxAgeSeconds}`,
                     },
                 }),
             )
@@ -170,8 +210,10 @@ function writeCache<T>(
 }
 
 export function resetRailwayCacheForTest(): void {
+    metaMemoryCache.clear();
     coreMemoryCache.clear();
     metricsMemoryCache.clear();
+    inFlightMeta.clear();
     inFlightCore.clear();
     inFlightMetrics.clear();
 }
@@ -235,40 +277,148 @@ function roundUsd(v: number): number {
     return Math.round(v * 10000) / 10000;
 }
 
-export function parseRailwayBreakdown(
-    estimatedRaw: unknown,
-    usageRaw: unknown,
-): {
+function resolvePlanCreditUsd(
+    plan: string | null,
+    planLimitRaw: unknown,
+): number | null {
+    if (isRecord(planLimitRaw)) {
+        const explicit = readNumber(planLimitRaw.includedUsageDollars);
+        if (explicit > 0) {
+            return explicit;
+        }
+    }
+    switch ((plan ?? "").toUpperCase()) {
+        case "HOBBY":
+            return 5;
+        case "PRO":
+            return 20;
+        case "FREE":
+            return 0;
+        default:
+            return null;
+    }
+}
+
+export function parseProjectBillingMeta(
+    projectRaw: unknown,
+    fetchedAt: string,
+): CachedProjectMeta | null {
+    if (!isRecord(projectRaw)) {
+        return null;
+    }
+    const createdAt =
+        typeof projectRaw.createdAt === "string" && Number.isFinite(Date.parse(projectRaw.createdAt))
+            ? projectRaw.createdAt
+            : null;
+    const workspace = isRecord(projectRaw.workspace) ? projectRaw.workspace : null;
+    const plan =
+        workspace && typeof workspace.plan === "string" && workspace.plan.trim().length > 0
+            ? workspace.plan.trim().toUpperCase()
+            : null;
+    const customer = workspace && isRecord(workspace.customer) ? workspace.customer : null;
+    const period = customer && isRecord(customer.billingPeriod) ? customer.billingPeriod : null;
+
+    const cycleStart =
+        period && typeof period.start === "string" && Number.isFinite(Date.parse(period.start))
+            ? period.start
+            : null;
+    const cycleEnd =
+        period && typeof period.end === "string" && Number.isFinite(Date.parse(period.end))
+            ? period.end
+            : null;
+
+    let cycleDays = DEFAULT_CYCLE_DAYS;
+    if (cycleStart && cycleEnd) {
+        const diffDays = (Date.parse(cycleEnd) - Date.parse(cycleStart)) / DAY_MS;
+        if (Number.isFinite(diffDays) && diffDays >= 27 && diffDays <= 32) {
+            cycleDays = Math.round(diffDays * 100) / 100;
+        }
+    }
+
+    return {
+        fetched_at: fetchedAt,
+        plan,
+        included_credit_usd: resolvePlanCreditUsd(plan, workspace?.subscriptionPlanLimit),
+        cycle_start: cycleStart,
+        cycle_end: cycleEnd,
+        cycle_days: cycleDays,
+        project_created_at: createdAt,
+    };
+}
+
+function parseUsageMap(raw: unknown): Map<string, number> {
+    const map = new Map<string, number>();
+    if (!Array.isArray(raw)) {
+        return map;
+    }
+    for (const item of raw) {
+        if (!isRecord(item) || typeof item.measurement !== "string") {
+            continue;
+        }
+        const val = readNumber(item.value);
+        map.set(item.measurement, (map.get(item.measurement) ?? 0) + val);
+    }
+    return map;
+}
+
+export interface RunRateBreakdownResult {
     estimatedMonthlyUsd: number;
     currentCycleUsd: number;
+    cycleForecastUsd: number;
+    observedHours: number;
     breakdown: RailwayCostBreakdownItem[];
-} {
-    const estMap = new Map<string, number>();
-    if (Array.isArray(estimatedRaw)) {
-        for (const item of estimatedRaw) {
-            if (!isRecord(item) || typeof item.measurement !== "string") {
-                continue;
-            }
-            const val = readNumber(item.estimatedValue);
-            estMap.set(item.measurement, (estMap.get(item.measurement) ?? 0) + val);
-        }
+}
+
+/**
+ * Computes a steady-state full-cycle monthly run-rate from rolling recent usage (up to 7 days,
+ * clamped to project age when newly created) and exact billing cycle length.
+ */
+export function calculateRailwayRunRateBreakdown(params: {
+    recentUsageRaw: unknown;
+    cycleUsageRaw: unknown;
+    nowMs: number;
+    meta: CachedProjectMeta | null;
+}): RunRateBreakdownResult {
+    const cycleMap = parseUsageMap(params.cycleUsageRaw);
+    const recentRawMap = parseUsageMap(params.recentUsageRaw);
+    const hasRecent = recentRawMap.size > 0;
+    const rateMap = hasRecent ? recentRawMap : cycleMap;
+
+    const cycleDays = params.meta?.cycle_days ?? DEFAULT_CYCLE_DAYS;
+    const cycleMs = cycleDays * DAY_MS;
+
+    const projectCreatedMs = params.meta?.project_created_at
+        ? Date.parse(params.meta.project_created_at)
+        : Number.NaN;
+    const cycleStartMs = params.meta?.cycle_start ? Date.parse(params.meta.cycle_start) : Number.NaN;
+    const cycleEndMs = params.meta?.cycle_end ? Date.parse(params.meta.cycle_end) : Number.NaN;
+
+    let effectiveStartMs: number;
+    if (hasRecent) {
+        const rollingStartMs = params.nowMs - ROLLING_RUN_RATE_WINDOW_MS;
+        effectiveStartMs = Number.isFinite(projectCreatedMs)
+            ? Math.max(rollingStartMs, projectCreatedMs)
+            : rollingStartMs;
+    } else if (Number.isFinite(cycleStartMs)) {
+        effectiveStartMs = Number.isFinite(projectCreatedMs)
+            ? Math.max(cycleStartMs, projectCreatedMs)
+            : cycleStartMs;
+    } else {
+        effectiveStartMs = params.nowMs - ROLLING_RUN_RATE_WINDOW_MS;
     }
 
-    const usageMap = new Map<string, number>();
-    if (Array.isArray(usageRaw)) {
-        for (const item of usageRaw) {
-            if (!isRecord(item) || typeof item.measurement !== "string") {
-                continue;
-            }
-            const val = readNumber(item.value);
-            usageMap.set(item.measurement, (usageMap.get(item.measurement) ?? 0) + val);
-        }
-    }
+    const rawElapsedMs = Math.max(0, params.nowMs - effectiveStartMs);
+    const observedMs = Math.min(
+        ROLLING_RUN_RATE_WINDOW_MS,
+        Math.max(MIN_OBSERVED_WINDOW_MS, rawElapsedMs),
+    );
+    const runRateMultiplier = cycleMs / observedMs;
 
-    const keys = new Set<string>([...USAGE_MEASUREMENTS, ...estMap.keys(), ...usageMap.keys()]);
+    const keys = new Set<string>([...USAGE_MEASUREMENTS, ...cycleMap.keys(), ...rateMap.keys()]);
     const breakdown: RailwayCostBreakdownItem[] = [];
     let estimatedMonthlyUsd = 0;
     let currentCycleUsd = 0;
+    let recentPeriodUsd = 0;
 
     for (const measurement of keys) {
         const meta = RAILWAY_UNIT_META[measurement] ?? {
@@ -276,23 +426,38 @@ export function parseRailwayBreakdown(
             unit: "",
             usdPerUnit: 0,
         };
-        const estUnits = estMap.get(measurement) ?? 0;
-        const estUsd = estUnits * meta.usdPerUnit;
-        const currentVal = usageMap.get(measurement) ?? 0;
-        estimatedMonthlyUsd += estUsd;
-        currentCycleUsd += currentVal * meta.usdPerUnit;
+        const currentVal = cycleMap.get(measurement) ?? 0;
+        const rateVal = rateMap.get(measurement) ?? 0;
+        const currentUsd = currentVal * meta.usdPerUnit;
+        const recentUsd = rateVal * meta.usdPerUnit;
+        const estMonthlyUsd = recentUsd * runRateMultiplier;
+
+        currentCycleUsd += currentUsd;
+        recentPeriodUsd += recentUsd;
+        estimatedMonthlyUsd += estMonthlyUsd;
+
         breakdown.push({
             measurement,
             label: meta.label,
-            estimated_usd: roundUsd(estUsd),
+            estimated_usd: roundUsd(estMonthlyUsd),
             current_value: Math.round(currentVal * 100) / 100,
             unit: meta.unit,
         });
     }
 
+    let cycleForecastUsd = estimatedMonthlyUsd;
+    if (Number.isFinite(cycleEndMs) && cycleEndMs > params.nowMs) {
+        const remainingMs = cycleEndMs - params.nowMs;
+        cycleForecastUsd = currentCycleUsd + recentPeriodUsd * (remainingMs / observedMs);
+    } else if (Number.isFinite(cycleEndMs) && cycleEndMs <= params.nowMs) {
+        cycleForecastUsd = currentCycleUsd;
+    }
+
     return {
         estimatedMonthlyUsd: roundUsd(estimatedMonthlyUsd),
         currentCycleUsd: roundUsd(currentCycleUsd),
+        cycleForecastUsd: roundUsd(cycleForecastUsd),
+        observedHours: Math.round((observedMs / 3_600_000) * 10) / 10,
         breakdown,
     };
 }
@@ -396,22 +561,43 @@ function parseLatestDeployment(raw: unknown): RailwayDeploymentInfo | null {
     };
 }
 
+const PROJECT_BILLING_META_QUERY = `
+query RailwayProjectBillingMeta($projectId: String!) {
+  project(id: $projectId) {
+    createdAt
+    workspace {
+      plan
+      subscriptionPlanLimit
+      customer {
+        billingPeriod {
+          start
+          end
+        }
+      }
+    }
+  }
+}`;
+
 /**
- * Consolidates billing, volume, and deployment metadata into a single Railway GraphQL query
- * so core snapshots consume only 1 outbound connection instead of 4.
+ * Consolidates current-cycle usage, rolling 7-day usage, volume, and deployment metadata
+ * into a single Railway GraphQL query so core snapshots consume only 1 outbound connection.
  */
 function buildConsolidatedCoreQuery(params: {
     projectId: string;
+    recentStartDate: string;
     environmentId?: string;
     serviceId?: string;
     volumeId?: string;
 }): { query: string; variables: Record<string, unknown> } {
-    const varDecls = ["$projectId: String!", "$measurements: [MetricMeasurement!]!"];
+    const varDecls = [
+        "$projectId: String!",
+        "$recentStartDate: DateTime!",
+        "$measurements: [MetricMeasurement!]!",
+    ];
     const fields = [
-        `  estimatedUsage(projectId: $projectId, measurements: $measurements) {
+        `  recentUsage: usage(projectId: $projectId, startDate: $recentStartDate, measurements: $measurements) {
     measurement
-    estimatedValue
-    projectId
+    value
   }`,
         `  usage(projectId: $projectId, measurements: $measurements) {
     measurement
@@ -420,6 +606,7 @@ function buildConsolidatedCoreQuery(params: {
     ];
     const variables: Record<string, unknown> = {
         projectId: params.projectId,
+        recentStartDate: params.recentStartDate,
         measurements: [...USAGE_MEASUREMENTS],
     };
 
@@ -539,6 +726,7 @@ export async function fetchRailwayCostSnapshot(
                 range,
                 estimated_monthly_usd: cachedCore.estimated_monthly_usd,
                 current_cycle_usd: cachedCore.current_cycle_usd,
+                billing: cachedCore.billing,
                 breakdown: cachedCore.breakdown,
                 metrics: metricsList,
                 volume: cachedCore.volume,
@@ -548,6 +736,60 @@ export async function fetchRailwayCostSnapshot(
     }
 
     const fetchImpl = options?.fetchImpl ?? fetch;
+
+    const loadMeta = async (): Promise<CachedProjectMeta | null> => {
+        if (!options?.refresh) {
+            const hit = await readCache(
+                metaMemoryCache,
+                edgeCache,
+                "meta",
+                projectId,
+                cacheOrigin,
+                nowMs,
+                (val) => computeMetaExpiry(val, nowMs),
+            );
+            if (hit) {
+                return hit;
+            }
+            const existing = inFlightMeta.get(projectId);
+            if (existing) {
+                return existing;
+            }
+        }
+
+        const work = (async (): Promise<CachedProjectMeta | null> => {
+            const res = await executeRailwayGraphQL(
+                token,
+                PROJECT_BILLING_META_QUERY,
+                { projectId },
+                fetchImpl,
+            ).catch(() => null);
+            const parsed = parseProjectBillingMeta(res?.data?.project, fetchedAt);
+            if (parsed) {
+                const expiresAt = computeMetaExpiry(parsed, nowMs);
+                writeCache(
+                    metaMemoryCache,
+                    edgeCache,
+                    "meta",
+                    projectId,
+                    cacheOrigin,
+                    parsed,
+                    expiresAt,
+                    nowMs,
+                    options?.waitUntil,
+                );
+            }
+            return parsed;
+        })();
+
+        inFlightMeta.set(projectId, work);
+        void work.finally(() => {
+            if (inFlightMeta.get(projectId) === work) {
+                inFlightMeta.delete(projectId);
+            }
+        });
+        return work;
+    };
 
     const loadCore = (): Promise<CachedCoreSnapshot> => {
         if (cachedCore) {
@@ -559,22 +801,27 @@ export async function fetchRailwayCostSnapshot(
                 return existing;
             }
         }
+        const recentStartDate = new Date(nowMs - ROLLING_RUN_RATE_WINDOW_MS).toISOString();
         const { query, variables } = buildConsolidatedCoreQuery({
             projectId,
+            recentStartDate,
             environmentId,
             serviceId,
             volumeId,
         });
         const work = (async (): Promise<CachedCoreSnapshot> => {
             const coreErrors: string[] = [];
-            const res = await executeRailwayGraphQL(token, query, variables, fetchImpl).catch(
-                (err: unknown) => {
-                    coreErrors.push(
-                        err instanceof Error ? err.message : "railway core query failed",
-                    );
-                    return null;
-                },
-            );
+            const [res, meta] = await Promise.all([
+                executeRailwayGraphQL(token, query, variables, fetchImpl).catch(
+                    (err: unknown) => {
+                        coreErrors.push(
+                            err instanceof Error ? err.message : "railway core query failed",
+                        );
+                        return null;
+                    },
+                ),
+                loadMeta(),
+            ]);
             if (res?.errors && res.errors.length > 0) {
                 for (const e of res.errors) {
                     if (e.message) {
@@ -582,18 +829,34 @@ export async function fetchRailwayCostSnapshot(
                     }
                 }
             }
-            const parsedCost = parseRailwayBreakdown(res?.data?.estimatedUsage, res?.data?.usage);
+            const parsedCost = calculateRailwayRunRateBreakdown({
+                recentUsageRaw: res?.data?.recentUsage,
+                cycleUsageRaw: res?.data?.usage,
+                nowMs,
+                meta,
+            });
             const volume = parseVolumeInstance(res?.data?.volumeInstance);
             const latestDeployment = parseLatestDeployment(res?.data?.deployments);
             const coreAvailable = Boolean(
-                res?.data?.estimatedUsage || res?.data?.usage || volume || latestDeployment,
+                res?.data?.recentUsage || res?.data?.usage || volume || latestDeployment,
             );
+            const billing: RailwayBillingMeta = {
+                plan: meta?.plan ?? null,
+                included_credit_usd: meta?.included_credit_usd ?? null,
+                cycle_start: meta?.cycle_start ?? null,
+                cycle_end: meta?.cycle_end ?? null,
+                cycle_days: meta?.cycle_days ?? DEFAULT_CYCLE_DAYS,
+                project_created_at: meta?.project_created_at ?? null,
+                observed_hours: parsedCost.observedHours,
+                cycle_forecast_usd: parsedCost.cycleForecastUsd,
+            };
             const result: CachedCoreSnapshot = {
                 fetched_at: fetchedAt,
                 available: coreAvailable,
                 error: coreErrors.length > 0 ? coreErrors[0] : undefined,
                 estimated_monthly_usd: parsedCost.estimatedMonthlyUsd,
                 current_cycle_usd: parsedCost.currentCycleUsd,
+                billing,
                 breakdown: parsedCost.breakdown,
                 volume,
                 latest_deployment: latestDeployment,
@@ -606,6 +869,7 @@ export async function fetchRailwayCostSnapshot(
                     coreKey,
                     cacheOrigin,
                     result,
+                    nowMs + RAILWAY_CACHE_TTL_MS,
                     nowMs,
                     options?.waitUntil,
                 );
@@ -679,6 +943,7 @@ export async function fetchRailwayCostSnapshot(
                     metricsKey,
                     cacheOrigin,
                     result,
+                    nowMs + RAILWAY_CACHE_TTL_MS,
                     nowMs,
                     options?.waitUntil,
                 );
@@ -706,6 +971,7 @@ export async function fetchRailwayCostSnapshot(
         range,
         estimated_monthly_usd: core.estimated_monthly_usd,
         current_cycle_usd: core.current_cycle_usd,
+        billing: core.billing,
         breakdown: core.breakdown,
         metrics: metricsSnap.metrics,
         volume: core.volume,
