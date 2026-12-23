@@ -144,7 +144,7 @@ jobs:
               /usr/share/hts-voice/takumi/takumi_happy.htsvoice \
               /usr/share/hts-voice/takumi/takumi_angry.htsvoice \
               /usr/share/hts-voice/takumi/takumi_sad.htsvoice \
-              /usr/share/hts-voice/nitech-jp-atr503-m001/nitech_jp_atr503-m001.htsvoice; do
+              /usr/share/hts-voice/nitech-jp-atr503-m001/nitech_jp_atr503_m001.htsvoice; do
               test -f \"\$v\"
             done
             printf 'テスト' | open_jtalk \
