@@ -198,15 +198,32 @@ func (p *Pipeline) SetOnSessionLeft(fn func(guildID snowflake.ID)) {
 
 // ActiveSessions returns a snapshot of all currently connected guild VC sessions.
 func (p *Pipeline) ActiveSessions() []SessionSnapshot {
+	inspector := p.getInspector()
 	p.mu.RLock()
-	defer p.mu.RUnlock()
 	out := make([]SessionSnapshot, 0, len(p.sessions))
 	for _, sess := range p.sessions {
+		qDepth := 0
+		if sess.queue != nil {
+			qDepth = sess.queue.Len()
+		}
+		memberCount := len(sess.vcMembers[sess.voiceChannelID])
 		out = append(out, SessionSnapshot{
 			GuildID:        sess.guildID,
 			VoiceChannelID: sess.voiceChannelID,
 			TextChannelID:  sess.textChannelID,
+			JoinedAt:       sess.joinedAt,
+			QueueDepth:     qDepth,
+			MemberCount:    memberCount,
+			AutoReadVCChat: sess.autoReadVCChat,
 		})
+	}
+	p.mu.RUnlock()
+	if inspector != nil {
+		for i := range out {
+			if cnt, known := inspector.NonBotMemberCount(out[i].GuildID, out[i].VoiceChannelID); known {
+				out[i].MemberCount = cnt
+			}
+		}
 	}
 	return out
 }
@@ -378,6 +395,7 @@ func (p *Pipeline) joinInternal(
 		guildID:        guildID,
 		voiceChannelID: voiceChannelID,
 		textChannelID:  textChannelID,
+		joinedAt:       time.Now().UTC(),
 		autoReadVCChat: true,
 		moving:         true,
 		moveGen:        1,
@@ -1101,7 +1119,7 @@ func (p *Pipeline) playOne(ctx context.Context, sess *guildSession, task Utteran
 	}
 	startSkipGen := sess.skipGen.Load()
 
-	taskCtx, taskCancel := context.WithCancel(ctx)
+	taskCtx, taskCancel := context.WithCancel(WithTelemetryGuildID(ctx, sess.guildID.String()))
 	sess.mu.Lock()
 	sess.synthCancel = taskCancel
 	sess.mu.Unlock()

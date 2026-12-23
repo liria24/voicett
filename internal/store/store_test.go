@@ -79,8 +79,8 @@ func TestGuildSettingsDefaultAndPersistence(t *testing.T) {
 	if err := s.MainReader().QueryRowContext(ctx, `SELECT COALESCE(MAX(version), 0) FROM schema_migrations;`).Scan(&version); err != nil {
 		t.Fatalf("query voicett.db schema_migrations: %v", err)
 	}
-	if version != 1 {
-		t.Fatalf("expected voicett.db schema_migrations version 1, got %d", version)
+	if version != 2 {
+		t.Fatalf("expected voicett.db schema_migrations version 2, got %d", version)
 	}
 
 	var cacheVersion int

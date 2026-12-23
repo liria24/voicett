@@ -4,6 +4,7 @@ import (
 	"cmp"
 	"fmt"
 	"log/slog"
+	"net/url"
 	"os"
 	"strconv"
 	"strings"
@@ -18,6 +19,11 @@ type AppConfig struct {
 	HTTPAddr               string
 	DataDir                string
 	TelemetryBearerToken   string
+	OIDCIssuer             string
+	OIDCAudience           string
+	OIDCJWKSURL            string
+	OIDCAllowedSubjects    []string
+	OIDCAllowStaticBearer  bool
 	DiscordToken           string
 	OwnerGuildID           snowflake.ID
 	OwnerUserIDs           []snowflake.ID
@@ -168,10 +174,37 @@ func LoadConfig() (AppConfig, error) {
 		}
 	}
 
+	oidcIssuer := strings.TrimSpace(os.Getenv("OIDC_ISSUER"))
+	oidcAudience := strings.TrimSpace(os.Getenv("OIDC_AUDIENCE"))
+	oidcJWKSURL := strings.TrimSpace(os.Getenv("OIDC_JWKS_URL"))
+	oidcAllowedSubjects := parseCSV(os.Getenv("OIDC_ALLOWED_SUBJECTS"))
+	oidcAllowStaticBearer := parseBoolEnvDefault(os.Getenv("OIDC_ALLOW_STATIC_BEARER"), false)
+	if oidcIssuer != "" {
+		if err := validateHTTPURL(oidcIssuer, "OIDC_ISSUER"); err != nil {
+			return AppConfig{}, err
+		}
+		if oidcJWKSURL != "" {
+			if err := validateHTTPURL(oidcJWKSURL, "OIDC_JWKS_URL"); err != nil {
+				return AppConfig{}, err
+			}
+		}
+		if oidcAudience == "" {
+			return AppConfig{}, fmt.Errorf("OIDC_AUDIENCE is required when OIDC_ISSUER is set")
+		}
+		if len(oidcAllowedSubjects) == 0 {
+			return AppConfig{}, fmt.Errorf("OIDC_ALLOWED_SUBJECTS is required when OIDC_ISSUER is set")
+		}
+	}
+
 	return AppConfig{
 		HTTPAddr:               port,
 		DataDir:                envOr("DATA_DIR", "./data"),
 		TelemetryBearerToken:   strings.TrimSpace(os.Getenv("TELEMETRY_BEARER_TOKEN")),
+		OIDCIssuer:             oidcIssuer,
+		OIDCAudience:           oidcAudience,
+		OIDCJWKSURL:            oidcJWKSURL,
+		OIDCAllowedSubjects:    oidcAllowedSubjects,
+		OIDCAllowStaticBearer:  oidcAllowStaticBearer,
 		DiscordToken:           strings.TrimSpace(os.Getenv("DISCORD_TOKEN")),
 		OwnerGuildID:           ownerGuildID,
 		OwnerUserIDs:           ownerUsers,
@@ -328,4 +361,12 @@ func parseLogLevel(raw string) slog.Level {
 	default:
 		return slog.LevelInfo
 	}
+}
+
+func validateHTTPURL(raw, field string) error {
+	u, err := url.Parse(raw)
+	if err != nil || (u.Scheme != "https" && u.Scheme != "http") || u.Host == "" {
+		return fmt.Errorf("invalid %s %q", field, raw)
+	}
+	return nil
 }

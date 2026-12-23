@@ -6,6 +6,13 @@ dist
 .output
 .env
 .env.*
+!.env.example
+.dev.vars
+.void
+.cloudflare
+.wrangler
+.void-wrangler.jsonc
+*.tsbuildinfo
 .vscode
 data
 bin/

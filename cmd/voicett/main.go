@@ -11,6 +11,7 @@ import (
 
 	"github.com/liria24/voicett/internal/authz"
 	"github.com/liria24/voicett/internal/bot"
+	"github.com/liria24/voicett/internal/oidc"
 	"github.com/liria24/voicett/internal/server"
 	"github.com/liria24/voicett/internal/store"
 	"github.com/liria24/voicett/internal/supervisor"
@@ -62,11 +63,31 @@ func runServer() error {
 	az := authz.NewAuthorizer(cfg.OwnerUserIDs)
 	voiceBot := bot.NewBot(cfg.BotConfig(), st, az, logger)
 
+	var oidcVerifier *oidc.Verifier
+	if cfg.OIDCIssuer != "" {
+		oidcVerifier, err = oidc.NewVerifier(oidc.Config{
+			Issuer:          cfg.OIDCIssuer,
+			Audience:        cfg.OIDCAudience,
+			JWKSURL:         cfg.OIDCJWKSURL,
+			AllowedSubjects: cfg.OIDCAllowedSubjects,
+		})
+		if err != nil {
+			return fmt.Errorf("init oidc verifier: %w", err)
+		}
+		logger.Info("oidc verifier configured",
+			slog.String("issuer", cfg.OIDCIssuer),
+			slog.String("audience", cfg.OIDCAudience),
+			slog.Int("allowed_subjects", len(cfg.OIDCAllowedSubjects)),
+		)
+	}
+
 	var sup *supervisor.Supervisor
 	httpMod := server.NewServer(
 		server.Config{
 			Addr:                 cfg.HTTPAddr,
 			TelemetryBearerToken: cfg.TelemetryBearerToken,
+			OIDCVerifier:         oidcVerifier,
+			AllowStaticBearer:    cfg.OIDCAllowStaticBearer,
 		},
 		func() map[string]bool {
 			if sup == nil {
@@ -78,6 +99,18 @@ func runServer() error {
 	)
 	httpMod.SetTelemetryProvider(func(ctx context.Context) (any, error) {
 		return voiceBot.TelemetrySnapshot(ctx)
+	})
+	httpMod.SetAdminOwnersProvider(func(ctx context.Context) (any, error) {
+		return voiceBot.AdminOwnersSnapshot(ctx)
+	})
+	httpMod.SetAdminOverviewProvider(func(ctx context.Context) (any, error) {
+		return voiceBot.AdminOverviewSnapshot(ctx)
+	})
+	httpMod.SetAdminTimeSeriesProvider(func(ctx context.Context, rangeParam string) (any, error) {
+		return voiceBot.AdminTimeSeriesSnapshot(ctx, rangeParam)
+	})
+	httpMod.SetAdminGuildsProvider(func(ctx context.Context, rangeParam string, limit int) (any, error) {
+		return voiceBot.AdminGuildsSnapshot(ctx, rangeParam, limit)
 	})
 
 	sup = supervisor.NewSupervisor(

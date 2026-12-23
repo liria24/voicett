@@ -205,3 +205,55 @@ func TestTelemetryZeroWakeIdleSilentAndRollupRetention(t *testing.T) {
 		t.Fatalf("unexpected 24h/7d aggregates: 24h=%+v 7d=%+v", resp.Last24h, resp.Last7d)
 	}
 }
+
+func TestTelemetryGuildDailyUsageAndTimeSeries(t *testing.T) {
+	ctx := context.Background()
+	st, err := store.Open(ctx, t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close(ctx)
+
+	now := time.Date(2026, 12, 23, 10, 0, 0, 0, time.UTC)
+	col := NewTelemetryCollector(TelemetryCollectorConfig{
+		Store: st,
+		Now:   func() time.Time { return now },
+	})
+
+	col.ObserveGuildSessionJoined("g1")
+	col.RecordForGuild("g1", ProviderVoicevox, false, nil, 100, &SynthesisMetrics{SynthMs: 40, AudioMs: 200}, nil)
+	now = now.Add(2 * time.Minute)
+	col.SampleOnce(ctx)
+	col.ObserveGuildSessionLeft("g1")
+
+	// Live view before flush includes both requests and credited VC seconds.
+	liveUsage, err := col.GuildUsageSince(ctx, now.Add(-24*time.Hour))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(liveUsage) != 1 || liveUsage[0].GuildID != "g1" || liveUsage[0].Requests != 1 || liveUsage[0].ActiveVCSeconds != 120 {
+		t.Fatalf("unexpected live guild usage: %+v", liveUsage)
+	}
+
+	now = now.Add(time.Hour)
+	if err := col.FlushWindow(ctx); err != nil {
+		t.Fatal(err)
+	}
+
+	// Persisted view after flush retains the daily counters and hourly timeseries bucket.
+	persistedUsage, err := col.GuildUsageSince(ctx, now.Add(-24*time.Hour))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(persistedUsage) != 1 || persistedUsage[0].Requests != 1 || persistedUsage[0].ActiveVCSeconds != 120 {
+		t.Fatalf("unexpected persisted guild usage: %+v", persistedUsage)
+	}
+
+	buckets, err := col.TimeSeries(ctx, now.Add(-24*time.Hour))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(buckets) != 1 || buckets[0].VoicevoxRequests != 1 || buckets[0].Requests != 1 {
+		t.Fatalf("unexpected timeseries buckets: %+v", buckets)
+	}
+}

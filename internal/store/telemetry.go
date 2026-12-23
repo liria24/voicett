@@ -101,3 +101,92 @@ func (s *Store) PruneTelemetryRollup(ctx context.Context, cutoff time.Time) (int
 	}
 	return res.RowsAffected()
 }
+
+// GuildUsageDailyRow represents privacy-safe daily aggregated usage counters for one guild.
+type GuildUsageDailyRow struct {
+	DayUTC          string `json:"day_utc"`
+	GuildID         string `json:"guild_id"`
+	Requests        int64  `json:"requests"`
+	CacheHits       int64  `json:"cache_hits"`
+	Errors          int64  `json:"errors"`
+	AudioMsSum      int64  `json:"audio_ms_sum"`
+	ActiveVCSeconds int64  `json:"active_vc_seconds"`
+}
+
+// GuildUsageAggregate sums daily usage rows per guild over a requested range.
+type GuildUsageAggregate struct {
+	GuildID         string `json:"guild_id"`
+	Requests        int64  `json:"requests"`
+	CacheHits       int64  `json:"cache_hits"`
+	Errors          int64  `json:"errors"`
+	AudioMsSum      int64  `json:"audio_ms_sum"`
+	ActiveVCSeconds int64  `json:"active_vc_seconds"`
+	LastActiveDay   string `json:"last_active_day"`
+}
+
+// UpsertGuildUsageDaily accumulates daily usage counters per guild without storing message contents.
+func (s *Store) UpsertGuildUsageDaily(ctx context.Context, rows []GuildUsageDailyRow) error {
+	if len(rows) == 0 {
+		return nil
+	}
+	return withImmediateTx(ctx, s.MainWriter(), func(tx *sql.Tx) error {
+		const stmt = `INSERT INTO guild_usage_daily (
+			day_utc, guild_id, requests, cache_hits, errors, audio_ms_sum, active_vc_seconds
+		) VALUES (?, ?, ?, ?, ?, ?, ?)
+		ON CONFLICT(day_utc, guild_id) DO UPDATE SET
+			requests = guild_usage_daily.requests + excluded.requests,
+			cache_hits = guild_usage_daily.cache_hits + excluded.cache_hits,
+			errors = guild_usage_daily.errors + excluded.errors,
+			audio_ms_sum = guild_usage_daily.audio_ms_sum + excluded.audio_ms_sum,
+			active_vc_seconds = guild_usage_daily.active_vc_seconds + excluded.active_vc_seconds;`
+		for _, r := range rows {
+			if r.DayUTC == "" || r.GuildID == "" {
+				continue
+			}
+			if _, err := tx.ExecContext(ctx, stmt,
+				r.DayUTC, r.GuildID, r.Requests, r.CacheHits, r.Errors, r.AudioMsSum, r.ActiveVCSeconds,
+			); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+}
+
+// QueryGuildUsageSince returns per-guild aggregated usage for all days >= sinceDayUTC (YYYY-MM-DD).
+func (s *Store) QueryGuildUsageSince(ctx context.Context, sinceDayUTC string) ([]GuildUsageAggregate, error) {
+	rows, err := s.MainReader().QueryContext(ctx, `SELECT
+		guild_id,
+		SUM(requests) AS requests,
+		SUM(cache_hits) AS cache_hits,
+		SUM(errors) AS errors,
+		SUM(audio_ms_sum) AS audio_ms_sum,
+		SUM(active_vc_seconds) AS active_vc_seconds,
+		MAX(day_utc) AS last_active_day
+		FROM guild_usage_daily
+		WHERE day_utc >= ?
+		GROUP BY guild_id
+		ORDER BY requests DESC, active_vc_seconds DESC, guild_id ASC;`, sinceDayUTC)
+	if err != nil {
+		return nil, err
+	}
+	return collectRows(rows, func(rs *sql.Rows) (GuildUsageAggregate, error) {
+		var a GuildUsageAggregate
+		if err := rs.Scan(
+			&a.GuildID, &a.Requests, &a.CacheHits, &a.Errors,
+			&a.AudioMsSum, &a.ActiveVCSeconds, &a.LastActiveDay,
+		); err != nil {
+			return GuildUsageAggregate{}, err
+		}
+		return a, nil
+	})
+}
+
+// PruneGuildUsageDaily deletes daily guild usage rows strictly older than cutoffDayUTC (YYYY-MM-DD).
+func (s *Store) PruneGuildUsageDaily(ctx context.Context, cutoffDayUTC string) (int64, error) {
+	res, err := s.MainWriter().ExecContext(ctx, `DELETE FROM guild_usage_daily WHERE day_utc < ?;`, cutoffDayUTC)
+	if err != nil {
+		return 0, err
+	}
+	return res.RowsAffected()
+}

@@ -1,0 +1,29 @@
+{
+    "name": "voicett-web",
+    "private": true,
+    "type": "module",
+    "scripts": {
+        "dev": "void dev",
+        "build": "vite build",
+        "deploy": "void deploy --platform cloudflare",
+        "typecheck": "vue-tsc --noEmit",
+        "lint": "oxlint --deny typescript/no-explicit-any src tests void.config.ts vite.config.ts",
+        "test": "bun test tests"
+    },
+    "dependencies": {
+        "@iconify-json/ph": "^1.2.2",
+        "@nuxt/ui": "^4.13.3",
+        "@void/vue": "1.19.1",
+        "hono": "^4.13.26",
+        "tailwindcss": "^4.3.5",
+        "void": "1.19.1",
+        "vue": "^3.5.48"
+    },
+    "devDependencies": {
+        "@types/bun": "latest",
+        "oxlint": "^1.99.0",
+        "typescript": "^5.9.3",
+        "vite": "^8.4.5",
+        "vue-tsc": "^3.4.4"
+    }
+}

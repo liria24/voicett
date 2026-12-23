@@ -112,5 +112,25 @@ jobs:
             assert.equal("DISCORD_TOKEN" in svc.variables, true, "DISCORD_TOKEN must be declared");
             assert.deepEqual(svc.variables.GOMEMLIMIT, { type: "literal", value: "384MiB" }, "GOMEMLIMIT must be 384MiB");
             assert.deepEqual(svc.variables.VOICEVOX_VVM_TIER, { type: "literal", value: "commercial" }, "VOICEVOX_VVM_TIER must be commercial");
-            assert.equal(svc.networking, undefined, "voicett must not expose a public domain by default");
+            assert.deepEqual(svc.variables.OIDC_AUDIENCE, { type: "literal", value: "https://voicett-api.internal" }, "OIDC_AUDIENCE must be declared");
+            assert.equal("OIDC_ISSUER" in svc.variables, true, "OIDC_ISSUER must be declared");
+            assert.equal("OIDC_ALLOWED_SUBJECTS" in svc.variables, true, "OIDC_ALLOWED_SUBJECTS must be declared");
           '
+
+  web:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: web
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: '24'
+          package-manager-cache: false
+      - uses: oven-sh/setup-bun@v2
+      - run: bun install --frozen-lockfile
+      - run: bun run lint
+      - run: bun run typecheck
+      - run: bun run test
+      - run: bun run build

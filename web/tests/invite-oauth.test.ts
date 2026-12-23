@@ -1,0 +1,92 @@
+import { describe, expect, test } from "bun:test";
+import type { EnvRecord } from "../src/server/env";
+import {
+    INVITE_STATE_COOKIE_NAME,
+    buildDiscordInviteUrl,
+    buildInviteRedirectUri,
+    createSignedInviteState,
+    exchangeDiscordInviteCode,
+    parseCookieValue,
+    verifySignedInviteState,
+} from "../src/server/invite-oauth";
+import { resolvePublicOrigin, resolveTrustedOrigins } from "../src/server/origin";
+import type { FetchLike } from "../src/server/voicett-client";
+
+describe("Discord invite OAuth & domain-agnostic origin", () => {
+    const env: EnvRecord = {
+        BETTER_AUTH_SECRET: "test-secret-0123456789abcdef",
+        AUTH_DISCORD_CLIENT_ID: "123456789012345678",
+        AUTH_DISCORD_CLIENT_SECRET: "discord-client-secret",
+    };
+
+    test("creates and verifies signed invite state, rejects tampering and expiry", async () => {
+        const now = 1_766_460_000;
+        const state = await createSignedInviteState(env, now);
+
+        expect(await verifySignedInviteState(env, state, state, now + 60)).toBe(true);
+        // Mismatched cookie
+        expect(await verifySignedInviteState(env, state, `${state}x`, now + 60)).toBe(false);
+        // Tampered payload
+        const parts = state.split(".");
+        const tampered = `${parts[0]}.${Number(parts[1]) + 100}.${parts[2]}`;
+        expect(await verifySignedInviteState(env, tampered, tampered, now + 60)).toBe(false);
+        // Expired (> 600s)
+        expect(await verifySignedInviteState(env, state, state, now + 700)).toBe(false);
+    });
+
+    test("resolves redirect_uri dynamically for domain migration without hardcoded host", () => {
+        expect(buildInviteRedirectUri("https://voicett.liria.me/invite", env)).toBe(
+            "https://voicett.liria.me/invite/callback",
+        );
+        expect(buildInviteRedirectUri("https://new-domain.example.com/invite", env)).toBe(
+            "https://new-domain.example.com/invite/callback",
+        );
+        expect(
+            resolvePublicOrigin("http://localhost:5173/invite", {
+                PUBLIC_BASE_URL: "https://voicett.liria.me/",
+            }),
+        ).toBe("https://voicett.liria.me");
+        expect(
+            resolveTrustedOrigins("https://voicett.liria.me", {
+                PUBLIC_BASE_URL: "https://alt.example.com",
+            }),
+        ).toEqual(["https://voicett.liria.me", "https://alt.example.com"]);
+    });
+
+    test("builds Discord Bot invite URL with code grant and minimal permissions", () => {
+        const url = new URL(
+            buildDiscordInviteUrl({
+                clientId: "12345",
+                redirectUri: "https://voicett.liria.me/invite/callback",
+                state: "abc.123.sig",
+            }),
+        );
+        expect(url.origin + url.pathname).toBe("https://discord.com/oauth2/authorize");
+        expect(url.searchParams.get("client_id")).toBe("12345");
+        expect(url.searchParams.get("response_type")).toBe("code");
+        expect(url.searchParams.get("scope")).toBe("bot applications.commands");
+        expect(url.searchParams.get("redirect_uri")).toBe("https://voicett.liria.me/invite/callback");
+    });
+
+    test("parses cookie value and exchanges Discord invite code for guild metadata", async () => {
+        const cookieHeader = `other=1; ${INVITE_STATE_COOKIE_NAME}=abc.123.sig; path=/`;
+        expect(parseCookieValue(cookieHeader, INVITE_STATE_COOKIE_NAME)).toBe("abc.123.sig");
+
+        const mockFetch: FetchLike = async () =>
+            new Response(
+                JSON.stringify({
+                    guild: { id: "987654321098765432", name: "Voice Lounge", icon: "a_hash" },
+                }),
+                { status: 200 },
+            );
+        const guild = await exchangeDiscordInviteCode(
+            env,
+            "oauth-code",
+            "https://voicett.liria.me/invite/callback",
+            mockFetch,
+        );
+        expect(guild?.id).toBe("987654321098765432");
+        expect(guild?.name).toBe("Voice Lounge");
+        expect(guild?.iconUrl).toContain("/icons/987654321098765432/a_hash.png");
+    });
+});

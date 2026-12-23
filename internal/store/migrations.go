@@ -105,6 +105,22 @@ var mainMigrations = []migration{
 			`CREATE INDEX IF NOT EXISTS idx_telemetry_rollup_window ON telemetry_rollup (window_start DESC);`,
 		},
 	},
+	{
+		version: 2,
+		stmts: []string{
+			`CREATE TABLE IF NOT EXISTS guild_usage_daily (
+				day_utc TEXT NOT NULL,
+				guild_id TEXT NOT NULL,
+				requests INTEGER NOT NULL DEFAULT 0,
+				cache_hits INTEGER NOT NULL DEFAULT 0,
+				errors INTEGER NOT NULL DEFAULT 0,
+				audio_ms_sum INTEGER NOT NULL DEFAULT 0,
+				active_vc_seconds INTEGER NOT NULL DEFAULT 0,
+				PRIMARY KEY (day_utc, guild_id)
+			);`,
+			`CREATE INDEX IF NOT EXISTS idx_guild_usage_daily_day ON guild_usage_daily (day_utc DESC);`,
+		},
+	},
 }
 
 var audioCacheMigrations = []migration{

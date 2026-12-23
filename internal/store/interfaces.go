@@ -43,6 +43,9 @@ type TelemetryStore interface {
 	InsertTelemetryRollup(ctx context.Context, rows []TelemetryRollupRow) error
 	QueryTelemetryRollup(ctx context.Context, since time.Time) ([]TelemetryRollupRow, error)
 	PruneTelemetryRollup(ctx context.Context, cutoff time.Time) (int64, error)
+	UpsertGuildUsageDaily(ctx context.Context, rows []GuildUsageDailyRow) error
+	QueryGuildUsageSince(ctx context.Context, sinceDayUTC string) ([]GuildUsageAggregate, error)
+	PruneGuildUsageDaily(ctx context.Context, cutoffDayUTC string) (int64, error)
 }
 
 var (
