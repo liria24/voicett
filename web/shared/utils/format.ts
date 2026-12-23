@@ -284,3 +284,79 @@ export function formatRunRateWindow(observedHours: number | undefined): string {
     }
     return `${Math.max(1, Math.round(observedHours))}h run-rate`;
 }
+
+export function formatRelativeTime(iso: string | undefined, nowMs = Date.now()): string {
+    if (!iso) {
+        return "-";
+    }
+    const ts = Date.parse(iso);
+    if (!Number.isFinite(ts)) {
+        return iso;
+    }
+    const diffSec = Math.max(0, Math.floor((nowMs - ts) / 1000));
+    if (diffSec < 60) {
+        return "just now";
+    }
+    const diffMin = Math.floor(diffSec / 60);
+    if (diffMin < 60) {
+        return `${diffMin}m ago`;
+    }
+    const diffHrs = Math.floor(diffMin / 60);
+    if (diffHrs < 24) {
+        return `${diffHrs}h ago`;
+    }
+    const diffDays = Math.floor(diffHrs / 24);
+    if (diffDays < 30) {
+        return `${diffDays}d ago`;
+    }
+    return shortDateFormatter.format(new Date(ts));
+}
+
+export function formatSecuritySeverity(severity: string): string {
+    switch (severity.toLowerCase()) {
+        case "critical":
+            return "Critical";
+        case "high":
+            return "High";
+        case "medium":
+            return "Medium";
+        case "low":
+            return "Low";
+        default:
+            return "Unknown";
+    }
+}
+
+export function formatSecuritySource(source: string): string {
+    switch (source) {
+        case "github_dependabot":
+            return "Dependabot";
+        case "github_code_scanning":
+            return "Code Scanning";
+        case "github_secret_scanning":
+            return "Secret Scanning";
+        case "github_advisory":
+            return "Advisory";
+        case "osv":
+            return "OSV.dev";
+        default:
+            return source;
+    }
+}
+
+export function formatPackageUpdateKind(kind: string): string {
+    switch (kind) {
+        case "major":
+            return "Major";
+        case "minor":
+            return "Minor";
+        case "patch":
+            return "Patch";
+        case "prerelease":
+            return "Prerelease";
+        case "up_to_date":
+            return "Up to date";
+        default:
+            return "Unknown";
+    }
+}

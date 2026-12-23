@@ -37,6 +37,12 @@ const primaryNavItems = computed<NavigationMenuItem[]>(() => [
         to: "/admin/feedback",
         active: currentPath.value === "/admin/feedback",
     },
+    {
+        label: "Source Control",
+        icon: "i-ph-git-branch",
+        to: "/admin/source-control",
+        active: currentPath.value === "/admin/source-control",
+    },
 ]);
 
 const secondaryNavItems: NavigationMenuItem[] = [

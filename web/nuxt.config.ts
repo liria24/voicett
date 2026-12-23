@@ -49,7 +49,7 @@ export default defineNuxtConfig({
                 title: "voicett Admin",
                 version: "1.0.0",
                 description:
-                    "Monitor voicett Discord TTS bot runtime, uptime, usage, Railway cost, and user feedback.",
+                    "Monitor voicett Discord TTS bot runtime, uptime, usage, Railway cost, user feedback, and GitHub source control/security.",
                 websiteUrl: "/admin",
                 icons: [
                     {
@@ -60,7 +60,7 @@ export default defineNuxtConfig({
                 ],
             },
             instructions:
-                "voicett Admin MCP server for verified bot owners. Start with get_overview for live bot health and summary metrics, then use get_uptime, get_usage, get_cost, list_feedback, or update_feedback_status as needed.",
+                "voicett Admin MCP server for verified bot owners. Start with get_overview for live bot health and summary metrics, then use get_uptime, get_usage, get_cost, list_feedback, update_feedback_status, get_source_control, get_package_updates, or create_feedback_issue as needed.",
         },
     },
 

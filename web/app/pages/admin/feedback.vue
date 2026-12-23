@@ -1,7 +1,9 @@
 <script setup lang="ts">
 import type { SegmentedOption } from "~/components/SegmentedControl.vue";
 import { adminClientCache } from "~/utils/admin-cache";
+import type { FeedbackLinkedIssue } from "~~/shared/types/source-control";
 import type {
+    AdminFeedbackIssueCreateResponse,
     AdminFeedbackItem,
     AdminFeedbackListResponse,
     AdminFeedbackUpdateResponse,
@@ -27,7 +29,17 @@ const FEEDBACK_CACHE_TTL_MS = 15_000;
 
 const selectedFilter = ref<FeedbackFilter>("open");
 const errorMessage = ref<string | null>(null);
+const bannerNotice = ref<{ text: string; url?: string } | null>(null);
 const updatingIds = ref<Set<number>>(new Set());
+
+const issueModalOpen = ref(false);
+const issueTarget = ref<AdminFeedbackItem | null>(null);
+const issueTitle = ref("");
+const issueBody = ref("");
+const issueLabelsText = ref("");
+const issueResolveAfter = ref(false);
+const issueSubmitting = ref(false);
+const issueModalError = ref<string | null>(null);
 
 const filterOptions: readonly SegmentedOption<FeedbackFilter>[] = [
     { value: "open", label: "Open" },
@@ -44,6 +56,186 @@ function handleAuthFailure(res: Response): boolean {
         return true;
     }
     return false;
+}
+
+function buildIssueDefaults(item: AdminFeedbackItem): {
+    title: string;
+    body: string;
+    labels: string;
+} {
+    const firstLine =
+        item.message
+            .split(/\r?\n/)
+            .map((line) => line.trim())
+            .find((line) => line.length > 0) ?? "User feedback";
+    const trimmedSummary = firstLine.length > 72 ? `${firstLine.slice(0, 69)}...` : firstLine;
+    const prefix =
+        item.category === "bug"
+            ? "[Bug]"
+            : item.category === "feature"
+              ? "[Feature]"
+              : "[Feedback]";
+    const defaultLabels =
+        item.category === "bug"
+            ? "bug, feedback"
+            : item.category === "feature"
+              ? "enhancement, feedback"
+              : "feedback";
+
+    const body = [
+        `### Feedback #${item.id}`,
+        "",
+        `- **Category**: ${formatFeedbackCategory(item.category)}`,
+        `- **Guild**: ${item.guild_name} (\`${item.guild_id}\`)`,
+        `- **Submitted by**: ${item.user_name} (\`${item.user_id}\`)`,
+        `- **Submitted at**: ${item.created_at}`,
+        "",
+        "### Message",
+        "",
+        item.message,
+    ].join("\n");
+
+    return {
+        title: `${prefix} ${trimmedSummary}`,
+        body,
+        labels: defaultLabels,
+    };
+}
+
+function openCreateIssueModal(item: AdminFeedbackItem): void {
+    const defaults = buildIssueDefaults(item);
+    issueTarget.value = item;
+    issueTitle.value = defaults.title;
+    issueBody.value = defaults.body;
+    issueLabelsText.value = defaults.labels;
+    issueResolveAfter.value = false;
+    issueModalError.value = null;
+    issueModalOpen.value = true;
+}
+
+function attachLinkedIssue(
+    feedbackId: number,
+    linkedIssue: FeedbackLinkedIssue,
+    feedbackUpdate?: AdminFeedbackUpdateResponse,
+): void {
+    const currentFilter = selectedFilter.value;
+    const currentData = data.value;
+    if (!currentData || currentData.status !== currentFilter) {
+        adminClientCache.clearFeedbackExcept();
+        void loadFeedback(currentFilter, true);
+        return;
+    }
+
+    let nextItems: AdminFeedbackItem[];
+    let nextCounts = currentData.counts;
+    let nextTimestamp = currentData.timestamp;
+
+    if (feedbackUpdate) {
+        nextCounts = feedbackUpdate.counts;
+        nextTimestamp = feedbackUpdate.timestamp;
+        const updatedItem: AdminFeedbackItem = {
+            ...feedbackUpdate.item,
+            linked_issue: linkedIssue,
+        };
+        const matchesCurrentFilter =
+            currentFilter === "all" || updatedItem.status === currentFilter;
+        nextItems = matchesCurrentFilter
+            ? currentData.items.map((entry) => (entry.id === feedbackId ? updatedItem : entry))
+            : currentData.items.filter((entry) => entry.id !== feedbackId);
+    } else {
+        nextItems = currentData.items.map((entry) =>
+            entry.id === feedbackId ? { ...entry, linked_issue: linkedIssue } : entry,
+        );
+    }
+
+    const nextSnapshot: AdminFeedbackListResponse = {
+        ...currentData,
+        timestamp: nextTimestamp,
+        counts: nextCounts,
+        items: nextItems,
+    };
+    data.value = nextSnapshot;
+    adminClientCache.setFeedback(currentFilter, nextSnapshot);
+    adminClientCache.clearFeedbackExcept(currentFilter);
+}
+
+async function submitCreateIssue(): Promise<void> {
+    const target = issueTarget.value;
+    if (!target || issueSubmitting.value) {
+        return;
+    }
+    const title = issueTitle.value.trim();
+    if (!title) {
+        issueModalError.value = "Title is required.";
+        return;
+    }
+
+    const labels = issueLabelsText.value
+        .split(",")
+        .map((label) => label.trim())
+        .filter((label) => label.length > 0);
+
+    issueSubmitting.value = true;
+    issueModalError.value = null;
+    bannerNotice.value = null;
+
+    try {
+        const res = await fetch("/api/admin/feedback/issue", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({
+                feedback_id: target.id,
+                title,
+                body: issueBody.value,
+                labels,
+                resolve_feedback: issueResolveAfter.value,
+            }),
+        });
+        if (handleAuthFailure(res)) {
+            return;
+        }
+        if (res.status === 409) {
+            const conflict = (await res.json().catch(() => null)) as {
+                message?: string;
+                data?: { linked_issue?: FeedbackLinkedIssue };
+                linked_issue?: FeedbackLinkedIssue;
+            } | null;
+            const existingLink = conflict?.linked_issue ?? conflict?.data?.linked_issue;
+            if (existingLink) {
+                attachLinkedIssue(target.id, existingLink);
+                issueModalOpen.value = false;
+                bannerNotice.value = {
+                    text: `Feedback #${target.id} is already linked to issue #${existingLink.issue_number}.`,
+                    url: existingLink.issue_url,
+                };
+                return;
+            }
+            issueModalError.value = conflict?.message ?? "An issue already exists for this feedback.";
+            return;
+        }
+        if (!res.ok) {
+            const errPayload = (await res.json().catch(() => null)) as {
+                message?: string;
+            } | null;
+            issueModalError.value = errPayload?.message ?? "Failed to create GitHub issue.";
+            return;
+        }
+
+        const created = (await res.json()) as AdminFeedbackIssueCreateResponse;
+        attachLinkedIssue(target.id, created.linked_issue, created.feedback_update);
+        adminClientCache.clearSourceControl("open");
+        issueModalOpen.value = false;
+        bannerNotice.value = {
+            text: created.resolve_warning
+                ? `Created issue #${created.linked_issue.issue_number}. ${created.resolve_warning}`
+                : `Created GitHub issue #${created.linked_issue.issue_number}.`,
+            url: created.linked_issue.issue_url,
+        };
+    } catch {
+        issueModalError.value = "Failed to create GitHub issue. Check your connection.";
+    } finally {
+        issueSubmitting.value = false;
+    }
 }
 
 async function loadFeedback(filter: FeedbackFilter, force = false): Promise<void> {
@@ -110,25 +302,29 @@ async function toggleStatus(item: AdminFeedbackItem): Promise<void> {
             return;
         }
         const updated = (await res.json()) as AdminFeedbackUpdateResponse;
+        const mergedUpdatedItem: AdminFeedbackItem = item.linked_issue
+            ? { ...updated.item, linked_issue: item.linked_issue }
+            : updated.item;
         const currentFilter = selectedFilter.value;
         const currentData = data.value;
 
         if (currentData && currentData.status === currentFilter) {
             const matchesCurrentFilter =
-                currentFilter === "all" || updated.item.status === currentFilter;
-            const hasExisting = currentData.items.some((entry) => entry.id === updated.item.id);
+                currentFilter === "all" || mergedUpdatedItem.status === currentFilter;
+            const hasExisting = currentData.items.some((entry) => entry.id === mergedUpdatedItem.id);
             let nextItems: AdminFeedbackItem[];
             if (matchesCurrentFilter) {
                 nextItems = hasExisting
                     ? currentData.items.map((entry) =>
-                          entry.id === updated.item.id ? updated.item : entry,
+                          entry.id === mergedUpdatedItem.id ? mergedUpdatedItem : entry,
                       )
-                    : [updated.item, ...currentData.items];
+                    : [mergedUpdatedItem, ...currentData.items];
             } else {
-                nextItems = currentData.items.filter((entry) => entry.id !== updated.item.id);
+                nextItems = currentData.items.filter((entry) => entry.id !== mergedUpdatedItem.id);
             }
 
             const nextSnapshot: AdminFeedbackListResponse = {
+                ...currentData,
                 timestamp: updated.timestamp,
                 status: currentFilter,
                 counts: updated.counts,
@@ -158,6 +354,8 @@ onMounted(() => {
 const counts = computed(() => data.value?.counts ?? { open: 0, resolved: 0, total: 0 });
 const items = computed(() => data.value?.items ?? []);
 const pending = computed(() => filterTask.loading.value && data.value === null);
+const issueCreationEnabled = computed(() => data.value?.issue_creation_enabled === true);
+const issueRepo = computed(() => data.value?.issue_repo ?? "liria24/voicett");
 
 const emptyMessage = computed(() => {
     if (selectedFilter.value === "open") {
@@ -193,6 +391,27 @@ const emptyMessage = computed(() => {
             :description="errorMessage"
             class="mb-6"
         />
+
+        <UAlert
+            v-if="bannerNotice"
+            color="success"
+            variant="subtle"
+            :description="bannerNotice.text"
+            class="mb-6"
+        >
+            <template v-if="bannerNotice.url" #actions>
+                <UButton
+                    :to="bannerNotice.url"
+                    target="_blank"
+                    external
+                    color="neutral"
+                    variant="outline"
+                    size="xs"
+                    trailing-icon="i-ph-arrow-up-right"
+                    label="Open on GitHub"
+                />
+            </template>
+        </UAlert>
 
         <StatGrid :cols="3">
             <StatCard
@@ -293,7 +512,37 @@ const emptyMessage = computed(() => {
                         </p>
                     </div>
 
-                    <div class="shrink-0">
+                    <div class="flex shrink-0 flex-wrap items-center gap-2">
+                        <UButton
+                            v-if="item.linked_issue"
+                            :to="item.linked_issue.issue_url"
+                            target="_blank"
+                            external
+                            color="neutral"
+                            variant="outline"
+                            size="sm"
+                            icon="i-ph-github-logo"
+                            trailing-icon="i-ph-arrow-up-right"
+                            :label="`Issue #${item.linked_issue.issue_number}`"
+                            class="bg-white dark:bg-neutral-950"
+                        />
+                        <UTooltip
+                            v-else
+                            :disabled="issueCreationEnabled"
+                            text="Configure GitHub App credentials (non read-only) to create issues"
+                        >
+                            <UButton
+                                color="neutral"
+                                variant="outline"
+                                size="sm"
+                                icon="i-ph-git-branch"
+                                label="Create issue"
+                                :disabled="!issueCreationEnabled"
+                                class="bg-white dark:bg-neutral-950"
+                                @click="openCreateIssueModal(item)"
+                            />
+                        </UTooltip>
+
                         <UButton
                             color="neutral"
                             variant="outline"
@@ -312,5 +561,97 @@ const emptyMessage = computed(() => {
                 </li>
             </ul>
         </section>
+
+        <UModal
+            v-model:open="issueModalOpen"
+            title="Create GitHub issue"
+            :description="`Create an issue in ${issueRepo} linked to feedback #${issueTarget?.id ?? ''}.`"
+        >
+            <template #body>
+                <div class="space-y-4">
+                    <UAlert
+                        v-if="issueModalError"
+                        color="error"
+                        variant="subtle"
+                        :description="issueModalError"
+                    />
+
+                    <div>
+                        <label
+                            for="feedback-issue-title"
+                            class="mb-1.5 block text-[13px] font-medium text-neutral-700 dark:text-neutral-300"
+                        >
+                            Title
+                        </label>
+                        <UInput
+                            id="feedback-issue-title"
+                            v-model="issueTitle"
+                            placeholder="Issue title"
+                            class="w-full"
+                            :disabled="issueSubmitting"
+                        />
+                    </div>
+
+                    <div>
+                        <label
+                            for="feedback-issue-labels"
+                            class="mb-1.5 block text-[13px] font-medium text-neutral-700 dark:text-neutral-300"
+                        >
+                            Labels (comma-separated)
+                        </label>
+                        <UInput
+                            id="feedback-issue-labels"
+                            v-model="issueLabelsText"
+                            placeholder="bug, feedback"
+                            class="w-full"
+                            :disabled="issueSubmitting"
+                        />
+                    </div>
+
+                    <div>
+                        <label
+                            for="feedback-issue-body"
+                            class="mb-1.5 block text-[13px] font-medium text-neutral-700 dark:text-neutral-300"
+                        >
+                            Body (Markdown)
+                        </label>
+                        <UTextarea
+                            id="feedback-issue-body"
+                            v-model="issueBody"
+                            :rows="8"
+                            class="w-full font-mono text-[13px]"
+                            :disabled="issueSubmitting"
+                        />
+                    </div>
+
+                    <UCheckbox
+                        v-if="issueTarget?.status === 'open'"
+                        v-model="issueResolveAfter"
+                        label="Mark feedback as resolved after creating issue"
+                        :disabled="issueSubmitting"
+                    />
+                </div>
+            </template>
+
+            <template #footer>
+                <div class="flex w-full justify-end gap-2">
+                    <UButton
+                        color="neutral"
+                        variant="outline"
+                        label="Cancel"
+                        :disabled="issueSubmitting"
+                        @click="issueModalOpen = false"
+                    />
+                    <UButton
+                        color="neutral"
+                        variant="solid"
+                        icon="i-ph-git-branch"
+                        label="Create issue"
+                        :loading="issueSubmitting"
+                        @click="submitCreateIssue"
+                    />
+                </div>
+            </template>
+        </UModal>
     </AdminPanel>
 </template>

@@ -9,5 +9,6 @@ Run an operational check on voicett using the available MCP tools:
 2. Call `get_uptime` with `window: "72h"` to check for recent outages or degraded periods.
 3. Call `get_cost` with `range: "24h"` and `include_metrics: false` to check estimated monthly Railway spend, volume usage, and latest deployment status.
 4. Call `list_feedback` with `status: "open"` to see if any user bug reports or feature requests need attention.
+5. Call `get_source_control` with `state: "open"` and `get_package_updates` with `outdated_only: true` to review open PRs, failing CI runs, security alerts (GitHub + OSV.dev), and outdated dependencies.
 
-Summarize the findings concisely, highlighting any anomalies (errors, downtime, elevated memory/cost, or open bug reports) first.
+Summarize the findings concisely, highlighting any anomalies (errors, downtime, elevated memory/cost, security alerts, failing CI, or open bug reports) first.
