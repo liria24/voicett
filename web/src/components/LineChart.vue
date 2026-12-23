@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, ref } from "vue";
+import { type CSSProperties, computed, ref } from "vue";
 
 export interface ChartSeries {
     id: string;
@@ -8,6 +8,12 @@ export interface ChartSeries {
     values: number[];
     fill?: boolean;
     dashed?: boolean;
+}
+
+interface HitRegion {
+    idx: number;
+    x: number;
+    width: number;
 }
 
 const props = defineProps<{
@@ -23,8 +29,8 @@ const hoverIndex = ref<number | null>(null);
 const svgWidth = 640;
 const svgHeight = computed(() => props.height ?? 196);
 const padLeft = 42;
-const padRight = 10;
-const padTop = 10;
+const padRight = 12;
+const padTop = 12;
 const padBottom = 24;
 
 const plotWidth = computed(() => svgWidth - padLeft - padRight);
@@ -61,6 +67,41 @@ function yFor(value: number): number {
     const clamped = Number.isFinite(value) && value > 0 ? value : 0;
     return padTop + plotHeight.value - (clamped / maxValue.value) * plotHeight.value;
 }
+
+const hitRegions = computed<HitRegion[]>(() => {
+    const count = props.labels.length;
+    if (count === 0) {
+        return [];
+    }
+    if (count === 1) {
+        return [{ idx: 0, x: padLeft, width: plotWidth.value }];
+    }
+    const rightBound = svgWidth - padRight;
+    const regions: HitRegion[] = [];
+    for (let idx = 0; idx < count; idx++) {
+        const left = idx === 0 ? padLeft : (xFor(idx - 1) + xFor(idx)) / 2;
+        const right = idx === count - 1 ? rightBound : (xFor(idx) + xFor(idx + 1)) / 2;
+        regions.push({
+            idx,
+            x: left,
+            width: Math.max(0, right - left),
+        });
+    }
+    return regions;
+});
+
+const tooltipStyle = computed<CSSProperties>(() => {
+    if (hoverIndex.value === null) {
+        return {};
+    }
+    const xPct = (xFor(hoverIndex.value) / svgWidth) * 100;
+    if (xPct > 55) {
+        const rightPct = Math.min(82, Math.max(2, 100 - xPct + 2));
+        return { right: `${rightPct.toFixed(1)}%` };
+    }
+    const leftPct = Math.min(62, Math.max(8, xPct + 2));
+    return { left: `${leftPct.toFixed(1)}%` };
+});
 
 const yTicks = computed(() => {
     const ticks: Array<{ y: number; label: string }> = [];
@@ -176,13 +217,12 @@ function formatPointValue(v: number): string {
             No data for this range.
         </div>
 
-        <div v-else class="relative">
+        <div v-else class="relative" @mouseleave="hoverIndex = null">
             <svg
                 :viewBox="`0 0 ${svgWidth} ${svgHeight}`"
-                class="h-auto w-full select-none overflow-visible"
+                class="block h-auto w-full select-none overflow-hidden"
                 role="img"
                 :aria-label="title"
-                @mouseleave="hoverIndex = null"
             >
                 <g v-for="(tick, idx) in yTicks" :key="`y-${idx}`">
                     <line
@@ -265,43 +305,43 @@ function formatPointValue(v: number): string {
                 </g>
 
                 <rect
-                    v-for="(_, idx) in labels"
-                    :key="`hit-${idx}`"
-                    :x="
-                        labels.length <= 1
-                            ? padLeft
-                            : xFor(idx) - plotWidth / Math.max(1, labels.length - 1) / 2
-                    "
+                    v-for="region in hitRegions"
+                    :key="`hit-${region.idx}`"
+                    :x="region.x"
                     :y="padTop"
-                    :width="
-                        labels.length <= 1
-                            ? plotWidth
-                            : plotWidth / Math.max(1, labels.length - 1)
-                    "
+                    :width="region.width"
                     :height="plotHeight"
                     fill="transparent"
-                    @mouseenter="hoverIndex = idx"
+                    @mouseenter="hoverIndex = region.idx"
                 />
             </svg>
 
             <div
                 v-if="hoverIndex !== null"
-                class="mt-3 flex flex-wrap items-center gap-x-4 gap-y-1 border-t border-neutral-100 pt-2.5 text-[13px] tabular-nums dark:border-neutral-900"
+                :style="tooltipStyle"
+                class="pointer-events-none absolute top-1.5 z-10 min-w-[148px] rounded-lg border border-neutral-200 bg-white/95 px-3 py-2 text-[13px] shadow-sm backdrop-blur-sm dark:border-neutral-800 dark:bg-neutral-950/95"
             >
-                <span class="font-medium text-neutral-950 dark:text-white">
+                <p class="mb-1.5 font-medium tabular-nums text-neutral-950 dark:text-white">
                     {{ labels[hoverIndex] }}
-                </span>
-                <span
-                    v-for="s in series"
-                    :key="`tip-${s.id}`"
-                    class="inline-flex items-center gap-1.5"
-                >
-                    <span class="h-1.5 w-1.5 rounded-full" :style="{ backgroundColor: s.color }" />
-                    <span class="text-neutral-500 dark:text-neutral-400">{{ s.label }}</span>
-                    <span class="font-medium text-neutral-950 dark:text-white">
-                        {{ formatPointValue(s.values[hoverIndex] ?? 0) }}
-                    </span>
-                </span>
+                </p>
+                <div class="space-y-1">
+                    <div
+                        v-for="s in series"
+                        :key="`tip-${s.id}`"
+                        class="flex items-center justify-between gap-4 tabular-nums"
+                    >
+                        <span class="inline-flex items-center gap-1.5 text-neutral-500 dark:text-neutral-400">
+                            <span
+                                class="h-1.5 w-1.5 shrink-0 rounded-full"
+                                :style="{ backgroundColor: s.color }"
+                            />
+                            <span>{{ s.label }}</span>
+                        </span>
+                        <span class="font-medium text-neutral-950 dark:text-white">
+                            {{ formatPointValue(s.values[hoverIndex] ?? 0) }}
+                        </span>
+                    </div>
+                </div>
             </div>
         </div>
     </section>
