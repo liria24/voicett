@@ -184,7 +184,7 @@ const deploymentHealthy = computed(
             <StatCard
                 label="Month to date"
                 :value="railway.available ? formatUsd(railway.current_cycle_usd) : '-'"
-                detail="Since 1st UTC"
+                detail="Current billing cycle"
             />
             <StatCard
                 label="Per 1k requests"

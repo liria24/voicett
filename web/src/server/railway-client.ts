@@ -27,18 +27,20 @@ const METRIC_MEASUREMENTS = [
     "NETWORK_TX_GB",
 ] as const;
 
-// Railway published Hobby/Pro metered rates (USD per unit of Railway usage query output):
-// CPU_USAGE: vCPU-min ($0.000463/min ~ $20/vCPU/mo)
-// MEMORY_USAGE_GB: GB-min ($0.000231/min ~ $10/GB/mo)
-// DISK_USAGE_GB: GB-min ($0.00000347/min ~ $0.15/GB/mo)
+// Railway published Hobby/Pro metered rates (USD per usage unit returned by usage / estimatedUsage):
+// 30-day month = 43,200 minutes
+// CPU_USAGE: vCPU-min ($20/vCPU/mo = 20 / 43200)
+// MEMORY_USAGE_GB: GB-min ($10/GB/mo = 10 / 43200)
+// DISK_USAGE_GB: GB-min ($0.15/GB/mo = 0.15 / 43200)
 // NETWORK_TX_GB: GB egress ($0.05/GB)
+const MINUTES_PER_MONTH = 30 * 24 * 60;
 const RAILWAY_UNIT_META: Record<
     string,
     { label: string; unit: string; usdPerUnit: number }
 > = {
-    CPU_USAGE: { label: "vCPU", unit: "vCPU·min", usdPerUnit: 0.000463 },
-    MEMORY_USAGE_GB: { label: "Memory", unit: "GB·min", usdPerUnit: 0.000231 },
-    DISK_USAGE_GB: { label: "Volume", unit: "GB·min", usdPerUnit: 0.00000347 },
+    CPU_USAGE: { label: "vCPU", unit: "vCPU·min", usdPerUnit: 20 / MINUTES_PER_MONTH },
+    MEMORY_USAGE_GB: { label: "Memory", unit: "GB·min", usdPerUnit: 10 / MINUTES_PER_MONTH },
+    DISK_USAGE_GB: { label: "Volume", unit: "GB·min", usdPerUnit: 0.15 / MINUTES_PER_MONTH },
     NETWORK_TX_GB: { label: "Network egress", unit: "GB", usdPerUnit: 0.05 },
     NETWORK_RX_GB: { label: "Network ingress", unit: "GB", usdPerUnit: 0 },
 };
@@ -151,7 +153,8 @@ export function parseRailwayBreakdown(
             unit: "",
             usdPerUnit: 0,
         };
-        const estUsd = estMap.get(measurement) ?? 0;
+        const estUnits = estMap.get(measurement) ?? 0;
+        const estUsd = estUnits * meta.usdPerUnit;
         const currentVal = usageMap.get(measurement) ?? 0;
         estimatedMonthlyUsd += estUsd;
         currentCycleUsd += currentVal * meta.usdPerUnit;
@@ -245,8 +248,8 @@ query EstimatedProjectUsage($projectId: String!, $measurements: [MetricMeasureme
 }`;
 
 const CURRENT_USAGE_QUERY = `
-query CurrentProjectUsage($projectId: String!, $startDate: DateTime!, $measurements: [MetricMeasurement!]!) {
-  usage(projectId: $projectId, startDate: $startDate, measurements: $measurements) {
+query CurrentProjectUsage($projectId: String!, $measurements: [MetricMeasurement!]!) {
+  usage(projectId: $projectId, measurements: $measurements) {
     measurement
     value
   }
@@ -334,8 +337,6 @@ export async function fetchRailwayCostSnapshot(
     }
 
     const fetchImpl = options?.fetchImpl ?? fetch;
-    const nowDate = new Date(nowMs);
-    const cycleStart = new Date(Date.UTC(nowDate.getUTCFullYear(), nowDate.getUTCMonth(), 1)).toISOString();
     const metricWindowMs = range === "7d" ? 7 * 24 * 3600 * 1000 : 24 * 3600 * 1000;
     const metricStart = new Date(nowMs - metricWindowMs).toISOString();
 
@@ -354,7 +355,7 @@ export async function fetchRailwayCostSnapshot(
         executeRailwayGraphQL(
             token,
             CURRENT_USAGE_QUERY,
-            { projectId, startDate: cycleStart, measurements: [...USAGE_MEASUREMENTS] },
+            { projectId, measurements: [...USAGE_MEASUREMENTS] },
             fetchImpl,
         ).catch((err: unknown) => {
             errors.push(err instanceof Error ? err.message : "usage failed");

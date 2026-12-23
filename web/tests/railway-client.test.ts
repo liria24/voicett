@@ -29,9 +29,9 @@ describe("Railway GraphQL cost client", () => {
                     JSON.stringify({
                         data: {
                             estimatedUsage: [
-                                { measurement: "CPU_USAGE", estimatedValue: 1.5, projectId: "p1" },
-                                { measurement: "MEMORY_USAGE_GB", estimatedValue: 2.25, projectId: "p1" },
-                                { measurement: "DISK_USAGE_GB", estimatedValue: 0.15, projectId: "p1" },
+                                { measurement: "CPU_USAGE", estimatedValue: 2160, projectId: "p1" },
+                                { measurement: "MEMORY_USAGE_GB", estimatedValue: 8640, projectId: "p1" },
+                                { measurement: "DISK_USAGE_GB", estimatedValue: 43200, projectId: "p1" },
                             ],
                         },
                     }),
@@ -107,7 +107,7 @@ describe("Railway GraphQL cost client", () => {
         expect(snap1.configured).toBe(true);
         expect(snap1.available).toBe(true);
         expect(snap1.cached).toBe(false);
-        expect(snap1.estimated_monthly_usd).toBe(3.9);
+        expect(snap1.estimated_monthly_usd).toBe(3.15);
         expect(snap1.volume?.usage_ratio).toBe(0.25);
         expect(snap1.latest_deployment?.status).toBe("SUCCESS");
         // Metric points sorted ascending by timestamp
