@@ -113,9 +113,6 @@ func runServer() error {
 	httpMod.SetAdminGuildsProvider(func(ctx context.Context, rangeParam string, limit int) (any, error) {
 		return voiceBot.AdminGuildsSnapshot(ctx, rangeParam, limit)
 	})
-	httpMod.SetAdminUptimeProvider(func(ctx context.Context, windowParam string) (any, error) {
-		return voiceBot.AdminUptimeSnapshot(ctx, windowParam)
-	})
 	httpMod.SetAdminActivityProvider(func(ctx context.Context, days int) (any, error) {
 		return voiceBot.AdminDailyActivitySnapshot(ctx, days)
 	})

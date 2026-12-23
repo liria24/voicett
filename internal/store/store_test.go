@@ -714,35 +714,9 @@ func TestFeedbackCRUDCountsAndFiltering(t *testing.T) {
 	}
 }
 
-func TestUptimeHourlyAndDailyActivityQueries(t *testing.T) {
+func TestDailyActivityQueries(t *testing.T) {
 	s := openTestStore(t)
 	ctx := context.Background()
-	h0 := time.Date(2026, 12, 23, 10, 0, 0, 0, time.UTC)
-
-	if err := s.UpsertUptimeHourly(ctx, UptimeHourlyRow{
-		HourStart:       h0.Unix(),
-		OnlineSamples:   30,
-		DegradedSamples: 0,
-		FirstSampleAt:   h0.Add(10 * time.Minute).Unix(),
-	}); err != nil {
-		t.Fatalf("UpsertUptimeHourly 1: %v", err)
-	}
-	if err := s.UpsertUptimeHourly(ctx, UptimeHourlyRow{
-		HourStart:       h0.Unix(),
-		OnlineSamples:   45, // clamped to 60
-		DegradedSamples: 0,
-		FirstSampleAt:   h0.Add(20 * time.Minute).Unix(),
-	}); err != nil {
-		t.Fatalf("UpsertUptimeHourly 2: %v", err)
-	}
-
-	rows, earliest, err := s.QueryUptimeHourly(ctx, h0.Add(-time.Hour))
-	if err != nil {
-		t.Fatalf("QueryUptimeHourly: %v", err)
-	}
-	if len(rows) != 1 || rows[0].OnlineSamples != 60 || earliest != h0.Add(10*time.Minute).Unix() {
-		t.Fatalf("unexpected uptime query result: rows=%+v earliest=%d", rows, earliest)
-	}
 
 	if err := s.UpsertGuildUsageDaily(ctx, []GuildUsageDailyRow{
 		{DayUTC: "2026-12-22", GuildID: "g1", Requests: 12, CacheHits: 4, AudioMsSum: 2000, ActiveVCSeconds: 600},

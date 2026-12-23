@@ -3,6 +3,7 @@ import type { H3Event } from "vite-hub/server";
 import type { EnvRecord } from "./env";
 
 const KNOWN_BINDING_KEYS = [
+    "DB",
     "VOICETT_OIDC",
     "VOICETT_API_BASE_URL",
     "OIDC_AUDIENCE",

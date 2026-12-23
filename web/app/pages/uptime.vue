@@ -237,7 +237,7 @@ const trackedSinceValue = computed(() => {
                 v-else-if="currentData?.stale"
                 color="warning"
                 variant="subtle"
-                description="Showing cached uptime history while the bot is unreachable."
+                description="Status monitor sync is delayed; showing latest recorded history."
                 class="mt-4"
             />
 
@@ -269,7 +269,7 @@ const trackedSinceValue = computed(() => {
                     <StatCard
                         label="Tracked since"
                         :value="trackedSinceValue"
-                        detail="UTC heartbeat monitor"
+                        detail="1-min hybrid monitor"
                     />
                 </StatGrid>
             </div>

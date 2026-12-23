@@ -1,0 +1,396 @@
+import { Database } from "bun:sqlite";
+import { beforeEach, describe, expect, test } from "bun:test";
+import type { EnvRecord } from "../server/utils/env";
+import {
+    type D1DatabaseLike,
+    type D1PreparedStatementLike,
+    classifyD1Bucket,
+    queryD1MonitorState,
+    queryD1UptimeSnapshot,
+    runUptimeCronCheck,
+} from "../server/utils/uptime-monitor";
+import type { FetchLike } from "../server/utils/voicett-client";
+
+const SCHEMA_SQL = `
+CREATE TABLE uptime_minutes (
+    minute_unix INTEGER PRIMARY KEY,
+    status TEXT NOT NULL,
+    reason TEXT,
+    boot_id TEXT,
+    latency_ms INTEGER,
+    checked_at INTEGER NOT NULL
+);
+CREATE TABLE uptime_hourly (
+    hour_unix INTEGER PRIMARY KEY,
+    total_minutes INTEGER NOT NULL,
+    operational_minutes INTEGER NOT NULL,
+    degraded_minutes INTEGER NOT NULL,
+    down_minutes INTEGER NOT NULL,
+    restart_count INTEGER DEFAULT 0 NOT NULL,
+    first_minute_unix INTEGER NOT NULL
+);
+CREATE TABLE uptime_monitor_state (
+    id INTEGER PRIMARY KEY,
+    last_minute_unix INTEGER NOT NULL,
+    last_status TEXT NOT NULL,
+    last_reason TEXT,
+    last_boot_id TEXT,
+    last_checked_at INTEGER NOT NULL,
+    last_latency_ms INTEGER
+);
+`;
+
+type SqlParam = string | number | bigint | boolean | Uint8Array | null;
+
+function toSqlParams(values: unknown[]): SqlParam[] {
+    return values.map((v) => {
+        if (
+            v === null ||
+            typeof v === "string" ||
+            typeof v === "number" ||
+            typeof v === "bigint" ||
+            typeof v === "boolean" ||
+            v instanceof Uint8Array
+        ) {
+            return v;
+        }
+        return null;
+    });
+}
+
+function createSqliteD1(sqlite: Database): D1DatabaseLike {
+    const makeStmt = (query: string, bound: SqlParam[]): D1PreparedStatementLike => ({
+        bind(...values: unknown[]) {
+            return makeStmt(query, toSqlParams(values));
+        },
+        async first<T = Record<string, unknown>>() {
+            const row = sqlite.query(query).get(...bound) as T | null | undefined;
+            return row ?? null;
+        },
+        async all<T = Record<string, unknown>>() {
+            const results = sqlite.query(query).all(...bound) as T[];
+            return { results };
+        },
+        async run() {
+            const res = sqlite.query(query).run(...bound);
+            return {
+                success: true,
+                meta: { changes: Number(res.changes ?? 0) },
+            };
+        },
+    });
+
+    return {
+        prepare(query: string) {
+            return makeStmt(query, []);
+        },
+    };
+}
+
+function healthResponse(bootId: string, discordOk = true): Response {
+    return new Response(
+        JSON.stringify({
+            status: "ok",
+            boot_id: bootId,
+            modules: { http: true, voicett: discordOk },
+        }),
+        { status: 200, headers: { "Content-Type": "application/json" } },
+    );
+}
+
+describe("Hybrid D1 uptime monitor (Cron + boot_id)", () => {
+    let sqlite: Database;
+    let db: D1DatabaseLike;
+    let env: EnvRecord;
+    const noSleep = async () => {};
+
+    beforeEach(() => {
+        sqlite = new Database(":memory:");
+        sqlite.exec(SCHEMA_SQL);
+        db = createSqliteD1(sqlite);
+        env = {
+            DB: db,
+            VOICETT_API_BASE_URL: "https://api.voicett.liria.me",
+        };
+    });
+
+    test("records initial operational minute and detects mid-minute restart via boot_id change", async () => {
+        const baseHourMs = Date.UTC(2026, 11, 23, 10, 0, 0);
+        let currentBoot = "boot-alpha";
+        const mockFetch: FetchLike = async () => healthResponse(currentBoot, true);
+
+        // Minute 0: initial check (no previous boot_id -> operational, NOT a false restart)
+        const r0 = await runUptimeCronCheck(env, {
+            scheduledTimeMs: baseHourMs,
+            nowFn: () => baseHourMs + 500,
+            fetchImpl: mockFetch,
+            sleepImpl: noSleep,
+        });
+        expect(r0.recorded).toBe(true);
+        expect(r0.status).toBe("operational");
+        expect(r0.reason).toBeNull();
+
+        // Minute 1: same boot_id -> operational
+        const r1 = await runUptimeCronCheck(env, {
+            scheduledTimeMs: baseHourMs + 60_000,
+            nowFn: () => baseHourMs + 60_500,
+            fetchImpl: mockFetch,
+            sleepImpl: noSleep,
+        });
+        expect(r1.status).toBe("operational");
+
+        // Mid-minute deploy swap occurs at 10:01:20 -> 10:01:45 (new boot_id)
+        currentBoot = "boot-beta";
+
+        // Minute 2: HTTP is already 200 OK again, but boot_id changed -> degraded (restart)!
+        const r2 = await runUptimeCronCheck(env, {
+            scheduledTimeMs: baseHourMs + 120_000,
+            nowFn: () => baseHourMs + 120_500,
+            fetchImpl: mockFetch,
+            sleepImpl: noSleep,
+        });
+        expect(r2.recorded).toBe(true);
+        expect(r2.status).toBe("degraded");
+        expect(r2.reason).toBe("restart");
+
+        // Minute 3: stable on boot-beta -> operational
+        const r3 = await runUptimeCronCheck(env, {
+            scheduledTimeMs: baseHourMs + 180_000,
+            nowFn: () => baseHourMs + 180_500,
+            fetchImpl: mockFetch,
+            sleepImpl: noSleep,
+        });
+        expect(r3.status).toBe("operational");
+
+        // Snapshot never flickers across seconds :01, :30, :59 of the same minute
+        const snapEarly = await queryD1UptimeSnapshot(db, "72h", baseHourMs + 181_000);
+        const snapMid = await queryD1UptimeSnapshot(db, "72h", baseHourMs + 210_000);
+        const snapLate = await queryD1UptimeSnapshot(db, "72h", baseHourMs + 239_000);
+
+        for (const snap of [snapEarly, snapMid, snapLate]) {
+            expect(snap.has_data).toBe(true);
+            expect(snap.overall_pct).toBe(75); // 3/4 operational
+            expect(snap.total_downtime_minutes).toBe(1);
+            const curBar = snap.buckets[71]!;
+            expect(curBar.status).toBe("degraded"); // strictly amber, never green!
+            expect(curBar.expected_minutes).toBe(4);
+            expect(curBar.online_minutes).toBe(3);
+            expect(curBar.downtime_minutes).toBe(1);
+            expect(curBar.degraded_minutes).toBe(1);
+            expect(curBar.down_minutes).toBe(0);
+            expect(curBar.restart_count).toBe(1);
+        }
+    });
+
+    test("retries once after 5s on transient network blip and filters false positive when boot_id unchanged", async () => {
+        const baseHourMs = Date.UTC(2026, 11, 23, 10, 0, 0);
+        const sleeps: number[] = [];
+        let calls = 0;
+
+        // Seed minute 0 healthy
+        await runUptimeCronCheck(env, {
+            scheduledTimeMs: baseHourMs,
+            nowFn: () => baseHourMs + 100,
+            fetchImpl: async () => healthResponse("boot-stable"),
+            sleepImpl: noSleep,
+        });
+
+        // Minute 1: attempt 1 throws transient error, retry 5s later succeeds with SAME boot_id
+        const r1 = await runUptimeCronCheck(env, {
+            scheduledTimeMs: baseHourMs + 60_000,
+            nowFn: () => baseHourMs + 60_100,
+            fetchImpl: async () => {
+                calls++;
+                if (calls === 1) {
+                    throw new Error("temporary network reset");
+                }
+                return healthResponse("boot-stable");
+            },
+            sleepImpl: async (ms) => {
+                sleeps.push(ms);
+            },
+        });
+
+        expect(calls).toBe(2);
+        expect(sleeps).toEqual([5_000]);
+        expect(r1.retried).toBe(true);
+        expect(r1.status).toBe("operational");
+        expect(r1.reason).toBeNull();
+    });
+
+    test("retries once after 5s and catches restart if boot_id changed during retry window", async () => {
+        const baseHourMs = Date.UTC(2026, 11, 23, 10, 0, 0);
+
+        await runUptimeCronCheck(env, {
+            scheduledTimeMs: baseHourMs,
+            nowFn: () => baseHourMs + 100,
+            fetchImpl: async () => healthResponse("boot-1"),
+            sleepImpl: noSleep,
+        });
+
+        let calls = 0;
+        const r1 = await runUptimeCronCheck(env, {
+            scheduledTimeMs: baseHourMs + 60_000,
+            nowFn: () => baseHourMs + 60_100,
+            fetchImpl: async () => {
+                calls++;
+                if (calls === 1) {
+                    return new Response("restarting", { status: 502 });
+                }
+                return healthResponse("boot-2");
+            },
+            sleepImpl: noSleep,
+        });
+
+        expect(calls).toBe(2);
+        expect(r1.retried).toBe(true);
+        expect(r1.status).toBe("degraded");
+        expect(r1.reason).toBe("restart");
+    });
+
+    test("confirms down after 2 failed attempts, preserves boot_id, and avoids double-penalizing recovery minute", async () => {
+        const baseHourMs = Date.UTC(2026, 11, 23, 10, 0, 0);
+
+        // Minute 0: operational on boot-old
+        await runUptimeCronCheck(env, {
+            scheduledTimeMs: baseHourMs,
+            nowFn: () => baseHourMs + 100,
+            fetchImpl: async () => healthResponse("boot-old"),
+            sleepImpl: noSleep,
+        });
+
+        // Minute 1: both attempts fail -> confirmed down
+        let failCalls = 0;
+        const r1 = await runUptimeCronCheck(env, {
+            scheduledTimeMs: baseHourMs + 60_000,
+            nowFn: () => baseHourMs + 65_100,
+            fetchImpl: async () => {
+                failCalls++;
+                throw new Error("connection refused");
+            },
+            sleepImpl: noSleep,
+        });
+        expect(failCalls).toBe(2);
+        expect(r1.status).toBe("down");
+        expect(r1.reason).toBe("unreachable");
+
+        // boot_id is preserved across outage
+        const stateDown = await queryD1MonitorState(db);
+        expect(stateDown?.last_status).toBe("down");
+        expect(stateDown?.last_boot_id).toBe("boot-old");
+
+        // Minute 2: bot comes back up on boot-new -> operational (outage already counted on minute 1!)
+        const r2 = await runUptimeCronCheck(env, {
+            scheduledTimeMs: baseHourMs + 120_000,
+            nowFn: () => baseHourMs + 120_100,
+            fetchImpl: async () => healthResponse("boot-new"),
+            sleepImpl: noSleep,
+        });
+        expect(r2.status).toBe("operational");
+        expect(r2.reason).toBeNull();
+
+        const stateRecovered = await queryD1MonitorState(db);
+        expect(stateRecovered?.last_status).toBe("operational");
+        expect(stateRecovered?.last_boot_id).toBe("boot-new");
+
+        // Hourly bar is strictly red ("down") with exactly 1m downtime
+        const snap = await queryD1UptimeSnapshot(db, "72h", baseHourMs + 125_000);
+        const bar = snap.buckets[71]!;
+        expect(bar.status).toBe("down");
+        expect(bar.downtime_minutes).toBe(1);
+        expect(bar.down_minutes).toBe(1);
+        expect(bar.degraded_minutes).toBe(0);
+    });
+
+    test("ignores duplicate cron invocations for the same minute (no double counting)", async () => {
+        const baseHourMs = Date.UTC(2026, 11, 23, 10, 0, 0);
+
+        const first = await runUptimeCronCheck(env, {
+            scheduledTimeMs: baseHourMs + 15_000, // 10:00:15 -> minute 10:00
+            nowFn: () => baseHourMs + 15_100,
+            fetchImpl: async () => healthResponse("boot-1"),
+            sleepImpl: noSleep,
+        });
+        expect(first.recorded).toBe(true);
+
+        const dup = await runUptimeCronCheck(env, {
+            scheduledTimeMs: baseHourMs + 42_000, // 10:00:42 -> same minute 10:00
+            nowFn: () => baseHourMs + 42_100,
+            fetchImpl: async () => new Response("error", { status: 503 }),
+            sleepImpl: noSleep,
+        });
+        expect(dup.recorded).toBe(false);
+        expect(dup.skipped).toBe("duplicate_minute");
+
+        const snap = await queryD1UptimeSnapshot(db, "72h", baseHourMs + 50_000);
+        const bar = snap.buckets[71]!;
+        expect(bar.expected_minutes).toBe(1);
+        expect(bar.online_minutes).toBe(1);
+        expect(bar.status).toBe("operational");
+    });
+
+    test("never rounds non-100% availability up to 100.00% and enforces strict bar colors", () => {
+        // 1m degraded out of 1440m day (99.93%) -> amber, NOT green
+        const d1 = classifyD1Bucket(1440, 1439, 1, 0, true);
+        expect(d1.status).toBe("degraded");
+        expect(d1.uptimePct).toBe(99.93);
+        expect(d1.downtimeMinutes).toBe(1);
+
+        // 1m down out of 129,600m (99.9992%) -> capped at 99.99, NEVER 100.00!
+        const d2 = classifyD1Bucket(129600, 129599, 0, 1, true);
+        expect(d2.status).toBe("degraded");
+        expect(d2.uptimePct).toBe(99.99);
+
+        // 20m confirmed outage in a day (98.61% < 99.0%) -> red ("down")
+        const d3 = classifyD1Bucket(1440, 1420, 0, 20, true);
+        expect(d3.status).toBe("down");
+        expect(d3.uptimePct).toBe(98.61);
+
+        // 1m confirmed outage in an hour -> red ("down")
+        const h1 = classifyD1Bucket(60, 59, 0, 1, false);
+        expect(h1.status).toBe("down");
+        expect(h1.uptimePct).toBe(98.33);
+
+        // 0m interruption -> green ("operational") at 100%
+        const h0 = classifyD1Bucket(60, 60, 0, 0, false);
+        expect(h0.status).toBe("operational");
+        expect(h0.uptimePct).toBe(100);
+    });
+
+    test("prunes expired minute and hourly rows on hour/day boundaries", async () => {
+        const dayBoundaryMs = Date.UTC(2026, 11, 23, 0, 0, 0);
+        const dayBoundarySec = Math.floor(dayBoundaryMs / 1000);
+
+        // Seed stale minute (100h old) and stale hourly row (100d old)
+        await db
+            .prepare(
+                `INSERT INTO uptime_minutes (minute_unix, status, reason, boot_id, latency_ms, checked_at)
+                 VALUES (?, 'operational', NULL, 'old', 10, ?)`,
+            )
+            .bind(dayBoundarySec - 100 * 3600, dayBoundarySec - 100 * 3600)
+            .run();
+        await db
+            .prepare(
+                `INSERT INTO uptime_hourly (hour_unix, total_minutes, operational_minutes, degraded_minutes, down_minutes, restart_count, first_minute_unix)
+                 VALUES (?, 60, 60, 0, 0, 0, ?)`,
+            )
+            .bind(dayBoundarySec - 100 * 86400, dayBoundarySec - 100 * 86400)
+            .run();
+
+        await runUptimeCronCheck(env, {
+            scheduledTimeMs: dayBoundaryMs,
+            nowFn: () => dayBoundaryMs + 100,
+            fetchImpl: async () => healthResponse("boot-fresh"),
+            sleepImpl: noSleep,
+        });
+
+        const minCount = await db
+            .prepare(`SELECT COUNT(*) AS c FROM uptime_minutes`)
+            .first<{ c: number }>();
+        const hourCount = await db
+            .prepare(`SELECT COUNT(*) AS c FROM uptime_hourly`)
+            .first<{ c: number }>();
+        expect(minCount?.c).toBe(1);
+        expect(hourCount?.c).toBe(1);
+    });
+});

@@ -104,7 +104,6 @@ type Bot struct {
 	openjtalk     *speech.OpenJTalkProvider
 	residency     *speech.ResidencyController
 	telemetry     *speech.TelemetryCollector
-	uptime        *uptimeTracker
 	router        *speech.Router
 	dictCache     *speech.DictCache
 	settingsCache *ttsSettingsCache
@@ -120,8 +119,6 @@ type Bot struct {
 	appSynced         bool
 	telCancel         context.CancelFunc
 	telDone           chan struct{}
-	uptimeCancel      context.CancelFunc
-	uptimeDone        chan struct{}
 	feedbackCooldowns map[snowflake.ID]time.Time
 	healthy           atomic.Bool
 	prewarmCoord      *prewarmCoordinator
@@ -284,7 +281,6 @@ func NewBot(cfg Config, st *store.Store, az *authz.Authorizer, logger *slog.Logg
 		openjtalk:         ojt,
 		residency:         residency,
 		telemetry:         telemetry,
-		uptime:            newUptimeTracker(),
 		router:            router,
 		dictCache:         dictCache,
 		settingsCache:     newTTSSettingsCache(),
@@ -562,21 +558,6 @@ func (b *Bot) Start(ctx context.Context) error {
 	b.healthy.Store(true)
 	defer b.healthy.Store(false)
 
-	upCtx, upCancel := context.WithCancel(ctx)
-	upDone := make(chan struct{})
-	b.mu.Lock()
-	b.uptimeCancel = upCancel
-	b.uptimeDone = upDone
-	b.mu.Unlock()
-	go func() {
-		defer close(upDone)
-		b.runUptimeLoop(upCtx)
-	}()
-	defer func() {
-		upCancel()
-		<-upDone
-	}()
-
 	<-ctx.Done()
 	return nil
 }
@@ -611,26 +592,7 @@ func (b *Bot) Shutdown(ctx context.Context) error {
 	telDone := b.telDone
 	b.telCancel = nil
 	b.telDone = nil
-	upCancel := b.uptimeCancel
-	upDone := b.uptimeDone
-	b.uptimeCancel = nil
-	b.uptimeDone = nil
 	b.mu.Unlock()
-	if upCancel != nil {
-		upCancel()
-	}
-	if upDone != nil {
-		select {
-		case <-upDone:
-		case <-ctx.Done():
-		}
-	}
-	if b.uptime != nil {
-		now := b.nowFn().UTC()
-		if pending := b.uptime.TakePending(now); pending != nil {
-			b.flushUptimeRow(ctx, pending, now)
-		}
-	}
 	if telCancel != nil {
 		telCancel()
 	}

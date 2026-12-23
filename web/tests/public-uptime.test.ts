@@ -1,184 +1,223 @@
+import { Database } from "bun:sqlite";
 import { beforeEach, describe, expect, test } from "bun:test";
 import type { EnvRecord } from "../server/utils/env";
 import {
+    MONITOR_STATE_MAX_AGE_SECONDS,
     PUBLIC_UPTIME_FRESH_TTL_MS,
     PUBLIC_UPTIME_OUTAGE_TTL_MS,
     fetchPublicUptime,
     resetPublicUptimeCacheForTest,
 } from "../server/utils/public-uptime";
+import {
+    type D1DatabaseLike,
+    type D1PreparedStatementLike,
+    runUptimeCronCheck,
+} from "../server/utils/uptime-monitor";
 import { type FetchLike, resetVoicettCacheForTest } from "../server/utils/voicett-client";
 
-const sampleUptime = (window: "72h" | "30d" | "90d" = "72h") => ({
-    timestamp: "2026-12-23T08:00:00Z",
-    window,
-    overall_pct: 99.95,
-    has_data: true,
-    tracked_since: "2026-12-20T00:00:00Z",
-    total_downtime_minutes: 2,
-    buckets: [
-        {
-            start_unix: 1798009200,
-            end_unix: 1798012800,
-            label: "2026-12-23T07:00:00Z",
-            status: "operational" as const,
-            uptime_pct: 100,
-            online_minutes: 60,
-            expected_minutes: 60,
-            downtime_minutes: 0,
-        },
-    ],
-    // Extra unexpected field that should never leak publicly
-    internal_debug: "secret-should-be-stripped",
-});
+const SCHEMA_SQL = `
+CREATE TABLE uptime_minutes (
+    minute_unix INTEGER PRIMARY KEY,
+    status TEXT NOT NULL,
+    reason TEXT,
+    boot_id TEXT,
+    latency_ms INTEGER,
+    checked_at INTEGER NOT NULL
+);
+CREATE TABLE uptime_hourly (
+    hour_unix INTEGER PRIMARY KEY,
+    total_minutes INTEGER NOT NULL,
+    operational_minutes INTEGER NOT NULL,
+    degraded_minutes INTEGER NOT NULL,
+    down_minutes INTEGER NOT NULL,
+    restart_count INTEGER DEFAULT 0 NOT NULL,
+    first_minute_unix INTEGER NOT NULL
+);
+CREATE TABLE uptime_monitor_state (
+    id INTEGER PRIMARY KEY,
+    last_minute_unix INTEGER NOT NULL,
+    last_status TEXT NOT NULL,
+    last_reason TEXT,
+    last_boot_id TEXT,
+    last_checked_at INTEGER NOT NULL,
+    last_latency_ms INTEGER
+);
+`;
 
-describe("Public uptime caching and outage resilience", () => {
-    const env: EnvRecord = {
-        VOICETT_API_BASE_URL: "https://api.voicett.liria.me",
-        VOICETT_OIDC: {
-            getToken: async () => "mock-oidc-jwt",
+type SqlParam = string | number | bigint | boolean | Uint8Array | null;
+
+function createSqliteD1(sqlite: Database): D1DatabaseLike {
+    const makeStmt = (query: string, bound: SqlParam[]): D1PreparedStatementLike => ({
+        bind(...values: unknown[]) {
+            return makeStmt(
+                query,
+                values.map((v) =>
+                    v === null ||
+                    typeof v === "string" ||
+                    typeof v === "number" ||
+                    typeof v === "bigint" ||
+                    typeof v === "boolean" ||
+                    v instanceof Uint8Array
+                        ? v
+                        : null,
+                ),
+            );
         },
-    };
+        async first<T = Record<string, unknown>>() {
+            const row = sqlite.query(query).get(...bound) as T | null | undefined;
+            return row ?? null;
+        },
+        async all<T = Record<string, unknown>>() {
+            const results = sqlite.query(query).all(...bound) as T[];
+            return { results };
+        },
+        async run() {
+            const res = sqlite.query(query).run(...bound);
+            return { success: true, meta: { changes: Number(res.changes ?? 0) } };
+        },
+    });
+
+    return { prepare: (query: string) => makeStmt(query, []) };
+}
+
+describe("Public uptime backed by D1 monitor", () => {
+    let sqlite: Database;
+    let db: D1DatabaseLike;
+    let env: EnvRecord;
+    const noSleep = async () => {};
 
     beforeEach(() => {
         resetPublicUptimeCacheForTest();
         resetVoicettCacheForTest();
+        sqlite = new Database(":memory:");
+        sqlite.exec(SCHEMA_SQL);
+        db = createSqliteD1(sqlite);
+        env = {
+            DB: db,
+            VOICETT_API_BASE_URL: "https://api.voicett.liria.me",
+        };
     });
 
-    test("caches operational responses for 60s and strips unexpected internal fields", async () => {
-        let calls = 0;
-        const mockFetch: FetchLike = async (input) => {
-            calls++;
-            const url = new URL(String(input));
-            if (url.pathname === "/health") {
-                return new Response(
-                    JSON.stringify({ status: "ok", modules: { http: true, voicett: true } }),
+    test("reads finalized D1 history with zero Railway HTTP requests while monitor state is fresh", async () => {
+        const baseMs = Date.UTC(2026, 11, 23, 10, 0, 0);
+        await runUptimeCronCheck(env, {
+            scheduledTimeMs: baseMs,
+            nowFn: () => baseMs + 200,
+            fetchImpl: async () =>
+                new Response(
+                    JSON.stringify({
+                        status: "ok",
+                        boot_id: "boot-1",
+                        modules: { http: true, voicett: true },
+                    }),
                     { status: 200 },
-                );
-            }
-            if (url.pathname === "/v1/admin/uptime") {
-                return new Response(JSON.stringify(sampleUptime("72h")), { status: 200 });
-            }
-            return new Response("not found", { status: 404 });
+                ),
+            sleepImpl: noSleep,
+        });
+
+        let railwayCalls = 0;
+        const guardFetch: FetchLike = async () => {
+            railwayCalls++;
+            throw new Error("should not call Railway when D1 monitor state is fresh");
         };
 
-        const r1 = await fetchPublicUptime(env, "72h", { nowMs: 1_000_000, fetchImpl: mockFetch });
+        const r1 = await fetchPublicUptime(env, "72h", {
+            nowMs: baseMs + 10_000,
+            fetchImpl: guardFetch,
+        });
         expect(r1.status).toBe("operational");
         expect(r1.stale).toBe(false);
-        expect(r1.uptime?.overall_pct).toBe(99.95);
-        expect("internal_debug" in (r1.uptime as unknown as Record<string, unknown>)).toBe(false);
-        expect(calls).toBe(2);
+        expect(r1.uptime?.has_data).toBe(true);
+        expect(r1.uptime?.overall_pct).toBe(100);
+        expect(railwayCalls).toBe(0);
 
-        // Cache hit within 60s TTL makes 0 upstream requests
+        // Cache hit within 60s TTL returns identical snapshot
         const r2 = await fetchPublicUptime(env, "72h", {
-            nowMs: 1_000_000 + PUBLIC_UPTIME_FRESH_TTL_MS - 1_000,
-            fetchImpl: mockFetch,
+            nowMs: baseMs + 10_000 + PUBLIC_UPTIME_FRESH_TTL_MS - 1_000,
+            fetchImpl: guardFetch,
         });
         expect(r2.checked_at).toBe(r1.checked_at);
-        expect(calls).toBe(2);
-
-        // After 60s TTL, refreshes upstream
-        const r3 = await fetchPublicUptime(env, "72h", {
-            nowMs: 1_000_000 + PUBLIC_UPTIME_FRESH_TTL_MS + 1_000,
-            fetchImpl: mockFetch,
-        });
-        expect(r3.checked_at).not.toBe(r1.checked_at);
-        expect(calls).toBe(4);
+        expect(railwayCalls).toBe(0);
     });
 
-    test("coalesces concurrent requests for the same window into a single upstream fetch", async () => {
-        let healthCalls = 0;
-        let uptimeCalls = 0;
-        const mockFetch: FetchLike = async (input) => {
-            const url = new URL(String(input));
-            if (url.pathname === "/health") {
-                healthCalls++;
-                return new Response(JSON.stringify({ status: "ok", modules: { voicett: true } }), {
-                    status: 200,
-                });
-            }
-            uptimeCalls++;
-            return new Response(JSON.stringify(sampleUptime("30d")), { status: 200 });
-        };
-
-        const results = await Promise.all([
-            fetchPublicUptime(env, "30d", { nowMs: 2_000_000, fetchImpl: mockFetch }),
-            fetchPublicUptime(env, "30d", { nowMs: 2_000_000, fetchImpl: mockFetch }),
-            fetchPublicUptime(env, "30d", { nowMs: 2_000_000, fetchImpl: mockFetch }),
-        ]);
-
-        expect(results).toHaveLength(3);
-        expect(results.every((r) => r.status === "operational")).toBe(true);
-        expect(healthCalls).toBe(1);
-        expect(uptimeCalls).toBe(1);
-    });
-
-    test("reports degraded when Discord module is disconnected", async () => {
-        const mockFetch: FetchLike = async (input) => {
-            const url = new URL(String(input));
-            if (url.pathname === "/health") {
-                return new Response(
-                    JSON.stringify({ status: "ok", modules: { http: true, voicett: false } }),
-                    { status: 200 },
-                );
-            }
-            return new Response(JSON.stringify(sampleUptime("72h")), { status: 200 });
-        };
-
-        const res = await fetchPublicUptime(env, "72h", { nowMs: 3_000_000, fetchImpl: mockFetch });
-        expect(res.status).toBe("degraded");
-        expect(res.stale).toBe(false);
-    });
-
-    test("serves last known uptime history with outage status when backend is unreachable", async () => {
-        let down = false;
-        let calls = 0;
-        const mockFetch: FetchLike = async (input) => {
-            calls++;
-            if (down) {
+    test("reports live outage directly from D1 without stale warning and caches for 15s", async () => {
+        const baseMs = Date.UTC(2026, 11, 23, 10, 0, 0);
+        await runUptimeCronCheck(env, {
+            scheduledTimeMs: baseMs,
+            nowFn: () => baseMs + 200,
+            fetchImpl: async () => {
                 throw new Error("connection refused");
-            }
-            const url = new URL(String(input));
-            if (url.pathname === "/health") {
-                return new Response(JSON.stringify({ status: "ok", modules: { voicett: true } }), {
-                    status: 200,
-                });
-            }
-            return new Response(JSON.stringify(sampleUptime("72h")), { status: 200 });
+            },
+            sleepImpl: noSleep,
+        });
+
+        let railwayCalls = 0;
+        const guardFetch: FetchLike = async () => {
+            railwayCalls++;
+            throw new Error("should not call Railway directly");
         };
 
-        // Prime last-known-good cache
-        const okRes = await fetchPublicUptime(env, "72h", {
-            nowMs: 4_000_000,
-            fetchImpl: mockFetch,
+        const r1 = await fetchPublicUptime(env, "72h", {
+            nowMs: baseMs + 15_000,
+            fetchImpl: guardFetch,
         });
-        expect(okRes.status).toBe("operational");
+        expect(r1.status).toBe("outage");
+        expect(r1.stale).toBe(false);
+        expect(r1.uptime?.total_downtime_minutes).toBe(1);
+        expect(r1.uptime?.buckets[71]?.status).toBe("down");
+        expect(railwayCalls).toBe(0);
 
-        // Backend goes down after TTL expires
-        down = true;
-        const outageRes = await fetchPublicUptime(env, "72h", {
-            nowMs: 4_000_000 + PUBLIC_UPTIME_FRESH_TTL_MS + 1_000,
-            fetchImpl: mockFetch,
+        // Outage response stays cached for 15s
+        const r2 = await fetchPublicUptime(env, "72h", {
+            nowMs: baseMs + 15_000 + PUBLIC_UPTIME_OUTAGE_TTL_MS - 1_000,
+            fetchImpl: guardFetch,
         });
-        expect(outageRes.status).toBe("outage");
-        expect(outageRes.stale).toBe(true);
-        expect(outageRes.uptime?.overall_pct).toBe(99.95);
-        expect(outageRes.uptime?.buckets.length).toBe(1);
+        expect(r2.checked_at).toBe(r1.checked_at);
+    });
 
-        // Outage response stays cached for 15s to protect recovering backend
-        const callsAfterOutage = calls;
-        await fetchPublicUptime(env, "72h", {
-            nowMs: 4_000_000 + PUBLIC_UPTIME_FRESH_TTL_MS + 5_000,
-            fetchImpl: mockFetch,
-        });
-        expect(calls).toBe(callsAfterOutage);
+    test("falls back to live /health probe only when D1 state is empty or stale (>5m)", async () => {
+        const baseMs = Date.UTC(2026, 11, 23, 10, 0, 0);
+        let healthCalls = 0;
+        const mockFetch: FetchLike = async () => {
+            healthCalls++;
+            return new Response(
+                JSON.stringify({ status: "ok", modules: { http: true, voicett: false } }),
+                { status: 200 },
+            );
+        };
 
-        // Recovers cleanly once outage cache TTL (15s) passes
-        down = false;
-        const recovered = await fetchPublicUptime(env, "72h", {
-            nowMs: 4_000_000 + PUBLIC_UPTIME_FRESH_TTL_MS + PUBLIC_UPTIME_OUTAGE_TTL_MS + 2_000,
+        // Empty DB -> probes /health once (coalesced across concurrent callers)
+        const results = await Promise.all([
+            fetchPublicUptime(env, "30d", { nowMs: baseMs, fetchImpl: mockFetch }),
+            fetchPublicUptime(env, "30d", { nowMs: baseMs, fetchImpl: mockFetch }),
+        ]);
+        expect(healthCalls).toBe(1);
+        expect(results.every((r) => r.status === "degraded" && r.stale === false)).toBe(true);
+
+        // Seed an old monitor row (>5m old) -> triggers fallback and marks stale: true
+        resetPublicUptimeCacheForTest();
+        await runUptimeCronCheck(env, {
+            scheduledTimeMs: baseMs,
+            nowFn: () => baseMs,
+            fetchImpl: async () =>
+                new Response(
+                    JSON.stringify({
+                        status: "ok",
+                        boot_id: "boot-old",
+                        modules: { http: true, voicett: true },
+                    }),
+                    { status: 200 },
+                ),
+            sleepImpl: noSleep,
+        });
+
+        const staleMs = baseMs + (MONITOR_STATE_MAX_AGE_SECONDS + 30) * 1000;
+        const staleRes = await fetchPublicUptime(env, "72h", {
+            nowMs: staleMs,
             fetchImpl: mockFetch,
         });
-        expect(recovered.status).toBe("operational");
-        expect(recovered.stale).toBe(false);
+        expect(healthCalls).toBe(2);
+        expect(staleRes.status).toBe("degraded");
+        expect(staleRes.stale).toBe(true);
     });
 });

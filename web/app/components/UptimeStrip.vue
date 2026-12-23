@@ -128,6 +128,42 @@ function bucketHeading(bucket: AdminUptimeBucket): string {
     }
     return formatCalendarDayUtc(bucket.label);
 }
+
+function bucketIncidentDetail(bucket: AdminUptimeBucket): { text: string; toneClass: string } | null {
+    if (bucket.downtime_minutes <= 0) {
+        return null;
+    }
+    const downMins = bucket.down_minutes ?? 0;
+    const degMins = bucket.degraded_minutes ?? 0;
+    const restarts = bucket.restart_count ?? 0;
+
+    if (downMins > 0 && degMins > 0) {
+        return {
+            text: `${formatDurationMinutes(downMins)} down · ${formatDurationMinutes(degMins)} degraded`,
+            toneClass: "text-rose-600 dark:text-rose-400",
+        };
+    }
+    if (degMins > 0 && downMins === 0) {
+        const suffix =
+            restarts > 0
+                ? restarts === 1
+                    ? " (restart)"
+                    : ` (${restarts} restarts)`
+                : "";
+        return {
+            text: `${formatDurationMinutes(degMins)} degraded${suffix}`,
+            toneClass: "text-amber-600 dark:text-amber-400",
+        };
+    }
+    return {
+        text: `${formatDurationMinutes(bucket.downtime_minutes)} downtime`,
+        toneClass: "text-rose-600 dark:text-rose-400",
+    };
+}
+
+const hoveredIncident = computed(() =>
+    hoveredBucket.value ? bucketIncidentDetail(hoveredBucket.value) : null,
+);
 </script>
 
 <template>
@@ -221,10 +257,11 @@ function bucketHeading(bucket: AdminUptimeBucket): string {
                     </span>
                 </div>
                 <p
-                    v-if="hoveredBucket.downtime_minutes > 0"
-                    class="mt-0.5 tabular-nums text-rose-600 dark:text-rose-400"
+                    v-if="hoveredIncident"
+                    class="mt-0.5 tabular-nums"
+                    :class="hoveredIncident.toneClass"
                 >
-                    {{ formatDurationMinutes(hoveredBucket.downtime_minutes) }} downtime
+                    {{ hoveredIncident.text }}
                 </p>
             </div>
         </div>
