@@ -223,7 +223,7 @@ const chartDefinition = computed(() => {
         marks,
         scales: {
             x: {
-                scale: () => scaleLinear().domain([0, xMax]),
+                scale: scaleLinear().domain([0, xMax]),
                 axis: {
                     line: { stroke: "var(--ui-border)", strokeWidth: 1 },
                     ticks: {
@@ -239,7 +239,7 @@ const chartDefinition = computed(() => {
                 },
             },
             y: {
-                scale: () => scaleLinear().domain([0, yMax]),
+                scale: scaleLinear().domain([0, yMax]),
                 grid: {
                     stroke: "var(--ui-border)",
                     strokeOpacity: 0.55,
@@ -271,7 +271,7 @@ const chartDefinition = computed(() => {
             palette: seriesColors,
             focusRing: false,
         },
-        margin: { top: 10, right: 12, bottom: 24 },
+        margin: { top: 10, right: 20, bottom: 24 },
         svgAnimation: false,
         focus: "group-x",
         maxFocusDistance: Number.POSITIVE_INFINITY,
