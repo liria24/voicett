@@ -2,9 +2,12 @@ package server
 
 import (
 	"context"
+	"crypto/rand"
 	"crypto/subtle"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"log/slog"
 	"net"
@@ -36,6 +39,7 @@ type TokenVerifier interface {
 // Config configures the lightweight voicett HTTP server.
 type Config struct {
 	Addr                 string
+	BootID               string
 	TelemetryBearerToken string
 	OIDCVerifier         TokenVerifier
 	AllowStaticBearer    bool
@@ -45,13 +49,13 @@ type Config struct {
 // and strictly OIDC-only GET /v1/admin/* observability endpoints.
 type Server struct {
 	cfg                   Config
+	bootID                string
 	healthFn              HealthProvider
 	telemetryFn           atomic.Pointer[func(context.Context) (any, error)]
 	adminOwnersFn         atomic.Pointer[func(context.Context) (any, error)]
 	adminOverviewFn       atomic.Pointer[func(context.Context) (any, error)]
 	adminTimeSeriesFn     atomic.Pointer[func(context.Context, string) (any, error)]
 	adminGuildsFn         atomic.Pointer[func(context.Context, string, int) (any, error)]
-	adminUptimeFn         atomic.Pointer[func(context.Context, string) (any, error)]
 	adminActivityFn       atomic.Pointer[func(context.Context, int) (any, error)]
 	adminFeedbackListFn   atomic.Pointer[func(context.Context, string, int) (any, error)]
 	adminFeedbackUpdateFn atomic.Pointer[func(context.Context, int64, string) (any, error)]
@@ -106,15 +110,6 @@ func (s *Server) SetAdminGuildsProvider(fn func(context.Context, string, int) (a
 	s.adminGuildsFn.Store(&fn)
 }
 
-// SetAdminUptimeProvider registers the handler backing GET /v1/admin/uptime.
-func (s *Server) SetAdminUptimeProvider(fn func(context.Context, string) (any, error)) {
-	if fn == nil {
-		s.adminUptimeFn.Store(nil)
-		return
-	}
-	s.adminUptimeFn.Store(&fn)
-}
-
 // SetAdminActivityProvider registers the handler backing GET /v1/admin/activity.
 func (s *Server) SetAdminActivityProvider(fn func(context.Context, int) (any, error)) {
 	if fn == nil {
@@ -142,6 +137,14 @@ func (s *Server) SetAdminFeedbackUpdateProvider(fn func(context.Context, int64, 
 	s.adminFeedbackUpdateFn.Store(&fn)
 }
 
+func generateBootID() string {
+	var raw [16]byte
+	if _, err := rand.Read(raw[:]); err == nil {
+		return hex.EncodeToString(raw[:])
+	}
+	return fmt.Sprintf("boot-%x", time.Now().UTC().UnixNano())
+}
+
 // NewServer constructs the lightweight HTTP Server module.
 func NewServer(cfg Config, healthFn HealthProvider, logger *slog.Logger) *Server {
 	if logger == nil {
@@ -150,8 +153,13 @@ func NewServer(cfg Config, healthFn HealthProvider, logger *slog.Logger) *Server
 	if strings.TrimSpace(cfg.Addr) == "" {
 		cfg.Addr = ":8080"
 	}
+	bootID := strings.TrimSpace(cfg.BootID)
+	if bootID == "" {
+		bootID = generateBootID()
+	}
 	s := &Server{
 		cfg:      cfg,
+		bootID:   bootID,
 		healthFn: healthFn,
 		logger:   logger.With(slog.String("module", "http")),
 	}
@@ -184,7 +192,6 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /v1/admin/overview", s.handleAdminOverview)
 	mux.HandleFunc("GET /v1/admin/timeseries", s.handleAdminTimeSeries)
 	mux.HandleFunc("GET /v1/admin/guilds", s.handleAdminGuilds)
-	mux.HandleFunc("GET /v1/admin/uptime", s.handleAdminUptime)
 	mux.HandleFunc("GET /v1/admin/activity", s.handleAdminActivity)
 	mux.HandleFunc("GET /v1/admin/feedback", s.handleAdminFeedbackList)
 	mux.HandleFunc("PATCH /v1/admin/feedback/{id}", s.handleAdminFeedbackUpdate)
@@ -228,6 +235,7 @@ func (s *Server) Shutdown(ctx context.Context) error {
 }
 
 // handleHealth never contacts voicevox-go so idle teardown remains unaffected.
+// It returns an opaque process boot_id so external monitors can detect mid-interval restarts.
 func (s *Server) handleHealth(w http.ResponseWriter, _ *http.Request) {
 	var modules map[string]bool
 	if s.healthFn != nil {
@@ -235,6 +243,7 @@ func (s *Server) handleHealth(w http.ResponseWriter, _ *http.Request) {
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
 		"status":  "ok",
+		"boot_id": s.bootID,
 		"modules": modules,
 	})
 }
@@ -337,25 +346,6 @@ func (s *Server) handleAdminGuilds(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, res)
 }
 
-func (s *Server) handleAdminUptime(w http.ResponseWriter, r *http.Request) {
-	if !s.authenticateAdminOIDC(w, r) {
-		return
-	}
-	fnPtr := s.adminUptimeFn.Load()
-	if fnPtr == nil || *fnPtr == nil {
-		writeJSONError(w, http.StatusServiceUnavailable, "admin_unavailable", "admin uptime provider is not configured")
-		return
-	}
-	windowParam := normalizeUptimeWindowParam(r.URL.Query().Get("window"))
-	res, err := (*fnPtr)(r.Context(), windowParam)
-	if err != nil {
-		s.logger.Error("admin uptime snapshot failed", slog.Any("err", err))
-		writeJSONError(w, http.StatusInternalServerError, "admin_error", "failed to read uptime snapshot")
-		return
-	}
-	writeJSON(w, http.StatusOK, res)
-}
-
 func (s *Server) handleAdminActivity(w http.ResponseWriter, r *http.Request) {
 	if !s.authenticateAdminOIDC(w, r) {
 		return
@@ -378,15 +368,6 @@ func (s *Server) handleAdminActivity(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, res)
-}
-
-func normalizeUptimeWindowParam(raw string) string {
-	switch strings.ToLower(strings.TrimSpace(raw)) {
-	case "30d", "90d":
-		return strings.ToLower(strings.TrimSpace(raw))
-	default:
-		return "72h"
-	}
 }
 
 func (s *Server) handleAdminFeedbackList(w http.ResponseWriter, r *http.Request) {

@@ -5,11 +5,17 @@ import type {
     UptimeWindow,
 } from "../../shared/types/voicett";
 import { type EnvRecord, readEnvString } from "./env";
-import { type FetchLike, fetchVoicettHealth, fetchVoicettUptime } from "./voicett-client";
+import {
+    monitorStatusToPublicStatus,
+    queryD1MonitorState,
+    queryD1UptimeSnapshot,
+    readD1Database,
+} from "./uptime-monitor";
+import { type FetchLike, fetchVoicettHealth } from "./voicett-client";
 
 export const PUBLIC_UPTIME_FRESH_TTL_MS = 60_000;
 export const PUBLIC_UPTIME_OUTAGE_TTL_MS = 15_000;
-const PUBLIC_UPTIME_FALLBACK_TTL_SECONDS = 86_400;
+export const MONITOR_STATE_MAX_AGE_SECONDS = 5 * 60;
 
 interface MemoryCacheEntry<T> {
     value: T;
@@ -17,7 +23,6 @@ interface MemoryCacheEntry<T> {
 }
 
 const responseMemoryCache = new Map<string, MemoryCacheEntry<PublicUptimeResponse>>();
-const fallbackUptimeCache = new Map<string, AdminUptimeResponse>();
 const inFlightPublicUptime = new Map<string, Promise<PublicUptimeResponse>>();
 
 interface WorkerCacheStorage {
@@ -34,9 +39,9 @@ function getEdgeCache(): Cache | null {
 
 const DEFAULT_CACHE_ORIGIN = "https://voicett.liria.me";
 
-function edgeCacheRequest(kind: "fresh" | "fallback", key: string, origin: string): Request {
+function edgeCacheRequest(key: string, origin: string): Request {
     return new Request(
-        `${origin}/__internal-cache/public-uptime-v1/${kind}/${encodeURIComponent(key)}`,
+        `${origin}/__internal-cache/public-uptime-v2/fresh/${encodeURIComponent(key)}`,
     );
 }
 
@@ -57,6 +62,11 @@ function sanitizeUptime(raw: AdminUptimeResponse): AdminUptimeResponse {
             online_minutes: b.online_minutes,
             expected_minutes: b.expected_minutes,
             downtime_minutes: b.downtime_minutes,
+            ...(typeof b.degraded_minutes === "number"
+                ? { degraded_minutes: b.degraded_minutes }
+                : {}),
+            ...(typeof b.down_minutes === "number" ? { down_minutes: b.down_minutes } : {}),
+            ...(typeof b.restart_count === "number" ? { restart_count: b.restart_count } : {}),
         })),
     };
 }
@@ -77,9 +87,7 @@ async function readFreshCache(
     }
     if (edgeCache) {
         try {
-            const cachedRes = await edgeCache.match(
-                edgeCacheRequest("fresh", cacheKey, cacheOrigin),
-            );
+            const cachedRes = await edgeCache.match(edgeCacheRequest(cacheKey, cacheOrigin));
             if (cachedRes) {
                 const parsed = (await cachedRes.json()) as PublicUptimeResponse;
                 const checkedMs = Date.parse(parsed.checked_at);
@@ -88,40 +96,11 @@ async function readFreshCache(
                     : nowMs + PUBLIC_UPTIME_FRESH_TTL_MS;
                 if (expiresAt > nowMs) {
                     responseMemoryCache.set(cacheKey, { value: parsed, expiresAt });
-                    if (parsed.uptime) {
-                        fallbackUptimeCache.set(cacheKey, parsed.uptime);
-                    }
                     return parsed;
                 }
             }
         } catch {
-            // Fall through to live fetch on edge cache errors.
-        }
-    }
-    return null;
-}
-
-async function readFallbackUptime(
-    edgeCache: Cache | null,
-    cacheKey: string,
-    cacheOrigin: string,
-): Promise<AdminUptimeResponse | null> {
-    const mem = fallbackUptimeCache.get(cacheKey);
-    if (mem) {
-        return mem;
-    }
-    if (edgeCache) {
-        try {
-            const cachedRes = await edgeCache.match(
-                edgeCacheRequest("fallback", cacheKey, cacheOrigin),
-            );
-            if (cachedRes) {
-                const parsed = (await cachedRes.json()) as AdminUptimeResponse;
-                fallbackUptimeCache.set(cacheKey, parsed);
-                return parsed;
-            }
-        } catch {
-            // Ignore edge cache fallback read failure.
+            // Fall through to D1 read on edge cache errors.
         }
     }
     return null;
@@ -129,10 +108,9 @@ async function readFallbackUptime(
 
 function writeEdgeCache(
     edgeCache: Cache | null,
-    kind: "fresh" | "fallback",
     cacheKey: string,
     cacheOrigin: string,
-    payload: unknown,
+    payload: PublicUptimeResponse,
     maxAgeSeconds: number,
     waitUntilFn?: (promise: Promise<unknown>) => void,
 ): void {
@@ -141,7 +119,7 @@ function writeEdgeCache(
     }
     const work = edgeCache
         .put(
-            edgeCacheRequest(kind, cacheKey, cacheOrigin),
+            edgeCacheRequest(cacheKey, cacheOrigin),
             new Response(JSON.stringify(payload), {
                 headers: {
                     "Content-Type": "application/json",
@@ -159,7 +137,6 @@ function writeEdgeCache(
 
 export function resetPublicUptimeCacheForTest(): void {
     responseMemoryCache.clear();
-    fallbackUptimeCache.clear();
     inFlightPublicUptime.clear();
 }
 
@@ -170,12 +147,27 @@ export interface FetchPublicUptimeOptions {
     cacheOrigin?: string;
 }
 
+async function probeLiveStatusFallback(
+    env: EnvRecord,
+    fetchImpl?: FetchLike,
+): Promise<PublicServiceStatus> {
+    try {
+        const { health } = await fetchVoicettHealth(env, fetchImpl);
+        const httpOk = health.status.toLowerCase() === "ok";
+        const discordConnected = health.modules?.voicett !== false;
+        return httpOk && discordConnected ? "operational" : "degraded";
+    } catch {
+        return "outage";
+    }
+}
+
 /**
- * Fetches a sanitized public uptime snapshot backed by:
- * 1. Per-isolate memory cache (60s healthy / 15s outage)
+ * Fetches a sanitized public uptime snapshot backed directly by D1 finalized Cron records:
+ * 1. Per-isolate memory cache (60s operational/degraded, 15s outage)
  * 2. Cloudflare Edge Cache (`caches.default`) per PoP
- * 3. In-flight request coalescing so traffic spikes emit at most 1 upstream Railway RPC/min/PoP
- * 4. 24h last-known-good uptime fallback so `/uptime` stays informative even during a bot outage
+ * 3. In-flight request coalescing
+ * 4. Zero Railway HTTP traffic while D1 Cron monitor state is fresh (<= 5 min),
+ *    with automatic live `/health` fallback only during initial bootstrap or monitor stalls.
  */
 export async function fetchPublicUptime(
     env: EnvRecord,
@@ -183,6 +175,7 @@ export async function fetchPublicUptime(
     options?: FetchPublicUptimeOptions,
 ): Promise<PublicUptimeResponse> {
     const nowMs = options?.nowMs ?? Date.now();
+    const nowSec = Math.floor(nowMs / 1000);
     const baseUrl = readEnvString(env, "VOICETT_API_BASE_URL") ?? "";
     const cacheKey = `${baseUrl}|${window}`;
     const cacheOrigin = options?.cacheOrigin ?? DEFAULT_CACHE_ORIGIN;
@@ -200,49 +193,32 @@ export async function fetchPublicUptime(
 
     const work = (async (): Promise<PublicUptimeResponse> => {
         const checkedAt = new Date(nowMs).toISOString();
-        const [healthResult, uptimeResult] = await Promise.allSettled([
-            fetchVoicettHealth(env, options?.fetchImpl),
-            fetchVoicettUptime(env, window, {
-                fetchImpl: options?.fetchImpl,
-                refresh: true,
-            }),
-        ]);
+        const db = readD1Database(env);
 
-        const health = healthResult.status === "fulfilled" ? healthResult.value.health : null;
-        const liveUptime =
-            uptimeResult.status === "fulfilled" ? sanitizeUptime(uptimeResult.value) : null;
-
-        let status: PublicServiceStatus;
-        if (!health && !liveUptime) {
-            status = "outage";
-        } else if (health) {
-            const httpOk = health.status.toLowerCase() === "ok";
-            const discordConnected = health.modules?.voicett !== false;
-            status = httpOk && discordConnected ? "operational" : "degraded";
-        } else {
-            // /v1/admin/uptime succeeded even if /health timed out briefly.
-            status = "degraded";
-        }
-
-        let uptimePayload = liveUptime;
+        let uptimePayload: AdminUptimeResponse | null = null;
+        let status: PublicServiceStatus = "unknown";
         let stale = false;
-        if (uptimePayload) {
-            fallbackUptimeCache.set(cacheKey, uptimePayload);
-            writeEdgeCache(
-                edgeCache,
-                "fallback",
-                cacheKey,
-                cacheOrigin,
-                uptimePayload,
-                PUBLIC_UPTIME_FALLBACK_TTL_SECONDS,
-                options?.waitUntil,
-            );
-        } else {
-            const fallback = await readFallbackUptime(edgeCache, cacheKey, cacheOrigin);
-            if (fallback) {
-                uptimePayload = fallback;
-                stale = true;
+
+        if (db) {
+            const [snapshot, monitorState] = await Promise.all([
+                queryD1UptimeSnapshot(db, window, nowMs),
+                queryD1MonitorState(db),
+            ]);
+            uptimePayload = sanitizeUptime(snapshot);
+
+            const stateFresh =
+                monitorState !== null &&
+                nowSec - monitorState.last_checked_at <= MONITOR_STATE_MAX_AGE_SECONDS;
+
+            if (stateFresh && monitorState) {
+                status = monitorStatusToPublicStatus(monitorState.last_status);
+                stale = false;
+            } else {
+                status = await probeLiveStatusFallback(env, options?.fetchImpl);
+                stale = monitorState !== null;
             }
+        } else {
+            status = await probeLiveStatusFallback(env, options?.fetchImpl);
         }
 
         const response: PublicUptimeResponse = {
@@ -260,7 +236,6 @@ export async function fetchPublicUptime(
         });
         writeEdgeCache(
             edgeCache,
-            "fresh",
             cacheKey,
             cacheOrigin,
             response,

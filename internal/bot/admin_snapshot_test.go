@@ -88,44 +88,6 @@ func TestAdminSnapshotsAndOwnerSync(t *testing.T) {
 		t.Fatalf("unexpected last active day: %q", guilds.Guilds[0].LastActiveDay)
 	}
 
-	// Uptime snapshot: seed 2 hours (1 full operational, 1 with 30m downtime) and verify status classification.
-	now := time.Date(2026, 12, 23, 12, 30, 0, 0, time.UTC)
-	b.nowFn = func() time.Time { return now }
-	hStart := time.Date(2026, 12, 23, 10, 0, 0, 0, time.UTC)
-	if err := st.UpsertUptimeHourly(ctx, store.UptimeHourlyRow{
-		HourStart:     hStart.Unix(),
-		OnlineSamples: 60,
-		FirstSampleAt: hStart.Unix(),
-	}); err != nil {
-		t.Fatalf("seed uptime h0: %v", err)
-	}
-	if err := st.UpsertUptimeHourly(ctx, store.UptimeHourlyRow{
-		HourStart:     hStart.Add(time.Hour).Unix(),
-		OnlineSamples: 30,
-		FirstSampleAt: hStart.Add(time.Hour).Unix(),
-	}); err != nil {
-		t.Fatalf("seed uptime h1: %v", err)
-	}
-	if err := st.UpsertUptimeHourly(ctx, store.UptimeHourlyRow{
-		HourStart:     hStart.Add(2 * time.Hour).Unix(),
-		OnlineSamples: 30,
-		FirstSampleAt: hStart.Add(2 * time.Hour).Unix(),
-	}); err != nil {
-		t.Fatalf("seed uptime h2: %v", err)
-	}
-
-	up, err := b.AdminUptimeSnapshot(ctx, "72h")
-	if err != nil {
-		t.Fatalf("AdminUptimeSnapshot: %v", err)
-	}
-	if !up.HasData || len(up.Buckets) != 72 || up.TotalDowntimeMinutes != 30 {
-		t.Fatalf("unexpected uptime snapshot: hasData=%v buckets=%d down=%d", up.HasData, len(up.Buckets), up.TotalDowntimeMinutes)
-	}
-	if up.Buckets[69].Status != "operational" || up.Buckets[70].Status != "down" || up.Buckets[71].Status != "operational" || up.Buckets[0].Status != "no_data" {
-		t.Fatalf("unexpected uptime statuses: [0]=%s [69]=%s [70]=%s [71]=%s",
-			up.Buckets[0].Status, up.Buckets[69].Status, up.Buckets[70].Status, up.Buckets[71].Status)
-	}
-
 	act, err := b.AdminDailyActivitySnapshot(ctx, 90)
 	if err != nil {
 		t.Fatalf("AdminDailyActivitySnapshot: %v", err)

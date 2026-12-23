@@ -49,13 +49,6 @@ type TelemetryStore interface {
 	PruneGuildUsageDaily(ctx context.Context, cutoffDayUTC string) (int64, error)
 }
 
-// UptimeStore abstracts voicett.db hourly uptime heartbeat persistence.
-type UptimeStore interface {
-	UpsertUptimeHourly(ctx context.Context, row UptimeHourlyRow) error
-	QueryUptimeHourly(ctx context.Context, since time.Time) ([]UptimeHourlyRow, int64, error)
-	PruneUptimeHourly(ctx context.Context, cutoff time.Time) (int64, error)
-}
-
 // FeedbackStore abstracts voicett.db user feedback persistence.
 type FeedbackStore interface {
 	InsertFeedback(ctx context.Context, entry FeedbackEntry) (FeedbackEntry, error)
@@ -68,6 +61,5 @@ var (
 	_ AudioCacheStore = (*Store)(nil)
 	_ ConfigStore     = (*Store)(nil)
 	_ TelemetryStore  = (*Store)(nil)
-	_ UptimeStore     = (*Store)(nil)
 	_ FeedbackStore   = (*Store)(nil)
 )

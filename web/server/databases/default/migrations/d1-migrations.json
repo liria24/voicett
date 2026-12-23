@@ -1,3 +1,4 @@
 {
-  "20261223075801_nasty_wolverine": "0000_nasty_wolverine.sql"
+  "20261223075801_nasty_wolverine": "0000_nasty_wolverine.sql",
+  "20261223113502_uptime_monitoring": "0001_uptime_monitoring.sql"
 }

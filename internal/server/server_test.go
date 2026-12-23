@@ -41,6 +41,7 @@ func TestHealthEndpoint(t *testing.T) {
 	}
 	var resp struct {
 		Status  string          `json:"status"`
+		BootID  string          `json:"boot_id"`
 		Modules map[string]bool `json:"modules"`
 	}
 	if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
@@ -48,6 +49,36 @@ func TestHealthEndpoint(t *testing.T) {
 	}
 	if resp.Status != "ok" || !resp.Modules["voicett"] || !resp.Modules["http"] {
 		t.Fatalf("unexpected health response: %+v", resp)
+	}
+	if strings.TrimSpace(resp.BootID) == "" {
+		t.Fatalf("expected non-empty boot_id in health response")
+	}
+
+	// Repeated requests to the same process return the exact same boot_id.
+	rec2 := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(rec2, httptest.NewRequest(http.MethodGet, "/health", nil))
+	var resp2 struct {
+		BootID string `json:"boot_id"`
+	}
+	if err := json.Unmarshal(rec2.Body.Bytes(), &resp2); err != nil {
+		t.Fatalf("unmarshal second health: %v", err)
+	}
+	if resp2.BootID != resp.BootID {
+		t.Fatalf("expected stable boot_id across requests: got %q want %q", resp2.BootID, resp.BootID)
+	}
+
+	// A new Server instance generates a distinct boot_id to signal restarts.
+	srvRestarted := NewServer(Config{}, nil, nil)
+	rec3 := httptest.NewRecorder()
+	srvRestarted.Handler().ServeHTTP(rec3, httptest.NewRequest(http.MethodGet, "/health", nil))
+	var resp3 struct {
+		BootID string `json:"boot_id"`
+	}
+	if err := json.Unmarshal(rec3.Body.Bytes(), &resp3); err != nil {
+		t.Fatalf("unmarshal restarted health: %v", err)
+	}
+	if resp3.BootID == "" || resp3.BootID == resp.BootID {
+		t.Fatalf("expected distinct boot_id on restarted server: got %q vs %q", resp3.BootID, resp.BootID)
 	}
 }
 
@@ -134,9 +165,6 @@ func TestAdminEndpointsStrictlyRequireOIDC(t *testing.T) {
 	srv.SetAdminGuildsProvider(func(_ context.Context, r string, limit int) (any, error) {
 		return map[string]any{"range": r, "limit": limit}, nil
 	})
-	srv.SetAdminUptimeProvider(func(_ context.Context, w string) (any, error) {
-		return map[string]any{"window": w}, nil
-	})
 	srv.SetAdminActivityProvider(func(_ context.Context, days int) (any, error) {
 		return map[string]any{"days": days}, nil
 	})
@@ -167,7 +195,6 @@ func TestAdminEndpointsStrictlyRequireOIDC(t *testing.T) {
 		{"/v1/admin/overview", "ok"},
 		{"/v1/admin/timeseries?range=7d", "7d"},
 		{"/v1/admin/guilds?range=30d&limit=25", "30d"},
-		{"/v1/admin/uptime?window=72h", "72h"},
 		{"/v1/admin/activity?days=365", "365"},
 		{"/v1/admin/feedback?status=open&limit=25", "open"},
 	} {

@@ -7,7 +7,6 @@ import type {
     AdminOwnersResponse,
     AdminOverviewResponse,
     AdminTimeSeriesResponse,
-    AdminUptimeResponse,
     FeedbackFilter,
     FeedbackStatus,
     HealthResponse,
@@ -474,26 +473,6 @@ export async function fetchVoicettGuilds(
                 authenticated: true,
                 fetchImpl: opts.fetchImpl,
                 token: opts.token,
-            },
-        );
-        return data;
-    });
-}
-
-export async function fetchVoicettUptime(
-    env: EnvRecord,
-    window: UptimeWindow = "72h",
-    opts?: VoicettRequestOptions,
-): Promise<AdminUptimeResponse> {
-    const resolved = opts ?? {};
-    return cachedRead(env, `uptime:${window}`, resolved, async () => {
-        const { data } = await requestVoicettJson<AdminUptimeResponse>(
-            env,
-            `/v1/admin/uptime?window=${encodeURIComponent(window)}`,
-            {
-                authenticated: true,
-                fetchImpl: resolved.fetchImpl,
-                token: resolved.token,
             },
         );
         return data;

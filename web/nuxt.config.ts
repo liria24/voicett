@@ -70,6 +70,9 @@ export default defineNuxtConfig({
             nodeCompat: true,
             wrangler: {
                 name: "voicett-web",
+                triggers: {
+                    crons: ["* * * * *"],
+                },
                 oidc_tokens: [
                     {
                         binding: "VOICETT_OIDC",

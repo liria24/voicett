@@ -201,6 +201,7 @@ export interface AdminGuildsResponse {
 
 export interface HealthResponse {
     status: string;
+    boot_id?: string;
     modules?: Record<string, boolean>;
 }
 
@@ -216,6 +217,9 @@ export interface AdminUptimeBucket {
     online_minutes: number;
     expected_minutes: number;
     downtime_minutes: number;
+    degraded_minutes?: number;
+    down_minutes?: number;
+    restart_count?: number;
 }
 
 export interface AdminUptimeResponse {
