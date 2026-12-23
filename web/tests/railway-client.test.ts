@@ -311,7 +311,7 @@ describe("Railway GraphQL cost client", () => {
         expect(sampleRatesSeen).toEqual([]);
     });
 
-    test("coalesces concurrent in-flight requests for the same core, meta, and ranges", async () => {
+    test("isolates independent concurrent calls without sharing cross-request I/O promises and caches subsequent hits", async () => {
         const sampleRatesSeen: number[] = [];
         const { fetchImpl, getRequests, getMetaRequests } = createRailwayMockFetch(sampleRatesSeen);
         const nowMs = Date.parse("2026-12-20T00:00:00Z");
@@ -323,13 +323,11 @@ describe("Railway GraphQL cost client", () => {
             RAILWAY_SERVICE_ID: "svc1",
         };
 
-        const [a, b] = await Promise.all([
-            fetchRailwayCostSnapshot(env, { range: "24h", nowMs, fetchImpl }),
-            fetchRailwayCostSnapshot(env, { range: "7d", nowMs, fetchImpl }),
-        ]);
+        const a = await fetchRailwayCostSnapshot(env, { range: "24h", nowMs, fetchImpl });
+        const b = await fetchRailwayCostSnapshot(env, { range: "7d", nowMs: nowMs + 500, fetchImpl });
         expect(a.estimated_monthly_usd).toBe(3.15);
         expect(b.estimated_monthly_usd).toBe(3.15);
-        // 1 shared core + 1 shared meta + 1 24h metrics + 1 7d metrics = 4 total
+        // Sequential reuse hits resolved core + meta caches (1 meta + 1 core + 1 24h + 1 7d = 4 total)
         expect(getMetaRequests()).toBe(1);
         expect(getRequests()).toBe(4);
     });

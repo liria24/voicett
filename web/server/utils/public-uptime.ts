@@ -23,7 +23,6 @@ interface MemoryCacheEntry<T> {
 }
 
 const responseMemoryCache = new Map<string, MemoryCacheEntry<PublicUptimeResponse>>();
-const inFlightPublicUptime = new Map<string, Promise<PublicUptimeResponse>>();
 
 interface WorkerCacheStorage {
     default?: Cache;
@@ -137,7 +136,6 @@ function writeEdgeCache(
 
 export function resetPublicUptimeCacheForTest(): void {
     responseMemoryCache.clear();
-    inFlightPublicUptime.clear();
 }
 
 export interface FetchPublicUptimeOptions {
@@ -163,11 +161,11 @@ async function probeLiveStatusFallback(
 
 /**
  * Fetches a sanitized public uptime snapshot backed directly by D1 finalized Cron records:
- * 1. Per-isolate memory cache (60s operational/degraded, 15s outage)
+ * 1. Per-isolate resolved-value memory cache (60s operational/degraded, 15s outage)
  * 2. Cloudflare Edge Cache (`caches.default`) per PoP
- * 3. In-flight request coalescing
- * 4. Zero Railway HTTP traffic while D1 Cron monitor state is fresh (<= 5 min),
+ * 3. Zero Railway HTTP traffic while D1 Cron monitor state is fresh (<= 5 min),
  *    with automatic live `/health` fallback only during initial bootstrap or monitor stalls.
+ *    (No cross-request in-flight Promise sharing to respect Cloudflare Workers I/O isolation.)
  */
 export async function fetchPublicUptime(
     env: EnvRecord,
@@ -186,72 +184,56 @@ export async function fetchPublicUptime(
         return cached;
     }
 
-    const existing = inFlightPublicUptime.get(cacheKey);
-    if (existing) {
-        return existing;
-    }
+    const checkedAt = new Date(nowMs).toISOString();
+    const db = readD1Database(env);
 
-    const work = (async (): Promise<PublicUptimeResponse> => {
-        const checkedAt = new Date(nowMs).toISOString();
-        const db = readD1Database(env);
+    let uptimePayload: AdminUptimeResponse | null = null;
+    let status: PublicServiceStatus = "unknown";
+    let stale = false;
 
-        let uptimePayload: AdminUptimeResponse | null = null;
-        let status: PublicServiceStatus = "unknown";
-        let stale = false;
+    if (db) {
+        const [snapshot, monitorState] = await Promise.all([
+            queryD1UptimeSnapshot(db, window, nowMs),
+            queryD1MonitorState(db),
+        ]);
+        uptimePayload = sanitizeUptime(snapshot);
 
-        if (db) {
-            const [snapshot, monitorState] = await Promise.all([
-                queryD1UptimeSnapshot(db, window, nowMs),
-                queryD1MonitorState(db),
-            ]);
-            uptimePayload = sanitizeUptime(snapshot);
+        const stateFresh =
+            monitorState !== null &&
+            nowSec - monitorState.last_checked_at <= MONITOR_STATE_MAX_AGE_SECONDS;
 
-            const stateFresh =
-                monitorState !== null &&
-                nowSec - monitorState.last_checked_at <= MONITOR_STATE_MAX_AGE_SECONDS;
-
-            if (stateFresh && monitorState) {
-                status = monitorStatusToPublicStatus(monitorState.last_status);
-                stale = false;
-            } else {
-                status = await probeLiveStatusFallback(env, options?.fetchImpl);
-                stale = monitorState !== null;
-            }
+        if (stateFresh && monitorState) {
+            status = monitorStatusToPublicStatus(monitorState.last_status);
+            stale = false;
         } else {
             status = await probeLiveStatusFallback(env, options?.fetchImpl);
+            stale = monitorState !== null;
         }
-
-        const response: PublicUptimeResponse = {
-            status,
-            checked_at: checkedAt,
-            window,
-            uptime: uptimePayload,
-            stale,
-        };
-
-        const ttlMs = ttlForStatus(status);
-        responseMemoryCache.set(cacheKey, {
-            value: response,
-            expiresAt: nowMs + ttlMs,
-        });
-        writeEdgeCache(
-            edgeCache,
-            cacheKey,
-            cacheOrigin,
-            response,
-            Math.floor(ttlMs / 1000),
-            options?.waitUntil,
-        );
-
-        return response;
-    })();
-
-    inFlightPublicUptime.set(cacheKey, work);
-    try {
-        return await work;
-    } finally {
-        if (inFlightPublicUptime.get(cacheKey) === work) {
-            inFlightPublicUptime.delete(cacheKey);
-        }
+    } else {
+        status = await probeLiveStatusFallback(env, options?.fetchImpl);
     }
+
+    const response: PublicUptimeResponse = {
+        status,
+        checked_at: checkedAt,
+        window,
+        uptime: uptimePayload,
+        stale,
+    };
+
+    const ttlMs = ttlForStatus(status);
+    responseMemoryCache.set(cacheKey, {
+        value: response,
+        expiresAt: nowMs + ttlMs,
+    });
+    writeEdgeCache(
+        edgeCache,
+        cacheKey,
+        cacheOrigin,
+        response,
+        Math.floor(ttlMs / 1000),
+        options?.waitUntil,
+    );
+
+    return response;
 }
