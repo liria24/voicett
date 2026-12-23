@@ -3,6 +3,13 @@ import type { NavigationMenuItem } from "@nuxt/ui";
 
 const route = useRoute();
 const { user, signOut } = useUserSession();
+
+useHead({
+    link: [
+        { rel: "dns-prefetch", href: "https://cdn.discordapp.com" },
+        { rel: "preconnect", href: "https://cdn.discordapp.com", crossorigin: "" },
+    ],
+});
 const sidebarOpen = ref(false);
 const signingOut = ref(false);
 

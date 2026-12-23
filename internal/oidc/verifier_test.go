@@ -266,3 +266,111 @@ func TestVerifierJWKSKeyRotationAndRateLimit(t *testing.T) {
 		t.Fatalf("expected 2 fetches after rotation, got %d", fetches.Load())
 	}
 }
+
+func TestVerifierWarmupETag304AndSingleflight(t *testing.T) {
+	ecKey, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatalf("generate EC key: %v", err)
+	}
+
+	var (
+		fetches   atomic.Int32
+		notMods   atomic.Int32
+		etagValue = `"jwks-v1"`
+	)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		fetches.Add(1)
+		time.Sleep(15 * time.Millisecond)
+		if r.Header.Get("If-None-Match") == etagValue {
+			notMods.Add(1)
+			w.WriteHeader(http.StatusNotModified)
+			return
+		}
+		w.Header().Set("ETag", etagValue)
+		_ = json.NewEncoder(w).Encode(jwksDocument{
+			Keys: []jwkEntry{ecJWK("ec-1", &ecKey.PublicKey)},
+		})
+	}))
+	defer srv.Close()
+
+	var nowMu sync.Mutex
+	now := time.Date(2026, 12, 23, 12, 0, 0, 0, time.UTC)
+	getNow := func() time.Time {
+		nowMu.Lock()
+		defer nowMu.Unlock()
+		return now
+	}
+
+	v, err := NewVerifier(Config{
+		Issuer:          "https://oidc.cloudflare.com/accounts/acc123",
+		Audience:        "https://voicett-api.internal",
+		JWKSURL:         srv.URL,
+		AllowedSubjects: []string{"worker:voicett-web"},
+		CacheTTL:        10 * time.Minute,
+		Now:             getNow,
+	})
+	if err != nil {
+		t.Fatalf("NewVerifier: %v", err)
+	}
+
+	claims := map[string]any{
+		"iss": "https://oidc.cloudflare.com/accounts/acc123",
+		"sub": "worker:voicett-web",
+		"aud": "https://voicett-api.internal",
+		"exp": now.Add(30 * time.Minute).Unix(),
+	}
+	tok := signES256Token(t, ecKey, map[string]any{"alg": "ES256", "kid": "ec-1"}, claims)
+
+	// 1. Concurrent Verify calls on cold cache coalesce into a single JWKS fetch.
+	var wg sync.WaitGroup
+	for range 8 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			if _, err := v.Verify(context.Background(), tok); err != nil {
+				t.Errorf("concurrent Verify failed: %v", err)
+			}
+		}()
+	}
+	wg.Wait()
+	if fetches.Load() != 1 {
+		t.Fatalf("expected singleflight to coalesce 8 cold calls into 1 fetch, got %d", fetches.Load())
+	}
+
+	// 2. After hard CacheTTL expires, refresh sends If-None-Match and honors 304 Not Modified.
+	nowMu.Lock()
+	now = now.Add(11 * time.Minute)
+	nowMu.Unlock()
+	if _, err := v.Verify(context.Background(), tok); err != nil {
+		t.Fatalf("Verify after 304 refresh failed: %v", err)
+	}
+	if notMods.Load() != 1 {
+		t.Fatalf("expected 1 conditional 304 JWKS refresh, got %d", notMods.Load())
+	}
+
+	// 3. Warmup primes a fresh verifier before the first Verify.
+	fetches.Store(0)
+	v2, err := NewVerifier(Config{
+		Issuer:          "https://oidc.cloudflare.com/accounts/acc123",
+		Audience:        "https://voicett-api.internal",
+		JWKSURL:         srv.URL,
+		AllowedSubjects: []string{"worker:voicett-web"},
+		CacheTTL:        10 * time.Minute,
+		Now:             getNow,
+	})
+	if err != nil {
+		t.Fatalf("NewVerifier v2: %v", err)
+	}
+	if err := v2.Warmup(context.Background()); err != nil {
+		t.Fatalf("Warmup: %v", err)
+	}
+	if fetches.Load() != 1 {
+		t.Fatalf("expected Warmup to perform 1 JWKS fetch, got %d", fetches.Load())
+	}
+	if _, err := v2.Verify(context.Background(), tok); err != nil {
+		t.Fatalf("Verify after Warmup failed: %v", err)
+	}
+	if fetches.Load() != 1 {
+		t.Fatalf("expected Verify after Warmup to hit cache without refetching, got %d", fetches.Load())
+	}
+}

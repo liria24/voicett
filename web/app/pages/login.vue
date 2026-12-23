@@ -4,7 +4,7 @@ useHead({
 });
 
 const route = useRoute();
-const { signIn, loggedIn, ready } = useUserSession();
+const { signIn, loggedIn, ready, refresh } = useUserSession();
 
 const loading = ref(false);
 const clientError = ref<string | null>(null);
@@ -20,6 +20,17 @@ const safeRedirectTarget = computed(() => {
     }
     return "/admin";
 });
+
+if (import.meta.server) {
+    const existing = await refresh();
+    if (existing?.user) {
+        const search = route.fullPath.slice(route.path.length);
+        const target = hasOAuthQuery.value
+            ? `/oauth/consent${search}`
+            : safeRedirectTarget.value;
+        await navigateTo(target, { replace: true });
+    }
+}
 
 const queryErrorMessage = computed<string | null>(() => {
     const raw = route.query.error;

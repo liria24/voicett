@@ -30,11 +30,21 @@ const KNOWN_BINDING_KEYS = [
     "NODE_ENV",
 ] as const;
 
+const envByCarrier = new WeakMap<object, EnvRecord>();
+
 /**
  * Collects runtime environment variables and Cloudflare Worker bindings (such as `VOICETT_OIDC`)
  * via ViteHub's host-neutral `getHostBinding()` helper, falling back to `process.env` in local dev.
+ * Results are memoized per `H3Event` / `Request` carrier object to avoid repeating 26 binding lookups.
  */
 export function getRuntimeEnv(eventOrRequest?: object): EnvRecord {
+    if (eventOrRequest) {
+        const cached = envByCarrier.get(eventOrRequest);
+        if (cached) {
+            return cached;
+        }
+    }
+
     const out: EnvRecord = {};
     const procEnv = typeof process !== "undefined" ? process.env : undefined;
 
@@ -47,6 +57,10 @@ export function getRuntimeEnv(eventOrRequest?: object): EnvRecord {
         if (procEnv && procEnv[key] !== undefined) {
             out[key] = procEnv[key];
         }
+    }
+
+    if (eventOrRequest) {
+        envByCarrier.set(eventOrRequest, out);
     }
 
     return out;

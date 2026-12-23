@@ -80,6 +80,15 @@ func runServer() error {
 			slog.String("audience", cfg.OIDCAudience),
 			slog.Int("allowed_subjects", len(cfg.OIDCAllowedSubjects)),
 		)
+		go func(v *oidc.Verifier) {
+			wCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+			defer cancel()
+			if err := v.Warmup(wCtx); err != nil {
+				logger.Warn("initial oidc jwks warmup failed; will retry on demand", slog.Any("err", err))
+			} else {
+				logger.Info("oidc jwks warmed up")
+			}
+		}(oidcVerifier)
 	}
 
 	var sup *supervisor.Supervisor

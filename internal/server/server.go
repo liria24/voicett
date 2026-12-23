@@ -1,6 +1,8 @@
 package server
 
 import (
+	"bytes"
+	"compress/gzip"
 	"context"
 	"crypto/rand"
 	"crypto/subtle"
@@ -8,18 +10,54 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"hash/fnv"
 	"io"
 	"log/slog"
 	"net"
 	"net/http"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 
 	"github.com/liria24/voicett/internal/oidc"
 	"github.com/liria24/voicett/internal/supervisor"
+	"golang.org/x/sync/singleflight"
 )
+
+const (
+	minGzipBytes         = 512
+	maxPooledBufferBytes = 512 * 1024
+	maxSnapCacheEntries  = 64
+	ownersSnapTTL        = 5 * time.Second
+	adminSnapTTL         = 2 * time.Second
+)
+
+var (
+	jsonBufPool = sync.Pool{
+		New: func() any {
+			return bytes.NewBuffer(make([]byte, 0, 4096))
+		},
+	}
+	gzipBufPool = sync.Pool{
+		New: func() any {
+			return bytes.NewBuffer(make([]byte, 0, 2048))
+		},
+	}
+	gzipWriterPool = sync.Pool{
+		New: func() any {
+			w, _ := gzip.NewWriterLevel(io.Discard, gzip.BestSpeed)
+			return w
+		},
+	}
+)
+
+type cachedJSONPayload struct {
+	body      []byte
+	etag      string
+	expiresAt time.Time
+}
 
 var (
 	// ErrBadRequest maps provider input errors to HTTP 400.
@@ -60,6 +98,10 @@ type Server struct {
 	adminFeedbackListFn   atomic.Pointer[func(context.Context, string, int) (any, error)]
 	adminFeedbackUpdateFn atomic.Pointer[func(context.Context, int64, string) (any, error)]
 	logger                *slog.Logger
+
+	snapMu    sync.RWMutex
+	snapCache map[string]cachedJSONPayload
+	snapGroup singleflight.Group
 
 	server  *http.Server
 	healthy atomic.Bool
@@ -158,10 +200,11 @@ func NewServer(cfg Config, healthFn HealthProvider, logger *slog.Logger) *Server
 		bootID = generateBootID()
 	}
 	s := &Server{
-		cfg:      cfg,
-		bootID:   bootID,
-		healthFn: healthFn,
-		logger:   logger.With(slog.String("module", "http")),
+		cfg:       cfg,
+		bootID:    bootID,
+		healthFn:  healthFn,
+		logger:    logger.With(slog.String("module", "http")),
+		snapCache: make(map[string]cachedJSONPayload),
 	}
 	s.server = &http.Server{
 		Addr:              cfg.Addr,
@@ -169,7 +212,7 @@ func NewServer(cfg Config, healthFn HealthProvider, logger *slog.Logger) *Server
 		ReadHeaderTimeout: 5 * time.Second,
 		ReadTimeout:       15 * time.Second,
 		WriteTimeout:      15 * time.Second,
-		IdleTimeout:       60 * time.Second,
+		IdleTimeout:       90 * time.Second,
 	}
 	return s
 }
@@ -263,7 +306,7 @@ func (s *Server) handleTelemetry(w http.ResponseWriter, r *http.Request) {
 		writeJSONError(w, http.StatusInternalServerError, "telemetry_error", "failed to read telemetry snapshot")
 		return
 	}
-	writeJSON(w, http.StatusOK, snap)
+	writeJSONForRequest(w, r, http.StatusOK, snap, true)
 }
 
 func (s *Server) handleAdminOwners(w http.ResponseWriter, r *http.Request) {
@@ -275,13 +318,7 @@ func (s *Server) handleAdminOwners(w http.ResponseWriter, r *http.Request) {
 		writeJSONError(w, http.StatusServiceUnavailable, "admin_unavailable", "admin owners provider is not configured")
 		return
 	}
-	res, err := (*fnPtr)(r.Context())
-	if err != nil {
-		s.logger.Error("admin owners snapshot failed", slog.Any("err", err))
-		writeJSONError(w, http.StatusInternalServerError, "admin_error", "failed to read owners snapshot")
-		return
-	}
-	writeJSON(w, http.StatusOK, res)
+	s.serveCachedAdminJSON(w, r, "owners", ownersSnapTTL, "failed to read owners snapshot", *fnPtr)
 }
 
 func (s *Server) handleAdminOverview(w http.ResponseWriter, r *http.Request) {
@@ -293,13 +330,7 @@ func (s *Server) handleAdminOverview(w http.ResponseWriter, r *http.Request) {
 		writeJSONError(w, http.StatusServiceUnavailable, "admin_unavailable", "admin overview provider is not configured")
 		return
 	}
-	res, err := (*fnPtr)(r.Context())
-	if err != nil {
-		s.logger.Error("admin overview snapshot failed", slog.Any("err", err))
-		writeJSONError(w, http.StatusInternalServerError, "admin_error", "failed to read overview snapshot")
-		return
-	}
-	writeJSON(w, http.StatusOK, res)
+	s.serveCachedAdminJSON(w, r, "overview", adminSnapTTL, "failed to read overview snapshot", *fnPtr)
 }
 
 func (s *Server) handleAdminTimeSeries(w http.ResponseWriter, r *http.Request) {
@@ -312,13 +343,10 @@ func (s *Server) handleAdminTimeSeries(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	rangeParam := normalizeRangeParam(r.URL.Query().Get("range"))
-	res, err := (*fnPtr)(r.Context(), rangeParam)
-	if err != nil {
-		s.logger.Error("admin timeseries snapshot failed", slog.Any("err", err))
-		writeJSONError(w, http.StatusInternalServerError, "admin_error", "failed to read timeseries snapshot")
-		return
-	}
-	writeJSON(w, http.StatusOK, res)
+	fn := *fnPtr
+	s.serveCachedAdminJSON(w, r, "timeseries:"+rangeParam, adminSnapTTL, "failed to read timeseries snapshot", func(ctx context.Context) (any, error) {
+		return fn(ctx, rangeParam)
+	})
 }
 
 func (s *Server) handleAdminGuilds(w http.ResponseWriter, r *http.Request) {
@@ -337,13 +365,11 @@ func (s *Server) handleAdminGuilds(w http.ResponseWriter, r *http.Request) {
 			limit = min(parsed, 200)
 		}
 	}
-	res, err := (*fnPtr)(r.Context(), rangeParam, limit)
-	if err != nil {
-		s.logger.Error("admin guilds snapshot failed", slog.Any("err", err))
-		writeJSONError(w, http.StatusInternalServerError, "admin_error", "failed to read guilds snapshot")
-		return
-	}
-	writeJSON(w, http.StatusOK, res)
+	fn := *fnPtr
+	key := fmt.Sprintf("guilds:%s:%d", rangeParam, limit)
+	s.serveCachedAdminJSON(w, r, key, adminSnapTTL, "failed to read guilds snapshot", func(ctx context.Context) (any, error) {
+		return fn(ctx, rangeParam, limit)
+	})
 }
 
 func (s *Server) handleAdminActivity(w http.ResponseWriter, r *http.Request) {
@@ -361,13 +387,11 @@ func (s *Server) handleAdminActivity(w http.ResponseWriter, r *http.Request) {
 			days = min(max(parsed, 30), 365)
 		}
 	}
-	res, err := (*fnPtr)(r.Context(), days)
-	if err != nil {
-		s.logger.Error("admin daily activity snapshot failed", slog.Any("err", err))
-		writeJSONError(w, http.StatusInternalServerError, "admin_error", "failed to read daily activity snapshot")
-		return
-	}
-	writeJSON(w, http.StatusOK, res)
+	fn := *fnPtr
+	key := fmt.Sprintf("activity:%d", days)
+	s.serveCachedAdminJSON(w, r, key, adminSnapTTL, "failed to read daily activity snapshot", func(ctx context.Context) (any, error) {
+		return fn(ctx, days)
+	})
 }
 
 func (s *Server) handleAdminFeedbackList(w http.ResponseWriter, r *http.Request) {
@@ -386,13 +410,11 @@ func (s *Server) handleAdminFeedbackList(w http.ResponseWriter, r *http.Request)
 			limit = min(parsed, 200)
 		}
 	}
-	res, err := (*fnPtr)(r.Context(), status, limit)
-	if err != nil {
-		s.logger.Error("admin feedback list failed", slog.Any("err", err))
-		writeJSONError(w, http.StatusInternalServerError, "admin_error", "failed to load feedback list")
-		return
-	}
-	writeJSON(w, http.StatusOK, res)
+	fn := *fnPtr
+	key := fmt.Sprintf("feedback:%s:%d", status, limit)
+	s.serveCachedAdminJSON(w, r, key, adminSnapTTL, "failed to load feedback list", func(ctx context.Context) (any, error) {
+		return fn(ctx, status, limit)
+	})
 }
 
 func (s *Server) handleAdminFeedbackUpdate(w http.ResponseWriter, r *http.Request) {
@@ -435,7 +457,77 @@ func (s *Server) handleAdminFeedbackUpdate(w http.ResponseWriter, r *http.Reques
 		writeJSONError(w, http.StatusInternalServerError, "admin_error", "failed to update feedback status")
 		return
 	}
-	writeJSON(w, http.StatusOK, res)
+	s.invalidateSnapCachePrefix("feedback:")
+	writeJSONForRequest(w, r, http.StatusOK, res, false)
+}
+
+func (s *Server) invalidateSnapCachePrefix(prefix string) {
+	s.snapMu.Lock()
+	defer s.snapMu.Unlock()
+	for k := range s.snapCache {
+		if strings.HasPrefix(k, prefix) {
+			delete(s.snapCache, k)
+		}
+	}
+}
+
+func (s *Server) serveCachedAdminJSON(
+	w http.ResponseWriter,
+	r *http.Request,
+	cacheKey string,
+	ttl time.Duration,
+	errMessage string,
+	provider func(context.Context) (any, error),
+) {
+	now := time.Now()
+	s.snapMu.RLock()
+	cached, ok := s.snapCache[cacheKey]
+	s.snapMu.RUnlock()
+
+	if ok && now.Before(cached.expiresAt) {
+		writeEncodedJSON(w, r, http.StatusOK, cached.body, cached.etag, true)
+		return
+	}
+
+	val, err, _ := s.snapGroup.Do(cacheKey, func() (any, error) {
+		callCtx, cancel := context.WithTimeout(context.Background(), 12*time.Second)
+		defer cancel()
+		data, pErr := provider(callCtx)
+		if pErr != nil {
+			return nil, pErr
+		}
+		raw, mErr := marshalJSONBytes(data)
+		if mErr != nil {
+			return nil, mErr
+		}
+		entry := cachedJSONPayload{
+			body:      raw,
+			etag:      computeWeakETag(raw),
+			expiresAt: time.Now().Add(ttl),
+		}
+		s.snapMu.Lock()
+		if len(s.snapCache) >= maxSnapCacheEntries {
+			nowClear := time.Now()
+			for k, v := range s.snapCache {
+				if !nowClear.Before(v.expiresAt) {
+					delete(s.snapCache, k)
+				}
+			}
+			if len(s.snapCache) >= maxSnapCacheEntries {
+				clear(s.snapCache)
+			}
+		}
+		s.snapCache[cacheKey] = entry
+		s.snapMu.Unlock()
+		return entry, nil
+	})
+	if err != nil {
+		s.logger.Error("admin snapshot failed", slog.String("key", cacheKey), slog.Any("err", err))
+		writeJSONError(w, http.StatusInternalServerError, "admin_error", errMessage)
+		return
+	}
+	entry := val.(cachedJSONPayload)
+	writeEncodedJSON(w, r, http.StatusOK, entry.body, entry.etag, true)
 }
 
 func normalizeFeedbackStatusFilter(raw string) string {
@@ -509,17 +601,137 @@ func (s *Server) authenticateTelemetry(w http.ResponseWriter, r *http.Request) b
 	return false
 }
 
-func writeJSON(w http.ResponseWriter, status int, v any) {
+func marshalJSONBytes(v any) ([]byte, error) {
+	buf := jsonBufPool.Get().(*bytes.Buffer)
+	buf.Reset()
+	err := json.NewEncoder(buf).Encode(v)
+	if err != nil {
+		if buf.Cap() <= maxPooledBufferBytes {
+			jsonBufPool.Put(buf)
+		}
+		return nil, err
+	}
+	out := make([]byte, buf.Len())
+	copy(out, buf.Bytes())
+	if buf.Cap() <= maxPooledBufferBytes {
+		jsonBufPool.Put(buf)
+	}
+	return out, nil
+}
+
+func computeWeakETag(body []byte) string {
+	h := fnv.New64a()
+	_, _ = h.Write(body)
+	return fmt.Sprintf(`W/"%x-%x"`, len(body), h.Sum64())
+}
+
+func etagMatches(ifNoneMatch, etag string) bool {
+	if ifNoneMatch == "" || etag == "" {
+		return false
+	}
+	target := strings.TrimPrefix(etag, "W/")
+	for _, part := range strings.Split(ifNoneMatch, ",") {
+		cand := strings.TrimSpace(part)
+		if cand == "*" || cand == etag || strings.TrimPrefix(cand, "W/") == target {
+			return true
+		}
+	}
+	return false
+}
+
+func acceptsGzip(r *http.Request) bool {
+	if r == nil {
+		return false
+	}
+	ae := r.Header.Get("Accept-Encoding")
+	if ae == "" {
+		return false
+	}
+	for _, part := range strings.Split(ae, ",") {
+		part = strings.TrimSpace(part)
+		enc, params, _ := strings.Cut(part, ";")
+		if !strings.EqualFold(strings.TrimSpace(enc), "gzip") {
+			continue
+		}
+		if strings.Contains(strings.ToLower(params), "q=0") && !strings.Contains(strings.ToLower(params), "q=0.") {
+			return false
+		}
+		return true
+	}
+	return false
+}
+
+func writeEncodedJSON(w http.ResponseWriter, r *http.Request, status int, raw []byte, etag string, allowConditional bool) {
 	w.Header().Set("Content-Type", "application/json; charset=utf-8")
 	w.Header().Set("X-Content-Type-Options", "nosniff")
-	w.Header().Set("Cache-Control", "no-store")
+	w.Header().Add("Vary", "Accept-Encoding")
+
+	if allowConditional && etag != "" {
+		w.Header().Set("Cache-Control", "private, no-cache")
+		w.Header().Set("ETag", etag)
+		if r != nil && etagMatches(r.Header.Get("If-None-Match"), etag) {
+			w.WriteHeader(http.StatusNotModified)
+			return
+		}
+	} else {
+		w.Header().Set("Cache-Control", "no-store")
+	}
+
+	if len(raw) >= minGzipBytes && acceptsGzip(r) {
+		gzBuf := gzipBufPool.Get().(*bytes.Buffer)
+		gzBuf.Reset()
+		gz := gzipWriterPool.Get().(*gzip.Writer)
+		gz.Reset(gzBuf)
+		_, wErr := gz.Write(raw)
+		cErr := gz.Close()
+		gzipWriterPool.Put(gz)
+		if wErr == nil && cErr == nil && gzBuf.Len() < len(raw) {
+			w.Header().Set("Content-Encoding", "gzip")
+			w.Header().Set("Content-Length", strconv.Itoa(gzBuf.Len()))
+			w.WriteHeader(status)
+			_, _ = w.Write(gzBuf.Bytes())
+			if gzBuf.Cap() <= maxPooledBufferBytes {
+				gzipBufPool.Put(gzBuf)
+			}
+			return
+		}
+		if gzBuf.Cap() <= maxPooledBufferBytes {
+			gzipBufPool.Put(gzBuf)
+		}
+	}
+
+	w.Header().Set("Content-Length", strconv.Itoa(len(raw)))
 	w.WriteHeader(status)
-	_ = json.NewEncoder(w).Encode(v)
+	_, _ = w.Write(raw)
+}
+
+func writeJSONForRequest(w http.ResponseWriter, r *http.Request, status int, v any, allowConditional bool) {
+	raw, err := marshalJSONBytes(v)
+	if err != nil {
+		writeJSONError(w, http.StatusInternalServerError, "encode_error", "failed to encode json response")
+		return
+	}
+	var etag string
+	if allowConditional {
+		etag = computeWeakETag(raw)
+	}
+	writeEncodedJSON(w, r, status, raw, etag, allowConditional)
+}
+
+func writeJSON(w http.ResponseWriter, status int, v any) {
+	writeJSONForRequest(w, nil, status, v, false)
 }
 
 func writeJSONError(w http.ResponseWriter, status int, code, message string) {
-	writeJSON(w, status, map[string]string{
+	raw, _ := json.Marshal(map[string]string{
 		"error":   code,
 		"message": message,
 	})
+	raw = append(raw, '\n')
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	w.Header().Set("X-Content-Type-Options", "nosniff")
+	w.Header().Set("Cache-Control", "no-store")
+	w.Header().Set("Content-Length", strconv.Itoa(len(raw)))
+	w.WriteHeader(status)
+	_, _ = w.Write(raw)
 }

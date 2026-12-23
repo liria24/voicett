@@ -135,9 +135,9 @@ export default defineAdminApiHandler(
             issue_title: created.title,
             created_at: created.created_at,
         };
-        await saveFeedbackIssueLink(env, linkedIssue);
 
         if (!resolveFeedback) {
+            await saveFeedbackIssueLink(env, linkedIssue);
             return {
                 linked_issue: linkedIssue,
                 already_existed: false,
@@ -145,8 +145,13 @@ export default defineAdminApiHandler(
             };
         }
 
-        try {
-            const feedbackUpdate = await updateVoicettFeedbackStatus(env, feedbackId, "resolved");
+        const [, updateRes] = await Promise.allSettled([
+            saveFeedbackIssueLink(env, linkedIssue),
+            updateVoicettFeedbackStatus(env, feedbackId, "resolved"),
+        ]);
+
+        if (updateRes.status === "fulfilled") {
+            const feedbackUpdate = updateRes.value;
             return {
                 linked_issue: linkedIssue,
                 already_existed: false,
@@ -159,15 +164,14 @@ export default defineAdminApiHandler(
                     },
                 },
             };
-        } catch {
-            return {
-                linked_issue: linkedIssue,
-                already_existed: false,
-                resolved_feedback: false,
-                resolve_warning:
-                    "GitHub issue was created, but resolving the feedback item failed. You can resolve it manually.",
-            };
         }
+        return {
+            linked_issue: linkedIssue,
+            already_existed: false,
+            resolved_feedback: false,
+            resolve_warning:
+                "GitHub issue was created, but resolving the feedback item failed. You can resolve it manually.",
+        };
     },
     {
         error: "feedback_issue_create_failed",

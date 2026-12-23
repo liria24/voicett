@@ -17,25 +17,70 @@ function extractDiscordId(user: Record<string, unknown>): string {
     return match?.[1] ?? "";
 }
 
+const DISCORD_SCOPES = ["identify"];
+// Keep cookieCache enabled: `@vite-hub/auth` requires `mcpOAuth(...)` inline inside `defineAuth`
+// (top-level calls hit a Rolldown circular-init TDZ on `baseScopes`, and memoized factories are
+// rejected by the static schema scanner), so Better Auth's signed cookie cache saves a D1 query
+// per `/get-session` call.
+const SESSION_CONFIG = {
+    cookieCache: {
+        enabled: true,
+        maxAge: 60 * 5,
+    },
+};
+const EMAIL_AND_PASSWORD_CONFIG = {
+    enabled: false,
+};
+
+interface DiscordProfileInput {
+    id: string;
+    global_name?: string | null;
+    username?: string | null;
+    image_url?: string | null;
+}
+
+async function mapDiscordProfileToUser(profile: DiscordProfileInput) {
+    const env = getRuntimeEnv();
+    const allowed = await isBotOwner(env, profile.id);
+    if (!allowed) {
+        throw new APIError("FORBIDDEN", {
+            code: "BOT_OWNER_REQUIRED",
+            message: "Only voicett bot owners can access this console.",
+        });
+    }
+    const displayName =
+        profile.global_name?.trim() || profile.username?.trim() || `Owner ${profile.id}`;
+    return {
+        name: displayName,
+        email: `${profile.id}@users.discord.invalid`,
+        emailVerified: true,
+        image: profile.image_url || undefined,
+        discordId: profile.id,
+    };
+}
+
+async function allowBotOwnerAccess({ user }: { user: Record<string, unknown> }): Promise<boolean> {
+    const discordId = extractDiscordId(user);
+    if (!discordId) {
+        return false;
+    }
+    return isBotOwner(getRuntimeEnv(), discordId);
+}
+
 export default defineAuth(({ request, requestOrigin }) => {
     const runtimeEnv = getRuntimeEnv(request);
     const clientId = readDiscordClientId(runtimeEnv) ?? "";
     const clientSecret = readDiscordClientSecret(runtimeEnv) ?? "";
+    const trustedOrigins = resolveTrustedOrigins(requestOrigin, runtimeEnv);
 
     return {
         appName: "voicett",
         baseURL: requestOrigin,
         database: authDatabase(),
-        trustedOrigins: resolveTrustedOrigins(requestOrigin, runtimeEnv),
-        session: {
-            cookieCache: {
-                enabled: true,
-                maxAge: 5 * 60,
-            },
-        },
-        emailAndPassword: {
-            enabled: false,
-        },
+        trustedOrigins,
+        // Keep cookieCache enabled (see SESSION_CONFIG above).
+        session: SESSION_CONFIG,
+        emailAndPassword: EMAIL_AND_PASSWORD_CONFIG,
         user: {
             additionalFields: {
                 discordId: {
@@ -50,28 +95,8 @@ export default defineAuth(({ request, requestOrigin }) => {
                 clientId,
                 clientSecret,
                 disableDefaultScope: true,
-                scope: ["identify"],
-                mapProfileToUser: async (profile) => {
-                    const env = getRuntimeEnv();
-                    const allowed = await isBotOwner(env, profile.id);
-                    if (!allowed) {
-                        throw new APIError("FORBIDDEN", {
-                            code: "BOT_OWNER_REQUIRED",
-                            message: "Only voicett bot owners can access this console.",
-                        });
-                    }
-                    const displayName =
-                        profile.global_name?.trim() ||
-                        profile.username?.trim() ||
-                        `Owner ${profile.id}`;
-                    return {
-                        name: displayName,
-                        email: `${profile.id}@users.discord.invalid`,
-                        emailVerified: true,
-                        image: profile.image_url || undefined,
-                        discordId: profile.id,
-                    };
-                },
+                scope: DISCORD_SCOPES,
+                mapProfileToUser: mapDiscordProfileToUser,
             },
         },
         plugins: [
@@ -90,13 +115,7 @@ export default defineAuth(({ request, requestOrigin }) => {
             },
             policy: {
                 recheck: "5m",
-                allow: async ({ user }) => {
-                    const discordId = extractDiscordId(user);
-                    if (!discordId) {
-                        return false;
-                    }
-                    return isBotOwner(getRuntimeEnv(), discordId);
-                },
+                allow: allowBotOwnerAccess,
             },
         },
     };

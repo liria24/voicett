@@ -219,6 +219,83 @@ describe("Source Control config & forges client", () => {
         expect(created.title).toBe("[Bug] Audio cuts out");
     });
 
+    test("reuses cached state-independent common slice (repo, CI, security) when switching open to closed", async () => {
+        const provider = fake({
+            seed: {
+                repos: [{ repo: "liria24/voicett", defaultBranch: "main" }],
+                threads: [
+                    {
+                        repo: "liria24/voicett",
+                        kind: "pull_request",
+                        number: 1,
+                        title: "Open PR",
+                    },
+                ],
+                runs: [
+                    {
+                        repo: "liria24/voicett",
+                        name: "CI",
+                        branch: "main",
+                        sha: "1111111",
+                        state: "success",
+                    },
+                ],
+                securityAlerts: [
+                    {
+                        repo: "liria24/voicett",
+                        kind: "dependency",
+                        title: "Alert 1",
+                        severity: "high",
+                    },
+                ],
+            },
+        });
+
+        let repoGets = 0;
+        let ciLists = 0;
+        let alertLists = 0;
+        const origRepoGet = provider.repos.get.bind(provider.repos);
+        provider.repos.get = async (...args) => {
+            repoGets++;
+            return origRepoGet(...args);
+        };
+        const origCiList = provider.ci.runs.bind(provider.ci);
+        provider.ci.runs = (...args) => {
+            ciLists++;
+            return origCiList(...args);
+        };
+        const origAlertList = provider.securityAlerts.list.bind(provider.securityAlerts);
+        provider.securityAlerts.list = (...args) => {
+            alertLists++;
+            return origAlertList(...args);
+        };
+
+        const nowMs = Date.parse("2026-12-23T12:00:00Z");
+        const openSnap = await fetchSourceControlSnapshot(createTestEnv(), {
+            state: "open",
+            nowMs,
+            provider,
+        });
+        expect(openSnap.available).toBe(true);
+        expect(repoGets).toBe(1);
+        expect(ciLists).toBe(1);
+        expect(alertLists).toBeGreaterThan(0);
+        const initialAlertLists = alertLists;
+
+        // Switching to closed within TTL reuses repo/CI/security slice without refetching them.
+        const closedSnap = await fetchSourceControlSnapshot(createTestEnv(), {
+            state: "closed",
+            nowMs: nowMs + 10_000,
+            provider,
+        });
+        expect(closedSnap.available).toBe(true);
+        expect(closedSnap.ci_runs.length).toBe(1);
+        expect(closedSnap.security_alerts.length).toBe(1);
+        expect(repoGets).toBe(1);
+        expect(ciLists).toBe(1);
+        expect(alertLists).toBe(initialAlertLists);
+    });
+
     test("injects User-Agent header for Cloudflare Workers GitHub API compatibility", async () => {
         let seenUserAgent: string | null = null;
         const wrapped = createGitHubUserAgentFetch(async (_input, init) => {

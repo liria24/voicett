@@ -30,16 +30,73 @@ useHead({
 });
 
 const POLL_INTERVAL_MS = 30_000;
+const OVERVIEW_CACHE_TTL_MS = 30_000;
 const RAILWAY_POLL_THROTTLE_MS = 120_000;
 const UPTIME_CACHE_TTL_MS = 30_000;
 
+interface OverviewInitialPayload {
+    overview: OverviewEnvelope | null;
+    series: AdminTimeSeriesResponse | null;
+    uptime: AdminUptimeResponse | null;
+}
+
 const selectedUptimeWindow = ref<UptimeWindow>(adminClientCache.getSelectedUptimeWindow());
-const envelope = ref<OverviewEnvelope | null>(adminClientCache.getOverview());
-const series = ref<AdminTimeSeriesResponse | null>(adminClientCache.getSeries("24h"));
-const uptime = ref<AdminUptimeResponse | null>(
-    adminClientCache.getUptime(selectedUptimeWindow.value),
+const reqFetch = useRequestFetch();
+
+const { data: initialData } = await useAsyncData<OverviewInitialPayload>(
+    "admin-overview-initial",
+    async () => {
+        const activeWindow = selectedUptimeWindow.value;
+        const [ov, ts, up] = await Promise.all([
+            adminClientCache.isOverviewFresh(OVERVIEW_CACHE_TTL_MS)
+                ? Promise.resolve(adminClientCache.getOverview())
+                : adminClientCache.dedup("overview", () =>
+                      reqFetch<OverviewEnvelope>("/api/admin/overview").catch(() => null),
+                  ),
+            adminClientCache.isSeriesFresh("24h", OVERVIEW_CACHE_TTL_MS)
+                ? Promise.resolve(adminClientCache.getSeries("24h"))
+                : adminClientCache.dedup("timeseries:24h", () =>
+                      reqFetch<AdminTimeSeriesResponse>("/api/admin/timeseries", {
+                          query: { range: "24h" },
+                      }).catch(() => null),
+                  ),
+            adminClientCache.isUptimeFresh(activeWindow, UPTIME_CACHE_TTL_MS)
+                ? Promise.resolve(adminClientCache.getUptime(activeWindow))
+                : adminClientCache.dedup(`uptime:${activeWindow}`, () =>
+                      reqFetch<AdminUptimeResponse>("/api/admin/uptime", {
+                          query: { window: activeWindow },
+                      }).catch(() => null),
+                  ),
+        ]);
+        return { overview: ov, series: ts, uptime: up };
+    },
 );
-const railway = ref<RailwayCostSnapshot | null>(adminClientCache.getRailway("24h"));
+
+const envelope = ref<OverviewEnvelope | null>(
+    initialData.value?.overview ?? adminClientCache.getOverview(),
+);
+const series = ref<AdminTimeSeriesResponse | null>(
+    initialData.value?.series ?? adminClientCache.getSeries("24h"),
+);
+const uptime = ref<AdminUptimeResponse | null>(
+    initialData.value?.uptime ?? adminClientCache.getUptime(selectedUptimeWindow.value),
+);
+const railway = ref<RailwayCostSnapshot | null>(adminClientCache.getRailwaySummary());
+
+if (import.meta.client) {
+    if (initialData.value?.overview && !adminClientCache.isOverviewFresh(OVERVIEW_CACHE_TTL_MS)) {
+        adminClientCache.setOverview(initialData.value.overview);
+    }
+    if (initialData.value?.series && !adminClientCache.isSeriesFresh("24h", OVERVIEW_CACHE_TTL_MS)) {
+        adminClientCache.setSeries("24h", initialData.value.series);
+    }
+    if (
+        initialData.value?.uptime &&
+        !adminClientCache.isUptimeFresh(selectedUptimeWindow.value, UPTIME_CACHE_TTL_MS)
+    ) {
+        adminClientCache.setUptime(selectedUptimeWindow.value, initialData.value.uptime);
+    }
+}
 
 const refreshTask = useAbortableTask();
 const uptimeTask = useAbortableTask();
@@ -47,8 +104,7 @@ const refreshError = ref<string | null>(null);
 const { autoRefresh, setAutoRefresh } = useAutoRefreshState();
 
 let refreshTimer: ReturnType<typeof setInterval> | null = null;
-let lastPollAt = 0;
-let lastRailwayFetchAt = railway.value ? Date.now() : 0;
+let lastPollAt = initialData.value?.overview ? Date.now() : 0;
 
 function handleAuthFailure(res: Response): boolean {
     if (res.status === 401 || res.status === 403) {
@@ -101,18 +157,31 @@ async function refreshAll(manual = false): Promise<void> {
         return;
     }
     const activeWindow = selectedUptimeWindow.value;
-    const now = Date.now();
+    const shouldFetchOverview = manual || !adminClientCache.isOverviewFresh(OVERVIEW_CACHE_TTL_MS);
+    const shouldFetchSeries = manual || !adminClientCache.isSeriesFresh("24h", OVERVIEW_CACHE_TTL_MS);
+    const shouldFetchUptime =
+        manual || !adminClientCache.isUptimeFresh(activeWindow, UPTIME_CACHE_TTL_MS);
     const shouldFetchRailway =
-        manual || !railway.value || now - lastRailwayFetchAt >= RAILWAY_POLL_THROTTLE_MS;
+        manual || !adminClientCache.isRailwaySummaryFresh(RAILWAY_POLL_THROTTLE_MS);
+
+    if (!shouldFetchOverview && !shouldFetchSeries && !shouldFetchUptime && !shouldFetchRailway) {
+        return;
+    }
     const refreshParam = manual ? "&refresh=1" : "";
 
     await refreshTask.run(async ({ signal, isCurrent }) => {
         refreshError.value = null;
         try {
             const [ovRes, tsRes, upRes, rwRes] = await Promise.all([
-                fetch(`/api/admin/overview${manual ? "?refresh=1" : ""}`, { signal }),
-                fetch(`/api/admin/timeseries?range=24h${refreshParam}`, { signal }),
-                fetch(`/api/admin/uptime?window=${activeWindow}${refreshParam}`, { signal }),
+                shouldFetchOverview
+                    ? fetch(`/api/admin/overview${manual ? "?refresh=1" : ""}`, { signal })
+                    : Promise.resolve(null),
+                shouldFetchSeries
+                    ? fetch(`/api/admin/timeseries?range=24h${refreshParam}`, { signal })
+                    : Promise.resolve(null),
+                shouldFetchUptime
+                    ? fetch(`/api/admin/uptime?window=${activeWindow}${refreshParam}`, { signal })
+                    : Promise.resolve(null),
                 shouldFetchRailway
                     ? fetch(`/api/admin/railway?range=24h&metrics=0${refreshParam}`, { signal })
                     : Promise.resolve(null),
@@ -128,50 +197,51 @@ async function refreshAll(manual = false): Promise<void> {
             }
 
             let failedCount = 0;
-            if (ovRes.ok) {
-                const data = (await ovRes.json()) as OverviewEnvelope;
-                if (isCurrent()) {
-                    envelope.value = data;
-                    adminClientCache.setOverview(data);
-                }
-            } else {
-                failedCount++;
-            }
-
-            if (tsRes.ok) {
-                const data = (await tsRes.json()) as AdminTimeSeriesResponse;
-                if (isCurrent()) {
-                    series.value = data;
-                    adminClientCache.setSeries("24h", data);
-                }
-            } else {
-                failedCount++;
-            }
-
-            if (upRes.ok) {
-                const data = (await upRes.json()) as AdminUptimeResponse;
-                if (isCurrent()) {
-                    adminClientCache.setUptime(activeWindow, data);
-                    if (selectedUptimeWindow.value === activeWindow) {
-                        uptime.value = data;
+            if (ovRes) {
+                if (ovRes.ok) {
+                    const data = (await ovRes.json()) as OverviewEnvelope;
+                    if (isCurrent()) {
+                        envelope.value = data;
+                        adminClientCache.setOverview(data);
                     }
+                } else {
+                    failedCount++;
                 }
-            } else {
-                failedCount++;
+            }
+
+            if (tsRes) {
+                if (tsRes.ok) {
+                    const data = (await tsRes.json()) as AdminTimeSeriesResponse;
+                    if (isCurrent()) {
+                        series.value = data;
+                        adminClientCache.setSeries("24h", data);
+                    }
+                } else {
+                    failedCount++;
+                }
+            }
+
+            if (upRes) {
+                if (upRes.ok) {
+                    const data = (await upRes.json()) as AdminUptimeResponse;
+                    if (isCurrent()) {
+                        adminClientCache.setUptime(activeWindow, data);
+                        if (selectedUptimeWindow.value === activeWindow) {
+                            uptime.value = data;
+                        }
+                    }
+                } else {
+                    failedCount++;
+                }
             }
 
             if (rwRes && rwRes.ok) {
                 const data = (await rwRes.json()) as RailwayCostSnapshot;
                 if (isCurrent()) {
                     railway.value = data;
-                    lastRailwayFetchAt = Date.now();
-                    const existing = adminClientCache.getRailway("24h");
-                    adminClientCache.setRailway(
-                        "24h",
-                        data.metrics.length === 0 && existing && existing.metrics.length > 0
-                            ? { ...data, metrics: existing.metrics }
-                            : data,
-                    );
+                    // Store only in the summary slot so `metrics=0` never overwrites
+                    // `/admin/cost`'s `24h` chart freshness timestamp.
+                    adminClientCache.setRailwaySummary(data);
                 }
             }
 
@@ -194,6 +264,8 @@ function onVisibilityChange(): void {
 }
 
 onMounted(() => {
+    // Only fetches endpoints not already freshly hydrated by SSR or recent tab navigation
+    // (such as non-blocking Railway summary).
     void refreshAll(false);
     document.addEventListener("visibilitychange", onVisibilityChange);
     refreshTimer = setInterval(() => {

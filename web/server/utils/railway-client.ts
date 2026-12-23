@@ -13,6 +13,8 @@ import type { FetchLike } from "./voicett-client";
 const RAILWAY_GRAPHQL_ENDPOINT = "https://backboard.railway.com/graphql/v2";
 const RAILWAY_TIMEOUT_MS = 8000;
 const RAILWAY_CACHE_TTL_MS = 120_000;
+const RAILWAY_EMPTY_METRICS_TTL_MS = 60_000;
+const MAX_RAILWAY_CACHE_ENTRIES = 64;
 // Plan & billing cycle metadata rarely changes, so cache for 6 hours (auto-invalidated on cycle rollover).
 export const RAILWAY_META_CACHE_TTL_MS = 6 * 60 * 60 * 1000;
 const ROLLING_RUN_RATE_WINDOW_MS = 7 * 24 * 3600 * 1000;
@@ -100,10 +102,35 @@ function getEdgeCache(): Cache | null {
 
 const DEFAULT_EDGE_CACHE_ORIGIN = "https://voicett.liria.me";
 
-function edgeCacheRequest(namespace: string, cacheKey: string, origin: string): Request {
+function edgeCacheRequest(namespace: string, cacheKey: string, _origin: string): Request {
     return new Request(
-        `${origin}/__internal-cache/railway-v4/${namespace}/${encodeURIComponent(cacheKey)}`,
+        `${DEFAULT_EDGE_CACHE_ORIGIN}/__internal-cache/railway-v4/${namespace}/${encodeURIComponent(cacheKey)}`,
     );
+}
+
+function setBoundedRailwayCache<T>(
+    map: Map<string, MemoryCacheEntry<T>>,
+    key: string,
+    entry: MemoryCacheEntry<T>,
+    nowMs: number,
+): void {
+    map.delete(key);
+    map.set(key, entry);
+    if (map.size <= MAX_RAILWAY_CACHE_ENTRIES) {
+        return;
+    }
+    for (const [k, v] of map) {
+        if (v.expiresAt <= nowMs) {
+            map.delete(k);
+        }
+    }
+    while (map.size > MAX_RAILWAY_CACHE_ENTRIES) {
+        const oldest = map.keys().next().value;
+        if (oldest === undefined) {
+            break;
+        }
+        map.delete(oldest);
+    }
 }
 
 function computeRemainingExpiry(
@@ -156,10 +183,15 @@ async function readCache<T extends { fetched_at: string }>(
                 const parsed = (await cachedRes.json()) as T;
                 const expiresAt = computeExpiry(parsed);
                 if (expiresAt > nowMs) {
-                    memMap.set(cacheKey, {
-                        value: parsed,
-                        expiresAt,
-                    });
+                    setBoundedRailwayCache(
+                        memMap,
+                        cacheKey,
+                        {
+                            value: parsed,
+                            expiresAt,
+                        },
+                        nowMs,
+                    );
                     return parsed;
                 }
             }
@@ -181,10 +213,15 @@ function writeCache<T>(
     nowMs: number,
     waitUntilFn?: (promise: Promise<unknown>) => void,
 ): void {
-    memMap.set(cacheKey, {
-        value,
-        expiresAt,
-    });
+    setBoundedRailwayCache(
+        memMap,
+        cacheKey,
+        {
+            value,
+            expiresAt,
+        },
+        nowMs,
+    );
     if (edgeCache) {
         const maxAgeSeconds = Math.max(1, Math.floor((expiresAt - nowMs) / 1000));
         const putWork = edgeCache
@@ -888,7 +925,11 @@ export async function fetchRailwayCostSnapshot(
             metrics,
             error: metricsErrors.length > 0 ? metricsErrors[0] : undefined,
         };
-        if (metrics.length > 0 || !environmentId) {
+        if (metrics.length > 0 || !environmentId || metricsErrors.length === 0) {
+            const ttlMs =
+                metrics.length > 0 || !environmentId
+                    ? RAILWAY_CACHE_TTL_MS
+                    : RAILWAY_EMPTY_METRICS_TTL_MS;
             writeCache(
                 metricsMemoryCache,
                 edgeCache,
@@ -896,7 +937,7 @@ export async function fetchRailwayCostSnapshot(
                 metricsKey,
                 cacheOrigin,
                 result,
-                nowMs + RAILWAY_CACHE_TTL_MS,
+                nowMs + ttlMs,
                 nowMs,
                 options?.waitUntil,
             );

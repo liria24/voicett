@@ -41,10 +41,8 @@ func TestAdminSnapshotsAndOwnerSync(t *testing.T) {
 			},
 		},
 	})
-	b.mu.Lock()
-	b.appID = snowflake.ID(111111111111111111)
-	b.appSynced = true
-	b.mu.Unlock()
+	b.appID.Store(uint64(snowflake.ID(111111111111111111)))
+	b.appSynced.Store(true)
 
 	owners, err := b.AdminOwnersSnapshot(ctx)
 	if err != nil {
@@ -65,7 +63,7 @@ func TestAdminSnapshotsAndOwnerSync(t *testing.T) {
 	if err != nil {
 		t.Fatalf("AdminOverviewSnapshot: %v", err)
 	}
-	if ov.TotalGuilds != 1 || ov.ActiveGuilds24h != 1 || ov.AudioCacheMaxBytes <= 0 {
+	if ov.TotalGuilds != 1 || ov.ActiveGuilds24h != 1 || ov.AudioCacheMaxBytes <= 0 || ov.Usage30d == nil || ov.Usage30d.Requests != 1 {
 		t.Fatalf("unexpected overview snapshot: %+v", ov)
 	}
 

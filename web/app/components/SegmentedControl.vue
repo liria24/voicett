@@ -12,6 +12,7 @@ const props = defineProps<{
 
 const emit = defineEmits<{
     "update:modelValue": [value: T];
+    hover: [value: T];
 }>();
 </script>
 
@@ -31,6 +32,8 @@ const emit = defineEmits<{
                     ? ''
                     : 'bg-white text-neutral-500 hover:text-neutral-950 dark:bg-neutral-950 dark:text-neutral-400 dark:hover:text-white'
             "
+            @pointerenter="emit('hover', opt.value)"
+            @focus="emit('hover', opt.value)"
             @click="emit('update:modelValue', opt.value)"
         />
     </UFieldGroup>

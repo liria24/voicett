@@ -115,8 +115,9 @@ type Bot struct {
 
 	mu                sync.Mutex
 	client            *bot.Client
-	appID             snowflake.ID
-	appSynced         bool
+	clientReady       atomic.Bool
+	appID             atomic.Uint64
+	appSynced         atomic.Bool
 	telCancel         context.CancelFunc
 	telDone           chan struct{}
 	feedbackCooldowns map[snowflake.ID]time.Time
@@ -362,9 +363,10 @@ func (b *Bot) TelemetrySnapshot(ctx context.Context) (speech.TelemetryResponse, 
 }
 
 // SampleAndTelemetrySnapshot samples already-running processes without waking sleeping workers
+// (bounded to a short probe budget + cooldown so admin snapshots never stall on busy engines)
 // and returns the refreshed telemetry snapshot.
 func (b *Bot) SampleAndTelemetrySnapshot(ctx context.Context) (speech.TelemetryResponse, error) {
-	b.telemetry.SampleOnce(ctx)
+	b.telemetry.SampleOnceBounded(ctx, 2*time.Second, 350*time.Millisecond)
 	return b.telemetry.Snapshot(ctx)
 }
 
@@ -509,12 +511,14 @@ func (b *Bot) Start(ctx context.Context) error {
 
 	b.mu.Lock()
 	b.client = client
+	b.clientReady.Store(true)
 	b.mu.Unlock()
 	defer func() {
 		b.mu.Lock()
 		shouldClose := b.client == client
 		if shouldClose {
 			b.client = nil
+			b.clientReady.Store(false)
 		}
 		b.mu.Unlock()
 		if shouldClose {
@@ -529,10 +533,9 @@ func (b *Bot) Start(ctx context.Context) error {
 		return fmt.Errorf("tts GetCurrentApplication: %w", err)
 	}
 	b.authz.SyncApplication(app)
-	b.mu.Lock()
-	b.appID = app.ID
-	b.appSynced = true
-	b.mu.Unlock()
+	b.appID.Store(uint64(app.ID))
+	b.appSynced.Store(true)
+	b.clientReady.Store(true)
 	emojiCtx, emojiCancel := context.WithTimeout(ctx, 10*time.Second)
 	_ = b.emojis.Sync(emojiCtx, client.Rest, app.ID, appemoji.Specs())
 	emojiCancel()
@@ -626,6 +629,7 @@ func (b *Bot) Shutdown(ctx context.Context) error {
 	b.mu.Lock()
 	client := b.client
 	b.client = nil
+	b.clientReady.Store(false)
 	b.mu.Unlock()
 	if client != nil {
 		client.Close(ctx)
@@ -643,10 +647,8 @@ func (b *Bot) onReady(e *events.Ready) {
 		defer cancel()
 		if app, err := client.Rest.GetCurrentApplication(rest.WithCtx(ctx)); err == nil {
 			b.authz.SyncApplication(app)
-			b.mu.Lock()
-			b.appID = app.ID
-			b.appSynced = true
-			b.mu.Unlock()
+			b.appID.Store(uint64(app.ID))
+			b.appSynced.Store(true)
 		}
 	}()
 }

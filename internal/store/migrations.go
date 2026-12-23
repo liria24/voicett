@@ -145,6 +145,16 @@ var mainMigrations = []migration{
 			);`,
 		},
 	},
+	{
+		version: 4,
+		stmts: []string{
+			`CREATE INDEX IF NOT EXISTS idx_user_prefs_provider_voice ON user_prefs (provider, style_id, voice_id, is_auto);`,
+			`CREATE INDEX IF NOT EXISTS idx_feedback_created ON feedback (created_at DESC, id DESC);`,
+			`DROP INDEX IF EXISTS idx_telemetry_rollup_window;`,
+			`DROP INDEX IF EXISTS idx_guild_usage_daily_day;`,
+			`DROP TABLE IF EXISTS uptime_hourly;`,
+		},
+	},
 }
 
 var audioCacheMigrations = []migration{

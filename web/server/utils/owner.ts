@@ -1,8 +1,9 @@
-import { type EnvRecord, readEnvCsv } from "./env";
+import { type EnvRecord, readEnvCsv, readEnvString } from "./env";
 import { type FetchLike, fetchVoicettOwners } from "./voicett-client";
 
 const OWNERS_CACHE_TTL_MS = 60_000;
 const OWNER_COOKIE_TTL_SECONDS = 600;
+const DEFAULT_EDGE_CACHE_ORIGIN = "https://voicett.liria.me";
 
 interface CachedOwners {
     ids: ReadonlySet<string>;
@@ -10,8 +11,32 @@ interface CachedOwners {
     synced: boolean;
 }
 
+interface EdgeOwnersPayload {
+    ids: string[];
+    fetchedAt: number;
+    synced: boolean;
+}
+
+interface WorkerCacheStorage {
+    default?: Cache;
+}
+
 let cachedOwners: CachedOwners | null = null;
 const hmacKeyCache = new Map<string, CryptoKey>();
+
+function getEdgeCache(): Cache | null {
+    if (typeof caches === "undefined") {
+        return null;
+    }
+    const storage = caches as unknown as WorkerCacheStorage;
+    return storage.default ?? null;
+}
+
+function edgeOwnersCacheRequest(baseUrl: string): Request {
+    return new Request(
+        `${DEFAULT_EDGE_CACHE_ORIGIN}/__internal-cache/owners-v1/${encodeURIComponent(baseUrl || "default")}`,
+    );
+}
 
 export function resetOwnerCacheForTest(): void {
     cachedOwners = null;
@@ -110,10 +135,12 @@ export async function verifyOwnerCookieValue(
 
 /**
  * Resolves the authoritative set of Discord Bot owner snowflake IDs:
- * 1. Dynamically queries voicett's OIDC-protected GET /v1/admin/owners (Discord Application Owner +
- *    accepted Team Owners/Admins from internal/authz) with a 60s resolved-value cache.
+ * 1. Per-isolate resolved-value memory cache (60s)
+ * 2. Cloudflare Edge Cache (`caches.default`, 60s) so cold isolates share owner lookups per PoP
+ * 3. Dynamically queries voicett's OIDC-protected GET /v1/admin/owners (Discord Application Owner +
+ *    accepted Team Owners/Admins from internal/authz).
  *    (Never shares in-flight fetch Promises across requests to respect Cloudflare Workers I/O isolation.)
- * 2. Falls back to the last cached set and optional OWNER_USER_IDS env var ONLY when voicett is
+ * 4. Falls back to the last cached set and optional OWNER_USER_IDS env var ONLY when voicett is
  *    unreachable, allowing owners to inspect outage/Railway status even while the bot is down.
  */
 export async function resolveBotOwnerIds(
@@ -122,6 +149,7 @@ export async function resolveBotOwnerIds(
         nowMs?: number;
         fetchImpl?: FetchLike;
         forceRefresh?: boolean;
+        waitUntil?: (promise: Promise<unknown>) => void;
     },
 ): Promise<{ ids: ReadonlySet<string>; source: "voicett" | "cache" | "fallback" }> {
     const nowMs = options?.nowMs ?? Date.now();
@@ -135,12 +163,46 @@ export async function resolveBotOwnerIds(
         return { ids: cachedOwners.ids, source: "cache" };
     }
 
+    const baseUrl = readEnvString(env, "VOICETT_API_BASE_URL") ?? "";
+    const edgeCache = options?.fetchImpl ? null : getEdgeCache();
+
+    if (!options?.forceRefresh && edgeCache) {
+        try {
+            const cachedRes = await edgeCache.match(edgeOwnersCacheRequest(baseUrl));
+            if (cachedRes) {
+                const parsed = (await cachedRes.json()) as Partial<EdgeOwnersPayload>;
+                if (
+                    Array.isArray(parsed.ids) &&
+                    typeof parsed.fetchedAt === "number" &&
+                    nowMs - parsed.fetchedAt < OWNERS_CACHE_TTL_MS
+                ) {
+                    const merged = new Set<string>(fallbackIds);
+                    for (const id of parsed.ids) {
+                        if (typeof id === "string" && id.trim().length > 0) {
+                            merged.add(id.trim());
+                        }
+                    }
+                    cachedOwners = {
+                        ids: merged,
+                        fetchedAt: parsed.fetchedAt,
+                        synced: parsed.synced === true,
+                    };
+                    return { ids: merged, source: "cache" };
+                }
+            }
+        } catch {
+            // Fall through to live voicett lookup on edge cache errors.
+        }
+    }
+
     try {
         const remote = await fetchVoicettOwners(env, options?.fetchImpl);
+        const remoteIds: string[] = [];
         const merged = new Set<string>();
         for (const id of remote.owner_ids) {
             const trimmed = id.trim();
             if (trimmed.length > 0) {
+                remoteIds.push(trimmed);
                 merged.add(trimmed);
             }
         }
@@ -152,6 +214,29 @@ export async function resolveBotOwnerIds(
             fetchedAt: nowMs,
             synced: remote.synced,
         };
+        if (edgeCache) {
+            const edgePayload: EdgeOwnersPayload = {
+                ids: remoteIds,
+                fetchedAt: nowMs,
+                synced: remote.synced,
+            };
+            const putWork = edgeCache
+                .put(
+                    edgeOwnersCacheRequest(baseUrl),
+                    new Response(JSON.stringify(edgePayload), {
+                        headers: {
+                            "Content-Type": "application/json",
+                            "Cache-Control": `public, max-age=${Math.floor(OWNERS_CACHE_TTL_MS / 1000)}`,
+                        },
+                    }),
+                )
+                .catch(() => undefined);
+            if (options?.waitUntil) {
+                options.waitUntil(putWork);
+            } else {
+                void putWork;
+            }
+        }
         return { ids: merged, source: "voicett" };
     } catch {
         const merged = new Set<string>(fallbackIds);
@@ -170,6 +255,7 @@ export async function isBotOwner(
     options?: {
         nowMs?: number;
         fetchImpl?: FetchLike;
+        waitUntil?: (promise: Promise<unknown>) => void;
     },
 ): Promise<boolean> {
     const target = discordUserId.trim();

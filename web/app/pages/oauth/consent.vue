@@ -1,4 +1,8 @@
 <script setup lang="ts">
+definePageMeta({
+    auth: "user",
+});
+
 useHead({
     title: "Authorize MCP Client - voicett",
 });
@@ -16,11 +20,9 @@ interface ConsentResponse {
 }
 
 const route = useRoute();
-const { user, loggedIn, ready } = useUserSession();
+const { user } = useUserSession();
 const authClient = useAuthClient();
 
-const clientInfo = ref<PublicClientInfo | null>(null);
-const loadingClient = ref(true);
 const submitting = ref<"approve" | "deny" | null>(null);
 const errorMessage = ref<string | null>(null);
 
@@ -42,6 +44,25 @@ const requestedScopes = computed(() => {
 
 const hasSignedQuery = computed(() => typeof route.query.sig === "string" && route.query.sig.length > 0);
 
+const { data: fetchedClientInfo, pending: loadingClient } = await useFetch<PublicClientInfo>(
+    "/api/auth/oauth2/public-client",
+    {
+        query: computed(() => ({ client_id: clientId.value })),
+        key: computed(() => `oauth-public-client:${clientId.value}`),
+        immediate: Boolean(clientId.value),
+        watch: [clientId],
+        default: () => ({}),
+    },
+);
+
+const clientInfo = computed<PublicClientInfo | null>(() => {
+    const val = fetchedClientInfo.value;
+    if (!val || (!val.client_id && !val.client_name && !val.client_uri && !val.icon)) {
+        return null;
+    }
+    return val;
+});
+
 const clientDisplayName = computed(() => {
     const name = clientInfo.value?.client_name?.trim();
     if (name) {
@@ -55,41 +76,6 @@ const clientDisplayName = computed(() => {
 
 const userDisplayName = computed(() => user.value?.name?.trim() || "Owner");
 const userImage = computed(() => user.value?.image ?? undefined);
-
-async function loadPublicClient(): Promise<void> {
-    if (!clientId.value) {
-        loadingClient.value = false;
-        return;
-    }
-    loadingClient.value = true;
-    try {
-        const data = await $fetch<PublicClientInfo>("/api/auth/oauth2/public-client", {
-            query: { client_id: clientId.value },
-        });
-        clientInfo.value = data;
-    } catch {
-        // Fall back to displaying client_id if public client lookup fails.
-        clientInfo.value = null;
-    } finally {
-        loadingClient.value = false;
-    }
-}
-
-watch(
-    [ready, loggedIn],
-    async ([isReady, isLoggedIn]) => {
-        if (!import.meta.client || !isReady) {
-            return;
-        }
-        if (!isLoggedIn) {
-            const search = window.location.search;
-            await navigateTo(`/login${search}`, { replace: true });
-            return;
-        }
-        await loadPublicClient();
-    },
-    { immediate: true },
-);
 
 async function submitConsent(accept: boolean): Promise<void> {
     if (submitting.value !== null) {

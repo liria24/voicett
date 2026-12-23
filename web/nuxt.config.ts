@@ -15,9 +15,21 @@ export default defineNuxtConfig({
                 { name: "robots", content: "noindex, nofollow" },
             ],
             link: [
-                { rel: "icon", type: "image/png", href: "/icon.png" },
-                { rel: "apple-touch-icon", href: "/icon.png" },
+                { rel: "icon", type: "image/png", sizes: "32x32", href: "/favicon-32.png" },
+                { rel: "apple-touch-icon", sizes: "180x180", href: "/apple-touch-icon.png" },
             ],
+        },
+    },
+
+    ui: {
+        colorMode: false,
+    },
+
+    fonts: {
+        defaults: {
+            weights: [400, 500, 600],
+            styles: ["normal"],
+            subsets: ["latin"],
         },
     },
 
@@ -29,11 +41,33 @@ export default defineNuxtConfig({
 
     routeRules: {
         "/": { redirect: { to: "/invite", status: 302 } },
-        "/uptime": {
+        "/icon.png": {
             headers: {
-                "Cache-Control": "public, max-age=30, s-maxage=60, stale-while-revalidate=300",
-                "CDN-Cache-Control": "public, max-age=60, stale-while-revalidate=300",
+                "Cache-Control": "public, max-age=604800, stale-while-revalidate=86400",
             },
+        },
+        "/icon-96.webp": {
+            headers: {
+                "Cache-Control": "public, max-age=604800, stale-while-revalidate=86400",
+            },
+        },
+        "/favicon-32.png": {
+            headers: {
+                "Cache-Control": "public, max-age=604800, stale-while-revalidate=86400",
+            },
+        },
+        "/apple-touch-icon.png": {
+            headers: {
+                "Cache-Control": "public, max-age=604800, stale-while-revalidate=86400",
+            },
+        },
+    },
+
+    hooks: {
+        "build:manifest": (manifest) => {
+            for (const entry of Object.values(manifest)) {
+                entry.prefetch = false;
+            }
         },
     },
 
@@ -41,6 +75,7 @@ export default defineNuxtConfig({
         name: "voicett-web",
         host: "cloudflare",
         publicUrl: "https://voicett.liria.me",
+        console: false,
         mcp: {
             route: "/mcp",
             auth: true,
@@ -70,6 +105,9 @@ export default defineNuxtConfig({
             nodeCompat: true,
             wrangler: {
                 name: "voicett-web",
+                placement: {
+                    mode: "smart",
+                },
                 triggers: {
                     crons: ["* * * * *"],
                 },

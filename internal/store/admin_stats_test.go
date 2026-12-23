@@ -120,4 +120,42 @@ func TestGuildUsageDailyAndAdminStats(t *testing.T) {
 	if recs["100"].DictCount != 1 || recs["100"].UserPrefCount != 2 || recs["200"].DefaultProvider != "chibi" {
 		t.Fatalf("unexpected guild admin records: %+v", recs)
 	}
+
+	knownIDs, err := st.ListKnownGuildIDs(ctx)
+	if err != nil {
+		t.Fatalf("ListKnownGuildIDs: %v", err)
+	}
+	if len(knownIDs) != 2 {
+		t.Fatalf("expected 2 known guild IDs, got %v", knownIDs)
+	}
+
+	subsetRecs, err := st.ListGuildAdminRecordsForIDs(ctx, []string{"100"})
+	if err != nil {
+		t.Fatalf("ListGuildAdminRecordsForIDs: %v", err)
+	}
+	if len(subsetRecs) != 1 || subsetRecs["100"].DictCount != 1 || subsetRecs["100"].UserPrefCount != 2 {
+		t.Fatalf("unexpected subset guild admin records: %+v", subsetRecs)
+	}
+
+	// Add an older 15-day-ago row for guild 300 to test 24h / 7d / 30d window slicing in QueryGuildActivityOverview.
+	if err := st.UpsertGuildUsageDaily(ctx, []GuildUsageDailyRow{
+		{DayUTC: "2026-12-10", GuildID: "300", Requests: 40, CacheHits: 10, Errors: 0, AudioMsSum: 80000, ActiveVCSeconds: 1800},
+		{DayUTC: "2026-12-19", GuildID: "200", Requests: 7, CacheHits: 2, Errors: 0, AudioMsSum: 14000, ActiveVCSeconds: 420},
+	}); err != nil {
+		t.Fatalf("UpsertGuildUsageDaily older rows: %v", err)
+	}
+	ov, err := st.QueryGuildActivityOverview(ctx, "2026-12-23", "2026-12-17", "2026-11-24")
+	if err != nil {
+		t.Fatalf("QueryGuildActivityOverview: %v", err)
+	}
+	if len(ov.ActiveGuilds24h) != 2 {
+		t.Fatalf("expected 2 active guilds in 24h (100, 200), got %v", ov.ActiveGuilds24h)
+	}
+	if len(ov.ActiveGuilds7d) != 2 {
+		t.Fatalf("expected 2 active guilds in 7d (100, 200), got %v", ov.ActiveGuilds7d)
+	}
+	// Remaining 2026-12-23 rows: 100 (8 req, 360s) + 200 (2 req, 120s) + 2026-12-19: 200 (7 req, 420s) + 2026-12-10: 300 (40 req, 1800s)
+	if ov.Requests30d != 57 || ov.ActiveVCSeconds30 != 2700 {
+		t.Fatalf("unexpected 30d totals: req=%d vc=%d want req=57 vc=2700", ov.Requests30d, ov.ActiveVCSeconds30)
+	}
 }

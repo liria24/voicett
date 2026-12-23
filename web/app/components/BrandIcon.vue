@@ -12,7 +12,20 @@ const props = withDefaults(
 
 const appConfig = useAppConfig();
 
-const iconSrc = computed(() => appConfig.brand?.icon ?? "/icon.png");
+const iconSrc = computed(() => appConfig.brand?.icon ?? "/icon-96.webp");
+
+const pxSize = computed(() => {
+    switch (props.size) {
+        case "xs":
+            return 20;
+        case "md":
+            return 28;
+        case "lg":
+            return 36;
+        default:
+            return 24;
+    }
+});
 
 const sizeClass = computed(() => {
     switch (props.size) {
@@ -32,6 +45,8 @@ const sizeClass = computed(() => {
     <img
         :src="iconSrc"
         :alt="props.alt"
+        :width="pxSize"
+        :height="pxSize"
         :aria-hidden="props.alt ? undefined : 'true'"
         class="shrink-0 select-none overflow-hidden object-contain"
         :class="sizeClass"

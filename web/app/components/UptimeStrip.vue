@@ -30,6 +30,24 @@ const windowOptions: readonly SegmentedOption<UptimeWindow>[] = [
 ];
 
 const hoverIndex = ref<number | null>(null);
+const barsContainerRef = ref<HTMLElement | null>(null);
+
+function onBarsPointerMove(event: PointerEvent): void {
+    const el = barsContainerRef.value;
+    const count = buckets.value.length;
+    if (!el || count === 0) {
+        return;
+    }
+    const rect = el.getBoundingClientRect();
+    if (rect.width <= 0) {
+        return;
+    }
+    const ratio = (event.clientX - rect.left) / rect.width;
+    const idx = Math.min(count - 1, Math.max(0, Math.floor(ratio * count)));
+    if (hoverIndex.value !== idx) {
+        hoverIndex.value = idx;
+    }
+}
 
 watch(
     () => props.window,
@@ -218,16 +236,20 @@ const hoveredIncident = computed(() =>
 
         <div v-else class="relative" @pointerleave="hoverIndex = null">
             <div
+                ref="barsContainerRef"
                 class="group/bars flex h-8 items-stretch gap-[2px] sm:gap-[3px]"
                 role="img"
                 aria-label="Service uptime history"
+                @pointermove="onBarsPointerMove"
             >
                 <div
                     v-for="(bucket, idx) in buckets"
                     :key="bucket.start_unix"
-                    class="flex-1 cursor-default rounded-[2px] transition-opacity duration-150 group-hover/bars:opacity-35 hover:opacity-100!"
-                    :class="barColorClass(bucket.status)"
-                    @pointerenter="hoverIndex = idx"
+                    class="flex-1 cursor-default rounded-[2px] transition-opacity duration-150"
+                    :class="[
+                        barColorClass(bucket.status),
+                        hoverIndex !== null && hoverIndex !== idx ? 'opacity-35' : '',
+                    ]"
                 />
             </div>
 

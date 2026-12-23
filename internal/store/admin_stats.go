@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"strings"
 	"time"
 )
 
@@ -69,48 +70,80 @@ func (s *Store) QueryAdminStoreStats(ctx context.Context) (AdminStoreStats, erro
 		PopularVoices:         make([]PopularVoiceStat, 0),
 	}
 
-	if err := s.main.reader.QueryRowContext(ctx, `SELECT
+	// Single grouped scan over guild_settings computes totals, feature flags, and provider breakdown.
+	gsRows, err := s.main.reader.QueryContext(ctx, `SELECT
+		default_provider,
 		COUNT(*),
 		COALESCE(SUM(CASE WHEN auto_assign_voice != 0 THEN 1 ELSE 0 END), 0),
 		COALESCE(SUM(CASE WHEN read_vc_members_only != 0 THEN 1 ELSE 0 END), 0),
 		COALESCE(SUM(CASE WHEN allow_member_dict != 0 THEN 1 ELSE 0 END), 0),
 		COALESCE(SUM(CASE WHEN auto_read_text_in_voice != 0 THEN 1 ELSE 0 END), 0)
-		FROM guild_settings;`).Scan(
-		&stats.ConfiguredGuilds,
-		&stats.AutoAssignGuilds,
-		&stats.ReadVCMembersOnlyCount,
-		&stats.AllowMemberDictCount,
-		&stats.AutoReadTiVCount,
-	); err != nil {
+		FROM guild_settings
+		GROUP BY default_provider;`)
+	if err != nil {
 		return AdminStoreStats{}, fmt.Errorf("query guild_settings summary: %w", err)
 	}
-
-	provRows, err := s.main.reader.QueryContext(ctx, `SELECT default_provider, COUNT(*) FROM guild_settings GROUP BY default_provider;`)
+	func() {
+		defer gsRows.Close()
+		for gsRows.Next() {
+			var (
+				prov      string
+				cnt       int64
+				autoAsg   int64
+				vcOnly    int64
+				allowDict int64
+				autoRead  int64
+			)
+			if scanErr := gsRows.Scan(&prov, &cnt, &autoAsg, &vcOnly, &allowDict, &autoRead); scanErr != nil {
+				err = scanErr
+				return
+			}
+			stats.ConfiguredGuilds += cnt
+			stats.AutoAssignGuilds += autoAsg
+			stats.ReadVCMembersOnlyCount += vcOnly
+			stats.AllowMemberDictCount += allowDict
+			stats.AutoReadTiVCount += autoRead
+			stats.GuildDefaultProviders[prov] = cnt
+		}
+		err = gsRows.Err()
+	}()
 	if err != nil {
-		return AdminStoreStats{}, fmt.Errorf("query guild default providers: %w", err)
-	}
-	if err := scanProviderCounts(provRows, stats.GuildDefaultProviders); err != nil {
-		return AdminStoreStats{}, err
+		return AdminStoreStats{}, fmt.Errorf("scan guild_settings summary: %w", err)
 	}
 
-	if err := s.main.reader.QueryRowContext(ctx, `SELECT
+	// Single covering-index scan over user_prefs (idx_user_prefs_provider_voice) computes totals & provider counts.
+	upRows, err := s.main.reader.QueryContext(ctx, `SELECT
+		provider,
 		COUNT(*),
 		COALESCE(SUM(CASE WHEN is_auto = 0 THEN 1 ELSE 0 END), 0),
 		COALESCE(SUM(CASE WHEN is_auto != 0 THEN 1 ELSE 0 END), 0)
-		FROM user_prefs;`).Scan(
-		&stats.TotalUserPrefs,
-		&stats.ManualUserPrefs,
-		&stats.AutoUserPrefs,
-	); err != nil {
+		FROM user_prefs
+		GROUP BY provider;`)
+	if err != nil {
 		return AdminStoreStats{}, fmt.Errorf("query user_prefs summary: %w", err)
 	}
-
-	userProvRows, err := s.main.reader.QueryContext(ctx, `SELECT provider, COUNT(*) FROM user_prefs GROUP BY provider;`)
+	func() {
+		defer upRows.Close()
+		for upRows.Next() {
+			var (
+				prov   string
+				cnt    int64
+				manual int64
+				auto   int64
+			)
+			if scanErr := upRows.Scan(&prov, &cnt, &manual, &auto); scanErr != nil {
+				err = scanErr
+				return
+			}
+			stats.TotalUserPrefs += cnt
+			stats.ManualUserPrefs += manual
+			stats.AutoUserPrefs += auto
+			stats.UserPrefProviders[prov] = cnt
+		}
+		err = upRows.Err()
+	}()
 	if err != nil {
-		return AdminStoreStats{}, fmt.Errorf("query user_prefs providers: %w", err)
-	}
-	if err := scanProviderCounts(userProvRows, stats.UserPrefProviders); err != nil {
-		return AdminStoreStats{}, err
+		return AdminStoreStats{}, fmt.Errorf("scan user_prefs summary: %w", err)
 	}
 
 	if err := s.main.reader.QueryRowContext(ctx, `SELECT COUNT(*), COUNT(DISTINCT guild_id) FROM dict_entries;`).Scan(
@@ -254,19 +287,105 @@ func (s *Store) ListGuildAdminRecords(ctx context.Context) (map[string]GuildAdmi
 	return out, nil
 }
 
-func scanProviderCounts(rows *sql.Rows, dst map[string]int64) error {
-	defer rows.Close()
-	for rows.Next() {
-		var (
-			prov  string
-			count int64
-		)
-		if err := rows.Scan(&prov, &count); err != nil {
-			return err
-		}
-		dst[prov] = count
+// ListKnownGuildIDs returns the union of guild IDs present in guild_settings, dict_entries,
+// or user_prefs without loading full settings/count aggregates for every guild.
+func (s *Store) ListKnownGuildIDs(ctx context.Context) ([]string, error) {
+	rows, err := s.main.reader.QueryContext(ctx, `
+		SELECT guild_id FROM guild_settings
+		UNION
+		SELECT DISTINCT guild_id FROM dict_entries
+		UNION
+		SELECT DISTINCT guild_id FROM user_prefs WHERE guild_id != '';`)
+	if err != nil {
+		return nil, fmt.Errorf("list known guild ids: %w", err)
 	}
-	return rows.Err()
+	return collectRows(rows, func(r *sql.Rows) (string, error) {
+		var gid string
+		if err := r.Scan(&gid); err != nil {
+			return "", err
+		}
+		return gid, nil
+	})
+}
+
+// ListGuildAdminRecordsForIDs returns per-guild settings, dictionary count, and user pref count
+// restricted strictly to the requested guild IDs (O(len(guildIDs)) memory & scans).
+func (s *Store) ListGuildAdminRecordsForIDs(ctx context.Context, guildIDs []string) (map[string]GuildAdminRecord, error) {
+	out := make(map[string]GuildAdminRecord, len(guildIDs))
+	if len(guildIDs) == 0 {
+		return out, nil
+	}
+
+	const chunkSize = 200
+	for start := 0; start < len(guildIDs); start += chunkSize {
+		end := min(start+chunkSize, len(guildIDs))
+		chunk := guildIDs[start:end]
+		args := make([]any, len(chunk))
+		placeholders := make([]string, len(chunk))
+		for i, gid := range chunk {
+			args[i] = gid
+			placeholders[i] = "?"
+		}
+		inClause := strings.Join(placeholders, ", ")
+
+		rows, err := s.main.reader.QueryContext(ctx, `SELECT
+			guild_id, default_provider, auto_assign_voice, read_vc_members_only,
+			allow_member_dict, auto_read_text_in_voice, updated_at
+			FROM guild_settings
+			WHERE guild_id IN (`+inClause+`);`, args...)
+		if err != nil {
+			return nil, fmt.Errorf("list guild_settings by ids: %w", err)
+		}
+		settingsList, err := collectRows(rows, func(r *sql.Rows) (GuildAdminRecord, error) {
+			var (
+				rec        GuildAdminRecord
+				autoAssign int
+				vcOnly     int
+				allowDict  int
+				autoRead   int
+				updatedAt  int64
+			)
+			if err := r.Scan(&rec.GuildID, &rec.DefaultProvider, &autoAssign, &vcOnly, &allowDict, &autoRead, &updatedAt); err != nil {
+				return GuildAdminRecord{}, err
+			}
+			rec.AutoAssignVoice = autoAssign != 0
+			rec.ReadVCMembersOnly = vcOnly != 0
+			rec.AllowMemberDict = allowDict != 0
+			rec.AutoReadTextInVoice = autoRead != 0
+			rec.UpdatedAt = time.Unix(updatedAt, 0).UTC()
+			return rec, nil
+		})
+		if err != nil {
+			return nil, err
+		}
+		for _, rec := range settingsList {
+			out[rec.GuildID] = rec
+		}
+
+		dictRows, err := s.main.reader.QueryContext(ctx, `SELECT guild_id, COUNT(*)
+			FROM dict_entries
+			WHERE guild_id IN (`+inClause+`)
+			GROUP BY guild_id;`, args...)
+		if err != nil {
+			return nil, fmt.Errorf("count dict_entries by guild ids: %w", err)
+		}
+		if err := mergeGuildCounts(dictRows, out, func(rec *GuildAdminRecord, cnt int64) { rec.DictCount = cnt }); err != nil {
+			return nil, err
+		}
+
+		prefRows, err := s.main.reader.QueryContext(ctx, `SELECT guild_id, COUNT(*)
+			FROM user_prefs
+			WHERE guild_id IN (`+inClause+`)
+			GROUP BY guild_id;`, args...)
+		if err != nil {
+			return nil, fmt.Errorf("count user_prefs by guild ids: %w", err)
+		}
+		if err := mergeGuildCounts(prefRows, out, func(rec *GuildAdminRecord, cnt int64) { rec.UserPrefCount = cnt }); err != nil {
+			return nil, err
+		}
+	}
+
+	return out, nil
 }
 
 func mergeGuildCounts(rows *sql.Rows, dst map[string]GuildAdminRecord, assign func(*GuildAdminRecord, int64)) error {

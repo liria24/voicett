@@ -153,6 +153,55 @@ func (s *Store) UpsertGuildUsageDaily(ctx context.Context, rows []GuildUsageDail
 	})
 }
 
+// GuildActivityOverviewRow holds active guild sets (24h/7d) and 30d scalar totals
+// computed from a single scan of guild_usage_daily.
+type GuildActivityOverviewRow struct {
+	ActiveGuilds24h   map[string]struct{}
+	ActiveGuilds7d    map[string]struct{}
+	Requests30d       int64
+	ActiveVCSeconds30 int64
+}
+
+// QueryGuildActivityOverview computes 24h/7d distinct active guild IDs and 30d scalar totals
+// in a single pass over guild_usage_daily without sorting or per-guild full aggregates.
+func (s *Store) QueryGuildActivityOverview(ctx context.Context, since24h, since7d, since30d string) (GuildActivityOverviewRow, error) {
+	out := GuildActivityOverviewRow{
+		ActiveGuilds24h: make(map[string]struct{}),
+		ActiveGuilds7d:  make(map[string]struct{}),
+	}
+	rows, err := s.MainReader().QueryContext(ctx, `SELECT
+		day_utc, guild_id, requests, active_vc_seconds
+		FROM guild_usage_daily
+		WHERE day_utc >= ?;`, since30d)
+	if err != nil {
+		return out, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var (
+			dayUTC  string
+			guildID string
+			reqs    int64
+			vcSec   int64
+		)
+		if err := rows.Scan(&dayUTC, &guildID, &reqs, &vcSec); err != nil {
+			return GuildActivityOverviewRow{}, err
+		}
+		out.Requests30d += reqs
+		out.ActiveVCSeconds30 += vcSec
+		if dayUTC >= since7d {
+			out.ActiveGuilds7d[guildID] = struct{}{}
+			if dayUTC >= since24h {
+				out.ActiveGuilds24h[guildID] = struct{}{}
+			}
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return GuildActivityOverviewRow{}, err
+	}
+	return out, nil
+}
+
 // QueryGuildUsageSince returns per-guild aggregated usage for all days >= sinceDayUTC (YYYY-MM-DD).
 func (s *Store) QueryGuildUsageSince(ctx context.Context, sinceDayUTC string) ([]GuildUsageAggregate, error) {
 	rows, err := s.MainReader().QueryContext(ctx, `SELECT

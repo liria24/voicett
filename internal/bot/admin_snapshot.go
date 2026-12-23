@@ -42,6 +42,13 @@ type ActiveVCSessionInfo struct {
 	DurationSeconds int64  `json:"duration_seconds"`
 }
 
+// UsageTotals30d carries lightweight 30-day scalar usage totals for cost-per-unit metrics
+// without requiring a full /v1/admin/guilds?limit=200 payload fetch.
+type UsageTotals30d struct {
+	Requests        int64 `json:"requests"`
+	ActiveVCSeconds int64 `json:"active_vc_seconds"`
+}
+
 // AdminOverviewResponse is served by OIDC-protected GET /v1/admin/overview.
 type AdminOverviewResponse struct {
 	Timestamp          string                   `json:"timestamp"`
@@ -52,6 +59,7 @@ type AdminOverviewResponse struct {
 	TotalGuilds        int                      `json:"total_guilds"`
 	ActiveGuilds24h    int                      `json:"active_guilds_24h"`
 	ActiveGuilds7d     int                      `json:"active_guilds_7d"`
+	Usage30d           *UsageTotals30d          `json:"usage_30d,omitempty"`
 	ChibiLoaded        bool                     `json:"chibi_loaded"`
 	AudioCacheMaxBytes int64                    `json:"audio_cache_max_bytes"`
 	Telemetry          speech.TelemetryResponse `json:"telemetry"`
@@ -138,10 +146,8 @@ func (b *Bot) AdminOwnersSnapshot(_ context.Context) (AdminOwnersResponse, error
 	}
 	slices.Sort(out)
 
-	b.mu.Lock()
-	appID := b.appID
-	synced := b.appSynced
-	b.mu.Unlock()
+	appID := snowflake.ID(b.appID.Load())
+	synced := b.appSynced.Load()
 
 	appIDStr := ""
 	if appID != 0 {
@@ -177,11 +183,7 @@ func (b *Bot) AdminOverviewSnapshot(ctx context.Context) (AdminOverviewResponse,
 		}
 	}
 
-	usage24h, err := b.telemetry.GuildUsageSince(ctx, now.Add(-24*time.Hour))
-	if err != nil {
-		return AdminOverviewResponse{}, err
-	}
-	usage7d, err := b.telemetry.GuildUsageSince(ctx, now.Add(-7*24*time.Hour))
+	activityOverview, err := b.telemetry.GuildActivityOverview(ctx, now)
 	if err != nil {
 		return AdminOverviewResponse{}, err
 	}
@@ -223,10 +225,8 @@ func (b *Bot) AdminOverviewSnapshot(ctx context.Context) (AdminOverviewResponse,
 		return strings.Compare(a.GuildID, b.GuildID)
 	})
 
-	b.mu.Lock()
-	appID := b.appID
-	discordConnected := b.client != nil && b.healthy.Load()
-	b.mu.Unlock()
+	appID := snowflake.ID(b.appID.Load())
+	discordConnected := b.clientReady.Load() && b.healthy.Load()
 	appIDStr := ""
 	if appID != 0 {
 		appIDStr = appID.String()
@@ -238,14 +238,18 @@ func (b *Bot) AdminOverviewSnapshot(ctx context.Context) (AdminOverviewResponse,
 	}
 
 	return AdminOverviewResponse{
-		Timestamp:          now.Format(time.RFC3339),
-		StartedAt:          b.startedAt.UTC().Format(time.RFC3339),
-		UptimeSeconds:      max(int64(0), int64(now.Sub(b.startedAt.UTC()).Seconds())),
-		DiscordConnected:   discordConnected,
-		ApplicationID:      appIDStr,
-		TotalGuilds:        totalGuilds,
-		ActiveGuilds24h:    len(usage24h),
-		ActiveGuilds7d:     len(usage7d),
+		Timestamp:        now.Format(time.RFC3339),
+		StartedAt:        b.startedAt.UTC().Format(time.RFC3339),
+		UptimeSeconds:    max(int64(0), int64(now.Sub(b.startedAt.UTC()).Seconds())),
+		DiscordConnected: discordConnected,
+		ApplicationID:    appIDStr,
+		TotalGuilds:      totalGuilds,
+		ActiveGuilds24h:  activityOverview.ActiveGuilds24h,
+		ActiveGuilds7d:   activityOverview.ActiveGuilds7d,
+		Usage30d: &UsageTotals30d{
+			Requests:        activityOverview.Requests30d,
+			ActiveVCSeconds: activityOverview.ActiveVCSeconds30,
+		},
 		ChibiLoaded:        b.chibi != nil && b.chibi.IsLoaded(),
 		AudioCacheMaxBytes: speech.DefaultTTSCacheMaxBytes,
 		Telemetry:          telSnap,
@@ -289,27 +293,25 @@ func (b *Bot) AdminGuildsSnapshot(ctx context.Context, rangeParam string, limit 
 		usageByGuild[u.GuildID] = u
 	}
 
-	var records map[string]store.GuildAdminRecord
-	if b.store != nil {
-		records, err = b.store.ListGuildAdminRecords(ctx)
-		if err != nil {
-			return AdminGuildsResponse{}, err
-		}
-	} else {
-		records = make(map[string]store.GuildAdminRecord)
-	}
-
 	activeSet := make(map[string]struct{})
 	for _, s := range b.pipeline.ActiveSessions() {
 		activeSet[s.GuildID.String()] = struct{}{}
 	}
 
+	// Collect candidate guild IDs first and sort strictly on activity criteria before loading
+	// per-guild settings/dict/user_prefs counts for only the top `limit` winners.
 	guildIDSet := make(map[string]struct{})
 	for _, m := range b.guildMeta.All() {
 		guildIDSet[m.ID.String()] = struct{}{}
 	}
-	for gid := range records {
-		guildIDSet[gid] = struct{}{}
+	if b.store != nil {
+		knownIDs, idErr := b.store.ListKnownGuildIDs(ctx)
+		if idErr != nil {
+			return AdminGuildsResponse{}, idErr
+		}
+		for _, gid := range knownIDs {
+			guildIDSet[gid] = struct{}{}
+		}
 	}
 	for gid := range usageByGuild {
 		guildIDSet[gid] = struct{}{}
@@ -318,8 +320,68 @@ func (b *Bot) AdminGuildsSnapshot(ctx context.Context, rangeParam string, limit 
 		guildIDSet[gid] = struct{}{}
 	}
 
-	items := make([]AdminGuildItem, 0, len(guildIDSet))
+	type guildCandidate struct {
+		guildID         string
+		activeVC        bool
+		requests        int64
+		activeVCSeconds int64
+	}
+	candidates := make([]guildCandidate, 0, len(guildIDSet))
 	for gid := range guildIDSet {
+		usage := usageByGuild[gid]
+		_, isActive := activeSet[gid]
+		candidates = append(candidates, guildCandidate{
+			guildID:         gid,
+			activeVC:        isActive,
+			requests:        usage.Requests,
+			activeVCSeconds: usage.ActiveVCSeconds,
+		})
+	}
+	slices.SortFunc(candidates, func(a, b guildCandidate) int {
+		if a.activeVC != b.activeVC {
+			if a.activeVC {
+				return -1
+			}
+			return 1
+		}
+		if a.requests != b.requests {
+			if a.requests > b.requests {
+				return -1
+			}
+			return 1
+		}
+		if a.activeVCSeconds != b.activeVCSeconds {
+			if a.activeVCSeconds > b.activeVCSeconds {
+				return -1
+			}
+			return 1
+		}
+		return strings.Compare(a.guildID, b.guildID)
+	})
+
+	total := len(candidates)
+	if len(candidates) > limit {
+		candidates = candidates[:limit]
+	}
+
+	selectedIDs := make([]string, len(candidates))
+	for i, c := range candidates {
+		selectedIDs[i] = c.guildID
+	}
+
+	var records map[string]store.GuildAdminRecord
+	if b.store != nil {
+		records, err = b.store.ListGuildAdminRecordsForIDs(ctx, selectedIDs)
+		if err != nil {
+			return AdminGuildsResponse{}, err
+		}
+	} else {
+		records = make(map[string]store.GuildAdminRecord)
+	}
+
+	items := make([]AdminGuildItem, 0, len(candidates))
+	for _, cand := range candidates {
+		gid := cand.guildID
 		var meta GuildMeta
 		if parsed, err := snowflake.Parse(gid); err == nil {
 			meta, _ = b.guildMeta.Get(parsed)
@@ -342,13 +404,12 @@ func (b *Bot) AdminGuildsSnapshot(ctx context.Context, rangeParam string, limit 
 		if usage.Requests > 0 {
 			hitRate = math.Round((float64(usage.CacheHits)/float64(usage.Requests))*1000) / 1000
 		}
-		_, isActive := activeSet[gid]
 		items = append(items, AdminGuildItem{
 			GuildID:             gid,
 			Name:                name,
 			IconURL:             meta.IconURL,
 			MemberCount:         meta.MemberCount,
-			ActiveVC:            isActive,
+			ActiveVC:            cand.activeVC,
 			DefaultProvider:     rec.DefaultProvider,
 			AutoAssignVoice:     rec.AutoAssignVoice,
 			ReadVCMembersOnly:   rec.ReadVCMembersOnly,
@@ -364,33 +425,6 @@ func (b *Bot) AdminGuildsSnapshot(ctx context.Context, rangeParam string, limit 
 			ActiveVCSeconds:     usage.ActiveVCSeconds,
 			LastActiveDay:       usage.LastActiveDay,
 		})
-	}
-
-	slices.SortFunc(items, func(a, b AdminGuildItem) int {
-		if a.ActiveVC != b.ActiveVC {
-			if a.ActiveVC {
-				return -1
-			}
-			return 1
-		}
-		if a.Requests != b.Requests {
-			if a.Requests > b.Requests {
-				return -1
-			}
-			return 1
-		}
-		if a.ActiveVCSeconds != b.ActiveVCSeconds {
-			if a.ActiveVCSeconds > b.ActiveVCSeconds {
-				return -1
-			}
-			return 1
-		}
-		return strings.Compare(a.GuildID, b.GuildID)
-	})
-
-	total := len(items)
-	if len(items) > limit {
-		items = items[:limit]
 	}
 
 	return AdminGuildsResponse{

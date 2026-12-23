@@ -31,6 +31,15 @@ useHead({
 type GuildSort = "requests" | "vc_time" | "dict";
 
 const RANGE_CACHE_TTL_MS = 30_000;
+const OVERVIEW_CACHE_TTL_MS = 30_000;
+const ACTIVITY_CACHE_TTL_MS = 300_000;
+
+interface UsageInitialPayload {
+    overview: OverviewEnvelope | null;
+    series: AdminTimeSeriesResponse | null;
+    guilds: AdminGuildsResponse | null;
+    activity: AdminDailyActivityResponse | null;
+}
 
 const selectedRange = ref<TimeRange>("7d");
 const searchQuery = ref("");
@@ -49,11 +58,78 @@ const sortOptions: readonly SegmentedOption<GuildSort>[] = [
     { value: "dict", label: "Dict" },
 ];
 
-const envelope = ref<OverviewEnvelope | null>(adminClientCache.getOverview());
-const series = ref<AdminTimeSeriesResponse | null>(adminClientCache.getSeries("7d"));
-const guilds = ref<AdminGuildsResponse | null>(adminClientCache.getGuilds("7d"));
-const activity = ref<AdminDailyActivityResponse | null>(adminClientCache.getDailyActivity());
+const reqFetch = useRequestFetch();
 
+const { data: initialData } = await useAsyncData<UsageInitialPayload>(
+    "admin-usage-initial",
+    async () => {
+        const range = selectedRange.value;
+        const [ov, ts, g, act] = await Promise.all([
+            adminClientCache.isOverviewFresh(OVERVIEW_CACHE_TTL_MS)
+                ? Promise.resolve(adminClientCache.getOverview())
+                : adminClientCache.dedup("overview", () =>
+                      reqFetch<OverviewEnvelope>("/api/admin/overview").catch(() => null),
+                  ),
+            adminClientCache.isSeriesFresh(range, RANGE_CACHE_TTL_MS)
+                ? Promise.resolve(adminClientCache.getSeries(range))
+                : adminClientCache.dedup(`timeseries:${range}`, () =>
+                      reqFetch<AdminTimeSeriesResponse>("/api/admin/timeseries", {
+                          query: { range },
+                      }).catch(() => null),
+                  ),
+            adminClientCache.isGuildsFresh(range, RANGE_CACHE_TTL_MS)
+                ? Promise.resolve(adminClientCache.getGuilds(range))
+                : adminClientCache.dedup(`guilds:${range}:100`, () =>
+                      reqFetch<AdminGuildsResponse>("/api/admin/guilds", {
+                          query: { range, limit: 100 },
+                      }).catch(() => null),
+                  ),
+            adminClientCache.isDailyActivityFresh(ACTIVITY_CACHE_TTL_MS)
+                ? Promise.resolve(adminClientCache.getDailyActivity())
+                : adminClientCache.dedup("activity:365", () =>
+                      reqFetch<AdminDailyActivityResponse>("/api/admin/activity", {
+                          query: { days: 365 },
+                      }).catch(() => null),
+                  ),
+        ]);
+        return { overview: ov, series: ts, guilds: g, activity: act };
+    },
+);
+
+const envelope = ref<OverviewEnvelope | null>(
+    initialData.value?.overview ?? adminClientCache.getOverview(),
+);
+const series = ref<AdminTimeSeriesResponse | null>(
+    initialData.value?.series ?? adminClientCache.getSeries("7d"),
+);
+const guilds = ref<AdminGuildsResponse | null>(
+    initialData.value?.guilds ?? adminClientCache.getGuilds("7d"),
+);
+const activity = ref<AdminDailyActivityResponse | null>(
+    initialData.value?.activity ?? adminClientCache.getDailyActivity(),
+);
+
+if (import.meta.client) {
+    if (initialData.value?.overview && !adminClientCache.isOverviewFresh(OVERVIEW_CACHE_TTL_MS)) {
+        adminClientCache.setOverview(initialData.value.overview);
+    }
+    if (initialData.value?.series && !adminClientCache.isSeriesFresh("7d", RANGE_CACHE_TTL_MS)) {
+        adminClientCache.setSeries("7d", initialData.value.series);
+    }
+    if (initialData.value?.guilds && !adminClientCache.isGuildsFresh("7d", RANGE_CACHE_TTL_MS)) {
+        adminClientCache.setGuilds("7d", initialData.value.guilds);
+    }
+    if (
+        initialData.value?.activity &&
+        !adminClientCache.isDailyActivityFresh(ACTIVITY_CACHE_TTL_MS)
+    ) {
+        adminClientCache.setDailyActivity(initialData.value.activity);
+    }
+}
+
+// Keep base metadata/activity fetches independent from range toggles so switching 24h/7d/30d
+// never aborts an in-flight overview or 365d activity request.
+const baseTask = useAbortableTask();
 const rangeTask = useAbortableTask();
 
 function handleAuthFailure(res: Response): boolean {
@@ -130,63 +206,116 @@ async function loadAll(force = false): Promise<void> {
     errorMessage.value = null;
     const refreshParam = force ? "&refresh=1" : "";
 
-    await rangeTask.run(async ({ signal, isCurrent }) => {
-        try {
-            const [ovRes, tsRes, gRes, actRes] = await Promise.all([
-                fetch(`/api/admin/overview${force ? "?refresh=1" : ""}`, { signal }),
-                fetch(`/api/admin/timeseries?range=${range}${refreshParam}`, { signal }),
-                fetch(`/api/admin/guilds?range=${range}&limit=100${refreshParam}`, { signal }),
-                fetch(`/api/admin/activity?days=365${refreshParam}`, { signal }),
-            ]);
-            for (const res of [ovRes, tsRes, gRes, actRes]) {
-                if (handleAuthFailure(res)) {
-                    return;
-                }
-            }
-            if (!isCurrent()) {
-                return;
-            }
-            if (force && (!ovRes.ok || !tsRes.ok || !gRes.ok || !actRes.ok)) {
-                errorMessage.value = "Some usage metrics failed to refresh.";
-            }
-            if (ovRes.ok) {
-                const data = (await ovRes.json()) as OverviewEnvelope;
-                if (isCurrent()) {
-                    envelope.value = data;
-                    adminClientCache.setOverview(data);
-                }
-            }
-            if (tsRes.ok) {
-                const data = (await tsRes.json()) as AdminTimeSeriesResponse;
-                if (isCurrent()) {
-                    adminClientCache.setSeries(range, data);
-                    if (selectedRange.value === range) {
-                        series.value = data;
+    const needOverview = force || !adminClientCache.isOverviewFresh(OVERVIEW_CACHE_TTL_MS);
+    const needActivity = force || !adminClientCache.isDailyActivityFresh(ACTIVITY_CACHE_TTL_MS);
+    const needSeries = force || !adminClientCache.isSeriesFresh(range, RANGE_CACHE_TTL_MS);
+    const needGuilds = force || !adminClientCache.isGuildsFresh(range, RANGE_CACHE_TTL_MS);
+
+    const tasks: Promise<void>[] = [];
+
+    if (needOverview || needActivity) {
+        tasks.push(
+            baseTask.run(async ({ signal, isCurrent }) => {
+                try {
+                    const [ovRes, actRes] = await Promise.all([
+                        needOverview
+                            ? fetch(`/api/admin/overview${force ? "?refresh=1" : ""}`, { signal })
+                            : Promise.resolve(null),
+                        needActivity
+                            ? fetch(`/api/admin/activity?days=365${refreshParam}`, { signal })
+                            : Promise.resolve(null),
+                    ]);
+                    for (const res of [ovRes, actRes]) {
+                        if (res && handleAuthFailure(res)) {
+                            return;
+                        }
+                    }
+                    if (!isCurrent()) {
+                        return;
+                    }
+                    if (force && ((ovRes && !ovRes.ok) || (actRes && !actRes.ok))) {
+                        errorMessage.value = "Some usage metrics failed to refresh.";
+                    }
+                    if (ovRes && ovRes.ok) {
+                        const data = (await ovRes.json()) as OverviewEnvelope;
+                        if (isCurrent()) {
+                            envelope.value = data;
+                            adminClientCache.setOverview(data);
+                        }
+                    }
+                    if (actRes && actRes.ok) {
+                        const data = (await actRes.json()) as AdminDailyActivityResponse;
+                        if (isCurrent()) {
+                            activity.value = data;
+                            adminClientCache.setDailyActivity(data);
+                        }
+                    }
+                } catch {
+                    if (force && isCurrent()) {
+                        errorMessage.value = "Failed to refresh usage metrics.";
                     }
                 }
-            }
-            if (gRes.ok) {
-                const data = (await gRes.json()) as AdminGuildsResponse;
-                if (isCurrent()) {
-                    adminClientCache.setGuilds(range, data);
-                    if (selectedRange.value === range) {
-                        guilds.value = data;
+            }),
+        );
+    }
+
+    if (needSeries || needGuilds) {
+        tasks.push(
+            rangeTask.run(async ({ signal, isCurrent }) => {
+                try {
+                    const [tsRes, gRes] = await Promise.all([
+                        needSeries
+                            ? fetch(`/api/admin/timeseries?range=${range}${refreshParam}`, {
+                                  signal,
+                              })
+                            : Promise.resolve(null),
+                        needGuilds
+                            ? fetch(`/api/admin/guilds?range=${range}&limit=100${refreshParam}`, {
+                                  signal,
+                              })
+                            : Promise.resolve(null),
+                    ]);
+                    for (const res of [tsRes, gRes]) {
+                        if (res && handleAuthFailure(res)) {
+                            return;
+                        }
+                    }
+                    if (!isCurrent()) {
+                        return;
+                    }
+                    if (force && ((tsRes && !tsRes.ok) || (gRes && !gRes.ok))) {
+                        errorMessage.value = "Some usage metrics failed to refresh.";
+                    }
+                    if (tsRes && tsRes.ok) {
+                        const data = (await tsRes.json()) as AdminTimeSeriesResponse;
+                        if (isCurrent()) {
+                            adminClientCache.setSeries(range, data);
+                            if (selectedRange.value === range) {
+                                series.value = data;
+                            }
+                        }
+                    }
+                    if (gRes && gRes.ok) {
+                        const data = (await gRes.json()) as AdminGuildsResponse;
+                        if (isCurrent()) {
+                            adminClientCache.setGuilds(range, data);
+                            if (selectedRange.value === range) {
+                                guilds.value = data;
+                            }
+                        }
+                    }
+                } catch {
+                    if (force && isCurrent()) {
+                        errorMessage.value = "Failed to refresh usage metrics.";
                     }
                 }
-            }
-            if (actRes.ok) {
-                const data = (await actRes.json()) as AdminDailyActivityResponse;
-                if (isCurrent()) {
-                    activity.value = data;
-                    adminClientCache.setDailyActivity(data);
-                }
-            }
-        } catch {
-            if (force && isCurrent()) {
-                errorMessage.value = "Failed to refresh usage metrics.";
-            }
-        }
-    });
+            }),
+        );
+    }
+
+    if (tasks.length > 0) {
+        await Promise.all(tasks);
+    }
 }
 
 onMounted(() => {
@@ -312,13 +441,9 @@ const adoptionRates = computed(() => {
     ];
 });
 
-const filteredGuilds = computed(() => {
+const sortedGuilds = computed(() => {
     const list = [...(guilds.value?.guilds ?? [])];
-    const q = searchQuery.value.trim().toLowerCase();
-    const matched = q
-        ? list.filter((g) => g.name.toLowerCase().includes(q) || g.guild_id.includes(q))
-        : list;
-    matched.sort((a, b) => {
+    list.sort((a, b) => {
         if (sortBy.value === "vc_time") {
             return b.active_vc_seconds - a.active_vc_seconds || b.requests - a.requests;
         }
@@ -327,11 +452,21 @@ const filteredGuilds = computed(() => {
         }
         return b.requests - a.requests || b.active_vc_seconds - a.active_vc_seconds;
     });
-    return matched;
+    return list;
 });
 
-const overviewPending = computed(() => rangeTask.loading.value && envelope.value === null);
-const activityPending = computed(() => rangeTask.loading.value && activity.value === null);
+const filteredGuilds = computed(() => {
+    const q = searchQuery.value.trim().toLowerCase();
+    if (!q) {
+        return sortedGuilds.value;
+    }
+    return sortedGuilds.value.filter(
+        (g) => g.name.toLowerCase().includes(q) || g.guild_id.includes(q),
+    );
+});
+
+const overviewPending = computed(() => baseTask.loading.value && envelope.value === null);
+const activityPending = computed(() => baseTask.loading.value && activity.value === null);
 const seriesPending = computed(() => rangeTask.loading.value && series.value === null);
 const guildsPending = computed(() => rangeTask.loading.value && guilds.value === null);
 </script>
@@ -340,7 +475,7 @@ const guildsPending = computed(() => rangeTask.loading.value && guilds.value ===
     <AdminPanel
         id="usage"
         title="Usage"
-        :loading="rangeTask.loading.value"
+        :loading="baseTask.loading.value || rangeTask.loading.value"
         @refresh="loadAll(true)"
     >
         <template #controls>
@@ -589,7 +724,11 @@ const guildsPending = computed(() => rangeTask.loading.value && guilds.value ===
                         </tr>
                     </thead>
                     <tbody class="divide-y divide-neutral-100 dark:divide-neutral-900">
-                        <tr v-for="g in filteredGuilds" :key="g.guild_id">
+                        <tr
+                            v-for="g in filteredGuilds"
+                            :key="g.guild_id"
+                            class="[content-visibility:auto] [contain-intrinsic-size:auto_56px]"
+                        >
                             <td class="py-3 pr-4">
                                 <div class="flex items-center gap-2.5">
                                     <UAvatar

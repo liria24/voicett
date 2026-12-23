@@ -131,6 +131,11 @@ export interface AdminOwnersResponse {
     synced: boolean;
 }
 
+export interface UsageTotals30d {
+    requests: number;
+    active_vc_seconds: number;
+}
+
 export interface AdminOverviewResponse {
     timestamp: string;
     started_at: string;
@@ -140,6 +145,7 @@ export interface AdminOverviewResponse {
     total_guilds: number;
     active_guilds_24h: number;
     active_guilds_7d: number;
+    usage_30d?: UsageTotals30d;
     chibi_loaded: boolean;
     audio_cache_max_bytes: number;
     telemetry: TelemetryResponse;

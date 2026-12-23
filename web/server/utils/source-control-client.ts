@@ -33,6 +33,9 @@ export const SOURCE_CONTROL_CACHE_TTL_MS = 120_000;
 export const SOURCE_CONTROL_USER_AGENT = "voicett-admin/1.0 (+https://voicett.liria.me)";
 const SOURCE_CONTROL_TIMEOUT_MS = 10_000;
 const DEFAULT_EDGE_CACHE_ORIGIN = "https://voicett.liria.me";
+const GITHUB_JWT_LIFETIME_SECONDS = 540;
+const GITHUB_TOKEN_REFRESH_MARGIN_MS = 60_000;
+const MAX_SC_CACHE_ENTRIES = 64;
 
 const SECURITY_ALERT_KINDS = [
     "dependency",
@@ -82,7 +85,39 @@ interface MemoryCacheEntry<T> {
     expiresAt: number;
 }
 
+interface CommonSourceControlSlice {
+    fetched_at: string;
+    repo: SourceControlRepoInfo;
+    repo_ok: boolean;
+    ci_runs: SourceControlCiRunItem[];
+    ci_ok: boolean;
+    ci_rate_limit?: SourceControlRateLimit;
+    security_alerts: SourceControlSecurityAlert[];
+    security_sources: SecurityScannerStatus[];
+    errors: string[];
+}
+
+interface CachedInstallationToken {
+    token: string;
+    expiresAtMs: number;
+}
+
 const snapshotMemoryCache = new Map<string, MemoryCacheEntry<SourceControlSnapshot>>();
+const commonMemoryCache = new Map<string, MemoryCacheEntry<CommonSourceControlSlice>>();
+const installationTokenCache = new Map<string, CachedInstallationToken>();
+const rsaSigningKeyCache = new Map<string, CryptoKey>();
+
+function setBoundedMap<V>(map: Map<string, V>, key: string, value: V, maxSize = MAX_SC_CACHE_ENTRIES): void {
+    map.delete(key);
+    map.set(key, value);
+    while (map.size > maxSize) {
+        const oldest = map.keys().next().value;
+        if (oldest === undefined) {
+            break;
+        }
+        map.delete(oldest);
+    }
+}
 
 interface WorkerCacheStorage {
     default?: Cache;
@@ -96,9 +131,9 @@ function getEdgeCache(): Cache | null {
     return storage.default ?? null;
 }
 
-function edgeCacheRequest(namespace: string, cacheKey: string, origin: string): Request {
+function edgeCacheRequest(namespace: string, cacheKey: string): Request {
     return new Request(
-        `${origin}/__internal-cache/source-control-v1/${namespace}/${encodeURIComponent(cacheKey)}`,
+        `${DEFAULT_EDGE_CACHE_ORIGIN}/__internal-cache/source-control-v2/${namespace}/${encodeURIComponent(cacheKey)}`,
     );
 }
 
@@ -113,7 +148,6 @@ function computeRemainingExpiry(fetchedAtIso: string, ttlMs: number, nowMs: numb
 async function readSnapshotCache(
     cacheKey: string,
     edgeCache: Cache | null,
-    cacheOrigin: string,
     nowMs: number,
 ): Promise<SourceControlSnapshot | null> {
     const hit = snapshotMemoryCache.get(cacheKey);
@@ -122,9 +156,7 @@ async function readSnapshotCache(
     }
     if (edgeCache) {
         try {
-            const cachedRes = await edgeCache.match(
-                edgeCacheRequest("snapshot", cacheKey, cacheOrigin),
-            );
+            const cachedRes = await edgeCache.match(edgeCacheRequest("snapshot", cacheKey));
             if (cachedRes) {
                 const parsed = (await cachedRes.json()) as SourceControlSnapshot;
                 const expiresAt = computeRemainingExpiry(
@@ -133,7 +165,7 @@ async function readSnapshotCache(
                     nowMs,
                 );
                 if (expiresAt > nowMs) {
-                    snapshotMemoryCache.set(cacheKey, { value: parsed, expiresAt });
+                    setBoundedMap(snapshotMemoryCache, cacheKey, { value: parsed, expiresAt });
                     return parsed;
                 }
             }
@@ -147,18 +179,78 @@ async function readSnapshotCache(
 function writeSnapshotCache(
     cacheKey: string,
     edgeCache: Cache | null,
-    cacheOrigin: string,
     value: SourceControlSnapshot,
     nowMs: number,
     waitUntilFn?: (promise: Promise<unknown>) => void,
 ): void {
     const expiresAt = nowMs + SOURCE_CONTROL_CACHE_TTL_MS;
-    snapshotMemoryCache.set(cacheKey, { value, expiresAt });
+    setBoundedMap(snapshotMemoryCache, cacheKey, { value, expiresAt });
     if (edgeCache) {
         const maxAgeSeconds = Math.max(1, Math.floor(SOURCE_CONTROL_CACHE_TTL_MS / 1000));
         const putWork = edgeCache
             .put(
-                edgeCacheRequest("snapshot", cacheKey, cacheOrigin),
+                edgeCacheRequest("snapshot", cacheKey),
+                new Response(JSON.stringify(value), {
+                    headers: {
+                        "Content-Type": "application/json",
+                        "Cache-Control": `public, max-age=${maxAgeSeconds}`,
+                    },
+                }),
+            )
+            .catch(() => undefined);
+        if (waitUntilFn) {
+            waitUntilFn(putWork);
+        } else {
+            void putWork;
+        }
+    }
+}
+
+async function readCommonSliceCache(
+    repoFullName: string,
+    edgeCache: Cache | null,
+    nowMs: number,
+): Promise<CommonSourceControlSlice | null> {
+    const hit = commonMemoryCache.get(repoFullName);
+    if (hit && hit.expiresAt > nowMs) {
+        return hit.value;
+    }
+    if (edgeCache) {
+        try {
+            const cachedRes = await edgeCache.match(edgeCacheRequest("common", repoFullName));
+            if (cachedRes) {
+                const parsed = (await cachedRes.json()) as CommonSourceControlSlice;
+                const expiresAt = computeRemainingExpiry(
+                    parsed.fetched_at,
+                    SOURCE_CONTROL_CACHE_TTL_MS,
+                    nowMs,
+                );
+                if (expiresAt > nowMs) {
+                    setBoundedMap(commonMemoryCache, repoFullName, { value: parsed, expiresAt });
+                    return parsed;
+                }
+            }
+        } catch {
+            // Fall through to live fetch on edge cache errors.
+        }
+    }
+    return null;
+}
+
+function writeCommonSliceCache(
+    repoFullName: string,
+    edgeCache: Cache | null,
+    value: CommonSourceControlSlice,
+    nowMs: number,
+    waitUntilFn?: (promise: Promise<unknown>) => void,
+): void {
+    const expiresAt = nowMs + SOURCE_CONTROL_CACHE_TTL_MS;
+    setBoundedMap(commonMemoryCache, repoFullName, { value, expiresAt });
+    if (edgeCache) {
+        const maxAgeSeconds = Math.max(1, Math.floor(SOURCE_CONTROL_CACHE_TTL_MS / 1000));
+        const putWork = edgeCache
+            .put(
+                edgeCacheRequest("common", repoFullName),
                 new Response(JSON.stringify(value), {
                     headers: {
                         "Content-Type": "application/json",
@@ -177,13 +269,18 @@ function writeSnapshotCache(
 
 export function resetSourceControlCacheForTest(): void {
     snapshotMemoryCache.clear();
+    commonMemoryCache.clear();
+    installationTokenCache.clear();
+    rsaSigningKeyCache.clear();
 }
 
 export function invalidateSourceControlSnapshotCache(repoFullName?: string): void {
     if (!repoFullName) {
         snapshotMemoryCache.clear();
+        commonMemoryCache.clear();
         return;
     }
+    commonMemoryCache.delete(repoFullName);
     for (const key of snapshotMemoryCache.keys()) {
         if (key.startsWith(`${repoFullName}:`)) {
             snapshotMemoryCache.delete(key);
@@ -357,9 +454,225 @@ export function createGitHubUserAgentFetch(baseFetch: ForgeFetchLike = fetch): F
     };
 }
 
+function toBase64UrlBytes(bytes: Uint8Array): string {
+    let binary = "";
+    for (const b of bytes) {
+        binary += String.fromCharCode(b);
+    }
+    return btoa(binary).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/g, "");
+}
+
+function toBase64UrlString(text: string): string {
+    return btoa(text).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/g, "");
+}
+
+function derLengthBytes(length: number): number[] {
+    if (length < 128) {
+        return [length];
+    }
+    const bytes: number[] = [];
+    let remaining = length;
+    while (remaining > 0) {
+        bytes.unshift(remaining & 0xff);
+        remaining >>= 8;
+    }
+    return [0x80 | bytes.length, ...bytes];
+}
+
+function wrapPkcs1InPkcs8(der: Uint8Array): Uint8Array<ArrayBuffer> {
+    const algorithm = [
+        0x30, 0x0d, 0x06, 0x09, 0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x01, 0x05, 0x00,
+    ];
+    const octetString = [0x04, ...derLengthBytes(der.length), ...der];
+    const contents = [0x02, 0x01, 0x00, ...algorithm, ...octetString];
+    const wrapped = [0x30, ...derLengthBytes(contents.length), ...contents];
+    const out = new Uint8Array(new ArrayBuffer(wrapped.length));
+    out.set(wrapped);
+    return out;
+}
+
+async function importGitHubAppSigningKey(privateKeyPem: string): Promise<CryptoKey> {
+    const cached = rsaSigningKeyCache.get(privateKeyPem);
+    if (cached) {
+        return cached;
+    }
+    const isPkcs1 = privateKeyPem.includes("BEGIN RSA PRIVATE KEY");
+    const body = privateKeyPem.replace(/-----(?:BEGIN|END)[^-]+-----/g, "").replace(/\s+/g, "");
+    const binary = atob(body);
+    const der = new Uint8Array(new ArrayBuffer(binary.length));
+    for (let i = 0; i < binary.length; i++) {
+        der[i] = binary.charCodeAt(i);
+    }
+    const pkcs8: Uint8Array<ArrayBuffer> = isPkcs1 ? wrapPkcs1InPkcs8(der) : der;
+    const key = await crypto.subtle.importKey(
+        "pkcs8",
+        pkcs8,
+        { name: "RSASSA-PKCS1-v1_5", hash: "SHA-256" },
+        false,
+        ["sign"],
+    );
+    setBoundedMap(rsaSigningKeyCache, privateKeyPem, key, 4);
+    return key;
+}
+
+async function signGitHubAppJwt(appId: number, privateKeyPem: string, nowMs: number): Promise<string> {
+    const key = await importGitHubAppSigningKey(privateKeyPem);
+    const nowSec = Math.floor(nowMs / 1000);
+    const header = toBase64UrlString(JSON.stringify({ alg: "RS256", typ: "JWT" }));
+    const payload = toBase64UrlString(
+        JSON.stringify({
+            iss: String(appId),
+            iat: nowSec - 60,
+            exp: nowSec + GITHUB_JWT_LIFETIME_SECONDS,
+        }),
+    );
+    const signingInput = `${header}.${payload}`;
+    const sig = await crypto.subtle.sign(
+        "RSASSA-PKCS1-v1_5",
+        key,
+        new TextEncoder().encode(signingInput),
+    );
+    return `${signingInput}.${toBase64UrlBytes(new Uint8Array(sig))}`;
+}
+
+/**
+ * Exchanges & caches GitHub App Installation Access Tokens (1h lifetime) across requests in
+ * per-isolate memory + Cloudflare `caches.default` (resolved values only, no cross-request
+ * Promise sharing) so every request avoids RSA signing + POST /access_tokens round-trips.
+ */
+export async function getCachedInstallationToken(
+    config: SourceControlConfig,
+    options?: {
+        fetchImpl?: ForgeFetchLike;
+        waitUntil?: (promise: Promise<unknown>) => void;
+        nowMs?: number;
+        timeoutMs?: number;
+    },
+): Promise<string> {
+    if (!config.configured || !config.appId || !config.privateKey || !config.installationId) {
+        throw new SourceControlError(
+            503,
+            "source_control_unconfigured",
+            config.error ?? "GitHub App credentials are not configured.",
+        );
+    }
+    const nowMs = options?.nowMs ?? Date.now();
+    const tokenKey = `${config.appId}:${config.installationId}`;
+    const mem = installationTokenCache.get(tokenKey);
+    if (mem && mem.expiresAtMs - GITHUB_TOKEN_REFRESH_MARGIN_MS > nowMs) {
+        return mem.token;
+    }
+
+    const edgeCache = options?.fetchImpl ? null : getEdgeCache();
+    if (edgeCache) {
+        try {
+            const cachedRes = await edgeCache.match(edgeCacheRequest("install-token", tokenKey));
+            if (cachedRes) {
+                const parsed = (await cachedRes.json()) as Partial<CachedInstallationToken>;
+                if (
+                    typeof parsed.token === "string" &&
+                    parsed.token.length > 0 &&
+                    typeof parsed.expiresAtMs === "number" &&
+                    parsed.expiresAtMs - GITHUB_TOKEN_REFRESH_MARGIN_MS > nowMs
+                ) {
+                    const entry: CachedInstallationToken = {
+                        token: parsed.token,
+                        expiresAtMs: parsed.expiresAtMs,
+                    };
+                    setBoundedMap(installationTokenCache, tokenKey, entry, 8);
+                    return entry.token;
+                }
+            }
+        } catch {
+            // Fall through to live token exchange on edge cache errors.
+        }
+    }
+
+    const jwt = await signGitHubAppJwt(config.appId, config.privateKey, nowMs);
+    const fetchImpl = createGitHubUserAgentFetch(options?.fetchImpl);
+    const controller = new AbortController();
+    const timer = setTimeout(
+        () => controller.abort(),
+        options?.timeoutMs ?? SOURCE_CONTROL_TIMEOUT_MS,
+    );
+    let res: Response;
+    try {
+        res = await fetchImpl(
+            `https://api.github.com/app/installations/${config.installationId}/access_tokens`,
+            {
+                method: "POST",
+                headers: {
+                    Accept: "application/vnd.github+json",
+                    Authorization: `Bearer ${jwt}`,
+                    "X-GitHub-Api-Version": "2022-11-28",
+                },
+                signal: controller.signal,
+            },
+        );
+    } finally {
+        clearTimeout(timer);
+    }
+
+    if (!res.ok) {
+        throw new SourceControlError(
+            res.status === 401 || res.status === 403 ? res.status : 502,
+            "github_token_exchange_failed",
+            `GitHub installation token exchange failed (HTTP ${res.status}).`,
+        );
+    }
+
+    const payload: unknown = await res.json();
+    if (!isRecord(payload) || typeof payload.token !== "string" || payload.token.length === 0) {
+        throw new SourceControlError(
+            502,
+            "github_token_exchange_invalid",
+            "GitHub installation token response did not include a token.",
+        );
+    }
+
+    const parsedExpiry =
+        typeof payload.expires_at === "string" ? Date.parse(payload.expires_at) : Number.NaN;
+    const expiresAtMs = Number.isFinite(parsedExpiry) ? parsedExpiry : nowMs + 55 * 60 * 1000;
+    const entry: CachedInstallationToken = {
+        token: payload.token,
+        expiresAtMs,
+    };
+    setBoundedMap(installationTokenCache, tokenKey, entry, 8);
+
+    if (edgeCache) {
+        const ttlSec = Math.max(
+            30,
+            Math.floor((expiresAtMs - GITHUB_TOKEN_REFRESH_MARGIN_MS - nowMs) / 1000),
+        );
+        const putWork = edgeCache
+            .put(
+                edgeCacheRequest("install-token", tokenKey),
+                new Response(JSON.stringify(entry), {
+                    headers: {
+                        "Content-Type": "application/json",
+                        "Cache-Control": `private, max-age=${ttlSec}`,
+                    },
+                }),
+            )
+            .catch(() => undefined);
+        if (options?.waitUntil) {
+            options.waitUntil(putWork);
+        } else {
+            void putWork;
+        }
+    }
+
+    return entry.token;
+}
+
 export function createSourceControlProvider(
     config: SourceControlConfig,
-    options?: { readOnly?: boolean; timeoutMs?: number; fetchImpl?: ForgeFetchLike },
+    options?: {
+        readOnly?: boolean;
+        timeoutMs?: number;
+        fetchImpl?: ForgeFetchLike;
+        waitUntil?: (promise: Promise<unknown>) => void;
+    },
 ): ForgeProvider {
     if (!config.configured || !config.appId || !config.privateKey || !config.installationId) {
         throw new SourceControlError(
@@ -370,10 +683,13 @@ export function createSourceControlProvider(
     }
     return github({
         auth: {
-            type: "app",
-            appId: config.appId,
-            privateKey: config.privateKey,
-            installationId: config.installationId,
+            type: "token",
+            token: () =>
+                getCachedInstallationToken(config, {
+                    fetchImpl: options?.fetchImpl,
+                    waitUntil: options?.waitUntil,
+                    timeoutMs: options?.timeoutMs,
+                }),
         },
         readOnly: options?.readOnly ?? config.readOnly,
         timeout: options?.timeoutMs ?? SOURCE_CONTROL_TIMEOUT_MS,
@@ -670,65 +986,159 @@ export async function fetchSourceControlSnapshot(
     }
 
     const cacheKey = `${config.repoFullName}:${state}:${config.readOnly ? "ro" : "rw"}`;
-    const cacheOrigin = options?.cacheOrigin ?? DEFAULT_EDGE_CACHE_ORIGIN;
     const edgeCache = options?.provider ? null : getEdgeCache();
 
     if (!options?.refresh) {
-        const hit = await readSnapshotCache(cacheKey, edgeCache, cacheOrigin, nowMs);
+        const hit = await readSnapshotCache(cacheKey, edgeCache, nowMs);
         if (hit) {
             return { ...hit, cached: true };
         }
     }
 
     const provider =
-        options?.provider ?? createSourceControlProvider(config, { readOnly: true });
+        options?.provider ??
+        createSourceControlProvider(config, {
+            readOnly: true,
+            waitUntil: options?.waitUntil,
+        });
     const repoRef = makeRepoRef(provider, config.repoOwner, config.repoName);
 
-    const [repoRes, prRes, issueRes, ciRes, ...alertResults] = await Promise.allSettled([
-        provider.repos.get(repoRef),
-        provider.threads
-            .list(repoRef, {
-                kind: "pull_request",
-                state,
-                perPage: 30,
-                sort: "updated",
-                direction: "desc",
-            })
-            .page(),
-        provider.threads
-            .list(repoRef, {
-                kind: "issue",
-                state,
-                perPage: 30,
-                sort: "updated",
-                direction: "desc",
-            })
-            .page(),
-        provider.ci.runs(repoRef, { perPage: 15 }).page(),
-        ...SECURITY_ALERT_KINDS.map((kind) =>
-            provider.securityAlerts.list(repoRef, { kind, state: "open", perPage: 30 }).page(),
-        ),
-    ]);
+    const cachedCommon = options?.refresh
+        ? null
+        : await readCommonSliceCache(config.repoFullName, edgeCache, nowMs);
 
-    const errors: string[] = [];
-    let repoInfo: SourceControlRepoInfo = baseRepo;
-    let successCount = 0;
+    const prPromise = provider.threads
+        .list(repoRef, {
+            kind: "pull_request",
+            state,
+            perPage: 30,
+            sort: "updated",
+            direction: "desc",
+        })
+        .page();
+    const issuePromise = provider.threads
+        .list(repoRef, {
+            kind: "issue",
+            state,
+            perPage: 30,
+            sort: "updated",
+            direction: "desc",
+        })
+        .page();
 
-    if (repoRes.status === "fulfilled") {
-        successCount++;
-        const r = repoRes.value;
-        repoInfo = {
-            owner: r.ref.owner,
-            name: r.ref.name,
-            full_name: `${r.ref.owner}/${r.ref.name}`,
-            default_branch: r.defaultBranch,
-            visibility: r.visibility,
-            url: r.url ?? baseRepo.url,
-            open_issues_count: r.openIssueCount,
-        };
+    let commonSlice: CommonSourceControlSlice;
+    let prRes: PromiseSettledResult<Page<Thread>>;
+    let issueRes: PromiseSettledResult<Page<Thread>>;
+
+    if (cachedCommon) {
+        [prRes, issueRes] = await Promise.allSettled([prPromise, issuePromise]);
+        commonSlice = cachedCommon;
     } else {
-        errors.push(`repo: ${getErrorMessage(repoRes.reason, "failed to load repository")}`);
+        const [settledPr, settledIssue, repoRes, ciRes, ...alertResults] = await Promise.allSettled([
+            prPromise,
+            issuePromise,
+            provider.repos.get(repoRef),
+            provider.ci.runs(repoRef, { perPage: 15 }).page(),
+            ...SECURITY_ALERT_KINDS.map((kind) =>
+                provider.securityAlerts.list(repoRef, { kind, state: "open", perPage: 30 }).page(),
+            ),
+        ]);
+        prRes = settledPr;
+        issueRes = settledIssue;
+
+        const commonErrors: string[] = [];
+        let repoInfo: SourceControlRepoInfo = baseRepo;
+        let repoOk = false;
+
+        if (repoRes.status === "fulfilled") {
+            repoOk = true;
+            const r = repoRes.value;
+            repoInfo = {
+                owner: r.ref.owner,
+                name: r.ref.name,
+                full_name: `${r.ref.owner}/${r.ref.name}`,
+                default_branch: r.defaultBranch,
+                visibility: r.visibility,
+                url: r.url ?? baseRepo.url,
+                open_issues_count: r.openIssueCount,
+            };
+        } else {
+            commonErrors.push(`repo: ${getErrorMessage(repoRes.reason, "failed to load repository")}`);
+        }
+
+        let ciRateLimit: SourceControlRateLimit | undefined;
+        let ciOk = false;
+        const ciRuns: SourceControlCiRunItem[] = [];
+        if (ciRes.status === "fulfilled") {
+            ciOk = true;
+            ciRateLimit = mapRateLimit(ciRes.value.rateLimit);
+            for (const run of ciRes.value.items) {
+                ciRuns.push(mapCiRun(run));
+            }
+        } else if (!isUnavailableAlertError(ciRes.reason)) {
+            commonErrors.push(`ci: ${getErrorMessage(ciRes.reason, "failed to load CI runs")}`);
+        }
+
+        const securityAlerts: SourceControlSecurityAlert[] = [];
+        const securitySources: SecurityScannerStatus[] = [];
+
+        for (let i = 0; i < SECURITY_ALERT_KINDS.length; i++) {
+            const kind: GitHubAlertKind = SECURITY_ALERT_KINDS[i]!;
+            const source = mapAlertKindToSource(kind);
+            const settled = alertResults[i];
+            if (!settled) {
+                continue;
+            }
+            if (settled.status === "fulfilled") {
+                const mapped = settled.value.items.map(mapSecurityAlert);
+                securityAlerts.push(...mapped);
+                securitySources.push({
+                    source,
+                    status: "ok",
+                    count: mapped.length,
+                });
+            } else if (isUnavailableAlertError(settled.reason)) {
+                securitySources.push({
+                    source,
+                    status: "unavailable",
+                    detail: "Not enabled or app permission not granted",
+                    count: 0,
+                });
+            } else {
+                securitySources.push({
+                    source,
+                    status: "error",
+                    detail: getErrorMessage(settled.reason, "failed to query alerts"),
+                    count: 0,
+                });
+            }
+        }
+
+        commonSlice = {
+            fetched_at: fetchedAt,
+            repo: repoInfo,
+            repo_ok: repoOk,
+            ci_runs: ciRuns,
+            ci_ok: ciOk,
+            ci_rate_limit: ciRateLimit,
+            security_alerts: sortSecurityAlertsBySeverity(securityAlerts),
+            security_sources: securitySources,
+            errors: commonErrors,
+        };
+
+        if (repoOk || ciOk || securityAlerts.length > 0) {
+            writeCommonSliceCache(
+                config.repoFullName,
+                edgeCache,
+                commonSlice,
+                nowMs,
+                options?.waitUntil,
+            );
+        }
     }
+
+    const errors: string[] = [...commonSlice.errors];
+    let successCount = (commonSlice.repo_ok ? 1 : 0) + (commonSlice.ci_ok ? 1 : 0);
 
     let prPage: Page<Thread> | null = null;
     const pullRequests: SourceControlThreadItem[] = [];
@@ -756,53 +1166,6 @@ export async function fetchSourceControlSnapshot(
         errors.push(`issues: ${getErrorMessage(issueRes.reason, "failed to load issues")}`);
     }
 
-    let ciPage: Page<CiRun> | null = null;
-    const ciRuns: SourceControlCiRunItem[] = [];
-    if (ciRes.status === "fulfilled") {
-        successCount++;
-        ciPage = ciRes.value;
-        for (const run of ciRes.value.items) {
-            ciRuns.push(mapCiRun(run));
-        }
-    } else if (!isUnavailableAlertError(ciRes.reason)) {
-        errors.push(`ci: ${getErrorMessage(ciRes.reason, "failed to load CI runs")}`);
-    }
-
-    const securityAlerts: SourceControlSecurityAlert[] = [];
-    const securitySources: SecurityScannerStatus[] = [];
-
-    for (let i = 0; i < SECURITY_ALERT_KINDS.length; i++) {
-        const kind: GitHubAlertKind = SECURITY_ALERT_KINDS[i]!;
-        const source = mapAlertKindToSource(kind);
-        const settled = alertResults[i];
-        if (!settled) {
-            continue;
-        }
-        if (settled.status === "fulfilled") {
-            const mapped = settled.value.items.map(mapSecurityAlert);
-            securityAlerts.push(...mapped);
-            securitySources.push({
-                source,
-                status: "ok",
-                count: mapped.length,
-            });
-        } else if (isUnavailableAlertError(settled.reason)) {
-            securitySources.push({
-                source,
-                status: "unavailable",
-                detail: "Not enabled or app permission not granted",
-                count: 0,
-            });
-        } else {
-            securitySources.push({
-                source,
-                status: "error",
-                detail: getErrorMessage(settled.reason, "failed to query alerts"),
-                count: 0,
-            });
-        }
-    }
-
     const dependencyPrs = pullRequests.filter((pr) => pr.is_dependency_pr);
     const available = successCount > 0;
     const snapshot: SourceControlSnapshot = {
@@ -813,18 +1176,18 @@ export async function fetchSourceControlSnapshot(
         cached: false,
         error: errors.length > 0 ? errors.join(" · ") : undefined,
         state,
-        repo: repoInfo,
-        rate_limit: pickLatestRateLimit([prPage, issuePage, ciPage]),
+        repo: commonSlice.repo,
+        rate_limit: pickLatestRateLimit([prPage, issuePage]) ?? commonSlice.ci_rate_limit,
         pull_requests: pullRequests,
         issues,
         dependency_prs: dependencyPrs,
-        ci_runs: ciRuns,
-        security_alerts: sortSecurityAlertsBySeverity(securityAlerts),
-        security_sources: securitySources,
+        ci_runs: commonSlice.ci_runs,
+        security_alerts: commonSlice.security_alerts,
+        security_sources: commonSlice.security_sources,
     };
 
     if (available) {
-        writeSnapshotCache(cacheKey, edgeCache, cacheOrigin, snapshot, nowMs, options?.waitUntil);
+        writeSnapshotCache(cacheKey, edgeCache, snapshot, nowMs, options?.waitUntil);
     }
 
     return snapshot;
