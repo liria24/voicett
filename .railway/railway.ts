@@ -13,6 +13,16 @@ export default defineRailway(() => {
         build: {
             builder: "DOCKERFILE",
             dockerfilePath: "Dockerfile",
+            watchPatterns: [
+                "cmd/**",
+                "csrc/**",
+                "internal/**",
+                "Dockerfile",
+                ".dockerignore",
+                "go.mod",
+                "go.sum",
+                "THIRD_PARTY_NOTICES.md",
+            ],
         },
         deploy: {
             healthcheckPath: "/health",

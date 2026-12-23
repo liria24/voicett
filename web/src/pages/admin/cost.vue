@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import type { Deferred } from "@void/vue";
-import { computed, ref, watch } from "vue";
+import { computed, onBeforeUnmount, onMounted, ref, watch } from "vue";
 import AdminShell from "../../components/AdminShell.vue";
 import LineChart, { type ChartSeries } from "../../components/LineChart.vue";
 import StatCard from "../../components/StatCard.vue";
@@ -18,6 +18,8 @@ import {
     formatUsd,
 } from "../../utils/format";
 
+type CostRange = "24h" | "7d";
+
 const props = defineProps<{
     owner: OwnerProfile;
     initialRailway: Deferred<RailwayCostSnapshot>;
@@ -25,10 +27,11 @@ const props = defineProps<{
     initialGuilds30d: Deferred<AdminGuildsResponse | null>;
 }>();
 
-const selectedRange = ref<"24h" | "7d">("24h");
-const railway = ref<RailwayCostSnapshot | null>(
-    props.initialRailway.value ?? adminClientCache.railwayByRange["24h"] ?? null,
-);
+const selectedRange = ref<CostRange>("24h");
+const snapshotsByRange = ref<Partial<Record<CostRange, RailwayCostSnapshot>>>({
+    "24h": props.initialRailway.value ?? adminClientCache.railwayByRange["24h"],
+    "7d": adminClientCache.railwayByRange["7d"],
+});
 const overview = ref<OverviewEnvelope | null>(
     props.initialOverview.value ?? adminClientCache.overview,
 );
@@ -37,16 +40,25 @@ const guilds30d = ref<AdminGuildsResponse | null>(
 );
 const loading = ref(false);
 
-const ranges: Array<"24h" | "7d"> = ["24h", "7d"];
+const ranges: CostRange[] = ["24h", "7d"];
+
+let activeController: AbortController | null = null;
+let prefetchController: AbortController | null = null;
+let requestSeq = 0;
+
+function storeSnapshot(snap: RailwayCostSnapshot): void {
+    adminClientCache.railwayByRange[snap.range] = snap;
+    snapshotsByRange.value = {
+        ...snapshotsByRange.value,
+        [snap.range]: snap,
+    };
+}
 
 watch(
     () => props.initialRailway.value,
     (val) => {
         if (val) {
-            adminClientCache.railwayByRange[val.range] = val;
-            if (selectedRange.value === val.range) {
-                railway.value = val;
-            }
+            storeSnapshot(val);
         }
     },
     { immediate: true },
@@ -74,27 +86,90 @@ watch(
     { immediate: true },
 );
 
-async function fetchCost(range: "24h" | "7d", forceRefresh = false): Promise<void> {
-    selectedRange.value = range;
-    if (!forceRefresh && adminClientCache.railwayByRange[range]) {
-        railway.value = adminClientCache.railwayByRange[range] ?? null;
+async function prefetchRange(range: CostRange): Promise<void> {
+    if (snapshotsByRange.value[range]) {
+        return;
     }
+    prefetchController?.abort();
+    const controller = new AbortController();
+    prefetchController = controller;
+    try {
+        const res = await fetch(`/api/admin/railway?range=${range}&refresh=0`, {
+            signal: controller.signal,
+        });
+        if (!res.ok || controller.signal.aborted) {
+            return;
+        }
+        const data = (await res.json()) as RailwayCostSnapshot;
+        if (!controller.signal.aborted && data.range === range && !snapshotsByRange.value[range]) {
+            storeSnapshot(data);
+        }
+    } catch {
+        // Ignore cancelled or failed background prefetches.
+    }
+}
+
+async function fetchCost(range: CostRange, forceRefresh = false): Promise<void> {
+    selectedRange.value = range;
+    if (!forceRefresh && snapshotsByRange.value[range]) {
+        activeController?.abort();
+        activeController = null;
+        loading.value = false;
+        return;
+    }
+
+    activeController?.abort();
+    const controller = new AbortController();
+    activeController = controller;
+    const seq = ++requestSeq;
     loading.value = true;
+
     try {
         const res = await fetch(
             `/api/admin/railway?range=${range}&refresh=${forceRefresh ? "1" : "0"}`,
+            { signal: controller.signal },
         );
-        if (res.ok) {
-            const data = (await res.json()) as RailwayCostSnapshot;
-            adminClientCache.railwayByRange[range] = data;
-            if (selectedRange.value === range) {
-                railway.value = data;
-            }
+        if (!res.ok || controller.signal.aborted || seq !== requestSeq) {
+            return;
         }
+        const data = (await res.json()) as RailwayCostSnapshot;
+        if (controller.signal.aborted || seq !== requestSeq) {
+            return;
+        }
+        if (data.range === range) {
+            storeSnapshot(data);
+        }
+    } catch {
+        // Ignore AbortError when switching ranges rapidly.
     } finally {
-        loading.value = false;
+        if (seq === requestSeq) {
+            loading.value = false;
+        }
     }
 }
+
+onMounted(() => {
+    void prefetchRange("7d");
+});
+
+onBeforeUnmount(() => {
+    activeController?.abort();
+    prefetchController?.abort();
+});
+
+// Active range snapshot strictly drives CPU/Memory charts so 24h can NEVER display 7d data.
+const activeRangeSnapshot = computed<RailwayCostSnapshot | null>(
+    () => snapshotsByRange.value[selectedRange.value] ?? null,
+);
+
+// Range-independent billing/volume/deployment summary falls back cleanly to the other range cache.
+const railway = computed<RailwayCostSnapshot | null>(
+    () =>
+        activeRangeSnapshot.value ??
+        snapshotsByRange.value["24h"] ??
+        snapshotsByRange.value["7d"] ??
+        null,
+);
 
 const total30dStats = computed(() => {
     const list = guilds30d.value?.guilds ?? [];
@@ -127,7 +202,7 @@ const costPerVcHour = computed(() => {
 });
 
 function seriesByMeasurement(measurement: string) {
-    return railway.value?.metrics.find((m) => m.measurement === measurement)?.points ?? [];
+    return activeRangeSnapshot.value?.metrics.find((m) => m.measurement === measurement)?.points ?? [];
 }
 
 const cpuPoints = computed(() => seriesByMeasurement("CPU_USAGE"));
@@ -169,6 +244,9 @@ const deploymentHealthy = computed(
 );
 
 const railwayPending = computed(() => props.initialRailway.loading && railway.value === null);
+const chartsPending = computed(
+    () => (loading.value || props.initialRailway.loading) && activeRangeSnapshot.value === null,
+);
 </script>
 
 <template>
@@ -177,7 +255,7 @@ const railwayPending = computed(() => props.initialRailway.loading && railway.va
         active-path="/admin/cost"
         title="Cost"
         :loading="loading || railwayPending"
-        :last-updated="formatClockTime(railway?.fetched_at)"
+        :last-updated="formatClockTime(activeRangeSnapshot?.fetched_at ?? railway?.fetched_at)"
         @refresh="fetchCost(selectedRange, true)"
     >
         <template #controls>
@@ -402,14 +480,14 @@ const railwayPending = computed(() => props.initialRailway.loading && railway.va
                 :labels="cpuLabels"
                 :series="cpuSeries"
                 unit="vCPU"
-                :loading="railwayPending"
+                :loading="chartsPending"
             />
             <LineChart
                 title="Memory"
                 :labels="memLabels"
                 :series="memSeries"
                 unit="GB"
-                :loading="railwayPending"
+                :loading="chartsPending"
             />
         </div>
     </AdminShell>

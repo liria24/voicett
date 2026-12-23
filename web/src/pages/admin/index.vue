@@ -100,6 +100,8 @@ watch(
 );
 
 let refreshTimer: ReturnType<typeof setInterval> | null = null;
+let uptimeController: AbortController | null = null;
+let uptimeSeq = 0;
 
 async function selectUptimeWindow(nextWindow: UptimeWindow): Promise<void> {
     selectedUptimeWindow.value = nextWindow;
@@ -107,19 +109,36 @@ async function selectUptimeWindow(nextWindow: UptimeWindow): Promise<void> {
     const cached = adminClientCache.uptimeByWindow[nextWindow];
     if (cached) {
         uptime.value = cached;
+    } else {
+        uptime.value = null;
     }
+
+    uptimeController?.abort();
+    const controller = new AbortController();
+    uptimeController = controller;
+    const seq = ++uptimeSeq;
     uptimeLoading.value = true;
     try {
-        const res = await fetch(`/api/admin/uptime?window=${nextWindow}`);
-        if (res.ok) {
-            const data = (await res.json()) as AdminUptimeResponse;
-            adminClientCache.uptimeByWindow[nextWindow] = data;
-            if (selectedUptimeWindow.value === nextWindow) {
-                uptime.value = data;
-            }
+        const res = await fetch(`/api/admin/uptime?window=${nextWindow}`, {
+            signal: controller.signal,
+        });
+        if (!res.ok || controller.signal.aborted || seq !== uptimeSeq) {
+            return;
         }
+        const data = (await res.json()) as AdminUptimeResponse;
+        if (controller.signal.aborted || seq !== uptimeSeq) {
+            return;
+        }
+        adminClientCache.uptimeByWindow[nextWindow] = data;
+        if (selectedUptimeWindow.value === nextWindow) {
+            uptime.value = data;
+        }
+    } catch {
+        // Ignore AbortError on rapid window toggles.
     } finally {
-        uptimeLoading.value = false;
+        if (seq === uptimeSeq) {
+            uptimeLoading.value = false;
+        }
     }
 }
 
@@ -175,6 +194,7 @@ onMounted(() => {
 });
 
 onBeforeUnmount(() => {
+    uptimeController?.abort();
     if (refreshTimer !== null) {
         clearInterval(refreshTimer);
         refreshTimer = null;
