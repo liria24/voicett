@@ -14,6 +14,10 @@ export default defineNuxtConfig({
                 { name: "color-scheme", content: "light dark" },
                 { name: "robots", content: "noindex, nofollow" },
             ],
+            link: [
+                { rel: "icon", type: "image/png", href: "/icon.png" },
+                { rel: "apple-touch-icon", href: "/icon.png" },
+            ],
         },
     },
 
@@ -25,6 +29,12 @@ export default defineNuxtConfig({
 
     routeRules: {
         "/": { redirect: { to: "/invite", status: 302 } },
+        "/uptime": {
+            headers: {
+                "Cache-Control": "public, max-age=30, s-maxage=60, stale-while-revalidate=300",
+                "CDN-Cache-Control": "public, max-age=60, stale-while-revalidate=300",
+            },
+        },
     },
 
     vitehub: {
@@ -41,6 +51,13 @@ export default defineNuxtConfig({
                 description:
                     "Monitor voicett Discord TTS bot runtime, uptime, usage, Railway cost, and user feedback.",
                 websiteUrl: "/admin",
+                icons: [
+                    {
+                        src: "/icon.png",
+                        mimeType: "image/png",
+                        sizes: ["480x480"],
+                    },
+                ],
             },
             instructions:
                 "voicett Admin MCP server for verified bot owners. Start with get_overview for live bot health and summary metrics, then use get_uptime, get_usage, get_cost, list_feedback, or update_feedback_status as needed.",

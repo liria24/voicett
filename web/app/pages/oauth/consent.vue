@@ -132,7 +132,7 @@ async function submitConsent(accept: boolean): Promise<void> {
     <main class="min-h-dvh flex items-center justify-center px-5 py-10">
         <div class="w-full max-w-[400px]">
             <div class="mb-7 flex items-center gap-2.5">
-                <UIcon name="i-ph-waveform" class="w-5 h-5 text-[var(--ui-text-highlighted)]" />
+                <BrandIcon size="sm" />
                 <span class="text-sm font-semibold tracking-tight text-[var(--ui-text-highlighted)]">
                     voicett
                 </span>
