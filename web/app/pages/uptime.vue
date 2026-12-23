@@ -2,7 +2,6 @@
 import type { PublicUptimeResponse, UptimeWindow } from "~~/shared/types/voicett";
 import {
     formatCalendarDayUtc,
-    formatClockTime,
     formatDurationMinutes,
 } from "~~/shared/utils/format";
 
@@ -30,7 +29,6 @@ interface CachedWindowEntry {
 
 const selectedWindow = ref<UptimeWindow>("72h");
 const errorMessage = ref<string | null>(null);
-const mounted = ref(false);
 const windowCache = new Map<UptimeWindow, CachedWindowEntry>();
 
 const { data: initialData } = await useFetch<PublicUptimeResponse>("/api/public/uptime", {
@@ -46,7 +44,6 @@ if (initialData.value && import.meta.client) {
 const fetchTask = useAbortableTask();
 
 onMounted(() => {
-    mounted.value = true;
     if (currentData.value && !windowCache.has("72h")) {
         windowCache.set("72h", { data: currentData.value, storedAt: Date.now() });
     }
@@ -156,13 +153,6 @@ const trackedSinceValue = computed(() => {
     }
     return formatCalendarDayUtc(raw.slice(0, 10));
 });
-
-const checkedTimeLabel = computed(() => {
-    if (!mounted.value || !currentData.value?.checked_at) {
-        return "";
-    }
-    return formatClockTime(currentData.value.checked_at);
-});
 </script>
 
 <template>
@@ -217,13 +207,7 @@ const checkedTimeLabel = computed(() => {
                     </p>
                 </div>
 
-                <div class="flex items-center gap-2">
-                    <span
-                        v-if="checkedTimeLabel"
-                        class="text-[13px] text-neutral-500 tabular-nums dark:text-neutral-400"
-                    >
-                        {{ checkedTimeLabel }}
-                    </span>
+                <div class="flex items-center">
                     <UTooltip text="Refresh status">
                         <UButton
                             icon="i-ph-arrows-clockwise"

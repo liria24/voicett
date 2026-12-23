@@ -11,7 +11,6 @@ import type {
 } from "~~/shared/types/voicett";
 import {
     formatBytes,
-    formatClockTime,
     formatDurationSeconds,
     formatNumber,
     formatPercent,
@@ -414,7 +413,6 @@ const uptimePending = computed(
         :loading="refreshTask.loading.value || overviewPending"
         :show-auto-refresh="true"
         :auto-refresh="autoRefresh"
-        :last-updated="formatClockTime(envelope?.checked_at)"
         @refresh="refreshAll(true)"
         @update:auto-refresh="setAutoRefresh"
     >
