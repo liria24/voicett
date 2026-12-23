@@ -20,11 +20,12 @@ const quickCommands = [
                 class="rounded-2xl border border-neutral-200 bg-white p-8 dark:border-neutral-800 dark:bg-neutral-950"
             >
                 <div class="mb-5">
-                    <img
+                    <UAvatar
                         v-if="props.guildIconUrl && props.status === 'success'"
                         :src="props.guildIconUrl"
                         :alt="props.guildName ?? 'Discord server'"
-                        class="h-12 w-12 rounded-xl object-cover ring-1 ring-neutral-200 dark:ring-neutral-800"
+                        size="3xl"
+                        class="rounded-xl ring-1 ring-neutral-200 dark:ring-neutral-800"
                     />
                     <UIcon
                         v-else
@@ -70,22 +71,29 @@ const quickCommands = [
                 </dl>
 
                 <div class="mt-6">
-                    <a
+                    <UButton
                         v-if="props.status === 'success' && props.discordServerUrl"
-                        :href="props.discordServerUrl"
+                        :to="props.discordServerUrl"
+                        external
                         target="_blank"
-                        rel="noopener noreferrer"
-                        class="inline-flex h-10 w-full items-center justify-center rounded-lg bg-neutral-950 px-4 text-[14px] font-medium text-white transition-colors duration-150 hover:bg-neutral-800 dark:bg-white dark:text-neutral-950 dark:hover:bg-neutral-200"
-                    >
-                        Open Discord
-                    </a>
-                    <a
+                        color="primary"
+                        variant="solid"
+                        size="lg"
+                        block
+                        label="Open Discord"
+                        class="h-10 justify-center text-[14px]"
+                    />
+                    <UButton
                         v-else
-                        href="/invite"
-                        class="inline-flex h-10 w-full items-center justify-center rounded-lg bg-neutral-950 px-4 text-[14px] font-medium text-white transition-colors duration-150 hover:bg-neutral-800 dark:bg-white dark:text-neutral-950 dark:hover:bg-neutral-200"
-                    >
-                        Try again
-                    </a>
+                        to="/invite"
+                        external
+                        color="primary"
+                        variant="solid"
+                        size="lg"
+                        block
+                        label="Try again"
+                        class="h-10 justify-center text-[14px]"
+                    />
                 </div>
             </div>
         </div>

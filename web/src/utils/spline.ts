@@ -3,6 +3,11 @@ export interface Point2D {
     y: number;
 }
 
+export interface MonotoneChartPaths {
+    linePath: string;
+    areaPath: string;
+}
+
 /**
  * Builds an SVG path string using Fritsch-Carlson monotone cubic Hermite interpolation
  * (equivalent to D3's curveMonotoneX). Guarantees no overshoot across local extrema
@@ -91,21 +96,35 @@ export function buildMonotonePath(points: readonly Point2D[]): string {
 }
 
 /**
- * Closes a monotone spline path down to baselineY to form a smooth area fill.
+ * Builds both the stroke path and closed area path in a single Fritsch-Carlson pass.
  */
-export function buildMonotoneAreaPath(points: readonly Point2D[], baselineY: number): string {
+export function buildMonotonePaths(
+    points: readonly Point2D[],
+    baselineY: number,
+): MonotoneChartPaths {
     if (points.length === 0) {
-        return "";
+        return { linePath: "", areaPath: "" };
     }
     const first = points[0];
     const last = points[points.length - 1];
     if (!first || !last) {
-        return "";
+        return { linePath: "", areaPath: "" };
     }
+    const linePath = buildMonotonePath(points);
     if (points.length === 1) {
         const half = 8;
-        return `M${(first.x - half).toFixed(1)},${first.y.toFixed(1)} L${(first.x + half).toFixed(1)},${first.y.toFixed(1)} L${(first.x + half).toFixed(1)},${baselineY.toFixed(1)} L${(first.x - half).toFixed(1)},${baselineY.toFixed(1)} Z`;
+        const areaPath = `M${(first.x - half).toFixed(1)},${first.y.toFixed(1)} L${(first.x + half).toFixed(1)},${first.y.toFixed(1)} L${(first.x + half).toFixed(1)},${baselineY.toFixed(1)} L${(first.x - half).toFixed(1)},${baselineY.toFixed(1)} Z`;
+        return { linePath, areaPath };
     }
-    const line = buildMonotonePath(points);
-    return `${line} L${last.x.toFixed(1)},${baselineY.toFixed(1)} L${first.x.toFixed(1)},${baselineY.toFixed(1)} Z`;
+    return {
+        linePath,
+        areaPath: `${linePath} L${last.x.toFixed(1)},${baselineY.toFixed(1)} L${first.x.toFixed(1)},${baselineY.toFixed(1)} Z`,
+    };
+}
+
+/**
+ * Closes a monotone spline path down to baselineY to form a smooth area fill.
+ */
+export function buildMonotoneAreaPath(points: readonly Point2D[], baselineY: number): string {
+    return buildMonotonePaths(points, baselineY).areaPath;
 }

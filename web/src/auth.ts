@@ -12,6 +12,13 @@ export default defineAuth(({ defaults, env, origin }) => {
     return {
         ...defaults,
         trustedOrigins: resolveTrustedOrigins(origin, envRecord),
+        session: {
+            ...defaults.session,
+            cookieCache: {
+                enabled: true,
+                maxAge: 5 * 60,
+            },
+        },
         emailAndPassword: {
             enabled: false,
         },

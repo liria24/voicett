@@ -1,10 +1,13 @@
 <script setup lang="ts">
 import type { Deferred } from "@void/vue";
-import { computed, onBeforeUnmount, onMounted, ref, watch } from "vue";
-import AdminShell from "../../components/AdminShell.vue";
+import { computed, onBeforeUnmount, ref, watch } from "vue";
+import AdminPanel from "../../components/AdminPanel.vue";
 import LineChart, { type ChartSeries } from "../../components/LineChart.vue";
+import SegmentedControl, { type SegmentedOption } from "../../components/SegmentedControl.vue";
 import StatCard from "../../components/StatCard.vue";
-import type { OverviewEnvelope, OwnerProfile } from "../../types/dashboard";
+import StatGrid from "../../components/StatGrid.vue";
+import { useAbortableTask } from "../../composables/useAbortableTask";
+import { useDeferredCached } from "../../composables/useDeferredCached";
 import type { RailwayCostSnapshot } from "../../types/railway";
 import type { AdminGuildsResponse } from "../../types/voicett";
 import { adminClientCache } from "../../utils/admin-cache";
@@ -20,140 +23,192 @@ import {
 
 type CostRange = "24h" | "7d";
 
+const COST_CACHE_TTL_MS = 120_000;
+
 const props = defineProps<{
-    owner: OwnerProfile;
     initialRailway: Deferred<RailwayCostSnapshot>;
-    initialOverview: Deferred<OverviewEnvelope>;
     initialGuilds30d: Deferred<AdminGuildsResponse | null>;
 }>();
 
 const selectedRange = ref<CostRange>("24h");
+const errorMessage = ref<string | null>(null);
+
+const rangeOptions: readonly SegmentedOption<CostRange>[] = [
+    { value: "24h", label: "24h" },
+    { value: "7d", label: "7d" },
+];
+
 const snapshotsByRange = ref<Partial<Record<CostRange, RailwayCostSnapshot>>>({
-    "24h": props.initialRailway.value ?? adminClientCache.railwayByRange["24h"],
-    "7d": adminClientCache.railwayByRange["7d"],
+    "24h": props.initialRailway.value ?? adminClientCache.getRailway("24h") ?? undefined,
+    "7d": adminClientCache.getRailway("7d") ?? undefined,
 });
-const overview = ref<OverviewEnvelope | null>(
-    props.initialOverview.value ?? adminClientCache.overview,
-);
-const guilds30d = ref<AdminGuildsResponse | null>(
-    props.initialGuilds30d.value ?? adminClientCache.guildsByRange["30d"] ?? null,
-);
-const loading = ref(false);
 
-const ranges: CostRange[] = ["24h", "7d"];
+const { data: guilds30d } = useDeferredCached(() => props.initialGuilds30d, {
+    readCache: () => adminClientCache.getGuilds("30d"),
+    writeCache: (val) => adminClientCache.setGuilds("30d", val),
+});
 
-let activeController: AbortController | null = null;
+const fetchTask = useAbortableTask();
 let prefetchController: AbortController | null = null;
-let requestSeq = 0;
+let inFlightPrefetch: { range: CostRange; promise: Promise<RailwayCostSnapshot | null> } | null =
+    null;
 
 function storeSnapshot(snap: RailwayCostSnapshot): void {
-    adminClientCache.railwayByRange[snap.range] = snap;
+    adminClientCache.setRailway(snap.range, snap);
     snapshotsByRange.value = {
         ...snapshotsByRange.value,
         [snap.range]: snap,
     };
 }
 
-watch(
-    () => props.initialRailway.value,
-    (val) => {
-        if (val) {
-            storeSnapshot(val);
-        }
-    },
-    { immediate: true },
-);
-
-watch(
-    () => props.initialOverview.value,
-    (val) => {
-        if (val) {
-            overview.value = val;
-            adminClientCache.overview = val;
-        }
-    },
-    { immediate: true },
-);
-
-watch(
-    () => props.initialGuilds30d.value,
-    (val) => {
-        if (val) {
-            guilds30d.value = val;
-            adminClientCache.guildsByRange["30d"] = val;
-        }
-    },
-    { immediate: true },
-);
-
-async function prefetchRange(range: CostRange): Promise<void> {
-    if (snapshotsByRange.value[range]) {
-        return;
+function prefetchRange(range: CostRange): Promise<RailwayCostSnapshot | null> {
+    if (
+        snapshotsByRange.value[range]?.metrics.length &&
+        adminClientCache.isRailwayFresh(range, COST_CACHE_TTL_MS)
+    ) {
+        return Promise.resolve(snapshotsByRange.value[range] ?? null);
     }
+    if (inFlightPrefetch && inFlightPrefetch.range === range) {
+        return inFlightPrefetch.promise;
+    }
+
     prefetchController?.abort();
     const controller = new AbortController();
     prefetchController = controller;
-    try {
-        const res = await fetch(`/api/admin/railway?range=${range}&refresh=0`, {
-            signal: controller.signal,
-        });
-        if (!res.ok || controller.signal.aborted) {
-            return;
+
+    const workPromise = (async (): Promise<RailwayCostSnapshot | null> => {
+        try {
+            const res = await fetch(`/api/admin/railway?range=${range}&refresh=0`, {
+                signal: controller.signal,
+            });
+            if (!res.ok || controller.signal.aborted) {
+                return null;
+            }
+            const data = (await res.json()) as RailwayCostSnapshot;
+            if (!controller.signal.aborted && data.range === range) {
+                storeSnapshot(data);
+                return data;
+            }
+            return null;
+        } catch {
+            return null;
         }
-        const data = (await res.json()) as RailwayCostSnapshot;
-        if (!controller.signal.aborted && data.range === range && !snapshotsByRange.value[range]) {
-            storeSnapshot(data);
+    })();
+
+    inFlightPrefetch = { range, promise: workPromise };
+    void workPromise.finally(() => {
+        if (inFlightPrefetch?.promise === workPromise) {
+            inFlightPrefetch = null;
         }
-    } catch {
-        // Ignore cancelled or failed background prefetches.
-    }
+    });
+    return workPromise;
 }
 
-async function fetchCost(range: CostRange, forceRefresh = false): Promise<void> {
+// Wait for initial 24h Railway snapshot to settle before prefetching 7d so Railway's
+// core GraphQL cache is already warm and never duplicated on cold loads.
+watch(
+    () => props.initialRailway.value,
+    (val) => {
+        if (!val) {
+            return;
+        }
+        storeSnapshot(val);
+        if (typeof window !== "undefined") {
+            void prefetchRange("7d");
+        }
+    },
+    { immediate: true },
+);
+
+async function selectRange(range: CostRange): Promise<void> {
     selectedRange.value = range;
-    if (!forceRefresh && snapshotsByRange.value[range]) {
-        activeController?.abort();
-        activeController = null;
-        loading.value = false;
+    errorMessage.value = null;
+
+    const existing = snapshotsByRange.value[range];
+    if (
+        existing &&
+        existing.metrics.length > 0 &&
+        adminClientCache.isRailwayFresh(range, COST_CACHE_TTL_MS)
+    ) {
+        fetchTask.abort();
         return;
     }
 
-    activeController?.abort();
-    const controller = new AbortController();
-    activeController = controller;
-    const seq = ++requestSeq;
-    loading.value = true;
-
-    try {
-        const res = await fetch(
-            `/api/admin/railway?range=${range}&refresh=${forceRefresh ? "1" : "0"}`,
-            { signal: controller.signal },
-        );
-        if (!res.ok || controller.signal.aborted || seq !== requestSeq) {
-            return;
-        }
-        const data = (await res.json()) as RailwayCostSnapshot;
-        if (controller.signal.aborted || seq !== requestSeq) {
-            return;
-        }
-        if (data.range === range) {
-            storeSnapshot(data);
-        }
-    } catch {
-        // Ignore AbortError when switching ranges rapidly.
-    } finally {
-        if (seq === requestSeq) {
-            loading.value = false;
-        }
+    // Reuse an already in-flight background prefetch for this exact range instead of duplicating it.
+    if (inFlightPrefetch && inFlightPrefetch.range === range) {
+        await fetchTask.run(async ({ isCurrent }) => {
+            const prefetched = await inFlightPrefetch?.promise;
+            if (!prefetched && isCurrent() && !snapshotsByRange.value[range]) {
+                errorMessage.value = "Failed to load Railway metrics for this range.";
+            }
+        });
+        return;
     }
+
+    await fetchTask.run(async ({ signal, isCurrent }) => {
+        try {
+            const res = await fetch(`/api/admin/railway?range=${range}&refresh=0`, { signal });
+            if (!isCurrent()) {
+                return;
+            }
+            if (!res.ok) {
+                errorMessage.value = "Failed to load Railway metrics for this range.";
+                return;
+            }
+            const data = (await res.json()) as RailwayCostSnapshot;
+            if (isCurrent() && data.range === range) {
+                storeSnapshot(data);
+            }
+        } catch {
+            if (isCurrent()) {
+                errorMessage.value = "Failed to load Railway metrics for this range.";
+            }
+        }
+    });
 }
 
-onMounted(() => {
-    void prefetchRange("7d");
-});
+async function refreshAll(): Promise<void> {
+    const range = selectedRange.value;
+    const sibling: CostRange = range === "24h" ? "7d" : "24h";
+    errorMessage.value = null;
+    prefetchController?.abort();
+    inFlightPrefetch = null;
+
+    await fetchTask.run(async ({ signal, isCurrent }) => {
+        try {
+            const [rwRes, guildsRes] = await Promise.all([
+                fetch(`/api/admin/railway?range=${range}&refresh=1`, { signal }),
+                fetch("/api/admin/guilds?range=30d&limit=200&refresh=1", { signal }),
+            ]);
+            if (!isCurrent()) {
+                return;
+            }
+            if (!rwRes.ok) {
+                errorMessage.value = "Failed to refresh Railway billing and metrics.";
+            } else {
+                const data = (await rwRes.json()) as RailwayCostSnapshot;
+                if (isCurrent() && data.range === range) {
+                    adminClientCache.clearRailway(sibling);
+                    snapshotsByRange.value = { [range]: data };
+                    adminClientCache.setRailway(range, data);
+                }
+            }
+            if (guildsRes.ok) {
+                const gData = (await guildsRes.json()) as AdminGuildsResponse;
+                if (isCurrent()) {
+                    guilds30d.value = gData;
+                    adminClientCache.setGuilds("30d", gData);
+                }
+            }
+        } catch {
+            if (isCurrent()) {
+                errorMessage.value = "Failed to refresh Railway billing and metrics.";
+            }
+        }
+    });
+}
 
 onBeforeUnmount(() => {
-    activeController?.abort();
     prefetchController?.abort();
 });
 
@@ -162,7 +217,7 @@ const activeRangeSnapshot = computed<RailwayCostSnapshot | null>(
     () => snapshotsByRange.value[selectedRange.value] ?? null,
 );
 
-// Range-independent billing/volume/deployment summary falls back cleanly to the other range cache.
+// Range-independent billing/volume/deployment summary falls back cleanly to the sibling cache.
 const railway = computed<RailwayCostSnapshot | null>(
     () =>
         activeRangeSnapshot.value ??
@@ -202,7 +257,9 @@ const costPerVcHour = computed(() => {
 });
 
 function seriesByMeasurement(measurement: string) {
-    return activeRangeSnapshot.value?.metrics.find((m) => m.measurement === measurement)?.points ?? [];
+    return (
+        activeRangeSnapshot.value?.metrics.find((m) => m.measurement === measurement)?.points ?? []
+    );
 }
 
 const cpuPoints = computed(() => seriesByMeasurement("CPU_USAGE"));
@@ -245,65 +302,56 @@ const deploymentHealthy = computed(
 
 const railwayPending = computed(() => props.initialRailway.loading && railway.value === null);
 const chartsPending = computed(
-    () => (loading.value || props.initialRailway.loading) && activeRangeSnapshot.value === null,
+    () =>
+        (fetchTask.loading.value || props.initialRailway.loading) &&
+        (activeRangeSnapshot.value === null || activeRangeSnapshot.value.metrics.length === 0),
 );
 </script>
 
 <template>
-    <AdminShell
-        :owner="props.owner"
-        active-path="/admin/cost"
+    <AdminPanel
+        id="cost"
         title="Cost"
-        :loading="loading || railwayPending"
+        :loading="fetchTask.loading.value || railwayPending"
         :last-updated="formatClockTime(activeRangeSnapshot?.fetched_at ?? railway?.fetched_at)"
-        @refresh="fetchCost(selectedRange, true)"
+        @refresh="refreshAll"
     >
         <template #controls>
-            <div
-                role="group"
-                aria-label="Time range"
-                class="inline-flex h-8 items-center rounded-lg border border-neutral-200 bg-white p-0.5 dark:border-neutral-800 dark:bg-neutral-950"
-            >
-                <button
-                    v-for="r in ranges"
-                    :key="r"
-                    type="button"
-                    class="h-full rounded-md px-2.5 text-[13px] font-medium tabular-nums transition-colors duration-150"
-                    :class="
-                        selectedRange === r
-                            ? 'bg-neutral-950 text-white dark:bg-white dark:text-neutral-950'
-                            : 'text-neutral-500 hover:text-neutral-950 dark:text-neutral-400 dark:hover:text-white'
-                    "
-                    @click="fetchCost(r, false)"
-                >
-                    {{ r }}
-                </button>
-            </div>
+            <SegmentedControl
+                :model-value="selectedRange"
+                :options="rangeOptions"
+                label="Time range"
+                @update:model-value="selectRange($event)"
+            />
         </template>
 
-        <div
-            v-if="railway && !railway.configured"
-            role="status"
-            class="mb-6 rounded-xl border border-neutral-200 bg-white px-4 py-3 text-[13px] text-neutral-600 dark:border-neutral-800 dark:bg-neutral-950 dark:text-neutral-400"
-        >
-            <span class="font-medium text-neutral-950 dark:text-white">Railway not configured.</span>
-            <span class="ml-1.5">
-                Set RAILWAY_API_TOKEN and RAILWAY_PROJECT_ID to load billing and service metrics.
-            </span>
-        </div>
+        <UAlert
+            v-if="errorMessage"
+            color="error"
+            variant="subtle"
+            :description="errorMessage"
+            class="mb-6"
+        />
 
-        <div
+        <UAlert
+            v-else-if="railway && !railway.configured"
+            color="neutral"
+            variant="outline"
+            title="Railway not configured."
+            description="Set RAILWAY_API_TOKEN and RAILWAY_PROJECT_ID to load billing and service metrics."
+            class="mb-6 bg-white dark:bg-neutral-950"
+        />
+
+        <UAlert
             v-else-if="railway?.error"
-            role="alert"
-            class="mb-6 rounded-xl border border-amber-200 bg-amber-50 px-4 py-3 text-[13px] text-amber-800 dark:border-amber-900/70 dark:bg-amber-950/40 dark:text-amber-300"
-        >
-            <span class="font-medium">Partial Railway data.</span>
-            <span class="ml-1.5">{{ railway.error }}</span>
-        </div>
+            color="warning"
+            variant="subtle"
+            title="Partial Railway data."
+            :description="railway.error"
+            class="mb-6"
+        />
 
-        <div
-            class="grid grid-cols-1 gap-px overflow-hidden rounded-xl border border-neutral-200 bg-neutral-200 sm:grid-cols-2 lg:grid-cols-4 dark:border-neutral-800 dark:bg-neutral-800"
-        >
+        <StatGrid :cols="4">
             <StatCard
                 label="Est. monthly"
                 :value="railway?.available ? formatUsd(railway.estimated_monthly_usd) : '-'"
@@ -324,7 +372,7 @@ const chartsPending = computed(
                 :value="costPerVcHour !== null ? formatUsd(costPerVcHour) : '-'"
                 :detail="`${total30dStats.vcHours.toFixed(1)} hrs (30d)`"
             />
-        </div>
+        </StatGrid>
 
         <div class="mt-6 grid grid-cols-1 gap-6 lg:grid-cols-3">
             <section
@@ -334,18 +382,18 @@ const chartsPending = computed(
                     Resource breakdown
                 </h2>
 
-                <div
+                <USkeleton
                     v-if="railwayPending"
-                    class="h-40 animate-pulse rounded-lg bg-neutral-100 dark:bg-neutral-900"
+                    class="h-40 w-full rounded-lg"
                     aria-hidden="true"
                 />
 
-                <div
+                <UEmpty
                     v-else-if="!railway || railway.breakdown.length === 0"
-                    class="py-8 text-center text-[13px] text-neutral-500 dark:text-neutral-400"
-                >
-                    No billing data.
-                </div>
+                    variant="naked"
+                    description="No billing data."
+                    :ui="{ root: 'py-8', description: 'text-[13px] text-neutral-500 dark:text-neutral-400' }"
+                />
 
                 <div v-else class="overflow-x-auto">
                     <table class="w-full text-left text-[14px]">
@@ -400,9 +448,9 @@ const chartsPending = computed(
                         </span>
                     </div>
 
-                    <div
+                    <USkeleton
                         v-if="railwayPending"
-                        class="h-12 animate-pulse rounded-lg bg-neutral-100 dark:bg-neutral-900"
+                        class="h-12 w-full rounded-lg"
                         aria-hidden="true"
                     />
                     <template v-else-if="railway?.volume">
@@ -412,31 +460,29 @@ const chartsPending = computed(
                                 / {{ formatNumber(railway.volume.size_mb) }} MB
                             </span>
                         </p>
-                        <div class="mt-3 h-1.5 w-full overflow-hidden rounded-full bg-neutral-100 dark:bg-neutral-900">
-                            <div
-                                class="h-full rounded-full transition-[width] duration-200"
-                                :class="
-                                    railway.volume.usage_ratio > 0.85
-                                        ? 'bg-amber-500'
-                                        : 'bg-neutral-950 dark:bg-white'
-                                "
-                                :style="{ width: `${Math.min(100, railway.volume.usage_ratio * 100).toFixed(1)}%` }"
-                            />
-                        </div>
+                        <UProgress
+                            :model-value="Math.min(100, Math.round(railway.volume.usage_ratio * 1000) / 10)"
+                            :max="100"
+                            :color="railway.volume.usage_ratio > 0.85 ? 'warning' : 'neutral'"
+                            size="sm"
+                            class="mt-3"
+                            :ui="{ base: 'h-1.5 bg-neutral-100 dark:bg-neutral-900' }"
+                        />
                     </template>
                     <p v-else class="text-[13px] text-neutral-500 dark:text-neutral-400">
                         Not configured
                     </p>
                 </div>
 
-                <div class="mt-6 border-t border-neutral-200 pt-5 dark:border-neutral-800">
+                <div class="mt-6">
+                    <USeparator class="mb-5" />
                     <h2 class="mb-3 text-[14px] font-semibold text-neutral-950 dark:text-white">
                         Deployment
                     </h2>
 
-                    <div
+                    <USkeleton
                         v-if="railwayPending"
-                        class="h-24 animate-pulse rounded-lg bg-neutral-100 dark:bg-neutral-900"
+                        class="h-24 w-full rounded-lg"
                         aria-hidden="true"
                     />
                     <dl v-else-if="railway?.latest_deployment" class="space-y-2 text-[13px]">
@@ -468,7 +514,7 @@ const chartsPending = computed(
                         </div>
                     </dl>
                     <p v-else class="text-[13px] text-neutral-500 dark:text-neutral-400">
-                        Unavailable · Bot {{ overview?.online ? "online" : "offline" }}
+                        Deployment status unavailable
                     </p>
                 </div>
             </section>
@@ -490,5 +536,5 @@ const chartsPending = computed(
                 :loading="chartsPending"
             />
         </div>
-    </AdminShell>
+    </AdminPanel>
 </template>

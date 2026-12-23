@@ -50,20 +50,28 @@ function pct(value: number): number {
 
         <div
             v-if="total <= 0"
-            class="flex flex-1 items-center justify-center py-6 text-[13px] text-neutral-500 dark:text-neutral-400"
+            class="flex flex-1 items-center justify-center py-6"
         >
-            No data.
+            <UEmpty
+                variant="naked"
+                description="No data."
+                :ui="{ root: 'p-0', description: 'text-[13px] text-neutral-500 dark:text-neutral-400' }"
+            />
         </div>
 
         <template v-else>
             <div class="flex h-2 w-full overflow-hidden rounded-full bg-neutral-100 dark:bg-neutral-900">
-                <div
+                <UTooltip
                     v-for="seg in segments"
                     :key="seg.id"
-                    :class="seg.colorClass"
-                    :style="{ width: `${pct(seg.value).toFixed(2)}%` }"
-                    :title="`${seg.label}: ${seg.displayValue ?? seg.value}`"
-                />
+                    :text="`${seg.label}: ${seg.displayValue ?? seg.value}`"
+                >
+                    <div
+                        class="h-full"
+                        :class="seg.colorClass"
+                        :style="{ width: `${pct(seg.value).toFixed(2)}%` }"
+                    />
+                </UTooltip>
             </div>
 
             <div class="mt-4 divide-y divide-neutral-100 dark:divide-neutral-900">

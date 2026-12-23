@@ -15,9 +15,17 @@ interface CachedOwners {
 }
 
 let cachedOwners: CachedOwners | null = null;
+let inFlightOwners: Promise<{
+    ids: ReadonlySet<string>;
+    source: "voicett" | "cache" | "fallback";
+}> | null = null;
+
+const hmacKeyCache = new Map<string, Promise<CryptoKey>>();
 
 export function resetOwnerCacheForTest(): void {
     cachedOwners = null;
+    inFlightOwners = null;
+    hmacKeyCache.clear();
 }
 
 function bytesToBase64Url(bytes: Uint8Array): string {
@@ -39,16 +47,25 @@ function constantTimeEqual(a: string, b: string): boolean {
     return diff === 0;
 }
 
-async function signPayload(secret: string, payload: string): Promise<string> {
-    const encoder = new TextEncoder();
-    const key = await crypto.subtle.importKey(
+function getHmacKey(secret: string): Promise<CryptoKey> {
+    const existing = hmacKeyCache.get(secret);
+    if (existing) {
+        return existing;
+    }
+    const promise = crypto.subtle.importKey(
         "raw",
-        encoder.encode(secret),
+        new TextEncoder().encode(secret),
         { name: "HMAC", hash: "SHA-256" },
         false,
         ["sign"],
     );
-    const sig = await crypto.subtle.sign("HMAC", key, encoder.encode(payload));
+    hmacKeyCache.set(secret, promise);
+    return promise;
+}
+
+async function signPayload(secret: string, payload: string): Promise<string> {
+    const key = await getHmacKey(secret);
+    const sig = await crypto.subtle.sign("HMAC", key, new TextEncoder().encode(payload));
     return bytesToBase64Url(new Uint8Array(sig));
 }
 
@@ -136,7 +153,8 @@ function buildCookieHeader(
 /**
  * Resolves the authoritative set of Discord Bot owner snowflake IDs:
  * 1. Dynamically queries voicett's OIDC-protected GET /v1/admin/owners (Discord Application Owner +
- *    accepted Team Owners/Admins from internal/authz) with a 60s in-memory cache.
+ *    accepted Team Owners/Admins from internal/authz) with a 60s in-memory cache and in-flight
+ *    request coalescing.
  * 2. Falls back to the last cached set and optional OWNER_USER_IDS env var ONLY when voicett is
  *    unreachable, allowing owners to inspect outage/Railway status even while the bot is down.
  */
@@ -159,33 +177,53 @@ export async function resolveBotOwnerIds(
         return { ids: cachedOwners.ids, source: "cache" };
     }
 
-    try {
-        const remote = await fetchVoicettOwners(env, options?.fetchImpl);
-        const merged = new Set<string>();
-        for (const id of remote.owner_ids) {
-            const trimmed = id.trim();
-            if (trimmed.length > 0) {
-                merged.add(trimmed);
+    if (!options?.forceRefresh && !options?.fetchImpl && inFlightOwners) {
+        return inFlightOwners;
+    }
+
+    const work = (async (): Promise<{
+        ids: ReadonlySet<string>;
+        source: "voicett" | "cache" | "fallback";
+    }> => {
+        try {
+            const remote = await fetchVoicettOwners(env, options?.fetchImpl);
+            const merged = new Set<string>();
+            for (const id of remote.owner_ids) {
+                const trimmed = id.trim();
+                if (trimmed.length > 0) {
+                    merged.add(trimmed);
+                }
             }
-        }
-        for (const id of fallbackIds) {
-            merged.add(id);
-        }
-        cachedOwners = {
-            ids: merged,
-            fetchedAt: nowMs,
-            synced: remote.synced,
-        };
-        return { ids: merged, source: "voicett" };
-    } catch {
-        const merged = new Set<string>(fallbackIds);
-        if (cachedOwners !== null) {
-            for (const id of cachedOwners.ids) {
+            for (const id of fallbackIds) {
                 merged.add(id);
             }
+            cachedOwners = {
+                ids: merged,
+                fetchedAt: nowMs,
+                synced: remote.synced,
+            };
+            return { ids: merged, source: "voicett" };
+        } catch {
+            const merged = new Set<string>(fallbackIds);
+            if (cachedOwners !== null) {
+                for (const id of cachedOwners.ids) {
+                    merged.add(id);
+                }
+            }
+            return { ids: merged, source: "fallback" };
         }
-        return { ids: merged, source: "fallback" };
+    })();
+
+    if (!options?.fetchImpl) {
+        inFlightOwners = work;
+        void work.finally(() => {
+            if (inFlightOwners === work) {
+                inFlightOwners = null;
+            }
+        });
     }
+
+    return work;
 }
 
 export async function isBotOwner(
@@ -266,9 +304,13 @@ export async function requireOwner(
     }
 
     const auth = getAuth(c);
-    const accountsRaw: unknown = await auth.api.listUserAccounts({
-        headers: c.req.raw.headers,
-    });
+    const [accountsRaw, ownerResult] = await Promise.all([
+        auth.api.listUserAccounts({
+            headers: c.req.raw.headers,
+        }) as Promise<unknown>,
+        resolveBotOwnerIds(env),
+    ]);
+
     const accounts = extractLinkedAccounts(accountsRaw);
     const discordAccount = accounts.find((acc) => acc.providerId === "discord");
     if (!discordAccount) {
@@ -278,7 +320,7 @@ export async function requireOwner(
         throw new OwnerForbiddenError("No linked Discord account found.");
     }
 
-    const allowed = await isBotOwner(env, discordAccount.accountId);
+    const allowed = ownerResult.ids.has(discordAccount.accountId.trim());
     if (!allowed) {
         if (secret) {
             c.header("Set-Cookie", buildCookieHeader("", 0, isSecure), { append: true });

@@ -1,12 +1,16 @@
 <script setup lang="ts">
 import type { Deferred } from "@void/vue";
-import { computed, onBeforeUnmount, ref, watch } from "vue";
+import { computed, ref } from "vue";
 import ActivityHeatmap from "../../components/ActivityHeatmap.vue";
-import AdminShell from "../../components/AdminShell.vue";
+import AdminPanel from "../../components/AdminPanel.vue";
 import BarDistribution, { type DistributionSegment } from "../../components/BarDistribution.vue";
 import LineChart, { type ChartSeries } from "../../components/LineChart.vue";
+import SegmentedControl, { type SegmentedOption } from "../../components/SegmentedControl.vue";
 import StatCard from "../../components/StatCard.vue";
-import type { OverviewEnvelope, OwnerProfile } from "../../types/dashboard";
+import StatGrid from "../../components/StatGrid.vue";
+import { useAbortableTask } from "../../composables/useAbortableTask";
+import { useDeferredCached } from "../../composables/useDeferredCached";
+import type { OverviewEnvelope } from "../../types/dashboard";
 import type {
     AdminDailyActivityResponse,
     AdminGuildsResponse,
@@ -24,8 +28,11 @@ import {
     formatShortTime,
 } from "../../utils/format";
 
+type GuildSort = "requests" | "vc_time" | "dict";
+
+const RANGE_CACHE_TTL_MS = 30_000;
+
 const props = defineProps<{
-    owner: OwnerProfile;
     initialOverview: Deferred<OverviewEnvelope>;
     initialSeries: Deferred<AdminTimeSeriesResponse | null>;
     initialGuilds: Deferred<AdminGuildsResponse | null>;
@@ -33,144 +40,197 @@ const props = defineProps<{
 }>();
 
 const selectedRange = ref<TimeRange>("7d");
-const envelope = ref<OverviewEnvelope | null>(
-    props.initialOverview.value ?? adminClientCache.overview,
-);
-const series = ref<AdminTimeSeriesResponse | null>(
-    props.initialSeries.value ?? adminClientCache.seriesByRange["7d"] ?? null,
-);
-const guilds = ref<AdminGuildsResponse | null>(
-    props.initialGuilds.value ?? adminClientCache.guildsByRange["7d"] ?? null,
-);
-const activity = ref<AdminDailyActivityResponse | null>(
-    props.initialActivity.value ?? adminClientCache.dailyActivity,
-);
 const searchQuery = ref("");
-const sortBy = ref<"requests" | "vc_time" | "dict">("requests");
-const loading = ref(false);
+const sortBy = ref<GuildSort>("requests");
+const errorMessage = ref<string | null>(null);
 
-const ranges: TimeRange[] = ["24h", "7d", "30d"];
+const rangeOptions: readonly SegmentedOption<TimeRange>[] = [
+    { value: "24h", label: "24h" },
+    { value: "7d", label: "7d" },
+    { value: "30d", label: "30d" },
+];
 
-const sortOptions: Array<{ value: "requests" | "vc_time" | "dict"; label: string }> = [
+const sortOptions: readonly SegmentedOption<GuildSort>[] = [
     { value: "requests", label: "Requests" },
     { value: "vc_time", label: "VC time" },
     { value: "dict", label: "Dict" },
 ];
 
-watch(
-    () => props.initialOverview.value,
-    (val) => {
-        if (val) {
-            envelope.value = val;
-            adminClientCache.overview = val;
-        }
+const { data: envelope, pending: overviewPending } = useDeferredCached(
+    () => props.initialOverview,
+    {
+        readCache: () => adminClientCache.getOverview(),
+        writeCache: (val) => adminClientCache.setOverview(val),
     },
-    { immediate: true },
 );
 
-watch(
-    () => props.initialSeries.value,
-    (val) => {
-        if (val) {
-            adminClientCache.seriesByRange[val.range] = val;
-            if (selectedRange.value === val.range) {
-                series.value = val;
-            }
-        }
+const { data: series, pending: initialSeriesPending } = useDeferredCached(
+    () => props.initialSeries,
+    {
+        readCache: () => adminClientCache.getSeries("7d"),
+        writeCache: (val) => adminClientCache.setSeries(val.range, val),
+        shouldApply: (val) => selectedRange.value === val.range,
     },
-    { immediate: true },
 );
 
-watch(
-    () => props.initialGuilds.value,
-    (val) => {
-        if (val) {
-            adminClientCache.guildsByRange[val.range] = val;
-            if (selectedRange.value === val.range) {
-                guilds.value = val;
-            }
-        }
+const { data: guilds, pending: initialGuildsPending } = useDeferredCached(
+    () => props.initialGuilds,
+    {
+        readCache: () => adminClientCache.getGuilds("7d"),
+        writeCache: (val) => adminClientCache.setGuilds(val.range, val),
+        shouldApply: (val) => selectedRange.value === val.range,
     },
-    { immediate: true },
 );
 
-watch(
-    () => props.initialActivity.value,
-    (val) => {
-        if (val) {
-            activity.value = val;
-            adminClientCache.dailyActivity = val;
-        }
+const { data: activity, pending: activityPending } = useDeferredCached(
+    () => props.initialActivity,
+    {
+        readCache: () => adminClientCache.getDailyActivity(),
+        writeCache: (val) => adminClientCache.setDailyActivity(val),
     },
-    { immediate: true },
 );
 
-let rangeController: AbortController | null = null;
-let rangeSeq = 0;
+const rangeTask = useAbortableTask();
 
-onBeforeUnmount(() => {
-    rangeController?.abort();
-});
-
-async function loadRange(range: TimeRange): Promise<void> {
+async function selectRange(range: TimeRange): Promise<void> {
     selectedRange.value = range;
-    series.value = adminClientCache.seriesByRange[range] ?? null;
-    guilds.value = adminClientCache.guildsByRange[range] ?? null;
+    errorMessage.value = null;
+    const cachedSeries = adminClientCache.getSeries(range);
+    const cachedGuilds = adminClientCache.getGuilds(range);
+    series.value = cachedSeries;
+    guilds.value = cachedGuilds;
 
-    rangeController?.abort();
-    const controller = new AbortController();
-    rangeController = controller;
-    const seq = ++rangeSeq;
-    loading.value = true;
-    try {
-        const [ovRes, tsRes, gRes, actRes] = await Promise.all([
-            fetch("/api/admin/overview", { signal: controller.signal }),
-            fetch(`/api/admin/timeseries?range=${range}`, { signal: controller.signal }),
-            fetch(`/api/admin/guilds?range=${range}&limit=100`, { signal: controller.signal }),
-            fetch("/api/admin/activity?days=365", { signal: controller.signal }),
-        ]);
-        if (controller.signal.aborted || seq !== rangeSeq) {
-            return;
-        }
-        if (ovRes.ok) {
-            const data = (await ovRes.json()) as OverviewEnvelope;
-            if (!controller.signal.aborted && seq === rangeSeq) {
-                envelope.value = data;
-                adminClientCache.overview = data;
-            }
-        }
-        if (tsRes.ok) {
-            const data = (await tsRes.json()) as AdminTimeSeriesResponse;
-            if (!controller.signal.aborted && seq === rangeSeq) {
-                adminClientCache.seriesByRange[range] = data;
-                if (selectedRange.value === range) {
-                    series.value = data;
-                }
-            }
-        }
-        if (gRes.ok) {
-            const data = (await gRes.json()) as AdminGuildsResponse;
-            if (!controller.signal.aborted && seq === rangeSeq) {
-                adminClientCache.guildsByRange[range] = data;
-                if (selectedRange.value === range) {
-                    guilds.value = data;
-                }
-            }
-        }
-        if (actRes.ok) {
-            const data = (await actRes.json()) as AdminDailyActivityResponse;
-            if (!controller.signal.aborted && seq === rangeSeq) {
-                activity.value = data;
-                adminClientCache.dailyActivity = data;
-            }
-        }
-    } catch {
-        // Ignore AbortError when switching ranges rapidly.
-    } finally {
-        if (seq === rangeSeq) {
-            loading.value = false;
-        }
+    if (
+        cachedSeries &&
+        cachedGuilds &&
+        adminClientCache.isSeriesFresh(range, RANGE_CACHE_TTL_MS) &&
+        adminClientCache.isGuildsFresh(range, RANGE_CACHE_TTL_MS)
+    ) {
+        rangeTask.abort();
+        return;
     }
+
+    await rangeTask.run(async ({ signal, isCurrent }) => {
+        try {
+            const [tsRes, gRes] = await Promise.all([
+                fetch(`/api/admin/timeseries?range=${range}`, { signal }),
+                fetch(`/api/admin/guilds?range=${range}&limit=100`, { signal }),
+            ]);
+            if (!isCurrent()) {
+                return;
+            }
+            if (!tsRes.ok || !gRes.ok) {
+                errorMessage.value = "Failed to load usage metrics for this range.";
+            }
+            if (tsRes.ok) {
+                const data = (await tsRes.json()) as AdminTimeSeriesResponse;
+                if (isCurrent()) {
+                    adminClientCache.setSeries(range, data);
+                    if (selectedRange.value === range) {
+                        series.value = data;
+                    }
+                }
+            }
+            if (gRes.ok) {
+                const data = (await gRes.json()) as AdminGuildsResponse;
+                if (isCurrent()) {
+                    adminClientCache.setGuilds(range, data);
+                    if (selectedRange.value === range) {
+                        guilds.value = data;
+                    }
+                }
+            }
+        } catch {
+            if (isCurrent()) {
+                errorMessage.value = "Failed to load usage metrics for this range.";
+            }
+        }
+    });
+}
+
+async function refreshAll(): Promise<void> {
+    const range = selectedRange.value;
+    errorMessage.value = null;
+
+    await rangeTask.run(async ({ signal, isCurrent }) => {
+        try {
+            const [ovRes, tsRes, gRes, actRes] = await Promise.all([
+                fetch("/api/admin/overview?refresh=1", { signal }),
+                fetch(`/api/admin/timeseries?range=${range}&refresh=1`, { signal }),
+                fetch(`/api/admin/guilds?range=${range}&limit=100&refresh=1`, { signal }),
+                fetch("/api/admin/activity?days=365&refresh=1", { signal }),
+            ]);
+            if (!isCurrent()) {
+                return;
+            }
+            if (!ovRes.ok || !tsRes.ok || !gRes.ok || !actRes.ok) {
+                errorMessage.value = "Some usage metrics failed to refresh.";
+            }
+            if (ovRes.ok) {
+                const data = (await ovRes.json()) as OverviewEnvelope;
+                if (isCurrent()) {
+                    envelope.value = data;
+                    adminClientCache.setOverview(data);
+                }
+            }
+            if (tsRes.ok) {
+                const data = (await tsRes.json()) as AdminTimeSeriesResponse;
+                if (isCurrent()) {
+                    adminClientCache.setSeries(range, data);
+                    if (selectedRange.value === range) {
+                        series.value = data;
+                    }
+                }
+            }
+            if (gRes.ok) {
+                const data = (await gRes.json()) as AdminGuildsResponse;
+                if (isCurrent()) {
+                    adminClientCache.setGuilds(range, data);
+                    if (selectedRange.value === range) {
+                        guilds.value = data;
+                    }
+                }
+            }
+            if (actRes.ok) {
+                const data = (await actRes.json()) as AdminDailyActivityResponse;
+                if (isCurrent()) {
+                    activity.value = data;
+                    adminClientCache.setDailyActivity(data);
+                }
+            }
+        } catch {
+            if (isCurrent()) {
+                errorMessage.value = "Failed to refresh usage metrics.";
+            }
+        }
+    });
+}
+
+function buildProviderSegments(map: Record<string, number> | undefined): DistributionSegment[] {
+    const counts = map ?? {};
+    return [
+        {
+            id: "voicevox",
+            label: "VOICEVOX",
+            value: counts.voicevox ?? 0,
+            displayValue: formatNumber(counts.voicevox ?? 0),
+            colorClass: "bg-neutral-950 dark:bg-white",
+        },
+        {
+            id: "chibi",
+            label: "Chibi-TTS",
+            value: counts.chibi ?? 0,
+            displayValue: formatNumber(counts.chibi ?? 0),
+            colorClass: "bg-neutral-500 dark:bg-neutral-400",
+        },
+        {
+            id: "openjtalk",
+            label: "Open JTalk",
+            value: counts.openjtalk ?? 0,
+            displayValue: formatNumber(counts.openjtalk ?? 0),
+            colorClass: "bg-neutral-300 dark:bg-neutral-700",
+        },
+    ];
 }
 
 const ov = computed(() => envelope.value?.overview ?? null);
@@ -227,59 +287,13 @@ const latencySeries = computed<ChartSeries[]>(() => [
     },
 ]);
 
-const guildDefaultProviderSegments = computed<DistributionSegment[]>(() => {
-    const map = ov.value?.store.guild_default_providers ?? {};
-    return [
-        {
-            id: "voicevox",
-            label: "VOICEVOX",
-            value: map.voicevox ?? 0,
-            displayValue: formatNumber(map.voicevox ?? 0),
-            colorClass: "bg-neutral-950 dark:bg-white",
-        },
-        {
-            id: "chibi",
-            label: "Chibi-TTS",
-            value: map.chibi ?? 0,
-            displayValue: formatNumber(map.chibi ?? 0),
-            colorClass: "bg-neutral-500 dark:bg-neutral-400",
-        },
-        {
-            id: "openjtalk",
-            label: "Open JTalk",
-            value: map.openjtalk ?? 0,
-            displayValue: formatNumber(map.openjtalk ?? 0),
-            colorClass: "bg-neutral-300 dark:bg-neutral-700",
-        },
-    ];
-});
+const guildDefaultProviderSegments = computed<DistributionSegment[]>(() =>
+    buildProviderSegments(ov.value?.store.guild_default_providers),
+);
 
-const userPrefProviderSegments = computed<DistributionSegment[]>(() => {
-    const map = ov.value?.store.user_pref_providers ?? {};
-    return [
-        {
-            id: "voicevox",
-            label: "VOICEVOX",
-            value: map.voicevox ?? 0,
-            displayValue: formatNumber(map.voicevox ?? 0),
-            colorClass: "bg-neutral-950 dark:bg-white",
-        },
-        {
-            id: "chibi",
-            label: "Chibi-TTS",
-            value: map.chibi ?? 0,
-            displayValue: formatNumber(map.chibi ?? 0),
-            colorClass: "bg-neutral-500 dark:bg-neutral-400",
-        },
-        {
-            id: "openjtalk",
-            label: "Open JTalk",
-            value: map.openjtalk ?? 0,
-            displayValue: formatNumber(map.openjtalk ?? 0),
-            colorClass: "bg-neutral-300 dark:bg-neutral-700",
-        },
-    ];
-});
+const userPrefProviderSegments = computed<DistributionSegment[]>(() =>
+    buildProviderSegments(ov.value?.store.user_pref_providers),
+);
 
 const adoptionRates = computed(() => {
     const st = ov.value?.store;
@@ -329,47 +343,40 @@ const filteredGuilds = computed(() => {
     return matched;
 });
 
-const seriesPending = computed(() => props.initialSeries.loading && series.value === null);
-const activityPending = computed(() => props.initialActivity.loading && activity.value === null);
-const overviewPending = computed(() => props.initialOverview.loading && envelope.value === null);
-const guildsPending = computed(() => props.initialGuilds.loading && guilds.value === null);
+const seriesPending = computed(
+    () => (initialSeriesPending.value || rangeTask.loading.value) && series.value === null,
+);
+const guildsPending = computed(
+    () => (initialGuildsPending.value || rangeTask.loading.value) && guilds.value === null,
+);
 </script>
 
 <template>
-    <AdminShell
-        :owner="props.owner"
-        active-path="/admin/usage"
+    <AdminPanel
+        id="usage"
         title="Usage"
-        :loading="loading || overviewPending"
+        :loading="rangeTask.loading.value || overviewPending"
         :last-updated="formatClockTime(guilds?.timestamp ?? envelope?.checked_at)"
-        @refresh="loadRange(selectedRange)"
+        @refresh="refreshAll"
     >
         <template #controls>
-            <div
-                role="group"
-                aria-label="Time range"
-                class="inline-flex h-8 items-center rounded-lg border border-neutral-200 bg-white p-0.5 dark:border-neutral-800 dark:bg-neutral-950"
-            >
-                <button
-                    v-for="r in ranges"
-                    :key="r"
-                    type="button"
-                    class="h-full rounded-md px-2.5 text-[13px] font-medium tabular-nums transition-colors duration-150"
-                    :class="
-                        selectedRange === r
-                            ? 'bg-neutral-950 text-white dark:bg-white dark:text-neutral-950'
-                            : 'text-neutral-500 hover:text-neutral-950 dark:text-neutral-400 dark:hover:text-white'
-                    "
-                    @click="loadRange(r)"
-                >
-                    {{ r }}
-                </button>
-            </div>
+            <SegmentedControl
+                :model-value="selectedRange"
+                :options="rangeOptions"
+                label="Time range"
+                @update:model-value="selectRange($event)"
+            />
         </template>
 
-        <div
-            class="grid grid-cols-1 gap-px overflow-hidden rounded-xl border border-neutral-200 bg-neutral-200 sm:grid-cols-2 lg:grid-cols-4 dark:border-neutral-800 dark:bg-neutral-800"
-        >
+        <UAlert
+            v-if="errorMessage"
+            color="error"
+            variant="subtle"
+            :description="errorMessage"
+            class="mb-6"
+        />
+
+        <StatGrid :cols="4">
             <StatCard
                 label="Guilds"
                 :value="ov ? formatNumber(ov.total_guilds) : '-'"
@@ -398,7 +405,7 @@ const guildsPending = computed(() => props.initialGuilds.loading && guilds.value
                 :value="ov ? formatPercent(ov.telemetry.last_7d.cache_hit_rate) : '-'"
                 :detail="cacheHit7dDetail"
             />
-        </div>
+        </StatGrid>
 
         <div class="mt-6">
             <ActivityHeatmap
@@ -447,9 +454,13 @@ const guildsPending = computed(() => props.initialGuilds.loading && guilds.value
 
                 <div
                     v-if="adoptionRates.length === 0"
-                    class="flex flex-1 items-center justify-center py-6 text-[13px] text-neutral-500 dark:text-neutral-400"
+                    class="flex flex-1 items-center justify-center py-6"
                 >
-                    No data.
+                    <UEmpty
+                        variant="naked"
+                        description="No data."
+                        :ui="{ root: 'p-0', description: 'text-[13px] text-neutral-500 dark:text-neutral-400' }"
+                    />
                 </div>
 
                 <div v-else class="space-y-3.5">
@@ -467,12 +478,13 @@ const guildsPending = computed(() => props.initialGuilds.loading && guilds.value
                                 </span>
                             </span>
                         </div>
-                        <div class="h-1.5 w-full overflow-hidden rounded-full bg-neutral-100 dark:bg-neutral-900">
-                            <div
-                                class="h-full rounded-full bg-neutral-950 transition-[width] duration-200 dark:bg-white"
-                                :style="{ width: `${(item.ratio * 100).toFixed(1)}%` }"
-                            />
-                        </div>
+                        <UProgress
+                            :model-value="Math.round(item.ratio * 1000) / 10"
+                            :max="100"
+                            color="neutral"
+                            size="sm"
+                            :ui="{ base: 'h-1.5 bg-neutral-100 dark:bg-neutral-900' }"
+                        />
                     </div>
                 </div>
             </section>
@@ -483,9 +495,9 @@ const guildsPending = computed(() => props.initialGuilds.loading && guilds.value
             class="mt-6 grid grid-cols-1 gap-6 lg:grid-cols-3"
             aria-hidden="true"
         >
-            <div class="h-44 animate-pulse rounded-xl border border-neutral-200 bg-white dark:border-neutral-800 dark:bg-neutral-950" />
-            <div class="h-44 animate-pulse rounded-xl border border-neutral-200 bg-white dark:border-neutral-800 dark:bg-neutral-950" />
-            <div class="h-44 animate-pulse rounded-xl border border-neutral-200 bg-white dark:border-neutral-800 dark:bg-neutral-950" />
+            <USkeleton class="h-44 rounded-xl" />
+            <USkeleton class="h-44 rounded-xl" />
+            <USkeleton class="h-44 rounded-xl" />
         </div>
 
         <section
@@ -496,12 +508,12 @@ const guildsPending = computed(() => props.initialGuilds.loading && guilds.value
                 Top voices
             </h2>
 
-            <div
+            <UEmpty
                 v-if="ov.store.popular_voices.length === 0"
-                class="py-6 text-center text-[13px] text-neutral-500 dark:text-neutral-400"
-            >
-                No voice preferences yet.
-            </div>
+                variant="naked"
+                description="No voice preferences yet."
+                :ui="{ root: 'py-6', description: 'text-[13px] text-neutral-500 dark:text-neutral-400' }"
+            />
 
             <ol
                 v-else
@@ -527,17 +539,16 @@ const guildsPending = computed(() => props.initialGuilds.loading && guilds.value
                         </span>
                     </div>
 
-                    <span
-                        class="shrink-0 text-[13px] tabular-nums"
-                        :title="`${v.manual_count} manual, ${v.auto_count} auto`"
-                    >
-                        <span class="font-medium text-neutral-950 dark:text-white">
-                            {{ formatNumber(v.user_count) }}
+                    <UTooltip :text="`${v.manual_count} manual, ${v.auto_count} auto`">
+                        <span class="shrink-0 text-[13px] tabular-nums">
+                            <span class="font-medium text-neutral-950 dark:text-white">
+                                {{ formatNumber(v.user_count) }}
+                            </span>
+                            <span class="ml-1.5 text-neutral-500 dark:text-neutral-400">
+                                {{ v.manual_count }}/{{ v.auto_count }}
+                            </span>
                         </span>
-                        <span class="ml-1.5 text-neutral-500 dark:text-neutral-400">
-                            {{ v.manual_count }}/{{ v.auto_count }}
-                        </span>
-                    </span>
+                    </UTooltip>
                 </li>
             </ol>
         </section>
@@ -551,55 +562,38 @@ const guildsPending = computed(() => props.initialGuilds.loading && guilds.value
                 </h2>
 
                 <div class="flex flex-wrap items-center gap-2">
-                    <div class="relative">
-                        <UIcon
-                            name="i-ph-magnifying-glass"
-                            class="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-neutral-400"
-                        />
-                        <input
-                            v-model="searchQuery"
-                            type="search"
-                            placeholder="Filter name or ID"
-                            aria-label="Filter guilds by name or ID"
-                            class="h-8 w-44 rounded-lg border border-neutral-200 bg-transparent pl-8 pr-2.5 text-[13px] text-neutral-950 placeholder:text-neutral-400 focus:border-neutral-400 focus:outline-none sm:w-52 dark:border-neutral-800 dark:text-white dark:placeholder:text-neutral-500 dark:focus:border-neutral-600"
-                        >
-                    </div>
+                    <UInput
+                        v-model="searchQuery"
+                        type="search"
+                        icon="i-ph-magnifying-glass"
+                        placeholder="Filter name or ID"
+                        aria-label="Filter guilds by name or ID"
+                        color="neutral"
+                        variant="outline"
+                        size="sm"
+                        class="w-44 sm:w-52"
+                    />
 
-                    <div
-                        role="group"
-                        aria-label="Sort guilds"
-                        class="inline-flex h-8 items-center rounded-lg border border-neutral-200 p-0.5 dark:border-neutral-800"
-                    >
-                        <button
-                            v-for="opt in sortOptions"
-                            :key="opt.value"
-                            type="button"
-                            class="h-full rounded-md px-2.5 text-[13px] font-medium transition-colors duration-150"
-                            :class="
-                                sortBy === opt.value
-                                    ? 'bg-neutral-950 text-white dark:bg-white dark:text-neutral-950'
-                                    : 'text-neutral-500 hover:text-neutral-950 dark:text-neutral-400 dark:hover:text-white'
-                            "
-                            @click="sortBy = opt.value"
-                        >
-                            {{ opt.label }}
-                        </button>
-                    </div>
+                    <SegmentedControl
+                        v-model="sortBy"
+                        :options="sortOptions"
+                        label="Sort guilds"
+                    />
                 </div>
             </div>
 
-            <div
+            <USkeleton
                 v-if="guildsPending"
-                class="h-32 animate-pulse rounded-lg bg-neutral-100 dark:bg-neutral-900"
+                class="h-32 w-full rounded-lg"
                 aria-hidden="true"
             />
 
-            <div
+            <UEmpty
                 v-else-if="filteredGuilds.length === 0"
-                class="py-8 text-center text-[13px] text-neutral-500 dark:text-neutral-400"
-            >
-                No matching guilds.
-            </div>
+                variant="naked"
+                description="No matching guilds."
+                :ui="{ root: 'py-8', description: 'text-[13px] text-neutral-500 dark:text-neutral-400' }"
+            />
 
             <div v-else class="overflow-x-auto">
                 <table class="w-full text-left text-[14px]">
@@ -621,22 +615,24 @@ const guildsPending = computed(() => props.initialGuilds.loading && guilds.value
                         <tr v-for="g in filteredGuilds" :key="g.guild_id">
                             <td class="py-3 pr-4">
                                 <div class="flex items-center gap-2.5">
-                                    <img
-                                        v-if="g.icon_url"
+                                    <UAvatar
                                         :src="g.icon_url"
                                         :alt="g.name"
-                                        class="h-6 w-6 shrink-0 rounded-full object-cover ring-1 ring-neutral-200 dark:ring-neutral-800"
+                                        size="xs"
+                                        loading="lazy"
+                                        decoding="async"
+                                        class="shrink-0 ring-1 ring-neutral-200 dark:ring-neutral-800"
                                     />
                                     <div class="min-w-0">
                                         <div class="flex items-center gap-1.5">
                                             <span class="max-w-44 truncate font-medium text-neutral-950 dark:text-white">
                                                 {{ g.name }}
                                             </span>
-                                            <span
-                                                v-if="g.active_vc"
-                                                title="Active voice session"
-                                                class="h-1.5 w-1.5 shrink-0 rounded-full bg-emerald-500"
-                                            />
+                                            <UTooltip v-if="g.active_vc" text="Active voice session">
+                                                <span
+                                                    class="h-1.5 w-1.5 shrink-0 rounded-full bg-emerald-500"
+                                                />
+                                            </UTooltip>
                                         </div>
                                         <p class="text-[13px] tabular-nums text-neutral-500 dark:text-neutral-400">
                                             {{ g.guild_id }}
@@ -678,5 +674,5 @@ const guildsPending = computed(() => props.initialGuilds.loading && guilds.value
                 </table>
             </div>
         </section>
-    </AdminShell>
+    </AdminPanel>
 </template>

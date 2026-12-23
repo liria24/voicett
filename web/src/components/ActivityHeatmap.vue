@@ -37,12 +37,25 @@ const topPad = 20;
 
 const hoveredCell = ref<HeatmapCell | null>(null);
 const scrollContainer = ref<HTMLDivElement | null>(null);
+const svgRef = ref<SVGSVGElement | null>(null);
+const scrollLeftPx = ref(0);
+const containerWidthPx = ref(0);
+
+function syncScrollMetrics(): void {
+    const el = scrollContainer.value;
+    if (!el) {
+        return;
+    }
+    scrollLeftPx.value = el.scrollLeft;
+    containerWidthPx.value = el.clientWidth;
+}
 
 function scrollToLatest(): void {
     const el = scrollContainer.value;
     if (el && el.scrollWidth > el.clientWidth) {
         el.scrollLeft = el.scrollWidth;
     }
+    syncScrollMetrics();
 }
 
 onMounted(() => {
@@ -52,6 +65,7 @@ onMounted(() => {
 watch(
     () => props.activity,
     () => {
+        hoveredCell.value = null;
         void nextTick(scrollToLatest);
     },
 );
@@ -104,9 +118,10 @@ const calendarData = computed(() => {
 
     const maxRequests = props.activity?.max_requests ?? 0;
     const cells: HeatmapCell[] = [];
+    const cellLookup = new Map<string, HeatmapCell>();
     const monthLabels: Array<{ col: number; label: string }> = [];
 
-    let cursor = new Date(startUtc);
+    const cursor = new Date(startUtc);
     let col = 0;
     let lastMonth = -1;
     let lastMonthCol = -4;
@@ -131,7 +146,7 @@ const calendarData = computed(() => {
 
             const rec = itemsMap.get(dayStr);
             const requests = rec?.requests ?? 0;
-            cells.push({
+            const cell: HeatmapCell = {
                 day: dayStr,
                 col,
                 row,
@@ -143,7 +158,11 @@ const calendarData = computed(() => {
                 activeVcSeconds: rec?.active_vc_seconds ?? 0,
                 activeGuilds: rec?.active_guilds ?? 0,
                 inFuture,
-            });
+            };
+            cells.push(cell);
+            if (!inFuture) {
+                cellLookup.set(`${col}:${row}`, cell);
+            }
             cursor.setUTCDate(cursor.getUTCDate() + 1);
         }
         col++;
@@ -152,6 +171,7 @@ const calendarData = computed(() => {
     return {
         weeks: col,
         cells,
+        cellLookup,
         monthLabels,
     };
 });
@@ -163,18 +183,65 @@ function cellFill(level: 0 | 1 | 2 | 3 | 4): string {
     return `var(--heat-${level})`;
 }
 
+function onSvgPointerMove(event: PointerEvent): void {
+    const svg = svgRef.value;
+    if (!svg) {
+        return;
+    }
+    const rect = svg.getBoundingClientRect();
+    if (rect.width <= 0 || rect.height <= 0) {
+        return;
+    }
+    const svgX = ((event.clientX - rect.left) / rect.width) * svgWidth.value;
+    const svgY = ((event.clientY - rect.top) / rect.height) * svgHeight;
+    const col = Math.floor((svgX - leftPad) / step);
+    const row = Math.floor((svgY - topPad) / step);
+    const localX = svgX - leftPad - col * step;
+    const localY = svgY - topPad - row * step;
+
+    if (
+        col < 0 ||
+        row < 0 ||
+        row >= 7 ||
+        localX < 0 ||
+        localX > cellSize ||
+        localY < 0 ||
+        localY > cellSize
+    ) {
+        hoveredCell.value = null;
+        return;
+    }
+    const match = calendarData.value.cellLookup.get(`${col}:${row}`) ?? null;
+    if (hoveredCell.value?.day !== match?.day) {
+        syncScrollMetrics();
+        hoveredCell.value = match;
+    }
+}
+
 const tooltipStyle = computed<CSSProperties>(() => {
     const cell = hoveredCell.value;
     if (!cell || svgWidth.value <= 0) {
         return {};
     }
-    const xPct = ((leftPad + cell.col * step + cellSize / 2) / svgWidth.value) * 100;
-    if (xPct > 60) {
-        const rightPct = Math.min(82, Math.max(1, 100 - xPct + 1.5));
-        return { right: `${rightPct.toFixed(1)}%` };
+    const svg = svgRef.value;
+    const renderedSvgWidth = svg?.getBoundingClientRect().width ?? 0;
+    const visibleWidth = containerWidthPx.value || renderedSvgWidth;
+    if (renderedSvgWidth > 0 && visibleWidth > 0) {
+        const cellCenterPx =
+            ((leftPad + cell.col * step + cellSize / 2) / svgWidth.value) * renderedSvgWidth -
+            scrollLeftPx.value;
+        const xPct = Math.max(0, Math.min(100, (cellCenterPx / visibleWidth) * 100));
+        if (xPct > 60) {
+            const rightPct = Math.min(82, Math.max(1, 100 - xPct + 1.5));
+            return { right: `${rightPct.toFixed(1)}%` };
+        }
+        const leftPct = Math.min(70, Math.max(1, xPct + 1.5));
+        return { left: `${leftPct.toFixed(1)}%` };
     }
-    const leftPct = Math.min(70, Math.max(1, xPct + 1.5));
-    return { left: `${leftPct.toFixed(1)}%` };
+    const fallbackPct = ((leftPad + cell.col * step + cellSize / 2) / svgWidth.value) * 100;
+    return fallbackPct > 60
+        ? { right: `${Math.min(82, Math.max(1, 100 - fallbackPct + 1.5)).toFixed(1)}%` }
+        : { left: `${Math.min(70, Math.max(1, fallbackPct + 1.5)).toFixed(1)}%` };
 });
 
 const summaryLabel = computed(() => {
@@ -186,7 +253,11 @@ const summaryLabel = computed(() => {
     return `${reqs} requests · ${active} active days`;
 });
 
-function formatCellDetail(cell: HeatmapCell): string {
+const hoveredCellDetail = computed(() => {
+    const cell = hoveredCell.value;
+    if (!cell) {
+        return "";
+    }
     const parts: string[] = [];
     if (cell.activeGuilds > 0) {
         parts.push(`${cell.activeGuilds} ${cell.activeGuilds === 1 ? "guild" : "guilds"}`);
@@ -200,7 +271,7 @@ function formatCellDetail(cell: HeatmapCell): string {
         parts.push(`${formatPercent(cell.cacheHits / cell.requests, 0)} cache`);
     }
     return parts.join(" · ");
-}
+});
 
 const weekdayLabels: Array<{ row: number; label: string }> = [
     { row: 1, label: "Mon" },
@@ -231,8 +302,8 @@ const legendLevels: Array<0 | 1 | 2 | 3 | 4> = [0, 1, 2, 3, 4];
             v-if="loading && !activity"
             aria-hidden="true"
         >
-            <div
-                class="w-full animate-pulse rounded-lg bg-neutral-100 dark:bg-neutral-900"
+            <USkeleton
+                class="w-full rounded-lg"
                 style="aspect-ratio: 880 / 132; min-height: 112px"
             />
             <div class="mt-2.5 flex items-center justify-between text-[13px] text-neutral-500 dark:text-neutral-400">
@@ -241,15 +312,21 @@ const legendLevels: Array<0 | 1 | 2 | 3 | 4> = [0, 1, 2, 3, 4];
             </div>
         </div>
 
-        <div v-else class="relative" @mouseleave="hoveredCell = null">
-            <div ref="scrollContainer" class="overflow-x-auto pb-1">
+        <div v-else class="relative" @pointerleave="hoveredCell = null">
+            <div
+                ref="scrollContainer"
+                class="overflow-x-auto pb-1"
+                @scroll.passive="syncScrollMetrics"
+            >
                 <svg
+                    ref="svgRef"
                     :viewBox="`0 0 ${svgWidth} ${svgHeight}`"
                     class="block h-auto w-full min-w-[700px] select-none"
                     role="img"
                     aria-label="Daily usage contribution heatmap"
+                    @pointermove="onSvgPointerMove"
                 >
-                    <g>
+                    <g v-memo="[calendarData]">
                         <text
                             v-for="m in calendarData.monthLabels"
                             :key="`m-${m.col}-${m.label}`"
@@ -259,9 +336,7 @@ const legendLevels: Array<0 | 1 | 2 | 3 | 4> = [0, 1, 2, 3, 4];
                         >
                             {{ m.label }}
                         </text>
-                    </g>
 
-                    <g>
                         <text
                             v-for="wd in weekdayLabels"
                             :key="wd.label"
@@ -271,9 +346,7 @@ const legendLevels: Array<0 | 1 | 2 | 3 | 4> = [0, 1, 2, 3, 4];
                         >
                             {{ wd.label }}
                         </text>
-                    </g>
 
-                    <g>
                         <template v-for="cell in calendarData.cells" :key="cell.day">
                             <rect
                                 v-if="!cell.inFuture"
@@ -284,19 +357,26 @@ const legendLevels: Array<0 | 1 | 2 | 3 | 4> = [0, 1, 2, 3, 4];
                                 rx="2.5"
                                 ry="2.5"
                                 :fill="cellFill(cell.level)"
-                                :stroke="
-                                    hoveredCell?.day === cell.day
-                                        ? 'var(--ui-text)'
-                                        : cell.level === 0
-                                          ? 'var(--heat-0-stroke)'
-                                          : 'none'
-                                "
-                                :stroke-width="hoveredCell?.day === cell.day ? 1.25 : 1"
+                                :stroke="cell.level === 0 ? 'var(--heat-0-stroke)' : 'none'"
+                                stroke-width="1"
                                 class="cursor-default"
-                                @mouseenter="hoveredCell = cell"
                             />
                         </template>
                     </g>
+
+                    <rect
+                        v-if="hoveredCell"
+                        :x="leftPad + hoveredCell.col * step"
+                        :y="topPad + hoveredCell.row * step"
+                        :width="cellSize"
+                        :height="cellSize"
+                        rx="2.5"
+                        ry="2.5"
+                        fill="none"
+                        stroke="var(--ui-text)"
+                        stroke-width="1.25"
+                        class="pointer-events-none"
+                    />
                 </svg>
             </div>
 
@@ -316,10 +396,10 @@ const legendLevels: Array<0 | 1 | 2 | 3 | 4> = [0, 1, 2, 3, 4];
                     }}
                 </p>
                 <p
-                    v-if="formatCellDetail(hoveredCell)"
+                    v-if="hoveredCellDetail"
                     class="mt-0.5 tabular-nums text-neutral-500 dark:text-neutral-400"
                 >
-                    {{ formatCellDetail(hoveredCell) }}
+                    {{ hoveredCellDetail }}
                 </p>
             </div>
 

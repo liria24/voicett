@@ -1,42 +1,25 @@
 import { defer, defineHandler, defineHead } from "void";
-import type { EnvRecord } from "../../server/env";
-import { OwnerForbiddenError, requireOwner } from "../../server/owner";
+import { createVoicettDefer, requireAdminPageOwner } from "../../server/admin-guard";
 import { fetchRailwayCostSnapshot } from "../../server/railway-client";
-import {
-    acquireVoicettAuthToken,
-    fetchVoicettGuilds,
-    fetchVoicettOverviewEnvelope,
-} from "../../server/voicett-client";
-import type { OwnerProfile } from "../../types/dashboard";
+import { fetchVoicettGuilds } from "../../server/voicett-client";
 
 export const head = defineHead(() => ({
     title: "Cost - voicett",
 }));
 
 export const loader = defineHandler(async (c) => {
-    let owner: OwnerProfile;
-    try {
-        owner = await requireOwner(c, { throwRedirect: "/login" });
-    } catch (err) {
-        if (err instanceof OwnerForbiddenError) {
-            return c.redirect("/login?error=forbidden");
-        }
-        throw err;
+    const auth = await requireAdminPageOwner(c);
+    if (!auth.ok) {
+        return auth.response;
     }
 
-    const env = c.env as unknown as EnvRecord;
-    const tokenPromise = acquireVoicettAuthToken(env).catch(() => undefined);
+    const { env } = auth;
+    const voicett = createVoicettDefer(env);
 
     return {
-        owner,
-        initialRailway: defer(async () => fetchRailwayCostSnapshot(env, { range: "24h" })),
-        initialOverview: defer(async () => {
-            const token = await tokenPromise;
-            return fetchVoicettOverviewEnvelope(env, { token });
-        }),
-        initialGuilds30d: defer(async () => {
-            const token = await tokenPromise;
-            return fetchVoicettGuilds(env, "30d", 200, { token }).catch(() => null);
-        }),
+        initialRailway: defer(() => fetchRailwayCostSnapshot(env, { range: "24h" })),
+        initialGuilds30d: voicett.deferNullable((token) =>
+            fetchVoicettGuilds(env, "30d", 200, { token }),
+        ),
     };
 });
