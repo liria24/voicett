@@ -71,6 +71,15 @@ var (
 // HealthProvider supplies current module statuses for GET /health.
 type HealthProvider func() map[string]bool
 
+// HealthMeta supplies optional boot handoff and draining metadata for GET /health.
+type HealthMeta struct {
+	BootMode string
+	Draining bool
+}
+
+// HealthMetaProvider returns live HealthMeta without blocking or waking TTS engines.
+type HealthMetaProvider func() HealthMeta
+
 // TokenVerifier validates incoming OIDC JWT bearer tokens.
 type TokenVerifier interface {
 	Verify(ctx context.Context, rawToken string) (oidc.VerifiedClaims, error)
@@ -80,6 +89,8 @@ type TokenVerifier interface {
 type Config struct {
 	Addr                 string
 	BootID               string
+	ShutdownPriority     int
+	HealthMetaProvider   HealthMetaProvider
 	TelemetryBearerToken string
 	OIDCVerifier         TokenVerifier
 	AllowStaticBearer    bool
@@ -243,8 +254,20 @@ func NewServer(cfg Config, healthFn HealthProvider, logger *slog.Logger) *Server
 // Name returns the supervisor module name.
 func (s *Server) Name() string { return "http" }
 
-// ShutdownPriority stops HTTP ingress before worker modules drain.
-func (s *Server) ShutdownPriority() int { return supervisor.ShutdownPriorityIngress }
+// ShutdownPriority returns the configured shutdown phase (defaulting to ShutdownPriorityIngress).
+func (s *Server) ShutdownPriority() int {
+	if s.cfg.ShutdownPriority > 0 {
+		return s.cfg.ShutdownPriority
+	}
+	return supervisor.ShutdownPriorityIngress
+}
+
+func (s *Server) isDraining() bool {
+	if s.cfg.HealthMetaProvider == nil {
+		return false
+	}
+	return s.cfg.HealthMetaProvider().Draining
+}
 
 // Healthy reports whether the HTTP server is currently listening.
 func (s *Server) Healthy() bool { return s.healthy.Load() }
@@ -339,24 +362,78 @@ func (s *Server) Shutdown(ctx context.Context) error {
 	return nil
 }
 
+const hexDigits = "0123456789abcdef"
+
+// appendJSONString appends s encoded as a strictly RFC 8259-compliant JSON string without reflection.
+func appendJSONString(dst []byte, s string) []byte {
+	dst = append(dst, '"')
+	start := 0
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if c >= 0x20 && c != '"' && c != '\\' {
+			continue
+		}
+		if start < i {
+			dst = append(dst, s[start:i]...)
+		}
+		switch c {
+		case '"':
+			dst = append(dst, `\"`...)
+		case '\\':
+			dst = append(dst, `\\`...)
+		case '\b':
+			dst = append(dst, `\b`...)
+		case '\f':
+			dst = append(dst, `\f`...)
+		case '\n':
+			dst = append(dst, `\n`...)
+		case '\r':
+			dst = append(dst, `\r`...)
+		case '\t':
+			dst = append(dst, `\t`...)
+		default:
+			dst = append(dst, '\\', 'u', '0', '0', hexDigits[c>>4], hexDigits[c&0x0f])
+		}
+		start = i + 1
+	}
+	if start < len(s) {
+		dst = append(dst, s[start:]...)
+	}
+	return append(dst, '"')
+}
+
 // handleHealth never contacts voicevox-go so idle teardown remains unaffected.
-// It returns an opaque process boot_id so external monitors can detect mid-interval restarts,
+// It returns an opaque process boot_id (plus optional boot_mode and draining flags) so external
+// monitors can distinguish seamless deploy handoffs from disruptive restarts and active drains,
 // encoding the compact JSON directly to avoid reflection and map allocations on frequent probes.
 func (s *Server) handleHealth(w http.ResponseWriter, _ *http.Request) {
 	var modules map[string]bool
 	if s.healthFn != nil {
 		modules = s.healthFn()
 	}
-	buf := make([]byte, 0, 128)
+	buf := make([]byte, 0, 192)
 	buf = append(buf, `{"boot_id":`...)
-	buf = strconv.AppendQuote(buf, s.bootID)
+	buf = appendJSONString(buf, s.bootID)
+	if s.cfg.HealthMetaProvider != nil {
+		meta := s.cfg.HealthMetaProvider()
+		if meta.BootMode != "" {
+			buf = append(buf, `,"boot_mode":`...)
+			buf = appendJSONString(buf, meta.BootMode)
+		}
+		buf = append(buf, `,"draining":`...)
+		buf = strconv.AppendBool(buf, meta.Draining)
+	}
 	buf = append(buf, `,"modules":`...)
 	if modules == nil {
 		buf = append(buf, "null"...)
 	} else {
 		buf = append(buf, '{')
 		if len(modules) > 0 {
-			keys := make([]string, 0, len(modules))
+			var keyBuf [8]string
+			keys := keyBuf[:0]
+			if len(modules) > len(keyBuf) {
+				keys = make([]string, 0, len(modules))
+			}
 			for k := range modules {
 				keys = append(keys, k)
 			}
@@ -365,7 +442,7 @@ func (s *Server) handleHealth(w http.ResponseWriter, _ *http.Request) {
 				if i > 0 {
 					buf = append(buf, ',')
 				}
-				buf = strconv.AppendQuote(buf, k)
+				buf = appendJSONString(buf, k)
 				buf = append(buf, ':')
 				buf = strconv.AppendBool(buf, modules[k])
 			}
@@ -511,6 +588,10 @@ func (s *Server) handleAdminFeedbackList(w http.ResponseWriter, r *http.Request)
 
 func (s *Server) handleAdminFeedbackUpdate(w http.ResponseWriter, r *http.Request) {
 	if !s.authenticateAdminOIDC(w, r) {
+		return
+	}
+	if s.isDraining() {
+		writeJSONError(w, http.StatusServiceUnavailable, "draining", "server is draining for deployment")
 		return
 	}
 	fnPtr := s.adminFeedbackUpdateFn.Load()

@@ -1,6 +1,7 @@
 import type {
     AdminUptimeBucket,
     AdminUptimeResponse,
+    BootMode,
     PublicServiceStatus,
     UptimeStatus,
     UptimeWindow,
@@ -10,11 +11,16 @@ import type { FetchLike } from "./voicett-client";
 
 export const UPTIME_PROBE_TIMEOUT_MS = 5_000;
 export const UPTIME_RETRY_DELAY_MS = 5_000;
+export const UPTIME_STARTUP_RETRY_DELAY_MS = 2_000;
+export const UPTIME_PROBE_MAX_RETRIES = 2;
+export const UPTIME_STARTUP_MAX_RETRIES = 4;
+export const UPTIME_PROBE_MAX_RETRY_BUDGET_MS = 20_000;
 const MINUTE_RETENTION_SECONDS = 96 * 3600; // 4 days (covers 72h + safe buffer)
 const HOURLY_RETENTION_SECONDS = 95 * 86400; // 95 days (covers 90d + safe buffer)
 
 export type MinuteCheckStatus = "operational" | "degraded" | "down";
 export type MinuteCheckReason =
+    | "handoff"
     | "restart"
     | "discord_disconnected"
     | "http_error"
@@ -81,6 +87,8 @@ export interface HealthProbeOutcome {
     kind: MinuteCheckStatus;
     reason: MinuteCheckReason;
     bootId: string | null;
+    bootMode: BootMode | null;
+    draining: boolean;
     latencyMs: number | null;
     retried: boolean;
 }
@@ -92,6 +100,10 @@ export interface RunUptimeCronOptions {
     sleepImpl?: (ms: number) => Promise<void>;
     probeTimeoutMs?: number;
     retryDelayMs?: number;
+    startupRetryDelayMs?: number;
+    maxRetries?: number;
+    maxStartupRetries?: number;
+    maxRetryBudgetMs?: number;
 }
 
 export interface RunUptimeCronResult {
@@ -126,7 +138,21 @@ interface SingleProbeAttempt {
     httpStatus: number | null;
     discordConnected: boolean;
     bootId: string | null;
+    bootMode: BootMode | null;
+    draining: boolean;
     latencyMs: number | null;
+}
+
+function normalizeBootMode(raw: unknown): BootMode | null {
+    if (
+        raw === "cold" ||
+        raw === "handoff_pending" ||
+        raw === "handoff_resumed" ||
+        raw === "handoff_fallback"
+    ) {
+        return raw;
+    }
+    return null;
 }
 
 async function attemptHealthProbe(
@@ -147,11 +173,14 @@ async function attemptHealthProbe(
         });
         const latencyMs = Math.max(0, Math.round(nowFn() - started));
         if (!res.ok) {
+            await res.body?.cancel().catch(() => undefined);
             return {
                 ok: false,
                 httpStatus: res.status,
                 discordConnected: false,
                 bootId: null,
+                bootMode: null,
+                draining: false,
                 latencyMs: null,
             };
         }
@@ -165,6 +194,8 @@ async function attemptHealthProbe(
                 httpStatus: res.status,
                 discordConnected: false,
                 bootId: null,
+                bootMode: null,
+                draining: false,
                 latencyMs: null,
             };
         }
@@ -175,6 +206,8 @@ async function attemptHealthProbe(
                 httpStatus: res.status,
                 discordConnected: false,
                 bootId: null,
+                bootMode: null,
+                draining: false,
                 latencyMs: null,
             };
         }
@@ -186,6 +219,8 @@ async function attemptHealthProbe(
                 httpStatus: res.status,
                 discordConnected: false,
                 bootId: null,
+                bootMode: null,
+                draining: false,
                 latencyMs: null,
             };
         }
@@ -196,12 +231,16 @@ async function attemptHealthProbe(
             typeof raw.boot_id === "string" && raw.boot_id.trim() !== ""
                 ? raw.boot_id.trim()
                 : null;
+        const bootMode = normalizeBootMode(raw.boot_mode);
+        const draining = raw.draining === true;
 
         return {
             ok: true,
             httpStatus: res.status,
             discordConnected,
             bootId,
+            bootMode,
+            draining,
             latencyMs,
         };
     } catch {
@@ -210,6 +249,8 @@ async function attemptHealthProbe(
             httpStatus: null,
             discordConnected: false,
             bootId: null,
+            bootMode: null,
+            draining: false,
             latencyMs: null,
         };
     } finally {
@@ -217,9 +258,41 @@ async function attemptHealthProbe(
     }
 }
 
+interface RetryDecision {
+    kind: "slow" | "fast";
+    delayMs: number;
+}
+
+function classifyRetryForAttempt(
+    attempt: SingleProbeAttempt,
+    retryDelayMs: number,
+    startupRetryDelayMs: number,
+): RetryDecision | null {
+    if (!attempt.ok) {
+        return { kind: "slow", delayMs: retryDelayMs };
+    }
+    if (!attempt.discordConnected) {
+        // Old container closing Gateway for cutover needs full swap delay; new container
+        // waiting on OpenGateway/RESUME settles in ~0.5-1.5s.
+        return attempt.draining
+            ? { kind: "slow", delayMs: retryDelayMs }
+            : { kind: "fast", delayMs: startupRetryDelayMs };
+    }
+    if (attempt.bootMode === "handoff_pending") {
+        // Wait briefly for Discord RESUMED + Voice WS reattach (Attempt 1 up to 5s -> Attempt 2 ~1.5s)
+        // to finalize boot_mode.
+        return { kind: "fast", delayMs: startupRetryDelayMs };
+    }
+    return null;
+}
+
 /**
- * Probes the voicett bot `/health` endpoint. On initial failure (timeout, network error,
- * non-2xx, or malformed payload), waits 5 seconds and retries once before confirming `down`.
+ * Probes the voicett bot `/health` endpoint with separate bounded slow/fast retry caps and a total
+ * retry sleep budget covering transient network blips, Railway Volume deploy swaps (~3-8s),
+ * OpenGateway startup, and Voice WS re-attach (~0.5-7s) while keeping hard-outage checks bounded
+ * to <=25s (well inside the 60s Cloudflare Cron interval).
+ * Normal steady-state checks (including active utterance drains where `draining: true` and
+ * `modules.voicett: true`) return immediately on the first attempt with zero extra latency.
  */
 export async function probeBotHealth(
     baseUrl: string,
@@ -229,6 +302,10 @@ export async function probeBotHealth(
         nowFn?: () => number;
         timeoutMs?: number;
         retryDelayMs?: number;
+        startupRetryDelayMs?: number;
+        maxRetries?: number;
+        maxStartupRetries?: number;
+        maxRetryBudgetMs?: number;
     },
 ): Promise<HealthProbeOutcome> {
     const fetchImpl = options?.fetchImpl ?? fetch;
@@ -236,15 +313,49 @@ export async function probeBotHealth(
     const nowFn = options?.nowFn ?? Date.now;
     const timeoutMs = options?.timeoutMs ?? UPTIME_PROBE_TIMEOUT_MS;
     const retryDelayMs = options?.retryDelayMs ?? UPTIME_RETRY_DELAY_MS;
+    const startupRetryDelayMs = options?.startupRetryDelayMs ?? UPTIME_STARTUP_RETRY_DELAY_MS;
+    const maxSlowRetries = Math.max(0, Math.trunc(options?.maxRetries ?? UPTIME_PROBE_MAX_RETRIES));
+    const maxFastRetries =
+        options?.maxStartupRetries !== undefined
+            ? Math.max(0, Math.trunc(options.maxStartupRetries))
+            : options?.maxRetries !== undefined
+              ? maxSlowRetries
+              : UPTIME_STARTUP_MAX_RETRIES;
+    const maxRetryBudgetMs = Math.max(
+        0,
+        Math.trunc(options?.maxRetryBudgetMs ?? UPTIME_PROBE_MAX_RETRY_BUDGET_MS),
+    );
     const normalizedBase = baseUrl.replace(/\/+$/, "");
 
     let attempt = await attemptHealthProbe(normalizedBase, fetchImpl, timeoutMs, nowFn);
     let retried = false;
+    let slowRetries = 0;
+    let fastRetries = 0;
+    let totalRetryDelayMs = 0;
 
-    if (!attempt.ok) {
+    for (;;) {
+        const decision = classifyRetryForAttempt(attempt, retryDelayMs, startupRetryDelayMs);
+        if (decision === null) {
+            break;
+        }
+        if (decision.kind === "slow" && slowRetries >= maxSlowRetries) {
+            break;
+        }
+        if (decision.kind === "fast" && fastRetries >= maxFastRetries) {
+            break;
+        }
+        if (decision.delayMs > 0 && totalRetryDelayMs + decision.delayMs > maxRetryBudgetMs) {
+            break;
+        }
+        if (decision.kind === "slow") {
+            slowRetries++;
+        } else {
+            fastRetries++;
+        }
+        totalRetryDelayMs += Math.max(0, decision.delayMs);
         retried = true;
-        if (retryDelayMs > 0) {
-            await sleepImpl(retryDelayMs);
+        if (decision.delayMs > 0) {
+            await sleepImpl(decision.delayMs);
         }
         attempt = await attemptHealthProbe(normalizedBase, fetchImpl, timeoutMs, nowFn);
     }
@@ -254,6 +365,8 @@ export async function probeBotHealth(
             kind: "down",
             reason: attempt.httpStatus !== null ? "http_error" : "unreachable",
             bootId: null,
+            bootMode: null,
+            draining: false,
             latencyMs: null,
             retried,
         };
@@ -264,6 +377,8 @@ export async function probeBotHealth(
             kind: "degraded",
             reason: "discord_disconnected",
             bootId: attempt.bootId,
+            bootMode: attempt.bootMode,
+            draining: attempt.draining,
             latencyMs: attempt.latencyMs,
             retried,
         };
@@ -273,6 +388,8 @@ export async function probeBotHealth(
         kind: "operational",
         reason: null,
         bootId: attempt.bootId,
+        bootMode: attempt.bootMode,
+        draining: attempt.draining,
         latencyMs: attempt.latencyMs,
         retried,
     };
@@ -287,6 +404,7 @@ function normalizeMinuteStatus(raw: unknown): MinuteCheckStatus {
 
 function normalizeMinuteReason(raw: unknown): MinuteCheckReason {
     if (
+        raw === "handoff" ||
         raw === "restart" ||
         raw === "discord_disconnected" ||
         raw === "http_error" ||
@@ -339,11 +457,14 @@ export async function queryD1MonitorState(
  *
  * Hybrid guarantee:
  * - External HTTP probe catches full outages even while the bot process is completely stopped.
- * - Comparing opaque `boot_id` against the previous healthy check catches mid-minute restarts
- *   (deploy swaps / crash restarts that recover between Cron ticks) and marks that minute as
- *   `degraded` (`reason = "restart"`).
+ * - Comparing opaque `boot_id` against the previous healthy check catches mid-minute restarts:
+ *   - Seamless Gateway Session Handoff deploys (`boot_mode === "handoff_resumed"`) preserve VC
+ *     membership and utterances without interruption, so they stay `operational` (`reason = "handoff"`).
+ *   - Disruptive restarts (`cold` crashes/OOM, `handoff_fallback` on INVALID_SESSION or VC leave+rejoin,
+ *     unresolved `handoff_pending`, or legacy binaries omitting `boot_mode`) mark that minute as
+ *     `degraded` (`reason = "restart"`).
  * - Duplicate triggers for the same UTC minute are ignored (`INSERT OR IGNORE`) and hourly rollups
- *   are recomputed directly from `uptime_minutes`, preventing double-counting or retroactive drift.
+ *   increment atomically in O(1), preventing double-counting or retroactive drift.
  */
 export async function runUptimeCronCheck(
     env: EnvRecord,
@@ -384,6 +505,10 @@ export async function runUptimeCronCheck(
         nowFn,
         timeoutMs: options?.probeTimeoutMs,
         retryDelayMs: options?.retryDelayMs,
+        startupRetryDelayMs: options?.startupRetryDelayMs,
+        maxRetries: options?.maxRetries,
+        maxStartupRetries: options?.maxStartupRetries,
+        maxRetryBudgetMs: options?.maxRetryBudgetMs,
     });
 
     const checkedAt = Math.floor(nowFn() / 1000);
@@ -391,7 +516,7 @@ export async function runUptimeCronCheck(
     let finalStatus: MinuteCheckStatus = probe.kind;
     let finalReason: MinuteCheckReason = probe.reason;
 
-    const restartedMidMinute =
+    const bootChanged =
         probe.kind === "operational" &&
         prevState !== null &&
         prevState.last_status !== "down" &&
@@ -399,9 +524,14 @@ export async function runUptimeCronCheck(
         probe.bootId !== null &&
         prevState.last_boot_id !== probe.bootId;
 
-    if (restartedMidMinute) {
-        finalStatus = "degraded";
-        finalReason = "restart";
+    if (bootChanged) {
+        if (probe.bootMode === "handoff_resumed") {
+            finalStatus = "operational";
+            finalReason = "handoff";
+        } else {
+            finalStatus = "degraded";
+            finalReason = "restart";
+        }
     }
 
     const insertRes = await db

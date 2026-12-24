@@ -140,6 +140,52 @@ describe("Public uptime backed by D1 monitor", () => {
         expect(railwayCalls).toBe(0);
     });
 
+    test("keeps public status operational at 100% across a seamless handoff_resumed deploy", async () => {
+        const baseMs = Date.UTC(2026, 11, 23, 10, 0, 0);
+        await runUptimeCronCheck(env, {
+            scheduledTimeMs: baseMs,
+            nowFn: () => baseMs + 100,
+            fetchImpl: async () =>
+                new Response(
+                    JSON.stringify({
+                        status: "ok",
+                        boot_id: "boot-1",
+                        boot_mode: "cold",
+                        draining: false,
+                        modules: { http: true, voicett: true },
+                    }),
+                    { status: 200 },
+                ),
+            sleepImpl: noSleep,
+        });
+        await runUptimeCronCheck(env, {
+            scheduledTimeMs: baseMs + 60_000,
+            nowFn: () => baseMs + 60_100,
+            fetchImpl: async () =>
+                new Response(
+                    JSON.stringify({
+                        status: "ok",
+                        boot_id: "boot-2",
+                        boot_mode: "handoff_resumed",
+                        draining: false,
+                        modules: { http: true, voicett: true },
+                    }),
+                    { status: 200 },
+                ),
+            sleepImpl: noSleep,
+        });
+
+        const pub = await fetchPublicUptime(env, "72h", {
+            nowMs: baseMs + 70_000,
+        });
+        expect(pub.status).toBe("operational");
+        expect(pub.stale).toBe(false);
+        expect(pub.uptime?.overall_pct).toBe(100);
+        expect(pub.uptime?.total_downtime_minutes).toBe(0);
+        expect(pub.uptime?.buckets[71]?.status).toBe("operational");
+        expect(pub.uptime?.buckets[71]?.restart_count).toBe(0);
+    });
+
     test("reports live outage directly from D1 without stale warning and caches for 15s", async () => {
         const baseMs = Date.UTC(2026, 11, 23, 10, 0, 0);
         await runUptimeCronCheck(env, {

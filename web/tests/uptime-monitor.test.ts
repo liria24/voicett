@@ -1,6 +1,7 @@
 import { Database } from "bun:sqlite";
 import { beforeEach, describe, expect, test } from "bun:test";
 import type { EnvRecord } from "../server/utils/env";
+import type { BootMode } from "../shared/types/voicett";
 import {
     type D1DatabaseLike,
     type D1PreparedStatementLike,
@@ -115,15 +116,26 @@ function createSqliteD1(sqlite: Database): D1DatabaseLike & { batchCalls: number
     return adapter;
 }
 
-function healthResponse(bootId: string, discordOk = true): Response {
-    return new Response(
-        JSON.stringify({
-            status: "ok",
-            boot_id: bootId,
-            modules: { http: true, voicett: discordOk },
-        }),
-        { status: 200, headers: { "Content-Type": "application/json" } },
-    );
+function healthResponse(
+    bootId: string,
+    discordOk = true,
+    opts?: { bootMode?: BootMode; draining?: boolean },
+): Response {
+    const payload: Record<string, unknown> = {
+        status: "ok",
+        boot_id: bootId,
+        modules: { http: true, voicett: discordOk },
+    };
+    if (opts?.bootMode !== undefined) {
+        payload.boot_mode = opts.bootMode;
+    }
+    if (opts?.draining !== undefined) {
+        payload.draining = opts.draining;
+    }
+    return new Response(JSON.stringify(payload), {
+        status: 200,
+        headers: { "Content-Type": "application/json" },
+    });
 }
 
 describe("Hybrid D1 uptime monitor (Cron + boot_id)", () => {
@@ -276,7 +288,273 @@ describe("Hybrid D1 uptime monitor (Cron + boot_id)", () => {
         expect(r1.reason).toBe("restart");
     });
 
-    test("confirms down after 2 failed attempts, preserves boot_id, and avoids double-penalizing recovery minute", async () => {
+    test("treats seamless handoff_resumed deploy as operational (100% uptime, green bar)", async () => {
+        const baseHourMs = Date.UTC(2026, 11, 23, 10, 0, 0);
+        let currentBoot = "boot-alpha";
+        let currentMode: BootMode = "cold";
+        const mockFetch: FetchLike = async () =>
+            healthResponse(currentBoot, true, { bootMode: currentMode, draining: false });
+
+        // Minute 0: initial check
+        await runUptimeCronCheck(env, {
+            scheduledTimeMs: baseHourMs,
+            nowFn: () => baseHourMs + 200,
+            fetchImpl: mockFetch,
+            sleepImpl: noSleep,
+        });
+
+        // Seamless deploy handoff between Minute 0 and Minute 1
+        currentBoot = "boot-beta";
+        currentMode = "handoff_resumed";
+
+        const r1 = await runUptimeCronCheck(env, {
+            scheduledTimeMs: baseHourMs + 60_000,
+            nowFn: () => baseHourMs + 60_200,
+            fetchImpl: mockFetch,
+            sleepImpl: noSleep,
+        });
+        expect(r1.recorded).toBe(true);
+        expect(r1.status).toBe("operational");
+        expect(r1.reason).toBe("handoff");
+
+        // Minute 2: stable on boot-beta -> operational (reason null)
+        const r2 = await runUptimeCronCheck(env, {
+            scheduledTimeMs: baseHourMs + 120_000,
+            nowFn: () => baseHourMs + 120_200,
+            fetchImpl: mockFetch,
+            sleepImpl: noSleep,
+        });
+        expect(r2.status).toBe("operational");
+        expect(r2.reason).toBeNull();
+
+        const snap = await queryD1UptimeSnapshot(db, "72h", baseHourMs + 125_000);
+        expect(snap.overall_pct).toBe(100);
+        expect(snap.total_downtime_minutes).toBe(0);
+        const bar = snap.buckets[71]!;
+        expect(bar.status).toBe("operational");
+        expect(bar.restart_count).toBe(0);
+        expect(bar.degraded_minutes).toBe(0);
+        expect(bar.down_minutes).toBe(0);
+
+        const state = await queryD1MonitorState(db);
+        expect(state?.last_boot_id).toBe("boot-beta");
+        expect(state?.last_status).toBe("operational");
+    });
+
+    test("marks handoff_fallback and cold restarts as degraded (restart)", async () => {
+        const baseHourMs = Date.UTC(2026, 11, 23, 10, 0, 0);
+
+        await runUptimeCronCheck(env, {
+            scheduledTimeMs: baseHourMs,
+            nowFn: () => baseHourMs + 100,
+            fetchImpl: async () => healthResponse("boot-1", true, { bootMode: "cold" }),
+            sleepImpl: noSleep,
+        });
+
+        // INVALID_SESSION / Attempt 3 leave+rejoin fallback -> degraded (restart)
+        const r1 = await runUptimeCronCheck(env, {
+            scheduledTimeMs: baseHourMs + 60_000,
+            nowFn: () => baseHourMs + 60_100,
+            fetchImpl: async () => healthResponse("boot-2", true, { bootMode: "handoff_fallback" }),
+            sleepImpl: noSleep,
+        });
+        expect(r1.status).toBe("degraded");
+        expect(r1.reason).toBe("restart");
+
+        // Crash / OOM cold restart -> degraded (restart)
+        const r2 = await runUptimeCronCheck(env, {
+            scheduledTimeMs: baseHourMs + 120_000,
+            nowFn: () => baseHourMs + 120_100,
+            fetchImpl: async () => healthResponse("boot-3", true, { bootMode: "cold" }),
+            sleepImpl: noSleep,
+        });
+        expect(r2.status).toBe("degraded");
+        expect(r2.reason).toBe("restart");
+
+        const snap = await queryD1UptimeSnapshot(db, "72h", baseHourMs + 125_000);
+        const bar = snap.buckets[71]!;
+        expect(bar.status).toBe("degraded");
+        expect(bar.restart_count).toBe(2);
+        expect(bar.degraded_minutes).toBe(2);
+    });
+
+    test("absorbs ~7-10s Volume deploy swap (2x 502) and startup RESUME window via bounded retries", async () => {
+        const baseHourMs = Date.UTC(2026, 11, 23, 10, 0, 0);
+
+        await runUptimeCronCheck(env, {
+            scheduledTimeMs: baseHourMs,
+            nowFn: () => baseHourMs + 100,
+            fetchImpl: async () => healthResponse("boot-1", true, { bootMode: "cold" }),
+            sleepImpl: noSleep,
+        });
+
+        // Minute 1: Volume swap returns 502 twice, then boot-2 responds handoff_resumed on attempt 3
+        const swapSleeps: number[] = [];
+        let swapCalls = 0;
+        const rSwap = await runUptimeCronCheck(env, {
+            scheduledTimeMs: baseHourMs + 60_000,
+            nowFn: () => baseHourMs + 60_100,
+            fetchImpl: async () => {
+                swapCalls++;
+                if (swapCalls <= 2) {
+                    return new Response("restarting", { status: 502 });
+                }
+                return healthResponse("boot-2", true, { bootMode: "handoff_resumed" });
+            },
+            sleepImpl: async (ms) => {
+                swapSleeps.push(ms);
+            },
+        });
+        expect(swapCalls).toBe(3);
+        expect(swapSleeps).toEqual([5_000, 5_000]);
+        expect(rSwap.retried).toBe(true);
+        expect(rSwap.status).toBe("operational");
+        expect(rSwap.reason).toBe("handoff");
+
+        // Minute 2: New container boots with voicett=false, then handoff_pending, then handoff_resumed
+        const startSleeps: number[] = [];
+        let startCalls = 0;
+        const rStart = await runUptimeCronCheck(env, {
+            scheduledTimeMs: baseHourMs + 120_000,
+            nowFn: () => baseHourMs + 120_100,
+            fetchImpl: async () => {
+                startCalls++;
+                if (startCalls === 1) {
+                    return healthResponse("boot-3", false, { bootMode: "handoff_pending" });
+                }
+                if (startCalls === 2) {
+                    return healthResponse("boot-3", true, { bootMode: "handoff_pending" });
+                }
+                return healthResponse("boot-3", true, { bootMode: "handoff_resumed" });
+            },
+            sleepImpl: async (ms) => {
+                startSleeps.push(ms);
+            },
+        });
+        expect(startCalls).toBe(3);
+        expect(startSleeps).toEqual([2_000, 2_000]);
+        expect(rStart.retried).toBe(true);
+        expect(rStart.status).toBe("operational");
+        expect(rStart.reason).toBe("handoff");
+
+        const snap = await queryD1UptimeSnapshot(db, "72h", baseHourMs + 125_000);
+        expect(snap.overall_pct).toBe(100);
+        expect(snap.total_downtime_minutes).toBe(0);
+    });
+
+    test("handles active utterance drain immediately and retries cutover drain onto new container", async () => {
+        const baseHourMs = Date.UTC(2026, 11, 23, 10, 0, 0);
+
+        await runUptimeCronCheck(env, {
+            scheduledTimeMs: baseHourMs,
+            nowFn: () => baseHourMs + 100,
+            fetchImpl: async () => healthResponse("boot-1", true, { bootMode: "cold", draining: false }),
+            sleepImpl: noSleep,
+        });
+
+        // Minute 1: Old container actively draining an utterance (draining=true, voicett=true) -> 0 retries, operational
+        let drainCalls = 0;
+        const rDrain = await runUptimeCronCheck(env, {
+            scheduledTimeMs: baseHourMs + 60_000,
+            nowFn: () => baseHourMs + 60_100,
+            fetchImpl: async () => {
+                drainCalls++;
+                return healthResponse("boot-1", true, { bootMode: "cold", draining: true });
+            },
+            sleepImpl: noSleep,
+        });
+        expect(drainCalls).toBe(1);
+        expect(rDrain.retried).toBe(false);
+        expect(rDrain.status).toBe("operational");
+        expect(rDrain.reason).toBeNull();
+
+        // Minute 2: Full cutover chain: draining cutover -> 502 swap -> boot-2 voicett=false -> handoff_pending -> handoff_resumed
+        const cutoverSleeps: number[] = [];
+        let cutoverCalls = 0;
+        const rCutover = await runUptimeCronCheck(env, {
+            scheduledTimeMs: baseHourMs + 120_000,
+            nowFn: () => baseHourMs + 120_100,
+            fetchImpl: async () => {
+                cutoverCalls++;
+                if (cutoverCalls === 1) {
+                    return healthResponse("boot-1", false, { bootMode: "cold", draining: true });
+                }
+                if (cutoverCalls === 2) {
+                    return new Response("swapping", { status: 502 });
+                }
+                if (cutoverCalls === 3) {
+                    return healthResponse("boot-2", false, { bootMode: "handoff_pending", draining: false });
+                }
+                if (cutoverCalls === 4) {
+                    return healthResponse("boot-2", true, { bootMode: "handoff_pending", draining: false });
+                }
+                return healthResponse("boot-2", true, { bootMode: "handoff_resumed", draining: false });
+            },
+            sleepImpl: async (ms) => {
+                cutoverSleeps.push(ms);
+            },
+        });
+        expect(cutoverCalls).toBe(5);
+        expect(cutoverSleeps).toEqual([5_000, 5_000, 2_000, 2_000]);
+        expect(rCutover.status).toBe("operational");
+        expect(rCutover.reason).toBe("handoff");
+
+        const snap = await queryD1UptimeSnapshot(db, "72h", baseHourMs + 125_000);
+        expect(snap.overall_pct).toBe(100);
+        expect(snap.total_downtime_minutes).toBe(0);
+    });
+
+    test("conservatively marks unresolved handoff_pending after fast retries as degraded (restart)", async () => {
+        const baseHourMs = Date.UTC(2026, 11, 23, 10, 0, 0);
+        await runUptimeCronCheck(env, {
+            scheduledTimeMs: baseHourMs,
+            nowFn: () => baseHourMs + 100,
+            fetchImpl: async () => healthResponse("boot-1", true, { bootMode: "cold" }),
+            sleepImpl: noSleep,
+        });
+
+        const sleeps: number[] = [];
+        let calls = 0;
+        const r = await runUptimeCronCheck(env, {
+            scheduledTimeMs: baseHourMs + 60_000,
+            nowFn: () => baseHourMs + 60_100,
+            fetchImpl: async () => {
+                calls++;
+                return healthResponse("boot-2", true, { bootMode: "handoff_pending" });
+            },
+            sleepImpl: async (ms) => {
+                sleeps.push(ms);
+            },
+        });
+        expect(calls).toBe(5);
+        expect(sleeps).toEqual([2_000, 2_000, 2_000, 2_000]);
+        expect(r.status).toBe("degraded");
+        expect(r.reason).toBe("restart");
+    });
+
+    test("confirms discord_disconnected after bounded startup retries when Discord remains offline", async () => {
+        const baseHourMs = Date.UTC(2026, 11, 23, 10, 0, 0);
+        const sleeps: number[] = [];
+        let calls = 0;
+
+        const r = await runUptimeCronCheck(env, {
+            scheduledTimeMs: baseHourMs,
+            nowFn: () => baseHourMs + 100,
+            fetchImpl: async () => {
+                calls++;
+                return healthResponse("boot-1", false, { bootMode: "cold", draining: false });
+            },
+            sleepImpl: async (ms) => {
+                sleeps.push(ms);
+            },
+        });
+        expect(calls).toBe(5);
+        expect(sleeps).toEqual([2_000, 2_000, 2_000, 2_000]);
+        expect(r.status).toBe("degraded");
+        expect(r.reason).toBe("discord_disconnected");
+    });
+
+    test("confirms down after 3 failed attempts, preserves boot_id, and avoids double-penalizing recovery minute", async () => {
         const baseHourMs = Date.UTC(2026, 11, 23, 10, 0, 0);
 
         // Minute 0: operational on boot-old
@@ -287,8 +565,9 @@ describe("Hybrid D1 uptime monitor (Cron + boot_id)", () => {
             sleepImpl: noSleep,
         });
 
-        // Minute 1: both attempts fail -> confirmed down
+        // Minute 1: all 3 attempts fail -> confirmed down
         let failCalls = 0;
+        const failSleeps: number[] = [];
         const r1 = await runUptimeCronCheck(env, {
             scheduledTimeMs: baseHourMs + 60_000,
             nowFn: () => baseHourMs + 65_100,
@@ -296,9 +575,12 @@ describe("Hybrid D1 uptime monitor (Cron + boot_id)", () => {
                 failCalls++;
                 throw new Error("connection refused");
             },
-            sleepImpl: noSleep,
+            sleepImpl: async (ms) => {
+                failSleeps.push(ms);
+            },
         });
-        expect(failCalls).toBe(2);
+        expect(failCalls).toBe(3);
+        expect(failSleeps).toEqual([5_000, 5_000]);
         expect(r1.status).toBe("down");
         expect(r1.reason).toBe("unreachable");
 

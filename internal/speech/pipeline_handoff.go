@@ -346,11 +346,13 @@ func isInvalidVoiceSessionClose(err error) bool {
 
 func (p *Pipeline) attachHandoffStream(mgr VoiceManager, guildID, vcID snowflake.ID, sess *guildSession, myGen uint64, conn voice.Conn, mode string, localOnStale bool) bool {
 	p.mu.Lock()
+	draining := p.draining.Load()
 	cur, exists := p.sessions[guildID]
-	if p.shuttingDown || !exists || cur != sess || cur.moveGen != myGen {
+	if p.shuttingDown || draining || !exists || cur != sess || cur.moveGen != myGen {
+		useLocal := localOnStale || p.shuttingDown || draining
 		p.mu.Unlock()
 		if sess.takeIfConn(conn) {
-			if localOnStale {
+			if useLocal {
 				closeVoiceConnLocally(mgr, guildID, conn)
 			} else {
 				cCtx, cCancel := context.WithTimeout(context.Background(), voiceCloseTimeout)
@@ -393,10 +395,14 @@ func (p *Pipeline) createConnIfSessionGen(mgr VoiceManager, guildID snowflake.ID
 //  1. Direct Voice WS re-attach using persisted/updated (voice_session_id, voice_endpoint, voice_token).
 //  2. Fallback A: same-channel Opcode 4 conn.Open (skipped when Discord explicitly closed with 4004/4006/4014).
 //  3. Fallback B: clean leave -> wait disconnect ACK -> fresh conn.Open.
-func (p *Pipeline) ReattachHandoffVoice(ctx context.Context, guildID snowflake.ID) error {
+//
+// It returns seamless=true when re-attach succeeded without leaving VC (Attempt 1, Attempt 2, or
+// intentional cleanup of an empty/stage VC), and seamless=false when Attempt 3 (leave+rejoin) or
+// an error occurred.
+func (p *Pipeline) ReattachHandoffVoice(ctx context.Context, guildID snowflake.ID) (bool, error) {
 	mgr, botID := p.getVoiceManager()
 	if mgr == nil {
-		return errors.New("speech: voice manager not ready")
+		return false, errors.New("speech: voice manager not ready")
 	}
 
 	gMu := p.guildConnLock(guildID)
@@ -407,7 +413,7 @@ func (p *Pipeline) ReattachHandoffVoice(ctx context.Context, guildID snowflake.I
 	if p.shuttingDown || p.draining.Load() || !ok || !sess.awaitingHandoff {
 		p.mu.Unlock()
 		gMu.Unlock()
-		return nil
+		return true, nil
 	}
 	vcID := sess.voiceChannelID
 	p.mu.Unlock()
@@ -453,7 +459,7 @@ func (p *Pipeline) ReattachHandoffVoice(ctx context.Context, guildID snowflake.I
 					go p.invokeAllSessionsClosedIfSeq(seq, cb)
 				}
 			}
-			return nil
+			return true, nil
 		}
 	}
 	defer gMu.Unlock()
@@ -462,7 +468,7 @@ func (p *Pipeline) ReattachHandoffVoice(ctx context.Context, guildID snowflake.I
 	sess, ok = p.sessions[guildID]
 	if p.shuttingDown || p.draining.Load() || !ok || !sess.awaitingHandoff {
 		p.mu.Unlock()
-		return nil
+		return true, nil
 	}
 	sess.awaitingHandoff = false
 	sess.moving = true
@@ -495,7 +501,7 @@ func (p *Pipeline) ReattachHandoffVoice(ctx context.Context, guildID snowflake.I
 	if vSessionID != "" && vEndpoint != "" && vToken != "" && botID != 0 {
 		conn, ok := p.createConnIfSessionGen(mgr, guildID, sess, myGen)
 		if !ok {
-			return nil
+			return true, nil
 		}
 		probeCh := p.registerHandoffProbe(conn)
 
@@ -529,7 +535,13 @@ func (p *Pipeline) ReattachHandoffVoice(ctx context.Context, guildID snowflake.I
 
 		if directErr == nil {
 			p.attachHandoffStream(mgr, guildID, vcID, sess, myGen, conn, "direct_voice_reattach", true)
-			return nil
+			return true, nil
+		}
+		if sCtx.Err() != nil {
+			if sess.takeIfConn(conn) {
+				closeVoiceConnLocally(mgr, guildID, conn)
+			}
+			return true, nil
 		}
 		skipSameChannel = isInvalidVoiceSessionClose(directErr)
 		p.logger.Warn("direct handoff voice reattach failed; falling back",
@@ -539,7 +551,7 @@ func (p *Pipeline) ReattachHandoffVoice(ctx context.Context, guildID snowflake.I
 			slog.Any("err", directErr),
 		)
 		if sess.takeIfConn(conn) {
-			if skipSameChannel {
+			if skipSameChannel && !p.draining.Load() {
 				p.closeConnAndWaitDisconnectAck(sCtx, guildID, conn, switchWait)
 				if rem, ok := mgr.(voiceConnRemover); ok && rem != nil {
 					rem.RemoveConn(guildID)
@@ -554,14 +566,20 @@ func (p *Pipeline) ReattachHandoffVoice(ctx context.Context, guildID snowflake.I
 	if !skipSameChannel && sCtx.Err() == nil && (ctx == nil || ctx.Err() == nil) {
 		conn, ok := p.createConnIfSessionGen(mgr, guildID, sess, myGen)
 		if !ok {
-			return nil
+			return true, nil
 		}
 		oCtx, oCancel := derivedTimeoutCtx(sCtx, ctx, sameChTimeout)
 		err := conn.Open(oCtx, vcID, selfMute, selfDeaf)
 		oCancel()
 		if err == nil {
 			p.attachHandoffStream(mgr, guildID, vcID, sess, myGen, conn, "same_channel_op4", true)
-			return nil
+			return true, nil
+		}
+		if sCtx.Err() != nil {
+			if sess.takeIfConn(conn) {
+				closeVoiceConnLocally(mgr, guildID, conn)
+			}
+			return true, nil
 		}
 		p.logger.Warn("same-channel Opcode 4 reattach failed; falling back to clean leave+rejoin",
 			slog.String("guild_id", guildID.String()),
@@ -569,42 +587,56 @@ func (p *Pipeline) ReattachHandoffVoice(ctx context.Context, guildID snowflake.I
 			slog.Any("err", err),
 		)
 		if sess.takeIfConn(conn) {
-			p.closeConnAndWaitDisconnectAck(sCtx, guildID, conn, switchWait)
-			if rem, ok := mgr.(voiceConnRemover); ok && rem != nil {
-				rem.RemoveConn(guildID)
+			if p.draining.Load() {
+				closeVoiceConnLocally(mgr, guildID, conn)
+			} else {
+				p.closeConnAndWaitDisconnectAck(sCtx, guildID, conn, switchWait)
+				if rem, ok := mgr.(voiceConnRemover); ok && rem != nil {
+					rem.RemoveConn(guildID)
+				}
 			}
 		}
 	}
 
 	// Attempt 3: Clean fresh join (guaranteed recovery if Discord invalidated the old voice token).
 	if sCtx.Err() != nil {
-		return sCtx.Err()
+		return true, nil
 	}
 	if ctx != nil && ctx.Err() != nil {
-		return ctx.Err()
+		return false, ctx.Err()
 	}
 	conn, ok := p.createConnIfSessionGen(mgr, guildID, sess, myGen)
 	if !ok {
-		return nil
+		return true, nil
 	}
 	oCtx, oCancel := derivedTimeoutCtx(sCtx, ctx, 15*time.Second)
 	err := conn.Open(oCtx, vcID, selfMute, selfDeaf)
 	oCancel()
 	if err != nil {
+		if sCtx.Err() != nil {
+			if sess.takeIfConn(conn) {
+				closeVoiceConnLocally(mgr, guildID, conn)
+			}
+			return true, nil
+		}
 		p.logger.Error("handoff voice reattach failed after all fallbacks",
 			slog.String("guild_id", guildID.String()),
 			slog.String("channel_id", vcID.String()),
 			slog.Any("err", err),
 		)
 		if !p.leaveSessionIfGen(guildID, sess, myGen) && sess.takeIfConn(conn) {
-			cCtx, cCancel := context.WithTimeout(context.Background(), voiceCloseTimeout)
-			closeVoiceConn(cCtx, conn)
-			cCancel()
+			if p.draining.Load() {
+				closeVoiceConnLocally(mgr, guildID, conn)
+			} else {
+				cCtx, cCancel := context.WithTimeout(context.Background(), voiceCloseTimeout)
+				closeVoiceConn(cCtx, conn)
+				cCancel()
+			}
 		}
-		return err
+		return false, err
 	}
 	p.attachHandoffStream(mgr, guildID, vcID, sess, myGen, conn, "clean_rejoin_fallback", false)
-	return nil
+	return false, nil
 }
 
 // ReconnectFallbackHandoffVoice opens a fresh voice connection on an existing restored handoff
@@ -654,9 +686,13 @@ func (p *Pipeline) ReconnectFallbackHandoffVoice(ctx context.Context, guildID sn
 			slog.Any("err", err),
 		)
 		if !p.leaveSessionIfGen(guildID, sess, myGen) && sess.takeIfConn(conn) {
-			cCtx, cCancel := context.WithTimeout(context.Background(), voiceCloseTimeout)
-			closeVoiceConn(cCtx, conn)
-			cCancel()
+			if p.draining.Load() {
+				closeVoiceConnLocally(mgr, guildID, conn)
+			} else {
+				cCtx, cCancel := context.WithTimeout(context.Background(), voiceCloseTimeout)
+				closeVoiceConn(cCtx, conn)
+				cCancel()
+			}
 		}
 		return err
 	}
