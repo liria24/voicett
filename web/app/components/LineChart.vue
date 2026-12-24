@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, defineAsyncComponent } from "vue";
+import { computed, defineAsyncComponent, defineComponent, h } from "vue";
 
 export interface ChartSeries {
     id: string;
@@ -21,6 +21,7 @@ export interface ChartVerticalMarker {
 
 const props = defineProps<{
     title: string;
+    subtitle?: string;
     labels: string[];
     series: ChartSeries[];
     unit?: string;
@@ -37,10 +38,33 @@ const chartHeight = computed(() => props.height ?? 196);
 const aspectRatio = computed(() => chartWidth.value / chartHeight.value);
 const markerCount = computed(() => props.markers?.length ?? 0);
 
+const ChartLoadingPlaceholder = defineComponent({
+    name: "LineChartLoadingPlaceholder",
+    setup() {
+        return () =>
+            h(
+                "div",
+                {
+                    class: "flex h-full w-full items-end px-2 pb-4 pt-2",
+                    "aria-hidden": "true",
+                },
+                [
+                    h("div", {
+                        class: "h-full w-full animate-pulse rounded-lg bg-neutral-100 dark:bg-neutral-900",
+                    }),
+                ],
+            );
+    },
+});
+
 // Client-only dynamic import keeps @tanstack/charts (~318 KB raw) completely out of the
 // Cloudflare Worker SSR bundle while preserving UChart and zero-CLS skeleton placeholders.
 const AsyncChartCanvas = import.meta.client
-    ? defineAsyncComponent(() => import("./LineChartCanvas.client.vue"))
+    ? defineAsyncComponent({
+          loader: () => import("./LineChartCanvas.client.vue"),
+          delay: 0,
+          loadingComponent: ChartLoadingPlaceholder,
+      })
     : null;
 </script>
 
@@ -49,9 +73,17 @@ const AsyncChartCanvas = import.meta.client
         class="rounded-xl border border-neutral-200 bg-white p-5 dark:border-neutral-800 dark:bg-neutral-950"
     >
         <div class="mb-4 flex flex-wrap items-baseline justify-between gap-2">
-            <h2 class="text-[14px] font-semibold text-neutral-950 dark:text-white">
-                {{ title }}
-            </h2>
+            <div class="flex items-baseline gap-2">
+                <h2 class="text-[14px] font-semibold text-neutral-950 dark:text-white">
+                    {{ title }}
+                </h2>
+                <span
+                    v-if="subtitle"
+                    class="text-[12px] text-neutral-400 dark:text-neutral-500"
+                >
+                    {{ subtitle }}
+                </span>
+            </div>
 
             <div class="flex flex-wrap items-center gap-4 text-[13px]">
                 <span
@@ -125,27 +157,32 @@ const AsyncChartCanvas = import.meta.client
             />
         </div>
 
-        <ClientOnly v-else>
-            <component
-                :is="AsyncChartCanvas"
-                v-if="AsyncChartCanvas"
-                :title="title"
-                :labels="labels"
-                :series="series"
-                :unit="unit"
-                :right-unit="rightUnit"
-                :markers="markers"
-                :aspect-ratio="aspectRatio"
-            />
-            <template #fallback>
-                <div
-                    :style="{ aspectRatio: `${chartWidth} / ${chartHeight}` }"
-                    class="flex w-full items-end px-2 pb-4 pt-2"
-                    aria-hidden="true"
-                >
-                    <USkeleton class="h-full w-full rounded-lg" />
-                </div>
-            </template>
-        </ClientOnly>
+        <div
+            v-else
+            :style="{ aspectRatio: `${chartWidth} / ${chartHeight}` }"
+            class="w-full"
+        >
+            <ClientOnly>
+                <component
+                    :is="AsyncChartCanvas"
+                    v-if="AsyncChartCanvas"
+                    :title="title"
+                    :labels="labels"
+                    :series="series"
+                    :unit="unit"
+                    :right-unit="rightUnit"
+                    :markers="markers"
+                    :aspect-ratio="aspectRatio"
+                />
+                <template #fallback>
+                    <div
+                        class="flex h-full w-full items-end px-2 pb-4 pt-2"
+                        aria-hidden="true"
+                    >
+                        <USkeleton class="h-full w-full rounded-lg" />
+                    </div>
+                </template>
+            </ClientOnly>
+        </div>
     </section>
 </template>

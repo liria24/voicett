@@ -1,8 +1,21 @@
 <script setup lang="ts">
 import type { NavigationMenuItem } from "@nuxt/ui";
+import { adminClientCache } from "~/utils/admin-cache";
 
 // Nuxt 5 `useCookie` stores plain strings by default, but Nuxt UI persists `{ size, collapsed }`.
 const SIDEBAR_COOKIE_OPTIONS = { serializer: "json" };
+
+let chartChunkWarmed = false;
+
+function warmChartChunk(): void {
+    if (chartChunkWarmed || !import.meta.client) {
+        return;
+    }
+    chartChunkWarmed = true;
+    void import("~/components/LineChartCanvas.client.vue").catch(() => {
+        chartChunkWarmed = false;
+    });
+}
 
 const route = useRoute();
 const { user, signOut } = useUserSession();
@@ -80,6 +93,7 @@ const secondaryNavItems: NavigationMenuItem[] = [
 
 async function handleSignOut(): Promise<void> {
     signingOut.value = true;
+    adminClientCache.clearAll();
     try {
         await signOut({ redirectTo: "/login" });
     } catch {
@@ -88,6 +102,37 @@ async function handleSignOut(): Promise<void> {
         signingOut.value = false;
     }
 }
+
+let idleHandle: number | null = null;
+let fallbackTimer: ReturnType<typeof setTimeout> | null = null;
+
+onMounted(() => {
+    if (chartChunkWarmed || typeof window === "undefined") {
+        return;
+    }
+    if (typeof window.requestIdleCallback === "function") {
+        idleHandle = window.requestIdleCallback(() => {
+            idleHandle = null;
+            warmChartChunk();
+        });
+    } else {
+        fallbackTimer = setTimeout(() => {
+            fallbackTimer = null;
+            warmChartChunk();
+        }, 120);
+    }
+});
+
+onBeforeUnmount(() => {
+    if (idleHandle !== null && typeof window !== "undefined" && typeof window.cancelIdleCallback === "function") {
+        window.cancelIdleCallback(idleHandle);
+        idleHandle = null;
+    }
+    if (fallbackTimer !== null) {
+        clearTimeout(fallbackTimer);
+        fallbackTimer = null;
+    }
+});
 </script>
 
 <template>

@@ -82,17 +82,17 @@ const { data: initialData } = await useAsyncData<OverviewInitialPayload>(
     },
 );
 
-const envelope = ref<OverviewEnvelope | null>(
+const envelope = shallowRef<OverviewEnvelope | null>(
     initialData.value?.overview ?? adminClientCache.getOverview(),
 );
-const series = ref<AdminTimeSeriesResponse | null>(
+const series = shallowRef<AdminTimeSeriesResponse | null>(
     initialData.value?.series ?? adminClientCache.getSeries("24h"),
 );
-const uptime = ref<AdminUptimeResponse | null>(
+const uptime = shallowRef<AdminUptimeResponse | null>(
     initialData.value?.uptime ?? adminClientCache.getUptime(selectedUptimeWindow.value),
 );
-const railway = ref<RailwayCostSnapshot | null>(adminClientCache.getRailwaySummary());
-const securitySummary = ref<AdminSecuritySnapshot | null>(
+const railway = shallowRef<RailwayCostSnapshot | null>(adminClientCache.getRailwaySummary());
+const securitySummary = shallowRef<AdminSecuritySnapshot | null>(
     initialData.value?.security ?? adminClientCache.getSecuritySummary(),
 );
 
@@ -737,12 +737,14 @@ const uptimePending = computed(
         <div class="mt-6 grid grid-cols-1 gap-6 lg:grid-cols-2">
             <LineChart
                 title="Requests (24h)"
+                subtitle="UTC"
                 :labels="chartLabels"
                 :series="requestChartSeries"
                 :loading="seriesPending"
             />
             <LineChart
                 title="Peak memory (24h)"
+                subtitle="UTC"
                 :labels="chartLabels"
                 :series="rssChartSeries"
                 unit="MB"

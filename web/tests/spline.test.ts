@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { buildMonotoneAreaPath, buildMonotonePath } from "../shared/utils/spline";
+import { buildMonotoneAreaPath, buildMonotonePath, buildMonotonePaths } from "../shared/utils/spline";
 
 describe("Monotone cubic spline path builder", () => {
     test("handles 0, 1, and 2 points cleanly", () => {
@@ -11,6 +11,11 @@ describe("Monotone cubic spline path builder", () => {
                 { x: 50, y: 40 },
             ]),
         ).toBe("M10.0,20.0 L50.0,40.0");
+
+        // Single-point datasets still produce a visible closed area strip.
+        const single = buildMonotonePaths([{ x: 10, y: 20 }], 172);
+        expect(single.linePath).toBe("M10.0,20.0");
+        expect(single.areaPath).toBe("M2.0,20.0 L18.0,20.0 L18.0,172.0 L2.0,172.0 Z");
     });
 
     test("generates cubic Bezier curves without overshooting baseline on zero plateaus", () => {

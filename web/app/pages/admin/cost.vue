@@ -78,7 +78,7 @@ const { data: initialOverview } = await useAsyncData<OverviewEnvelope | null>(
               ),
 );
 
-const overview = ref<OverviewEnvelope | null>(
+const overview = shallowRef<OverviewEnvelope | null>(
     initialOverview.value ?? adminClientCache.getOverview(),
 );
 if (
@@ -102,26 +102,32 @@ function buildInitialRangeMap<T>(
     return out;
 }
 
-const railwayByRange = ref<Partial<Record<CostRange, RailwayCostSnapshot>>>(
+const railwayByRange = shallowRef<Partial<Record<CostRange, RailwayCostSnapshot>>>(
     buildInitialRangeMap((r) => adminClientCache.getRailway(r)),
 );
 
-const cloudflareByRange = ref<Partial<Record<CostRange, CloudflareCostSnapshot>>>(
+const cloudflareByRange = shallowRef<Partial<Record<CostRange, CloudflareCostSnapshot>>>(
     buildInitialRangeMap((r) => adminClientCache.getCloudflare(r)),
 );
 
-const railwaySummary = ref<RailwayCostSnapshot | null>(adminClientCache.getRailwaySummary());
-const guilds30d = ref<AdminGuildsResponse | null>(adminClientCache.getGuilds("30d"));
+const railwaySummary = shallowRef<RailwayCostSnapshot | null>(adminClientCache.getRailwaySummary());
+const guilds30d = shallowRef<AdminGuildsResponse | null>(adminClientCache.getGuilds("30d"));
+
+interface PrefetchResult {
+    core: RailwayCostSnapshot | null;
+    web: CloudflareCostSnapshot | null;
+    aborted: boolean;
+}
+
+interface InFlightPrefetch {
+    range: CostRange;
+    controller: AbortController;
+    promise: Promise<PrefetchResult>;
+}
 
 const fetchTask = useAbortableTask();
 let prefetchController: AbortController | null = null;
-let inFlightPrefetch: {
-    range: CostRange;
-    promise: Promise<{
-        core: RailwayCostSnapshot | null;
-        web: CloudflareCostSnapshot | null;
-    }>;
-} | null = null;
+let inFlightPrefetch: InFlightPrefetch | null = null;
 
 function handleAuthFailure(res: Response): boolean {
     if (res.status === 401 || res.status === 403) {
@@ -154,10 +160,7 @@ function handleRangeHover(range: CostRange): void {
     }
 }
 
-function prefetchRange(range: CostRange): Promise<{
-    core: RailwayCostSnapshot | null;
-    web: CloudflareCostSnapshot | null;
-}> {
+function prefetchRange(range: CostRange): Promise<PrefetchResult> {
     const coreFresh =
         Boolean(railwayByRange.value[range]?.metrics.length) &&
         adminClientCache.isRailwayFresh(range, COST_CACHE_TTL_MS);
@@ -169,6 +172,7 @@ function prefetchRange(range: CostRange): Promise<{
         return Promise.resolve({
             core: railwayByRange.value[range] ?? null,
             web: cloudflareByRange.value[range] ?? null,
+            aborted: false,
         });
     }
     if (inFlightPrefetch && inFlightPrefetch.range === range) {
@@ -179,7 +183,7 @@ function prefetchRange(range: CostRange): Promise<{
     const controller = new AbortController();
     prefetchController = controller;
 
-    const workPromise = (async () => {
+    const workPromise: Promise<PrefetchResult> = (async () => {
         try {
             const [rwRes, cfRes] = await Promise.all([
                 coreFresh
@@ -193,33 +197,39 @@ function prefetchRange(range: CostRange): Promise<{
                           signal: controller.signal,
                       }),
             ]);
+            if (controller.signal.aborted) {
+                return { core: null, web: null, aborted: true };
+            }
             let core: RailwayCostSnapshot | null = railwayByRange.value[range] ?? null;
             let web: CloudflareCostSnapshot | null = cloudflareByRange.value[range] ?? null;
 
             if (rwRes && !handleAuthFailure(rwRes) && rwRes.ok && !controller.signal.aborted) {
                 const data = (await rwRes.json()) as RailwayCostSnapshot;
-                if (data.range === range) {
+                if (!controller.signal.aborted && data.range === range) {
                     storeCoreSnapshot(data);
                     core = data;
                 }
             }
             if (cfRes && !handleAuthFailure(cfRes) && cfRes.ok && !controller.signal.aborted) {
                 const data = (await cfRes.json()) as CloudflareCostSnapshot;
-                if (data.range === range) {
+                if (!controller.signal.aborted && data.range === range) {
                     storeWebSnapshot(data);
                     web = data;
                 }
             }
-            return { core, web };
+            return { core, web, aborted: controller.signal.aborted };
         } catch {
-            return { core: null, web: null };
+            return { core: null, web: null, aborted: controller.signal.aborted };
         }
     })();
 
-    inFlightPrefetch = { range, promise: workPromise };
+    inFlightPrefetch = { range, controller, promise: workPromise };
     void workPromise.finally(() => {
         if (inFlightPrefetch?.promise === workPromise) {
             inFlightPrefetch = null;
+        }
+        if (prefetchController === controller) {
+            prefetchController = null;
         }
     });
     return workPromise;
@@ -242,10 +252,29 @@ async function selectRange(range: CostRange): Promise<void> {
     }
 
     if (inFlightPrefetch && inFlightPrefetch.range === range) {
-        await fetchTask.run(async ({ isCurrent }) => {
-            const prefetched = await inFlightPrefetch?.promise;
-            if (!prefetched?.core && isCurrent() && !railwayByRange.value[range]) {
-                errorMessage.value = "Failed to load cost metrics for this range.";
+        // Promote the in-flight hover prefetch into a committed fetch owned by `fetchTask`
+        // so hovering another range button can never abort the user's selected range.
+        const adopted = inFlightPrefetch;
+        inFlightPrefetch = null;
+        if (prefetchController === adopted.controller) {
+            prefetchController = null;
+        }
+
+        await fetchTask.run(async ({ signal, isCurrent }) => {
+            const onTaskAbort = (): void => {
+                adopted.controller.abort();
+            };
+            signal.addEventListener("abort", onTaskAbort, { once: true });
+            try {
+                const prefetched = await adopted.promise;
+                if (!isCurrent() || signal.aborted || prefetched.aborted) {
+                    return;
+                }
+                if (!prefetched.core && !railwayByRange.value[range]) {
+                    errorMessage.value = "Failed to load cost metrics for this range.";
+                }
+            } finally {
+                signal.removeEventListener("abort", onTaskAbort);
             }
         });
         return;
@@ -266,25 +295,25 @@ async function selectRange(range: CostRange): Promise<void> {
                     return;
                 }
             }
-            if (!isCurrent()) {
+            if (!isCurrent() || signal.aborted) {
                 return;
             }
             if (rwRes && !rwRes.ok) {
                 errorMessage.value = "Failed to load Core metrics for this range.";
             } else if (rwRes && rwRes.ok) {
                 const data = (await rwRes.json()) as RailwayCostSnapshot;
-                if (isCurrent() && data.range === range) {
+                if (isCurrent() && !signal.aborted && data.range === range) {
                     storeCoreSnapshot(data);
                 }
             }
             if (cfRes && cfRes.ok) {
                 const data = (await cfRes.json()) as CloudflareCostSnapshot;
-                if (isCurrent() && data.range === range) {
+                if (isCurrent() && !signal.aborted && data.range === range) {
                     storeWebSnapshot(data);
                 }
             }
         } catch {
-            if (isCurrent()) {
+            if (isCurrent() && !signal.aborted) {
                 errorMessage.value = "Failed to load cost metrics for this range.";
             }
         }
@@ -418,12 +447,14 @@ async function refreshAll(): Promise<void> {
     });
 }
 
-if (import.meta.client) {
+onMounted(() => {
     void loadInitial();
-}
+});
 
 onBeforeUnmount(() => {
     prefetchController?.abort();
+    prefetchController = null;
+    inFlightPrefetch = null;
 });
 
 // Active range snapshots strictly drive charts so 24h can NEVER display 7d data.
@@ -962,6 +993,7 @@ const webChartPending = computed(
             <div class="mt-6">
                 <LineChart
                     title="CPU & Memory"
+                    subtitle="UTC"
                     :labels="coreChartLabels"
                     :series="coreChartSeries"
                     unit="vCPU"
@@ -1213,6 +1245,7 @@ const webChartPending = computed(
                 <div class="mt-6">
                     <LineChart
                         title="Requests & CPU"
+                        subtitle="UTC"
                         :labels="webChartLabels"
                         :series="webChartSeries"
                         unit="reqs"

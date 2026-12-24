@@ -1,4 +1,6 @@
 <script setup lang="ts">
+import { resolveSafeRedirectTarget } from "~/utils/redirect";
+
 useHead({
     title: "Sign in - voicett",
 });
@@ -13,13 +15,7 @@ const hasOAuthQuery = computed(
     () => typeof route.query.sig === "string" && route.query.sig.length > 0,
 );
 
-const safeRedirectTarget = computed(() => {
-    const raw = route.query.redirect;
-    if (typeof raw === "string" && raw.startsWith("/") && !raw.startsWith("//")) {
-        return raw;
-    }
-    return "/admin";
-});
+const safeRedirectTarget = computed(() => resolveSafeRedirectTarget(route.query.redirect));
 
 if (import.meta.server) {
     const existing = await refresh();

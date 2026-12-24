@@ -25,7 +25,7 @@ const total = computed(() =>
 );
 
 function pct(value: number): number {
-    if (total.value <= 0 || value <= 0) {
+    if (total.value <= 0 || !Number.isFinite(value) || value <= 0) {
         return 0;
     }
     return (value / total.value) * 100;

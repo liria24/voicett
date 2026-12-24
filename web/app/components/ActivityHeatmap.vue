@@ -1,5 +1,13 @@
 <script setup lang="ts">
-import { type CSSProperties, computed, nextTick, onMounted, ref, watch } from "vue";
+import {
+    type CSSProperties,
+    computed,
+    nextTick,
+    onBeforeUnmount,
+    onMounted,
+    ref,
+    watch,
+} from "vue";
 import type { AdminDailyActivityResponse, DailyActivityItem } from "~~/shared/types/voicett";
 import {
     formatAudioMs,
@@ -40,6 +48,17 @@ const scrollContainer = ref<HTMLDivElement | null>(null);
 const svgRef = ref<SVGSVGElement | null>(null);
 const scrollLeftPx = ref(0);
 const containerWidthPx = ref(0);
+const svgRenderedWidthPx = ref(0);
+
+interface CachedRect {
+    left: number;
+    top: number;
+    width: number;
+    height: number;
+}
+
+let cachedSvgRect: CachedRect | null = null;
+let resizeObserver: ResizeObserver | null = null;
 
 function syncScrollMetrics(): void {
     const el = scrollContainer.value;
@@ -50,22 +69,88 @@ function syncScrollMetrics(): void {
     containerWidthPx.value = el.clientWidth;
 }
 
+function syncSvgRect(): CachedRect | null {
+    const svg = svgRef.value;
+    if (!svg) {
+        cachedSvgRect = null;
+        return null;
+    }
+    const rect = svg.getBoundingClientRect();
+    if (rect.width <= 0 || rect.height <= 0) {
+        cachedSvgRect = null;
+        return null;
+    }
+    cachedSvgRect = {
+        left: rect.left,
+        top: rect.top,
+        width: rect.width,
+        height: rect.height,
+    };
+    svgRenderedWidthPx.value = rect.width;
+    return cachedSvgRect;
+}
+
+function onContainerScroll(): void {
+    syncScrollMetrics();
+    // Horizontal scroll shifts SVG viewport left coordinate; invalidate cached rect so next move refreshes once.
+    cachedSvgRect = null;
+}
+
 function scrollToLatest(): void {
     const el = scrollContainer.value;
     if (el && el.scrollWidth > el.clientWidth) {
         el.scrollLeft = el.scrollWidth;
     }
     syncScrollMetrics();
+    syncSvgRect();
+}
+
+function bindResizeObserver(): void {
+    resizeObserver?.disconnect();
+    resizeObserver = null;
+    if (typeof ResizeObserver === "undefined") {
+        return;
+    }
+    const container = scrollContainer.value;
+    const svg = svgRef.value;
+    if (!container && !svg) {
+        return;
+    }
+    resizeObserver = new ResizeObserver(() => {
+        cachedSvgRect = null;
+        syncScrollMetrics();
+        syncSvgRect();
+    });
+    if (container) {
+        resizeObserver.observe(container);
+    }
+    if (svg) {
+        resizeObserver.observe(svg);
+    }
 }
 
 onMounted(() => {
-    void nextTick(scrollToLatest);
+    void nextTick(() => {
+        scrollToLatest();
+        bindResizeObserver();
+    });
+});
+
+watch([scrollContainer, svgRef], () => {
+    cachedSvgRect = null;
+    bindResizeObserver();
+});
+
+onBeforeUnmount(() => {
+    resizeObserver?.disconnect();
+    resizeObserver = null;
 });
 
 watch(
     () => props.activity,
     () => {
         hoveredCell.value = null;
+        cachedSvgRect = null;
         void nextTick(scrollToLatest);
     },
 );
@@ -94,21 +179,64 @@ function intensityLevel(requests: number, maxRequests: number): 0 | 1 | 2 | 3 | 
     return 4;
 }
 
+function resolveReferenceDateUtc(activity: AdminDailyActivityResponse | null): Date | null {
+    if (!activity) {
+        return null;
+    }
+    if (activity.timestamp) {
+        const parsed = new Date(activity.timestamp);
+        if (!Number.isNaN(parsed.getTime())) {
+            return new Date(
+                Date.UTC(parsed.getUTCFullYear(), parsed.getUTCMonth(), parsed.getUTCDate()),
+            );
+        }
+    }
+    let latestDayMs = Number.NaN;
+    for (const item of activity.items) {
+        const ms = Date.parse(`${item.day}T00:00:00Z`);
+        if (Number.isFinite(ms) && (!Number.isFinite(latestDayMs) || ms > latestDayMs)) {
+            latestDayMs = ms;
+        }
+    }
+    return Number.isFinite(latestDayMs) ? new Date(latestDayMs) : null;
+}
+
+const totalDays = computed(() => {
+    const raw = props.activity?.days;
+    if (typeof raw !== "number" || !Number.isFinite(raw) || raw <= 0) {
+        return 365;
+    }
+    return Math.min(365, Math.max(1, Math.round(raw)));
+});
+
+const windowLabel = computed(() => {
+    const days = totalDays.value;
+    if (days >= 364) {
+        return "Past 52 weeks (UTC)";
+    }
+    return `Past ${days} ${days === 1 ? "day" : "days"} (UTC)`;
+});
+
 const calendarData = computed(() => {
     const itemsMap = new Map<string, DailyActivityItem>();
     for (const item of props.activity?.items ?? []) {
         itemsMap.set(item.day, item);
     }
 
-    const refNow = props.activity?.timestamp ? new Date(props.activity.timestamp) : new Date();
-    const todayUtc = new Date(
-        Date.UTC(refNow.getUTCFullYear(), refNow.getUTCMonth(), refNow.getUTCDate()),
-    );
+    const todayUtc = resolveReferenceDateUtc(props.activity);
+    if (!todayUtc) {
+        return {
+            weeks: 0,
+            cells: [] as HeatmapCell[],
+            cellLookup: new Map<string, HeatmapCell>(),
+            monthLabels: [] as Array<{ col: number; label: string }>,
+        };
+    }
     const todayMs = todayUtc.getTime();
-    const totalDays = Math.min(365, Math.max(90, props.activity?.days ?? 365));
+    const spanDays = totalDays.value;
 
     const rawStart = new Date(todayUtc);
-    rawStart.setUTCDate(rawStart.getUTCDate() - (totalDays - 1));
+    rawStart.setUTCDate(rawStart.getUTCDate() - (spanDays - 1));
     // Align first column to Sunday so every column is a clean Sun-Sat week.
     const startUtc = new Date(rawStart);
     startUtc.setUTCDate(startUtc.getUTCDate() - startUtc.getUTCDay());
@@ -183,13 +311,19 @@ function cellFill(level: 0 | 1 | 2 | 3 | 4): string {
     return `var(--heat-${level})`;
 }
 
+function onSvgPointerEnter(): void {
+    syncScrollMetrics();
+    syncSvgRect();
+}
+
+function onSvgPointerLeave(): void {
+    hoveredCell.value = null;
+    cachedSvgRect = null;
+}
+
 function onSvgPointerMove(event: PointerEvent): void {
-    const svg = svgRef.value;
-    if (!svg) {
-        return;
-    }
-    const rect = svg.getBoundingClientRect();
-    if (rect.width <= 0 || rect.height <= 0) {
+    const rect = cachedSvgRect ?? syncSvgRect();
+    if (!rect || rect.width <= 0 || rect.height <= 0) {
         return;
     }
     const svgX = ((event.clientX - rect.left) / rect.width) * svgWidth.value;
@@ -213,7 +347,6 @@ function onSvgPointerMove(event: PointerEvent): void {
     }
     const match = calendarData.value.cellLookup.get(`${col}:${row}`) ?? null;
     if (hoveredCell.value?.day !== match?.day) {
-        syncScrollMetrics();
         hoveredCell.value = match;
     }
 }
@@ -223,8 +356,7 @@ const tooltipStyle = computed<CSSProperties>(() => {
     if (!cell || svgWidth.value <= 0) {
         return {};
     }
-    const svg = svgRef.value;
-    const renderedSvgWidth = svg?.getBoundingClientRect().width ?? 0;
+    const renderedSvgWidth = svgRenderedWidthPx.value;
     const visibleWidth = containerWidthPx.value || renderedSvgWidth;
     if (renderedSvgWidth > 0 && visibleWidth > 0) {
         const cellCenterPx =
@@ -306,16 +438,26 @@ const legendLevels: Array<0 | 1 | 2 | 3 | 4> = [0, 1, 2, 3, 4];
             <div
                 class="mt-2.5 flex items-center justify-between text-[13px] text-neutral-500 dark:text-neutral-400"
             >
-                <span>Past 52 weeks (UTC)</span>
+                <span>{{ windowLabel }}</span>
                 <span class="opacity-0">Less More</span>
             </div>
         </div>
 
-        <div v-else class="relative" @pointerleave="hoveredCell = null">
+        <UEmpty
+            v-else-if="!activity || calendarData.weeks === 0"
+            variant="naked"
+            description="No daily activity data."
+            :ui="{
+                root: 'py-10',
+                description: 'text-[13px] text-neutral-500 dark:text-neutral-400',
+            }"
+        />
+
+        <div v-else class="relative" @pointerleave="onSvgPointerLeave">
             <div
                 ref="scrollContainer"
                 class="overflow-x-auto pb-1"
-                @scroll.passive="syncScrollMetrics"
+                @scroll.passive="onContainerScroll"
             >
                 <svg
                     ref="svgRef"
@@ -323,6 +465,7 @@ const legendLevels: Array<0 | 1 | 2 | 3 | 4> = [0, 1, 2, 3, 4];
                     class="block h-auto w-full min-w-[700px] select-none"
                     role="img"
                     aria-label="Daily usage contribution heatmap"
+                    @pointerenter="onSvgPointerEnter"
                     @pointermove="onSvgPointerMove"
                 >
                     <g v-memo="[calendarData]">
@@ -405,7 +548,7 @@ const legendLevels: Array<0 | 1 | 2 | 3 | 4> = [0, 1, 2, 3, 4];
             <div
                 class="mt-2.5 flex flex-wrap items-center justify-between gap-2 text-[13px] text-neutral-500 dark:text-neutral-400"
             >
-                <span>Past 52 weeks (UTC)</span>
+                <span>{{ windowLabel }}</span>
 
                 <div class="inline-flex items-center gap-1.5">
                     <span>Less</span>

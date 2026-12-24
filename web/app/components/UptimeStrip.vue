@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { type CSSProperties, computed, ref, watch } from "vue";
+import { type CSSProperties, computed, onBeforeUnmount, onMounted, ref, watch } from "vue";
 import type {
     AdminUptimeBucket,
     AdminUptimeResponse,
@@ -31,15 +31,36 @@ const windowOptions: readonly SegmentedOption<UptimeWindow>[] = [
 
 const hoverIndex = ref<number | null>(null);
 const barsContainerRef = ref<HTMLElement | null>(null);
+let cachedBarsRect: { left: number; width: number } | null = null;
+let resizeObserver: ResizeObserver | null = null;
 
-function onBarsPointerMove(event: PointerEvent): void {
+function syncBarsRect(): { left: number; width: number } | null {
     const el = barsContainerRef.value;
-    const count = buckets.value.length;
-    if (!el || count === 0) {
-        return;
+    if (!el) {
+        cachedBarsRect = null;
+        return null;
     }
     const rect = el.getBoundingClientRect();
-    if (rect.width <= 0) {
+    cachedBarsRect = rect.width > 0 ? { left: rect.left, width: rect.width } : null;
+    return cachedBarsRect;
+}
+
+function onBarsPointerEnter(): void {
+    syncBarsRect();
+}
+
+function onBarsPointerLeave(): void {
+    hoverIndex.value = null;
+    cachedBarsRect = null;
+}
+
+function onBarsPointerMove(event: PointerEvent): void {
+    const count = buckets.value.length;
+    if (count === 0) {
+        return;
+    }
+    const rect = cachedBarsRect ?? syncBarsRect();
+    if (!rect || rect.width <= 0) {
         return;
     }
     const ratio = (event.clientX - rect.left) / rect.width;
@@ -49,10 +70,38 @@ function onBarsPointerMove(event: PointerEvent): void {
     }
 }
 
+function bindResizeObserver(): void {
+    resizeObserver?.disconnect();
+    resizeObserver = null;
+    const el = barsContainerRef.value;
+    if (!el || typeof ResizeObserver === "undefined") {
+        return;
+    }
+    resizeObserver = new ResizeObserver(() => {
+        cachedBarsRect = null;
+    });
+    resizeObserver.observe(el);
+}
+
+onMounted(() => {
+    bindResizeObserver();
+});
+
+watch(barsContainerRef, () => {
+    cachedBarsRect = null;
+    bindResizeObserver();
+});
+
+onBeforeUnmount(() => {
+    resizeObserver?.disconnect();
+    resizeObserver = null;
+});
+
 watch(
     () => props.window,
     () => {
         hoverIndex.value = null;
+        cachedBarsRect = null;
     },
 );
 
@@ -234,18 +283,20 @@ const hoveredIncident = computed(() =>
             aria-hidden="true"
         />
 
-        <div v-else class="relative" @pointerleave="hoverIndex = null">
+        <div v-else class="relative" @pointerleave="onBarsPointerLeave">
             <div
                 ref="barsContainerRef"
-                class="group/bars flex h-8 items-stretch gap-[2px] sm:gap-[3px]"
+                class="group/bars flex h-8 items-stretch"
+                :class="props.window === '90d' ? 'gap-px sm:gap-[2px]' : 'gap-px sm:gap-[2px] md:gap-[3px]'"
                 role="img"
                 aria-label="Service uptime history"
+                @pointerenter="onBarsPointerEnter"
                 @pointermove="onBarsPointerMove"
             >
                 <div
                     v-for="(bucket, idx) in buckets"
                     :key="bucket.start_unix"
-                    class="flex-1 cursor-default rounded-[2px] transition-opacity duration-150"
+                    class="flex-1 cursor-default rounded-[1px] sm:rounded-[2px] transition-opacity duration-150"
                     :class="[
                         barColorClass(bucket.status),
                         hoverIndex !== null && hoverIndex !== idx ? 'opacity-35' : '',

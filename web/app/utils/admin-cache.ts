@@ -328,6 +328,28 @@ export const adminClientCache = {
             }
         }
     },
+
+    /**
+     * Clears all cached admin snapshots and in-flight dedup entries (e.g. on sign-out)
+     * so no previous session telemetry lingers across SPA navigations.
+     */
+    clearAll(): void {
+        store.overview = null;
+        store.seriesByRange = {};
+        store.guildsByRange = {};
+        store.uptimeByWindow = {};
+        store.dailyActivity = null;
+        store.railwaySummary = null;
+        store.railwayByRange = {};
+        store.cloudflareByRange = {};
+        store.feedbackByFilter = {};
+        store.sourceControlByState = {};
+        store.sourceControlPackages = null;
+        store.securitySummary = null;
+        store.securityByFilter = {};
+        store.selectedUptimeWindow = "72h";
+        inFlightRequests.clear();
+    },
 };
 
 const autoRefreshState = ref<boolean>(true);

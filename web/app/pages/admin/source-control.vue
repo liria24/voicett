@@ -62,6 +62,7 @@ const selectedSecurityFilter = ref<SecurityFilter>("all");
 const selectedPackageView = ref<PackageViewFilter>("outdated");
 const selectedEcosystem = ref<EcosystemFilter>("all");
 const errorMessage = ref<string | null>(null);
+const packagesError = ref<string | null>(null);
 
 const threadStateOptions: readonly SegmentedOption<SourceControlThreadState>[] = [
     { value: "open", label: "Open" },
@@ -117,14 +118,17 @@ const { data: initialData } = await useAsyncData<SourceControlInitialPayload>(
     },
 );
 
-const snapshotsByState = ref<Partial<Record<SourceControlThreadState, SourceControlSnapshot>>>({
+const snapshotsByState = shallowRef<
+    Partial<Record<SourceControlThreadState, SourceControlSnapshot>>
+>({
     open: initialData.value?.snapshot ?? adminClientCache.getSourceControl("open") ?? undefined,
     closed: adminClientCache.getSourceControl("closed") ?? undefined,
 });
 
-const packagesSnapshot = ref<SourceControlPackagesSnapshot | null>(
+const packagesSnapshot = shallowRef<SourceControlPackagesSnapshot | null>(
     initialData.value?.packages ?? adminClientCache.getSourceControlPackages(),
 );
+const packagesAttempted = ref<boolean>(packagesSnapshot.value !== null);
 
 if (import.meta.client) {
     if (
@@ -189,6 +193,7 @@ function prefetchThreadState(state: SourceControlThreadState): void {
 
 async function loadSnapshot(state: SourceControlThreadState, force = false): Promise<void> {
     selectedThreadState.value = state;
+    errorMessage.value = null;
     const cached = snapshotsByState.value[state] ?? adminClientCache.getSourceControl(state);
     if (
         !force &&
@@ -228,6 +233,7 @@ async function loadSnapshot(state: SourceControlThreadState, force = false): Pro
 }
 
 async function loadPackages(force = false): Promise<void> {
+    packagesError.value = null;
     const cached = packagesSnapshot.value ?? adminClientCache.getSourceControlPackages();
     if (
         !force &&
@@ -236,6 +242,7 @@ async function loadPackages(force = false): Promise<void> {
         adminClientCache.isSourceControlPackagesFresh(PACKAGES_CACHE_TTL_MS)
     ) {
         packagesSnapshot.value = cached;
+        packagesAttempted.value = true;
         packagesTask.abort();
         return;
     }
@@ -250,21 +257,30 @@ async function loadPackages(force = false): Promise<void> {
                 return;
             }
             if (!res.ok) {
+                packagesError.value = "Failed to load package updates. Try again shortly.";
                 return;
             }
             const data = (await res.json()) as SourceControlPackagesSnapshot;
             if (isCurrent()) {
+                packagesError.value = null;
                 packagesSnapshot.value = data;
                 adminClientCache.setSourceControlPackages(data);
             }
         } catch {
-            // Non-fatal: primary source control workspace stays usable.
+            if (isCurrent()) {
+                packagesError.value = "Failed to load package updates. Check your connection.";
+            }
+        } finally {
+            if (isCurrent()) {
+                packagesAttempted.value = true;
+            }
         }
     });
 }
 
 async function refreshAll(force = true): Promise<void> {
     errorMessage.value = null;
+    packagesError.value = null;
     closedPrefetchController?.abort();
     if (force) {
         const sibling: SourceControlThreadState =
@@ -307,7 +323,21 @@ const openSnapshot = computed<SourceControlSnapshot | null>(
 const isLoading = computed(() => snapshotTask.loading.value || packagesTask.loading.value);
 // Treat null snapshot consistently across SSR & client hydration as pending (no UEmpty flash).
 const snapshotPending = computed(() => activeSnapshot.value === null && !errorMessage.value);
-const packagesPending = computed(() => packagesSnapshot.value === null && !errorMessage.value);
+const packagesPending = computed(
+    () =>
+        packagesSnapshot.value === null &&
+        !packagesError.value &&
+        (import.meta.server || packagesTask.loading.value || !packagesAttempted.value),
+);
+
+const snapshotNowMs = computed<number | undefined>(() => {
+    const raw =
+        activeSnapshot.value?.fetched_at ??
+        openSnapshot.value?.fetched_at ??
+        packagesSnapshot.value?.fetched_at;
+    const parsed = raw ? Date.parse(raw) : Number.NaN;
+    return Number.isFinite(parsed) ? parsed : undefined;
+});
 
 const repoSummaries = computed<SourceControlRepoSummary[]>(() => {
     const fromOpen = openSnapshot.value?.repos;
@@ -336,6 +366,13 @@ const repoFilterOptions = computed<readonly SegmentedOption<string>[]>(() => [
         label: r.name,
     })),
 ]);
+
+const repoSelectItems = computed(() =>
+    repoFilterOptions.value.map((opt) => ({
+        value: opt.value,
+        label: opt.label,
+    })),
+);
 
 function toggleRepoSelection(fullName: string): void {
     selectedRepo.value = selectedRepo.value === fullName ? "all" : fullName;
@@ -448,35 +485,34 @@ const filteredDependencies = computed<PackageDependencyItem[]>(() =>
     }),
 );
 
-function repoAlertCount(fullName: string): number {
-    const key = fullName.toLowerCase();
-    let count = 0;
+const alertCountByRepo = computed<Map<string, number>>(() => {
+    const counts = new Map<string, number>();
     for (const alert of allMergedSecurityAlerts.value) {
-        if ((alert.repo ?? "").toLowerCase() === key) {
-            count++;
+        const key = (alert.repo ?? "").toLowerCase();
+        if (key) {
+            counts.set(key, (counts.get(key) ?? 0) + 1);
         }
     }
-    return count;
-}
+    return counts;
+});
 
-function repoOutdatedCount(fullName: string): number | null {
+const outdatedCountByRepo = computed<Map<string, number> | null>(() => {
     if (!packagesSnapshot.value?.available) {
         return null;
     }
-    const key = fullName.toLowerCase();
-    let count = 0;
+    const counts = new Map<string, number>();
     for (const dep of packagesSnapshot.value.dependencies) {
         if (
-            dep.repo.toLowerCase() === key &&
-            (dep.update_kind === "major" ||
-                dep.update_kind === "minor" ||
-                dep.update_kind === "patch")
+            dep.update_kind === "major" ||
+            dep.update_kind === "minor" ||
+            dep.update_kind === "patch"
         ) {
-            count++;
+            const key = dep.repo.toLowerCase();
+            counts.set(key, (counts.get(key) ?? 0) + 1);
         }
     }
-    return count;
-}
+    return counts;
+});
 
 const securityCounts = computed(() => {
     let critical = 0;
@@ -589,6 +625,9 @@ const issueKpiDetail = computed(() => {
 const packageKpiDetail = computed(() => {
     const pkg = packagesSnapshot.value;
     if (!pkg) {
+        if (packagesError.value) {
+            return "Failed to load";
+        }
         return packagesPending.value ? "Scanning manifests..." : "\u00A0";
     }
     if (!pkg.configured) {
@@ -766,6 +805,19 @@ function visibleThreadLabels(thread: SourceControlThreadItem) {
                     label="Repository scope"
                 />
             </div>
+            <div class="md:hidden">
+                <USelect
+                    v-model="selectedRepo"
+                    :items="repoSelectItems"
+                    value-key="value"
+                    label-key="label"
+                    color="neutral"
+                    variant="outline"
+                    size="sm"
+                    aria-label="Repository scope"
+                    class="w-[136px] bg-white dark:bg-neutral-950"
+                />
+            </div>
         </template>
 
         <UAlert
@@ -843,20 +895,19 @@ function visibleThreadLabels(thread: SourceControlThreadItem) {
             <div
                 v-for="repo in repoSummaries"
                 :key="repo.full_name"
-                role="button"
-                tabindex="0"
-                :aria-pressed="selectedRepo === repo.full_name"
-                class="group flex min-h-[82px] cursor-pointer flex-col justify-between p-4 text-left transition-colors duration-150 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-neutral-900 dark:focus-visible:ring-white"
+                class="group relative flex min-h-[82px] flex-col justify-between transition-colors duration-150"
                 :class="
                     selectedRepo === repo.full_name
                         ? 'bg-neutral-100/90 dark:bg-neutral-900'
                         : 'bg-white hover:bg-neutral-50 dark:bg-neutral-950 dark:hover:bg-neutral-900/60'
                 "
-                @click="toggleRepoSelection(repo.full_name)"
-                @keydown.enter.prevent="toggleRepoSelection(repo.full_name)"
-                @keydown.space.prevent="toggleRepoSelection(repo.full_name)"
             >
-                <div class="flex items-center justify-between gap-2">
+                <button
+                    type="button"
+                    :aria-pressed="selectedRepo === repo.full_name"
+                    class="flex h-full w-full cursor-pointer flex-col justify-between p-4 pr-10 text-left focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-neutral-900 dark:focus-visible:ring-white"
+                    @click="toggleRepoSelection(repo.full_name)"
+                >
                     <div class="flex min-w-0 items-center gap-2">
                         <span
                             class="h-2 w-2 shrink-0 rounded-full"
@@ -880,46 +931,57 @@ function visibleThreadLabels(thread: SourceControlThreadItem) {
                         </span>
                     </div>
 
-                    <a
-                        :href="repo.url"
-                        target="_blank"
-                        rel="noopener noreferrer"
-                        class="inline-flex shrink-0 items-center text-neutral-400 transition-colors duration-150 hover:text-neutral-950 dark:text-neutral-500 dark:hover:text-white"
-                        :aria-label="`Open ${repo.full_name} on GitHub`"
-                        @click.stop
+                    <p
+                        class="mt-2 w-full truncate text-[13px] tabular-nums"
+                        :class="
+                            repo.error
+                                ? 'text-amber-700 dark:text-amber-400'
+                                : 'text-neutral-500 dark:text-neutral-400'
+                        "
+                        :title="repo.error"
                     >
-                        <UIcon name="i-ph-arrow-up-right" class="size-4" />
-                    </a>
-                </div>
-
-                <p
-                    class="mt-2 truncate text-[13px] tabular-nums"
-                    :class="
-                        repo.error
-                            ? 'text-amber-700 dark:text-amber-400'
-                            : 'text-neutral-500 dark:text-neutral-400'
-                    "
-                    :title="repo.error"
-                >
-                    <template v-if="snapshotPending">
-                        Loading repository status...
-                    </template>
-                    <template v-else-if="repo.error">
-                        {{ repo.error }}
-                    </template>
-                    <template v-else-if="!openSnapshot?.configured">
-                        Not configured
-                    </template>
-                    <template v-else>
-                        {{ formatNumber(repo.pull_request_count) }} PRs ·
-                        {{ formatNumber(repo.issue_count) }} issues ·
-                        {{ formatNumber(repoAlertCount(repo.full_name)) }} alerts<template
-                            v-if="repoOutdatedCount(repo.full_name) !== null"
-                        >
-                            · {{ formatNumber(repoOutdatedCount(repo.full_name) ?? 0) }} updates
+                        <template v-if="snapshotPending">
+                            Loading repository status...
                         </template>
-                    </template>
-                </p>
+                        <template v-else-if="errorMessage && !openSnapshot">
+                            Unable to load status
+                        </template>
+                        <template v-else-if="repo.error">
+                            {{ repo.error }}
+                        </template>
+                        <template v-else-if="openSnapshot !== null && !openSnapshot.configured">
+                            Not configured
+                        </template>
+                        <template v-else>
+                            {{ formatNumber(repo.pull_request_count) }} PRs ·
+                            {{ formatNumber(repo.issue_count) }} issues ·
+                            {{
+                                formatNumber(
+                                    alertCountByRepo.get(repo.full_name.toLowerCase()) ?? 0,
+                                )
+                            }}
+                            alerts<template v-if="outdatedCountByRepo !== null">
+                                ·
+                                {{
+                                    formatNumber(
+                                        outdatedCountByRepo.get(repo.full_name.toLowerCase()) ?? 0,
+                                    )
+                                }}
+                                updates
+                            </template>
+                        </template>
+                    </p>
+                </button>
+
+                <a
+                    :href="repo.url"
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    class="absolute right-3 top-3 inline-flex items-center rounded p-1 text-neutral-400 transition-colors duration-150 hover:text-neutral-950 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-neutral-900 dark:text-neutral-500 dark:hover:text-white dark:focus-visible:ring-white"
+                    :aria-label="`Open ${repo.full_name} on GitHub`"
+                >
+                    <UIcon name="i-ph-arrow-up-right" class="size-4" />
+                </a>
             </div>
         </div>
 
@@ -1009,11 +1071,38 @@ function visibleThreadLabels(thread: SourceControlThreadItem) {
                         <USkeleton v-for="n in 5" :key="n" class="h-14 w-full rounded-lg" />
                     </div>
 
+                    <div
+                        v-else-if="errorMessage && !activeSnapshot"
+                        class="flex flex-col items-center justify-center gap-3 py-14"
+                    >
+                        <UEmpty
+                            variant="naked"
+                            :description="errorMessage"
+                            :ui="{
+                                root: 'p-0',
+                                description: 'text-[13px] text-neutral-500 dark:text-neutral-400',
+                            }"
+                        />
+                        <UButton
+                            color="neutral"
+                            variant="outline"
+                            size="sm"
+                            icon="i-ph-arrows-clockwise"
+                            label="Retry"
+                            :loading="snapshotTask.loading.value"
+                            class="bg-white dark:bg-neutral-950"
+                            @click="loadSnapshot(selectedThreadState, true)"
+                        />
+                    </div>
+
                     <UEmpty
-                        v-else-if="!activeSnapshot?.configured || visibleThreads.length === 0"
+                        v-else-if="
+                            (activeSnapshot !== null && !activeSnapshot.configured) ||
+                            visibleThreads.length === 0
+                        "
                         variant="naked"
                         :description="
-                            !activeSnapshot?.configured
+                            activeSnapshot !== null && !activeSnapshot.configured
                                 ? 'Connect a GitHub App to inspect pull requests and issues.'
                                 : activeTab === 'pull_requests'
                                   ? `No ${selectedThreadState} pull requests in this scope.`
@@ -1122,6 +1211,7 @@ function visibleThreadLabels(thread: SourceControlThreadItem) {
                                         {{
                                             formatRelativeTime(
                                                 thread.updated_at ?? thread.created_at,
+                                                snapshotNowMs,
                                             )
                                         }}
                                     </span>
@@ -1186,11 +1276,37 @@ function visibleThreadLabels(thread: SourceControlThreadItem) {
                         <USkeleton v-for="n in 4" :key="n" class="h-14 w-full rounded-lg" />
                     </div>
 
+                    <div
+                        v-else-if="
+                            errorMessage && !openSnapshot && filteredSecurityAlerts.length === 0
+                        "
+                        class="flex flex-col items-center justify-center gap-3 py-14"
+                    >
+                        <UEmpty
+                            variant="naked"
+                            :description="errorMessage"
+                            :ui="{
+                                root: 'p-0',
+                                description: 'text-[13px] text-neutral-500 dark:text-neutral-400',
+                            }"
+                        />
+                        <UButton
+                            color="neutral"
+                            variant="outline"
+                            size="sm"
+                            icon="i-ph-arrows-clockwise"
+                            label="Retry"
+                            :loading="isLoading"
+                            class="bg-white dark:bg-neutral-950"
+                            @click="refreshAll(true)"
+                        />
+                    </div>
+
                     <UEmpty
                         v-else-if="filteredSecurityAlerts.length === 0"
                         variant="naked"
                         :description="
-                            !openSnapshot?.configured
+                            openSnapshot !== null && !openSnapshot.configured
                                 ? 'Connect a GitHub App to inspect security alerts.'
                                 : 'No matching security alerts in this scope.'
                         "
@@ -1279,7 +1395,7 @@ function visibleThreadLabels(thread: SourceControlThreadItem) {
                                 v-if="alert.created_at"
                                 class="shrink-0 text-[13px] tabular-nums text-neutral-500 dark:text-neutral-400"
                             >
-                                {{ formatRelativeTime(alert.created_at) }}
+                                {{ formatRelativeTime(alert.created_at, snapshotNowMs) }}
                             </span>
                         </li>
                     </ul>
@@ -1292,10 +1408,41 @@ function visibleThreadLabels(thread: SourceControlThreadItem) {
                             <USkeleton v-for="n in 4" :key="n" class="h-12 w-full rounded-lg" />
                         </div>
 
+                        <div
+                            v-else-if="errorMessage && !openSnapshot"
+                            class="flex flex-col items-center justify-center gap-3 py-14"
+                        >
+                            <UEmpty
+                                variant="naked"
+                                :description="errorMessage"
+                                :ui="{
+                                    root: 'p-0',
+                                    description: 'text-[13px] text-neutral-500 dark:text-neutral-400',
+                                }"
+                            />
+                            <UButton
+                                color="neutral"
+                                variant="outline"
+                                size="sm"
+                                icon="i-ph-arrows-clockwise"
+                                label="Retry"
+                                :loading="snapshotTask.loading.value"
+                                class="bg-white dark:bg-neutral-950"
+                                @click="loadSnapshot('open', true)"
+                            />
+                        </div>
+
                         <UEmpty
-                            v-else-if="scopedDependencyPrs.length === 0"
+                            v-else-if="
+                                (openSnapshot !== null && !openSnapshot.configured) ||
+                                scopedDependencyPrs.length === 0
+                            "
                             variant="naked"
-                            description="No open dependency update pull requests."
+                            :description="
+                                openSnapshot !== null && !openSnapshot.configured
+                                    ? 'Connect a GitHub App to inspect dependency pull requests.'
+                                    : 'No open dependency update pull requests.'
+                            "
                             :ui="{
                                 root: 'py-16',
                                 description: 'text-[13px] text-neutral-500 dark:text-neutral-400',
@@ -1329,7 +1476,12 @@ function visibleThreadLabels(thread: SourceControlThreadItem) {
                                             }}
                                         </span>
                                         · {{ pr.author?.login ?? "bot" }} ·
-                                        {{ formatRelativeTime(pr.updated_at ?? pr.created_at) }}
+                                        {{
+                                            formatRelativeTime(
+                                                pr.updated_at ?? pr.created_at,
+                                                snapshotNowMs,
+                                            )
+                                        }}
                                     </p>
                                 </div>
                                 <span
@@ -1347,15 +1499,62 @@ function visibleThreadLabels(thread: SourceControlThreadItem) {
                     </template>
 
                     <template v-else>
+                        <UAlert
+                            v-if="packagesError && packagesSnapshot"
+                            color="warning"
+                            variant="subtle"
+                            :description="packagesError"
+                            class="mb-4"
+                        >
+                            <template #actions>
+                                <UButton
+                                    color="neutral"
+                                    variant="outline"
+                                    size="xs"
+                                    icon="i-ph-arrows-clockwise"
+                                    label="Retry"
+                                    :loading="packagesTask.loading.value"
+                                    @click="loadPackages(true)"
+                                />
+                            </template>
+                        </UAlert>
+
                         <div v-if="packagesPending" class="space-y-3" aria-hidden="true">
                             <USkeleton v-for="n in 6" :key="n" class="h-10 w-full rounded" />
                         </div>
 
+                        <div
+                            v-else-if="packagesError && !packagesSnapshot"
+                            class="flex flex-col items-center justify-center gap-3 py-14"
+                        >
+                            <UEmpty
+                                variant="naked"
+                                :description="packagesError"
+                                :ui="{
+                                    root: 'p-0',
+                                    description: 'text-[13px] text-neutral-500 dark:text-neutral-400',
+                                }"
+                            />
+                            <UButton
+                                color="neutral"
+                                variant="outline"
+                                size="sm"
+                                icon="i-ph-arrows-clockwise"
+                                label="Retry"
+                                :loading="packagesTask.loading.value"
+                                class="bg-white dark:bg-neutral-950"
+                                @click="loadPackages(true)"
+                            />
+                        </div>
+
                         <UEmpty
-                            v-else-if="filteredDependencies.length === 0"
+                            v-else-if="
+                                (packagesSnapshot !== null && !packagesSnapshot.configured) ||
+                                filteredDependencies.length === 0
+                            "
                             variant="naked"
                             :description="
-                                !packagesSnapshot?.configured
+                                packagesSnapshot !== null && !packagesSnapshot.configured
                                     ? 'Connect a GitHub App to inspect package manifests.'
                                     : selectedPackageView === 'outdated'
                                       ? 'All checked direct dependencies are up to date.'
@@ -1386,7 +1585,6 @@ function visibleThreadLabels(thread: SourceControlThreadItem) {
                                     <tr
                                         v-for="dep in filteredDependencies"
                                         :key="`${dep.repo}:${dep.manifest}:${dep.name}`"
-                                        class="[content-visibility:auto] [contain-intrinsic-size:auto_48px]"
                                     >
                                         <td class="py-2.5 pr-4">
                                             <a
@@ -1462,11 +1660,38 @@ function visibleThreadLabels(thread: SourceControlThreadItem) {
                         <USkeleton v-for="n in 5" :key="n" class="h-10 w-full rounded" />
                     </div>
 
+                    <div
+                        v-else-if="errorMessage && !openSnapshot"
+                        class="flex flex-col items-center justify-center gap-3 py-14"
+                    >
+                        <UEmpty
+                            variant="naked"
+                            :description="errorMessage"
+                            :ui="{
+                                root: 'p-0',
+                                description: 'text-[13px] text-neutral-500 dark:text-neutral-400',
+                            }"
+                        />
+                        <UButton
+                            color="neutral"
+                            variant="outline"
+                            size="sm"
+                            icon="i-ph-arrows-clockwise"
+                            label="Retry"
+                            :loading="snapshotTask.loading.value"
+                            class="bg-white dark:bg-neutral-950"
+                            @click="loadSnapshot('open', true)"
+                        />
+                    </div>
+
                     <UEmpty
-                        v-else-if="!openSnapshot?.configured || scopedCiRuns.length === 0"
+                        v-else-if="
+                            (openSnapshot !== null && !openSnapshot.configured) ||
+                            scopedCiRuns.length === 0
+                        "
                         variant="naked"
                         :description="
-                            !openSnapshot?.configured
+                            openSnapshot !== null && !openSnapshot.configured
                                 ? 'Connect a GitHub App to view workflow runs.'
                                 : 'No recent CI runs in this scope.'
                         "
@@ -1496,11 +1721,7 @@ function visibleThreadLabels(thread: SourceControlThreadItem) {
                                 </tr>
                             </thead>
                             <tbody class="divide-y divide-neutral-100 dark:divide-neutral-900">
-                                <tr
-                                    v-for="run in scopedCiRuns"
-                                    :key="run.id"
-                                    class="[content-visibility:auto] [contain-intrinsic-size:auto_52px]"
-                                >
+                                <tr v-for="run in scopedCiRuns" :key="run.id">
                                     <td class="py-2.5 pr-4">
                                         <a
                                             v-if="run.url"
@@ -1574,7 +1795,7 @@ function visibleThreadLabels(thread: SourceControlThreadItem) {
                                     <td
                                         class="whitespace-nowrap py-2.5 text-right text-[13px] tabular-nums text-neutral-500 dark:text-neutral-400"
                                     >
-                                        {{ formatRelativeTime(run.started_at) }}
+                                        {{ formatRelativeTime(run.started_at, snapshotNowMs) }}
                                     </td>
                                 </tr>
                             </tbody>
