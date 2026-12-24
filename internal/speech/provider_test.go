@@ -22,6 +22,7 @@ import (
 )
 
 func TestVoicevoxV1TTS1RTTAndStreamingTalkCatalog(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	st, err := store.Open(ctx, t.TempDir())
 	if err != nil {
@@ -134,6 +135,7 @@ func TestVoicevoxV1TTS1RTTAndStreamingTalkCatalog(t *testing.T) {
 }
 
 func TestSpeakersFallbackPrewarmRollbackAndUnloadSleepGuard(t *testing.T) {
+	t.Parallel()
 	var (
 		prewarmBodies []prewarmRequest
 		unloadCalls   atomic.Int32
@@ -308,6 +310,7 @@ func TestOpenJTalkProviderSubprocessArgsAndClampingAndAlphaOmission(t *testing.T
 }
 
 func TestAssignOpenJTalkVoiceForUserDeterminismAndDistribution(t *testing.T) {
+	t.Parallel()
 	v1, p1 := AssignOpenJTalkVoiceForUser("1234567890")
 	v2, p2 := AssignOpenJTalkVoiceForUser("1234567890")
 	if v1 != v2 || p1 != p2 {
@@ -327,6 +330,7 @@ func TestAssignOpenJTalkVoiceForUserDeterminismAndDistribution(t *testing.T) {
 }
 
 func TestRandomVoicePoolFilteringAndCollisionAvoidance(t *testing.T) {
+	t.Parallel()
 	ojtPool := RandomVoicePool(ProviderOpenJTalk, nil)
 	if len(ojtPool) != 6 {
 		t.Fatalf("expected 6 curated Open JTalk voices, got %d", len(ojtPool))
@@ -379,6 +383,7 @@ func TestRandomVoicePoolFilteringAndCollisionAvoidance(t *testing.T) {
 }
 
 func TestRouterMultiProviderAndV3CacheKeyIsolation(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	st, err := store.Open(ctx, t.TempDir())
 	if err != nil {
@@ -414,6 +419,7 @@ func TestRouterMultiProviderAndV3CacheKeyIsolation(t *testing.T) {
 }
 
 func TestWakeupGateDecoupledCallerCancelAndV1TTS503Recovery(t *testing.T) {
+	t.Parallel()
 	var versionCalls atomic.Int32
 	var ttsMode atomic.Int32
 
@@ -465,6 +471,7 @@ func TestWakeupGateDecoupledCallerCancelAndV1TTS503Recovery(t *testing.T) {
 }
 
 func TestWakeupGateRefCountCancelsWhenAllWaitersLeave(t *testing.T) {
+	t.Parallel()
 	var blocking atomic.Bool
 	blocking.Store(true)
 	var versionAttempts atomic.Int32
@@ -528,6 +535,7 @@ func TestWakeupGateRefCountCancelsWhenAllWaitersLeave(t *testing.T) {
 }
 
 func TestParseWAVMonoAndStereoValidation(t *testing.T) {
+	t.Parallel()
 	bad := makeTestWAV48kStereo(100)
 	binary.LittleEndian.PutUint32(bad[24:28], 24000)
 	if _, err := ParsePCM48kStereoWAV(bad); err == nil {
@@ -540,6 +548,7 @@ func TestParseWAVMonoAndStereoValidation(t *testing.T) {
 }
 
 func TestBurstSpeedBoostPerMessageAndCacheBehavior(t *testing.T) {
+	t.Parallel()
 	if got := BurstSpeedBoostMultiplier(0); got != 1.0 {
 		t.Fatalf("pending 0 = %v", got)
 	}
@@ -659,6 +668,7 @@ func TestBurstSpeedBoostPerMessageAndCacheBehavior(t *testing.T) {
 }
 
 func TestReadBoundedOpusBody(t *testing.T) {
+	t.Parallel()
 	payload := []byte("0123456789abcdef")
 
 	// Exact Content-Length fast path.
@@ -701,6 +711,7 @@ func TestReadBoundedOpusBody(t *testing.T) {
 }
 
 func TestNormalizedPitchScaleConversion(t *testing.T) {
+	t.Parallel()
 	cases := []struct {
 		provider string
 		native   float64
@@ -748,6 +759,7 @@ func TestNormalizedPitchScaleConversion(t *testing.T) {
 }
 
 func TestSpeakerCatalogGrouping(t *testing.T) {
+	t.Parallel()
 	cat := NewSpeakerCatalog(nil, nil)
 	if err := cat.UpdateFromSpeakers(context.Background(), []Style{
 		{ID: 1, SpeakerName: "ずんだもん", StyleName: "あまあま", SpeakerUUID: "z"},
@@ -778,6 +790,7 @@ func TestSpeakerCatalogGrouping(t *testing.T) {
 }
 
 func TestVoicevoxMidBodyResetRetriesAsTransportError(t *testing.T) {
+	t.Parallel()
 	rt := &truncatedBodyRoundTripper{}
 	httpClient := &http.Client{Transport: rt}
 	gate := NewWakeupGate("http://127.0.0.1:1", nil, WithWakeupHTTPClient(httpClient), WithWakeupBackoff(5*time.Millisecond, 10*time.Millisecond, time.Second))
@@ -963,6 +976,7 @@ func TestRouterCacheAdmissionAndCanonicalVol100Rescale(t *testing.T) {
 }
 
 func TestVoicevoxPrewarmModelIDExtractionAndConcurrencyBound(t *testing.T) {
+	t.Parallel()
 	var (
 		inFlight    atomic.Int32
 		maxInFlight atomic.Int32
@@ -1064,6 +1078,7 @@ func TestVoicevoxPrewarmModelIDExtractionAndConcurrencyBound(t *testing.T) {
 }
 
 func TestCacheKeyV3NormalizationQuantizationAndProsodyPreservation(t *testing.T) {
+	t.Parallel()
 	base := SynthesisRequest{Provider: ProviderVoicevox, StyleID: 3, SpeedScale: 1.0, PitchScale: 0.0, VolumePercent: 100}
 	keyFor := func(text string) string {
 		r := base
@@ -1143,6 +1158,7 @@ func TestCacheKeyV3NormalizationQuantizationAndProsodyPreservation(t *testing.T)
 }
 
 func TestRouterCanonicalVol100RescaleAllProviders(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	st, err := store.Open(ctx, t.TempDir())
 	if err != nil {

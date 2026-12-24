@@ -200,6 +200,7 @@ func (s callbackSynth) Synthesize(ctx context.Context, req SynthesisRequest) ([]
 }
 
 func TestPipelineBeginDrainFinishesStartedMultiChunkMessageAndRequeuesNewMessages(t *testing.T) {
+	t.Parallel()
 	var (
 		mu          sync.Mutex
 		synthesized []string
@@ -313,6 +314,7 @@ func TestPipelineBeginDrainFinishesStartedMultiChunkMessageAndRequeuesNewMessage
 }
 
 func TestPipelineBeginDrainCancelsUnstartedChunk0AndReturnsToFront(t *testing.T) {
+	t.Parallel()
 	synthStarted := make(chan struct{})
 	synth := callbackSynth{fn: func(ctx context.Context, req SynthesisRequest) ([]byte, bool, error) {
 		if req.Text == "未再生1" {
@@ -391,6 +393,7 @@ func TestPipelineWaitDrainImmediateWhenIdle(t *testing.T) {
 }
 
 func TestPipelineRestoreHandoffPreSynthesizesAndWaitsForVoiceDAVEBarrier(t *testing.T) {
+	t.Parallel()
 	var synthCount atomic.Int32
 	synthDone := make(chan struct{})
 	synth := callbackSynth{fn: func(_ context.Context, _ SynthesisRequest) ([]byte, bool, error) {
@@ -494,6 +497,7 @@ func TestPipelineRestoreHandoffPreSynthesizesAndWaitsForVoiceDAVEBarrier(t *test
 }
 
 func TestPipelineReattachHandoffVoiceFallbacks(t *testing.T) {
+	t.Parallel()
 	t.Run("direct transient failure falls back to same-channel Opcode 4 without leaving VC", func(t *testing.T) {
 		p := NewPipeline(callbackSynth{fn: func(_ context.Context, _ SynthesisRequest) ([]byte, bool, error) {
 			return makeDummyOpusLE32(1), false, nil
@@ -646,6 +650,7 @@ func TestPipelineReattachHandoffVoiceFallbacks(t *testing.T) {
 }
 
 func TestPipelineHandoffVoiceStateUpdateHonorsBotKickAndMove(t *testing.T) {
+	t.Parallel()
 	p := NewPipeline(callbackSynth{fn: func(_ context.Context, _ SynthesisRequest) ([]byte, bool, error) {
 		return makeDummyOpusLE32(1), false, nil
 	}}, nil)
@@ -691,6 +696,7 @@ func (emptyVCInspector) NonBotMemberCount(_, _ snowflake.ID) (int, bool)     { r
 func (emptyVCInspector) IsMemberInChannel(_, _, _ snowflake.ID) (bool, bool) { return false, true }
 
 func TestPipelineRestoreHandoffPreserves33ItemQueueAndLeavesEmptyVC(t *testing.T) {
+	t.Parallel()
 	p := NewPipeline(callbackSynth{fn: func(_ context.Context, _ SynthesisRequest) ([]byte, bool, error) {
 		return makeDummyOpusLE32(1), false, nil
 	}}, nil)

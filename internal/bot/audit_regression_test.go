@@ -23,6 +23,7 @@ import (
 )
 
 func TestBot01CloseAndWaitTimeoutReturnsContiguousCompletedSeq(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	b := NewBot(Config{Voicevox: VoicevoxConfig{Mode: speech.VoicevoxModeRemote, URL: "http://127.0.0.1:1"}}, nil, nil, nil)
 	defer func() { _ = b.Shutdown(ctx) }()
@@ -68,6 +69,7 @@ func TestBot01CloseAndWaitTimeoutReturnsContiguousCompletedSeq(t *testing.T) {
 }
 
 func TestBot01DeferredLastSeenAndDedupOnDBCancel(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	st, err := store.Open(ctx, t.TempDir())
 	if err != nil {
@@ -98,6 +100,7 @@ func TestBot01DeferredLastSeenAndDedupOnDBCancel(t *testing.T) {
 }
 
 func TestBot02ShutdownPreventsHealthyAndClientReadyTOCTOU(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	b := NewBot(Config{Voicevox: VoicevoxConfig{Mode: speech.VoicevoxModeRemote, URL: "http://127.0.0.1:1"}}, nil, nil, nil)
 
@@ -155,6 +158,7 @@ func (f *blockingMessagesFetcher) GetMessages(_ snowflake.ID, _, _, _ snowflake.
 }
 
 func TestBot03RESTRecoveryBuffersLiveMessagesInAscendingOrderAndWarnsAtLimit(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	st, err := store.Open(ctx, t.TempDir())
 	if err != nil {
@@ -271,6 +275,7 @@ func TestBot03RESTRecoveryBuffersLiveMessagesInAscendingOrderAndWarnsAtLimit(t *
 }
 
 func TestBot04DictRemoveAutocompleteFailClosedAndCacheServed(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	st, err := store.Open(ctx, t.TempDir())
 	if err != nil {
@@ -329,6 +334,7 @@ func (r *retryingRest) SetGlobalCommands(_ snowflake.ID, _ []discord.Application
 func (r *retryingRest) Close(_ context.Context) {}
 
 func TestBot05LaneBSyncAppAndCommandsRetriesTransientFailures(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	az := authz.NewAuthorizer(nil)
 	b := NewBot(Config{Voicevox: VoicevoxConfig{Mode: speech.VoicevoxModeRemote, URL: "http://127.0.0.1:1"}}, nil, az, nil)
@@ -352,6 +358,7 @@ func TestBot05LaneBSyncAppAndCommandsRetriesTransientFailures(t *testing.T) {
 }
 
 func TestBot06OnGuildLeaveInvalidatesCachesAndPrewarms(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	st, err := store.Open(ctx, t.TempDir())
 	if err != nil {
@@ -390,6 +397,7 @@ func TestBot06OnGuildLeaveInvalidatesCachesAndPrewarms(t *testing.T) {
 }
 
 func TestBot08FeedbackCooldownAtomicReservationAndRollback(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	st, err := store.Open(ctx, t.TempDir())
 	if err != nil {
@@ -435,6 +443,7 @@ func TestBot08FeedbackCooldownAtomicReservationAndRollback(t *testing.T) {
 }
 
 func TestBot11ValidateVoiceSetParamsHidesInternalAlphaName(t *testing.T) {
+	t.Parallel()
 	alpha := 0.5
 	for _, prov := range []string{speech.ProviderVoicevox, speech.ProviderChibi} {
 		_, _, err := validateVoiceSetParams(prov, nil, &alpha)
@@ -448,6 +457,7 @@ func TestBot11ValidateVoiceSetParamsHidesInternalAlphaName(t *testing.T) {
 }
 
 func TestBotP05RingBufferWrapAndP07StageChannelDirectRestore(t *testing.T) {
+	t.Parallel()
 	// BOT-P05: Circular ring buffer wraps cleanly across multiple full cycles.
 	d := newMessageDedup(4)
 	for i := snowflake.ID(1); i <= 10; i++ {

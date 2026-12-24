@@ -49,6 +49,7 @@ func makeFakeLE32Opus(frames int) []byte {
 }
 
 func TestTelemetryRouterMetricsAndHeaderParsing(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	st, err := store.Open(ctx, t.TempDir())
 	if err != nil {
@@ -120,6 +121,7 @@ func TestTelemetryRouterMetricsAndHeaderParsing(t *testing.T) {
 }
 
 func TestTelemetryZeroWakeIdleSilentAndRollupRetention(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	st, err := store.Open(ctx, t.TempDir())
 	if err != nil {
@@ -209,6 +211,7 @@ func TestTelemetryZeroWakeIdleSilentAndRollupRetention(t *testing.T) {
 }
 
 func TestTelemetryGuildDailyUsageAndTimeSeries(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	st, err := store.Open(ctx, t.TempDir())
 	if err != nil {
@@ -281,6 +284,7 @@ func (f *failingTelemetryStore) UpsertGuildUsageDaily(ctx context.Context, rows 
 }
 
 func TestTelemetrySubSecondVCCreditAndFlushFailurePreserve(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	rawStore, err := store.Open(ctx, t.TempDir())
 	if err != nil {
@@ -357,6 +361,7 @@ func TestTelemetrySubSecondVCCreditAndFlushFailurePreserve(t *testing.T) {
 }
 
 func TestTelemetryWeightedP50DailyUnionAndSampleInFlightDedup(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	st, err := store.Open(ctx, t.TempDir())
 	if err != nil {

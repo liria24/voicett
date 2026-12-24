@@ -169,6 +169,7 @@ func TestResidencyControllerTiersHysteresisAndRecentModels(t *testing.T) {
 }
 
 func TestParseCgroupMemoryMaxAndBudgetClamp(t *testing.T) {
+	t.Parallel()
 	if _, ok := parseCgroupMemoryMax("max\n"); ok {
 		t.Fatal("expected 'max' treated as unlimited")
 	}
@@ -202,6 +203,7 @@ func TestParseCgroupMemoryMaxAndBudgetClamp(t *testing.T) {
 }
 
 func TestUpdatePoolPolicyNoWakeAndHandles404(t *testing.T) {
+	t.Parallel()
 	var hits atomic.Int32
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		hits.Add(1)
@@ -245,6 +247,7 @@ func TestUpdatePoolPolicyNoWakeAndHandles404(t *testing.T) {
 }
 
 func TestResidencyControllerCoalescesPolicyUpdatesSerially(t *testing.T) {
+	t.Parallel()
 	var (
 		inFlight atomic.Int32
 		maxInFlt atomic.Int32
@@ -311,6 +314,7 @@ func TestResidencyControllerCoalescesPolicyUpdatesSerially(t *testing.T) {
 }
 
 func TestResidencyControllerPrunesRecentModelsWithoutVCChurn(t *testing.T) {
+	t.Parallel()
 	appliedCh := make(chan VoicevoxPoolPolicy, 16)
 	rc := NewResidencyController(ResidencyControllerConfig{
 		BaseMaxRSSMB:     DefaultVoicevoxMaxRSSMB,
@@ -375,6 +379,7 @@ func TestResidencyControllerPrunesRecentModelsWithoutVCChurn(t *testing.T) {
 }
 
 func TestResidencyControllerRetriesFailedPolicyAndReusesPruneTimer(t *testing.T) {
+	t.Parallel()
 	now := time.Unix(1750000000, 0).UTC()
 	var clockMu sync.Mutex
 	clock := func() time.Time {

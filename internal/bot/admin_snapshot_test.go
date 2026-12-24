@@ -12,6 +12,7 @@ import (
 )
 
 func TestAdminSnapshotsAndOwnerSync(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	st, err := store.Open(ctx, t.TempDir())
 	if err != nil {

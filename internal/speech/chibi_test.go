@@ -62,6 +62,7 @@ func (f *fakeChibiEngine) Close() error {
 }
 
 func TestPreprocessChibiText(t *testing.T) {
+	t.Parallel()
 	// Fraction expansion preserves dates, URLs, zero denominators, and normalizes NFKC.
 	cases := map[string]string{
 		"1/4の確率":        "4分の1の確率",
@@ -206,6 +207,7 @@ func TestChibiProviderLazyLifecycleAndRouterCacheIsolation(t *testing.T) {
 }
 
 func TestChibiTryUnloadIfIdleForAndBeforeLoad(t *testing.T) {
+	t.Parallel()
 	now := time.Unix(1750000000, 0).UTC()
 	var beforeLoadCalls atomic.Int32
 	var closes atomic.Int32

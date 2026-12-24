@@ -19,6 +19,7 @@ import (
 )
 
 func TestPipelineRejoinCancelsStaleOpenAndForcedMoveEmptyUnload(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	blob := makeDummyOpusLE32(2)
 	p := NewPipeline(&blockingSynth{blob: blob}, nil)
@@ -122,6 +123,7 @@ func TestPipelineRejoinCancelsStaleOpenAndForcedMoveEmptyUnload(t *testing.T) {
 }
 
 func TestPipelineShutdownSkipsCallbacksAndJoinIfNotConnected(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	p := NewPipeline(&blockingSynth{blob: makeDummyOpusLE32(1)}, nil)
 	p.silenceFn = func() time.Duration { return 0 }
@@ -163,6 +165,7 @@ func TestPipelineShutdownSkipsCallbacksAndJoinIfNotConnected(t *testing.T) {
 }
 
 func TestPipelineDisconnectClosesWorkerUDPAndGatewayBeforeConnClose(t *testing.T) {
+	t.Parallel()
 	var (
 		mu       sync.Mutex
 		events   []string
@@ -239,6 +242,7 @@ func TestPipelineDisconnectClosesWorkerUDPAndGatewayBeforeConnClose(t *testing.T
 }
 
 func TestPipelineRapidForcedMoveKeepsLatestConnAndHandlesNilMgr(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	guildID := snowflake.ID(700)
 	botID := snowflake.ID(999)
@@ -343,6 +347,7 @@ func TestPipelineRapidForcedMoveKeepsLatestConnAndHandlesNilMgr(t *testing.T) {
 }
 
 func TestPipelineJoinLeaveRaceClosesConnOnce(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	guildID := snowflake.ID(701)
 	vcID := snowflake.ID(201)
@@ -400,6 +405,7 @@ func TestPipelineJoinLeaveRaceClosesConnOnce(t *testing.T) {
 }
 
 func TestLayer4ZeroCopyLockFreePrefetchAsyncCacheAndGain(t *testing.T) {
+	t.Parallel()
 	// 1. Zero-copy utteranceOpusProvider returns exact subslices & plain io.EOF.
 	blob := makeDummyOpusLE32(2)
 	u := newUtteranceOpusProvider(blob)
@@ -574,6 +580,7 @@ func TestLayer4ZeroCopyLockFreePrefetchAsyncCacheAndGain(t *testing.T) {
 }
 
 func TestPipelineSkipCurrentPreservesQueueAndSkipClearsAll(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	guildID := snowflake.ID(900)
 	vcID := snowflake.ID(901)
@@ -669,6 +676,7 @@ func TestPipelineSkipCurrentPreservesQueueAndSkipClearsAll(t *testing.T) {
 }
 
 func TestSessionOpusProviderDetachesMalformedAndPlayOneTimesOut(t *testing.T) {
+	t.Parallel()
 	// Malformed utterance blob (truncated packet length header) must detach immediately and return io.EOF.
 	stream := newSessionOpusProvider()
 	stream.SetUtterance(newUtteranceOpusProvider([]byte{0xFF, 0xFF}))
@@ -705,6 +713,7 @@ func TestSessionOpusProviderDetachesMalformedAndPlayOneTimesOut(t *testing.T) {
 }
 
 func TestPipelineVoiceServerUpdateMigrationAndAllClosedTOCTOU(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	guildID := snowflake.ID(920)
 	botID := snowflake.ID(999)
@@ -781,6 +790,7 @@ func TestPipelineVoiceServerUpdateMigrationAndAllClosedTOCTOU(t *testing.T) {
 }
 
 func TestPipelineJustInTimePrefetchSkipsNextChunkOnEarlySkip(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	longBlob := makeDummyOpusLE32(200) // 200 * 20ms = 4s (> chunkPrefetchLead=2s)
 	var (

@@ -72,6 +72,7 @@ export default defineConfig({
         ignorePatterns: [
             ".nuxt/**",
             "tests/fixtures/runtime/.nuxt/**",
+            "tests/fixtures/runtime/node_modules/**",
             ".output/**",
             ".vitehub/**",
             ".wrangler/**",
@@ -90,6 +91,7 @@ export default defineConfig({
         ignorePatterns: [
             ".nuxt/**",
             "tests/fixtures/runtime/.nuxt/**",
+            "tests/fixtures/runtime/node_modules/**",
             ".output/**",
             ".vitehub/**",
             ".wrangler/**",

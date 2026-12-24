@@ -90,6 +90,7 @@ func (c *stubSenderConn) SetSpeaking(_ context.Context, flags voice.SpeakingFlag
 }
 
 func TestVoiceAudioSenderImmediateCloseNoPanicAndIdempotent(t *testing.T) {
+	t.Parallel()
 	prov := &stubAudioProvider{}
 	sender := NewVoiceAudioSender(nil, prov, &stubSenderConn{dave: stubDaveReady{}, udp: &recordingUDP{}})
 	sender.Open()
@@ -105,6 +106,7 @@ func TestVoiceAudioSenderImmediateCloseNoPanicAndIdempotent(t *testing.T) {
 }
 
 func TestVoiceAudioSenderSurvivesTransientReconnectAndRetriesSpeaking(t *testing.T) {
+	t.Parallel()
 	prov := &stubAudioProvider{
 		frames: [][]byte{{0x01, 0x02}, {0x03, 0x04}},
 	}
@@ -226,6 +228,7 @@ func TestVoiceAudioSenderZeroHzIdleParkAndInstantWake(t *testing.T) {
 }
 
 func TestVoiceAudioSenderStaysActiveWhileDaveNotReadyOrSpeakingStopRetries(t *testing.T) {
+	t.Parallel()
 	stream := newSessionOpusProvider()
 	dave := &countingDave{}
 	dave.ready.Store(false)
@@ -274,6 +277,7 @@ func TestVoiceAudioSenderStaysActiveWhileDaveNotReadyOrSpeakingStopRetries(t *te
 }
 
 func TestVoiceAudioSenderCloseWhileParkedRaceFree(t *testing.T) {
+	t.Parallel()
 	stream := newSessionOpusProvider()
 	dave := &countingDave{}
 	dave.ready.Store(true)
@@ -308,6 +312,7 @@ func (u *failOnceUDP) Write(p []byte) (int, error) {
 }
 
 func TestVoiceAudioSenderStashesFrameOnTransientUDPWriteError(t *testing.T) {
+	t.Parallel()
 	// PIPE-17: Transient net.ErrClosed on udp.Write must stash the 20ms frame and retry on the next tick.
 	prov := &stubAudioProvider{
 		frames: [][]byte{{0xAA, 0xBB}, {0xCC, 0xDD}},
