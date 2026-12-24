@@ -9,7 +9,6 @@ import {
 } from "~/composables/useSourceControlData";
 
 definePageMeta({
-    layout: "admin",
     auth: "user",
 });
 

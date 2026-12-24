@@ -21,7 +21,6 @@ import type { ChartSeries } from "~/components/LineChart.vue";
 import { adminClientCache, useAutoRefreshState } from "~/utils/admin-cache";
 
 definePageMeta({
-    layout: "admin",
     auth: "user",
 });
 

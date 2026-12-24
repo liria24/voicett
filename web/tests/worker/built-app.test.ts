@@ -48,16 +48,48 @@ describe.runIf(process.env.VOICETT_TEST_BUILT_WORKER === "true")("built Worker",
         }
     });
 
-    test("renders /uptime SSR HTML with index/follow and serves sanitized /api/public/uptime", async () => {
-        const htmlRes = await app.server.fetch("/uptime", {
-            headers: { Accept: "text/html" },
+    test("renders locale-aware /uptime SSR HTML with index/follow and serves sanitized /api/public/uptime", async () => {
+        const enRes = await app.server.fetch("/uptime", {
+            headers: { Accept: "text/html", "Accept-Language": "en-US,en;q=0.9" },
         });
-        expect(htmlRes.status).toBe(200);
-        expect(htmlRes.headers.get("content-type")).toContain("text/html");
-        const html = await htmlRes.text();
-        expect(html).toContain('content="index, follow"');
-        expect(html).toContain("voicett");
-        expect(html).not.toContain("boot-secret-id");
+        expect(enRes.status).toBe(200);
+        expect(enRes.headers.get("content-type")).toContain("text/html");
+        expect(enRes.headers.get("vary")).toContain("Accept-Language");
+        expect(enRes.headers.get("vary")).toContain("Cookie");
+        const enHtml = await enRes.text();
+        expect(enHtml).toContain('lang="en"');
+        expect(enHtml).toContain('content="index, follow"');
+        expect(enHtml).toContain("All systems operational");
+        expect(enHtml).not.toContain("boot-secret-id");
+
+        const jaRes = await app.server.fetch("/uptime", {
+            headers: { Accept: "text/html", "Accept-Language": "ja,en;q=0.5" },
+        });
+        expect(jaRes.status).toBe(200);
+        const jaHtml = await jaRes.text();
+        expect(jaHtml).toContain('lang="ja"');
+        expect(jaHtml).toContain("すべてのシステムが正常に稼働中");
+        expect(jaHtml).not.toContain("boot-secret-id");
+
+        const cookieOverrideRes = await app.server.fetch("/uptime", {
+            headers: {
+                Accept: "text/html",
+                "Accept-Language": "en-US",
+                Cookie: "voicett_locale=ja",
+            },
+        });
+        expect(cookieOverrideRes.status).toBe(200);
+        const cookieHtml = await cookieOverrideRes.text();
+        expect(cookieHtml).toContain('lang="ja"');
+        expect(cookieHtml).toContain("すべてのシステムが正常に稼働中");
+
+        const enAgainRes = await app.server.fetch("/uptime", {
+            headers: { Accept: "text/html", "Accept-Language": "en-US" },
+        });
+        expect(enAgainRes.status).toBe(200);
+        const enAgainHtml = await enAgainRes.text();
+        expect(enAgainHtml).toContain('lang="en"');
+        expect(enAgainHtml).toContain("All systems operational");
 
         const apiRes = await app.server.fetch("/api/public/uptime?window=72h");
         expect(apiRes.status).toBe(200);
@@ -69,6 +101,26 @@ describe.runIf(process.env.VOICETT_TEST_BUILT_WORKER === "true")("built Worker",
         expect(body.uptime.has_data).toBe(true);
         expect(body.uptime.overall_pct).toBe(100);
         expect(JSON.stringify(body)).not.toContain("boot-secret-id");
+    });
+
+    test("keeps /login strictly English and noindex even with a Japanese locale cookie, and renders error.vue on 404", async () => {
+        const loginRes = await app.server.fetch("/login", {
+            headers: { Accept: "text/html", Cookie: "voicett_locale=ja" },
+        });
+        expect(loginRes.status).toBe(200);
+        expect(loginRes.headers.get("x-robots-tag")).toBe("noindex, nofollow");
+        expect(loginRes.headers.get("cache-control")).toBe("private, no-store");
+        const loginHtml = await loginRes.text();
+        expect(loginHtml).toContain('lang="en"');
+        expect(loginHtml).toContain("Continue with Discord");
+
+        const notFoundRes = await app.server.fetch("/definitely-missing-page-xyz", {
+            headers: { Accept: "text/html" },
+        });
+        expect(notFoundRes.status).toBe(404);
+        const notFoundHtml = await notFoundRes.text();
+        expect(notFoundHtml).toContain("Page not found");
+        expect(notFoundHtml).toContain('content="noindex, nofollow"');
     });
 
     test("redirects / to /invite and seals OAuth state cookie with VITEHUB_SECRET", async () => {

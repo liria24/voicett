@@ -58,6 +58,9 @@ useHead({
                   : "Invite error";
         return `${prefix} - voicett`;
     }),
+    htmlAttrs: {
+        lang: "en",
+    },
     link: [
         { rel: "dns-prefetch", href: "https://cdn.discordapp.com" },
         { rel: "preconnect", href: "https://cdn.discordapp.com", crossorigin: "" },

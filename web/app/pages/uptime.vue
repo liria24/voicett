@@ -1,17 +1,23 @@
 <script setup lang="ts">
+import { t } from "vite-hub/i18n";
 import type { PublicUptimeResponse, UptimeWindow } from "~~/shared/types/voicett";
-import { formatCalendarDayUtc, formatDurationMinutes } from "~~/shared/utils/format";
 
 definePageMeta({
     auth: false,
 });
 
+const { locale } = useLocale();
+
 useHead({
-    title: "Status - voicett",
+    title: () => t`Status - voicett`,
+    htmlAttrs: {
+        lang: () => locale.value,
+    },
     meta: [
         {
             name: "description",
-            content: "Live availability and uptime history for the voicett Discord TTS bot.",
+            content: () =>
+                t`Live availability and uptime history for the voicett Discord text-to-speech bot.`,
         },
         { name: "robots", content: "index, follow" },
     ],
@@ -36,7 +42,12 @@ const { data: initialData } = await useFetch<PublicUptimeResponse>("/api/public/
 if (import.meta.server) {
     const cacheControl = useResponseHeader("Cache-Control");
     const cdnCacheControl = useResponseHeader("CDN-Cache-Control");
-    if (initialData.value?.status === "outage") {
+    const vary = useResponseHeader("Vary");
+    vary.value = "Accept-Language, Cookie";
+    if (!initialData.value) {
+        cacheControl.value = "no-store";
+        cdnCacheControl.value = "no-store";
+    } else if (initialData.value.status === "outage") {
         cacheControl.value = "public, max-age=15, s-maxage=15, stale-while-revalidate=60";
         cdnCacheControl.value = "public, max-age=15, stale-while-revalidate=60";
     } else {
@@ -72,7 +83,7 @@ async function loadWindow(nextWindow: UptimeWindow, force = false): Promise<void
                 return;
             }
             if (!res.ok) {
-                errorMessage.value = "Unable to refresh status right now.";
+                errorMessage.value = t`Unable to refresh status right now.`;
                 return;
             }
             const json = (await res.json()) as PublicUptimeResponse;
@@ -85,7 +96,7 @@ async function loadWindow(nextWindow: UptimeWindow, force = false): Promise<void
             }
         } catch {
             if (isCurrent()) {
-                errorMessage.value = "Unable to refresh status right now.";
+                errorMessage.value = t`Unable to refresh status right now.`;
             }
         }
     });
@@ -95,27 +106,35 @@ const statusMeta = computed(() => {
     switch (currentData.value?.status) {
         case "operational":
             return {
-                heading: "All systems operational",
-                dotClass: "bg-emerald-500",
-                detail: "Discord voice & slash commands are running normally.",
+                heading: t`All systems operational`,
+                dotClass: "bg-emerald-500 dark:bg-emerald-400",
+                ringClass: "bg-emerald-500/45 dark:bg-emerald-400/40",
+                detail: t`Discord voice reading and slash commands are running normally.`,
+                animate: true,
             };
         case "degraded":
             return {
-                heading: "Degraded performance",
-                dotClass: "bg-amber-500",
-                detail: "Some Discord connections may experience intermittent issues.",
+                heading: t`Degraded performance`,
+                dotClass: "bg-amber-500 dark:bg-amber-400",
+                ringClass: "bg-amber-500/45 dark:bg-amber-400/40",
+                detail: t`Some Discord voice channels may experience intermittent interruptions.`,
+                animate: false,
             };
         case "outage":
             return {
-                heading: "Service outage",
-                dotClass: "bg-rose-500",
-                detail: "The bot is currently unreachable.",
+                heading: t`Service outage`,
+                dotClass: "bg-rose-500 dark:bg-rose-400",
+                ringClass: "bg-rose-500/45 dark:bg-rose-400/40",
+                detail: t`The bot is currently unreachable. Service recovery is underway.`,
+                animate: false,
             };
         default:
             return {
-                heading: "Checking status",
-                dotClass: "bg-neutral-400 dark:bg-neutral-600",
-                detail: "Loading service availability.",
+                heading: t`Checking status`,
+                dotClass: "bg-(--pub-ink-muted)",
+                ringClass: "bg-(--pub-ink-muted)/30",
+                detail: t`Loading current service availability.`,
+                animate: false,
             };
     }
 });
@@ -124,12 +143,12 @@ const uptime = computed(() => currentData.value?.uptime ?? null);
 
 const windowLabel = computed(() => {
     if (selectedWindow.value === "30d") {
-        return "Past 30 days";
+        return t`Past 30 days`;
     }
     if (selectedWindow.value === "90d") {
-        return "Past 90 days";
+        return t`Past 90 days`;
     }
-    return "Past 72 hours";
+    return t`Past 72 hours`;
 });
 
 const availabilityValue = computed(() => {
@@ -139,14 +158,31 @@ const availabilityValue = computed(() => {
     return `${uptime.value.overall_pct.toFixed(2)}%`;
 });
 
+function formatDowntime(totalMinutes: number): string {
+    const rounded = Math.max(0, Math.round(totalMinutes));
+    const hours = Math.floor(rounded / 60);
+    const mins = rounded % 60;
+    if (hours === 0) {
+        return t`${mins}m`;
+    }
+    if (mins === 0) {
+        return t`${hours}h`;
+    }
+    return t`${hours}h ${mins}m`;
+}
+
 const downtimeValue = computed(() => {
     if (!uptime.value || !uptime.value.has_data) {
         return "-";
     }
-    if (uptime.value.total_downtime_minutes <= 0) {
-        return "0m";
+    return formatDowntime(uptime.value.total_downtime_minutes);
+});
+
+const downtimeDetail = computed(() => {
+    if (uptime.value?.has_data && uptime.value.total_downtime_minutes <= 0) {
+        return t`No incidents recorded`;
     }
-    return formatDurationMinutes(uptime.value.total_downtime_minutes);
+    return windowLabel.value;
 });
 
 const trackedSinceValue = computed(() => {
@@ -154,78 +190,68 @@ const trackedSinceValue = computed(() => {
     if (!raw) {
         return "-";
     }
-    return formatCalendarDayUtc(raw.slice(0, 10));
+    const parsed = new Date(`${raw.slice(0, 10)}T00:00:00Z`);
+    if (Number.isNaN(parsed.getTime())) {
+        return raw.slice(0, 10);
+    }
+    return new Intl.DateTimeFormat(locale.value, {
+        year: "numeric",
+        month: "short",
+        day: "numeric",
+        timeZone: "UTC",
+    }).format(parsed);
 });
 </script>
 
 <template>
-    <main class="min-h-dvh bg-neutral-50 text-neutral-950 dark:bg-black dark:text-neutral-50">
-        <header
-            class="border-b border-neutral-200 bg-white/90 backdrop-blur-md dark:border-neutral-800 dark:bg-black/90"
-        >
-            <div
-                class="mx-auto flex h-14 max-w-4xl items-center justify-between gap-4 px-4 sm:px-6"
-            >
-                <div class="flex items-center gap-2.5">
-                    <BrandIcon size="sm" />
-                    <span
-                        class="text-[15px] font-semibold tracking-tight text-neutral-950 dark:text-white"
-                    >
-                        voicett
-                    </span>
-                    <span class="text-[13px] text-neutral-500 dark:text-neutral-400">Status</span>
-                </div>
+    <div class="voicett-public flex min-h-dvh flex-col">
+        <PublicStatusHeader />
 
-                <UButton
-                    to="/invite"
-                    external
-                    color="neutral"
-                    variant="ghost"
-                    size="sm"
-                    trailing-icon="i-ph-arrow-up-right"
-                    label="Invite bot"
-                    class="text-neutral-600 hover:text-neutral-950 dark:text-neutral-400 dark:hover:text-white"
-                />
-            </div>
-        </header>
-
-        <div class="mx-auto max-w-4xl px-4 py-8 sm:px-6 sm:py-10">
+        <main class="mx-auto w-full max-w-4xl flex-1 px-4 py-8 sm:px-6 sm:py-12">
             <section
-                class="flex flex-wrap items-center justify-between gap-4 rounded-xl border border-neutral-200 bg-white p-5 sm:p-6 dark:border-neutral-800 dark:bg-neutral-950"
+                class="flex flex-wrap items-start justify-between gap-6 pb-8 border-b border-(--pub-divider)"
             >
-                <div class="min-w-0">
-                    <div class="flex items-center gap-2.5">
+                <div class="min-w-0 max-w-xl">
+                    <div class="flex items-center gap-3.5">
                         <span
-                            class="h-2.5 w-2.5 shrink-0 rounded-full"
-                            :class="statusMeta.dotClass"
-                        />
+                            class="relative inline-flex h-3.5 w-3.5 shrink-0 items-center justify-center"
+                            aria-hidden="true"
+                        >
+                            <span
+                                v-if="statusMeta.animate"
+                                class="voicett-status-ping absolute inset-0 rounded-full"
+                                :class="statusMeta.ringClass"
+                            />
+                            <span
+                                class="relative h-3 w-3 rounded-full"
+                                :class="statusMeta.dotClass"
+                            />
+                        </span>
                         <h1
-                            class="text-[19px] font-semibold tracking-tight text-neutral-950 sm:text-[21px] dark:text-white"
+                            class="text-[26px] font-semibold leading-tight tracking-[-0.03em] text-(--pub-ink) sm:text-[32px]"
                         >
                             {{ statusMeta.heading }}
                         </h1>
                     </div>
-                    <p class="mt-1.5 text-[14px] text-neutral-500 dark:text-neutral-400">
+                    <p class="mt-2.5 text-[15px] leading-relaxed text-(--pub-ink-muted)">
                         {{ statusMeta.detail }}
                     </p>
                 </div>
 
-                <div class="flex items-center">
-                    <UTooltip text="Refresh status">
-                        <UButton
-                            icon="i-ph-arrows-clockwise"
-                            color="neutral"
-                            variant="outline"
-                            size="sm"
-                            square
-                            aria-label="Refresh status"
-                            :disabled="fetchTask.loading.value"
-                            class="bg-white dark:bg-neutral-950"
-                            :ui="{ leadingIcon: fetchTask.loading.value ? 'animate-spin' : '' }"
-                            @click="loadWindow(selectedWindow, true)"
-                        />
-                    </UTooltip>
-                </div>
+                <button
+                    type="button"
+                    :disabled="fetchTask.loading.value"
+                    class="inline-flex h-9 shrink-0 cursor-pointer items-center gap-2 rounded-lg border border-(--pub-border) bg-(--pub-surface) px-3.5 text-[14px] font-medium text-(--pub-ink) shadow-xs transition-colors duration-150 hover:bg-(--pub-surface-subtle) disabled:cursor-not-allowed disabled:opacity-60 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-(--pub-ring)"
+                    @click="loadWindow(selectedWindow, true)"
+                >
+                    <UIcon
+                        name="i-ph-arrows-clockwise"
+                        class="h-4 w-4 shrink-0 text-(--pub-ink-muted)"
+                        :class="fetchTask.loading.value ? 'animate-spin' : ''"
+                        aria-hidden="true"
+                    />
+                    <span>{{ t`Refresh` }}</span>
+                </button>
             </section>
 
             <UAlert
@@ -233,56 +259,82 @@ const trackedSinceValue = computed(() => {
                 color="error"
                 variant="subtle"
                 :description="errorMessage"
-                class="mt-4"
+                class="mt-6"
             />
 
             <UAlert
                 v-else-if="currentData?.stale"
                 color="warning"
                 variant="subtle"
-                description="Status monitor sync is delayed; showing latest recorded history."
-                class="mt-4"
+                :description="t`Status monitor sync is delayed. Showing latest recorded history.`"
+                class="mt-6"
             />
 
-            <div class="mt-6">
-                <UptimeStrip
+            <div class="mt-8">
+                <PublicUptimeTimeline
                     :uptime="uptime"
                     :window="selectedWindow"
+                    :locale="locale"
                     :loading="fetchTask.loading.value && !uptime"
                     @update:window="loadWindow($event)"
                 />
             </div>
 
-            <div class="mt-6">
-                <StatGrid :cols="3">
-                    <StatCard
-                        label="Availability"
-                        :value="availabilityValue"
-                        :detail="windowLabel"
-                    />
-                    <StatCard
-                        label="Downtime"
-                        :value="downtimeValue"
-                        :detail="
-                            uptime?.has_data && uptime.total_downtime_minutes <= 0
-                                ? 'No incidents recorded'
-                                : windowLabel
-                        "
-                    />
-                    <StatCard
-                        label="Tracked since"
-                        :value="trackedSinceValue"
-                        detail="1-min hybrid monitor"
-                    />
-                </StatGrid>
-            </div>
-
-            <footer
-                class="mt-8 flex flex-wrap items-center justify-between gap-2 text-[13px] text-neutral-500 dark:text-neutral-400"
+            <section
+                :aria-label="t`Availability summary`"
+                class="mt-8 grid grid-cols-1 divide-y divide-(--pub-divider) rounded-2xl border border-(--pub-border) bg-(--pub-surface) shadow-xs sm:grid-cols-3 sm:divide-x sm:divide-y-0"
             >
-                <span>Updated every minute</span>
+                <div class="p-5 sm:p-6">
+                    <p class="text-[13px] font-medium text-(--pub-ink-muted)">
+                        {{ t`Availability` }}
+                    </p>
+                    <p
+                        class="mt-2 text-[24px] font-semibold leading-none tracking-[-0.02em] tabular-nums text-(--pub-ink)"
+                    >
+                        {{ availabilityValue }}
+                    </p>
+                    <p class="mt-2 text-[13px] text-(--pub-ink-muted)">
+                        {{ windowLabel }}
+                    </p>
+                </div>
+
+                <div class="p-5 sm:p-6">
+                    <p class="text-[13px] font-medium text-(--pub-ink-muted)">
+                        {{ t`Downtime` }}
+                    </p>
+                    <p
+                        class="mt-2 text-[24px] font-semibold leading-none tracking-[-0.02em] tabular-nums text-(--pub-ink)"
+                    >
+                        {{ downtimeValue }}
+                    </p>
+                    <p class="mt-2 text-[13px] text-(--pub-ink-muted)">
+                        {{ downtimeDetail }}
+                    </p>
+                </div>
+
+                <div class="p-5 sm:p-6">
+                    <p class="text-[13px] font-medium text-(--pub-ink-muted)">
+                        {{ t`Monitoring since` }}
+                    </p>
+                    <p
+                        class="mt-2 text-[24px] font-semibold leading-none tracking-[-0.02em] tabular-nums text-(--pub-ink)"
+                    >
+                        {{ trackedSinceValue }}
+                    </p>
+                    <p class="mt-2 text-[13px] text-(--pub-ink-muted)">
+                        {{ t`Checked every minute` }}
+                    </p>
+                </div>
+            </section>
+        </main>
+
+        <footer class="border-t border-(--pub-divider)">
+            <div
+                class="mx-auto flex max-w-4xl flex-wrap items-center justify-between gap-3 px-4 py-6 text-[13px] text-(--pub-ink-muted) sm:px-6"
+            >
+                <span>{{ t`Checked automatically every minute` }}</span>
                 <span>voicett</span>
-            </footer>
-        </div>
-    </main>
+            </div>
+        </footer>
+    </div>
 </template>

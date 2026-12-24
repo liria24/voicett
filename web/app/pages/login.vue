@@ -3,6 +3,9 @@ import { resolveSafeRedirectTarget } from "~/utils/redirect";
 
 useHead({
     title: "Sign in - voicett",
+    htmlAttrs: {
+        lang: "en",
+    },
 });
 
 const route = useRoute();

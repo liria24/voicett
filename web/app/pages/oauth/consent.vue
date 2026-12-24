@@ -7,6 +7,9 @@ definePageMeta({
 
 useHead({
     title: "Authorize MCP Client - voicett",
+    htmlAttrs: {
+        lang: "en",
+    },
 });
 
 interface PublicClientInfo {
