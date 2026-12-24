@@ -1,16 +1,18 @@
+import { and, desc, eq, inArray, ne, sql } from "drizzle-orm";
+import { alias } from "drizzle-orm/sqlite-core";
 import type { H3Event } from "vite-hub/server";
 import type {
     SecurityIncidentCounts,
     SecurityIncidentItem,
     SecurityIncidentStatus,
 } from "../../../shared/types/security";
+import { securityIncidents } from "../../databases/default";
 import {
-    executeD1WriteBatch,
+    executeDrizzleBatch,
     isUniqueConstraintError,
-    readD1Database,
+    resolveAppDatabase,
 } from "../d1";
 import type { EnvRecord } from "../env";
-import type { FetchLike } from "../voicett/transport";
 import { scheduleWaitUntil } from "../runtime-env";
 import {
     compareSeverity,
@@ -18,9 +20,10 @@ import {
     sendDiscordSecurityAlert,
     shouldNotifyIncident,
 } from "../security-notifier";
+import type { FetchLike } from "../voicett/transport";
 import {
     aggregateCounts,
-    buildInsertEventStmt,
+    buildInsertEventQuery,
     clampString,
     emptyIncidentCounts,
     mapIncidentRow,
@@ -29,7 +32,6 @@ import {
     toIso,
 } from "./config-mappers";
 import {
-    type CountRow,
     invalidateSecuritySnapshotCache,
     type ReportEventMeta,
     type SecurityEventInput,
@@ -38,16 +40,18 @@ import {
     type SecurityIncidentInput,
 } from "./types";
 
+const ACTIVE_STATUSES = ["open", "acknowledged"] as const;
+
 export async function recordSecurityEvent(
     env: EnvRecord,
     input: SecurityEventInput,
 ): Promise<boolean> {
-    const db = readD1Database(env);
+    const db = resolveAppDatabase(env);
     if (!db) {
         return false;
     }
     try {
-        await buildInsertEventStmt(db, input).run();
+        await buildInsertEventQuery(db, input);
         invalidateSecuritySnapshotCache();
         return true;
     } catch (err) {
@@ -60,7 +64,7 @@ export async function upsertSecurityIncident(
     env: EnvRecord,
     input: SecurityIncidentInput,
 ): Promise<{ incident: SecurityIncidentItem | null; created: boolean; notified: boolean }> {
-    const db = readD1Database(env);
+    const db = resolveAppDatabase(env);
     if (!db) {
         return { incident: null, created: false, notified: false };
     }
@@ -71,18 +75,19 @@ export async function upsertSecurityIncident(
     const evidenceJson = serializeBoundedJson(input.evidence);
 
     try {
-        const existing = await db
-            .prepare(
-                `SELECT *
-                 FROM security_incidents
-                 WHERE fingerprint = ? AND status IN ('open', 'acknowledged')
-                 ORDER BY id DESC
-                 LIMIT 1`,
+        const [existing] = await db
+            .select()
+            .from(securityIncidents)
+            .where(
+                and(
+                    eq(securityIncidents.fingerprint, fingerprint),
+                    inArray(securityIncidents.status, [...ACTIVE_STATUSES]),
+                ),
             )
-            .bind(fingerprint)
-            .first<SecurityIncidentDbRow>();
+            .orderBy(desc(securityIncidents.id))
+            .limit(1);
 
-        let row: SecurityIncidentDbRow | null = null;
+        let row: SecurityIncidentDbRow | undefined;
         let created = false;
         let escalated = false;
 
@@ -92,77 +97,72 @@ export async function upsertSecurityIncident(
                 compareSeverity(input.severity, prevSev) > 0 ? input.severity : prevSev;
             escalated = compareSeverity(nextSev, prevSev) > 0;
 
-            row = await db
-                .prepare(
-                    `UPDATE security_incidents
-                     SET severity = ?,
-                         title = ?,
-                         description = ?,
-                         evidence_json = COALESCE(?, evidence_json),
-                         occurrence_count = occurrence_count + 1,
-                         last_seen_at = ?
-                     WHERE id = ?
-                     RETURNING *`,
-                )
-                .bind(nextSev, title, description, evidenceJson, nowSec, existing.id)
-                .first<SecurityIncidentDbRow>();
+            const [updated] = await db
+                .update(securityIncidents)
+                .set({
+                    severity: nextSev,
+                    title,
+                    description,
+                    evidenceJson: sql`COALESCE(${evidenceJson}, ${securityIncidents.evidenceJson})`,
+                    occurrenceCount: sql`${securityIncidents.occurrenceCount} + 1`,
+                    lastSeenAt: nowSec,
+                })
+                .where(eq(securityIncidents.id, existing.id))
+                .returning();
+            row = updated;
         } else {
             // Single round-trip INSERT RETURNING; handles rare concurrent race against partial unique index.
             try {
-                row = await db
-                    .prepare(
-                        `INSERT INTO security_incidents (
-                            fingerprint, category, severity, status,
-                            title, description, evidence_json,
-                            occurrence_count, first_seen_at, last_seen_at
-                        ) VALUES (?, ?, ?, 'open', ?, ?, ?, 1, ?, ?)
-                        RETURNING *`,
-                    )
-                    .bind(
+                const [inserted] = await db
+                    .insert(securityIncidents)
+                    .values({
                         fingerprint,
-                        input.category,
-                        input.severity,
+                        category: input.category,
+                        severity: input.severity,
+                        status: "open",
                         title,
                         description,
                         evidenceJson,
-                        nowSec,
-                        nowSec,
-                    )
-                    .first<SecurityIncidentDbRow>();
+                        occurrenceCount: 1,
+                        firstSeenAt: nowSec,
+                        lastSeenAt: nowSec,
+                    })
+                    .returning();
+                row = inserted;
                 created = true;
             } catch (insertErr) {
                 if (!isUniqueConstraintError(insertErr)) {
                     throw insertErr;
                 }
-                const raced = await db
-                    .prepare(
-                        `SELECT *
-                         FROM security_incidents
-                         WHERE fingerprint = ? AND status IN ('open', 'acknowledged')
-                         ORDER BY id DESC
-                         LIMIT 1`,
+                const [raced] = await db
+                    .select()
+                    .from(securityIncidents)
+                    .where(
+                        and(
+                            eq(securityIncidents.fingerprint, fingerprint),
+                            inArray(securityIncidents.status, [...ACTIVE_STATUSES]),
+                        ),
                     )
-                    .bind(fingerprint)
-                    .first<SecurityIncidentDbRow>();
+                    .orderBy(desc(securityIncidents.id))
+                    .limit(1);
                 if (raced) {
                     const prevSev = normalizeIncidentSeverity(raced.severity);
                     const nextSev =
                         compareSeverity(input.severity, prevSev) > 0 ? input.severity : prevSev;
                     escalated = compareSeverity(nextSev, prevSev) > 0;
-                    row = await db
-                        .prepare(
-                            `UPDATE security_incidents
-                             SET severity = ?,
-                                 title = ?,
-                                 description = ?,
-                                 evidence_json = COALESCE(?, evidence_json),
-                                 occurrence_count = occurrence_count + 1,
-                                 last_seen_at = ?
-                             WHERE id = ?
-                             RETURNING *`,
-                        )
-                        .bind(nextSev, title, description, evidenceJson, nowSec, raced.id)
-                        .first<SecurityIncidentDbRow>();
+                    const [updated] = await db
+                        .update(securityIncidents)
+                        .set({
+                            severity: nextSev,
+                            title,
+                            description,
+                            evidenceJson: sql`COALESCE(${evidenceJson}, ${securityIncidents.evidenceJson})`,
+                            occurrenceCount: sql`${securityIncidents.occurrenceCount} + 1`,
+                            lastSeenAt: nowSec,
+                        })
+                        .where(eq(securityIncidents.id, raced.id))
+                        .returning();
+                    row = updated;
                 }
             }
         }
@@ -179,7 +179,7 @@ export async function upsertSecurityIncident(
             const shouldSend = shouldNotifyIncident({
                 severity: item.severity,
                 minSeverity,
-                lastNotifiedAtSec: row.last_notified_at ? Number(row.last_notified_at) : null,
+                lastNotifiedAtSec: row.lastNotifiedAt ? Number(row.lastNotifiedAt) : null,
                 nowSec,
                 escalated,
             });
@@ -190,9 +190,9 @@ export async function upsertSecurityIncident(
                 if (res.sent) {
                     notified = true;
                     await db
-                        .prepare(`UPDATE security_incidents SET last_notified_at = ? WHERE id = ?`)
-                        .bind(nowSec, row.id)
-                        .run();
+                        .update(securityIncidents)
+                        .set({ lastNotifiedAt: nowSec })
+                        .where(eq(securityIncidents.id, row.id));
                     item.last_notified_at = toIso(nowSec);
                 }
             }
@@ -250,34 +250,36 @@ export async function resolveOpenIncidentsByFingerprint(
     reason: string,
     options?: { nowSec?: number; notify?: boolean; fetchImpl?: FetchLike },
 ): Promise<number> {
-    const db = readD1Database(env);
+    const db = resolveAppDatabase(env);
     if (!db) {
         return 0;
     }
     const nowSec = options?.nowSec ?? Math.floor(Date.now() / 1000);
+    const cleanReason = clampString(reason, 240);
     try {
-        const res = await db
-            .prepare(
-                `UPDATE security_incidents
-                 SET status = 'resolved',
-                     resolved_at = ?,
-                     resolved_by = 'auto-monitor',
-                     resolution_note = ?
-                 WHERE fingerprint = ? AND status IN ('open', 'acknowledged')
-                 RETURNING *`,
+        const resolvedRows = await db
+            .update(securityIncidents)
+            .set({
+                status: "resolved",
+                resolvedAt: nowSec,
+                resolvedBy: "auto-monitor",
+                resolutionNote: cleanReason,
+            })
+            .where(
+                and(
+                    eq(securityIncidents.fingerprint, fingerprint),
+                    inArray(securityIncidents.status, [...ACTIVE_STATUSES]),
+                ),
             )
-            .bind(nowSec, clampString(reason, 240), fingerprint)
-            .all<SecurityIncidentDbRow>();
+            .returning();
 
-        const resolvedRows = res.results ?? [];
         if (resolvedRows.length === 0) {
             return 0;
         }
         invalidateSecuritySnapshotCache();
 
-        const cleanReason = clampString(reason, 240);
-        const eventStmts = resolvedRows.map((resolved) =>
-            buildInsertEventStmt(db, {
+        const eventQueries = resolvedRows.map((resolved) =>
+            buildInsertEventQuery(db, {
                 occurredAtSec: nowSec,
                 source: "infra",
                 eventType: "incident_auto_resolved",
@@ -292,9 +294,9 @@ export async function resolveOpenIncidentsByFingerprint(
                 incidentId: Number(resolved.id),
             }),
         );
-        await executeD1WriteBatch(db, eventStmts);
+        await executeDrizzleBatch(db, eventQueries);
 
-        const firstNotified = resolvedRows.find((r) => Boolean(r.last_notified_at));
+        const firstNotified = resolvedRows.find((r) => Boolean(r.lastNotifiedAt));
         if (options?.notify !== false && firstNotified) {
             await sendDiscordSecurityAlert(env, mapIncidentRow(firstNotified), {
                 resolved: true,
@@ -316,7 +318,7 @@ export async function updateSecurityIncidentStatus(
     note?: string,
     nowSec = Math.floor(Date.now() / 1000),
 ): Promise<{ incident: SecurityIncidentItem | null; counts: SecurityIncidentCounts }> {
-    const db = readD1Database(env);
+    const db = resolveAppDatabase(env);
     if (!db || !Number.isSafeInteger(id) || id <= 0) {
         return { incident: null, counts: emptyIncidentCounts() };
     }
@@ -325,48 +327,52 @@ export async function updateSecurityIncidentStatus(
     const cleanNote = clampString(note, 500);
 
     if (status === "open" || status === "acknowledged") {
-        const check = await db
-            .prepare(
-                `SELECT target.fingerprint AS fingerprint, other.id AS active_id
-                 FROM security_incidents AS target
-                 LEFT JOIN security_incidents AS other
-                   ON other.fingerprint = target.fingerprint
-                  AND other.status IN ('open', 'acknowledged')
-                  AND other.id != target.id
-                 WHERE target.id = ?
-                 LIMIT 1`,
+        const target = alias(securityIncidents, "target");
+        const other = alias(securityIncidents, "other");
+        const [check] = await db
+            .select({
+                fingerprint: target.fingerprint,
+                activeId: other.id,
+            })
+            .from(target)
+            .leftJoin(
+                other,
+                and(
+                    eq(other.fingerprint, target.fingerprint),
+                    inArray(other.status, [...ACTIVE_STATUSES]),
+                    ne(other.id, target.id),
+                ),
             )
-            .bind(id)
-            .first<{ fingerprint: string; active_id: number | null }>();
+            .where(eq(target.id, id))
+            .limit(1);
 
         if (!check) {
             return { incident: null, counts: emptyIncidentCounts() };
         }
-        if (check.active_id !== null && check.active_id !== undefined) {
+        if (check.activeId !== null && check.activeId !== undefined) {
             throw new SecurityIncidentConflictError(
-                `Cannot reopen incident #${id}: active incident #${check.active_id} already exists for the same fingerprint.`,
+                `Cannot reopen incident #${id}: active incident #${check.activeId} already exists for the same fingerprint.`,
                 {
                     fingerprint: check.fingerprint,
-                    activeIncidentId: Number(check.active_id),
+                    activeIncidentId: Number(check.activeId),
                 },
             );
         }
     }
 
-    let updated: SecurityIncidentDbRow | null = null;
+    let updated: SecurityIncidentDbRow | undefined;
     try {
-        updated = await db
-            .prepare(
-                `UPDATE security_incidents
-                 SET status = ?,
-                     resolved_at = ?,
-                     resolved_by = ?,
-                     resolution_note = COALESCE(?, resolution_note)
-                 WHERE id = ?
-                 RETURNING *`,
-            )
-            .bind(status, resolvedAt, resolvedBy, cleanNote, id)
-            .first<SecurityIncidentDbRow>();
+        const [row] = await db
+            .update(securityIncidents)
+            .set({
+                status,
+                resolvedAt,
+                resolvedBy,
+                resolutionNote: sql`COALESCE(${cleanNote}, ${securityIncidents.resolutionNote})`,
+            })
+            .where(eq(securityIncidents.id, id))
+            .returning();
+        updated = row;
     } catch (err) {
         if (isUniqueConstraintError(err)) {
             throw new SecurityIncidentConflictError(
@@ -381,7 +387,7 @@ export async function updateSecurityIncidentStatus(
     }
     invalidateSecuritySnapshotCache();
 
-    const eventStmt = buildInsertEventStmt(db, {
+    const eventQuery = buildInsertEventQuery(db, {
         occurredAtSec: nowSec,
         source: "admin_api",
         eventType: "incident_status_updated",
@@ -391,19 +397,16 @@ export async function updateSecurityIncidentStatus(
         metadata: cleanNote ? { status, note: cleanNote } : { status },
         incidentId: id,
     });
-    const countsStmt = db.prepare(
-        `SELECT status, severity, COUNT(*) AS cnt FROM security_incidents GROUP BY status, severity`,
-    );
+    const countsQuery = db
+        .select({
+            status: securityIncidents.status,
+            severity: securityIncidents.severity,
+            cnt: sql<number>`COUNT(*)`.as("cnt"),
+        })
+        .from(securityIncidents)
+        .groupBy(securityIncidents.status, securityIncidents.severity);
 
-    let countRows: CountRow[] = [];
-    if (typeof db.batch === "function") {
-        const [, countRes] = await db.batch([eventStmt, countsStmt]);
-        countRows = (countRes?.results as CountRow[] | undefined) ?? [];
-    } else {
-        await eventStmt.run();
-        const res = await countsStmt.all<CountRow>();
-        countRows = res.results ?? [];
-    }
+    const [, countRows] = await db.batch([eventQuery, countsQuery]);
 
     return {
         incident: mapIncidentRow(updated),

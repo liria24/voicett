@@ -1,3 +1,5 @@
+import { and, desc, eq, gt, inArray, lt, sql } from "drizzle-orm";
+import { chunkParameters } from "vite-hub/database";
 import type { H3Event } from "vite-hub/server";
 import type { FeedbackLinkedIssue } from "../../shared/types/source-control";
 import type {
@@ -9,7 +11,8 @@ import {
     assessPromptInjection,
     detectSensitiveSecretPatterns,
 } from "../../shared/utils/prompt-injection";
-import { readD1Database } from "./d1";
+import { feedbackIssues } from "../databases/default";
+import { executeDrizzleBatch, readAffectedRows, resolveAppDatabase } from "./d1";
 import type { EnvRecord } from "./env";
 import { scheduleSecurityIncident } from "./security-store";
 import { createRepositoryIssue, resolveSourceControlConfig } from "./source-control-client";
@@ -25,23 +28,16 @@ export type FeedbackIssueReservationResult =
     | { status: "in_progress" }
     | { status: "no_db" };
 
-interface FeedbackIssueDbRow {
-    feedback_id: number;
-    repo: string;
-    issue_number: number;
-    issue_url: string;
-    issue_title: string;
-    created_at: number;
-}
+type FeedbackIssueRow = typeof feedbackIssues.$inferSelect;
 
-function rowToLinkedIssue(row: FeedbackIssueDbRow): FeedbackLinkedIssue {
+function rowToLinkedIssue(row: FeedbackIssueRow): FeedbackLinkedIssue {
     return {
-        feedback_id: Number(row.feedback_id),
+        feedback_id: Number(row.feedbackId),
         repo: row.repo,
-        issue_number: Number(row.issue_number),
-        issue_url: row.issue_url,
-        issue_title: row.issue_title,
-        created_at: new Date(Number(row.created_at) * 1000).toISOString(),
+        issue_number: Number(row.issueNumber),
+        issue_url: row.issueUrl,
+        issue_title: row.issueTitle,
+        created_at: new Date(Number(row.createdAt) * 1000).toISOString(),
     };
 }
 
@@ -54,25 +50,20 @@ export async function listRecentFeedbackIssueLinks(
     limit = 500,
 ): Promise<{ links: Map<number, FeedbackLinkedIssue>; truncated: boolean }> {
     const links = new Map<number, FeedbackLinkedIssue>();
-    const db = readD1Database(env);
+    const db = resolveAppDatabase(env);
     if (!db) {
         return { links, truncated: false };
     }
     const clamped = Math.max(1, Math.min(1000, Math.trunc(limit)));
     try {
-        const res = await db
-            .prepare(
-                `SELECT feedback_id, repo, issue_number, issue_url, issue_title, created_at
-                 FROM feedback_issues
-                 WHERE issue_number > 0
-                 ORDER BY feedback_id DESC
-                 LIMIT ?`,
-            )
-            .bind(clamped)
-            .all<FeedbackIssueDbRow>();
-        const rows = res.results ?? [];
+        const rows = await db
+            .select()
+            .from(feedbackIssues)
+            .where(gt(feedbackIssues.issueNumber, 0))
+            .orderBy(desc(feedbackIssues.feedbackId))
+            .limit(clamped);
         for (const row of rows) {
-            if (Number(row.issue_number) <= 0) {
+            if (Number(row.issueNumber) <= 0) {
                 continue;
             }
             const link = rowToLinkedIssue(row);
@@ -93,7 +84,7 @@ export async function listFeedbackIssueLinks(
     feedbackIds: readonly number[],
 ): Promise<Map<number, FeedbackLinkedIssue>> {
     const out = new Map<number, FeedbackLinkedIssue>();
-    const db = readD1Database(env);
+    const db = resolveAppDatabase(env);
     if (!db || feedbackIds.length === 0) {
         return out;
     }
@@ -105,23 +96,24 @@ export async function listFeedbackIssueLinks(
         return out;
     }
 
-    // D1 allows at most 100 bound parameters per statement; chunk safely at 80.
-    const CHUNK_SIZE = 80;
+    // Reserve 1 parameter for the `issue_number > 0` predicate so each query stays <= 100 D1 params,
+    // and execute all chunks in a single `db.batch()` round-trip.
     try {
-        for (let i = 0; i < uniqueIds.length; i += CHUNK_SIZE) {
-            const chunk = uniqueIds.slice(i, i + CHUNK_SIZE);
-            const placeholders = chunk.map(() => "?").join(", ");
-            const res = await db
-                .prepare(
-                    `SELECT feedback_id, repo, issue_number, issue_url, issue_title, created_at
-                     FROM feedback_issues
-                     WHERE feedback_id IN (${placeholders})
-                       AND issue_number > 0`,
-                )
-                .bind(...chunk)
-                .all<FeedbackIssueDbRow>();
-            for (const row of res.results ?? []) {
-                if (Number(row.issue_number) <= 0) {
+        const chunkQueries = chunkParameters(uniqueIds, { reserved: 1 }).map((chunk) =>
+            db
+                .select()
+                .from(feedbackIssues)
+                .where(
+                    and(
+                        inArray(feedbackIssues.feedbackId, chunk),
+                        gt(feedbackIssues.issueNumber, 0),
+                    ),
+                ),
+        );
+        const batchResults = (await executeDrizzleBatch(db, chunkQueries)) as FeedbackIssueRow[][];
+        for (const rows of batchResults) {
+            for (const row of rows ?? []) {
+                if (Number(row.issueNumber) <= 0) {
                     continue;
                 }
                 const link = rowToLinkedIssue(row);
@@ -139,21 +131,22 @@ export async function getFeedbackIssueLink(
     env: EnvRecord,
     feedbackId: number,
 ): Promise<FeedbackLinkedIssue | null> {
-    const db = readD1Database(env);
+    const db = resolveAppDatabase(env);
     if (!db || !Number.isSafeInteger(feedbackId) || feedbackId <= 0) {
         return null;
     }
     try {
-        const row = await db
-            .prepare(
-                `SELECT feedback_id, repo, issue_number, issue_url, issue_title, created_at
-                 FROM feedback_issues
-                 WHERE feedback_id = ?
-                   AND issue_number > 0`,
+        const [row] = await db
+            .select()
+            .from(feedbackIssues)
+            .where(
+                and(
+                    eq(feedbackIssues.feedbackId, feedbackId),
+                    gt(feedbackIssues.issueNumber, 0),
+                ),
             )
-            .bind(feedbackId)
-            .first<FeedbackIssueDbRow>();
-        if (!row || Number(row.issue_number) <= 0) {
+            .limit(1);
+        if (!row || Number(row.issueNumber) <= 0) {
             return null;
         }
         return rowToLinkedIssue(row);
@@ -172,44 +165,46 @@ export async function reserveFeedbackIssueCreation(
     feedbackId: number,
     nowSec = Math.floor(Date.now() / 1000),
 ): Promise<FeedbackIssueReservationResult> {
-    const db = readD1Database(env);
+    const db = resolveAppDatabase(env);
     if (!db || !Number.isSafeInteger(feedbackId) || feedbackId <= 0) {
         return { status: "no_db" };
     }
     const expiryCutoff = nowSec - PENDING_ISSUE_RESERVATION_TTL_SECONDS;
     try {
-        await db
-            .prepare(
-                `DELETE FROM feedback_issues
-                 WHERE issue_number = ?
-                   AND created_at < ?`,
-            )
-            .bind(PENDING_ISSUE_NUMBER, expiryCutoff)
-            .run();
+        // Atomically purge expired pending reservations and insert our reservation in 1 D1 batch RTT.
+        const [, insertRes] = await db.batch([
+            db
+                .delete(feedbackIssues)
+                .where(
+                    and(
+                        eq(feedbackIssues.issueNumber, PENDING_ISSUE_NUMBER),
+                        lt(feedbackIssues.createdAt, expiryCutoff),
+                    ),
+                ),
+            db
+                .insert(feedbackIssues)
+                .values({
+                    feedbackId,
+                    repo: "",
+                    issueNumber: PENDING_ISSUE_NUMBER,
+                    issueUrl: "",
+                    issueTitle: PENDING_ISSUE_TITLE,
+                    createdAt: nowSec,
+                })
+                .onConflictDoNothing(),
+        ]);
 
-        const insertRes = await db
-            .prepare(
-                `INSERT OR IGNORE INTO feedback_issues
-                    (feedback_id, repo, issue_number, issue_url, issue_title, created_at)
-                 VALUES (?, '', ?, '', ?, ?)`,
-            )
-            .bind(feedbackId, PENDING_ISSUE_NUMBER, PENDING_ISSUE_TITLE, nowSec)
-            .run();
-
-        if (Number(insertRes.meta?.changes ?? 0) > 0) {
+        if (readAffectedRows(insertRes) > 0) {
             return { status: "reserved" };
         }
 
-        const existing = await db
-            .prepare(
-                `SELECT feedback_id, repo, issue_number, issue_url, issue_title, created_at
-                 FROM feedback_issues
-                 WHERE feedback_id = ?`,
-            )
-            .bind(feedbackId)
-            .first<FeedbackIssueDbRow>();
+        const [existing] = await db
+            .select()
+            .from(feedbackIssues)
+            .where(eq(feedbackIssues.feedbackId, feedbackId))
+            .limit(1);
 
-        if (existing && Number(existing.issue_number) > 0) {
+        if (existing && Number(existing.issueNumber) > 0) {
             return { status: "already_linked", linkedIssue: rowToLinkedIssue(existing) };
         }
         return { status: "in_progress" };
@@ -226,20 +221,20 @@ export async function releaseFeedbackIssueReservation(
     env: EnvRecord,
     feedbackId: number,
 ): Promise<boolean> {
-    const db = readD1Database(env);
+    const db = resolveAppDatabase(env);
     if (!db || !Number.isSafeInteger(feedbackId) || feedbackId <= 0) {
         return false;
     }
     try {
         const res = await db
-            .prepare(
-                `DELETE FROM feedback_issues
-                 WHERE feedback_id = ?
-                   AND issue_number = ?`,
-            )
-            .bind(feedbackId, PENDING_ISSUE_NUMBER)
-            .run();
-        return Number(res.meta?.changes ?? 0) > 0;
+            .delete(feedbackIssues)
+            .where(
+                and(
+                    eq(feedbackIssues.feedbackId, feedbackId),
+                    eq(feedbackIssues.issueNumber, PENDING_ISSUE_NUMBER),
+                ),
+            );
+        return readAffectedRows(res) > 0;
     } catch (err) {
         console.warn("[feedback-issues] failed to release feedback issue reservation", err);
         return false;
@@ -254,34 +249,28 @@ export async function commitFeedbackIssueReservation(
     env: EnvRecord,
     link: FeedbackLinkedIssue,
 ): Promise<boolean> {
-    const db = readD1Database(env);
+    const db = resolveAppDatabase(env);
     if (!db || !Number.isSafeInteger(link.issue_number) || link.issue_number <= 0) {
         return false;
     }
     const createdUnix = Math.floor((Date.parse(link.created_at) || Date.now()) / 1000);
     try {
         const res = await db
-            .prepare(
-                `UPDATE feedback_issues
-                 SET repo = ?,
-                     issue_number = ?,
-                     issue_url = ?,
-                     issue_title = ?,
-                     created_at = ?
-                 WHERE feedback_id = ?
-                   AND issue_number = ?`,
-            )
-            .bind(
-                link.repo,
-                link.issue_number,
-                link.issue_url,
-                link.issue_title,
-                createdUnix,
-                link.feedback_id,
-                PENDING_ISSUE_NUMBER,
-            )
-            .run();
-        if (Number(res.meta?.changes ?? 0) > 0) {
+            .update(feedbackIssues)
+            .set({
+                repo: link.repo,
+                issueNumber: link.issue_number,
+                issueUrl: link.issue_url,
+                issueTitle: link.issue_title,
+                createdAt: createdUnix,
+            })
+            .where(
+                and(
+                    eq(feedbackIssues.feedbackId, link.feedback_id),
+                    eq(feedbackIssues.issueNumber, PENDING_ISSUE_NUMBER),
+                ),
+            );
+        if (readAffectedRows(res) > 0) {
             return true;
         }
         return await saveFeedbackIssueLink(env, link);
@@ -295,35 +284,34 @@ export async function saveFeedbackIssueLink(
     env: EnvRecord,
     link: FeedbackLinkedIssue,
 ): Promise<boolean> {
-    const db = readD1Database(env);
+    const db = resolveAppDatabase(env);
     if (!db || !Number.isSafeInteger(link.issue_number) || link.issue_number <= 0) {
         return false;
     }
     const createdUnix = Math.floor((Date.parse(link.created_at) || Date.now()) / 1000);
     try {
         const res = await db
-            .prepare(
-                `INSERT INTO feedback_issues
-                    (feedback_id, repo, issue_number, issue_url, issue_title, created_at)
-                 VALUES (?, ?, ?, ?, ?, ?)
-                 ON CONFLICT(feedback_id) DO UPDATE SET
-                    repo = excluded.repo,
-                    issue_number = excluded.issue_number,
-                    issue_url = excluded.issue_url,
-                    issue_title = excluded.issue_title,
-                    created_at = excluded.created_at
-                 WHERE feedback_issues.issue_number = 0`,
-            )
-            .bind(
-                link.feedback_id,
-                link.repo,
-                link.issue_number,
-                link.issue_url,
-                link.issue_title,
-                createdUnix,
-            )
-            .run();
-        return Number(res.meta?.changes ?? 0) > 0;
+            .insert(feedbackIssues)
+            .values({
+                feedbackId: link.feedback_id,
+                repo: link.repo,
+                issueNumber: link.issue_number,
+                issueUrl: link.issue_url,
+                issueTitle: link.issue_title,
+                createdAt: createdUnix,
+            })
+            .onConflictDoUpdate({
+                target: feedbackIssues.feedbackId,
+                set: {
+                    repo: sql`excluded.repo`,
+                    issueNumber: sql`excluded.issue_number`,
+                    issueUrl: sql`excluded.issue_url`,
+                    issueTitle: sql`excluded.issue_title`,
+                    createdAt: sql`excluded.created_at`,
+                },
+                setWhere: eq(feedbackIssues.issueNumber, PENDING_ISSUE_NUMBER),
+            });
+        return readAffectedRows(res) > 0;
     } catch (err) {
         console.warn("[feedback-issues] failed to save feedback issue link", err);
         return false;

@@ -6,6 +6,12 @@ import type {
     SecurityIncidentSeverity,
     SecurityOriginKind,
 } from "../../../shared/types/security";
+import type {
+    securityEvents,
+    securityIncidents,
+    securityKnownOrigins,
+    securityMonitorState,
+} from "../../databases/default";
 import type { FetchLike } from "../voicett/transport";
 import type { RequestNetworkInfo } from "../security-request";
 
@@ -60,50 +66,10 @@ export interface ReportEventMeta {
     net?: RequestNetworkInfo;
 }
 
-export interface SecurityEventDbRow {
-    id: number;
-    occurred_at: number;
-    source: string;
-    event_type: string;
-    severity: string;
-    actor_id: string | null;
-    ip_address: string | null;
-    country: string | null;
-    asn: string | null;
-    user_agent: string | null;
-    path: string | null;
-    summary: string;
-    metadata_json: string | null;
-    incident_id: number | null;
-}
-
-export interface SecurityIncidentDbRow {
-    id: number;
-    fingerprint: string;
-    category: string;
-    severity: string;
-    status: string;
-    title: string;
-    description: string;
-    evidence_json: string | null;
-    occurrence_count: number;
-    first_seen_at: number;
-    last_seen_at: number;
-    last_notified_at: number | null;
-    resolved_at: number | null;
-    resolved_by: string | null;
-    resolution_note: string | null;
-}
-
-export interface KnownOriginDbRow {
-    kind: string;
-    value: string;
-    label: string | null;
-    first_seen_at: number;
-    last_seen_at: number;
-    seen_count: number;
-    trusted: number;
-}
+export type SecurityEventDbRow = typeof securityEvents.$inferSelect;
+export type SecurityIncidentDbRow = typeof securityIncidents.$inferSelect;
+export type KnownOriginDbRow = typeof securityKnownOrigins.$inferSelect;
+export type SecurityMonitorStateDbRow = typeof securityMonitorState.$inferSelect;
 
 export interface SecurityMonitorStateRow {
     baseline_initialized: number;

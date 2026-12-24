@@ -10,12 +10,9 @@ import {
     isCacheableUptimeHtmlUrl,
     resetPublicUptimeCacheForTest,
 } from "../server/utils/public-uptime";
-import type {
-    D1DatabaseLike,
-    D1PreparedStatementLike,
-} from "../server/utils/d1";
 import { runUptimeCronCheck } from "../server/utils/uptime-monitor";
 import { type FetchLike, resetVoicettCacheForTest } from "../server/utils/voicett-client";
+import { createSqliteD1, type SqliteTestD1 } from "./helpers/sqlite-d1";
 
 const SCHEMA_SQL = `
 CREATE TABLE uptime_minutes (
@@ -46,45 +43,9 @@ CREATE TABLE uptime_monitor_state (
 );
 `;
 
-type SqlParam = string | number | bigint | boolean | Uint8Array | null;
-
-function createSqliteD1(sqlite: Database): D1DatabaseLike {
-    const makeStmt = (query: string, bound: SqlParam[]): D1PreparedStatementLike => ({
-        bind(...values: unknown[]) {
-            return makeStmt(
-                query,
-                values.map((v) =>
-                    v === null ||
-                    typeof v === "string" ||
-                    typeof v === "number" ||
-                    typeof v === "bigint" ||
-                    typeof v === "boolean" ||
-                    v instanceof Uint8Array
-                        ? v
-                        : null,
-                ),
-            );
-        },
-        async first<T = Record<string, unknown>>() {
-            const row = sqlite.query(query).get(...bound) as T | null | undefined;
-            return row ?? null;
-        },
-        async all<T = Record<string, unknown>>() {
-            const results = sqlite.query(query).all(...bound) as T[];
-            return { results };
-        },
-        async run() {
-            const res = sqlite.query(query).run(...bound);
-            return { success: true, meta: { changes: Number(res.changes ?? 0) } };
-        },
-    });
-
-    return { prepare: (query: string) => makeStmt(query, []) };
-}
-
 describe("Public uptime backed by D1 monitor", () => {
     let sqlite: Database;
-    let db: D1DatabaseLike;
+    let db: SqliteTestD1;
     let env: EnvRecord;
     const noSleep = async () => {};
 
@@ -413,20 +374,14 @@ describe("Public uptime backed by D1 monitor", () => {
             },
         } as unknown as Cache;
 
-        let d1PrepareCount = 0;
-        const countedDb: D1DatabaseLike = {
-            prepare(query: string) {
-                d1PrepareCount++;
-                return db.prepare(query);
-            },
-        };
+        db.batchCalls = 0;
         const bgTasks: Promise<unknown>[] = [];
         const swrNowMs = baseMs + 70_000;
 
         // 5 truly concurrent requests inside SWR window should trigger only ONE background D1 recompute
         const responses = await Promise.all(
             Array.from({ length: 5 }, (_, i) =>
-                fetchPublicUptime({ ...env, DB: countedDb }, "72h", {
+                fetchPublicUptime(env, "72h", {
                     nowMs: swrNowMs + i * 50,
                     edgeCache: fakeEdgeCache,
                     waitUntil: (p) => {
@@ -440,8 +395,8 @@ describe("Public uptime backed by D1 monitor", () => {
         }
         await Promise.all(bgTasks);
 
-        // One computeFreshPublicUptime issues 3 D1 statements (earliest, hourly, monitor_state) + 1 edge put
-        expect(d1PrepareCount).toBe(3);
+        // One computeFreshPublicUptime issues 1 D1 batch (earliest + hourly) + 1 edge put
+        expect(db.batchCalls).toBe(1);
         expect(edgePutCount).toBe(1);
     });
 });

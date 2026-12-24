@@ -13,12 +13,7 @@ import {
     reserveFeedbackIssueCreation,
     saveFeedbackIssueLink,
 } from "../server/utils/feedback-issues";
-import type {
-    D1AllResult,
-    D1DatabaseLike,
-    D1PreparedStatementLike,
-    D1RunResult,
-} from "../server/utils/d1";
+import { createSqliteD1, type SqliteTestD1 } from "./helpers/sqlite-d1";
 
 const FEEDBACK_MIGRATION_SQL = readFileSync(
     resolve(
@@ -28,45 +23,12 @@ const FEEDBACK_MIGRATION_SQL = readFileSync(
     "utf8",
 );
 
-type SqlParam = string | number | bigint | boolean | Uint8Array | null;
-
-function toSqlParams(values: unknown[]): SqlParam[] {
-    return values.map((v) =>
-        v === null ||
-        typeof v === "string" ||
-        typeof v === "number" ||
-        typeof v === "bigint" ||
-        typeof v === "boolean" ||
-        v instanceof Uint8Array
-            ? v
-            : null,
-    );
-}
-
-function createSqliteFeedbackD1(): { sqlite: Database; db: D1DatabaseLike } {
+function createSqliteFeedbackD1(): { sqlite: Database; db: SqliteTestD1 } {
     const sqlite = new Database(":memory:");
     sqlite.exec(FEEDBACK_MIGRATION_SQL);
-
-    const makeStmt = (query: string, bound: SqlParam[]): D1PreparedStatementLike => ({
-        bind(...values: unknown[]) {
-            return makeStmt(query, toSqlParams(values));
-        },
-        async first<T = Record<string, unknown>>(): Promise<T | null> {
-            const row = sqlite.query(query).get(...bound) as T | null | undefined;
-            return row ?? null;
-        },
-        async all<T = Record<string, unknown>>(): Promise<D1AllResult<T>> {
-            return { results: sqlite.query(query).all(...bound) as T[] };
-        },
-        async run(): Promise<D1RunResult> {
-            const res = sqlite.query(query).run(...bound);
-            return { success: true, meta: { changes: Number(res.changes ?? 0) } };
-        },
-    });
-
     return {
         sqlite,
-        db: { prepare: (query: string) => makeStmt(query, []) },
+        db: createSqliteD1(sqlite),
     };
 }
 
@@ -104,6 +66,12 @@ describe("Feedback-to-GitHub-Issue D1 links", () => {
         expect(batch.size).toBe(1);
         expect(batch.get(42)?.issue_number).toBe(101);
         expect(batch.has(43)).toBe(false);
+
+        // chunkParameters splits >100 IDs safely within D1's 100-parameter bound.
+        const largeIds = Array.from({ length: 150 }, (_, idx) => idx + 1);
+        const largeBatch = await listFeedbackIssueLinks(env, largeIds);
+        expect(largeBatch.size).toBe(1);
+        expect(largeBatch.get(42)?.issue_number).toBe(101);
     });
 
     test("atomically reserves, hides pending placeholder from readers, blocks concurrent creation, and commits via UPDATE", async () => {
@@ -111,9 +79,11 @@ describe("Feedback-to-GitHub-Issue D1 links", () => {
         const env: EnvRecord = { DB: db };
         const nowSec = 1_766_534_400;
 
-        // First caller acquires reservation
+        // First caller acquires reservation in a single atomic D1 batch RTT
+        db.batchCalls = 0;
         const r1 = await reserveFeedbackIssueCreation(env, 77, nowSec);
         expect(r1).toEqual({ status: "reserved" });
+        expect(db.batchCalls).toBe(1);
 
         // Concurrent caller sees creation in progress
         const r2 = await reserveFeedbackIssueCreation(env, 77, nowSec + 5);

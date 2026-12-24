@@ -1,4 +1,6 @@
-import type { D1DatabaseLike } from "../d1";
+import { and, eq, gte, sql } from "drizzle-orm";
+import { uptimeMinutes } from "../../databases/default";
+import type { VoicettDatabase } from "../d1";
 import type { EnvRecord } from "../env";
 import type { FetchLike } from "../voicett/transport";
 import {
@@ -11,16 +13,12 @@ import { RESTART_LOOP_THRESHOLD, RESTART_LOOP_WINDOW_SEC, type TriggerFn } from 
 const CONSECUTIVE_DOWN_THRESHOLD = 2;
 const CONSECUTIVE_DISCONNECTED_THRESHOLD = 3;
 
-export async function countRecentRestarts(db: D1DatabaseLike, sinceUnix: number): Promise<number> {
+export async function countRecentRestarts(db: VoicettDatabase, sinceUnix: number): Promise<number> {
     try {
-        const row = await db
-            .prepare(
-                `SELECT COUNT(*) AS cnt
-                 FROM uptime_minutes
-                 WHERE minute_unix >= ? AND reason = 'restart'`,
-            )
-            .bind(sinceUnix)
-            .first<{ cnt: number }>();
+        const [row] = await db
+            .select({ cnt: sql<number>`COUNT(*)`.as("cnt") })
+            .from(uptimeMinutes)
+            .where(and(gte(uptimeMinutes.minuteUnix, sinceUnix), eq(uptimeMinutes.reason, "restart")));
         return Number(row?.cnt ?? 0);
     } catch {
         return 0;
@@ -28,7 +26,7 @@ export async function countRecentRestarts(db: D1DatabaseLike, sinceUnix: number)
 }
 
 export async function checkUptimeAnomalies(params: {
-    db: D1DatabaseLike;
+    db: VoicettDatabase;
     env: EnvRecord;
     state: SecurityMonitorStateRow;
     uptimeResult: RunUptimeCronResult;

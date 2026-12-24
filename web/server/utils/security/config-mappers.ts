@@ -12,7 +12,8 @@ import type {
     SecurityMonitorHealth,
     SecurityOriginKind,
 } from "../../../shared/types/security";
-import type { D1DatabaseLike, D1PreparedStatementLike } from "../d1";
+import { securityEvents } from "../../databases/default";
+import type { VoicettDatabase } from "../d1";
 import { type EnvRecord, isRecord, readEnvCsv, readEnvString } from "../env";
 import { readAlertMinSeverity, readSecurityWebhookUrl } from "../security-notifier";
 import { sanitizeBoundedText } from "../security-request";
@@ -22,6 +23,7 @@ import type {
     SecurityEventDbRow,
     SecurityEventInput,
     SecurityIncidentDbRow,
+    SecurityMonitorStateDbRow,
     SecurityMonitorStateRow,
 } from "./types";
 
@@ -153,24 +155,24 @@ export function emptyMonitorState(): SecurityMonitorStateRow {
 }
 
 export function normalizeMonitorStateRow(
-    row: SecurityMonitorStateRow | null | undefined,
+    row: SecurityMonitorStateDbRow | null | undefined,
     fallback: SecurityMonitorStateRow,
 ): SecurityMonitorStateRow {
     if (!row) {
         return fallback;
     }
     return {
-        baseline_initialized: Number(row.baseline_initialized ?? 0),
-        last_session_created_at_ms: Number(row.last_session_created_at_ms ?? 0),
-        last_oauth_client_created_at_ms: Number(row.last_oauth_client_created_at_ms ?? 0),
-        last_go_poll_at: Number(row.last_go_poll_at ?? 0),
-        last_go_boot_id: row.last_go_boot_id ?? null,
-        last_go_counters_json: row.last_go_counters_json ?? null,
-        last_infra_check_at: Number(row.last_infra_check_at ?? 0),
-        last_sc_check_at: Number(row.last_sc_check_at ?? 0),
-        last_feedback_scan_id: Number(row.last_feedback_scan_id ?? 0),
-        consecutive_down_minutes: Number(row.consecutive_down_minutes ?? 0),
-        consecutive_disconnected_minutes: Number(row.consecutive_disconnected_minutes ?? 0),
+        baseline_initialized: Number(row.baselineInitialized ?? 0),
+        last_session_created_at_ms: Number(row.lastSessionCreatedAtMs ?? 0),
+        last_oauth_client_created_at_ms: Number(row.lastOauthClientCreatedAtMs ?? 0),
+        last_go_poll_at: Number(row.lastGoPollAt ?? 0),
+        last_go_boot_id: row.lastGoBootId ?? null,
+        last_go_counters_json: row.lastGoCountersJson ?? null,
+        last_infra_check_at: Number(row.lastInfraCheckAt ?? 0),
+        last_sc_check_at: Number(row.lastScCheckAt ?? 0),
+        last_feedback_scan_id: Number(row.lastFeedbackScanId ?? 0),
+        consecutive_down_minutes: Number(row.consecutiveDownMinutes ?? 0),
+        consecutive_disconnected_minutes: Number(row.consecutiveDisconnectedMinutes ?? 0),
     };
 }
 
@@ -217,33 +219,33 @@ export function mapIncidentRow(row: SecurityIncidentDbRow): SecurityIncidentItem
         status: normalizeStatus(row.status),
         title: row.title,
         description: row.description,
-        evidence: parseJsonRecord(row.evidence_json),
-        occurrence_count: Number(row.occurrence_count ?? 1),
-        first_seen_at: toIso(Number(row.first_seen_at)),
-        last_seen_at: toIso(Number(row.last_seen_at)),
-        ...(row.last_notified_at ? { last_notified_at: toIso(Number(row.last_notified_at)) } : {}),
-        ...(row.resolved_at ? { resolved_at: toIso(Number(row.resolved_at)) } : {}),
-        ...(row.resolved_by ? { resolved_by: row.resolved_by } : {}),
-        ...(row.resolution_note ? { resolution_note: row.resolution_note } : {}),
+        evidence: parseJsonRecord(row.evidenceJson),
+        occurrence_count: Number(row.occurrenceCount ?? 1),
+        first_seen_at: toIso(Number(row.firstSeenAt)),
+        last_seen_at: toIso(Number(row.lastSeenAt)),
+        ...(row.lastNotifiedAt ? { last_notified_at: toIso(Number(row.lastNotifiedAt)) } : {}),
+        ...(row.resolvedAt ? { resolved_at: toIso(Number(row.resolvedAt)) } : {}),
+        ...(row.resolvedBy ? { resolved_by: row.resolvedBy } : {}),
+        ...(row.resolutionNote ? { resolution_note: row.resolutionNote } : {}),
     };
 }
 
 export function mapEventRow(row: SecurityEventDbRow): SecurityEventItem {
     return {
         id: Number(row.id),
-        occurred_at: toIso(Number(row.occurred_at)),
+        occurred_at: toIso(Number(row.occurredAt)),
         source: row.source as SecurityEventSource,
-        event_type: row.event_type,
+        event_type: row.eventType,
         severity: normalizeSeverity(row.severity),
-        ...(row.actor_id ? { actor_id: row.actor_id } : {}),
-        ...(row.ip_address ? { ip_address: row.ip_address } : {}),
+        ...(row.actorId ? { actor_id: row.actorId } : {}),
+        ...(row.ipAddress ? { ip_address: row.ipAddress } : {}),
         ...(row.country ? { country: row.country } : {}),
         ...(row.asn ? { asn: row.asn } : {}),
-        ...(row.user_agent ? { user_agent: row.user_agent } : {}),
+        ...(row.userAgent ? { user_agent: row.userAgent } : {}),
         ...(row.path ? { path: row.path } : {}),
         summary: row.summary,
-        metadata: parseJsonRecord(row.metadata_json),
-        ...(row.incident_id ? { incident_id: Number(row.incident_id) } : {}),
+        metadata: parseJsonRecord(row.metadataJson),
+        ...(row.incidentId ? { incident_id: Number(row.incidentId) } : {}),
     };
 }
 
@@ -252,9 +254,9 @@ export function mapOriginRow(row: KnownOriginDbRow): SecurityKnownOriginItem {
         kind: row.kind as SecurityOriginKind,
         value: row.value,
         ...(row.label ? { label: row.label } : {}),
-        first_seen_at: toIso(Number(row.first_seen_at)),
-        last_seen_at: toIso(Number(row.last_seen_at)),
-        seen_count: Number(row.seen_count ?? 1),
+        first_seen_at: toIso(Number(row.firstSeenAt)),
+        last_seen_at: toIso(Number(row.lastSeenAt)),
+        seen_count: Number(row.seenCount ?? 1),
         trusted: Number(row.trusted ?? 0) === 1,
     };
 }
@@ -277,32 +279,21 @@ export function buildMonitorHealth(
     };
 }
 
-export function buildInsertEventStmt(
-    db: D1DatabaseLike,
-    input: SecurityEventInput,
-): D1PreparedStatementLike {
+export function buildInsertEventQuery(db: VoicettDatabase, input: SecurityEventInput) {
     const occurredAt = input.occurredAtSec ?? Math.floor(Date.now() / 1000);
-    return db
-        .prepare(
-            `INSERT INTO security_events (
-                occurred_at, source, event_type, severity,
-                actor_id, ip_address, country, asn, user_agent, path,
-                summary, metadata_json, incident_id
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-        )
-        .bind(
-            occurredAt,
-            input.source,
-            clampString(input.eventType, 64) ?? "unknown",
-            input.severity,
-            clampString(input.actorId, 96),
-            clampString(input.ipAddress, 64),
-            clampString(input.country, 8),
-            clampString(input.asn, 80),
-            clampString(input.userAgent, 200),
-            clampString(input.path, 160),
-            clampString(input.summary, 300) ?? "Security event",
-            serializeBoundedJson(input.metadata),
-            input.incidentId ?? null,
-        );
+    return db.insert(securityEvents).values({
+        occurredAt,
+        source: input.source,
+        eventType: clampString(input.eventType, 64) ?? "unknown",
+        severity: input.severity,
+        actorId: clampString(input.actorId, 96),
+        ipAddress: clampString(input.ipAddress, 64),
+        country: clampString(input.country, 8),
+        asn: clampString(input.asn, 80),
+        userAgent: clampString(input.userAgent, 200),
+        path: clampString(input.path, 160),
+        summary: clampString(input.summary, 300) ?? "Security event",
+        metadataJson: serializeBoundedJson(input.metadata),
+        incidentId: input.incidentId ?? null,
+    });
 }

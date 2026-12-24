@@ -1,4 +1,10 @@
-import { type D1DatabaseLike, readD1Database } from "./d1";
+import { eq, like, lte, or, sql } from "drizzle-orm";
+import { sourceControlCache } from "../databases/default";
+import {
+    readAffectedRowsOrNull,
+    resolveAppDatabase,
+    type VoicettDatabase,
+} from "./d1";
 import {
     edgeCacheRequest as buildScopedEdgeCacheRequest,
     getEdgeCache,
@@ -25,16 +31,6 @@ interface EdgeEnvelope<T> {
     value: T;
     fetchedAtMs: number;
     expiresAtMs: number;
-}
-
-interface D1CacheRow {
-    payload_json: string;
-    fetched_at: number;
-    expires_at: number;
-}
-
-interface D1LeaseRow {
-    expires_at: number;
 }
 
 export interface SwrCacheHit<T> {
@@ -133,27 +129,28 @@ function isUsable(
 }
 
 async function readD1Entry<T>(
-    db: D1DatabaseLike,
+    db: VoicettDatabase,
     fullKey: string,
 ): Promise<{ value: T; payloadJson: string; fetchedAtMs: number; expiresAtMs: number } | null> {
     try {
-        const row = await db
-            .prepare(
-                `SELECT payload_json, fetched_at, expires_at
-                 FROM source_control_cache
-                 WHERE cache_key = ?`,
-            )
-            .bind(fullKey)
-            .first<D1CacheRow>();
-        if (!row || typeof row.payload_json !== "string") {
+        const [row] = await db
+            .select({
+                payloadJson: sourceControlCache.payloadJson,
+                fetchedAt: sourceControlCache.fetchedAt,
+                expiresAt: sourceControlCache.expiresAt,
+            })
+            .from(sourceControlCache)
+            .where(eq(sourceControlCache.cacheKey, fullKey))
+            .limit(1);
+        if (!row || typeof row.payloadJson !== "string") {
             return null;
         }
-        const parsed = JSON.parse(row.payload_json) as T;
+        const parsed = JSON.parse(row.payloadJson) as T;
         return {
             value: parsed,
-            payloadJson: row.payload_json,
-            fetchedAtMs: Number(row.fetched_at) * 1000,
-            expiresAtMs: Number(row.expires_at) * 1000,
+            payloadJson: row.payloadJson,
+            fetchedAtMs: Number(row.fetchedAt) * 1000,
+            expiresAtMs: Number(row.expiresAt) * 1000,
         };
     } catch {
         // Gracefully degrade if D1 migration hasn't run yet or table is unavailable.
@@ -162,7 +159,7 @@ async function readD1Entry<T>(
 }
 
 async function writeD1Entry(
-    db: D1DatabaseLike,
+    db: VoicettDatabase,
     fullKey: string,
     payloadJson: string,
     fetchedAtMs: number,
@@ -170,28 +167,28 @@ async function writeD1Entry(
 ): Promise<void> {
     try {
         await db
-            .prepare(
-                `INSERT INTO source_control_cache (cache_key, payload_json, fetched_at, expires_at)
-                 VALUES (?, ?, ?, ?)
-                 ON CONFLICT(cache_key) DO UPDATE SET
-                   payload_json = excluded.payload_json,
-                   fetched_at = excluded.fetched_at,
-                   expires_at = excluded.expires_at`,
-            )
-            .bind(
-                fullKey,
+            .insert(sourceControlCache)
+            .values({
+                cacheKey: fullKey,
                 payloadJson,
-                Math.floor(fetchedAtMs / 1000),
-                Math.floor(expiresAtMs / 1000),
-            )
-            .run();
+                fetchedAt: Math.floor(fetchedAtMs / 1000),
+                expiresAt: Math.floor(expiresAtMs / 1000),
+            })
+            .onConflictDoUpdate({
+                target: sourceControlCache.cacheKey,
+                set: {
+                    payloadJson: sql`excluded.payload_json`,
+                    fetchedAt: sql`excluded.fetched_at`,
+                    expiresAt: sql`excluded.expires_at`,
+                },
+            });
     } catch {
         // Non-fatal: Memory and Edge cache continue functioning without D1 persistence.
     }
 }
 
 async function tryAcquireD1RevalidationLease(
-    db: D1DatabaseLike,
+    db: VoicettDatabase,
     fullKey: string,
     nowMs: number,
     leaseMs: number,
@@ -200,29 +197,24 @@ async function tryAcquireD1RevalidationLease(
     const nowSec = Math.floor(nowMs / 1000);
     const leaseUntilSec = Math.ceil((nowMs + leaseMs) / 1000);
     try {
-        const existing = await db
-            .prepare(
-                `SELECT expires_at
-                 FROM source_control_cache
-                 WHERE cache_key = ?`,
-            )
-            .bind(leaseKey)
-            .first<D1LeaseRow>();
-        if (existing && Number(existing.expires_at) > nowSec) {
-            return false;
-        }
         const res = await db
-            .prepare(
-                `INSERT INTO source_control_cache (cache_key, payload_json, fetched_at, expires_at)
-                 VALUES (?, '1', ?, ?)
-                 ON CONFLICT(cache_key) DO UPDATE SET
-                   fetched_at = excluded.fetched_at,
-                   expires_at = excluded.expires_at
-                 WHERE source_control_cache.expires_at <= ?`,
-            )
-            .bind(leaseKey, nowSec, leaseUntilSec, nowSec)
-            .run();
-        if (typeof res?.meta?.changes === "number" && res.meta.changes === 0) {
+            .insert(sourceControlCache)
+            .values({
+                cacheKey: leaseKey,
+                payloadJson: "1",
+                fetchedAt: nowSec,
+                expiresAt: leaseUntilSec,
+            })
+            .onConflictDoUpdate({
+                target: sourceControlCache.cacheKey,
+                set: {
+                    fetchedAt: sql`excluded.fetched_at`,
+                    expiresAt: sql`excluded.expires_at`,
+                },
+                setWhere: lte(sourceControlCache.expiresAt, nowSec),
+            });
+        const affected = readAffectedRowsOrNull(res);
+        if (affected !== null && affected === 0) {
             return false;
         }
         return true;
@@ -245,7 +237,7 @@ export function scheduleSwrRevalidation(options: ScheduleSwrRevalidationOptions)
     }
     setBoundedLease(fullKey, options.nowMs + leaseMs, options.nowMs);
 
-    const db = options.env ? readD1Database(options.env) : null;
+    const db = options.env ? resolveAppDatabase(options.env) : null;
     const work = (async () => {
         if (db) {
             const acquired = await tryAcquireD1RevalidationLease(
@@ -322,7 +314,7 @@ export async function readSwrCache<T>(options: ReadSwrCacheOptions): Promise<Swr
         }
     }
 
-    const db = options.env ? readD1Database(options.env) : null;
+    const db = options.env ? resolveAppDatabase(options.env) : null;
     if (db) {
         const d1Entry = await readD1Entry<T>(db, fullKey);
         if (d1Entry) {
@@ -377,7 +369,7 @@ export function writeSwrCache<T>(options: WriteSwrCacheOptions<T>): void {
     revalidationLeaseCache.delete(fullKey);
 
     const edgeCache = options.useEdgeCache !== false ? getEdgeCache() : null;
-    const db = options.env ? readD1Database(options.env) : null;
+    const db = options.env ? resolveAppDatabase(options.env) : null;
     if (!edgeCache && !db) {
         return;
     }
@@ -440,16 +432,17 @@ export async function invalidateSwrCache(options: InvalidateSwrCacheOptions): Pr
         }
     }
 
-    const db = options.env ? readD1Database(options.env) : null;
+    const db = options.env ? resolveAppDatabase(options.env) : null;
     if (db) {
         tasks.push(
             db
-                .prepare(
-                    `DELETE FROM source_control_cache
-                     WHERE cache_key LIKE ? OR cache_key LIKE ?`,
+                .delete(sourceControlCache)
+                .where(
+                    or(
+                        like(sourceControlCache.cacheKey, `${prefix}%`),
+                        like(sourceControlCache.cacheKey, `${D1_LEASE_PREFIX}${prefix}%`),
+                    ),
                 )
-                .bind(`${prefix}%`, `${D1_LEASE_PREFIX}${prefix}%`)
-                .run()
                 .catch(() => undefined),
         );
     }

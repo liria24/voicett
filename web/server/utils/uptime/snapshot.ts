@@ -1,3 +1,4 @@
+import { asc, gte } from "drizzle-orm";
 import type {
     AdminUptimeBucket,
     AdminUptimeResponse,
@@ -5,21 +6,18 @@ import type {
     UptimeStatus,
     UptimeWindow,
 } from "../../../shared/types/voicett";
-import type { D1DatabaseLike } from "../d1";
+import { uptimeHourly } from "../../databases/default";
+import { toAppDatabase, type VoicettDatabaseInput } from "../d1";
 import type { MinuteCheckStatus } from "./probe";
 
-interface UptimeHourlyDbRow {
-    hour_unix: number;
-    total_minutes: number;
-    operational_minutes: number;
-    degraded_minutes: number;
-    down_minutes: number;
-    restart_count: number;
-    first_minute_unix: number;
-}
-
-interface EarliestDbRow {
-    earliest: number | null;
+interface NormalizedHourlyRow {
+    hourUnix: number;
+    totalMinutes: number;
+    operationalMinutes: number;
+    degradedMinutes: number;
+    downMinutes: number;
+    restartCount: number;
+    firstMinuteUnix: number;
 }
 
 const ADMIN_UPTIME_CACHE_TTL_MS = 30_000;
@@ -81,10 +79,11 @@ function formatUtcIso(unixSeconds: number): string {
  * values never flicker depending on which second of the minute a user refreshes.
  */
 export async function queryD1UptimeSnapshot(
-    db: D1DatabaseLike,
+    db: VoicettDatabaseInput,
     window: UptimeWindow,
     nowMs = Date.now(),
 ): Promise<AdminUptimeResponse> {
+    const appDb = toAppDatabase(db);
     const nowSec = Math.floor(nowMs / 1000);
     const nowDate = new Date(nowSec * 1000);
 
@@ -109,51 +108,37 @@ export async function queryD1UptimeSnapshot(
         sinceUnix = curHourStart - (numBuckets - 1) * 3600;
     }
 
-    const earliestStmt = db.prepare(
-        `SELECT first_minute_unix AS earliest FROM uptime_hourly ORDER BY hour_unix ASC LIMIT 1`,
-    );
-    const hourlyStmt = db
-        .prepare(
-            `SELECT
-                hour_unix,
-                total_minutes,
-                operational_minutes,
-                degraded_minutes,
-                down_minutes,
-                restart_count,
-                first_minute_unix
-             FROM uptime_hourly
-             WHERE hour_unix >= ?
-             ORDER BY hour_unix ASC`,
-        )
-        .bind(sinceUnix);
+    const [earliestRows, hourlyRows] = await appDb.batch([
+        appDb
+            .select({ earliest: uptimeHourly.firstMinuteUnix })
+            .from(uptimeHourly)
+            .orderBy(asc(uptimeHourly.hourUnix))
+            .limit(1),
+        appDb
+            .select({
+                hourUnix: uptimeHourly.hourUnix,
+                totalMinutes: uptimeHourly.totalMinutes,
+                operationalMinutes: uptimeHourly.operationalMinutes,
+                degradedMinutes: uptimeHourly.degradedMinutes,
+                downMinutes: uptimeHourly.downMinutes,
+                restartCount: uptimeHourly.restartCount,
+                firstMinuteUnix: uptimeHourly.firstMinuteUnix,
+            })
+            .from(uptimeHourly)
+            .where(gte(uptimeHourly.hourUnix, sinceUnix))
+            .orderBy(asc(uptimeHourly.hourUnix)),
+    ]);
 
-    let earliestRow: EarliestDbRow | null;
-    let hourlyRows: UptimeHourlyDbRow[];
-
-    if (typeof db.batch === "function") {
-        const [earliestRes, hourlyRes] = await db.batch([earliestStmt, hourlyStmt]);
-        earliestRow = (earliestRes?.results?.[0] as EarliestDbRow | undefined) ?? null;
-        hourlyRows = (hourlyRes?.results as UptimeHourlyDbRow[] | undefined) ?? [];
-    } else {
-        const [eRow, hRes] = await Promise.all([
-            earliestStmt.first<EarliestDbRow>(),
-            hourlyStmt.all<UptimeHourlyDbRow>(),
-        ]);
-        earliestRow = eRow;
-        hourlyRows = hRes.results ?? [];
-    }
-
-    const hourMap = new Map<number, UptimeHourlyDbRow>();
+    const hourMap = new Map<number, NormalizedHourlyRow>();
     for (const row of hourlyRows) {
-        hourMap.set(Number(row.hour_unix), {
-            hour_unix: Number(row.hour_unix),
-            total_minutes: Number(row.total_minutes),
-            operational_minutes: Number(row.operational_minutes),
-            degraded_minutes: Number(row.degraded_minutes),
-            down_minutes: Number(row.down_minutes),
-            restart_count: Number(row.restart_count ?? 0),
-            first_minute_unix: Number(row.first_minute_unix),
+        hourMap.set(Number(row.hourUnix), {
+            hourUnix: Number(row.hourUnix),
+            totalMinutes: Number(row.totalMinutes),
+            operationalMinutes: Number(row.operationalMinutes),
+            degradedMinutes: Number(row.degradedMinutes),
+            downMinutes: Number(row.downMinutes),
+            restartCount: Number(row.restartCount ?? 0),
+            firstMinuteUnix: Number(row.firstMinuteUnix),
         });
     }
 
@@ -174,14 +159,14 @@ export async function queryD1UptimeSnapshot(
 
         for (let h = bStart; h < bEnd; h += 3600) {
             const row = hourMap.get(h);
-            if (!row || row.total_minutes <= 0) {
+            if (!row || row.totalMinutes <= 0) {
                 continue;
             }
-            expMins += row.total_minutes;
-            onMins += row.operational_minutes;
-            degMins += row.degraded_minutes;
-            downMins += row.down_minutes;
-            restarts += row.restart_count;
+            expMins += row.totalMinutes;
+            onMins += row.operationalMinutes;
+            degMins += row.degradedMinutes;
+            downMins += row.downMinutes;
+            restarts += row.restartCount;
         }
 
         const classified = classifyD1Bucket(expMins, onMins, degMins, downMins, isDaily);
@@ -217,7 +202,7 @@ export async function queryD1UptimeSnapshot(
         }
     }
 
-    const earliest = Number(earliestRow?.earliest ?? 0);
+    const earliest = Number(earliestRows[0]?.earliest ?? 0);
     const trackedSince =
         Number.isFinite(earliest) && earliest > 0 ? formatUtcIso(earliest) : undefined;
 
@@ -247,7 +232,7 @@ export function monitorStatusToPublicStatus(status: MinuteCheckStatus): PublicSe
  * polling avoids repeated 90d D1 range scans while still honoring explicit `?refresh=1`.
  */
 export async function queryCachedAdminUptimeSnapshot(
-    db: D1DatabaseLike,
+    db: VoicettDatabaseInput,
     window: UptimeWindow,
     options?: { refresh?: boolean; nowMs?: number },
 ): Promise<AdminUptimeResponse> {

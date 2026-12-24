@@ -1,4 +1,4 @@
-import { describe, expect, test } from "bun:test";
+import { afterEach, describe, expect, setSystemTime, test } from "bun:test";
 import type { EnvRecord } from "../server/utils/env";
 import {
     INVITE_STATE_COOKIE_NAME,
@@ -14,24 +14,44 @@ import type { FetchLike } from "../server/utils/voicett-client";
 
 describe("Discord invite OAuth & domain-agnostic origin", () => {
     const env: EnvRecord = {
-        BETTER_AUTH_SECRET: "test-secret-0123456789abcdef",
+        VITEHUB_SECRET: "test-vitehub-secret-0123456789abcdef0123456789",
         AUTH_DISCORD_CLIENT_ID: "123456789012345678",
         AUTH_DISCORD_CLIENT_SECRET: "discord-client-secret",
     };
 
-    test("creates and verifies signed invite state, rejects tampering and expiry", async () => {
-        const now = 1_766_460_000;
-        const state = await createSignedInviteState(env, now);
+    afterEach(() => {
+        setSystemTime();
+    });
 
-        expect(await verifySignedInviteState(env, state, state, now + 60)).toBe(true);
+    test("seals and unseals invite state with VITEHUB_SECRET, rejects tampering/expiry, and supports key rotation", async () => {
+        const baseMs = Date.UTC(2026, 11, 24, 0, 0, 0);
+        setSystemTime(new Date(baseMs));
+        const state = await createSignedInviteState(env);
+
+        setSystemTime(new Date(baseMs + 60_000));
+        expect(await verifySignedInviteState(env, state, state)).toBe(true);
         // Mismatched cookie
-        expect(await verifySignedInviteState(env, state, `${state}x`, now + 60)).toBe(false);
-        // Tampered payload
-        const parts = state.split(".");
-        const tampered = `${parts[0]}.${Number(parts[1]) + 100}.${parts[2]}`;
-        expect(await verifySignedInviteState(env, tampered, tampered, now + 60)).toBe(false);
+        expect(await verifySignedInviteState(env, state, `${state}x`)).toBe(false);
+        // Tampered sealed ciphertext
+        const lastChar = state.at(-1) === "A" ? "B" : "A";
+        const tampered = `${state.slice(0, -1)}${lastChar}`;
+        expect(await verifySignedInviteState(env, tampered, tampered)).toBe(false);
+        // Key rotation via VITEHUB_SECRET_PREVIOUS keeps in-flight invites valid
+        const rotatedEnv: EnvRecord = {
+            ...env,
+            VITEHUB_SECRET: "rotated-vitehub-secret-9876543210fedcba987654",
+            VITEHUB_SECRET_PREVIOUS: env.VITEHUB_SECRET,
+        };
+        expect(await verifySignedInviteState(rotatedEnv, state, state)).toBe(true);
+        // Wrong secret without VITEHUB_SECRET_PREVIOUS fails closed
+        const wrongSecretEnv: EnvRecord = {
+            ...env,
+            VITEHUB_SECRET: "unrelated-vitehub-secret-aaaaaaaaaaaaaaaaaaaa",
+        };
+        expect(await verifySignedInviteState(wrongSecretEnv, state, state)).toBe(false);
         // Expired (> 600s)
-        expect(await verifySignedInviteState(env, state, state, now + 700)).toBe(false);
+        setSystemTime(new Date(baseMs + 700_000));
+        expect(await verifySignedInviteState(env, state, state)).toBe(false);
     });
 
     test("resolves redirect_uri dynamically for domain migration without hardcoded host", () => {

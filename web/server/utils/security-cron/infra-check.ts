@@ -1,4 +1,6 @@
-import type { D1DatabaseLike } from "../d1";
+import { and, eq, inArray } from "drizzle-orm";
+import { securityIncidents } from "../../databases/default";
+import type { VoicettDatabase } from "../d1";
 import type { EnvRecord } from "../env";
 import type { FetchLike } from "../voicett/transport";
 import { fetchRailwayCostSnapshot } from "../railway-client";
@@ -10,24 +12,25 @@ import {
 import { RESTART_LOOP_WINDOW_SEC, type TriggerFn } from "./types";
 import { countRecentRestarts } from "./uptime-check";
 
-async function listOpenInfraFingerprints(db: D1DatabaseLike): Promise<Set<string>> {
+async function listOpenInfraFingerprints(db: VoicettDatabase): Promise<Set<string>> {
     try {
-        const res = await db
-            .prepare(
-                `SELECT fingerprint
-                 FROM security_incidents
-                 WHERE category = 'infra_anomaly'
-                   AND status IN ('open', 'acknowledged')`,
-            )
-            .all<{ fingerprint: string }>();
-        return new Set((res.results ?? []).map((r) => r.fingerprint));
+        const rows = await db
+            .select({ fingerprint: securityIncidents.fingerprint })
+            .from(securityIncidents)
+            .where(
+                and(
+                    eq(securityIncidents.category, "infra_anomaly"),
+                    inArray(securityIncidents.status, ["open", "acknowledged"]),
+                ),
+            );
+        return new Set(rows.map((r) => r.fingerprint));
     } catch {
         return new Set();
     }
 }
 
 export async function checkRailwayAnomalies(params: {
-    db: D1DatabaseLike;
+    db: VoicettDatabase;
     env: EnvRecord;
     nowSec: number;
     fetchImpl?: FetchLike;

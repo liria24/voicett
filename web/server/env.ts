@@ -1,0 +1,159 @@
+import { defineEnv, env } from "vite-hub/env";
+
+/**
+ * Typed, single-source-of-truth declaration for all string server environment variables.
+ * Uses `prefix: false` so existing Cloudflare Worker secrets and variables keep their exact
+ * names without a `VITEHUB_` prefix, and keeps all optional integrations `optional: true`
+ * so misconfigured or absent third-party tabs degrade gracefully instead of failing startup.
+ */
+export const appEnv = defineEnv({
+    prefix: false,
+    server: {
+        nodeEnv: env({
+            optional: true,
+            source: env.source("NODE_ENV"),
+        }),
+        publicBaseUrl: env({
+            optional: true,
+            source: env.source("PUBLIC_BASE_URL"),
+        }),
+        ownerUserIds: env({
+            optional: true,
+            source: env.source("OWNER_USER_IDS"),
+        }),
+        voicett: {
+            apiBaseUrl: env({
+                optional: true,
+                source: env.source("VOICETT_API_BASE_URL"),
+            }),
+            oidcAudience: env({
+                optional: true,
+                source: env.source("OIDC_AUDIENCE"),
+            }),
+            devLocalBearerToken: env({
+                optional: true,
+                secret: true,
+                source: env.source("DEV_LOCAL_BEARER_TOKEN"),
+            }),
+        },
+        discord: {
+            clientId: env({
+                optional: true,
+                source: env.source(["AUTH_DISCORD_CLIENT_ID", "DISCORD_CLIENT_ID"]),
+            }),
+            clientSecret: env({
+                optional: true,
+                secret: true,
+                source: env.source(["AUTH_DISCORD_CLIENT_SECRET", "DISCORD_CLIENT_SECRET"]),
+            }),
+        },
+        auth: {
+            vitehubSecret: env({
+                optional: true,
+                secret: true,
+                source: env.source("VITEHUB_SECRET"),
+            }),
+        },
+        railway: {
+            apiToken: env({
+                optional: true,
+                secret: true,
+                source: env.source("RAILWAY_API_TOKEN"),
+            }),
+            projectId: env({
+                optional: true,
+                source: env.source("RAILWAY_PROJECT_ID"),
+            }),
+            environmentId: env({
+                optional: true,
+                source: env.source("RAILWAY_ENVIRONMENT_ID"),
+            }),
+            serviceId: env({
+                optional: true,
+                source: env.source("RAILWAY_SERVICE_ID"),
+            }),
+            volumeId: env({
+                optional: true,
+                source: env.source("RAILWAY_VOLUME_ID"),
+            }),
+        },
+        cloudflare: {
+            apiToken: env({
+                optional: true,
+                secret: true,
+                source: env.source("CLOUDFLARE_API_TOKEN"),
+            }),
+            accountId: env({
+                optional: true,
+                source: env.source("CLOUDFLARE_ACCOUNT_ID"),
+            }),
+            workersScriptName: env({
+                optional: true,
+                source: env.source("CLOUDFLARE_WORKERS_SCRIPT_NAME"),
+            }),
+            d1DatabaseId: env({
+                optional: true,
+                source: env.source("CLOUDFLARE_D1_DATABASE_ID"),
+            }),
+            workersPlan: env({
+                optional: true,
+                source: env.source("CLOUDFLARE_WORKERS_PLAN"),
+            }),
+        },
+        github: {
+            appId: env({
+                optional: true,
+                source: env.source(["VITEHUB_GITHUB_APP_ID", "FORGES_GITHUB_APP_ID"]),
+            }),
+            privateKey: env({
+                optional: true,
+                secret: true,
+                source: env.source(["VITEHUB_GITHUB_PRIVATE_KEY", "FORGES_GITHUB_PRIVATE_KEY"]),
+            }),
+            installationId: env({
+                optional: true,
+                source: env.source([
+                    "VITEHUB_GITHUB_INSTALLATION_ID",
+                    "FORGES_GITHUB_INSTALLATION_ID",
+                ]),
+            }),
+            repo: env({
+                optional: true,
+                source: env.source("FORGES_GITHUB_REPO"),
+            }),
+            repos: env({
+                optional: true,
+                source: env.source("FORGES_GITHUB_REPOS"),
+            }),
+            readOnly: env({
+                optional: true,
+                source: env.source("FORGES_GITHUB_READ_ONLY"),
+            }),
+        },
+        security: {
+            webhookUrl: env({
+                optional: true,
+                secret: true,
+                source: env.source("SECURITY_WEBHOOK_URL"),
+            }),
+            alertMinSeverity: env({
+                optional: true,
+                source: env.source("SECURITY_ALERT_MIN_SEVERITY"),
+            }),
+            railwayMonthlyUsdThreshold: env({
+                optional: true,
+                source: env.source("SECURITY_RAILWAY_MONTHLY_USD_THRESHOLD"),
+            }),
+            railwayMemoryPressureMib: env({
+                optional: true,
+                source: env.source("SECURITY_RAILWAY_MEMORY_PRESSURE_MIB"),
+            }),
+            allowedCountries: env({
+                optional: true,
+                source: env.source("SECURITY_ALLOWED_COUNTRIES"),
+            }),
+        },
+    },
+});
+
+export type AppServerEnv = ReturnType<typeof appEnv.useServerEnv>;

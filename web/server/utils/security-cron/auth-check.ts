@@ -1,4 +1,4 @@
-import { type D1DatabaseLike, executeD1QueryBatch } from "../d1";
+import { type D1DatabaseLike, executeD1QueryBatch, type VoicettDatabase } from "../d1";
 import {
     type BatchOriginObservationInput,
     knownOriginBatchKey,
@@ -73,6 +73,7 @@ function parseRedirectUris(raw: string): string[] {
 
 export async function checkBetterAuthTables(
     db: D1DatabaseLike,
+    appDb: VoicettDatabase,
     state: SecurityMonitorStateRow,
     nowMs: number,
     nowSec: number,
@@ -308,7 +309,7 @@ export async function checkBetterAuthTables(
         });
     }
 
-    const originResults = await observeKnownOriginsBatch(db, batchInputs);
+    const originResults = await observeKnownOriginsBatch(appDb, batchInputs);
 
     if (!isBootstrap) {
         const alertedIps = new Set<string>();

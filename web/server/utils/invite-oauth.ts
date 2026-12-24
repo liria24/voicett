@@ -1,143 +1,117 @@
+import { SecretEnv, seal, unseal } from "vite-hub/env";
+import { runWithCloudflareEnv } from "vite-hub/env/server";
+import type { Duration, ViteHubContext } from "vite-hub/runtime";
+import { z } from "zod";
 import {
     type EnvRecord,
     isRecord,
     readDiscordClientId,
     readDiscordClientSecret,
-    readEnvString,
 } from "./env";
 import { fetchJsonWithTimeout } from "./http-client";
 import { resolvePublicOrigin } from "./origin";
 import type { FetchLike } from "./voicett-client";
 
 export const INVITE_STATE_COOKIE_NAME = "voicett_invite_state";
+const INVITE_STATE_PURPOSE = "voicett:invite-state";
+const INVITE_STATE_TTL: Duration = "10m";
 const INVITE_STATE_TTL_SECONDS = 600;
 const DISCORD_TOKEN_TIMEOUT_MS = 6000;
-const inviteHmacKeyCache = new Map<string, CryptoKey>();
 // Minimal permissions required for voicett slash commands & voice playback:
 // View Channels (1024) + Send Messages (2048) + Connect (1048576) + Speak (2097152) = 3148800
 export const VOICETT_BOT_PERMISSIONS = "3148800";
 
-function toBase64Url(bytes: Uint8Array): string {
-    let bin = "";
-    for (const b of bytes) {
-        bin += String.fromCharCode(b);
-    }
-    return btoa(bin).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
-}
+const inviteStatePayloadSchema = z.object({
+    nonce: z.string().min(16).max(64),
+});
 
-function fromBase64Url(encoded: string): Uint8Array | null {
-    try {
-        const padded = encoded
-            .replace(/-/g, "+")
-            .replace(/_/g, "/")
-            .padEnd(Math.ceil(encoded.length / 4) * 4, "=");
-        const bin = atob(padded);
-        const out = new Uint8Array(bin.length);
-        for (let i = 0; i < bin.length; i++) {
-            out[i] = bin.charCodeAt(i);
-        }
-        return out;
-    } catch {
-        return null;
-    }
-}
-
-function constantTimeEqual(a: Uint8Array, b: Uint8Array): boolean {
-    if (a.length !== b.length) {
-        return false;
-    }
-    let diff = 0;
-    for (let i = 0; i < a.length; i++) {
-        diff |= (a[i] ?? 0) ^ (b[i] ?? 0);
+function constantTimeEqualStrings(a: string, b: string): boolean {
+    const encoder = new TextEncoder();
+    const aBytes = encoder.encode(a);
+    const bBytes = encoder.encode(b);
+    let diff = aBytes.length ^ bBytes.length;
+    const len = Math.max(aBytes.length, bBytes.length);
+    for (let i = 0; i < len; i++) {
+        diff |= (aBytes[i] ?? 0) ^ (bBytes[i] ?? 0);
     }
     return diff === 0;
 }
 
-async function importHmacKey(secret: string): Promise<CryptoKey> {
-    const existing = inviteHmacKeyCache.get(secret);
-    if (existing) {
-        return existing;
+function generateRandomNonceHex(byteLength = 18): string {
+    const bytes = new Uint8Array(byteLength);
+    crypto.getRandomValues(bytes);
+    let out = "";
+    for (const byte of bytes) {
+        out += byte.toString(16).padStart(2, "0");
     }
-    const key = await crypto.subtle.importKey(
-        "raw",
-        new TextEncoder().encode(secret),
-        { name: "HMAC", hash: "SHA-256" },
-        false,
-        ["sign", "verify"],
-    );
-    inviteHmacKeyCache.set(secret, key);
-    return key;
+    return out;
 }
 
-function resolveStateSecret(env: EnvRecord): string {
-    const secret =
-        readEnvString(env, "OAUTH_STATE_SECRET") ??
-        readEnvString(env, "BETTER_AUTH_SECRET") ??
-        readEnvString(env, "VITEHUB_SECRET") ??
-        readDiscordClientSecret(env);
-    if (!secret) {
-        throw new Error(
-            "Missing state signing secret (BETTER_AUTH_SECRET or AUTH_DISCORD_CLIENT_SECRET)",
-        );
+export interface InviteStateSealOptions {
+    event?: ViteHubContext;
+    ttl?: Duration;
+}
+
+export interface InviteStateUnsealOptions {
+    event?: ViteHubContext;
+}
+
+function toCloudflareSealEnv(env: EnvRecord): EnvRecord {
+    const secret = env.VITEHUB_SECRET;
+    if (!(secret instanceof SecretEnv)) {
+        return env;
     }
-    return secret;
+    return {
+        ...env,
+        VITEHUB_SECRET: secret.unseal(),
+    };
 }
 
 /**
- * Generates an HMAC-SHA256 signed, expiring state token (`<nonce>.<expUnix>.<sig>`).
+ * Generates an AES-GCM encrypted, authenticated, expiring invite OAuth state token via
+ * ViteHub's `seal()` derived from `VITEHUB_SECRET` (with `VITEHUB_SECRET_PREVIOUS` rotation).
  */
 export async function createSignedInviteState(
     env: EnvRecord,
-    nowSec = Math.floor(Date.now() / 1000),
+    options?: InviteStateSealOptions,
 ): Promise<string> {
-    const nonceBytes = new Uint8Array(18);
-    crypto.getRandomValues(nonceBytes);
-    const nonce = toBase64Url(nonceBytes);
-    const exp = nowSec + INVITE_STATE_TTL_SECONDS;
-    const payload = `${nonce}.${exp}`;
-    const key = await importHmacKey(resolveStateSecret(env));
-    const sigBuf = await crypto.subtle.sign("HMAC", key, new TextEncoder().encode(payload));
-    const sig = toBase64Url(new Uint8Array(sigBuf));
-    return `${payload}.${sig}`;
+    const payload = { nonce: generateRandomNonceHex() };
+    const ttl = options?.ttl ?? INVITE_STATE_TTL;
+    if (options?.event) {
+        return seal(INVITE_STATE_PURPOSE, payload, { ttl, event: options.event });
+    }
+    return runWithCloudflareEnv(toCloudflareSealEnv(env), () =>
+        seal(INVITE_STATE_PURPOSE, payload, { ttl }),
+    );
 }
 
 export async function verifySignedInviteState(
     env: EnvRecord,
     queryState: string | undefined,
     cookieState: string | undefined,
-    nowSec = Math.floor(Date.now() / 1000),
+    options?: InviteStateUnsealOptions,
 ): Promise<boolean> {
     if (!queryState || !cookieState) {
         return false;
     }
-    const qBytes = new TextEncoder().encode(queryState);
-    const cBytes = new TextEncoder().encode(cookieState);
-    if (!constantTimeEqual(qBytes, cBytes)) {
+    if (!constantTimeEqualStrings(queryState, cookieState)) {
         return false;
     }
-    const parts = queryState.split(".");
-    if (parts.length !== 3) {
+    try {
+        const [error, payload] = options?.event
+            ? await unseal(INVITE_STATE_PURPOSE, queryState, {
+                  event: options.event,
+                  schema: inviteStatePayloadSchema,
+              })
+            : await runWithCloudflareEnv(toCloudflareSealEnv(env), () =>
+                  unseal(INVITE_STATE_PURPOSE, queryState, {
+                      schema: inviteStatePayloadSchema,
+                  }),
+              );
+        return error === undefined && payload !== undefined;
+    } catch {
         return false;
     }
-    const [nonce, expStr, sigStr] = parts;
-    if (!nonce || !expStr || !sigStr) {
-        return false;
-    }
-    const exp = Number.parseInt(expStr, 10);
-    if (!Number.isFinite(exp) || exp < nowSec) {
-        return false;
-    }
-    const sigBytes = fromBase64Url(sigStr);
-    if (!sigBytes) {
-        return false;
-    }
-    const key = await importHmacKey(resolveStateSecret(env));
-    const expectedBuf = await crypto.subtle.sign(
-        "HMAC",
-        key,
-        new TextEncoder().encode(`${nonce}.${expStr}`),
-    );
-    return constantTimeEqual(sigBytes, new Uint8Array(expectedBuf));
 }
 
 export function buildDiscordInviteUrl(params: {

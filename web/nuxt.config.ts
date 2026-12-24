@@ -1,3 +1,5 @@
+import { appEnv } from "./server/env.ts";
+
 export default defineNuxtConfig({
     modules: ["@nuxt/ui", "vite-hub/nuxt"],
     css: ["~/assets/css/main.css"],
@@ -75,6 +77,7 @@ export default defineNuxtConfig({
         name: "voicett-web",
         host: "cloudflare",
         publicUrl: "https://voicett.liria.me",
+        env: appEnv,
         console: false,
         mcp: {
             route: "/mcp",

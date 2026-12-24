@@ -23,7 +23,19 @@ export default defineHandler(async (event) => {
 
     const reqUrl = new URL(event.req.url);
     const isSecure = reqUrl.protocol === "https:";
-    const state = await createSignedInviteState(env);
+    let state: string;
+    try {
+        state = await createSignedInviteState(env, { event });
+    } catch (err) {
+        console.error("[invite] failed to seal invite OAuth state", err);
+        return new Response("Invite is currently unavailable. Please try again later.", {
+            status: 503,
+            headers: {
+                "Content-Type": "text/plain; charset=utf-8",
+                "Cache-Control": "no-store",
+            },
+        });
+    }
     const redirectUri = buildInviteRedirectUri(event.req.url, env);
     const inviteUrl = buildDiscordInviteUrl({
         clientId,

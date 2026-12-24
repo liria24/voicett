@@ -32,8 +32,9 @@ import {
 } from "./config";
 import {
     clearGitHubAuthCaches,
+    createConditionalGitHubRestFetch,
     createSourceControlProvider,
-    getCachedInstallationToken,
+    getCachedInstallationAuth,
     makeRepoRef,
 } from "./github-auth";
 import { fetchOwnerReposViaGraphQL } from "./github-graphql";
@@ -202,13 +203,16 @@ async function fetchLiveSourceControlSnapshot(
             Array.from(reposByOwner.values()).map(async (ownerRepos) => {
                 const firstRepo = ownerRepos[0]!;
                 let token: string;
+                let installationId: number;
                 try {
-                    token = await getCachedInstallationToken(config, {
+                    const auth = await getCachedInstallationAuth(config, {
                         fetchImpl: options?.fetchImpl,
                         waitUntil: options?.waitUntil,
                         nowMs,
                         repo: firstRepo,
                     });
+                    token = auth.token;
+                    installationId = auth.installationId;
                 } catch (err) {
                     console.warn(
                         "[source-control] failed to authenticate owner installation",
@@ -271,15 +275,21 @@ async function fetchLiveSourceControlSnapshot(
                     fetchImpl,
                 );
 
+                const restFetchImpl = createConditionalGitHubRestFetch(
+                    config.appId!,
+                    installationId,
+                    options?.fetchImpl,
+                );
+
                 const restCommonPromise = Promise.all(
                     uncachedCommonRepos.map(async (repo) => {
                         const [ciRes, codeScanRes, secretScanRes] = await Promise.all([
-                            fetchRepoActionsRunsRest(repo, token, fetchImpl),
+                            fetchRepoActionsRunsRest(repo, token, restFetchImpl),
                             fetchRepoRestSecurityAlerts(
                                 repo,
                                 "code_scanning",
                                 token,
-                                fetchImpl,
+                                restFetchImpl,
                                 edgeCache,
                                 nowMs,
                                 options?.waitUntil,
@@ -288,7 +298,7 @@ async function fetchLiveSourceControlSnapshot(
                                 repo,
                                 "secret",
                                 token,
-                                fetchImpl,
+                                restFetchImpl,
                                 edgeCache,
                                 nowMs,
                                 options?.waitUntil,
@@ -620,7 +630,11 @@ export async function createRepositoryIssue(
         .slice(0, 10);
 
     const provider =
-        options?.provider ?? createSourceControlProvider(config, { readOnly: false });
+        options?.provider ??
+        (await createSourceControlProvider(config, {
+            readOnly: false,
+            waitUntil: options?.waitUntil,
+        }));
     const repoRef = makeRepoRef(provider, config.repoOwner, config.repoName);
 
     try {

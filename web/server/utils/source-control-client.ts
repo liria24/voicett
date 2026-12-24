@@ -14,12 +14,13 @@ export {
     SourceControlError,
 } from "./source-control/config";
 export {
+    createConditionalGitHubRestFetch,
     createSourceControlProvider,
+    getCachedInstallationAuth,
     getCachedInstallationToken,
     getCachedInstallationTokenForId,
     makeRepoRef,
     resolveInstallationIdForRepo,
-    signGitHubAppJwt,
 } from "./source-control/github-auth";
 export {
     aggregateScannerStatuses,

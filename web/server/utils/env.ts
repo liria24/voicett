@@ -1,3 +1,5 @@
+import { SecretEnv } from "vite-hub/env";
+
 export interface OidcTokenBinding {
     getToken: (options?: { aud?: string }) => Promise<string | { token: string }>;
 }
@@ -5,7 +7,8 @@ export interface OidcTokenBinding {
 export type EnvRecord = Record<string, unknown>;
 
 export function readEnvString(env: EnvRecord, key: string): string | undefined {
-    const val = env[key];
+    const raw = env[key];
+    const val = raw instanceof SecretEnv ? raw.unseal() : raw;
     if (typeof val !== "string") {
         return undefined;
     }

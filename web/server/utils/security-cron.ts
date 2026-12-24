@@ -1,4 +1,4 @@
-import { readD1Database } from "./d1";
+import { resolveAppDatabase, resolveRawD1Binding } from "./d1";
 import type { EnvRecord } from "./env";
 import { checkBetterAuthTables } from "./security-cron/auth-check";
 import { checkGoSecurityAndFeedback } from "./security-cron/go-check";
@@ -33,14 +33,15 @@ export async function runSecurityCronChecks(
     env: EnvRecord,
     options?: RunSecurityCronOptions,
 ): Promise<RunSecurityCronResult> {
-    const db = readD1Database(env);
-    if (!db) {
+    const appDb = resolveAppDatabase(env);
+    if (!appDb) {
         return { ran: false, skipped: "no_db", incidentsTriggered: 0, incidentsResolved: 0 };
     }
+    const rawDb = resolveRawD1Binding(env);
 
     const nowMs = options?.scheduledTimeMs ?? (options?.nowFn ?? Date.now)();
     const nowSec = Math.floor(nowMs / 1000);
-    const state = await readSecurityMonitorState(db);
+    const state = await readSecurityMonitorState(appDb);
     let stateChanged = false;
     let incidentsTriggered = 0;
     let incidentsResolved = 0;
@@ -66,7 +67,7 @@ export async function runSecurityCronChecks(
     // 1. Uptime outage / Discord disconnection / restart loop detection (every minute)
     if (options?.uptimeResult?.recorded) {
         const uptimeOutcome = await checkUptimeAnomalies({
-            db,
+            db: appDb,
             env,
             state,
             uptimeResult: options.uptimeResult,
@@ -81,7 +82,7 @@ export async function runSecurityCronChecks(
     }
 
     // 2. Better Auth D1 tables: session, oauth_client (MCP DCR), rate_limit (every minute)
-    if (await checkBetterAuthTables(db, state, nowMs, nowSec, trigger)) {
+    if (rawDb && (await checkBetterAuthTables(rawDb, appDb, state, nowMs, nowSec, trigger))) {
         stateChanged = true;
     }
 
@@ -104,7 +105,7 @@ export async function runSecurityCronChecks(
         state.last_infra_check_at = nowSec;
         stateChanged = true;
         incidentsResolved += await checkRailwayAnomalies({
-            db,
+            db: appDb,
             env,
             nowSec,
             fetchImpl: options?.fetchImpl,
@@ -118,7 +119,7 @@ export async function runSecurityCronChecks(
         state.last_sc_check_at = nowSec;
         stateChanged = true;
         incidentsResolved += await checkSupplyChainAlerts({
-            db,
+            db: appDb,
             env,
             nowMs,
             nowSec,
@@ -128,7 +129,7 @@ export async function runSecurityCronChecks(
     }
 
     if (stateChanged) {
-        await writeSecurityMonitorState(db, state).catch(() => undefined);
+        await writeSecurityMonitorState(appDb, state).catch(() => undefined);
     }
 
     return {

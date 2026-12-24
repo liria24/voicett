@@ -1,52 +1,43 @@
-import { getHostBinding, getRuntimeContext } from "vite-hub/runtime";
+import { getHostBinding, getRuntimeContext, type ViteHubContext } from "vite-hub/runtime";
 import type { H3Event } from "vite-hub/server";
-import type { EnvRecord } from "./env";
-
-const KNOWN_BINDING_KEYS = [
-    "DB",
-    "VOICETT_OIDC",
-    "VOICETT_API_BASE_URL",
-    "OIDC_AUDIENCE",
-    "AUTH_DISCORD_CLIENT_ID",
-    "DISCORD_CLIENT_ID",
-    "AUTH_DISCORD_CLIENT_SECRET",
-    "DISCORD_CLIENT_SECRET",
-    "BETTER_AUTH_SECRET",
-    "VITEHUB_SECRET",
-    "OAUTH_STATE_SECRET",
-    "PUBLIC_BASE_URL",
-    "OWNER_USER_IDS",
-    "RAILWAY_API_TOKEN",
-    "RAILWAY_PROJECT_ID",
-    "RAILWAY_ENVIRONMENT_ID",
-    "RAILWAY_SERVICE_ID",
-    "RAILWAY_VOLUME_ID",
-    "CLOUDFLARE_API_TOKEN",
-    "CLOUDFLARE_ACCOUNT_ID",
-    "CLOUDFLARE_WORKERS_SCRIPT_NAME",
-    "CLOUDFLARE_D1_DATABASE_ID",
-    "CLOUDFLARE_WORKERS_PLAN",
-    "FORGES_GITHUB_APP_ID",
-    "FORGES_GITHUB_PRIVATE_KEY",
-    "FORGES_GITHUB_INSTALLATION_ID",
-    "FORGES_GITHUB_REPO",
-    "FORGES_GITHUB_REPOS",
-    "FORGES_GITHUB_READ_ONLY",
-    "SECURITY_WEBHOOK_URL",
-    "SECURITY_ALERT_MIN_SEVERITY",
-    "SECURITY_RAILWAY_MONTHLY_USD_THRESHOLD",
-    "SECURITY_RAILWAY_MEMORY_PRESSURE_MIB",
-    "SECURITY_ALLOWED_COUNTRIES",
-    "DEV_LOCAL_BEARER_TOKEN",
-    "NODE_ENV",
-] as const;
+import { appEnv, type AppServerEnv } from "../env";
+import type { EnvRecord, OidcTokenBinding } from "./env";
 
 const envByCarrier = new WeakMap<object, EnvRecord>();
 
 /**
- * Collects runtime environment variables and Cloudflare Worker bindings (such as `VOICETT_OIDC`)
- * via ViteHub's host-neutral `getHostBinding()` helper, falling back to `process.env` in local dev.
- * Results are memoized per `H3Event` / `Request` carrier object to avoid repeating 26 binding lookups.
+ * Reads typed, secret-protected server environment values declared in `server/env.ts`
+ * via ViteHub's `@vite-hub/env` runtime.
+ */
+export function getServerEnv(eventOrRequest?: object): AppServerEnv {
+    return appEnv.useServerEnv(eventOrRequest as ViteHubContext | undefined);
+}
+
+/**
+ * Resolves the Cloudflare Workers OIDC service binding (`VOICETT_OIDC`), which is a non-string
+ * host object and therefore retrieved via `getHostBinding()` rather than `@vite-hub/env`.
+ */
+export function getOidcTokenBinding(eventOrRequest?: object): OidcTokenBinding | undefined {
+    const [error, binding] = getHostBinding<unknown>("VOICETT_OIDC", eventOrRequest);
+    if (error || typeof binding !== "object" || binding === null) {
+        return undefined;
+    }
+    if (typeof Reflect.get(binding, "getToken") !== "function") {
+        return undefined;
+    }
+    return binding as OidcTokenBinding;
+}
+
+function setDefined(out: EnvRecord, key: string, value: unknown): void {
+    if (value !== undefined) {
+        out[key] = value;
+    }
+}
+
+/**
+ * Projects `appEnv.useServerEnv(event)` plus the `VOICETT_OIDC` Worker binding into a memoized
+ * `EnvRecord` for request handlers, MCP tools, and Auth hooks (DB bindings are resolved natively
+ * through `vite-hub/database` via `resolveAppDatabase()` / `resolveRawD1Binding()`).
  */
 export function getRuntimeEnv(eventOrRequest?: object): EnvRecord {
     if (eventOrRequest) {
@@ -56,19 +47,50 @@ export function getRuntimeEnv(eventOrRequest?: object): EnvRecord {
         }
     }
 
+    const s = getServerEnv(eventOrRequest);
     const out: EnvRecord = {};
-    const procEnv = typeof process !== "undefined" ? process.env : undefined;
 
-    for (const key of KNOWN_BINDING_KEYS) {
-        const [error, value] = getHostBinding<unknown>(key, eventOrRequest);
-        if (!error && value !== undefined) {
-            out[key] = value;
-            continue;
-        }
-        if (procEnv && procEnv[key] !== undefined) {
-            out[key] = procEnv[key];
-        }
-    }
+    setDefined(out, "VOICETT_OIDC", getOidcTokenBinding(eventOrRequest));
+    setDefined(out, "NODE_ENV", s.nodeEnv);
+    setDefined(out, "PUBLIC_BASE_URL", s.publicBaseUrl);
+    setDefined(out, "OWNER_USER_IDS", s.ownerUserIds);
+
+    setDefined(out, "VOICETT_API_BASE_URL", s.voicett.apiBaseUrl);
+    setDefined(out, "OIDC_AUDIENCE", s.voicett.oidcAudience);
+    setDefined(out, "DEV_LOCAL_BEARER_TOKEN", s.voicett.devLocalBearerToken);
+
+    setDefined(out, "AUTH_DISCORD_CLIENT_ID", s.discord.clientId);
+    setDefined(out, "AUTH_DISCORD_CLIENT_SECRET", s.discord.clientSecret);
+    setDefined(out, "VITEHUB_SECRET", s.auth.vitehubSecret);
+
+    setDefined(out, "RAILWAY_API_TOKEN", s.railway.apiToken);
+    setDefined(out, "RAILWAY_PROJECT_ID", s.railway.projectId);
+    setDefined(out, "RAILWAY_ENVIRONMENT_ID", s.railway.environmentId);
+    setDefined(out, "RAILWAY_SERVICE_ID", s.railway.serviceId);
+    setDefined(out, "RAILWAY_VOLUME_ID", s.railway.volumeId);
+
+    setDefined(out, "CLOUDFLARE_API_TOKEN", s.cloudflare.apiToken);
+    setDefined(out, "CLOUDFLARE_ACCOUNT_ID", s.cloudflare.accountId);
+    setDefined(out, "CLOUDFLARE_WORKERS_SCRIPT_NAME", s.cloudflare.workersScriptName);
+    setDefined(out, "CLOUDFLARE_D1_DATABASE_ID", s.cloudflare.d1DatabaseId);
+    setDefined(out, "CLOUDFLARE_WORKERS_PLAN", s.cloudflare.workersPlan);
+
+    setDefined(out, "FORGES_GITHUB_APP_ID", s.github.appId);
+    setDefined(out, "FORGES_GITHUB_PRIVATE_KEY", s.github.privateKey);
+    setDefined(out, "FORGES_GITHUB_INSTALLATION_ID", s.github.installationId);
+    setDefined(out, "FORGES_GITHUB_REPO", s.github.repo);
+    setDefined(out, "FORGES_GITHUB_REPOS", s.github.repos);
+    setDefined(out, "FORGES_GITHUB_READ_ONLY", s.github.readOnly);
+
+    setDefined(out, "SECURITY_WEBHOOK_URL", s.security.webhookUrl);
+    setDefined(out, "SECURITY_ALERT_MIN_SEVERITY", s.security.alertMinSeverity);
+    setDefined(
+        out,
+        "SECURITY_RAILWAY_MONTHLY_USD_THRESHOLD",
+        s.security.railwayMonthlyUsdThreshold,
+    );
+    setDefined(out, "SECURITY_RAILWAY_MEMORY_PRESSURE_MIB", s.security.railwayMemoryPressureMib);
+    setDefined(out, "SECURITY_ALLOWED_COUNTRIES", s.security.allowedCountries);
 
     if (eventOrRequest) {
         envByCarrier.set(eventOrRequest, out);
