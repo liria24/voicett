@@ -75,15 +75,15 @@ type IdleDrainable interface {
 
 // SynthesisRequest describes a single chunk synthesis request routed to a SpeechProvider.
 type SynthesisRequest struct {
-	Provider             string
-	VoiceID              string
-	StyleID              int
-	Text                 string
-	SpeedScale           float64
-	PitchScale           float64
-	AlphaScale           *float64
-	VolumePercent        int
-	SpeedBoostMultiplier float64 // transient per-message burst boost; excluded from CacheKeyV3
+	Provider             string   `json:"provider"`
+	VoiceID              string   `json:"voice_id,omitempty"`
+	StyleID              int      `json:"style_id,omitempty"`
+	Text                 string   `json:"text,omitempty"`
+	SpeedScale           float64  `json:"speed_scale,omitempty"`
+	PitchScale           float64  `json:"pitch_scale,omitempty"`
+	AlphaScale           *float64 `json:"alpha_scale,omitempty"`
+	VolumePercent        int      `json:"volume_percent,omitempty"`
+	SpeedBoostMultiplier float64  `json:"-"` // transient per-message burst boost; excluded from CacheKeyV3 & handoff
 }
 
 // BurstSpeedBoostMultiplier returns a temporary playback speed multiplier based on the number of

@@ -129,6 +129,8 @@ type Bot struct {
 	shuttingDown      atomic.Bool
 	telCancel         context.CancelFunc
 	telDone           chan struct{}
+	laneBCancel       context.CancelFunc
+	laneBDone         chan struct{}
 	idleMaintMu       sync.Mutex
 	idleMaintTimer    *time.Timer
 	idleMaintGen      uint64
@@ -136,6 +138,16 @@ type Bot struct {
 	healthy           atomic.Bool
 	prewarmCoord      *prewarmCoordinator
 	componentRouter   *discordx.ComponentRouter
+	msgDedup          *messageDedup
+	lastSeen          *lastSeenTracker
+	dispatcher        *trackedEventDispatcher
+
+	handoffMu         sync.Mutex
+	handoffPending    bool
+	handoffFallback   bool
+	handoffSavedAt    time.Time
+	handoffSessions   map[snowflake.ID]HandoffVoiceSession
+	handoffCleanTimer *time.Timer
 }
 
 // NewBot creates a new TTS Bot module wired with Open JTalk, embedded/remote voicevox-go,
@@ -315,9 +327,13 @@ func NewBot(cfg Config, st *store.Store, az *authz.Authorizer, logger *slog.Logg
 		nowFn:             time.Now,
 		startedAt:         time.Now().UTC(),
 		feedbackCooldowns: make(map[snowflake.ID]time.Time),
+		msgDedup:          newMessageDedup(maxProcessedMessageIDs),
+		lastSeen:          newLastSeenTracker(),
+		handoffSessions:   make(map[snowflake.ID]HandoffVoiceSession),
 	}
 	b.prewarmCoord = newPrewarmCoordinator(pipeline, prewarm, vv, chibi, l, func() time.Time { return b.nowFn() })
 	b.componentRouter = b.newComponentRouter()
+	b.dispatcher = newTrackedEventDispatcher(b, l)
 
 	idleManaged := []speech.IdleManagedProvider{ojt, chibi, vv}
 	pipeline.SetOnSessionJoined(func(guildID snowflake.ID) {
@@ -341,6 +357,7 @@ func NewBot(cfg Config, st *store.Store, az *authz.Authorizer, logger *slog.Logg
 	})
 	pipeline.SetOnSessionLeft(func(guildID snowflake.ID) {
 		b.cancelGuildPrewarms(guildID)
+		b.lastSeen.DeleteGuild(guildID)
 		active := pipeline.ActiveSessionCount()
 		residency.OnSessionsChanged(active)
 		telemetry.ObserveActiveVCs(active)
@@ -454,16 +471,11 @@ func (b *Bot) ShutdownPriority() int { return supervisor.ShutdownPriorityWorkers
 func (b *Bot) Healthy() bool { return b.healthy.Load() }
 
 // Start connects the tts Discord client with DAVE E2EE support (`golibdave.NewSession` when built with CGO).
+// When a fresh handoff.json exists on the Volume, Lane A (Gateway RESUME + Voice re-attach) and
+// Lane B (pre-synthesis of pending utterances + catalog/app/command sync) start in parallel.
 func (b *Bot) Start(ctx context.Context) error {
 	speech.LogMountTypes(b.logger, "/", "/var/cache", os.TempDir(), b.cfg.DataDir)
 	speech.LogCgroupMemoryDiagnostic(b.logger, "startup")
-	if b.vvSupervisor != nil {
-		syncCtx, syncCancel := context.WithTimeout(ctx, 15*time.Second)
-		if err := b.SyncEmbeddedCatalogOnStartup(syncCtx); err != nil {
-			b.logger.Warn("embedded voicevox startup catalog sync failed", slog.Any("err", err))
-		}
-		syncCancel()
-	}
 
 	telCtx, telCancel := context.WithCancel(ctx)
 	telDone := make(chan struct{})
@@ -481,6 +493,13 @@ func (b *Bot) Start(ctx context.Context) error {
 	}()
 
 	if b.cfg.Token == "" {
+		if b.vvSupervisor != nil {
+			syncCtx, syncCancel := context.WithTimeout(ctx, 15*time.Second)
+			if err := b.SyncEmbeddedCatalogOnStartup(syncCtx); err != nil {
+				b.logger.Warn("embedded voicevox startup catalog sync failed", slog.Any("err", err))
+			}
+			syncCancel()
+		}
 		b.logger.Warn("DISCORD_TOKEN not set; tts Discord client disabled")
 		b.healthy.Store(true)
 		defer b.healthy.Store(false)
@@ -488,21 +507,60 @@ func (b *Bot) Start(ctx context.Context) error {
 		return nil
 	}
 
-	client, err := disgo.New(
-		b.cfg.Token,
-		bot.WithGatewayConfigOpts(
-			gateway.WithCompression(gateway.CompressionZlibPayload),
-			gateway.WithIntents(
-				gateway.IntentGuilds,
-				gateway.IntentGuildVoiceStates,
-				gateway.IntentGuildMessages,
-				gateway.IntentMessageContent,
-			),
-			gateway.WithPresenceOpts(
-				gateway.WithCustomActivity(defaultStatusMessage),
-				gateway.WithOnlineStatus(discord.OnlineStatusOnline),
-			),
+	var handoff *HandoffState
+	if b.cfg.DataDir != "" {
+		h, hErr := ConsumeHandoffState(b.cfg.DataDir)
+		if hErr != nil {
+			b.logger.Warn("failed to load deploy handoff state; falling back to fresh IDENTIFY", slog.Any("err", hErr))
+		} else {
+			handoff = h
+		}
+	}
+	resuming := handoff != nil && handoff.CanResume(b.nowFn().UTC())
+	if handoff != nil && !resuming {
+		b.logger.Info("skipping stale or incomplete deploy handoff state; using fresh IDENTIFY",
+			slog.Time("saved_at", handoff.SavedAt),
+		)
+	}
+
+	gwOpts := []gateway.ConfigOpt{
+		gateway.WithCompression(gateway.CompressionZlibPayload),
+		gateway.WithIntents(
+			gateway.IntentGuilds,
+			gateway.IntentGuildVoiceStates,
+			gateway.IntentGuildMessages,
+			gateway.IntentMessageContent,
 		),
+		gateway.WithPresenceOpts(
+			gateway.WithCustomActivity(defaultStatusMessage),
+			gateway.WithOnlineStatus(discord.OnlineStatusOnline),
+		),
+	}
+	if resuming {
+		gwOpts = append(gwOpts,
+			gateway.WithSessionID(handoff.Gateway.SessionID),
+			gateway.WithSequence(handoff.Gateway.Sequence),
+		)
+		if handoff.Gateway.ResumeURL != "" {
+			gwOpts = append(gwOpts, gateway.WithResumeURL(handoff.Gateway.ResumeURL))
+		}
+	}
+
+	// On cold start, run catalog sync in parallel with disgo client construction + REST bootstrap.
+	var coldCatalogDone chan struct{}
+	if !resuming && b.vvSupervisor != nil {
+		coldCatalogDone = make(chan struct{})
+		go func() {
+			defer close(coldCatalogDone)
+			syncCtx, syncCancel := context.WithTimeout(ctx, 15*time.Second)
+			defer syncCancel()
+			if err := b.SyncEmbeddedCatalogOnStartup(syncCtx); err != nil && ctx.Err() == nil {
+				b.logger.Warn("embedded voicevox startup catalog sync failed", slog.Any("err", err))
+			}
+		}()
+	}
+
+	clientOpts := []bot.ConfigOpt{
 		bot.WithCacheConfigOpts(
 			cache.WithCaches(
 				cache.FlagChannels,
@@ -517,24 +575,38 @@ func (b *Bot) Start(ctx context.Context) error {
 			voice.WithDaveSessionCreateFunc(newDaveSessionCreateFunc(b.logger)),
 			voice.WithConnCreateFunc(speech.NewRecoveringConnCreateFunc(b.pipeline)),
 		),
-		bot.WithEventManagerConfigOpts(
-			bot.WithAsyncEventsEnabled(),
-		),
-		bot.WithEventListenerFunc(b.onReady),
-		bot.WithEventListenerFunc(b.onGuildReady),
-		bot.WithEventListenerFunc(b.onGuildJoin),
-		bot.WithEventListenerFunc(b.onGuildUpdate),
-		bot.WithEventListenerFunc(b.onGuildLeave),
-		bot.WithEventListenerFunc(b.handleCommand),
-		bot.WithEventListenerFunc(b.handleComponent),
-		bot.WithEventListenerFunc(b.handleModalSubmit),
-		bot.WithEventListenerFunc(b.onAutocomplete),
-		bot.WithEventListenerFunc(b.onGuildVoiceStateUpdate),
-		bot.WithEventListenerFunc(b.onVoiceServerUpdate),
-		bot.WithEventListenerFunc(b.onGuildMessageCreate),
-	)
+		bot.WithEventListeners(b.dispatcher),
+	}
+	// On RESUME with a persisted ResumeURL, construct gateway.New directly after disgo.New so we
+	// skip the synchronous GET /gateway REST round-trip (~150-300ms) on the Lane A critical path.
+	directResumeGW := resuming && handoff.Gateway.ResumeURL != ""
+	if !directResumeGW {
+		clientOpts = append(clientOpts, bot.WithGatewayConfigOpts(gwOpts...))
+	}
+
+	client, err := disgo.New(b.cfg.Token, clientOpts...)
 	if err != nil {
 		return fmt.Errorf("tts disgo.New: %w", err)
+	}
+	if directResumeGW {
+		directOpts := append([]gateway.ConfigOpt{
+			gateway.WithURL(gateway.URL),
+			gateway.WithLogger(b.logger),
+			gateway.WithOS(runtime.GOOS),
+			gateway.WithBrowser(disgo.Name),
+			gateway.WithDevice(disgo.Name),
+		}, gwOpts...)
+		client.Gateway = gateway.New(
+			b.cfg.Token,
+			client.EventManager.HandleGatewayEvent,
+			func(g gateway.Gateway, closeErr error) {
+				b.logger.Error("gateway closed unexpectedly and can't reconnect",
+					slog.Int("shard_id", g.ShardID()),
+					slog.Any("err", closeErr),
+				)
+			},
+			directOpts...,
+		)
 	}
 
 	b.mu.Lock()
@@ -556,29 +628,37 @@ func (b *Bot) Start(ctx context.Context) error {
 		}
 	}()
 
-	app, err := client.Rest.GetCurrentApplication(rest.WithCtx(ctx))
-	if err != nil {
-		return fmt.Errorf("tts GetCurrentApplication: %w", err)
-	}
-	b.authz.SyncApplication(app)
-	b.appID.Store(uint64(app.ID))
-	b.appSynced.Store(true)
-	b.clientReady.Store(true)
-	emojiCtx, emojiCancel := context.WithTimeout(ctx, 10*time.Second)
-	_ = b.emojis.Sync(emojiCtx, client.Rest, app.ID, appemoji.Specs())
-	emojiCancel()
-	b.pipeline.SetVoiceManager(client.VoiceManager, app.ID)
-	b.pipeline.SetInspector(disgoVoiceInspector{client: client})
-
-	if _, err := client.Rest.SetGlobalCommands(app.ID, buildSlashCommands(), rest.WithCtx(ctx)); err != nil {
-		return fmt.Errorf("tts SetGlobalCommands: %w", err)
-	}
-	if b.cfg.OwnerGuildID != 0 {
-		if _, err := client.Rest.SetGuildCommands(app.ID, b.cfg.OwnerGuildID, []discord.ApplicationCommandCreate{}, rest.WithCtx(ctx)); err != nil {
-			b.logger.Warn("failed to clear legacy owner guild slash commands",
-				slog.String("owner_guild_id", b.cfg.OwnerGuildID.String()),
-				slog.Any("err", err),
-			)
+	if resuming {
+		// Lane A prep: hydrate caches and restore VC sessions BEFORE OpenGateway so RESUMED
+		// events and Voice re-attach have SelfUser, VoiceStates, and PendingUtterances ready.
+		b.prepareHandoffRestore(client, handoff)
+		// Lane B: run priority prewarm, catalog sync, app metadata, emojis, and slash command
+		// sync concurrently while Lane A connects Gateway + Voice + DAVE. Tracked for clean Shutdown.
+		laneBCtx, laneBCancel := context.WithCancel(ctx)
+		laneBDone := make(chan struct{})
+		b.mu.Lock()
+		b.laneBCancel = laneBCancel
+		b.laneBDone = laneBDone
+		b.mu.Unlock()
+		go func() {
+			defer close(laneBDone)
+			b.runHandoffLaneB(laneBCtx, client, handoff)
+		}()
+		defer func() {
+			laneBCancel()
+			<-laneBDone
+		}()
+	} else {
+		b.pipeline.SetInspector(disgoVoiceInspector{client: client})
+		if err := b.syncAppAndCommands(ctx, client, true); err != nil {
+			return fmt.Errorf("tts startup bootstrap: %w", err)
+		}
+		if coldCatalogDone != nil {
+			select {
+			case <-coldCatalogDone:
+			case <-ctx.Done():
+				return ctx.Err()
+			}
 		}
 	}
 
@@ -593,14 +673,83 @@ func (b *Bot) Start(ctx context.Context) error {
 	return nil
 }
 
-// Shutdown persists active VC sessions, disconnects all voice connections (without firing
-// onAllSessionsClosed or deleting saved sessions), stops the embedded voicevox-go subprocess,
-// and closes the Discord gateway client in strict serial order.
+// Shutdown executes the deploy handoff sequence when a Discord Gateway session is active:
+//  1. BeginDrain (stop starting new messages; keep accepting incoming MESSAGE_CREATE into queues)
+//  2. WaitDrain (finish any already-started utterance + trailing silence frames + jitter tail)
+//  3. Close Gateway with Close Code 4000 (preserving Discord session & VC presence) and wait for
+//     all tracked in-flight Gateway event handlers to finish enqueueing
+//  4. Atomically write handoff.json (+ SQLite active_sessions backup)
+//  5. Tear down local voice sockets WITHOUT sending Opcode 4 (channel_id=null) and close REST only
+//  6. Stop telemetry, router, and local TTS workers in strict serial order.
 func (b *Bot) Shutdown(ctx context.Context) error {
 	b.shuttingDown.Store(true)
 	b.healthy.Store(false)
 	b.cancelIdleMaintenance()
 
+	b.handoffMu.Lock()
+	if b.handoffCleanTimer != nil {
+		b.handoffCleanTimer.Stop()
+		b.handoffCleanTimer = nil
+	}
+	clear(b.handoffSessions)
+	b.handoffPending = false
+	b.handoffFallback = false
+	b.handoffMu.Unlock()
+
+	// Cancel any still-running background Lane B startup task before closing REST/engines.
+	b.mu.Lock()
+	laneBCancel := b.laneBCancel
+	laneBDone := b.laneBDone
+	b.laneBCancel = nil
+	b.laneBDone = nil
+	b.mu.Unlock()
+	if laneBCancel != nil {
+		laneBCancel()
+	}
+
+	// 1-2. Drain any currently-playing single message to completion while keeping Gateway open
+	// and continuing to accept newly arriving chat messages into guild queues.
+	b.pipeline.BeginDrain()
+	drainCtx := ctx
+	var drainCancel context.CancelFunc
+	if deadline, ok := ctx.Deadline(); ok {
+		rem := time.Until(deadline)
+		reserve := min(10*time.Second, rem/3)
+		if rem > reserve {
+			drainCtx, drainCancel = context.WithDeadline(ctx, deadline.Add(-reserve))
+		}
+	}
+	if err := b.pipeline.WaitDrain(drainCtx); err != nil {
+		b.logger.Warn("tts utterance drain did not complete before deadline", slog.Any("err", err))
+	}
+	if drainCancel != nil {
+		drainCancel()
+	}
+
+	// 3. Close Gateway with non-1000/1001 code (4000) to stop receiving events while preserving
+	// the Discord session and VC membership, then freeze & wait for tracked in-flight event handlers.
+	b.mu.Lock()
+	client := b.client
+	b.client = nil
+	b.clientReady.Store(false)
+	b.mu.Unlock()
+
+	var lastAcceptedSeq int
+	if client != nil && client.Gateway != nil {
+		gwCtx, gwCancel := context.WithTimeout(ctx, 2*time.Second)
+		client.Gateway.CloseWithCode(gwCtx, speech.HandoffCloseCode, "deploy handoff")
+		gwCancel()
+
+		evCtx, evCancel := context.WithTimeout(ctx, 2*time.Second)
+		var evErr error
+		lastAcceptedSeq, evErr = b.dispatcher.CloseAndWait(evCtx)
+		if evErr != nil {
+			b.logger.Warn("in-flight gateway event drain incomplete", slog.Any("err", evErr))
+		}
+		evCancel()
+	}
+
+	// 4. Snapshot and atomically persist handoff.json + SQLite active_sessions backup.
 	if b.store != nil {
 		snaps := b.pipeline.ActiveSessions()
 		now := b.nowFn().UTC()
@@ -618,7 +767,48 @@ func (b *Bot) Shutdown(ctx context.Context) error {
 		}
 	}
 
-	b.pipeline.Shutdown(ctx)
+	handoffSaved := false
+	if client != nil && client.Gateway != nil && b.cfg.DataDir != "" {
+		if state, ok := b.buildHandoffState(client, lastAcceptedSeq); ok {
+			if err := WriteHandoffState(b.cfg.DataDir, state); err != nil {
+				b.logger.Warn("failed to write deploy handoff state; falling back to normal close", slog.Any("err", err))
+			} else {
+				handoffSaved = true
+				b.logger.Info("persisted deploy handoff state",
+					slog.Int("sessions", len(state.Sessions)),
+					slog.Int("sequence", state.Gateway.Sequence),
+					slog.Int("processed_ids", len(state.ProcessedMessageIDs)),
+				)
+			}
+		}
+	}
+
+	if laneBDone != nil {
+		lbCtx, lbCancel := context.WithTimeout(ctx, 2*time.Second)
+		select {
+		case <-laneBDone:
+		case <-lbCtx.Done():
+		}
+		lbCancel()
+	}
+
+	// 5. Detach local voice sockets without sending Opcode 4 when handoff succeeded;
+	// otherwise perform standard disconnect & client close.
+	if handoffSaved {
+		b.pipeline.ShutdownForHandoff(ctx)
+		if client != nil {
+			if client.Rest != nil {
+				client.Rest.Close(ctx)
+			}
+			if client.HTTPServer != nil {
+				client.HTTPServer.Close(ctx)
+			}
+		}
+	} else {
+		b.pipeline.Shutdown(ctx)
+	}
+
+	// 6. Tear down prewarms, telemetry, residency, router, and local TTS workers.
 	b.cancelAllPrewarms()
 	b.mu.Lock()
 	telCancel := b.telCancel
@@ -656,12 +846,7 @@ func (b *Bot) Shutdown(ctx context.Context) error {
 		}
 	}
 
-	b.mu.Lock()
-	client := b.client
-	b.client = nil
-	b.clientReady.Store(false)
-	b.mu.Unlock()
-	if client != nil {
+	if !handoffSaved && client != nil {
 		client.Close(ctx)
 	}
 	return nil
@@ -670,6 +855,7 @@ func (b *Bot) Shutdown(ctx context.Context) error {
 func (b *Bot) onReady(e *events.Ready) {
 	b.logger.Info("tts logged in", slog.String("user", e.User.Tag()))
 	b.pipeline.SetVoiceManager(e.Client().VoiceManager, e.User.ID)
+	b.handleHandoffReadyFallback()
 
 	if b.appSynced.Load() {
 		return
@@ -753,22 +939,33 @@ func (b *Bot) onGuildReady(e *events.GuildReady) {
 	b.guildMeta.UpsertCacheGuild(e.Guild)
 	client := e.Client()
 	guildID := e.Guild.ID
+	collectMembers := func(vcID snowflake.ID) map[snowflake.ID]struct{} {
+		members := make(map[snowflake.ID]struct{})
+		for vs := range client.Caches.VoiceStates(guildID) {
+			if vs.ChannelID == nil || *vs.ChannelID != vcID || vs.UserID == client.ID() {
+				continue
+			}
+			if m, ok := client.Caches.Member(guildID, vs.UserID); ok && m.User.Bot {
+				continue
+			}
+			members[vs.UserID] = struct{}{}
+		}
+		return members
+	}
+
+	if hs, ok := b.popHandoffFallbackSession(guildID); ok {
+		go func() {
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			b.handleGuildReadyHandoffFallback(ctx, guildID, hs, disgoVoiceInspector{client: client}, collectMembers(hs.VoiceChannelID), client.Rest)
+		}()
+		return
+	}
+
 	go func() {
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
-		_, _ = b.autoReconnectGuild(ctx, guildID, disgoVoiceInspector{client: client}, func(vcID snowflake.ID) map[snowflake.ID]struct{} {
-			members := make(map[snowflake.ID]struct{})
-			for vs := range client.Caches.VoiceStates(guildID) {
-				if vs.ChannelID == nil || *vs.ChannelID != vcID || vs.UserID == client.ID() {
-					continue
-				}
-				if m, ok := client.Caches.Member(guildID, vs.UserID); ok && m.User.Bot {
-					continue
-				}
-				members[vs.UserID] = struct{}{}
-			}
-			return members
-		})
+		_, _ = b.autoReconnectGuild(ctx, guildID, disgoVoiceInspector{client: client}, collectMembers)
 	}()
 }
 
@@ -890,9 +1087,10 @@ func shouldIgnoreTTSMessage(raw string) bool {
 }
 
 func (b *Bot) onGuildMessageCreate(e *events.GuildMessageCreate) {
-	b.handleIncomingGuildMessage(
+	b.handleIncomingGuildMessageWithID(
 		e.GuildID,
 		e.ChannelID,
+		e.Message.ID,
 		e.Message.Author.ID,
 		e.Message.Author.Bot,
 		e.Message.Author.System,
@@ -901,7 +1099,11 @@ func (b *Bot) onGuildMessageCreate(e *events.GuildMessageCreate) {
 }
 
 func (b *Bot) handleIncomingGuildMessage(guildID, channelID, authorID snowflake.ID, isBot, isSystem bool, rawContent string) bool {
-	if isBot || isSystem || guildID == 0 {
+	return b.handleIncomingGuildMessageWithID(guildID, channelID, 0, authorID, isBot, isSystem, rawContent)
+}
+
+func (b *Bot) handleIncomingGuildMessageWithID(guildID, channelID, messageID, authorID snowflake.ID, isBot, isSystem bool, rawContent string) bool {
+	if guildID == 0 {
 		return false
 	}
 	vcID, monitoredTC, connected := b.pipeline.MonitoredChannels(guildID)
@@ -912,8 +1114,19 @@ func (b *Bot) handleIncomingGuildMessage(guildID, channelID, authorID snowflake.
 	if !speech.ShouldMonitorChannel(vcID, monitoredTC, channelID, true) {
 		return false
 	}
+	// Record last-seen watermark for monitored channels even for bot/ignored messages so
+	// INVALID_SESSION REST fallback starts tightly after the most recent observed message.
+	if messageID != 0 {
+		b.lastSeen.Record(guildID, channelID, messageID)
+	}
+	if isBot || isSystem {
+		return false
+	}
 	content := strings.TrimSpace(rawContent)
 	if shouldIgnoreTTSMessage(content) {
+		return false
+	}
+	if !b.msgDedup.Add(messageID) {
 		return false
 	}
 
@@ -937,9 +1150,10 @@ func (b *Bot) handleIncomingGuildMessage(guildID, channelID, authorID snowflake.
 	dictRules := b.dictCache.Get(ctx, guildID.String())
 	cancel()
 
-	if _, err := b.pipeline.EnqueueText(
+	if _, err := b.pipeline.EnqueueTextWithMessageID(
 		guildID,
 		channelID,
+		messageID,
 		content,
 		req,
 		dictRules,

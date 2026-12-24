@@ -10,11 +10,20 @@ import (
 	"github.com/disgoorg/snowflake/v2"
 )
 
+// HandoffCloseCode is the non-normal WebSocket close code (outside 1000/1001) sent when closing
+// Gateway and Voice Gateway connections during a deploy handoff so Discord preserves the session
+// and VC presence for seamless RESUME by the replacement container.
+const HandoffCloseCode = 4000
+
 // VoiceManager abstracts disgo voice.Manager for pipeline tests and runtime.
 type VoiceManager interface {
 	CreateConn(guildID snowflake.ID) voice.Conn
 	GetConn(guildID snowflake.ID) voice.Conn
 	Close(ctx context.Context)
+}
+
+type voiceConnRemover interface {
+	RemoveConn(guildID snowflake.ID)
 }
 
 // VoiceChannelInspector inspects live Discord channel types and VC member occupancy.
@@ -39,17 +48,40 @@ type SessionSnapshot struct {
 	AutoReadVCChat bool
 }
 
+// HandoffSessionState captures full active guild VC state and pending utterances for
+// both saving into and restoring from deploy handoff snapshots.
+type HandoffSessionState struct {
+	GuildID           snowflake.ID
+	VoiceChannelID    snowflake.ID
+	TextChannelID     snowflake.ID
+	AutoReadVCChat    bool
+	SelfMute          bool
+	SelfDeaf          bool
+	VoiceSessionID    string
+	VoiceEndpoint     string
+	VoiceToken        string
+	VCMemberIDs       []snowflake.ID
+	PendingUtterances []UtteranceTask
+	JoinedAt          time.Time
+}
+
 type guildSession struct {
-	guildID        snowflake.ID
-	voiceChannelID snowflake.ID
-	textChannelID  snowflake.ID
-	joinedAt       time.Time
-	autoReadVCChat bool
-	moving         bool
-	moveGen        uint64
-	queue          *GuildQueue
-	ctx            context.Context
-	cancel         context.CancelFunc
+	guildID         snowflake.ID
+	voiceChannelID  snowflake.ID
+	textChannelID   snowflake.ID
+	joinedAt        time.Time
+	autoReadVCChat  bool
+	selfMute        bool
+	selfDeaf        bool
+	moving          bool
+	awaitingHandoff bool
+	moveGen         uint64
+	voiceSessionID  string
+	voiceEndpoint   string
+	voiceToken      string
+	queue           *GuildQueue
+	ctx             context.Context
+	cancel          context.CancelFunc
 
 	// Fallback membership map when VoiceChannelInspector is unavailable (e.g. unit tests).
 	vcMembers map[snowflake.ID]map[snowflake.ID]struct{}
@@ -57,14 +89,13 @@ type guildSession struct {
 	skipGen    atomic.Uint64
 	workerOnce sync.Once
 
-	mu            sync.Mutex
-	conn          voice.Conn
-	stream        *sessionOpusProvider
-	workerDone    chan struct{}
-	synthCancel   context.CancelFunc
-	moveCancel    context.CancelFunc
-	voiceEndpoint string
-	voiceToken    string
+	mu             sync.Mutex
+	conn           voice.Conn
+	stream         *sessionOpusProvider
+	workerDone     chan struct{}
+	synthCancel    context.CancelFunc
+	preStartCancel context.CancelFunc
+	moveCancel     context.CancelFunc
 }
 
 func (s *guildSession) setMoveCancel(cancel context.CancelFunc) {

@@ -11,6 +11,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/disgoorg/snowflake/v2"
 )
 
 const (
@@ -312,8 +314,10 @@ func (w *WakeupGate) probeVersion(ctx context.Context) error {
 
 // UtteranceTask represents a queued TTS message (one or more prosody chunks) for synthesis/playback.
 type UtteranceTask struct {
-	Request SynthesisRequest
-	Chunks  []string
+	MessageID snowflake.ID     `json:"message_id,omitempty"`
+	ChannelID snowflake.ID     `json:"channel_id,omitempty"`
+	Request   SynthesisRequest `json:"request"`
+	Chunks    []string         `json:"chunks"`
 }
 
 // GuildQueue is a per-guild bounded FIFO queue (capacity 32) that buffers incoming chat utterances
@@ -354,6 +358,57 @@ func (q *GuildQueue) Push(task UtteranceTask) error {
 	return nil
 }
 
+// PushFront prepends task to the head of the queue (used when returning an unstarted
+// utterance during graceful drain so playback order is strictly preserved across handoff).
+func (q *GuildQueue) PushFront(task UtteranceTask) {
+	q.mu.Lock()
+	q.items = append(q.items, UtteranceTask{})
+	copy(q.items[1:], q.items[:len(q.items)-1])
+	q.items[0] = task
+	q.mu.Unlock()
+
+	select {
+	case q.signalCh <- struct{}{}:
+	default:
+	}
+}
+
+// Seed restores persisted pending utterances without dropping items if a prior PushFront
+// temporarily exceeded capacity (e.g. 33 items). Subsequent Push calls still enforce capacity.
+func (q *GuildQueue) Seed(tasks []UtteranceTask) {
+	if len(tasks) == 0 {
+		return
+	}
+	q.mu.Lock()
+	for _, task := range tasks {
+		if len(task.Chunks) == 0 && task.Request.Text == "" {
+			continue
+		}
+		q.items = append(q.items, task)
+	}
+	hasItems := len(q.items) > 0
+	q.mu.Unlock()
+
+	if hasItems {
+		select {
+		case q.signalCh <- struct{}{}:
+		default:
+		}
+	}
+}
+
+// Snapshot returns a shallow copy of all currently buffered tasks in FIFO order without removing them.
+func (q *GuildQueue) Snapshot() []UtteranceTask {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	if len(q.items) == 0 {
+		return nil
+	}
+	out := make([]UtteranceTask, len(q.items))
+	copy(out, q.items)
+	return out
+}
+
 // Pop removes and returns the oldest queued item, or (UtteranceTask{}, false) if empty.
 func (q *GuildQueue) Pop() (UtteranceTask, bool) {
 	q.mu.Lock()
@@ -386,12 +441,27 @@ func (q *GuildQueue) Len() int {
 
 // Wait blocks until an item is available or ctx is cancelled.
 func (q *GuildQueue) Wait(ctx context.Context) (UtteranceTask, bool) {
+	return q.WaitOrStop(ctx, nil)
+}
+
+// WaitOrStop blocks until an item is available, stopCh is closed, or ctx is cancelled.
+// If stopCh is already closed, WaitOrStop returns immediately without popping any item.
+func (q *GuildQueue) WaitOrStop(ctx context.Context, stopCh <-chan struct{}) (UtteranceTask, bool) {
 	for {
+		if stopCh != nil {
+			select {
+			case <-stopCh:
+				return UtteranceTask{}, false
+			default:
+			}
+		}
 		if item, ok := q.Pop(); ok {
 			return item, true
 		}
 		select {
 		case <-ctx.Done():
+			return UtteranceTask{}, false
+		case <-stopCh:
 			return UtteranceTask{}, false
 		case <-q.signalCh:
 		}

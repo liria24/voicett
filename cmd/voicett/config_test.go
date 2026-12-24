@@ -237,3 +237,55 @@ func TestLoadConfigOIDC(t *testing.T) {
 		t.Fatalf("unexpected OIDC config: %+v", cfg)
 	}
 }
+
+func TestLoadConfigRailwayDrainingSeconds(t *testing.T) {
+	t.Setenv("VOICEVOX_MODE", "embedded")
+	t.Setenv("VOICEVOX_VVM_TIER", "commercial")
+	t.Setenv("OIDC_ISSUER", "")
+	t.Setenv("RAILWAY_DEPLOYMENT_DRAINING_SECONDS", "")
+
+	cfg, err := LoadConfig()
+	if err != nil {
+		t.Fatalf("LoadConfig default draining: %v", err)
+	}
+	if cfg.ShutdownTimeout != 25*time.Second {
+		t.Fatalf("expected default ShutdownTimeout 25s, got %s", cfg.ShutdownTimeout)
+	}
+
+	t.Setenv("RAILWAY_DEPLOYMENT_DRAINING_SECONDS", "60")
+	cfg, err = LoadConfig()
+	if err != nil {
+		t.Fatalf("LoadConfig 60s draining: %v", err)
+	}
+	if cfg.ShutdownTimeout != 55*time.Second {
+		t.Fatalf("expected 55s ShutdownTimeout for 60s draining, got %s", cfg.ShutdownTimeout)
+	}
+
+	t.Setenv("RAILWAY_DEPLOYMENT_DRAINING_SECONDS", "10")
+	cfg, err = LoadConfig()
+	if err != nil {
+		t.Fatalf("LoadConfig 10s draining: %v", err)
+	}
+	if cfg.ShutdownTimeout != 5*time.Second {
+		t.Fatalf("expected 5s ShutdownTimeout for 10s draining, got %s", cfg.ShutdownTimeout)
+	}
+
+	t.Setenv("RAILWAY_DEPLOYMENT_DRAINING_SECONDS", "4")
+	cfg, err = LoadConfig()
+	if err != nil {
+		t.Fatalf("LoadConfig 4s draining: %v", err)
+	}
+	if cfg.ShutdownTimeout != 4*time.Second {
+		t.Fatalf("expected 4s ShutdownTimeout for short 4s draining, got %s", cfg.ShutdownTimeout)
+	}
+
+	t.Setenv("RAILWAY_DEPLOYMENT_DRAINING_SECONDS", "0")
+	if _, err := LoadConfig(); err == nil {
+		t.Fatal("expected error for RAILWAY_DEPLOYMENT_DRAINING_SECONDS=0")
+	}
+
+	t.Setenv("RAILWAY_DEPLOYMENT_DRAINING_SECONDS", "notanint")
+	if _, err := LoadConfig(); err == nil {
+		t.Fatal("expected error for invalid RAILWAY_DEPLOYMENT_DRAINING_SECONDS")
+	}
+}
