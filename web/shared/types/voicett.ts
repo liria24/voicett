@@ -318,6 +318,8 @@ export interface AdminFeedbackIssueCreateResponse {
     linked_issue: FeedbackLinkedIssue;
     already_existed: boolean;
     resolved_feedback: boolean;
+    link_saved?: boolean;
+    link_save_warning?: string;
     resolve_warning?: string;
     feedback_update?: AdminFeedbackUpdateResponse;
 }

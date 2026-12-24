@@ -1,14 +1,18 @@
 import { HTTPError } from "vite-hub/server";
-import { defineAdminApiHandler, readJsonObjectBody } from "../../utils/admin-api";
+import {
+    defineAdminApiHandler,
+    parsePositiveSafeInt,
+    readJsonObjectBody,
+} from "../../utils/admin-api";
 import { VoicettApiError, updateVoicettFeedbackStatus } from "../../utils/voicett-client";
 
 export default defineAdminApiHandler(
     async ({ event, env }) => {
         const body = await readJsonObjectBody(event);
 
-        const id = typeof body.id === "number" ? Math.trunc(body.id) : Number(body.id);
+        const id = parsePositiveSafeInt(body.id);
         const status = typeof body.status === "string" ? body.status.trim().toLowerCase() : "";
-        if (!Number.isSafeInteger(id) || id <= 0) {
+        if (id === null) {
             throw new HTTPError({
                 status: 400,
                 message: "Feedback id must be a positive integer.",

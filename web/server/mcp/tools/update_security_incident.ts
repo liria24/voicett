@@ -1,7 +1,10 @@
 import { defineMcpTool, McpToolError } from "vite-hub/mcp";
 import { z } from "zod";
 import { getRuntimeEnv } from "../../utils/runtime-env";
-import { updateSecurityIncidentStatus } from "../../utils/security-store";
+import {
+    SecurityIncidentConflictError,
+    updateSecurityIncidentStatus,
+} from "../../utils/security-store";
 
 export default defineMcpTool({
     title: "Update Security Incident",
@@ -34,13 +37,22 @@ export default defineMcpTool({
         const actor = caller?.clientName
             ? `mcp:${caller.clientName}:${caller.discordId}`
             : `mcp:${caller?.discordId ?? "owner"}`;
-        const { incident, counts } = await updateSecurityIncidentStatus(
-            env,
-            id,
-            status,
-            actor,
-            resolution_note,
-        );
+        let result;
+        try {
+            result = await updateSecurityIncidentStatus(
+                env,
+                id,
+                status,
+                actor,
+                resolution_note,
+            );
+        } catch (cause) {
+            if (cause instanceof SecurityIncidentConflictError) {
+                throw new McpToolError(cause.message, { cause });
+            }
+            throw cause;
+        }
+        const { incident, counts } = result;
         if (!incident) {
             throw new McpToolError(`Security incident #${id} was not found.`);
         }

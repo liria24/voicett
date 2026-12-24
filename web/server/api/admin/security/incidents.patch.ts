@@ -3,8 +3,17 @@ import type {
     AdminSecurityIncidentUpdateResponse,
     SecurityIncidentStatus,
 } from "../../../../shared/types/security";
-import { defineAdminApiHandler, readJsonObjectBody } from "../../../utils/admin-api";
-import { updateSecurityIncidentStatus } from "../../../utils/security-store";
+import {
+    defineAdminApiHandler,
+    parsePositiveSafeInt,
+    readJsonObjectBody,
+} from "../../../utils/admin-api";
+import {
+    SecurityIncidentConflictError,
+    updateSecurityIncidentStatus,
+} from "../../../utils/security-store";
+
+const MAX_RESOLUTION_NOTE_LENGTH = 500;
 
 const VALID_STATUSES = new Set<SecurityIncidentStatus>([
     "open",
@@ -17,8 +26,8 @@ export default defineAdminApiHandler(
     async ({ event, env, owner }): Promise<AdminSecurityIncidentUpdateResponse> => {
         const body = await readJsonObjectBody(event);
 
-        const id = typeof body.id === "number" ? Math.trunc(body.id) : Number(body.id);
-        if (!Number.isSafeInteger(id) || id <= 0) {
+        const id = parsePositiveSafeInt(body.id);
+        if (id === null) {
             throw new HTTPError({
                 status: 400,
                 message: "Incident id must be a positive integer.",
@@ -40,14 +49,44 @@ export default defineAdminApiHandler(
 
         const note =
             typeof body.resolution_note === "string" ? body.resolution_note.trim() : undefined;
+        if (note !== undefined && note.length > MAX_RESOLUTION_NOTE_LENGTH) {
+            throw new HTTPError({
+                status: 400,
+                message: `Resolution note must be at most ${MAX_RESOLUTION_NOTE_LENGTH} characters.`,
+                data: {
+                    error: "invalid_resolution_note",
+                    message: `Resolution note must be at most ${MAX_RESOLUTION_NOTE_LENGTH} characters.`,
+                },
+            });
+        }
 
-        const { incident, counts } = await updateSecurityIncidentStatus(
-            env,
-            id,
-            rawStatus as SecurityIncidentStatus,
-            owner.discordId,
-            note,
-        );
+        let result;
+        try {
+            result = await updateSecurityIncidentStatus(
+                env,
+                id,
+                rawStatus as SecurityIncidentStatus,
+                owner.discordId,
+                note,
+            );
+        } catch (err) {
+            if (err instanceof SecurityIncidentConflictError) {
+                throw new HTTPError({
+                    status: 409,
+                    message: err.message,
+                    data: {
+                        error: err.code,
+                        message: err.message,
+                        ...(err.activeIncidentId
+                            ? { active_incident_id: err.activeIncidentId }
+                            : {}),
+                    },
+                });
+            }
+            throw err;
+        }
+
+        const { incident, counts } = result;
         if (!incident) {
             throw new HTTPError({
                 status: 404,

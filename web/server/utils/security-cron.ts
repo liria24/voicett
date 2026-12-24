@@ -12,7 +12,9 @@ import {
 } from "./package-audit";
 import { fetchRailwayCostSnapshot } from "./railway-client";
 import {
-    observeKnownOrigin,
+    type BatchOriginObservationInput,
+    knownOriginBatchKey,
+    observeKnownOriginsBatch,
     readRailwayMemoryPressureMiB,
     readRailwayMonthlyThreshold,
     readSecurityMonitorState,
@@ -48,14 +50,24 @@ const CONSECUTIVE_DISCONNECTED_THRESHOLD = 3;
 const RATE_LIMIT_SPIKE_THRESHOLD = 20;
 const RATE_LIMIT_SCAN_WINDOW_MS = 65_000;
 const AUTH_SCAN_BATCH_LIMIT = 50;
+const AUTH_SAME_MS_EXTRA_PAGES = 5;
 const MAX_NOTIFICATIONS_PER_TICK = 5;
+
+interface SessionBoundaryCursor {
+    ms: number;
+    ids: Set<string>;
+    saturated: boolean;
+    lastId: string;
+}
+
+const sessionBoundaryCursors = new WeakMap<D1DatabaseLike, SessionBoundaryCursor>();
 
 interface SessionRow {
     id: string;
     user_id: string;
     ip_address: string | null;
     user_agent: string | null;
-    created_at: number;
+    created_at: number | null;
 }
 
 interface OAuthClientRow {
@@ -732,37 +744,51 @@ async function checkBetterAuthTables(
 ): Promise<boolean> {
     let changed = false;
     const isBootstrap = state.baseline_initialized === 0;
+    const prevBoundary = sessionBoundaryCursors.get(db);
+    const useCompositeCursor =
+        prevBoundary !== undefined &&
+        prevBoundary.saturated &&
+        prevBoundary.ms === state.last_session_created_at_ms;
 
-    const sessionStmt = db
-        .prepare(
-            `SELECT id, user_id, ip_address, user_agent, created_at
-             FROM session
-             WHERE created_at > ?
-             ORDER BY created_at ASC
-             LIMIT ?`,
-        )
-        .bind(state.last_session_created_at_ms, AUTH_SCAN_BATCH_LIMIT);
-
-    // Sargable index query on oauth_client(created_at); include NULL timestamps only during bootstrap.
-    const clientStmt = isBootstrap
+    const sessionStmt = useCompositeCursor
         ? db
               .prepare(
-                  `SELECT client_id, name, redirect_uris, created_at
-                   FROM oauth_client
-                   WHERE created_at IS NULL OR created_at > ?
-                   ORDER BY created_at ASC
+                  `SELECT id, user_id, ip_address, user_agent, created_at
+                   FROM session
+                   WHERE created_at > ? OR (created_at = ? AND id > ?)
+                   ORDER BY created_at ASC, id ASC
                    LIMIT ?`,
               )
-              .bind(state.last_oauth_client_created_at_ms, AUTH_SCAN_BATCH_LIMIT)
+              .bind(
+                  state.last_session_created_at_ms,
+                  state.last_session_created_at_ms,
+                  prevBoundary.lastId,
+                  AUTH_SCAN_BATCH_LIMIT,
+              )
         : db
               .prepare(
-                  `SELECT client_id, name, redirect_uris, created_at
-                   FROM oauth_client
-                   WHERE created_at > ?
-                   ORDER BY created_at ASC
+                  `SELECT id, user_id, ip_address, user_agent, created_at
+                   FROM session
+                   WHERE created_at >= ? OR created_at IS NULL
+                   ORDER BY COALESCE(created_at, 0) ASC, id ASC
                    LIMIT ?`,
               )
-              .bind(state.last_oauth_client_created_at_ms, AUTH_SCAN_BATCH_LIMIT);
+              .bind(state.last_session_created_at_ms, AUTH_SCAN_BATCH_LIMIT);
+
+    // Handle same-ms ties and NULL timestamps safely by excluding already-observed client_ids.
+    const clientStmt = db
+        .prepare(
+            `SELECT oc.client_id, oc.name, oc.redirect_uris, oc.created_at
+             FROM oauth_client oc
+             WHERE (oc.created_at >= ? OR oc.created_at IS NULL)
+               AND NOT EXISTS (
+                   SELECT 1 FROM security_known_origins sko
+                   WHERE sko.kind = 'oauth_client' AND sko.value = oc.client_id
+               )
+             ORDER BY COALESCE(oc.created_at, 0) ASC, oc.client_id ASC
+             LIMIT ?`,
+        )
+        .bind(state.last_oauth_client_created_at_ms, AUTH_SCAN_BATCH_LIMIT);
 
     const rateLimitCutoff = nowMs - RATE_LIMIT_SCAN_WINDOW_MS;
     const rateLimitStmt = db
@@ -803,50 +829,173 @@ async function checkBetterAuthTables(
         return false;
     }
 
+    const initialSessionBatchFull = sessions.length >= AUTH_SCAN_BATCH_LIMIT;
+    const initialClientBatchFull = clients.length >= AUTH_SCAN_BATCH_LIMIT;
+
+    // Drain any remaining same-millisecond tie rows when the initial 50-row batch is saturated.
+    let sameMsSaturated = false;
+    if (initialSessionBatchFull && sessions.length > 0) {
+        const lastInitial = sessions[sessions.length - 1];
+        const tieMs =
+            lastInitial &&
+            typeof lastInitial.created_at === "number" &&
+            Number.isFinite(lastInitial.created_at)
+                ? lastInitial.created_at
+                : null;
+        if (tieMs !== null && lastInitial) {
+            let afterId = lastInitial.id;
+            for (let page = 0; page < AUTH_SAME_MS_EXTRA_PAGES; page++) {
+                try {
+                    const extra = await db
+                        .prepare(
+                            `SELECT id, user_id, ip_address, user_agent, created_at
+                             FROM session
+                             WHERE created_at = ? AND id > ?
+                             ORDER BY id ASC
+                             LIMIT ?`,
+                        )
+                        .bind(tieMs, afterId, AUTH_SCAN_BATCH_LIMIT)
+                        .all<SessionRow>();
+                    const extraRows = extra.results ?? [];
+                    if (extraRows.length === 0) {
+                        break;
+                    }
+                    sessions.push(...extraRows);
+                    afterId = extraRows[extraRows.length - 1]?.id ?? afterId;
+                    if (extraRows.length < AUTH_SCAN_BATCH_LIMIT) {
+                        break;
+                    }
+                    if (page === AUTH_SAME_MS_EXTRA_PAGES - 1) {
+                        sameMsSaturated = true;
+                    }
+                } catch {
+                    break;
+                }
+            }
+        }
+    }
+
+    const toSafeCreatedMs = (raw: number | null | undefined): number =>
+        typeof raw === "number" && Number.isFinite(raw) ? raw : 0;
+
+    // Filter out sessions already processed at the exact cursor boundary millisecond.
+    const boundaryIds =
+        prevBoundary && prevBoundary.ms === state.last_session_created_at_ms
+            ? prevBoundary.ids
+            : null;
+    const newSessions = sessions.filter((sess) => {
+        const createdMs = toSafeCreatedMs(sess.created_at);
+        if (boundaryIds && createdMs === state.last_session_created_at_ms && boundaryIds.has(sess.id)) {
+            return false;
+        }
+        return true;
+    });
+
     // Only finalize bootstrap once all pre-existing history fits within the batch limit.
-    if (
-        isBootstrap &&
-        sessions.length < AUTH_SCAN_BATCH_LIMIT &&
-        clients.length < AUTH_SCAN_BATCH_LIMIT
-    ) {
+    if (isBootstrap && !initialSessionBatchFull && !initialClientBatchFull) {
         state.baseline_initialized = 1;
         changed = true;
     }
 
-    for (const sess of sessions) {
-        const createdMs = Number(sess.created_at ?? 0);
-        if (createdMs > state.last_session_created_at_ms) {
-            state.last_session_created_at_ms = createdMs;
+    // Advance cursors and update per-isolate boundary deduplication state.
+    let nextBoundaryMs = state.last_session_created_at_ms;
+    const nextBoundaryIds = new Set<string>(
+        prevBoundary && prevBoundary.ms === state.last_session_created_at_ms ? prevBoundary.ids : [],
+    );
+    let nextLastId =
+        prevBoundary && prevBoundary.ms === state.last_session_created_at_ms ? prevBoundary.lastId : "";
+
+    for (const sess of newSessions) {
+        const createdMs = toSafeCreatedMs(sess.created_at);
+        if (createdMs > nextBoundaryMs) {
+            nextBoundaryMs = createdMs;
+            nextBoundaryIds.clear();
+            nextBoundaryIds.add(sess.id);
+            nextLastId = sess.id;
+            changed = true;
+        } else if (createdMs === nextBoundaryMs) {
+            nextBoundaryIds.add(sess.id);
+            if (sess.id > nextLastId) {
+                nextLastId = sess.id;
+            }
+        }
+    }
+    if (nextBoundaryMs > state.last_session_created_at_ms) {
+        state.last_session_created_at_ms = nextBoundaryMs;
+    }
+    if (newSessions.length > 0) {
+        sessionBoundaryCursors.set(db, {
+            ms: state.last_session_created_at_ms,
+            ids: nextBoundaryIds,
+            saturated: sameMsSaturated || nextBoundaryIds.size >= AUTH_SCAN_BATCH_LIMIT,
+            lastId: nextLastId,
+        });
+    }
+
+    for (const client of clients) {
+        const createdMs = toSafeCreatedMs(client.created_at);
+        if (createdMs > state.last_oauth_client_created_at_ms) {
+            state.last_oauth_client_created_at_ms = createdMs;
             changed = true;
         }
+    }
+
+    // Batch & deduplicate all security_known_origins observations into a single D1 round-trip.
+    const batchInputs: BatchOriginObservationInput[] = [];
+    for (const sess of newSessions) {
         const ip = sess.ip_address?.trim();
         const ua = sess.user_agent?.trim();
-
-        if (isBootstrap) {
-            if (ip) {
-                await observeKnownOrigin(db, "owner_ip", ip, {
-                    label: "Initial baseline session",
-                    trusted: true,
-                    nowSec,
-                });
-            }
-            if (ua) {
-                await observeKnownOrigin(db, "owner_ua", ua.slice(0, 160), {
-                    label: "Initial baseline browser",
-                    trusted: true,
-                    nowSec,
-                });
-            }
-            continue;
+        if (ip) {
+            batchInputs.push({
+                kind: "owner_ip",
+                value: ip,
+                label: isBootstrap ? "Initial baseline session" : undefined,
+                trusted: isBootstrap,
+                seedIfEmpty: !isBootstrap,
+                nowSec,
+            });
         }
+        if (ua) {
+            batchInputs.push({
+                kind: "owner_ua",
+                value: ua.slice(0, 160),
+                label: isBootstrap ? "Initial baseline browser" : undefined,
+                trusted: isBootstrap,
+                seedIfEmpty: !isBootstrap,
+                nowSec,
+            });
+        }
+    }
+    for (const client of clients) {
+        batchInputs.push({
+            kind: "oauth_client",
+            value: client.client_id,
+            label: client.name ?? (isBootstrap ? "Existing MCP client" : undefined),
+            trusted: isBootstrap,
+            seedIfEmpty: false,
+            nowSec,
+        });
+    }
 
-        const ipObs = ip ? await observeKnownOrigin(db, "owner_ip", ip, { nowSec }) : null;
-        const uaObs = ua
-            ? await observeKnownOrigin(db, "owner_ua", ua.slice(0, 160), { nowSec })
-            : null;
+    const originResults = await observeKnownOriginsBatch(db, batchInputs);
 
-        if (ipObs?.isNew) {
-            const isBothNew = uaObs?.isNew === true;
+    if (!isBootstrap) {
+        const alertedIps = new Set<string>();
+        for (const sess of newSessions) {
+            const ip = sess.ip_address?.trim();
+            const ua = sess.user_agent?.trim();
+            if (!ip || alertedIps.has(ip)) {
+                continue;
+            }
+            const ipKey = knownOriginBatchKey("owner_ip", ip);
+            const ipObs = ipKey ? originResults.get(ipKey) : undefined;
+            if (!ipObs || !ipObs.isNew || ipObs.trusted) {
+                continue;
+            }
+            alertedIps.add(ip);
+            const uaKey = ua ? knownOriginBatchKey("owner_ua", ua.slice(0, 160)) : null;
+            const uaObs = uaKey ? originResults.get(uaKey) : undefined;
+            const isBothNew = uaObs !== undefined && uaObs.isNew && !uaObs.trusted;
             await trigger(
                 {
                     fingerprint: `auth:new_session_ip:${ip}`,
@@ -871,30 +1020,19 @@ async function checkBetterAuthTables(
                 },
             );
         }
-    }
 
-    for (const client of clients) {
-        const createdMs = Number(client.created_at ?? 0);
-        if (createdMs > state.last_oauth_client_created_at_ms) {
-            state.last_oauth_client_created_at_ms = createdMs;
-            changed = true;
-        }
-        const uris = parseRedirectUris(client.redirect_uris);
-
-        if (isBootstrap) {
-            await observeKnownOrigin(db, "oauth_client", client.client_id, {
-                label: client.name ?? "Existing MCP client",
-                trusted: true,
-                nowSec,
-            });
-            continue;
-        }
-
-        const obs = await observeKnownOrigin(db, "oauth_client", client.client_id, {
-            label: client.name ?? undefined,
-            nowSec,
-        });
-        if (obs.isNew) {
+        const alertedClients = new Set<string>();
+        for (const client of clients) {
+            if (alertedClients.has(client.client_id)) {
+                continue;
+            }
+            const clientKey = knownOriginBatchKey("oauth_client", client.client_id);
+            const obs = clientKey ? originResults.get(clientKey) : undefined;
+            if (!obs || !obs.isNew || obs.trusted) {
+                continue;
+            }
+            alertedClients.add(client.client_id);
+            const uris = parseRedirectUris(client.redirect_uris);
             const hasExternalRedirect = uris.some((uri) => !isLocalhostUri(uri));
             await trigger(
                 {

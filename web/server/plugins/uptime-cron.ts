@@ -9,6 +9,7 @@ import {
     resolveSourceControlConfig,
 } from "../utils/source-control-client";
 import {
+    planScheduledCronWarmups,
     pruneExpiredAuthRows,
     readD1Database,
     runUptimeCronCheck,
@@ -16,6 +17,7 @@ import {
 
 export default definePlugin((nitro) => {
     nitro.hooks.hook("cloudflare:scheduled", async ({ controller, env, context }) => {
+        const tickStartedAtMs = Date.now();
         const envRecord: EnvRecord = isRecord(env) ? env : {};
         const waitUntil =
             context && typeof context.waitUntil === "function"
@@ -29,16 +31,35 @@ export default definePlugin((nitro) => {
             });
             if (uptimeResult.crossedDayBoundary) {
                 const db = readD1Database(envRecord);
+                const maintenanceTasks: Array<{ label: string; promise: Promise<unknown> }> = [];
                 if (db) {
-                    await pruneExpiredAuthRows(db, controller.scheduledTime);
-                    await pruneExpiredSecurityRows(
-                        db,
-                        Math.floor(controller.scheduledTime / 1000),
+                    maintenanceTasks.push(
+                        {
+                            label: "pruneExpiredAuthRows",
+                            promise: pruneExpiredAuthRows(db, controller.scheduledTime),
+                        },
+                        {
+                            label: "pruneExpiredSecurityRows",
+                            promise: pruneExpiredSecurityRows(
+                                db,
+                                Math.floor(controller.scheduledTime / 1000),
+                            ),
+                        },
                     );
                 }
-                await deleteUnusedMcpClients().catch((err: unknown) => {
-                    console.warn("[uptime-cron] failed to prune unused MCP OAuth clients", err);
+                maintenanceTasks.push({
+                    label: "deleteUnusedMcpClients",
+                    promise: deleteUnusedMcpClients(),
                 });
+
+                const settled = await Promise.allSettled(maintenanceTasks.map((t) => t.promise));
+                for (let i = 0; i < settled.length; i++) {
+                    const outcome = settled[i];
+                    const task = maintenanceTasks[i];
+                    if (outcome?.status === "rejected" && task) {
+                        console.warn(`[uptime-cron] ${task.label} failed`, outcome.reason);
+                    }
+                }
             }
         } catch (err) {
             console.error("[uptime-cron] failed to record scheduled health check", err);
@@ -48,15 +69,17 @@ export default definePlugin((nitro) => {
             return;
         }
 
-        // Proactively keep the D1 + Edge Source Control cache warm so SSR loads instantaneously
-        // and security cron supply-chain checks hit cache with zero extra GitHub/OSV requests.
+        // Proactively keep the D1 + Edge Source Control cache warm on staggered minutes (:03 / :07)
+        // when the uptime check stayed healthy and within elapsed wall-clock budget.
         const scConfig = resolveSourceControlConfig(envRecord);
         if (scConfig.configured) {
-            const scheduledDate = new Date(controller.scheduledTime);
-            const minute = scheduledDate.getUTCMinutes();
-            const hour = scheduledDate.getUTCHours();
+            const warmupPlan = planScheduledCronWarmups({
+                scheduledTimeMs: controller.scheduledTime,
+                elapsedMs: Date.now() - tickStartedAtMs,
+                uptimeResult,
+            });
 
-            if (minute % 10 === 0) {
+            if (warmupPlan.runSourceControlWarmup) {
                 await fetchSourceControlSnapshot(envRecord, {
                     state: "open",
                     refresh: true,
@@ -67,7 +90,7 @@ export default definePlugin((nitro) => {
                 });
             }
 
-            if (hour % 6 === 0 && minute === 5) {
+            if (warmupPlan.runPackageAuditWarmup) {
                 await fetchSourceControlPackagesSnapshot(envRecord, {
                     refresh: true,
                     nowMs: controller.scheduledTime,

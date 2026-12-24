@@ -54,12 +54,31 @@ export default defineAdminApiHandler(
         );
 
         if (!result.sent) {
+            console.warn("[security-test-webhook] delivery failed", {
+                status: result.status,
+                error: result.error,
+            });
+            let friendlyMessage = "Discord webhook delivery failed. Please check server logs and retry.";
+            if (result.error === "webhook_timeout") {
+                friendlyMessage = "Discord webhook request timed out. Please try again.";
+            } else if (result.error === "webhook_network_error") {
+                friendlyMessage = "Unable to connect to Discord webhook. Please try again later.";
+            } else if (
+                result.status === 401 ||
+                result.status === 403 ||
+                result.status === 404
+            ) {
+                friendlyMessage =
+                    "Discord rejected the configured webhook URL. Verify SECURITY_WEBHOOK_URL.";
+            } else if (result.status === 429) {
+                friendlyMessage = "Discord webhook is currently rate-limited. Please retry shortly.";
+            }
             throw new HTTPError({
                 status: 502,
-                message: `Discord webhook delivery failed (${result.error ?? "unknown"}).`,
+                message: friendlyMessage,
                 data: {
                     error: "webhook_delivery_failed",
-                    message: `Discord webhook delivery failed (${result.error ?? "unknown"}).`,
+                    message: friendlyMessage,
                 },
             });
         }

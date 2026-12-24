@@ -13,14 +13,10 @@ import {
     securityBurstTracker,
 } from "./utils/security-request";
 import {
-    observeKnownOrigin,
-    readAllowedCountries,
-    readSecurityMonitorState,
-    recordSecurityEvent,
+    recordOwnerSignInSecurity,
     reportSecurityIncident,
     upsertSecurityIncident,
 } from "./utils/security-store";
-import { readD1Database } from "./utils/uptime-monitor";
 
 const DISCORD_SCOPES = ["identify"];
 // Keep cookieCache enabled: `@vite-hub/auth` requires `mcpOAuth(...)` inline inside `defineAuth`
@@ -65,88 +61,7 @@ async function recordOwnerSignInAnomaly(
 ): Promise<void> {
     const env = getRuntimeEnv(request);
     const net = extractRequestNetworkInfo(request);
-    const db = readD1Database(env);
-
-    await recordSecurityEvent(env, {
-        source: "auth",
-        eventType: "owner_login_success",
-        severity: "info",
-        actorId: discordId,
-        ipAddress: net.ipAddress,
-        country: net.country,
-        asn: net.asn,
-        userAgent: net.userAgent,
-        path: net.path,
-        summary: `Bot owner ${discordId} signed in${net.country ? ` from ${net.country}` : ""}`,
-    });
-
-    const allowedCountries = readAllowedCountries(env);
-    if (allowedCountries.length > 0 && net.country && !allowedCountries.includes(net.country)) {
-        await reportSecurityIncident(
-            env,
-            {
-                fingerprint: `auth:disallowed_country:${discordId}:${net.country}`,
-                category: "account_takeover",
-                severity: "high",
-                title: `Owner login from disallowed country (${net.country})`,
-                description: `Discord owner ${discordId} completed sign-in from ${net.country} (allowed: ${allowedCountries.join(", ")}).`,
-                evidence: {
-                    discord_id: discordId,
-                    ip: net.ipAddress,
-                    country: net.country,
-                    asn: net.asn,
-                    user_agent: net.userAgent,
-                },
-            },
-            {
-                source: "auth",
-                eventType: "owner_disallowed_country",
-                actorId: discordId,
-                net,
-                summary: `Owner login from disallowed country ${net.country}`,
-            },
-        );
-        return;
-    }
-
-    if (!db) {
-        return;
-    }
-    const state = await readSecurityMonitorState(db);
-    const [countryObs, asnObs] = await Promise.all([
-        net.country
-            ? observeKnownOrigin(db, "owner_country", net.country, {
-                  trusted: state.baseline_initialized === 0,
-              })
-            : Promise.resolve(null),
-        net.asn
-            ? observeKnownOrigin(db, "owner_asn", net.asn, {
-                  trusted: state.baseline_initialized === 0,
-              })
-            : Promise.resolve(null),
-    ]);
-
-    if (state.baseline_initialized === 1 && (countryObs?.isNew || asnObs?.isNew)) {
-        const isCountryNew = countryObs?.isNew === true;
-        await upsertSecurityIncident(env, {
-            fingerprint: isCountryNew
-                ? `auth:new_country:${discordId}:${net.country}`
-                : `auth:new_asn:${discordId}:${net.asn}`,
-            category: "account_takeover",
-            severity: isCountryNew ? "high" : "medium",
-            title: isCountryNew
-                ? `Owner login from previously unseen country (${net.country})`
-                : `Owner login from previously unseen ASN (${net.asn})`,
-            description: `Discord owner ${discordId} signed in from an unrecognized network origin.`,
-            evidence: {
-                discord_id: discordId,
-                ip: net.ipAddress,
-                country: net.country,
-                asn: net.asn,
-                user_agent: net.userAgent,
-            },
-        });
-    }
+    await recordOwnerSignInSecurity(env, { discordId, net });
 }
 
 async function mapDiscordProfileToUser(profile: DiscordProfileInput, request?: RequestLike) {

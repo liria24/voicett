@@ -76,9 +76,10 @@ describe("security-notifier", () => {
         ).toBe(true);
     });
 
-    test("sends Discord embed with allowed_mentions disabled and dashboard deep-link", async () => {
+    test("sends Discord embed with allowed_mentions disabled, redirect error guard, and dashboard deep-link", async () => {
         let capturedUrl = "";
         let capturedBody = "";
+        let capturedRedirect: RequestRedirect | undefined;
         const env: EnvRecord = {
             SECURITY_WEBHOOK_URL: VALID_WEBHOOK,
             PUBLIC_BASE_URL: "https://voicett.liria.me",
@@ -88,12 +89,14 @@ describe("security-notifier", () => {
             fetchImpl: async (input, init) => {
                 capturedUrl = String(input);
                 capturedBody = String(init?.body ?? "");
+                capturedRedirect = init?.redirect;
                 return new Response(null, { status: 204 });
             },
         });
 
         expect(res.sent).toBe(true);
         expect(capturedUrl).toBe(VALID_WEBHOOK);
+        expect(capturedRedirect).toBe("error");
         const payload = JSON.parse(capturedBody) as {
             allowed_mentions: { parse: string[] };
             embeds: Array<{ title: string; url: string; color: number }>;
@@ -101,6 +104,42 @@ describe("security-notifier", () => {
         expect(payload.allowed_mentions).toEqual({ parse: [] });
         expect(payload.embeds[0]?.url).toBe("https://voicett.liria.me/admin/security?incident=7");
         expect(payload.embeds[0]?.title).toContain("[HIGH]");
+    });
+
+    test("falls back to safe default origin when PUBLIC_BASE_URL has invalid scheme and sanitizes network errors", async () => {
+        let capturedBody = "";
+        const env: EnvRecord = {
+            SECURITY_WEBHOOK_URL: VALID_WEBHOOK,
+            PUBLIC_BASE_URL: "javascript:alert(1)",
+        };
+
+        const res = await sendDiscordSecurityAlert(env, SAMPLE_INCIDENT, {
+            fetchImpl: async (_input, init) => {
+                capturedBody = String(init?.body ?? "");
+                return new Response(null, { status: 204 });
+            },
+        });
+        expect(res.sent).toBe(true);
+        const payload = JSON.parse(capturedBody) as { embeds: Array<{ url: string }> };
+        expect(payload.embeds[0]?.url).toBe("https://voicett.liria.me/admin/security?incident=7");
+
+        const netErr = await sendDiscordSecurityAlert(env, SAMPLE_INCIDENT, {
+            fetchImpl: async () => {
+                throw new Error("ECONNREFUSED 10.0.0.5:443 secret-internal-host");
+            },
+        });
+        expect(netErr.sent).toBe(false);
+        expect(netErr.error).toBe("webhook_network_error");
+
+        const abortErr = await sendDiscordSecurityAlert(env, SAMPLE_INCIDENT, {
+            fetchImpl: async () => {
+                const err = new Error("aborted");
+                err.name = "AbortError";
+                throw err;
+            },
+        });
+        expect(abortErr.sent).toBe(false);
+        expect(abortErr.error).toBe("webhook_timeout");
     });
 
     test("skips safely when SECURITY_WEBHOOK_URL is unset or invalid", async () => {

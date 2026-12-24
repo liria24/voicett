@@ -15,6 +15,10 @@ export const UPTIME_STARTUP_RETRY_DELAY_MS = 2_000;
 export const UPTIME_PROBE_MAX_RETRIES = 2;
 export const UPTIME_STARTUP_MAX_RETRIES = 4;
 export const UPTIME_PROBE_MAX_RETRY_BUDGET_MS = 20_000;
+const MIN_RETRY_ATTEMPT_WINDOW_MS = 1_000;
+export const CRON_WARMUP_BUDGET_MS = 18_000;
+export const CRON_SOURCE_CONTROL_WARMUP_MINUTE_MOD = 3;
+export const CRON_PACKAGE_AUDIT_WARMUP_MINUTE = 7;
 const MINUTE_RETENTION_SECONDS = 96 * 3600; // 4 days (covers 72h + safe buffer)
 const HOURLY_RETENTION_SECONDS = 95 * 86400; // 95 days (covers 90d + safe buffer)
 
@@ -288,9 +292,9 @@ function classifyRetryForAttempt(
 
 /**
  * Probes the voicett bot `/health` endpoint with separate bounded slow/fast retry caps and a total
- * retry sleep budget covering transient network blips, Railway Volume deploy swaps (~3-8s),
- * OpenGateway startup, and Voice WS re-attach (~0.5-7s) while keeping hard-outage checks bounded
- * to <=25s (well inside the 60s Cloudflare Cron interval).
+ * wall-clock elapsed budget (HTTP attempts + retry sleeps <= 20s) covering transient network blips,
+ * Railway Volume deploy swaps (~3-8s), OpenGateway startup, and Voice WS re-attach (~0.5-7s)
+ * while guaranteeing hard-outage checks never overrun the 60s Cloudflare Cron interval.
  * Normal steady-state checks (including active utterance drains where `draining: true` and
  * `modules.voicett: true`) return immediately on the first attempt with zero extra latency.
  */
@@ -327,6 +331,7 @@ export async function probeBotHealth(
     );
     const normalizedBase = baseUrl.replace(/\/+$/, "");
 
+    const probeStartMs = nowFn();
     let attempt = await attemptHealthProbe(normalizedBase, fetchImpl, timeoutMs, nowFn);
     let retried = false;
     let slowRetries = 0;
@@ -344,7 +349,12 @@ export async function probeBotHealth(
         if (decision.kind === "fast" && fastRetries >= maxFastRetries) {
             break;
         }
-        if (decision.delayMs > 0 && totalRetryDelayMs + decision.delayMs > maxRetryBudgetMs) {
+        const delayMs = Math.max(0, decision.delayMs);
+        const wallElapsedMs = Math.max(0, nowFn() - probeStartMs);
+        const effectiveElapsedMs = Math.max(totalRetryDelayMs, wallElapsedMs);
+        const minAttemptWindowMs =
+            wallElapsedMs > 0 ? Math.min(timeoutMs, MIN_RETRY_ATTEMPT_WINDOW_MS) : 0;
+        if (effectiveElapsedMs + delayMs + minAttemptWindowMs > maxRetryBudgetMs) {
             break;
         }
         if (decision.kind === "slow") {
@@ -352,12 +362,20 @@ export async function probeBotHealth(
         } else {
             fastRetries++;
         }
-        totalRetryDelayMs += Math.max(0, decision.delayMs);
+        totalRetryDelayMs += delayMs;
         retried = true;
-        if (decision.delayMs > 0) {
-            await sleepImpl(decision.delayMs);
+        if (delayMs > 0) {
+            await sleepImpl(delayMs);
         }
-        attempt = await attemptHealthProbe(normalizedBase, fetchImpl, timeoutMs, nowFn);
+        const elapsedAfterSleepMs = Math.max(0, nowFn() - probeStartMs);
+        if (elapsedAfterSleepMs > 0 && elapsedAfterSleepMs >= maxRetryBudgetMs) {
+            break;
+        }
+        const attemptTimeoutMs =
+            elapsedAfterSleepMs > 0
+                ? Math.min(timeoutMs, Math.max(1, maxRetryBudgetMs - elapsedAfterSleepMs))
+                : timeoutMs;
+        attempt = await attemptHealthProbe(normalizedBase, fetchImpl, attemptTimeoutMs, nowFn);
     }
 
     if (!attempt.ok) {
@@ -909,6 +927,49 @@ export async function queryCachedAdminUptimeSnapshot(
         expiresAt: nowMs + ADMIN_UPTIME_CACHE_TTL_MS,
     });
     return snapshot;
+}
+
+export interface CronWarmupPlan {
+    runSourceControlWarmup: boolean;
+    runPackageAuditWarmup: boolean;
+    skippedReason?: "bot_down" | "budget_exceeded";
+}
+
+/**
+ * Schedules heavy Source Control (10m) and Package Audit (6h) warmups staggered off `:00` / `:05`
+ * so `00:00 UTC` daily pruning and 5m Go polls never collide, and skips non-essential warmups
+ * when the bot probe failed or consumed a large share of the 60s Cron tick budget.
+ */
+export function planScheduledCronWarmups(params: {
+    scheduledTimeMs: number;
+    elapsedMs: number;
+    uptimeResult?: RunUptimeCronResult;
+    warmupBudgetMs?: number;
+}): CronWarmupPlan {
+    if (params.uptimeResult?.status === "down") {
+        return {
+            runSourceControlWarmup: false,
+            runPackageAuditWarmup: false,
+            skippedReason: "bot_down",
+        };
+    }
+    const budgetMs = params.warmupBudgetMs ?? CRON_WARMUP_BUDGET_MS;
+    if (params.elapsedMs >= budgetMs) {
+        return {
+            runSourceControlWarmup: false,
+            runPackageAuditWarmup: false,
+            skippedReason: "budget_exceeded",
+        };
+    }
+
+    const scheduledDate = new Date(params.scheduledTimeMs);
+    const minute = scheduledDate.getUTCMinutes();
+    const hour = scheduledDate.getUTCHours();
+
+    return {
+        runSourceControlWarmup: minute % 10 === CRON_SOURCE_CONTROL_WARMUP_MINUTE_MOD,
+        runPackageAuditWarmup: hour % 6 === 0 && minute === CRON_PACKAGE_AUDIT_WARMUP_MINUTE,
+    };
 }
 
 const RATE_LIMIT_RETENTION_MS = 24 * 3600 * 1000;

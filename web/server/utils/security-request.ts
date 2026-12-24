@@ -244,29 +244,59 @@ const SCANNER_PROBE_PATTERNS: readonly RegExp[] = [
     /^\/(?:config|backup|dump|db|admin)\.(?:php|sql|bak|zip|tar|gz|yml|yaml|json)$/i,
 ];
 
+function decodePathnameSafely(pathname: string): string {
+    try {
+        return decodeURIComponent(pathname);
+    } catch {
+        return pathname.replace(/%[0-9a-fA-F]{2}/g, (match) => {
+            try {
+                return decodeURIComponent(match);
+            } catch {
+                return match;
+            }
+        });
+    }
+}
+
+function normalizeProbePathname(pathname: string): string {
+    let current = pathname;
+    if (current.includes("%")) {
+        current = decodePathnameSafely(current);
+    }
+    if (current.includes("//")) {
+        current = current.replace(/\/{2,}/g, "/");
+    }
+    return current;
+}
+
+function matchesRoutePrefix(path: string, prefix: string): boolean {
+    return path === prefix || path.startsWith(`${prefix}/`);
+}
+
 /**
  * Classifies well-known autonomous scanner probe paths with O(1) prefix rejection for normal routes.
  */
 export function classifyHighRiskProbePath(pathname: string): "secret_probe" | "scanner_probe" | null {
+    const normalized = normalizeProbePathname(pathname);
     if (
-        pathname.length <= 1 ||
-        pathname.startsWith("/admin") ||
-        pathname.startsWith("/api/") ||
-        pathname.startsWith("/uptime") ||
-        pathname.startsWith("/invite") ||
-        pathname.startsWith("/login") ||
-        pathname.startsWith("/oauth") ||
-        pathname.startsWith("/mcp") ||
-        pathname.startsWith("/_nuxt/") ||
-        pathname.startsWith("/.well-known/")
+        normalized.length <= 1 ||
+        matchesRoutePrefix(normalized, "/admin") ||
+        normalized.startsWith("/api/") ||
+        matchesRoutePrefix(normalized, "/uptime") ||
+        matchesRoutePrefix(normalized, "/invite") ||
+        matchesRoutePrefix(normalized, "/login") ||
+        matchesRoutePrefix(normalized, "/oauth") ||
+        matchesRoutePrefix(normalized, "/mcp") ||
+        normalized.startsWith("/_nuxt/") ||
+        normalized.startsWith("/.well-known/")
     ) {
         return null;
     }
-    if (IMMEDIATE_SECRET_PROBES.test(pathname)) {
+    if (IMMEDIATE_SECRET_PROBES.test(normalized)) {
         return "secret_probe";
     }
     for (const pattern of SCANNER_PROBE_PATTERNS) {
-        if (pattern.test(pathname)) {
+        if (pattern.test(normalized)) {
             return "scanner_probe";
         }
     }

@@ -15,6 +15,26 @@ import { VoicettApiError } from "./voicett-client";
 
 const ADMIN_401_WINDOW_MS = 5 * 60_000;
 const ADMIN_401_BURST_THRESHOLD = 5;
+const POSITIVE_INT_STRING_RE = /^[1-9]\d*$/;
+
+/**
+ * Strictly parses a positive safe integer from a JSON number or canonical base-10 numeric string.
+ * Rejects booleans (`true`), arrays (`[1]`), floats (`1.9`), leading zeros (`"01"`), and `<= 0`.
+ */
+export function parsePositiveSafeInt(raw: unknown): number | null {
+    if (typeof raw === "number") {
+        return Number.isSafeInteger(raw) && raw > 0 ? raw : null;
+    }
+    if (typeof raw === "string") {
+        const trimmed = raw.trim();
+        if (!POSITIVE_INT_STRING_RE.test(trimmed)) {
+            return null;
+        }
+        const parsed = Number(trimmed);
+        return Number.isSafeInteger(parsed) && parsed > 0 ? parsed : null;
+    }
+    return null;
+}
 
 export interface AdminApiContext {
     event: H3Event;
@@ -223,23 +243,21 @@ export function defineAdminApiHandler<T>(
             }
             const serialized = JSON.stringify(payload);
             const etag = computeWeakJsonEtag(serialized);
-            event.res.headers.set("ETag", etag);
+            const headers = new Headers(event.res.headers);
+            headers.set("Cache-Control", headers.get("Cache-Control") || "private, no-cache");
+            headers.set("ETag", etag);
             if (!refresh && etagMatchesHeader(event.req.headers.get("if-none-match"), etag)) {
+                headers.delete("Content-Type");
+                headers.delete("Content-Length");
                 return new Response(null, {
                     status: 304,
-                    headers: {
-                        "Cache-Control": "private, no-cache",
-                        ETag: etag,
-                    },
+                    headers,
                 });
             }
+            headers.set("Content-Type", "application/json; charset=utf-8");
             return new Response(serialized, {
                 status: 200,
-                headers: {
-                    "Content-Type": "application/json; charset=utf-8",
-                    "Cache-Control": "private, no-cache",
-                    ETag: etag,
-                },
+                headers,
             });
         } catch (err) {
             if (err instanceof HTTPError) {

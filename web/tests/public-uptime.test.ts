@@ -6,6 +6,8 @@ import {
     PUBLIC_UPTIME_FRESH_TTL_MS,
     PUBLIC_UPTIME_OUTAGE_TTL_MS,
     fetchPublicUptime,
+    isCacheableUptimeHtmlResponse,
+    isCacheableUptimeHtmlUrl,
     resetPublicUptimeCacheForTest,
 } from "../server/utils/public-uptime";
 import {
@@ -268,5 +270,178 @@ describe("Public uptime backed by D1 monitor", () => {
         expect(healthCalls).toBe(2);
         expect(staleRes.status).toBe("degraded");
         expect(staleRes.stale).toBe(true);
+    });
+
+    test("WB-L02: treats handoff_pending and draining cutovers as operational in fallback probe", async () => {
+        const baseMs = Date.UTC(2026, 11, 23, 12, 0, 0);
+
+        const pendingRes = await fetchPublicUptime(env, "72h", {
+            nowMs: baseMs,
+            fetchImpl: async () =>
+                new Response(
+                    JSON.stringify({
+                        status: "ok",
+                        boot_mode: "handoff_pending",
+                        draining: false,
+                        modules: { http: true, voicett: false },
+                    }),
+                    { status: 200 },
+                ),
+        });
+        expect(pendingRes.status).toBe("operational");
+
+        resetPublicUptimeCacheForTest();
+        resetVoicettCacheForTest();
+        const drainingRes = await fetchPublicUptime(env, "72h", {
+            nowMs: baseMs,
+            fetchImpl: async () =>
+                new Response(
+                    JSON.stringify({
+                        status: "ok",
+                        boot_mode: "cold",
+                        draining: true,
+                        modules: { http: true, voicett: false },
+                    }),
+                    { status: 200 },
+                ),
+        });
+        expect(drainingRes.status).toBe("operational");
+
+        resetPublicUptimeCacheForTest();
+        resetVoicettCacheForTest();
+        const resumedDisconnectedRes = await fetchPublicUptime(env, "72h", {
+            nowMs: baseMs,
+            fetchImpl: async () =>
+                new Response(
+                    JSON.stringify({
+                        status: "ok",
+                        boot_mode: "handoff_resumed",
+                        draining: false,
+                        modules: { http: true, voicett: false },
+                    }),
+                    { status: 200 },
+                ),
+        });
+        expect(resumedDisconnectedRes.status).toBe("degraded");
+    });
+
+    test("WB-M06 & WP-M01: checks uptime HTML cacheability without URL allocation and rejects private/no-store", () => {
+        expect(isCacheableUptimeHtmlUrl("https://voicett.liria.me/uptime")).toBe(true);
+        expect(isCacheableUptimeHtmlUrl("https://voicett.liria.me/uptime/")).toBe(true);
+        expect(isCacheableUptimeHtmlUrl("/uptime")).toBe(true);
+        expect(isCacheableUptimeHtmlUrl("https://voicett.liria.me/uptime?window=30d")).toBe(false);
+        expect(isCacheableUptimeHtmlUrl("https://voicett.liria.me/admin/security")).toBe(false);
+
+        expect(
+            isCacheableUptimeHtmlResponse(
+                new Response("<html>ok</html>", {
+                    status: 200,
+                    headers: {
+                        "content-type": "text/html; charset=utf-8",
+                        "cache-control": "public, max-age=30, s-maxage=60",
+                    },
+                }),
+            ),
+        ).toBe(true);
+        expect(
+            isCacheableUptimeHtmlResponse(
+                new Response("<html>private</html>", {
+                    status: 200,
+                    headers: {
+                        "content-type": "text/html; charset=utf-8",
+                        "cache-control": "private, max-age=60",
+                    },
+                }),
+            ),
+        ).toBe(false);
+        expect(
+            isCacheableUptimeHtmlResponse(
+                new Response("<html>no-store</html>", {
+                    status: 200,
+                    headers: {
+                        "content-type": "text/html; charset=utf-8",
+                        "cache-control": "no-store",
+                    },
+                }),
+            ),
+        ).toBe(false);
+        expect(
+            isCacheableUptimeHtmlResponse(
+                new Response("<html>cookie</html>", {
+                    status: 200,
+                    headers: {
+                        "content-type": "text/html; charset=utf-8",
+                        "set-cookie": "sid=abc",
+                    },
+                }),
+            ),
+        ).toBe(false);
+    });
+
+    test("WP-M04: prevents D1 recomputation stampede during SWR window across concurrent requests", async () => {
+        const baseMs = Date.UTC(2026, 11, 23, 14, 0, 0);
+        await runUptimeCronCheck(env, {
+            scheduledTimeMs: baseMs,
+            nowFn: () => baseMs,
+            fetchImpl: async () =>
+                new Response(
+                    JSON.stringify({ status: "ok", boot_id: "b1", modules: { voicett: true } }),
+                    { status: 200 },
+                ),
+            sleepImpl: noSleep,
+        });
+
+        // Seed a stale Edge Cache entry (70s old -> past 60s fresh TTL, within 300s SWR)
+        const stalePayload = {
+            status: "operational" as const,
+            checked_at: new Date(baseMs).toISOString(),
+            window: "72h" as const,
+            uptime: null,
+            stale: false,
+        };
+        let edgePutCount = 0;
+        const fakeEdgeCache = {
+            async match() {
+                return new Response(JSON.stringify(stalePayload), {
+                    status: 200,
+                    headers: { "Content-Type": "application/json" },
+                });
+            },
+            async put() {
+                edgePutCount++;
+                return undefined;
+            },
+        } as unknown as Cache;
+
+        let d1PrepareCount = 0;
+        const countedDb: D1DatabaseLike = {
+            prepare(query: string) {
+                d1PrepareCount++;
+                return db.prepare(query);
+            },
+        };
+        const bgTasks: Promise<unknown>[] = [];
+        const swrNowMs = baseMs + 70_000;
+
+        // 5 truly concurrent requests inside SWR window should trigger only ONE background D1 recompute
+        const responses = await Promise.all(
+            Array.from({ length: 5 }, (_, i) =>
+                fetchPublicUptime({ ...env, DB: countedDb }, "72h", {
+                    nowMs: swrNowMs + i * 50,
+                    edgeCache: fakeEdgeCache,
+                    waitUntil: (p) => {
+                        bgTasks.push(p);
+                    },
+                }),
+            ),
+        );
+        for (const res of responses) {
+            expect(res.status).toBe("operational");
+        }
+        await Promise.all(bgTasks);
+
+        // One computeFreshPublicUptime issues 3 D1 statements (earliest, hourly, monitor_state) + 1 edge put
+        expect(d1PrepareCount).toBe(3);
+        expect(edgePutCount).toBe(1);
     });
 });

@@ -1,10 +1,16 @@
 import { HTTPError } from "vite-hub/server";
 import type { FeedbackLinkedIssue } from "../../../../shared/types/source-control";
 import type { AdminFeedbackIssueCreateResponse } from "../../../../shared/types/voicett";
-import { defineAdminApiHandler, readJsonObjectBody } from "../../../utils/admin-api";
+import {
+    defineAdminApiHandler,
+    parsePositiveSafeInt,
+    readJsonObjectBody,
+} from "../../../utils/admin-api";
 import {
     checkFeedbackIssueDlp,
-    getFeedbackIssueLink,
+    commitFeedbackIssueReservation,
+    releaseFeedbackIssueReservation,
+    reserveFeedbackIssueCreation,
     saveFeedbackIssueLink,
 } from "../../../utils/feedback-issues";
 import { createRepositoryIssue, SourceControlError } from "../../../utils/source-control-client";
@@ -18,11 +24,8 @@ export default defineAdminApiHandler(
     async ({ event, env, owner }): Promise<AdminFeedbackIssueCreateResponse> => {
         const body = await readJsonObjectBody(event);
 
-        const feedbackId =
-            typeof body.feedback_id === "number"
-                ? Math.trunc(body.feedback_id)
-                : Number(body.feedback_id);
-        if (!Number.isSafeInteger(feedbackId) || feedbackId <= 0) {
+        const feedbackId = parsePositiveSafeInt(body.feedback_id);
+        if (feedbackId === null) {
             throw new HTTPError({
                 status: 400,
                 message: "feedback_id must be a positive integer.",
@@ -94,8 +97,9 @@ export default defineAdminApiHandler(
             });
         }
 
-        const existing = await getFeedbackIssueLink(env, feedbackId);
-        if (existing) {
+        const reservation = await reserveFeedbackIssueCreation(env, feedbackId);
+        if (reservation.status === "already_linked") {
+            const existing = reservation.linkedIssue;
             throw new HTTPError({
                 status: 409,
                 message: `Feedback #${feedbackId} is already linked to issue #${existing.issue_number}.`,
@@ -103,6 +107,16 @@ export default defineAdminApiHandler(
                     error: "issue_already_exists",
                     message: `Feedback #${feedbackId} is already linked to issue #${existing.issue_number}.`,
                     linked_issue: existing,
+                },
+            });
+        }
+        if (reservation.status === "in_progress") {
+            throw new HTTPError({
+                status: 409,
+                message: `GitHub issue creation is already in progress for feedback #${feedbackId}. Please wait a moment and retry.`,
+                data: {
+                    error: "issue_creation_in_progress",
+                    message: `GitHub issue creation is already in progress for feedback #${feedbackId}. Please wait a moment and retry.`,
                 },
             });
         }
@@ -115,6 +129,9 @@ export default defineAdminApiHandler(
                 labels,
             });
         } catch (err) {
+            if (reservation.status === "reserved") {
+                await releaseFeedbackIssueReservation(env, feedbackId);
+            }
             if (err instanceof SourceControlError) {
                 throw new HTTPError({
                     status: err.status,
@@ -137,19 +154,45 @@ export default defineAdminApiHandler(
             created_at: created.created_at,
         };
 
+        const persistLink = () =>
+            reservation.status === "reserved"
+                ? commitFeedbackIssueReservation(env, linkedIssue)
+                : saveFeedbackIssueLink(env, linkedIssue);
+
+        const linkSaveWarning =
+            "GitHub issue was created, but persisting the feedback-to-issue link in D1 failed. Avoid retrying immediately to prevent duplicate issues.";
+
         if (!resolveFeedback) {
-            await saveFeedbackIssueLink(env, linkedIssue);
+            const linkSaved = await persistLink();
+            if (!linkSaved) {
+                console.error("[feedback-issue] failed to persist feedback-to-issue link", {
+                    feedbackId,
+                    repo: linkedIssue.repo,
+                    issueNumber: linkedIssue.issue_number,
+                });
+            }
             return {
                 linked_issue: linkedIssue,
                 already_existed: false,
                 resolved_feedback: false,
+                link_saved: linkSaved,
+                ...(!linkSaved ? { link_save_warning: linkSaveWarning } : {}),
             };
         }
 
-        const [, updateRes] = await Promise.allSettled([
-            saveFeedbackIssueLink(env, linkedIssue),
+        const [saveRes, updateRes] = await Promise.allSettled([
+            persistLink(),
             updateVoicettFeedbackStatus(env, feedbackId, "resolved"),
         ]);
+        const linkSaved = saveRes.status === "fulfilled" && saveRes.value === true;
+        if (!linkSaved) {
+            console.error("[feedback-issue] failed to persist feedback-to-issue link", {
+                feedbackId,
+                repo: linkedIssue.repo,
+                issueNumber: linkedIssue.issue_number,
+                error: saveRes.status === "rejected" ? saveRes.reason : "write_returned_false",
+            });
+        }
 
         if (updateRes.status === "fulfilled") {
             const feedbackUpdate = updateRes.value;
@@ -157,6 +200,8 @@ export default defineAdminApiHandler(
                 linked_issue: linkedIssue,
                 already_existed: false,
                 resolved_feedback: true,
+                link_saved: linkSaved,
+                ...(!linkSaved ? { link_save_warning: linkSaveWarning } : {}),
                 feedback_update: {
                     ...feedbackUpdate,
                     item: {
@@ -170,6 +215,8 @@ export default defineAdminApiHandler(
             linked_issue: linkedIssue,
             already_existed: false,
             resolved_feedback: false,
+            link_saved: linkSaved,
+            ...(!linkSaved ? { link_save_warning: linkSaveWarning } : {}),
             resolve_warning:
                 "GitHub issue was created, but resolving the feedback item failed. You can resolve it manually.",
         };
