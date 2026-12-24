@@ -22,11 +22,23 @@ func isFractionBoundaryDisallowed(b byte) bool {
 	return b == '/' || b == ':' || b == '.' || b == '-' || b == '_'
 }
 
+func isASCIIString(s string) bool {
+	for i := 0; i < len(s); i++ {
+		if s[i] >= utf8.RuneSelf {
+			return false
+		}
+	}
+	return true
+}
+
 // preprocessChibiText NFKC-normalizes text and expands standalone 2-part integer fractions
 // (e.g. "1/4" -> "4分の1") that CTC-based chibi-yomi cannot read in reverse order.
 // Dates (e.g. "2026/12/20"), multi-slash chains, URLs, and zero denominators are left untouched.
 func preprocessChibiText(raw string) string {
-	s := norm.NFKC.String(raw)
+	s := raw
+	if !isASCIIString(s) && !norm.NFKC.IsNormalString(s) {
+		s = norm.NFKC.String(s)
+	}
 	if !strings.ContainsRune(s, '/') {
 		return collapseWhitespace(s)
 	}

@@ -200,7 +200,7 @@ func (b *Bot) handleJoinOpenSettings(e *events.ComponentInteractionCreate) {
 	defer cancel()
 	guildStr := e.GuildID().String()
 	canManage := hasManageGuild(e.Member())
-	cfg, err := b.store.GetGuildSettings(ctx, guildStr)
+	cfg, err := b.loadGuildSettings(ctx, guildStr)
 	if err != nil {
 		b.logger.Error("failed to load guild settings from panel", slog.String("guild_id", guildStr), slog.Any("err", err))
 		b.replyComponentEphemeral(e, errMsgGenericLoad)

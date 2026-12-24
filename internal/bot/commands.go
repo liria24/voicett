@@ -295,13 +295,15 @@ func (b *Bot) handleJoinCommand(e *events.ApplicationCommandInteractionCreate, d
 	}
 	initialMembers[e.User().ID] = struct{}{}
 
-	panelPosted := make(chan struct{})
+	panelResult := make(chan bool, 1)
 	if err := b.pipeline.Join(context.Background(), guildID, vcID, textChID, initialMembers, func(openErr error) {
 		if openErr == nil {
 			return
 		}
 		b.logger.Error("async voice open failed", slog.String("guild_id", guildID.String()), slog.Any("err", openErr))
-		<-panelPosted
+		if ok := <-panelResult; !ok {
+			return
+		}
 		uCtx, uCancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer uCancel()
 		errCard := []discord.LayoutComponent{
@@ -324,26 +326,25 @@ func (b *Bot) handleJoinCommand(e *events.ApplicationCommandInteractionCreate, d
 		return
 	}
 
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
-
-	cfg := b.defaultGuildSettings(guildID.String())
-	if b.store != nil {
-		if loaded, err := b.store.GetGuildSettings(ctx, guildID.String()); err == nil {
-			cfg = loaded
-		} else {
-			b.logger.Warn("failed to load guild settings on /join", slog.String("guild_id", guildID.String()), slog.Any("err", err))
-		}
+	ctx, cancel := context.WithTimeout(context.Background(), 1500*time.Millisecond)
+	cfg, cfgErr := b.loadGuildSettings(ctx, guildID.String())
+	cancel()
+	if cfgErr != nil {
+		b.logger.Warn("failed to load guild settings on /join", slog.String("guild_id", guildID.String()), slog.Any("err", cfgErr))
+		cfg = b.defaultGuildSettings(guildID.String())
 	}
 	b.pipeline.SetAutoReadVCChat(guildID, cfg.AutoReadTextInVoice)
-	// Trigger caller-only prewarm ONLY after Join succeeds (Open JTalk callers never wake voicevox-go).
-	b.handleJoinPrewarm(guildID, e.User().ID)
 
 	panel := ttsui.BuildJoinPanelComponents(vcID, textChID, toGuildSettingsView(cfg), botAvatarURL(e.Client()))
-	if err := e.CreateMessage(discord.NewMessageCreateV2(panel...)); err != nil {
+	err := e.CreateMessage(discord.NewMessageCreateV2(panel...))
+	if err != nil {
 		b.logger.Warn("failed to send /join control panel", slog.String("guild_id", guildID.String()), slog.Any("err", err))
 	}
-	close(panelPosted)
+	panelResult <- (err == nil)
+	close(panelResult)
+
+	// Trigger caller-only prewarm asynchronously after the initial 3s interaction response is sent.
+	go b.handleJoinPrewarm(guildID, e.User().ID)
 }
 
 func (b *Bot) handleSimpleCommand(e *events.ApplicationCommandInteractionCreate, data discord.SlashCommandInteractionData, action string) {
@@ -421,7 +422,7 @@ func validateVoiceSetParams(provider string, pitchOpt *float64, alphaOpt *float6
 	switch provider {
 	case speech.ProviderVoicevox:
 		if alphaOpt != nil {
-			return 0, nil, fmt.Errorf("声質・声の太さ（`alpha`）は Open JTalk 専用の設定です（VOICEVOX では指定できません）。")
+			return 0, nil, fmt.Errorf("声質・声の太さは Open JTalk 専用の設定です（VOICEVOX では指定できません）。")
 		}
 		if pitchOpt != nil {
 			if *pitchOpt < speech.MinVoicevoxPitch || *pitchOpt > speech.MaxVoicevoxPitch {
@@ -433,7 +434,7 @@ func validateVoiceSetParams(provider string, pitchOpt *float64, alphaOpt *float6
 		return pitch, nil, nil
 	case speech.ProviderChibi:
 		if alphaOpt != nil {
-			return 0, nil, fmt.Errorf("声質・声の太さ（`alpha`）は Open JTalk 専用の設定です（Chibi-TTS では指定できません）。")
+			return 0, nil, fmt.Errorf("声質・声の太さは Open JTalk 専用の設定です（Chibi-TTS では指定できません）。")
 		}
 		if pitchOpt != nil {
 			if *pitchOpt < speech.MinChibiPitch || *pitchOpt > speech.MaxChibiPitch {
@@ -512,12 +513,7 @@ func (b *Bot) patchUserVoice(ctx context.Context, guildID, userID string, voiceO
 		return speech.SynthesisRequest{}, store.GuildSettings{}, "", "", fmt.Errorf("%s", errMsgGenericLoad)
 	}
 
-	prefGuildID := ""
-	scopeLabel := "全サーバー共通"
-	if source == "guild_override" {
-		prefGuildID = guildID
-		scopeLabel = "このサーバー限定"
-	}
+	prefGuildID, _, scopeLabel := resolveEditableUserScope(source, guildID)
 
 	next := store.UserPref{
 		GuildID:    prefGuildID,
@@ -643,7 +639,7 @@ func (b *Bot) handleSettingsCommand(e *events.ApplicationCommandInteractionCreat
 		return
 	}
 
-	cfg, err := b.store.GetGuildSettings(ctx, guildID)
+	cfg, err := b.loadGuildSettings(ctx, guildID)
 	if err != nil {
 		b.logger.Error("failed to get guild settings", slog.String("guild_id", guildID), slog.Any("err", err))
 		b.editDeferred(e, errMsgGenericLoad)
@@ -930,7 +926,7 @@ func (b *Bot) resolveAutocompleteProvider(ctx context.Context, guildID, userID, 
 	}
 	if guildID != "" && b.store != nil {
 		if cmdName == "settings" {
-			if cfg, err := b.store.GetGuildSettings(ctx, guildID); err == nil && cfg.DefaultProvider != "" {
+			if cfg, err := b.loadGuildSettings(ctx, guildID); err == nil && cfg.DefaultProvider != "" {
 				return cfg.DefaultProvider
 			}
 		} else if userID != "" {
@@ -949,98 +945,161 @@ func encodeCrossEngineVoiceValue(provider, voiceID string, styleID int) string {
 	return fmt.Sprintf("%s:%s", provider, voiceID)
 }
 
+type voiceSearchEntry struct {
+	choice    discord.AutocompleteChoiceString
+	nameLower string
+	idLower   string
+	provLower string
+	rawProv   string
+}
+
+func (b *Bot) invalidateVoiceSearchIndex() {
+	b.voiceSearchMu.Lock()
+	b.voiceSearchDef = nil
+	b.voiceSearchIdx = nil
+	b.voiceSearchAt = time.Time{}
+	b.voiceSearchMu.Unlock()
+}
+
+func (b *Bot) ensureVoiceSearchIndex() ([]discord.AutocompleteChoice, []voiceSearchEntry) {
+	synced := b.catalog.IsSynced()
+	now := b.nowFn()
+	b.voiceSearchMu.RLock()
+	if len(b.voiceSearchIdx) > 0 && b.voiceSearchSynced == synced && now.Sub(b.voiceSearchAt) < 30*time.Second {
+		def := b.voiceSearchDef
+		idx := b.voiceSearchIdx
+		b.voiceSearchMu.RUnlock()
+		return def, idx
+	}
+	b.voiceSearchMu.RUnlock()
+
+	vvLabel := ttsui.FormatProviderName(speech.ProviderVoicevox)
+	vvLabelLower := strings.ToLower(vvLabel)
+	chibiLabel := ttsui.FormatProviderName(speech.ProviderChibi)
+	chibiLabelLower := strings.ToLower(chibiLabel)
+	ojtLabel := ttsui.FormatProviderName(speech.ProviderOpenJTalk)
+	ojtLabelLower := strings.ToLower(ojtLabel)
+
+	groups := b.catalog.Speakers()
+	def := make([]discord.AutocompleteChoice, 0, 25)
+	vvLimit := min(13, len(groups))
+	for i := 0; i < vvLimit && len(def) < 25; i++ {
+		st := groups[i].PreferredStyle()
+		def = append(def, discord.AutocompleteChoiceString{
+			Name:  clampChoiceName(fmt.Sprintf("%s — %s", st.DisplayName(), vvLabel)),
+			Value: encodeCrossEngineVoiceValue(speech.ProviderVoicevox, "", st.ID),
+		})
+	}
+	chibiVoices := speech.ChibiVoices()
+	for _, v := range chibiVoices {
+		if len(def) >= 25 {
+			break
+		}
+		def = append(def, discord.AutocompleteChoiceString{
+			Name:  clampChoiceName(fmt.Sprintf("%s — %s", v.Name, chibiLabel)),
+			Value: encodeCrossEngineVoiceValue(speech.ProviderChibi, v.ID, 0),
+		})
+	}
+	ojtVoices := speech.OpenJTalkVoices()
+	for _, v := range ojtVoices {
+		if len(def) >= 25 {
+			break
+		}
+		def = append(def, discord.AutocompleteChoiceString{
+			Name:  clampChoiceName(fmt.Sprintf("%s — %s", v.Name, ojtLabel)),
+			Value: encodeCrossEngineVoiceValue(speech.ProviderOpenJTalk, v.ID, 0),
+		})
+	}
+
+	allStyles := b.catalog.All()
+	idx := make([]voiceSearchEntry, 0, len(allStyles)+len(chibiVoices)+len(ojtVoices))
+	for _, st := range allStyles {
+		dn := st.DisplayName()
+		idStr := strconv.Itoa(st.ID)
+		idx = append(idx, voiceSearchEntry{
+			choice: discord.AutocompleteChoiceString{
+				Name:  clampChoiceName(fmt.Sprintf("%s — %s", dn, vvLabel)),
+				Value: encodeCrossEngineVoiceValue(speech.ProviderVoicevox, "", st.ID),
+			},
+			nameLower: strings.ToLower(dn),
+			idLower:   idStr,
+			provLower: vvLabelLower,
+			rawProv:   speech.ProviderVoicevox,
+		})
+	}
+	for _, v := range chibiVoices {
+		idx = append(idx, voiceSearchEntry{
+			choice: discord.AutocompleteChoiceString{
+				Name:  clampChoiceName(fmt.Sprintf("%s — %s", v.Name, chibiLabel)),
+				Value: encodeCrossEngineVoiceValue(speech.ProviderChibi, v.ID, 0),
+			},
+			nameLower: strings.ToLower(v.Name),
+			idLower:   strings.ToLower(v.ID),
+			provLower: chibiLabelLower,
+			rawProv:   speech.ProviderChibi,
+		})
+	}
+	for _, v := range ojtVoices {
+		idx = append(idx, voiceSearchEntry{
+			choice: discord.AutocompleteChoiceString{
+				Name:  clampChoiceName(fmt.Sprintf("%s — %s", v.Name, ojtLabel)),
+				Value: encodeCrossEngineVoiceValue(speech.ProviderOpenJTalk, v.ID, 0),
+			},
+			nameLower: strings.ToLower(v.Name),
+			idLower:   strings.ToLower(v.ID),
+			provLower: ojtLabelLower,
+			rawProv:   speech.ProviderOpenJTalk,
+		})
+	}
+
+	b.voiceSearchMu.Lock()
+	b.voiceSearchSynced = synced
+	b.voiceSearchAt = now
+	b.voiceSearchDef = def
+	b.voiceSearchIdx = idx
+	b.voiceSearchMu.Unlock()
+	return def, idx
+}
+
 func (b *Bot) searchCrossEngineVoices(query string, limit int) []discord.AutocompleteChoice {
 	if limit <= 0 || limit > 25 {
 		limit = 25
 	}
+	def, idx := b.ensureVoiceSearchIndex()
 	q := strings.ToLower(strings.TrimSpace(query))
-
-	type scoredChoice struct {
-		score  int
-		choice discord.AutocompleteChoiceString
-	}
-
 	if q == "" {
-		out := make([]discord.AutocompleteChoice, 0, limit)
-		groups := b.catalog.Speakers()
-		vvLimit := min(13, len(groups))
-		for i := 0; i < vvLimit && len(out) < limit; i++ {
-			st := groups[i].PreferredStyle()
-			out = append(out, discord.AutocompleteChoiceString{
-				Name:  clampChoiceName(fmt.Sprintf("%s — %s", st.DisplayName(), ttsui.FormatProviderName(speech.ProviderVoicevox))),
-				Value: encodeCrossEngineVoiceValue(speech.ProviderVoicevox, "", st.ID),
-			})
+		if len(def) <= limit {
+			return def
 		}
-		for _, v := range speech.ChibiVoices() {
-			if len(out) >= limit {
-				break
+		return def[:limit]
+	}
+
+	prefixMatches := make([]discord.AutocompleteChoice, 0, min(limit, 8))
+	otherMatches := make([]discord.AutocompleteChoice, 0, min(limit, 8))
+
+	for i := range idx {
+		ent := &idx[i]
+		if !strings.Contains(ent.nameLower, q) &&
+			!strings.Contains(ent.idLower, q) &&
+			!strings.Contains(ent.provLower, q) &&
+			!strings.Contains(ent.rawProv, q) {
+			continue
+		}
+		if strings.HasPrefix(ent.nameLower, q) || strings.HasPrefix(ent.idLower, q) {
+			prefixMatches = append(prefixMatches, ent.choice)
+			if len(prefixMatches) >= limit {
+				return prefixMatches[:limit]
 			}
-			out = append(out, discord.AutocompleteChoiceString{
-				Name:  clampChoiceName(fmt.Sprintf("%s — %s", v.Name, ttsui.FormatProviderName(speech.ProviderChibi))),
-				Value: encodeCrossEngineVoiceValue(speech.ProviderChibi, v.ID, 0),
-			})
-		}
-		for _, v := range speech.OpenJTalkVoices() {
-			if len(out) >= limit {
-				break
-			}
-			out = append(out, discord.AutocompleteChoiceString{
-				Name:  clampChoiceName(fmt.Sprintf("%s — %s", v.Name, ttsui.FormatProviderName(speech.ProviderOpenJTalk))),
-				Value: encodeCrossEngineVoiceValue(speech.ProviderOpenJTalk, v.ID, 0),
-			})
-		}
-		return out
-	}
-
-	var prefixMatches []scoredChoice
-	var otherMatches []scoredChoice
-
-	addMatch := func(displayName, idStr, provider, value string) {
-		provLabel := ttsui.FormatProviderName(provider)
-		hayName := strings.ToLower(displayName)
-		hayID := strings.ToLower(idStr)
-		hayProv := strings.ToLower(provLabel)
-		hayProvRaw := strings.ToLower(provider)
-		if !strings.Contains(hayName, q) && !strings.Contains(hayID, q) && !strings.Contains(hayProv, q) && !strings.Contains(hayProvRaw, q) {
-			return
-		}
-		item := scoredChoice{
-			choice: discord.AutocompleteChoiceString{
-				Name:  clampChoiceName(fmt.Sprintf("%s — %s", displayName, provLabel)),
-				Value: value,
-			},
-		}
-		if strings.HasPrefix(hayName, q) || strings.HasPrefix(hayID, q) {
-			prefixMatches = append(prefixMatches, item)
-		} else {
-			otherMatches = append(otherMatches, item)
+		} else if len(prefixMatches)+len(otherMatches) < limit {
+			otherMatches = append(otherMatches, ent.choice)
 		}
 	}
 
-	for _, st := range b.catalog.All() {
-		addMatch(st.DisplayName(), strconv.Itoa(st.ID), speech.ProviderVoicevox, encodeCrossEngineVoiceValue(speech.ProviderVoicevox, "", st.ID))
+	need := limit - len(prefixMatches)
+	if len(otherMatches) > need {
+		otherMatches = otherMatches[:need]
 	}
-	for _, v := range speech.ChibiVoices() {
-		addMatch(v.Name, v.ID, speech.ProviderChibi, encodeCrossEngineVoiceValue(speech.ProviderChibi, v.ID, 0))
-	}
-	for _, v := range speech.OpenJTalkVoices() {
-		addMatch(v.Name, v.ID, speech.ProviderOpenJTalk, encodeCrossEngineVoiceValue(speech.ProviderOpenJTalk, v.ID, 0))
-	}
-
-	out := make([]discord.AutocompleteChoice, 0, min(limit, len(prefixMatches)+len(otherMatches)))
-	for _, sc := range prefixMatches {
-		if len(out) >= limit {
-			return out
-		}
-		out = append(out, sc.choice)
-	}
-	for _, sc := range otherMatches {
-		if len(out) >= limit {
-			return out
-		}
-		out = append(out, sc.choice)
-	}
-	return out
+	return append(prefixMatches, otherMatches...)
 }
 
 func (b *Bot) parseCrossEngineVoiceSelection(raw string) (provider, voiceID string, styleID int, label string, err error) {
@@ -1175,45 +1234,56 @@ func (b *Bot) onAutocomplete(e *events.AutocompleteInteractionCreate) {
 		guildID := e.GuildID().String()
 		canManage := hasManageGuild(e.Member())
 		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-		cfg, cfgErr := b.settingsCache.GetGuildSettings(ctx, b.store, guildID)
-		if cfgErr == nil && !canManage && !cfg.AllowMemberDict {
-			cancel()
-			_ = e.AutocompleteResult(nil)
-			return
-		}
-		entries, err := b.store.ListDictEntries(ctx, guildID)
+		choices := b.dictRemoveAutocompleteChoices(ctx, guildID, query, canManage)
 		cancel()
-		if err != nil {
-			_ = e.AutocompleteResult(nil)
-			return
-		}
-		q := strings.ToLower(query)
-		choices := make([]discord.AutocompleteChoice, 0, min(25, len(entries)))
-		for _, ent := range entries {
-			if ent.IsRegex && !canManage {
-				continue
-			}
-			idStr := "#" + strconv.FormatInt(ent.EntryID, 10)
-			if q != "" &&
-				!strings.Contains(strings.ToLower(ent.Pattern), q) &&
-				!strings.Contains(strings.ToLower(ent.Replacement), q) &&
-				!strings.Contains(idStr, q) {
-				continue
-			}
-			prefix := ""
-			if ent.IsRegex {
-				prefix = "[正規表現] "
-			}
-			choices = append(choices, discord.AutocompleteChoiceString{
-				Name:  clampChoiceName(prefix + fmt.Sprintf("%s → %s (%s)", ent.Pattern, ent.Replacement, idStr)),
-				Value: strconv.FormatInt(ent.EntryID, 10),
-			})
-			if len(choices) >= 25 {
-				break
-			}
-		}
 		_ = e.AutocompleteResult(choices)
 	}
+}
+
+func (b *Bot) dictRemoveAutocompleteChoices(ctx context.Context, guildID, query string, canManage bool) []discord.AutocompleteChoice {
+	if b.store == nil || guildID == "" {
+		return nil
+	}
+	cfg, cfgErr := b.loadGuildSettings(ctx, guildID)
+	if !canManage && (cfgErr != nil || !cfg.AllowMemberDict) {
+		if cfgErr != nil {
+			b.logger.Warn("failed to load guild settings for /dict remove autocomplete; failing closed",
+				slog.String("guild_id", guildID),
+				slog.Any("err", cfgErr),
+			)
+		}
+		return nil
+	}
+	entries, err := b.dictCache.GetEntries(ctx, guildID)
+	if err != nil {
+		return nil
+	}
+	q := strings.ToLower(strings.TrimSpace(query))
+	choices := make([]discord.AutocompleteChoice, 0, min(25, len(entries)))
+	for i := range entries {
+		item := &entries[i]
+		if item.Entry.IsRegex && !canManage {
+			continue
+		}
+		if q != "" &&
+			!strings.Contains(item.PatternLower, q) &&
+			!strings.Contains(item.ReplacementLower, q) &&
+			!strings.Contains(item.IDTag, q) {
+			continue
+		}
+		prefix := ""
+		if item.Entry.IsRegex {
+			prefix = "[正規表現] "
+		}
+		choices = append(choices, discord.AutocompleteChoiceString{
+			Name:  clampChoiceName(prefix + fmt.Sprintf("%s → %s (%s)", item.Entry.Pattern, item.Entry.Replacement, item.IDTag)),
+			Value: strconv.FormatInt(item.Entry.EntryID, 10),
+		})
+		if len(choices) >= 25 {
+			break
+		}
+	}
+	return choices
 }
 
 func (b *Bot) parseVoiceSelection(provider, raw string) (voiceID string, styleID int, label string, err error) {

@@ -297,3 +297,34 @@ func TestCGOOpusRescale48kMonoAndDrainIdle(t *testing.T) {
 		t.Fatalf("expected pools repopulated after DrainIdle, got dec48=%d mono=%d", len(enc.dec48kPool), len(enc.monoPool))
 	}
 }
+
+func TestCGOOpusOutputCapacityTrimmedAndHugeGainClamped(t *testing.T) {
+	enc := NewOpusEncoder().(*cgoOpusEncoder)
+	defer func() { _ = enc.Close() }()
+
+	// 10s of 24kHz mono audio (500 frames) verifies trimmed capacity (PIPE-19).
+	totalSamples := 500 * opusFrameSamples24k
+	wave := make([]float32, totalSamples)
+	for i := range wave {
+		wave[i] = float32(0.25 * math.Sin(2*math.Pi*440*float64(i)/float64(chibiOpusSampleRate)))
+	}
+	blob, err := enc.EncodeFloat32_24kMono(wave, 1.0)
+	if err != nil {
+		t.Fatalf("EncodeFloat32_24kMono: %v", err)
+	}
+	if cap(blob) > len(blob)*3/2 && cap(blob)-len(blob) > 4096 {
+		t.Fatalf("expected trimmed opus capacity, got len=%d cap=%d", len(blob), cap(blob))
+	}
+
+	// Huge finite gainRatio must clamp cleanly without int64 overflow (PIPE-13).
+	rescaledFull, err := enc.RescaleOpus24kMono(blob, 1e30)
+	if err != nil {
+		t.Fatalf("RescaleOpus24kMono huge finite gain failed: %v", err)
+	}
+	if got := countLE32OpusFrames(t, rescaledFull); got != 500 {
+		t.Fatalf("expected 500 frames after huge gain rescale, got %d", got)
+	}
+	if cap(rescaledFull) > len(rescaledFull)*3/2 && cap(rescaledFull)-len(rescaledFull) > 4096 {
+		t.Fatalf("expected trimmed rescaled opus capacity, got len=%d cap=%d", len(rescaledFull), cap(rescaledFull))
+	}
+}

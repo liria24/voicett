@@ -63,7 +63,7 @@ func BuildHelpComponents(avatarURL string) []discord.LayoutComponent {
 		discord.NewCollapsibleItem(
 			"読み上げルール",
 			discord.NewTextDisplay(
-				"• 先頭に `;` または `；` を付けたメッセージは読み上げません\n"+
+				"• 先頭に `;`・`；`・`/` を付けたメッセージは読み上げません\n"+
 					"• URL やコードブロックは省略して読み上げます\n"+
 					"• スポイラー（伏せ字）は「伏せ字」と読み上げます\n"+
 					"• 長すぎるメッセージは一定の長さで「以下省略」となります\n"+

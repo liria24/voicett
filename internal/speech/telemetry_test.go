@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -112,7 +113,8 @@ func TestTelemetryRouterMetricsAndHeaderParsing(t *testing.T) {
 		t.Fatalf("unexpected current window counters: %+v", cw)
 	}
 	vvSum := cw.Providers[ProviderVoicevox]
-	if vvSum.AudioMsSum != 200 || vvSum.SynthMsSum != 50 || vvSum.RTF != 0.25 {
+	// PIPE-18: cache hits must NOT skew provider AudioMsSum/SynthMsSum/RTF downward.
+	if vvSum.AudioMsSum != 100 || vvSum.SynthMsSum != 50 || vvSum.RTF != 0.5 {
 		t.Fatalf("unexpected voicevox summary: %+v", vvSum)
 	}
 }
@@ -255,5 +257,175 @@ func TestTelemetryGuildDailyUsageAndTimeSeries(t *testing.T) {
 	}
 	if len(buckets) != 1 || buckets[0].VoicevoxRequests != 1 || buckets[0].Requests != 1 {
 		t.Fatalf("unexpected timeseries buckets: %+v", buckets)
+	}
+}
+
+type failingTelemetryStore struct {
+	store.TelemetryStore
+	failRollup atomic.Bool
+	failGuild  atomic.Bool
+}
+
+func (f *failingTelemetryStore) InsertTelemetryRollup(ctx context.Context, rows []store.TelemetryRollupRow) error {
+	if f.failRollup.Load() {
+		return errors.New("SQLITE_BUSY: simulated rollup write error")
+	}
+	return f.TelemetryStore.InsertTelemetryRollup(ctx, rows)
+}
+
+func (f *failingTelemetryStore) UpsertGuildUsageDaily(ctx context.Context, rows []store.GuildUsageDailyRow) error {
+	if f.failGuild.Load() {
+		return errors.New("SQLITE_BUSY: simulated guild daily write error")
+	}
+	return f.TelemetryStore.UpsertGuildUsageDaily(ctx, rows)
+}
+
+func TestTelemetrySubSecondVCCreditAndFlushFailurePreserve(t *testing.T) {
+	ctx := context.Background()
+	rawStore, err := store.Open(ctx, t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rawStore.Close(ctx)
+	st := &failingTelemetryStore{TelemetryStore: rawStore}
+
+	now := time.Date(2026, 12, 23, 14, 37, 0, 0, time.UTC)
+	col := NewTelemetryCollector(TelemetryCollectorConfig{
+		Store: st,
+		Now:   func() time.Time { return now },
+	})
+
+	// PIPE-11: nextWindowBoundaryDelay aligns 14:37 UTC to 15:00 UTC (23m).
+	if d := nextWindowBoundaryDelay(now, time.Hour); d != 23*time.Minute {
+		t.Fatalf("nextWindowBoundaryDelay = %v, want 23m", d)
+	}
+
+	// PIPE-05: Repeated sub-second queries must NOT truncate VC seconds to zero.
+	col.ObserveGuildSessionJoined("g-subsec")
+	for i := 0; i < 10; i++ {
+		now = now.Add(300 * time.Millisecond) // total 3.0s
+		if _, err := col.GuildUsageSince(ctx, now.Add(-24*time.Hour)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	usage, err := col.GuildUsageSince(ctx, now.Add(-24*time.Hour))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(usage) != 1 || usage[0].ActiveVCSeconds != 3 {
+		t.Fatalf("expected 3s credited across 10x300ms polls, got %+v", usage)
+	}
+
+	// PIPE-06: Transient SQLite write failure restores counters & guildPending for the next flush.
+	col.RecordForGuild("g-subsec", ProviderVoicevox, false, nil, 100, &SynthesisMetrics{SynthMs: 60, AudioMs: 120}, nil)
+	st.failRollup.Store(true)
+	st.failGuild.Store(true)
+	now = now.Add(time.Hour)
+	if err := col.FlushWindow(ctx); err == nil {
+		t.Fatal("expected FlushWindow error when SQLite write fails")
+	}
+
+	// Counters must still be intact in current window and guildPending.
+	snap, err := col.Snapshot(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if snap.CurrentWindow.Requests != 1 {
+		t.Fatalf("expected preserved request counter=1 after failed flush, got %+v", snap.CurrentWindow)
+	}
+
+	// Recovery flush succeeds and persists the preserved counters + guild usage.
+	st.failRollup.Store(false)
+	st.failGuild.Store(false)
+	if err := col.FlushWindow(ctx); err != nil {
+		t.Fatalf("expected recovery FlushWindow to succeed, got %v", err)
+	}
+	rows, err := rawStore.QueryTelemetryRollup(ctx, now.Add(-24*time.Hour))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(rows) == 0 || rows[0].Requests != 1 {
+		t.Fatalf("expected persisted rollup after retry, got %+v", rows)
+	}
+	persistedGuild, err := rawStore.QueryGuildUsageSince(ctx, now.Add(-24*time.Hour).Format("2006-01-02"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(persistedGuild) != 1 || persistedGuild[0].Requests != 1 || persistedGuild[0].ActiveVCSeconds < 3 {
+		t.Fatalf("expected preserved guild usage after retry, got %+v", persistedGuild)
+	}
+}
+
+func TestTelemetryWeightedP50DailyUnionAndSampleInFlightDedup(t *testing.T) {
+	ctx := context.Background()
+	st, err := store.Open(ctx, t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close(ctx)
+
+	now := time.Date(2026, 12, 23, 12, 0, 0, 0, time.UTC)
+
+	// PIPE-07: Weighted P50 prevents single-request outlier hour from dominating 7d P50.
+	rows := []store.TelemetryRollupRow{
+		{WindowStart: now.Add(-2 * time.Hour).Unix(), WindowSeconds: 3600, Provider: ProviderVoicevox, Requests: 1000, P50Ms: 80, P95Ms: 160},
+		{WindowStart: now.Add(-1 * time.Hour).Unix(), WindowSeconds: 3600, Provider: ProviderVoicevox, Requests: 1, P50Ms: 4000, P95Ms: 4000},
+	}
+	agg := aggregateRollupRows(rows)
+	if agg.P50Ms > 100 || agg.P50Ms < 80 {
+		t.Fatalf("expected weighted P50 near ~84ms (not max 4000ms), got %d", agg.P50Ms)
+	}
+	if agg.P95Ms != 4000 {
+		t.Fatalf("expected conservative max P95=4000, got %d", agg.P95Ms)
+	}
+
+	// PIPE-08: DailyActivitySince must union persisted today guilds + pending today guilds (A + B = 2, not max(1,1)=1).
+	col := NewTelemetryCollector(TelemetryCollectorConfig{
+		Store: st,
+		Now:   func() time.Time { return now },
+	})
+	col.RecordForGuild("guild-A", ProviderVoicevox, false, nil, 50, &SynthesisMetrics{SynthMs: 20, AudioMs: 100}, nil)
+	if err := col.FlushWindow(ctx); err != nil {
+		t.Fatal(err)
+	}
+	col.RecordForGuild("guild-B", ProviderVoicevox, false, nil, 50, &SynthesisMetrics{SynthMs: 20, AudioMs: 100}, nil)
+	daily, err := col.DailyActivitySince(ctx, now.Add(-24*time.Hour))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(daily) != 1 || daily[0].ActiveGuilds != 2 || daily[0].Requests != 2 {
+		t.Fatalf("expected ActiveGuilds=2 (union of guild-A & guild-B) and Requests=2, got %+v", daily)
+	}
+
+	// PIPE-12: SampleOnceBounded deduplicates concurrent in-flight probes.
+	var probeCalls atomic.Int32
+	started := make(chan struct{})
+	release := make(chan struct{})
+	colSample := NewTelemetryCollector(TelemetryCollectorConfig{
+		Now: func() time.Time { return now },
+		ReadRSS: func(int) (float64, error) {
+			if probeCalls.Add(1) == 1 {
+				close(started)
+				<-release
+			}
+			return 32.0, nil
+		},
+	})
+	var wg sync.WaitGroup
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		colSample.SampleOnceBounded(ctx, time.Minute, time.Second)
+	}()
+	<-started
+	go func() {
+		defer wg.Done()
+		colSample.SampleOnceBounded(ctx, time.Minute, time.Second)
+	}()
+	time.Sleep(15 * time.Millisecond)
+	close(release)
+	wg.Wait()
+	if got := probeCalls.Load(); got != 1 {
+		t.Fatalf("expected 1 deduplicated probe call, got %d", got)
 	}
 }

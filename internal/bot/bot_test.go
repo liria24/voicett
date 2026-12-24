@@ -2058,15 +2058,19 @@ func TestLazyRandomVoiceAssignmentImmutabilityOverrideAndReroll(t *testing.T) {
 		t.Fatalf("unexpected reroll result: voice=%q (was %q) src=%q notice=%q err=%v", rerolled.VoiceID, u1Voice, srcReroll, notice, err)
 	}
 
-	// Manual /voice override sets IsAuto=false and persists across auto_assign=OFF.
+	// BOT-09: Manual /voice override for a guild_auto_assigned user saves scoped to the current guild
+	// (guild_override, IsAuto=false) without silently overwriting global guild_id="".
 	manualVoice := "chibi:yamato"
 	_, _, srcManual, _, err := b.patchUserVoice(ctx, guildID, "u2", &manualVoice, nil)
-	if err != nil || srcManual != "global_pref" {
-		t.Fatalf("manual patch failed: src=%q err=%v", srcManual, err)
+	if err != nil || srcManual != "guild_override" {
+		t.Fatalf("manual patch for guild_auto_assigned user failed: src=%q err=%v", srcManual, err)
 	}
-	u2Pref, _ := st.GetUserPref(ctx, "", "u2")
-	if u2Pref == nil || u2Pref.IsAuto {
-		t.Fatalf("expected manual override IsAuto=false, got %+v", u2Pref)
+	u2GuildPref, _ := st.GetUserPref(ctx, guildID, "u2")
+	if u2GuildPref == nil || u2GuildPref.IsAuto {
+		t.Fatalf("expected manual guild override IsAuto=false, got %+v", u2GuildPref)
+	}
+	if u2GlobalUnexpected, _ := st.GetUserPref(ctx, "", "u2"); u2GlobalUnexpected != nil {
+		t.Fatalf("expected global pref untouched when editing guild_auto_assigned user, got %+v", u2GlobalUnexpected)
 	}
 
 	// Turning auto_assign OFF reverts u1 (IsAuto=true) to guild default, while keeping u2's manual override.
@@ -2080,18 +2084,23 @@ func TestLazyRandomVoiceAssignmentImmutabilityOverrideAndReroll(t *testing.T) {
 		t.Fatalf("expected u1 auto pref ignored when auto_assign=OFF, got voice=%q src=%q err=%v", u1Off.VoiceID, srcU1Off, err)
 	}
 	u2Off, _, srcU2Off, err := b.resolveUserSynthesisRequest(ctx, guildID, "u2")
-	if err != nil || srcU2Off != "global_pref" || u2Off.Provider != speech.ProviderChibi || u2Off.VoiceID != "yamato" {
+	if err != nil || srcU2Off != "guild_override" || u2Off.Provider != speech.ProviderChibi || u2Off.VoiceID != "yamato" {
 		t.Fatalf("expected u2 manual override preserved when auto_assign=OFF, got req=%+v src=%q err=%v", u2Off, srcU2Off, err)
 	}
 
 	// Reroll for a user with a manual global pref writes a manual guild override (IsAuto=false) so other guilds stay intact.
-	u2Reroll, _, srcU2Reroll, _, err := b.rerollUserRandomVoice(ctx, guildID, "u2")
-	if err != nil || srcU2Reroll != "guild_override" || u2Reroll.Provider != speech.ProviderOpenJTalk {
-		t.Fatalf("expected guild_override on reroll with manual global pref, got req=%+v src=%q err=%v", u2Reroll, srcU2Reroll, err)
+	if err := st.UpsertUserPref(ctx, store.UserPref{
+		GuildID: "", UserID: "u-global", Provider: speech.ProviderChibi, VoiceID: "yamato", SpeedScale: 1.0,
+	}); err != nil {
+		t.Fatal(err)
 	}
-	u2GlobalStill, _ := st.GetUserPref(ctx, "", "u2")
-	if u2GlobalStill == nil || u2GlobalStill.Provider != speech.ProviderChibi || u2GlobalStill.VoiceID != "yamato" {
-		t.Fatalf("expected u2 global pref untouched, got %+v", u2GlobalStill)
+	uGlobReroll, _, srcUGlobReroll, _, err := b.rerollUserRandomVoice(ctx, guildID, "u-global")
+	if err != nil || srcUGlobReroll != "guild_override" || uGlobReroll.Provider != speech.ProviderOpenJTalk {
+		t.Fatalf("expected guild_override on reroll with manual global pref, got req=%+v src=%q err=%v", uGlobReroll, srcUGlobReroll, err)
+	}
+	uGlobStill, _ := st.GetUserPref(ctx, "", "u-global")
+	if uGlobStill == nil || uGlobStill.Provider != speech.ProviderChibi || uGlobStill.VoiceID != "yamato" {
+		t.Fatalf("expected u-global global pref untouched, got %+v", uGlobStill)
 	}
 
 	// Card renders (自動割り当て) indicator and reroll button.

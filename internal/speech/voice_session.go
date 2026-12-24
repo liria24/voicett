@@ -66,22 +66,23 @@ type HandoffSessionState struct {
 }
 
 type guildSession struct {
-	guildID         snowflake.ID
-	voiceChannelID  snowflake.ID
-	textChannelID   snowflake.ID
-	joinedAt        time.Time
-	autoReadVCChat  bool
-	selfMute        bool
-	selfDeaf        bool
-	moving          bool
-	awaitingHandoff bool
-	moveGen         uint64
-	voiceSessionID  string
-	voiceEndpoint   string
-	voiceToken      string
-	queue           *GuildQueue
-	ctx             context.Context
-	cancel          context.CancelFunc
+	guildID               snowflake.ID
+	voiceChannelID        snowflake.ID
+	textChannelID         snowflake.ID
+	joinedAt              time.Time
+	autoReadVCChat        bool
+	selfMute              bool
+	selfDeaf              bool
+	moving                bool
+	awaitingHandoff       bool
+	needsRemoteDisconnect bool
+	moveGen               uint64
+	voiceSessionID        string
+	voiceEndpoint         string
+	voiceToken            string
+	queue                 *GuildQueue
+	ctx                   context.Context
+	cancel                context.CancelFunc
 
 	// Fallback membership map when VoiceChannelInspector is unavailable (e.g. unit tests).
 	vcMembers map[snowflake.ID]map[snowflake.ID]struct{}
@@ -93,9 +94,29 @@ type guildSession struct {
 	conn           voice.Conn
 	stream         *sessionOpusProvider
 	workerDone     chan struct{}
+	readyCh        chan struct{}
 	synthCancel    context.CancelFunc
 	preStartCancel context.CancelFunc
 	moveCancel     context.CancelFunc
+}
+
+func (s *guildSession) readyWaitCh() <-chan struct{} {
+	s.mu.Lock()
+	if s.readyCh == nil {
+		s.readyCh = make(chan struct{})
+	}
+	ch := s.readyCh
+	s.mu.Unlock()
+	return ch
+}
+
+func (s *guildSession) notifyReady() {
+	s.mu.Lock()
+	if s.readyCh != nil {
+		close(s.readyCh)
+		s.readyCh = nil
+	}
+	s.mu.Unlock()
 }
 
 func (s *guildSession) setMoveCancel(cancel context.CancelFunc) {

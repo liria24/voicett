@@ -622,10 +622,10 @@ func (e *cgoOpusEncoder) RescaleOpus24kMono(blob []byte, gainRatio float64) ([]b
 	}
 	defer e.release(chibiOpusSampleRate, opusMonoChannels, enc)
 
-	scaleQ15 := int64(math.Round(gainRatio * 32768.0))
+	scaleQ15 := gainToScaleQ15(gainRatio)
 	frames := max(CountLE32OpusFrames(blob), 1)
-	// Conservative initial output buffer (~2x input + headroom for re-encoded 24kbps frames).
-	outCap := max(len(blob)*2+maxOpusPacketBytes+64, frames*200+maxOpusPacketBytes+64)
+	// Right-sized initial output buffer for 24kbps VOIP (~60B/frame) with headroom.
+	outCap := max(len(blob)+len(blob)/2+maxOpusPacketBytes+64, frames*96+maxOpusPacketBytes+64)
 	for attempt := 0; attempt < 2; attempt++ {
 		out := make([]byte, outCap)
 		var written C.size_t
@@ -654,7 +654,7 @@ func (e *cgoOpusEncoder) RescaleOpus24kMono(blob []byte, gainRatio float64) ([]b
 		if written == 0 {
 			return nil, errors.New("opus rescale produced empty stream")
 		}
-		return out[:int(written)], nil
+		return trimOpusOutput(out[:int(written)]), nil
 	}
 	return nil, errors.New("opus rescale buffer exceeded")
 }
@@ -684,9 +684,9 @@ func (e *cgoOpusEncoder) RescaleOpus48kMono(blob []byte, gainRatio float64) ([]b
 	}
 	defer e.release(ExpectedSampleRate, opusMonoChannels, enc)
 
-	scaleQ15 := int64(math.Round(gainRatio * 32768.0))
+	scaleQ15 := gainToScaleQ15(gainRatio)
 	frames := max(CountLE32OpusFrames(blob), 1)
-	outCap := max(len(blob)*2+maxOpusPacketBytes+64, frames*200+maxOpusPacketBytes+64)
+	outCap := max(len(blob)+len(blob)/2+maxOpusPacketBytes+64, frames*96+maxOpusPacketBytes+64)
 	for attempt := 0; attempt < 2; attempt++ {
 		out := make([]byte, outCap)
 		var written C.size_t
@@ -714,9 +714,20 @@ func (e *cgoOpusEncoder) RescaleOpus48kMono(blob []byte, gainRatio float64) ([]b
 		if written == 0 {
 			return nil, errors.New("opus 48k rescale produced empty stream")
 		}
-		return out[:int(written)], nil
+		return trimOpusOutput(out[:int(written)]), nil
 	}
 	return nil, errors.New("opus 48k rescale buffer exceeded")
+}
+
+// trimOpusOutput releases excess backing-array capacity when significantly over-allocated
+// so queued/cached Opus blobs do not pin multi-x headroom under GOMEMLIMIT=64MiB.
+func trimOpusOutput(out []byte) []byte {
+	if cap(out) > len(out)*3/2 && cap(out)-len(out) > 4096 {
+		trimmed := make([]byte, len(out))
+		copy(trimmed, out)
+		return trimmed
+	}
+	return out
 }
 
 var (
@@ -739,12 +750,12 @@ func (e *cgoOpusEncoder) encodePCM48k(pcm []byte, channels int, application C.in
 	frameBytes := opusFrameSamplesPerChannel * channels * 2
 	numFrames := (len(pcm) + frameBytes - 1) / frameBytes
 	minFree := maxOpusPacketBytes + 4
-	out := make([]byte, 0, max(numFrames*160+minFree, minFree))
+	out := make([]byte, 0, max(numFrames*80+minFree, minFree))
 
 	for offset := 0; offset < len(pcm); {
 		if cap(out)-len(out) < minFree {
 			remFrames := (len(pcm) - offset + frameBytes - 1) / frameBytes
-			grown := make([]byte, len(out), len(out)+max(remFrames*160+minFree, minFree))
+			grown := make([]byte, len(out), len(out)+max(remFrames*80+minFree, minFree))
 			copy(grown, out)
 			out = grown
 		}
@@ -773,7 +784,7 @@ func (e *cgoOpusEncoder) encodePCM48k(pcm []byte, channels int, application C.in
 		out = out[:len(out)+int(written)]
 		offset += int(frames) * frameBytes
 	}
-	return out, nil
+	return trimOpusOutput(out), nil
 }
 
 func (e *cgoOpusEncoder) EncodeFloat32_24kMono(samples []float32, gain float64) ([]byte, error) {
@@ -794,12 +805,12 @@ func (e *cgoOpusEncoder) EncodeFloat32_24kMono(samples []float32, gain float64) 
 
 	numFrames := (len(samples) + opusFrameSamples24k - 1) / opusFrameSamples24k
 	minFree := maxOpusPacketBytes + 4
-	out := make([]byte, 0, max(numFrames*160+minFree, minFree))
+	out := make([]byte, 0, max(numFrames*80+minFree, minFree))
 
 	for sampleOffset := 0; sampleOffset < len(samples); {
 		if cap(out)-len(out) < minFree {
 			remFrames := (len(samples) - sampleOffset + opusFrameSamples24k - 1) / opusFrameSamples24k
-			grown := make([]byte, len(out), len(out)+max(remFrames*160+minFree, minFree))
+			grown := make([]byte, len(out), len(out)+max(remFrames*80+minFree, minFree))
 			copy(grown, out)
 			out = grown
 		}
@@ -828,5 +839,5 @@ func (e *cgoOpusEncoder) EncodeFloat32_24kMono(samples []float32, gain float64) 
 		out = out[:len(out)+int(written)]
 		sampleOffset += int(frames) * opusFrameSamples24k
 	}
-	return out, nil
+	return trimOpusOutput(out), nil
 }

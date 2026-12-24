@@ -16,7 +16,7 @@ import (
 )
 
 func (b *Bot) handleVoiceEditOpen(e *events.ComponentInteractionCreate) {
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
 	guildStr := e.GuildID().String()
 	userStr := e.User().ID.String()
@@ -26,10 +26,7 @@ func (b *Bot) handleVoiceEditOpen(e *events.ComponentInteractionCreate) {
 		b.replyComponentEphemeral(e, errMsgGenericLoad)
 		return
 	}
-	scope := "global"
-	if source == "guild_override" {
-		scope = "guild"
-	}
+	_, scope, _ := resolveEditableUserScope(source, guildStr)
 	voiceOpts := b.buildVoiceSelectOptions(req.Provider, req.VoiceID, req.StyleID)
 	_ = e.Modal(ttsui.BuildVoiceEditModal(req, scope, voiceOpts))
 }
@@ -78,10 +75,7 @@ func (b *Bot) switchUserProviderFromComponent(ctx context.Context, e *events.Com
 		b.replyComponentEphemeral(e, errMsgGenericLoad)
 		return
 	}
-	prefGuildID := ""
-	if source == "guild_override" {
-		prefGuildID = guildStr
-	}
+	prefGuildID, _, scopeLabel := resolveEditableUserScope(source, guildStr)
 	if toggleNext {
 		target = ttsui.NextProvider(req.Provider)
 	}
@@ -92,7 +86,7 @@ func (b *Bot) switchUserProviderFromComponent(ctx context.Context, e *events.Com
 		return
 	}
 	b.invalidateUserPref(newPref.GuildID, userStr)
-	notice := fmt.Sprintf("✅ エンジンを `%s` に切り替えました。", ttsui.FormatProviderName(newPref.Provider))
+	notice := fmt.Sprintf("✅ エンジンを `%s` に切り替えました（%s）。", ttsui.FormatProviderName(newPref.Provider), scopeLabel)
 	updatedReq, guildCfg, newSource, err := b.resolveUserSynthesisRequest(ctx, guildStr, userStr)
 	if err != nil {
 		b.replyComponentEphemeral(e, notice)
@@ -151,10 +145,7 @@ func (b *Bot) handleVoiceSelectVoice(e *events.ComponentInteractionCreate) {
 		b.replyComponentEphemeral(e, "⚠️ "+err.Error())
 		return
 	}
-	prefGuildID := ""
-	if source == "guild_override" {
-		prefGuildID = guildStr
-	}
+	prefGuildID, _, scopeLabel := resolveEditableUserScope(source, guildStr)
 	pitch := req.PitchScale
 	alpha := req.AlphaScale
 	if targetProvider != req.Provider {
@@ -179,7 +170,7 @@ func (b *Bot) handleVoiceSelectVoice(e *events.ComponentInteractionCreate) {
 		return
 	}
 	b.invalidateUserPref(prefGuildID, userStr)
-	notice := fmt.Sprintf("✅ 声を **%s** に変更しました。", voiceLabel)
+	notice := fmt.Sprintf("✅ 声を **%s** に変更しました（%s）。", voiceLabel, scopeLabel)
 	updatedReq, guildCfg, newSource, err := b.resolveUserSynthesisRequest(ctx, guildStr, userStr)
 	if err != nil {
 		b.replyComponentEphemeral(e, notice)
@@ -285,18 +276,23 @@ func (b *Bot) handleVoiceEditModalSubmit(e *events.ModalSubmitInteractionCreate)
 	}
 	b.invalidateUserPref(prefGuildID, userStr)
 	// Switching back to "global" clears any manual guild override so the new global pref takes effect here immediately.
+	clearOverrideFailed := false
 	if scope == "global" {
 		if _, delErr := b.store.DeleteUserPref(ctx, guildStr, userStr); delErr != nil {
+			clearOverrideFailed = true
 			b.logger.Warn("failed to clear guild voice override when switching to global", slog.String("guild_id", guildStr), slog.String("user_id", userStr), slog.Any("err", delErr))
 		}
 		b.invalidateUserPref(guildStr, userStr)
 	}
 
+	notice := fmt.Sprintf("✅ ボイス設定を保存しました（%s）", scopeLabel)
+	if clearOverrideFailed {
+		notice += "\n⚠️ このサーバー限定の旧設定の解除に失敗したため、このサーバーでは以前の設定が残る場合があります。もう一度お試しください。"
+	}
 	updatedReq, guildCfg, newSource, err := b.resolveUserSynthesisRequest(ctx, guildStr, userStr)
 	if err != nil {
-		b.replyModalEphemeral(e, fmt.Sprintf("✅ ボイス設定を保存しました（%s）。", scopeLabel))
+		b.replyModalEphemeral(e, notice)
 		return
 	}
-	notice := fmt.Sprintf("✅ ボイス設定を保存しました（%s）", scopeLabel)
 	b.respondModalCardUpdate(e, b.buildVoiceCardForRequest(updatedReq, guildCfg, newSource, e.User().EffectiveAvatarURL(), notice))
 }

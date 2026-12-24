@@ -25,7 +25,7 @@ var (
 	spoilerPattern       = regexp.MustCompile(`(?s)\|\|.+?\|\|`)
 	markdownLinkPattern  = regexp.MustCompile(`\[([^\]]+)\]\(https?://[^)\s]+\)`)
 	angleURLPattern      = regexp.MustCompile(`<https?://[^>\s]+>`)
-	urlPattern           = regexp.MustCompile(`https?://\S+`)
+	urlPattern           = regexp.MustCompile(`https?://[!-~]+`)
 	customEmojiPattern   = regexp.MustCompile(`<a?:([a-zA-Z0-9_]+):\d+>`)
 	mentionPattern       = regexp.MustCompile(`<(@!?|@&|#)\d+>`)
 	blockquotePattern    = regexp.MustCompile(`(?m)^>+\s?`)
@@ -90,10 +90,63 @@ func SanitizeDiscordText(raw string) string {
 		s = strikethroughPattern.ReplaceAllString(s, "$1")
 	}
 	if strings.ContainsRune(s, '*') {
-		s = italicAsteriskPat.ReplaceAllString(s, "$1")
+		s = stripItalicAsterisks(s)
 	}
 	s = stripEmojiAndSymbols(s)
 	return collapseDuplicatePlaceholders(collapseWhitespace(s))
+}
+
+func isASCIIAlphaNumByte(b byte) bool {
+	return (b >= '0' && b <= '9') || (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z')
+}
+
+func isASCIIDigitByte(b byte) bool {
+	return b >= '0' && b <= '9'
+}
+
+// stripItalicAsterisks removes Discord *italic* wrappers while preserving arithmetic
+// expressions such as "2*3*4" or spaced multiplication "2 * 3 * 4".
+func stripItalicAsterisks(s string) string {
+	matches := italicAsteriskPat.FindAllStringSubmatchIndex(s, -1)
+	if len(matches) == 0 {
+		return s
+	}
+	var b strings.Builder
+	b.Grow(len(s))
+	pos := 0
+	changed := false
+	for _, loc := range matches {
+		mStart, mEnd := loc[0], loc[1]
+		inStart, inEnd := loc[2], loc[3]
+		inner := s[inStart:inEnd]
+		keepLiteral := false
+		if len(inner) == 0 || inner[0] == ' ' || inner[0] == '\t' || inner[len(inner)-1] == ' ' || inner[len(inner)-1] == '\t' {
+			keepLiteral = true
+		} else {
+			prevIsDigit := mStart > 0 && isASCIIDigitByte(s[mStart-1])
+			nextIsDigit := mEnd < len(s) && isASCIIDigitByte(s[mEnd])
+			firstIsDigit := isASCIIDigitByte(inner[0])
+			lastIsDigit := isASCIIDigitByte(inner[len(inner)-1])
+			if (prevIsDigit && firstIsDigit) || (nextIsDigit && lastIsDigit) {
+				keepLiteral = true
+			} else if mStart > 0 && mEnd < len(s) && isASCIIAlphaNumByte(s[mStart-1]) && isASCIIAlphaNumByte(s[mEnd]) {
+				keepLiteral = true
+			}
+		}
+		b.WriteString(s[pos:mStart])
+		if keepLiteral {
+			b.WriteString(s[mStart:mEnd])
+		} else {
+			b.WriteString(inner)
+			changed = true
+		}
+		pos = mEnd
+	}
+	if !changed {
+		return s
+	}
+	b.WriteString(s[pos:])
+	return b.String()
 }
 
 func collapseDuplicatePlaceholders(s string) string {

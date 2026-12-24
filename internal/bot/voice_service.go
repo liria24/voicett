@@ -77,6 +77,23 @@ func (b *Bot) defaultGuildSettings(guildID string) store.GuildSettings {
 	}
 }
 
+func (b *Bot) loadGuildSettings(ctx context.Context, guildID string) (store.GuildSettings, error) {
+	if b.store == nil {
+		return b.defaultGuildSettings(guildID), nil
+	}
+	return b.settingsCache.GetGuildSettings(ctx, b.store, guildID)
+}
+
+// resolveEditableUserScope selects the target preference scope for user voice/engine edits.
+// Users currently using a guild override or a per-guild auto-assigned voice save to the current
+// guild so editing an auto-assigned voice never silently overwrites other servers' global settings.
+func resolveEditableUserScope(source, guildID string) (prefGuildID, scopeKey, scopeLabel string) {
+	if source == "guild_override" || source == "guild_auto_assigned" {
+		return guildID, "guild", "このサーバー限定"
+	}
+	return "", "global", "全サーバー共通"
+}
+
 func (b *Bot) resolveUserSynthesisRequest(ctx context.Context, guildID, userID string) (speech.SynthesisRequest, store.GuildSettings, string, error) {
 	guildCfg := b.defaultGuildSettings(guildID)
 	if b.store != nil {

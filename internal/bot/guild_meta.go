@@ -103,6 +103,19 @@ func (c *guildMetaCache) All() []GuildMeta {
 	return out
 }
 
+func (c *guildMetaCache) SnapshotByIDString() map[string]GuildMeta {
+	if c == nil {
+		return nil
+	}
+	c.mu.RLock()
+	out := make(map[string]GuildMeta, len(c.guilds))
+	for id, m := range c.guilds {
+		out[id.String()] = m
+	}
+	c.mu.RUnlock()
+	return out
+}
+
 func (c *guildMetaCache) Seed(metas []GuildMeta) {
 	if c == nil || len(metas) == 0 {
 		return

@@ -47,12 +47,17 @@ const (
 	chunkPrefetchLead = 2 * time.Second
 )
 
+type guildLockEntry struct {
+	mu   sync.Mutex
+	refs int
+}
+
 // Pipeline orchestrates per-guild voice connections, async VC opening, bounded FIFO playback,
 // empty-VC auto-disconnect, forced VC move tracking, deploy handoff draining, and zero-session unload callbacks.
 //
 // Lock order hierarchy (never acquire an earlier lock while holding a later lock):
-//  1. p.cbMu (serializes lifecycle callbacks)
-//  2. p.guildConnMu[guildID] (serializes Open/Close/Move/Recover per guild)
+//  1. p.guildConnMu[guildID] (serializes Open/Close/Move/Recover per guild)
+//  2. p.cbMu (serializes lifecycle callbacks; callbacks must never synchronously acquire guildConnMu)
 //  3. p.mu (guards session map, sessionSeq, shuttingDown, guildDisconnectAck)
 //  4. sess.mu (leaf lock guarding per-session conn, stream, workerDone, cancel fns)
 //  5. p.handoffProbeMu (leaf lock guarding per-conn direct re-attach probes)
@@ -86,7 +91,7 @@ type Pipeline struct {
 	shuttingDown        bool
 	sessionSeq          uint64
 	sessions            map[snowflake.ID]*guildSession
-	guildConnMu         map[snowflake.ID]*sync.Mutex
+	guildConnMu         map[snowflake.ID]*guildLockEntry
 	guildDisconnectAck  map[snowflake.ID]chan struct{}
 	onAllSessionsClosed func(ctx context.Context)
 	onSessionJoined     func(guildID snowflake.ID)
@@ -113,20 +118,44 @@ func NewPipeline(synth Synthesizer, logger *slog.Logger) *Pipeline {
 		drainCh:                make(chan struct{}),
 		handoffProbes:          make(map[voice.Conn]chan error),
 		sessions:               make(map[snowflake.ID]*guildSession),
-		guildConnMu:            make(map[snowflake.ID]*sync.Mutex),
+		guildConnMu:            make(map[snowflake.ID]*guildLockEntry),
 		guildDisconnectAck:     make(map[snowflake.ID]chan struct{}),
 	}
 }
 
-func (p *Pipeline) guildConnLock(guildID snowflake.ID) *sync.Mutex {
+func (p *Pipeline) lockGuildConn(guildID snowflake.ID) func() {
 	p.mu.Lock()
-	m := p.guildConnMu[guildID]
-	if m == nil {
-		m = &sync.Mutex{}
-		p.guildConnMu[guildID] = m
+	e := p.guildConnMu[guildID]
+	if e == nil {
+		e = &guildLockEntry{}
+		p.guildConnMu[guildID] = e
+	}
+	e.refs++
+	p.mu.Unlock()
+
+	e.mu.Lock()
+	return func() {
+		e.mu.Unlock()
+		p.mu.Lock()
+		e.refs--
+		if e.refs == 0 && p.guildConnMu[guildID] == e {
+			if _, active := p.sessions[guildID]; !active {
+				delete(p.guildConnMu, guildID)
+			}
+		}
+		p.mu.Unlock()
+	}
+}
+
+// CleanupGuild releases idle per-guild lock state when the bot leaves a guild.
+func (p *Pipeline) CleanupGuild(guildID snowflake.ID) {
+	p.mu.Lock()
+	if _, active := p.sessions[guildID]; !active {
+		if e, ok := p.guildConnMu[guildID]; ok && e.refs == 0 {
+			delete(p.guildConnMu, guildID)
+		}
 	}
 	p.mu.Unlock()
-	return m
 }
 
 func (p *Pipeline) signalDisconnectAckLocked(guildID snowflake.ID) {
@@ -457,19 +486,28 @@ func (p *Pipeline) joinInternal(
 
 	// CRITICAL: conn.Close / conn.Open MUST run asynchronously outside Gateway event listener threads.
 	go func() {
-		gMu := p.guildConnLock(guildID)
-		gMu.Lock()
-		defer gMu.Unlock()
+		unlockGuild := p.lockGuildConn(guildID)
+		defer unlockGuild()
 
 		if oldConn != nil {
+			if p.draining.Load() {
+				closeVoiceConnLocally(mgr, guildID, oldConn)
+				return
+			}
 			cCtx, cCancel := context.WithTimeout(sCtx, voiceCloseTimeout)
 			waitWorkerDone(cCtx, oldWorkerDone)
 			cCancel()
 			p.closeConnAndWaitDisconnectAck(sCtx, guildID, oldConn, switchWait)
+			p.mu.Lock()
+			if curAfter, exists := p.sessions[guildID]; exists && curAfter == sess {
+				curAfter.voiceToken = ""
+				curAfter.needsRemoteDisconnect = false
+			}
+			p.mu.Unlock()
 		}
 
 		p.mu.Lock()
-		if cur, ok := p.sessions[guildID]; !ok || cur != sess || cur.moveGen != 1 {
+		if cur, ok := p.sessions[guildID]; p.shuttingDown || p.draining.Load() || !ok || cur != sess || cur.moveGen != 1 {
 			p.mu.Unlock()
 			return
 		}
@@ -491,6 +529,15 @@ func (p *Pipeline) joinInternal(
 				slog.String("channel_id", voiceChannelID.String()),
 				slog.Any("err", err),
 			)
+			if p.draining.Load() {
+				if sess.takeIfConn(conn) {
+					closeVoiceConnLocally(mgr, guildID, conn)
+				}
+				if onReady != nil {
+					onReady(err)
+				}
+				return
+			}
 			// Only tear down if this initial join generation is still active; otherwise release conn if unclaimed.
 			if !p.leaveSessionIfGen(guildID, sess, 1) && sess.takeIfConn(conn) {
 				cCtx, cCancel := context.WithTimeout(context.Background(), voiceCloseTimeout)
@@ -504,18 +551,25 @@ func (p *Pipeline) joinInternal(
 		}
 
 		p.mu.Lock()
-		if cur, ok := p.sessions[guildID]; !ok || cur != sess || cur.moveGen != 1 {
+		draining := p.draining.Load()
+		if cur, ok := p.sessions[guildID]; p.shuttingDown || draining || !ok || cur != sess || cur.moveGen != 1 {
+			useLocal := p.shuttingDown || draining
 			p.mu.Unlock()
 			if sess.takeIfConn(conn) {
-				cCtx, cCancel := context.WithTimeout(context.Background(), voiceCloseTimeout)
-				closeVoiceConn(cCtx, conn)
-				cCancel()
+				if useLocal {
+					closeVoiceConnLocally(mgr, guildID, conn)
+				} else {
+					cCtx, cCancel := context.WithTimeout(context.Background(), voiceCloseTimeout)
+					closeVoiceConn(cCtx, conn)
+					cCancel()
+				}
 			}
 			return
 		}
 		sess.moving = false
 		stream := newSessionOpusProvider()
 		sess.setStream(stream)
+		sess.notifyReady()
 		p.ensureWorkerStartedLocked(sess)
 		p.mu.Unlock()
 
@@ -556,10 +610,13 @@ func (p *Pipeline) Leave(_ context.Context, guildID snowflake.ID) bool {
 	var seq uint64
 	var cb func(context.Context)
 	var leftCb func(snowflake.ID)
-	var wasAwaitingHandoff bool
+	var conn voice.Conn
+	var needsRemote bool
 	if ok {
-		wasAwaitingHandoff = sess.awaitingHandoff
+		needsRemote = sess.awaitingHandoff || sess.needsRemoteDisconnect
+		sess.needsRemoteDisconnect = false
 		p.stopSessionLocked(guildID, sess)
+		conn = sess.takeConn()
 		becameEmpty = !p.shuttingDown && len(p.sessions) == 0
 		seq = p.sessionSeq
 		cb = p.onAllSessionsClosed
@@ -573,8 +630,7 @@ func (p *Pipeline) Leave(_ context.Context, guildID snowflake.ID) bool {
 	}
 
 	p.invokeSessionLeft(guildID, leftCb)
-	conn := sess.takeConn()
-	if conn == nil && wasAwaitingHandoff {
+	if conn == nil && needsRemote {
 		p.disconnectAwaitingHandoffAndNotify(guildID, sess.getWorkerDone(), becameEmpty, seq, cb)
 		return true
 	}
@@ -656,6 +712,7 @@ func (p *Pipeline) stopSessionLocked(guildID snowflake.ID, sess *guildSession) {
 	if stream != nil {
 		stream.Close()
 	}
+	sess.notifyReady()
 }
 
 // EnqueueText sanitizes raw message content, applies compiled dictionary rules, chunks (<=100 runes,
@@ -727,9 +784,9 @@ func (p *Pipeline) EnqueueTextWithMessageID(
 
 // SkipCurrent aborts only the currently playing/synthesizing message for guildID while leaving queued messages intact.
 func (p *Pipeline) SkipCurrent(guildID snowflake.ID) bool {
-	p.mu.Lock()
+	p.mu.RLock()
 	sess, ok := p.sessions[guildID]
-	p.mu.Unlock()
+	p.mu.RUnlock()
 	if !ok {
 		return false
 	}
@@ -749,9 +806,9 @@ func (p *Pipeline) SkipCurrent(guildID snowflake.ID) bool {
 
 // Skip aborts any in-flight synthesis or Opus playback and clears pending queue entries for guildID.
 func (p *Pipeline) Skip(guildID snowflake.ID) bool {
-	p.mu.Lock()
+	p.mu.RLock()
 	sess, ok := p.sessions[guildID]
-	p.mu.Unlock()
+	p.mu.RUnlock()
 	if !ok {
 		return false
 	}
@@ -832,6 +889,7 @@ func (p *Pipeline) HandleVoiceStateUpdate(vs discord.VoiceState, isBot bool) {
 				}
 			}
 			// Disconnected externally -> tear down cleanly.
+			sess.needsRemoteDisconnect = false
 			p.stopSessionLocked(vs.GuildID, sess)
 			becameEmpty := !p.shuttingDown && len(p.sessions) == 0
 			seq := p.sessionSeq
@@ -858,6 +916,7 @@ func (p *Pipeline) HandleVoiceStateUpdate(vs discord.VoiceState, isBot bool) {
 				newVC := *vs.ChannelID
 				oldVC := sess.voiceChannelID
 				sess.voiceChannelID = newVC
+				delete(sess.vcMembers, oldVC)
 				if sess.textChannelID == oldVC && sess.autoReadVCChat {
 					sess.textChannelID = newVC
 				}
@@ -948,13 +1007,12 @@ func (p *Pipeline) HandleVoiceStateUpdate(vs discord.VoiceState, isBot bool) {
 
 			go func() {
 				defer moveCancel()
-				gMu := p.guildConnLock(vs.GuildID)
-				gMu.Lock()
-				defer gMu.Unlock()
+				unlockGuild := p.lockGuildConn(vs.GuildID)
+				defer unlockGuild()
 
 				p.mu.Lock()
 				cur, ok := p.sessions[vs.GuildID]
-				if !ok || cur != sess || cur.moveGen != myGen {
+				if p.shuttingDown || p.draining.Load() || !ok || cur != sess || cur.moveGen != myGen {
 					p.mu.Unlock()
 					return
 				}
@@ -963,12 +1021,22 @@ func (p *Pipeline) HandleVoiceStateUpdate(vs discord.VoiceState, isBot bool) {
 				p.mu.Unlock()
 
 				if oldConn != nil {
+					if p.draining.Load() {
+						closeVoiceConnLocally(mgr, vs.GuildID, oldConn)
+						return
+					}
 					p.closeConnAndWaitDisconnectAck(moveCtx, vs.GuildID, oldConn, switchWait)
+					p.mu.Lock()
+					if curAfter, exists := p.sessions[vs.GuildID]; exists && curAfter == sess {
+						curAfter.voiceToken = ""
+						curAfter.needsRemoteDisconnect = false
+					}
+					p.mu.Unlock()
 				}
 
 				p.mu.Lock()
 				cur, ok = p.sessions[vs.GuildID]
-				if !ok || cur != sess || cur.moveGen != myGen {
+				if p.shuttingDown || p.draining.Load() || !ok || cur != sess || cur.moveGen != myGen {
 					p.mu.Unlock()
 					return
 				}
@@ -985,6 +1053,12 @@ func (p *Pipeline) HandleVoiceStateUpdate(vs discord.VoiceState, isBot bool) {
 						slog.String("new_vc", newVC.String()),
 						slog.Any("err", err),
 					)
+					if p.draining.Load() {
+						if sess.takeIfConn(newConn) {
+							closeVoiceConnLocally(mgr, vs.GuildID, newConn)
+						}
+						return
+					}
 					if !p.leaveSessionIfGen(vs.GuildID, sess, myGen) && sess.takeIfConn(newConn) {
 						nCtx, nCancel := context.WithTimeout(context.Background(), voiceCloseTimeout)
 						closeVoiceConn(nCtx, newConn)
@@ -994,19 +1068,26 @@ func (p *Pipeline) HandleVoiceStateUpdate(vs discord.VoiceState, isBot bool) {
 				}
 
 				p.mu.Lock()
+				draining := p.draining.Load()
 				cur2, ok := p.sessions[vs.GuildID]
-				if !ok || cur2 != sess || cur2.moveGen != myGen {
+				if p.shuttingDown || draining || !ok || cur2 != sess || cur2.moveGen != myGen {
+					useLocal := p.shuttingDown || draining
 					p.mu.Unlock()
 					if sess.takeIfConn(newConn) {
-						nCtx, nCancel := context.WithTimeout(context.Background(), voiceCloseTimeout)
-						closeVoiceConn(nCtx, newConn)
-						nCancel()
+						if useLocal {
+							closeVoiceConnLocally(mgr, vs.GuildID, newConn)
+						} else {
+							nCtx, nCancel := context.WithTimeout(context.Background(), voiceCloseTimeout)
+							closeVoiceConn(nCtx, newConn)
+							nCancel()
+						}
 					}
 					return
 				}
 				cur2.moving = false
 				newStream := newSessionOpusProvider()
 				cur2.setStream(newStream)
+				cur2.notifyReady()
 				p.ensureWorkerStartedLocked(cur2)
 				p.mu.Unlock()
 
@@ -1076,8 +1157,10 @@ func (p *Pipeline) HandleVoiceStateUpdate(vs discord.VoiceState, isBot bool) {
 		}
 	}
 	if remaining == 0 {
-		wasAwaitingHandoff := sess.awaitingHandoff
+		needsRemote := sess.awaitingHandoff || sess.needsRemoteDisconnect
+		sess.needsRemoteDisconnect = false
 		p.stopSessionLocked(vs.GuildID, sess)
+		conn := sess.takeConn()
 		becameEmpty := !p.shuttingDown && len(p.sessions) == 0
 		seq := p.sessionSeq
 		cb := p.onAllSessionsClosed
@@ -1091,8 +1174,7 @@ func (p *Pipeline) HandleVoiceStateUpdate(vs discord.VoiceState, isBot bool) {
 			slog.String("channel_id", vcID.String()),
 		)
 		p.invokeSessionLeft(vs.GuildID, leftCb)
-		conn := sess.takeConn()
-		if conn == nil && wasAwaitingHandoff {
+		if conn == nil && needsRemote {
 			p.disconnectAwaitingHandoffAndNotify(vs.GuildID, sess.getWorkerDone(), becameEmpty, seq, cb)
 			return
 		}
@@ -1147,13 +1229,12 @@ func (p *Pipeline) closeConnAndMaybeNotifyEmpty(guildID snowflake.ID, conn voice
 				switchWait = defaultSwitchAckWait
 			}
 			p.mu.Unlock()
-			gMu := p.guildConnLock(guildID)
-			gMu.Lock()
+			unlockGuild := p.lockGuildConn(guildID)
 			cCtx, cancel := context.WithTimeout(context.Background(), voiceCloseTimeout)
 			waitWorkerDone(cCtx, workerDone)
 			cancel()
 			p.closeConnAndWaitDisconnectAck(context.Background(), guildID, conn, switchWait)
-			gMu.Unlock()
+			unlockGuild()
 			if becameEmpty && cb != nil {
 				p.invokeAllSessionsClosedIfSeq(expectedSeq, cb)
 			}
@@ -1165,8 +1246,9 @@ func (p *Pipeline) closeConnAndMaybeNotifyEmpty(guildID snowflake.ID, conn voice
 	}
 }
 
-// Shutdown disconnects all active voice sessions gracefully without firing onAllSessionsClosed
-// or onSessionLeft so callers can persist active sessions and stop subprocesses in strict order.
+// Shutdown disconnects all active voice sessions gracefully in parallel without firing
+// onAllSessionsClosed or onSessionLeft so callers can persist active sessions and stop
+// subprocesses in strict order within the platform shutdown budget.
 func (p *Pipeline) Shutdown(ctx context.Context) {
 	p.mu.Lock()
 	p.shuttingDown = true
@@ -1177,14 +1259,19 @@ func (p *Pipeline) Shutdown(ctx context.Context) {
 	}
 	p.mu.Unlock()
 
+	var wg sync.WaitGroup
 	for _, sess := range sessions {
-		cCtx, cancel := context.WithTimeout(ctx, voiceCloseTimeout)
-		waitWorkerDone(cCtx, sess.getWorkerDone())
-		if conn := sess.takeConn(); conn != nil {
-			closeVoiceConn(cCtx, conn)
-		}
-		cancel()
+		s := sess
+		wg.Go(func() {
+			cCtx, cancel := context.WithTimeout(ctx, voiceCloseTimeout)
+			waitWorkerDone(cCtx, s.getWorkerDone())
+			if conn := s.takeConn(); conn != nil {
+				closeVoiceConn(cCtx, conn)
+			}
+			cancel()
+		})
 	}
+	wg.Wait()
 }
 
 func (p *Pipeline) runSessionWorker(ctx context.Context, sess *guildSession) {
@@ -1510,25 +1597,27 @@ func (p *Pipeline) waitDrainSilenceFlush(ctx context.Context, sess *guildSession
 }
 
 func (p *Pipeline) waitForVoiceReady(ctx context.Context, sess *guildSession) *sessionOpusProvider {
-	isReady := func() (*sessionOpusProvider, bool, bool) {
+	checkState := func() (stream *sessionOpusProvider, ready bool, waitMore bool, davePending bool) {
+		// Snapshot moving/awaitingHandoff, stream, and conn atomically under p.mu.RLock (lock order: p.mu -> sess.mu)
+		// so a concurrent forced move or 4006 recovery cannot interleave moving=true + setStream(nil) in between.
 		p.mu.RLock()
 		transitioning := sess.moving || sess.awaitingHandoff
+		st := sess.getStream()
+		conn := sess.getConn()
 		p.mu.RUnlock()
 		if transitioning {
-			return nil, false, true
+			return nil, false, true, false
 		}
-		st := sess.getStream()
 		if st == nil {
-			return nil, false, false
+			return nil, false, false, false
 		}
-		conn := sess.getConn()
 		if conn != nil && conn.UDP() != nil && !isVoiceConnReady(conn) {
-			return nil, false, true
+			return nil, false, true, true
 		}
-		return st, true, false
+		return st, true, false, false
 	}
 
-	if st, ok, _ := isReady(); ok {
+	if st, ok, _, _ := checkState(); ok {
 		return st
 	}
 	maxWait := p.voiceReadyWait
@@ -1536,24 +1625,60 @@ func (p *Pipeline) waitForVoiceReady(ctx context.Context, sess *guildSession) *s
 		maxWait = defaultVoiceReadyWait
 	}
 	deadline := time.Now().Add(maxWait)
-	ticker := time.NewTicker(15 * time.Millisecond)
-	defer ticker.Stop()
+	daveBackoff := 15 * time.Millisecond
+	const maxDaveBackoff = 50 * time.Millisecond
 
-	for time.Now().Before(deadline) {
-		select {
-		case <-ctx.Done():
-			return nil
-		case <-ticker.C:
-		}
-		st, ok, waitMore := isReady()
+	for {
+		// Subscribe BEFORE checking state so a concurrent notifyReady() cannot be missed.
+		waitCh := sess.readyWaitCh()
+		st, ok, waitMore, davePending := checkState()
 		if ok {
 			return st
 		}
 		if !waitMore {
 			return nil
 		}
+		remaining := time.Until(deadline)
+		if remaining <= 0 {
+			break
+		}
+
+		if !davePending {
+			// Waiting for moving/awaitingHandoff to finish: block purely on channel notify (0 polling).
+			timer := time.NewTimer(remaining)
+			select {
+			case <-ctx.Done():
+				timer.Stop()
+				return nil
+			case <-waitCh:
+				timer.Stop()
+				daveBackoff = 15 * time.Millisecond
+			case <-timer.C:
+				st, ok, _, _ := checkState()
+				if ok {
+					return st
+				}
+				return nil
+			}
+			continue
+		}
+
+		// Waiting for DAVE handshake completion: backoff 15ms -> 30ms -> 50ms to reduce CGO calls.
+		sleepDur := min(daveBackoff, remaining)
+		timer := time.NewTimer(sleepDur)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return nil
+		case <-waitCh:
+			timer.Stop()
+		case <-timer.C:
+			if daveBackoff < maxDaveBackoff {
+				daveBackoff = min(daveBackoff*2, maxDaveBackoff)
+			}
+		}
 	}
-	if st, ok, _ := isReady(); ok {
+	if st, ok, _, _ := checkState(); ok {
 		return st
 	}
 	return nil

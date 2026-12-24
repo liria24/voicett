@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"io"
+	"net"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -287,4 +288,47 @@ func TestVoiceAudioSenderCloseWhileParkedRaceFree(t *testing.T) {
 	time.Sleep(40 * time.Millisecond)
 	sender.Close()
 	sender.Close()
+}
+
+type failOnceUDP struct {
+	voice.UDPConn
+	mu       sync.Mutex
+	failNext atomic.Bool
+	writes   [][]byte
+}
+
+func (u *failOnceUDP) Write(p []byte) (int, error) {
+	if !bytes.Equal(p, voice.SilenceAudioFrame) && u.failNext.CompareAndSwap(true, false) {
+		return 0, net.ErrClosed
+	}
+	u.mu.Lock()
+	u.writes = append(u.writes, append([]byte(nil), p...))
+	u.mu.Unlock()
+	return len(p), nil
+}
+
+func TestVoiceAudioSenderStashesFrameOnTransientUDPWriteError(t *testing.T) {
+	// PIPE-17: Transient net.ErrClosed on udp.Write must stash the 20ms frame and retry on the next tick.
+	prov := &stubAudioProvider{
+		frames: [][]byte{{0xAA, 0xBB}, {0xCC, 0xDD}},
+	}
+	udp := &failOnceUDP{}
+	udp.failNext.Store(true)
+	conn := &stubSenderConn{dave: stubDaveReady{}, udp: udp}
+
+	sender := NewVoiceAudioSender(nil, prov, conn)
+	sender.Open()
+	defer sender.Close()
+
+	waitUntil(t, 2*time.Second, "retried frame + second frame + 5 silence frames written", func() bool {
+		udp.mu.Lock()
+		defer udp.mu.Unlock()
+		return len(udp.writes) >= 7
+	})
+
+	udp.mu.Lock()
+	defer udp.mu.Unlock()
+	if !bytes.Equal(udp.writes[0], []byte{0xAA, 0xBB}) || !bytes.Equal(udp.writes[1], []byte{0xCC, 0xDD}) {
+		t.Fatalf("expected transient UDP failure frame stashed and delivered in order, got %x, %x", udp.writes[0], udp.writes[1])
+	}
 }

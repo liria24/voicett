@@ -107,6 +107,7 @@ type ResidencyController struct {
 	demoteTimer       *time.Timer
 	demoteGen         uint64
 	pruneTimer        *time.Timer
+	pruneTarget       time.Time
 	pruneGen          uint64
 	applyStarted      bool
 	applyWakeCh       chan struct{}
@@ -304,6 +305,7 @@ func (c *ResidencyController) cancelDemoteTimerLocked() {
 
 func (c *ResidencyController) cancelPruneTimerLocked() {
 	c.pruneGen++
+	c.pruneTarget = time.Time{}
 	if c.pruneTimer != nil {
 		c.pruneTimer.Stop()
 		c.pruneTimer = nil
@@ -324,11 +326,16 @@ func (c *ResidencyController) schedulePruneLocked(now time.Time) {
 	if earliest.IsZero() {
 		return
 	}
-	delay := earliest.Add(c.recentWindow).Sub(now) + time.Millisecond
+	target := earliest.Add(c.recentWindow)
+	if c.pruneTimer != nil && c.pruneTarget.Equal(target) {
+		return
+	}
+	delay := target.Sub(now) + time.Millisecond
 	if delay < time.Millisecond {
 		delay = time.Millisecond
 	}
 	c.cancelPruneTimerLocked()
+	c.pruneTarget = target
 	gen := c.pruneGen
 	c.pruneTimer = time.AfterFunc(delay, func() {
 		c.runDeferredPrune(gen)
@@ -342,6 +349,7 @@ func (c *ResidencyController) runDeferredPrune(gen uint64) {
 		return
 	}
 	c.pruneTimer = nil
+	c.pruneTarget = time.Time{}
 	now := c.nowFn()
 	c.pruneRecentLocked(now)
 	if c.activeVCs > 0 {
@@ -422,8 +430,6 @@ func (c *ResidencyController) runPolicyApplier() {
 					c.mu.Unlock()
 					break
 				}
-				c.lastAppliedPolicy = policy
-				c.hasAppliedPolicy = true
 				c.mu.Unlock()
 
 				ctx, cancel := context.WithTimeout(context.Background(), policyApplyTimeout)
@@ -431,7 +437,15 @@ func (c *ResidencyController) runPolicyApplier() {
 				cancel()
 				if err != nil && !errors.Is(err, ErrPolicyUnsupported) {
 					c.logger.Debug("failed to apply dynamic voicevox pool policy", slog.Any("err", err))
+					// Do not commit lastAppliedPolicy on transient failure so subsequent events retry.
+					break
 				}
+				c.mu.Lock()
+				if !c.closed && c.tier != TierSleep {
+					c.lastAppliedPolicy = policy
+					c.hasAppliedPolicy = true
+				}
+				c.mu.Unlock()
 			}
 		}
 	}
@@ -471,7 +485,7 @@ func (c *ResidencyController) OnSessionsChanged(activeVCs int) {
 		changed := targetTier != c.tier || targetPolicy != c.currentPolicy
 		c.tier = targetTier
 		c.currentPolicy = targetPolicy
-		if changed {
+		if changed || !c.hasAppliedPolicy || c.lastAppliedPolicy != targetPolicy {
 			c.dispatchPolicyAsyncLocked(targetPolicy)
 		}
 		c.mu.Unlock()
@@ -485,6 +499,9 @@ func (c *ResidencyController) OnSessionsChanged(activeVCs int) {
 	}
 
 	c.cancelDemoteTimerLocked()
+	if !c.hasAppliedPolicy || c.lastAppliedPolicy != c.currentPolicy {
+		c.dispatchPolicyAsyncLocked(c.currentPolicy)
+	}
 	c.mu.Unlock()
 }
 
@@ -526,6 +543,8 @@ func (c *ResidencyController) RecordVoicevoxModel(modelKey string) {
 			c.dispatchPolicyAsyncLocked(targetPolicy)
 		} else if targetTier < c.tier || (targetTier == c.tier && targetPolicy.MaxSlots < c.currentPolicy.MaxSlots) {
 			c.scheduleDemoteLocked()
+		} else if !c.hasAppliedPolicy || c.lastAppliedPolicy != c.currentPolicy {
+			c.dispatchPolicyAsyncLocked(c.currentPolicy)
 		}
 		c.schedulePruneLocked(now)
 	}
@@ -558,10 +577,16 @@ func (c *ResidencyController) ApplyCurrentPolicy(ctx context.Context) error {
 	}
 	policy := c.CurrentPolicy()
 	err := c.applyPolicy(ctx, policy)
-	if errors.Is(err, ErrPolicyUnsupported) {
-		return nil
+	if err != nil && !errors.Is(err, ErrPolicyUnsupported) {
+		return err
 	}
-	return err
+	c.mu.Lock()
+	if !c.closed && c.tier != TierSleep && c.currentPolicy == policy {
+		c.lastAppliedPolicy = policy
+		c.hasAppliedPolicy = true
+	}
+	c.mu.Unlock()
+	return nil
 }
 
 // Snapshot returns a point-in-time snapshot of tier, active VCs, recent models, and policy.

@@ -47,6 +47,7 @@ type resilientAudioSender struct {
 
 	silentFrames      int
 	pendingFrame      []byte
+	pendingRetried    bool
 	sentSpeakingStart bool
 	sentSpeakingStop  bool
 }
@@ -159,9 +160,11 @@ func (s *resilientAudioSender) send(wp wakeableOpusProvider) bool {
 	udp := s.conn.UDP()
 
 	var opus []byte
+	fromPending := false
 	if len(s.pendingFrame) > 0 {
 		opus = s.pendingFrame
 		s.pendingFrame = nil
+		fromPending = true
 	} else {
 		var err error
 		opus, err = s.opusProvider.ProvideOpusFrame()
@@ -169,6 +172,7 @@ func (s *resilientAudioSender) send(wp wakeableOpusProvider) bool {
 			s.logger.Error("error while reading opus frame", slog.Any("err", err))
 			return false
 		}
+		s.pendingRetried = false
 	}
 
 	if len(opus) == 0 {
@@ -213,16 +217,29 @@ func (s *resilientAudioSender) send(wp wakeableOpusProvider) bool {
 	}
 
 	if _, err := udp.Write(opus); err != nil {
+		// Stash frame once on transient reconnect/socket errors so a 20ms speech frame is not dropped.
+		if isTransientVoiceErr(err) && !s.pendingRetried {
+			s.pendingFrame = opus
+			s.pendingRetried = true
+		}
 		s.handleErr(err)
+		return false
+	}
+	if fromPending {
+		s.pendingRetried = false
 	}
 	return false
 }
 
-func (s *resilientAudioSender) handleErr(err error) {
-	if errors.Is(err, context.Canceled) ||
+func isTransientVoiceErr(err error) bool {
+	return errors.Is(err, context.Canceled) ||
 		errors.Is(err, net.ErrClosed) ||
 		errors.Is(err, voice.ErrGatewayNotConnected) ||
-		errors.Is(err, discord.ErrShardNotReady) {
+		errors.Is(err, discord.ErrShardNotReady)
+}
+
+func (s *resilientAudioSender) handleErr(err error) {
+	if isTransientVoiceErr(err) {
 		// Transient voice reconnect/resume errors must NOT permanently kill the sender or close opusProvider.
 		return
 	}
