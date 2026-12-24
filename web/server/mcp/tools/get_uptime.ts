@@ -1,6 +1,6 @@
 import { defineMcpTool, McpToolError } from "vite-hub/mcp";
 import { z } from "zod";
-import { readD1Database } from "../../utils/d1";
+import { resolveAppDatabase } from "../../utils/d1";
 import { getRuntimeEnv } from "../../utils/runtime-env";
 import { queryD1UptimeSnapshot } from "../../utils/uptime-monitor";
 
@@ -25,7 +25,7 @@ export default defineMcpTool({
     },
     async handler({ window }, { event }) {
         const env = getRuntimeEnv(event);
-        const db = readD1Database(env);
+        const db = resolveAppDatabase(env);
         if (!db) {
             throw new McpToolError("Uptime monitor database is not configured.");
         }

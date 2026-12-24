@@ -1,12 +1,17 @@
+import { and, eq, sql } from "drizzle-orm";
 import type { SecurityOriginKind } from "../../../shared/types/security";
+import { securityKnownOrigins, securityMonitorState } from "../../databases/default";
 import {
-    type D1DatabaseLike,
-    type D1PreparedStatementLike,
-    readD1Database,
+    executeDrizzleBatch,
+    readAffectedRows,
+    resolveAppDatabase,
+    toAppDatabase,
+    type VoicettDatabase,
+    type VoicettDatabaseInput,
 } from "../d1";
 import type { EnvRecord } from "../env";
-import type { FetchLike } from "../voicett/transport";
 import type { RequestNetworkInfo } from "../security-request";
+import type { FetchLike } from "../voicett/transport";
 import {
     clampString,
     emptyMonitorState,
@@ -27,13 +32,16 @@ import {
 } from "./types";
 
 export async function readSecurityMonitorState(
-    db: D1DatabaseLike,
+    db: VoicettDatabaseInput,
 ): Promise<SecurityMonitorStateRow> {
+    const appDb = toAppDatabase(db);
     const fallback = emptyMonitorState();
     try {
-        const row = await db
-            .prepare(`SELECT * FROM security_monitor_state WHERE id = 1`)
-            .first<SecurityMonitorStateRow>();
+        const [row] = await appDb
+            .select()
+            .from(securityMonitorState)
+            .where(eq(securityMonitorState.id, 1))
+            .limit(1);
         return normalizeMonitorStateRow(row, fallback);
     } catch {
         return fallback;
@@ -41,45 +49,42 @@ export async function readSecurityMonitorState(
 }
 
 export async function writeSecurityMonitorState(
-    db: D1DatabaseLike,
+    db: VoicettDatabaseInput,
     state: SecurityMonitorStateRow,
 ): Promise<void> {
-    await db
-        .prepare(
-            `INSERT INTO security_monitor_state (
-                id, baseline_initialized, last_session_created_at_ms,
-                last_oauth_client_created_at_ms,
-                last_go_poll_at, last_go_boot_id, last_go_counters_json,
-                last_infra_check_at, last_sc_check_at, last_feedback_scan_id,
-                consecutive_down_minutes, consecutive_disconnected_minutes
-            ) VALUES (1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-            ON CONFLICT(id) DO UPDATE SET
-                baseline_initialized = excluded.baseline_initialized,
-                last_session_created_at_ms = excluded.last_session_created_at_ms,
-                last_oauth_client_created_at_ms = excluded.last_oauth_client_created_at_ms,
-                last_go_poll_at = excluded.last_go_poll_at,
-                last_go_boot_id = excluded.last_go_boot_id,
-                last_go_counters_json = excluded.last_go_counters_json,
-                last_infra_check_at = excluded.last_infra_check_at,
-                last_sc_check_at = excluded.last_sc_check_at,
-                last_feedback_scan_id = excluded.last_feedback_scan_id,
-                consecutive_down_minutes = excluded.consecutive_down_minutes,
-                consecutive_disconnected_minutes = excluded.consecutive_disconnected_minutes`,
-        )
-        .bind(
-            state.baseline_initialized,
-            state.last_session_created_at_ms,
-            state.last_oauth_client_created_at_ms,
-            state.last_go_poll_at,
-            state.last_go_boot_id,
-            state.last_go_counters_json,
-            state.last_infra_check_at,
-            state.last_sc_check_at,
-            state.last_feedback_scan_id,
-            state.consecutive_down_minutes,
-            state.consecutive_disconnected_minutes,
-        )
-        .run();
+    const appDb = toAppDatabase(db);
+    await appDb
+        .insert(securityMonitorState)
+        .values({
+            id: 1,
+            baselineInitialized: state.baseline_initialized,
+            lastSessionCreatedAtMs: state.last_session_created_at_ms,
+            lastOauthClientCreatedAtMs: state.last_oauth_client_created_at_ms,
+            lastGoPollAt: state.last_go_poll_at,
+            lastGoBootId: state.last_go_boot_id,
+            lastGoCountersJson: state.last_go_counters_json,
+            lastInfraCheckAt: state.last_infra_check_at,
+            lastScCheckAt: state.last_sc_check_at,
+            lastFeedbackScanId: state.last_feedback_scan_id,
+            consecutiveDownMinutes: state.consecutive_down_minutes,
+            consecutiveDisconnectedMinutes: state.consecutive_disconnected_minutes,
+        })
+        .onConflictDoUpdate({
+            target: securityMonitorState.id,
+            set: {
+                baselineInitialized: sql`excluded.baseline_initialized`,
+                lastSessionCreatedAtMs: sql`excluded.last_session_created_at_ms`,
+                lastOauthClientCreatedAtMs: sql`excluded.last_oauth_client_created_at_ms`,
+                lastGoPollAt: sql`excluded.last_go_poll_at`,
+                lastGoBootId: sql`excluded.last_go_boot_id`,
+                lastGoCountersJson: sql`excluded.last_go_counters_json`,
+                lastInfraCheckAt: sql`excluded.last_infra_check_at`,
+                lastScCheckAt: sql`excluded.last_sc_check_at`,
+                lastFeedbackScanId: sql`excluded.last_feedback_scan_id`,
+                consecutiveDownMinutes: sql`excluded.consecutive_down_minutes`,
+                consecutiveDisconnectedMinutes: sql`excluded.consecutive_disconnected_minutes`,
+            },
+        });
 }
 
 export function knownOriginBatchKey(kind: SecurityOriginKind, rawValue: string): string | null {
@@ -87,39 +92,47 @@ export function knownOriginBatchKey(kind: SecurityOriginKind, rawValue: string):
     return clean ? `${kind}\0${clean}` : null;
 }
 
-function buildObserveKnownOriginStmt(
-    db: D1DatabaseLike,
+function buildObserveKnownOriginQuery(
+    db: VoicettDatabase,
     kind: SecurityOriginKind,
     cleanValue: string,
     options?: ObserveKnownOriginOptions,
-): D1PreparedStatementLike {
+) {
     const nowSec = options?.nowSec ?? Math.floor(Date.now() / 1000);
     const label = clampString(options?.label, 120);
     const trustedVal = options?.trusted ? 1 : 0;
     const seedIfEmptyVal = options?.seedIfEmpty ? 1 : 0;
 
     return db
-        .prepare(
-            `INSERT INTO security_known_origins (
-                kind, value, label, first_seen_at, last_seen_at, seen_count, trusted
-            ) VALUES (
-                ?, ?, ?, ?, ?, 1,
-                CASE
-                    WHEN ? = 1 THEN 1
-                    WHEN ? = 1 AND NOT EXISTS (
-                        SELECT 1 FROM security_known_origins WHERE kind = ? LIMIT 1
-                    ) THEN 1
-                    ELSE 0
-                END
-            )
-            ON CONFLICT(kind, value) DO UPDATE SET
-                last_seen_at = excluded.last_seen_at,
-                seen_count = security_known_origins.seen_count + 1,
-                label = COALESCE(excluded.label, security_known_origins.label),
-                trusted = MAX(security_known_origins.trusted, excluded.trusted)
-            RETURNING seen_count, trusted`,
-        )
-        .bind(kind, cleanValue, label, nowSec, nowSec, trustedVal, seedIfEmptyVal, kind);
+        .insert(securityKnownOrigins)
+        .values({
+            kind,
+            value: cleanValue,
+            label,
+            firstSeenAt: nowSec,
+            lastSeenAt: nowSec,
+            seenCount: 1,
+            trusted: sql<number>`CASE
+                WHEN ${trustedVal} = 1 THEN 1
+                WHEN ${seedIfEmptyVal} = 1 AND NOT EXISTS (
+                    SELECT 1 FROM ${securityKnownOrigins} WHERE ${securityKnownOrigins.kind} = ${kind} LIMIT 1
+                ) THEN 1
+                ELSE 0
+            END`,
+        })
+        .onConflictDoUpdate({
+            target: [securityKnownOrigins.kind, securityKnownOrigins.value],
+            set: {
+                lastSeenAt: sql`excluded.last_seen_at`,
+                seenCount: sql`${securityKnownOrigins.seenCount} + 1`,
+                label: sql`COALESCE(excluded.label, ${securityKnownOrigins.label})`,
+                trusted: sql`MAX(${securityKnownOrigins.trusted}, excluded.trusted)`,
+            },
+        })
+        .returning({
+            seenCount: securityKnownOrigins.seenCount,
+            trusted: securityKnownOrigins.trusted,
+        });
 }
 
 /**
@@ -128,7 +141,7 @@ function buildObserveKnownOriginStmt(
  * seeded as `trusted = 1` baseline (preventing false account-takeover alerts on first sign-in).
  */
 export async function observeKnownOrigin(
-    db: D1DatabaseLike,
+    db: VoicettDatabaseInput,
     kind: SecurityOriginKind,
     rawValue: string,
     options?: ObserveKnownOriginOptions,
@@ -137,18 +150,15 @@ export async function observeKnownOrigin(
     if (!value) {
         return { isNew: false, trusted: false, seededBaseline: false };
     }
+    const appDb = toAppDatabase(db);
     const trustedVal = options?.trusted ? 1 : 0;
 
     try {
-        const row = await buildObserveKnownOriginStmt(db, kind, value, options).first<{
-            seen_count: number;
-            trusted: number;
-        }>();
-
+        const [row] = await buildObserveKnownOriginQuery(appDb, kind, value, options);
         if (!row) {
             return { isNew: false, trusted: trustedVal === 1, seededBaseline: false };
         }
-        const isNew = Number(row.seen_count) === 1;
+        const isNew = Number(row.seenCount) === 1;
         const trusted = Number(row.trusted) === 1;
         const seededBaseline = Boolean(options?.seedIfEmpty && !options?.trusted && isNew && trusted);
         return { isNew, trusted, seededBaseline };
@@ -161,7 +171,7 @@ export async function observeKnownOrigin(
  * Deduplicates and executes multiple origin observations in a single D1 `db.batch()` round-trip.
  */
 export async function observeKnownOriginsBatch(
-    db: D1DatabaseLike,
+    db: VoicettDatabaseInput,
     items: readonly BatchOriginObservationInput[],
 ): Promise<Map<string, ObservedKnownOriginResult>> {
     const results = new Map<string, ObservedKnownOriginResult>();
@@ -211,8 +221,9 @@ export async function observeKnownOriginsBatch(
         return results;
     }
 
-    const stmts = entries.map(([, entry]) =>
-        buildObserveKnownOriginStmt(db, entry.kind, entry.value, {
+    const appDb = toAppDatabase(db);
+    const queries = entries.map(([, entry]) =>
+        buildObserveKnownOriginQuery(appDb, entry.kind, entry.value, {
             label: entry.label,
             trusted: entry.trusted,
             seedIfEmpty: entry.seedIfEmpty,
@@ -221,46 +232,25 @@ export async function observeKnownOriginsBatch(
     );
 
     try {
-        if (typeof db.batch === "function") {
-            const batchRes = await db.batch<{ seen_count: number; trusted: number }>(stmts);
-            for (let i = 0; i < entries.length; i++) {
-                const entryPair = entries[i];
-                if (!entryPair) {
-                    continue;
-                }
-                const [key, entry] = entryPair;
-                const row = batchRes[i]?.results?.[0];
-                if (!row) {
-                    results.set(key, {
-                        isNew: false,
-                        trusted: entry.trusted,
-                        seededBaseline: false,
-                    });
-                    continue;
-                }
-                const isNew = Number(row.seen_count) === 1;
-                const trusted = Number(row.trusted) === 1;
-                const seededBaseline = Boolean(
-                    entry.seedIfEmpty && !entry.trusted && isNew && trusted,
-                );
-                results.set(key, { isNew, trusted, seededBaseline });
-            }
-            return results;
-        }
-
+        const batchRes = (await executeDrizzleBatch(appDb, queries)) as Array<
+            Array<{ seenCount: number; trusted: number }> | undefined
+        >;
         for (let i = 0; i < entries.length; i++) {
             const entryPair = entries[i];
-            const stmt = stmts[i];
-            if (!entryPair || !stmt) {
+            if (!entryPair) {
                 continue;
             }
             const [key, entry] = entryPair;
-            const row = await stmt.first<{ seen_count: number; trusted: number }>();
+            const row = batchRes[i]?.[0];
             if (!row) {
-                results.set(key, { isNew: false, trusted: entry.trusted, seededBaseline: false });
+                results.set(key, {
+                    isNew: false,
+                    trusted: entry.trusted,
+                    seededBaseline: false,
+                });
                 continue;
             }
-            const isNew = Number(row.seen_count) === 1;
+            const isNew = Number(row.seenCount) === 1;
             const trusted = Number(row.trusted) === 1;
             const seededBaseline = Boolean(entry.seedIfEmpty && !entry.trusted && isNew && trusted);
             results.set(key, { isNew, trusted, seededBaseline });
@@ -337,7 +327,7 @@ export async function recordOwnerSignInSecurity(
         return { countryObs: null, asnObs: null, incidentTriggered: true };
     }
 
-    const db = readD1Database(env);
+    const db = resolveAppDatabase(env);
     if (!db) {
         return { countryObs: null, asnObs: null, incidentTriggered: false };
     }
@@ -398,7 +388,7 @@ export async function setKnownOriginTrust(
     trusted: boolean,
     label?: string,
 ): Promise<boolean> {
-    const db = readD1Database(env);
+    const db = resolveAppDatabase(env);
     const cleanValue = clampString(value, 160);
     if (!db || !cleanValue) {
         return false;
@@ -406,17 +396,24 @@ export async function setKnownOriginTrust(
     const nowSec = Math.floor(Date.now() / 1000);
     const cleanLabel = clampString(label, 120);
     await db
-        .prepare(
-            `INSERT INTO security_known_origins (
-                kind, value, label, first_seen_at, last_seen_at, seen_count, trusted
-            ) VALUES (?, ?, ?, ?, ?, 1, ?)
-            ON CONFLICT(kind, value) DO UPDATE SET
-                trusted = excluded.trusted,
-                label = COALESCE(excluded.label, security_known_origins.label),
-                last_seen_at = excluded.last_seen_at`,
-        )
-        .bind(kind, cleanValue, cleanLabel, nowSec, nowSec, trusted ? 1 : 0)
-        .run();
+        .insert(securityKnownOrigins)
+        .values({
+            kind,
+            value: cleanValue,
+            label: cleanLabel,
+            firstSeenAt: nowSec,
+            lastSeenAt: nowSec,
+            seenCount: 1,
+            trusted: trusted ? 1 : 0,
+        })
+        .onConflictDoUpdate({
+            target: [securityKnownOrigins.kind, securityKnownOrigins.value],
+            set: {
+                trusted: sql`excluded.trusted`,
+                label: sql`COALESCE(excluded.label, ${securityKnownOrigins.label})`,
+                lastSeenAt: sql`excluded.last_seen_at`,
+            },
+        });
     invalidateSecuritySnapshotCache();
     return true;
 }
@@ -426,16 +423,20 @@ export async function deleteKnownOrigin(
     kind: SecurityOriginKind,
     value: string,
 ): Promise<boolean> {
-    const db = readD1Database(env);
+    const db = resolveAppDatabase(env);
     const cleanValue = clampString(value, 160);
     if (!db || !cleanValue) {
         return false;
     }
     const res = await db
-        .prepare(`DELETE FROM security_known_origins WHERE kind = ? AND value = ?`)
-        .bind(kind, cleanValue)
-        .run();
-    const deleted = Number(res.meta?.changes ?? 0) > 0;
+        .delete(securityKnownOrigins)
+        .where(
+            and(
+                eq(securityKnownOrigins.kind, kind),
+                eq(securityKnownOrigins.value, cleanValue),
+            ),
+        );
+    const deleted = readAffectedRows(res) > 0;
     if (deleted) {
         invalidateSecuritySnapshotCache();
     }

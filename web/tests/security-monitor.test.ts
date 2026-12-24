@@ -2,9 +2,10 @@ import { Database } from "bun:sqlite";
 import { describe, expect, test } from "bun:test";
 import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
+import { SecretEnv } from "vite-hub/env";
 import type { GoAdminSecurityResponse } from "../shared/types/security";
 import { parsePositiveSafeInt } from "../server/utils/admin-api";
-import type { EnvRecord } from "../server/utils/env";
+import { type EnvRecord, readEnvString } from "../server/utils/env";
 import { runSecurityCronChecks } from "../server/utils/security-cron";
 import {
     classifyHighRiskProbePath,
@@ -31,6 +32,7 @@ import type {
     D1DatabaseLike,
     D1PreparedStatementLike,
 } from "../server/utils/d1";
+import { createSqliteD1, execDrizzleMigrationSql, type SqliteTestD1 } from "./helpers/sqlite-d1";
 
 const SECURITY_MIGRATION_SQL = readFileSync(
     resolve(
@@ -78,83 +80,11 @@ CREATE TABLE uptime_minutes (
 );
 `;
 
-type SqlParam = string | number | bigint | boolean | Uint8Array | null;
-
-function toSqlParams(values: unknown[]): SqlParam[] {
-    return values.map((v) => {
-        if (
-            v === null ||
-            typeof v === "string" ||
-            typeof v === "number" ||
-            typeof v === "bigint" ||
-            typeof v === "boolean" ||
-            v instanceof Uint8Array
-        ) {
-            return v;
-        }
-        return null;
-    });
-}
-
-function createTestD1(): { sqlite: Database; db: D1DatabaseLike } {
+function createTestD1(): { sqlite: Database; db: SqliteTestD1 } {
     const sqlite = new Database(":memory:");
     sqlite.exec(AUTH_AND_UPTIME_TABLES_SQL);
-    for (const sqlText of [SECURITY_MIGRATION_SQL, SECURITY_INDEXES_MIGRATION_SQL]) {
-        for (const stmt of sqlText.split("--> statement-breakpoint")) {
-            const trimmed = stmt.trim();
-            if (trimmed.length > 0) {
-                sqlite.exec(trimmed);
-            }
-        }
-    }
-
-    const stmtMeta = new WeakMap<D1PreparedStatementLike, { query: string; bound: SqlParam[] }>();
-    const makeStmt = (query: string, bound: SqlParam[]): D1PreparedStatementLike => {
-        const stmt: D1PreparedStatementLike = {
-            bind(...values: unknown[]) {
-                return makeStmt(query, toSqlParams(values));
-            },
-            async first<T = Record<string, unknown>>() {
-                const row = sqlite.query(query).get(...bound) as T | null | undefined;
-                return row ?? null;
-            },
-            async all<T = Record<string, unknown>>() {
-                return { results: sqlite.query(query).all(...bound) as T[] };
-            },
-            async run() {
-                const res = sqlite.query(query).run(...bound);
-                return { success: true, meta: { changes: Number(res.changes ?? 0) } };
-            },
-        };
-        stmtMeta.set(stmt, { query, bound });
-        return stmt;
-    };
-
-    const db: D1DatabaseLike = {
-        prepare(query: string) {
-            return makeStmt(query, []);
-        },
-        async batch<T = Record<string, unknown>>(statements: readonly D1PreparedStatementLike[]) {
-            const out: Array<{ results?: T[]; success?: boolean; meta?: { changes?: number } }> = [];
-            for (const stmt of statements) {
-                const meta = stmtMeta.get(stmt);
-                if (!meta) throw new Error("unknown statement");
-                const upper = meta.query.trimStart().toUpperCase();
-                if (upper.startsWith("SELECT") || upper.includes("RETURNING")) {
-                    out.push({
-                        results: sqlite.query(meta.query).all(...meta.bound) as T[],
-                        success: true,
-                    });
-                } else {
-                    const res = sqlite.query(meta.query).run(...meta.bound);
-                    out.push({ success: true, meta: { changes: Number(res.changes ?? 0) } });
-                }
-            }
-            return out;
-        },
-    };
-
-    return { sqlite, db };
+    execDrizzleMigrationSql(sqlite, SECURITY_MIGRATION_SQL, SECURITY_INDEXES_MIGRATION_SQL);
+    return { sqlite, db: createSqliteD1(sqlite) };
 }
 
 describe("security-request edge classification and burst tracking", () => {
@@ -240,8 +170,9 @@ describe("security-request edge classification and burst tracking", () => {
         }
         try {
             const env = getRuntimeEnv();
+            expect(env.CLOUDFLARE_API_TOKEN).toBeInstanceOf(SecretEnv);
             for (const k of keys) {
-                expect(env[k]).toBe(`val-${k}`);
+                expect(readEnvString(env, k)).toBe(`val-${k}`);
             }
             expect(readRailwayMemoryPressureMiB({ SECURITY_RAILWAY_MEMORY_PRESSURE_MIB: "896" })).toBe(896);
             expect(readRailwayMemoryPressureMiB({})).toBe(768);
@@ -425,7 +356,11 @@ describe("security-store deduplication, escalation, and pruning", () => {
         const racedDb: D1DatabaseLike = {
             prepare(query: string) {
                 const real = db.prepare(query);
-                if (missOnce && query.includes("FROM security_incidents") && query.includes("WHERE fingerprint = ?")) {
+                if (
+                    missOnce &&
+                    /from\s+"?security_incidents"?/i.test(query) &&
+                    /fingerprint/i.test(query)
+                ) {
                     const wrap = (stmt: D1PreparedStatementLike): D1PreparedStatementLike => ({
                         bind(...values: unknown[]) {
                             return wrap(stmt.bind(...values));
@@ -437,14 +372,21 @@ describe("security-store deduplication, escalation, and pruning", () => {
                             }
                             return stmt.first<T>();
                         },
-                        all: (stmt.all).bind(stmt),
-                        run: (stmt.run).bind(stmt),
+                        async raw<T = unknown[]>() {
+                            if (missOnce) {
+                                missOnce = false;
+                                return [];
+                            }
+                            return stmt.raw ? stmt.raw<T>() : [];
+                        },
+                        all: stmt.all.bind(stmt),
+                        run: stmt.run.bind(stmt),
                     });
                     return wrap(real);
                 }
                 return real;
             },
-            batch: db.batch?.bind(db),
+            batch: db.batch.bind(db),
         };
 
         const racedRes = await upsertSecurityIncident(
@@ -471,23 +413,32 @@ describe("security-store deduplication, escalation, and pruning", () => {
         let updateCalled = false;
         const failingDb: D1DatabaseLike = {
             prepare(query: string) {
+                const handleQuery = async () => {
+                    if (/insert\s+into\s+"?security_incidents"?/i.test(query)) {
+                        throw new Error("D1_OVERLOADED: transient backend timeout");
+                    }
+                    if (/update\s+"?security_incidents"?/i.test(query)) {
+                        updateCalled = true;
+                    }
+                };
                 const stmt: D1PreparedStatementLike = {
                     bind() {
                         return stmt;
                     },
                     async first<T = Record<string, unknown>>(): Promise<T | null> {
-                        if (query.includes("INSERT INTO security_incidents")) {
-                            throw new Error("D1_OVERLOADED: transient backend timeout");
-                        }
-                        if (query.includes("UPDATE security_incidents")) {
-                            updateCalled = true;
-                        }
+                        await handleQuery();
                         return null;
                     },
                     async all<T = Record<string, unknown>>() {
+                        await handleQuery();
                         return { results: [] as T[] };
                     },
+                    async raw<T = unknown[]>() {
+                        await handleQuery();
+                        return [] as T[];
+                    },
                     async run() {
+                        await handleQuery();
                         return { success: true, meta: { changes: 0 } };
                     },
                 };

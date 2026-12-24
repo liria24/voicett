@@ -1,8 +1,25 @@
+import { resolvePublicUrl } from "vite-hub/runtime";
+
+const FALLBACK_EDGE_CACHE_ORIGIN = "https://voicett.liria.me";
+
+/**
+ * Resolves the canonical public origin from ViteHub's `vitehub.publicUrl` / `VITEHUB_PUBLIC_URL`
+ * configuration, falling back to `https://voicett.liria.me` when invoked outside a ViteHub build
+ * (e.g., standalone unit tests).
+ */
+export function resolveEdgeCacheOrigin(): string {
+    try {
+        return resolvePublicUrl({ configuredOnly: true }) ?? FALLBACK_EDGE_CACHE_ORIGIN;
+    } catch {
+        return FALLBACK_EDGE_CACHE_ORIGIN;
+    }
+}
+
 /**
  * Canonical internal origin for synthetic Cloudflare Edge Cache keys (`caches.default`)
  * and fallback public dashboard links when `PUBLIC_BASE_URL` is unset.
  */
-export const DEFAULT_EDGE_CACHE_ORIGIN = "https://voicett.liria.me";
+export const DEFAULT_EDGE_CACHE_ORIGIN = resolveEdgeCacheOrigin();
 
 export const UPTIME_HTML_CACHE_URL = `${DEFAULT_EDGE_CACHE_ORIGIN}/__internal-cache/uptime-html-v2`;
 
@@ -19,7 +36,7 @@ export function getEdgeCache(): Cache | null {
 }
 
 /**
- * Builds a synthetic Cloudflare Edge Cache `Request` scoped under `DEFAULT_EDGE_CACHE_ORIGIN`.
+ * Builds a synthetic Cloudflare Edge Cache `Request` scoped under `resolveEdgeCacheOrigin()`.
  */
 export function edgeCacheRequest(
     pathPrefix: string,
@@ -27,7 +44,7 @@ export function edgeCacheRequest(
     cacheKey: string,
 ): Request {
     return new Request(
-        `${DEFAULT_EDGE_CACHE_ORIGIN}${pathPrefix}/${encodeURIComponent(namespace)}/${encodeURIComponent(cacheKey)}`,
+        `${resolveEdgeCacheOrigin()}${pathPrefix}/${encodeURIComponent(namespace)}/${encodeURIComponent(cacheKey)}`,
     );
 }
 

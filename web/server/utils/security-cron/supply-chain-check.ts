@@ -1,6 +1,8 @@
+import { and, eq, inArray } from "drizzle-orm";
 import type { SecurityIncidentSeverity } from "../../../shared/types/security";
 import { mergeAndDeduplicateSecurityAlerts } from "../../../shared/utils/security-alerts";
-import type { D1DatabaseLike } from "../d1";
+import { securityIncidents } from "../../databases/default";
+import type { VoicettDatabase } from "../d1";
 import type { EnvRecord } from "../env";
 import type { FetchLike } from "../voicett/transport";
 import {
@@ -15,7 +17,7 @@ import {
 import type { TriggerFn } from "./types";
 
 export async function checkSupplyChainAlerts(params: {
-    db: D1DatabaseLike;
+    db: VoicettDatabase;
     env: EnvRecord;
     nowMs: number;
     nowSec: number;
@@ -135,13 +137,16 @@ export async function checkSupplyChainAlerts(params: {
 
         if (secretScannerOk || canAutoResolveCve) {
             const openSupplyChain = await db
-                .prepare(
-                    `SELECT fingerprint FROM security_incidents
-                     WHERE category = 'supply_chain' AND status IN ('open', 'acknowledged')`,
+                .select({ fingerprint: securityIncidents.fingerprint })
+                .from(securityIncidents)
+                .where(
+                    and(
+                        eq(securityIncidents.category, "supply_chain"),
+                        inArray(securityIncidents.status, ["open", "acknowledged"]),
+                    ),
                 )
-                .all<{ fingerprint: string }>()
-                .catch(() => ({ results: [] }));
-            for (const row of openSupplyChain.results ?? []) {
+                .catch(() => [] as Array<{ fingerprint: string }>);
+            for (const row of openSupplyChain) {
                 if (activeFingerprints.has(row.fingerprint)) {
                     continue;
                 }

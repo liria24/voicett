@@ -2,10 +2,6 @@ import { Database } from "bun:sqlite";
 import { beforeEach, describe, expect, test } from "bun:test";
 import type { EnvRecord } from "../server/utils/env";
 import type { BootMode } from "../shared/types/voicett";
-import type {
-    D1DatabaseLike,
-    D1PreparedStatementLike,
-} from "../server/utils/d1";
 import {
     classifyD1Bucket,
     planScheduledCronWarmups,
@@ -16,6 +12,7 @@ import {
     runUptimeCronCheck,
 } from "../server/utils/uptime-monitor";
 import type { FetchLike } from "../server/utils/voicett-client";
+import { createSqliteD1, type SqliteTestD1 } from "./helpers/sqlite-d1";
 
 const SCHEMA_SQL = `
 CREATE TABLE uptime_minutes (
@@ -46,80 +43,6 @@ CREATE TABLE uptime_monitor_state (
 );
 `;
 
-type SqlParam = string | number | bigint | boolean | Uint8Array | null;
-
-function toSqlParams(values: unknown[]): SqlParam[] {
-    return values.map((v) => {
-        if (
-            v === null ||
-            typeof v === "string" ||
-            typeof v === "number" ||
-            typeof v === "bigint" ||
-            typeof v === "boolean" ||
-            v instanceof Uint8Array
-        ) {
-            return v;
-        }
-        return null;
-    });
-}
-
-function createSqliteD1(sqlite: Database): D1DatabaseLike & { batchCalls: number } {
-    const stmtMeta = new WeakMap<D1PreparedStatementLike, { query: string; bound: SqlParam[] }>();
-    const makeStmt = (query: string, bound: SqlParam[]): D1PreparedStatementLike => {
-        const stmt: D1PreparedStatementLike = {
-            bind(...values: unknown[]) {
-                return makeStmt(query, toSqlParams(values));
-            },
-            async first<T = Record<string, unknown>>() {
-                const row = sqlite.query(query).get(...bound) as T | null | undefined;
-                return row ?? null;
-            },
-            async all<T = Record<string, unknown>>() {
-                const results = sqlite.query(query).all(...bound) as T[];
-                return { results };
-            },
-            async run() {
-                const res = sqlite.query(query).run(...bound);
-                return {
-                    success: true,
-                    meta: { changes: Number(res.changes ?? 0) },
-                };
-            },
-        };
-        stmtMeta.set(stmt, { query, bound });
-        return stmt;
-    };
-
-    const adapter: D1DatabaseLike & { batchCalls: number } = {
-        batchCalls: 0,
-        prepare(query: string) {
-            return makeStmt(query, []);
-        },
-        async batch<T = Record<string, unknown>>(statements: D1PreparedStatementLike[]) {
-            adapter.batchCalls++;
-            const out: Array<{ results?: T[]; success?: boolean; meta?: { changes?: number } }> = [];
-            for (const stmt of statements) {
-                const meta = stmtMeta.get(stmt);
-                if (!meta) {
-                    throw new Error("unknown statement passed to batch");
-                }
-                const trimmed = meta.query.trimStart().toUpperCase();
-                if (trimmed.startsWith("SELECT")) {
-                    const results = sqlite.query(meta.query).all(...meta.bound) as T[];
-                    out.push({ results, success: true });
-                } else {
-                    const res = sqlite.query(meta.query).run(...meta.bound);
-                    out.push({ success: true, meta: { changes: Number(res.changes ?? 0) } });
-                }
-            }
-            return out;
-        },
-    };
-
-    return adapter;
-}
-
 function healthResponse(
     bootId: string,
     discordOk = true,
@@ -144,7 +67,7 @@ function healthResponse(
 
 describe("Hybrid D1 uptime monitor (Cron + boot_id)", () => {
     let sqlite: Database;
-    let db: D1DatabaseLike;
+    let db: SqliteTestD1;
     let env: EnvRecord;
     const noSleep = async () => {};
 

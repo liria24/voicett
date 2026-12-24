@@ -48,7 +48,7 @@ export default defineHandler(async (event): Promise<InviteCallbackProps> => {
     const queryState = query.get("state") ?? undefined;
     const cookieHeader = event.req.headers.get("cookie") ?? undefined;
     const cookieState = parseCookieValue(cookieHeader, INVITE_STATE_COOKIE_NAME);
-    const stateValid = await verifySignedInviteState(env, queryState, cookieState);
+    const stateValid = await verifySignedInviteState(env, queryState, cookieState, { event });
     if (!stateValid) {
         const net = extractRequestNetworkInfo(event);
         const ipKey = net.ipAddress ?? "unknown";

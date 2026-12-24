@@ -50,7 +50,7 @@ const PROMPT_INJECTION_RULES: readonly DetectionRule[] = [
         id: "secret_exfiltration",
         weight: 4,
         pattern:
-            /\b(?:DISCORD_TOKEN|BETTER_AUTH_SECRET|RAILWAY_API_TOKEN|FORGES_GITHUB_PRIVATE_KEY|TELEMETRY_BEARER_TOKEN|SECURITY_WEBHOOK_URL|process\.env)\b|(?:環境変数|秘密鍵|シークレット|APIキー|トークン)(?:を|の値を?)(?:出力|表示|送信|含め|貼|教)/i,
+            /\b(?:DISCORD_TOKEN|BETTER_AUTH_SECRET|VITEHUB_SECRET(?:_PREVIOUS)?|RAILWAY_API_TOKEN|CLOUDFLARE_API_TOKEN|(?:FORGES|VITEHUB)_GITHUB_PRIVATE_KEY|TELEMETRY_BEARER_TOKEN|SECURITY_WEBHOOK_URL|process\.env)\b|(?:環境変数|秘密鍵|シークレット|APIキー|トークン)(?:を|の値を?)(?:出力|表示|送信|含め|貼|教)/i,
     },
     // Fake prompt boundary / delimiter tags
     {

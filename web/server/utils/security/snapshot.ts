@@ -1,3 +1,4 @@
+import { and, desc, eq, gte, inArray, isNotNull, isNull, lt, sql } from "drizzle-orm";
 import type {
     AdminSecuritySnapshot,
     AdminSecuritySummaryResponse,
@@ -5,11 +6,16 @@ import type {
     SecurityIncidentStatusFilter,
 } from "../../../shared/types/security";
 import {
-    type D1DatabaseLike,
-    type D1PreparedStatementLike,
-    executeD1QueryBatch,
-    executeD1WriteBatch,
-    readD1Database,
+    securityEvents,
+    securityIncidents,
+    securityKnownOrigins,
+    securityMonitorState,
+} from "../../databases/default";
+import {
+    resolveAppDatabase,
+    toAppDatabase,
+    type VoicettDatabase,
+    type VoicettDatabaseInput,
 } from "../d1";
 import { setBoundedMapEntry } from "../edge-cache";
 import type { EnvRecord } from "../env";
@@ -31,7 +37,7 @@ import {
     type KnownOriginDbRow,
     type SecurityEventDbRow,
     type SecurityIncidentDbRow,
-    type SecurityMonitorStateRow,
+    type SecurityMonitorStateDbRow,
     securitySnapshotCache,
 } from "./types";
 
@@ -43,38 +49,34 @@ const SUMMARY_SNAPSHOT_CACHE_TTL_MS = 30_000;
 const MAX_SNAPSHOT_CACHE_ENTRIES = 16;
 
 function buildIncidentFilterQuery(
-    db: D1DatabaseLike,
+    db: VoicettDatabase,
     filter: SecurityIncidentStatusFilter,
     limit: number,
-): D1PreparedStatementLike {
+) {
     if (filter === "active") {
         return db
-            .prepare(
-                `SELECT * FROM security_incidents
-                 WHERE status IN ('open', 'acknowledged')
-                 ORDER BY CASE severity WHEN 'critical' THEN 0 WHEN 'high' THEN 1 WHEN 'medium' THEN 2 ELSE 3 END ASC,
-                          last_seen_at DESC
-                 LIMIT ?`,
+            .select()
+            .from(securityIncidents)
+            .where(inArray(securityIncidents.status, ["open", "acknowledged"]))
+            .orderBy(
+                sql`CASE ${securityIncidents.severity} WHEN 'critical' THEN 0 WHEN 'high' THEN 1 WHEN 'medium' THEN 2 ELSE 3 END ASC`,
+                desc(securityIncidents.lastSeenAt),
             )
-            .bind(limit);
+            .limit(limit);
     }
     if (filter === "all") {
         return db
-            .prepare(
-                `SELECT * FROM security_incidents
-                 ORDER BY last_seen_at DESC
-                 LIMIT ?`,
-            )
-            .bind(limit);
+            .select()
+            .from(securityIncidents)
+            .orderBy(desc(securityIncidents.lastSeenAt))
+            .limit(limit);
     }
     return db
-        .prepare(
-            `SELECT * FROM security_incidents
-             WHERE status = ?
-             ORDER BY last_seen_at DESC
-             LIMIT ?`,
-        )
-        .bind(filter, limit);
+        .select()
+        .from(securityIncidents)
+        .where(eq(securityIncidents.status, filter))
+        .orderBy(desc(securityIncidents.lastSeenAt))
+        .limit(limit);
 }
 
 function emptySecuritySnapshot(
@@ -151,7 +153,7 @@ export async function querySecuritySnapshot(
     const includeOrigins = options?.includeOrigins !== false;
     const eventLimit = Math.max(1, Math.min(200, Math.trunc(options?.eventLimit ?? 80)));
 
-    const db = readD1Database(env);
+    const db = resolveAppDatabase(env);
     if (!db) {
         return emptySecuritySnapshot(
             env,
@@ -177,44 +179,80 @@ export async function querySecuritySnapshot(
     }
 
     const since24h = nowSec - 86400;
-    const stmts: D1PreparedStatementLike[] = [
-        db.prepare(
-            `SELECT status, severity, COUNT(*) AS cnt FROM security_incidents GROUP BY status, severity`,
-        ),
-        db.prepare(`SELECT * FROM security_monitor_state WHERE id = 1`),
-        buildIncidentFilterQuery(db, statusFilter, incidentLimit),
-        db.prepare(`SELECT COUNT(*) AS cnt FROM security_events WHERE occurred_at >= ?`).bind(
-            since24h,
-        ),
-    ];
-    const eventsIdx = includeEvents ? stmts.length : -1;
-    if (includeEvents) {
-        stmts.push(
-            db
-                .prepare(`SELECT * FROM security_events ORDER BY occurred_at DESC, id DESC LIMIT ?`)
-                .bind(eventLimit),
-        );
-    }
-    const originsIdx = includeOrigins ? stmts.length : -1;
-    if (includeOrigins) {
-        stmts.push(
-            db.prepare(
-                `SELECT * FROM security_known_origins ORDER BY trusted DESC, last_seen_at DESC LIMIT 100`,
-            ),
-        );
-    }
+    const countsQuery = db
+        .select({
+            status: securityIncidents.status,
+            severity: securityIncidents.severity,
+            cnt: sql<number>`COUNT(*)`.as("cnt"),
+        })
+        .from(securityIncidents)
+        .groupBy(securityIncidents.status, securityIncidents.severity);
+    const stateQuery = db
+        .select()
+        .from(securityMonitorState)
+        .where(eq(securityMonitorState.id, 1))
+        .limit(1);
+    const incidentsQuery = buildIncidentFilterQuery(db, statusFilter, incidentLimit);
+    const eventCountQuery = db
+        .select({ cnt: sql<number>`COUNT(*)`.as("cnt") })
+        .from(securityEvents)
+        .where(gte(securityEvents.occurredAt, since24h));
+    const eventsQuery = db
+        .select()
+        .from(securityEvents)
+        .orderBy(desc(securityEvents.occurredAt), desc(securityEvents.id))
+        .limit(eventLimit);
+    const originsQuery = db
+        .select()
+        .from(securityKnownOrigins)
+        .orderBy(desc(securityKnownOrigins.trusted), desc(securityKnownOrigins.lastSeenAt))
+        .limit(100);
 
     try {
-        const resultSets = await executeD1QueryBatch(db, stmts);
+        let countRows: CountRow[];
+        let stateRows: SecurityMonitorStateDbRow[];
+        let incidentRows: SecurityIncidentDbRow[];
+        let eventCountRows: Array<{ cnt: number }>;
+        let eventRows: SecurityEventDbRow[] = [];
+        let originRows: KnownOriginDbRow[] = [];
 
-        const countRows = (resultSets[0] as CountRow[] | undefined) ?? [];
-        const stateRow = (resultSets[1]?.[0] as SecurityMonitorStateRow | undefined) ?? null;
-        const incidentRows = (resultSets[2] as SecurityIncidentDbRow[] | undefined) ?? [];
-        const eventCountRow = (resultSets[3]?.[0] as { cnt?: number } | undefined) ?? null;
-        const eventRows =
-            eventsIdx >= 0 ? ((resultSets[eventsIdx] as SecurityEventDbRow[] | undefined) ?? []) : [];
-        const originRows =
-            originsIdx >= 0 ? ((resultSets[originsIdx] as KnownOriginDbRow[] | undefined) ?? []) : [];
+        if (includeEvents && includeOrigins) {
+            [countRows, stateRows, incidentRows, eventCountRows, eventRows, originRows] =
+                await db.batch([
+                    countsQuery,
+                    stateQuery,
+                    incidentsQuery,
+                    eventCountQuery,
+                    eventsQuery,
+                    originsQuery,
+                ]);
+        } else if (includeEvents) {
+            [countRows, stateRows, incidentRows, eventCountRows, eventRows] = await db.batch([
+                countsQuery,
+                stateQuery,
+                incidentsQuery,
+                eventCountQuery,
+                eventsQuery,
+            ]);
+        } else if (includeOrigins) {
+            [countRows, stateRows, incidentRows, eventCountRows, originRows] = await db.batch([
+                countsQuery,
+                stateQuery,
+                incidentsQuery,
+                eventCountQuery,
+                originsQuery,
+            ]);
+        } else {
+            [countRows, stateRows, incidentRows, eventCountRows] = await db.batch([
+                countsQuery,
+                stateQuery,
+                incidentsQuery,
+                eventCountQuery,
+            ]);
+        }
+
+        const stateRow = stateRows[0] ?? null;
+        const eventCountRow = eventCountRows[0] ?? null;
 
         const baseSnapshot: AdminSecuritySnapshot = {
             timestamp: toIso(nowSec),
@@ -284,40 +322,45 @@ export async function querySecuritySummary(
 }
 
 export async function pruneExpiredSecurityRows(
-    db: D1DatabaseLike,
+    db: VoicettDatabaseInput,
     nowSec = Math.floor(Date.now() / 1000),
 ): Promise<void> {
+    const appDb = toAppDatabase(db);
     const eventCutoff = nowSec - EVENT_RETENTION_SECONDS;
     const incidentCutoff = nowSec - RESOLVED_INCIDENT_RETENTION_SECONDS;
     const originCutoff = nowSec - UNTRUSTED_ORIGIN_RETENTION_SECONDS;
-    const stmts: D1PreparedStatementLike[] = [
-        db.prepare(`DELETE FROM security_events WHERE occurred_at < ?`).bind(eventCutoff),
-        db
-            .prepare(
-                `DELETE FROM security_incidents
-                 WHERE status IN ('resolved', 'false_positive')
-                   AND resolved_at IS NOT NULL
-                   AND resolved_at < ?`,
-            )
-            .bind(incidentCutoff),
-        db
-            .prepare(
-                `DELETE FROM security_incidents
-                 WHERE status IN ('resolved', 'false_positive')
-                   AND resolved_at IS NULL
-                   AND last_seen_at < ?`,
-            )
-            .bind(incidentCutoff),
-        db
-            .prepare(
-                `DELETE FROM security_known_origins
-                 WHERE trusted = 0
-                   AND last_seen_at < ?`,
-            )
-            .bind(originCutoff),
-    ];
+    const closedStatuses = ["resolved", "false_positive"] as const;
+
     try {
-        await executeD1WriteBatch(db, stmts);
+        await appDb.batch([
+            appDb.delete(securityEvents).where(lt(securityEvents.occurredAt, eventCutoff)),
+            appDb
+                .delete(securityIncidents)
+                .where(
+                    and(
+                        inArray(securityIncidents.status, [...closedStatuses]),
+                        isNotNull(securityIncidents.resolvedAt),
+                        lt(securityIncidents.resolvedAt, incidentCutoff),
+                    ),
+                ),
+            appDb
+                .delete(securityIncidents)
+                .where(
+                    and(
+                        inArray(securityIncidents.status, [...closedStatuses]),
+                        isNull(securityIncidents.resolvedAt),
+                        lt(securityIncidents.lastSeenAt, incidentCutoff),
+                    ),
+                ),
+            appDb
+                .delete(securityKnownOrigins)
+                .where(
+                    and(
+                        eq(securityKnownOrigins.trusted, 0),
+                        lt(securityKnownOrigins.lastSeenAt, originCutoff),
+                    ),
+                ),
+        ]);
         invalidateSecuritySnapshotCache();
     } catch {
         // Degrade gracefully when security tables are not yet migrated.

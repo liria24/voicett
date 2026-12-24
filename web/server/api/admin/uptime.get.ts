@@ -1,12 +1,12 @@
 import { HTTPError } from "vite-hub/server";
 import { defineAdminApiHandler } from "../../utils/admin-api";
-import { readD1Database } from "../../utils/d1";
+import { resolveAppDatabase } from "../../utils/d1";
 import { queryCachedAdminUptimeSnapshot } from "../../utils/uptime-monitor";
 import { normalizeUptimeWindow } from "../../utils/voicett-client";
 
 export default defineAdminApiHandler(
     async ({ env, query, refresh }) => {
-        const db = readD1Database(env);
+        const db = resolveAppDatabase(env);
         if (!db) {
             throw new HTTPError({
                 status: 503,

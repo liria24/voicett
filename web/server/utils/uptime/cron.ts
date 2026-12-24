@@ -1,8 +1,14 @@
+import { eq, lt, sql } from "drizzle-orm";
+import type { BatchItem } from "drizzle-orm/batch";
+import { uptimeHourly, uptimeMinutes, uptimeMonitorState } from "../../databases/default";
 import {
     type D1DatabaseLike,
     type D1PreparedStatementLike,
-    executeD1WriteBatch,
-    readD1Database,
+    executeDrizzleBatch,
+    readAffectedRows,
+    resolveAppDatabase,
+    toAppDatabase,
+    type VoicettDatabaseInput,
 } from "../d1";
 import { type EnvRecord, readEnvString } from "../env";
 import type { FetchLike } from "../voicett/transport";
@@ -78,38 +84,44 @@ function normalizeMinuteReason(raw: unknown): MinuteCheckReason {
 }
 
 export async function queryD1MonitorState(
-    db: D1DatabaseLike,
+    db: VoicettDatabaseInput,
 ): Promise<UptimeMonitorStateRow | null> {
-    const row = await db
-        .prepare(
-            `SELECT last_minute_unix, last_status, last_reason, last_boot_id, last_checked_at, last_latency_ms
-             FROM uptime_monitor_state
-             WHERE id = 1`,
-        )
-        .first<Record<string, unknown>>();
+    const appDb = toAppDatabase(db);
+    const [row] = await appDb
+        .select({
+            lastMinuteUnix: uptimeMonitorState.lastMinuteUnix,
+            lastStatus: uptimeMonitorState.lastStatus,
+            lastReason: uptimeMonitorState.lastReason,
+            lastBootId: uptimeMonitorState.lastBootId,
+            lastCheckedAt: uptimeMonitorState.lastCheckedAt,
+            lastLatencyMs: uptimeMonitorState.lastLatencyMs,
+        })
+        .from(uptimeMonitorState)
+        .where(eq(uptimeMonitorState.id, 1))
+        .limit(1);
 
     if (!row) {
         return null;
     }
 
-    const lastMinuteUnix = Number(row.last_minute_unix ?? 0);
-    const lastCheckedAt = Number(row.last_checked_at ?? 0);
+    const lastMinuteUnix = Number(row.lastMinuteUnix ?? 0);
+    const lastCheckedAt = Number(row.lastCheckedAt ?? 0);
     if (!Number.isFinite(lastMinuteUnix) || lastMinuteUnix <= 0) {
         return null;
     }
 
     return {
         last_minute_unix: lastMinuteUnix,
-        last_status: normalizeMinuteStatus(row.last_status),
-        last_reason: normalizeMinuteReason(row.last_reason),
+        last_status: normalizeMinuteStatus(row.lastStatus),
+        last_reason: normalizeMinuteReason(row.lastReason),
         last_boot_id:
-            typeof row.last_boot_id === "string" && row.last_boot_id.trim() !== ""
-                ? row.last_boot_id
+            typeof row.lastBootId === "string" && row.lastBootId.trim() !== ""
+                ? row.lastBootId
                 : null,
         last_checked_at: Number.isFinite(lastCheckedAt) ? lastCheckedAt : lastMinuteUnix,
         last_latency_ms:
-            typeof row.last_latency_ms === "number" && Number.isFinite(row.last_latency_ms)
-                ? row.last_latency_ms
+            typeof row.lastLatencyMs === "number" && Number.isFinite(row.lastLatencyMs)
+                ? row.lastLatencyMs
                 : null,
     };
 }
@@ -121,7 +133,7 @@ export async function runUptimeCronCheck(
     env: EnvRecord,
     options?: RunUptimeCronOptions,
 ): Promise<RunUptimeCronResult> {
-    const db = readD1Database(env);
+    const db = resolveAppDatabase(env);
     if (!db) {
         return { recorded: false, skipped: "no_db" };
     }
@@ -186,15 +198,18 @@ export async function runUptimeCronCheck(
     }
 
     const insertRes = await db
-        .prepare(
-            `INSERT OR IGNORE INTO uptime_minutes (
-                minute_unix, status, reason, boot_id, latency_ms, checked_at
-            ) VALUES (?, ?, ?, ?, ?, ?)`,
-        )
-        .bind(minuteUnix, finalStatus, finalReason, probe.bootId, probe.latencyMs, checkedAt)
-        .run();
+        .insert(uptimeMinutes)
+        .values({
+            minuteUnix,
+            status: finalStatus,
+            reason: finalReason,
+            bootId: probe.bootId,
+            latencyMs: probe.latencyMs,
+            checkedAt,
+        })
+        .onConflictDoNothing();
 
-    const inserted = (insertRes.meta?.changes ?? 0) > 0;
+    const inserted = readAffectedRows(insertRes) > 0;
     if (!inserted) {
         return {
             recorded: false,
@@ -213,68 +228,72 @@ export async function runUptimeCronCheck(
     const downInc = finalStatus === "down" ? 1 : 0;
     const restartInc = finalReason === "restart" ? 1 : 0;
 
-    // O(1) incremental hourly rollup: safe because `INSERT OR IGNORE` into `uptime_minutes`
+    // O(1) incremental hourly rollup: safe because `ON CONFLICT DO NOTHING` into `uptime_minutes`
     // guarantees each `minute_unix` reaches this step at most once.
     const rollupStmt = db
-        .prepare(
-            `INSERT INTO uptime_hourly (
-                hour_unix,
-                total_minutes,
-                operational_minutes,
-                degraded_minutes,
-                down_minutes,
-                restart_count,
-                first_minute_unix
-            ) VALUES (?, 1, ?, ?, ?, ?, ?)
-            ON CONFLICT(hour_unix) DO UPDATE SET
-                total_minutes = uptime_hourly.total_minutes + 1,
-                operational_minutes = uptime_hourly.operational_minutes + excluded.operational_minutes,
-                degraded_minutes = uptime_hourly.degraded_minutes + excluded.degraded_minutes,
-                down_minutes = uptime_hourly.down_minutes + excluded.down_minutes,
-                restart_count = uptime_hourly.restart_count + excluded.restart_count,
-                first_minute_unix = MIN(uptime_hourly.first_minute_unix, excluded.first_minute_unix)`,
-        )
-        .bind(hourUnix, opInc, degInc, downInc, restartInc, minuteUnix);
+        .insert(uptimeHourly)
+        .values({
+            hourUnix,
+            totalMinutes: 1,
+            operationalMinutes: opInc,
+            degradedMinutes: degInc,
+            downMinutes: downInc,
+            restartCount: restartInc,
+            firstMinuteUnix: minuteUnix,
+        })
+        .onConflictDoUpdate({
+            target: uptimeHourly.hourUnix,
+            set: {
+                totalMinutes: sql`${uptimeHourly.totalMinutes} + 1`,
+                operationalMinutes: sql`${uptimeHourly.operationalMinutes} + excluded.operational_minutes`,
+                degradedMinutes: sql`${uptimeHourly.degradedMinutes} + excluded.degraded_minutes`,
+                downMinutes: sql`${uptimeHourly.downMinutes} + excluded.down_minutes`,
+                restartCount: sql`${uptimeHourly.restartCount} + excluded.restart_count`,
+                firstMinuteUnix: sql`MIN(${uptimeHourly.firstMinuteUnix}, excluded.first_minute_unix)`,
+            },
+        });
 
     // Advance monitor state while preserving last known boot_id across outages.
     const stateStmt = db
-        .prepare(
-            `INSERT INTO uptime_monitor_state (
-                id,
-                last_minute_unix,
-                last_status,
-                last_reason,
-                last_boot_id,
-                last_checked_at,
-                last_latency_ms
-            ) VALUES (1, ?, ?, ?, ?, ?, ?)
-            ON CONFLICT(id) DO UPDATE SET
-                last_minute_unix = CASE
-                    WHEN excluded.last_minute_unix >= uptime_monitor_state.last_minute_unix THEN excluded.last_minute_unix
-                    ELSE uptime_monitor_state.last_minute_unix
-                END,
-                last_status = CASE
-                    WHEN excluded.last_minute_unix >= uptime_monitor_state.last_minute_unix THEN excluded.last_status
-                    ELSE uptime_monitor_state.last_status
-                END,
-                last_reason = CASE
-                    WHEN excluded.last_minute_unix >= uptime_monitor_state.last_minute_unix THEN excluded.last_reason
-                    ELSE uptime_monitor_state.last_reason
-                END,
-                last_boot_id = CASE
-                    WHEN excluded.last_minute_unix >= uptime_monitor_state.last_minute_unix AND excluded.last_boot_id IS NOT NULL THEN excluded.last_boot_id
-                    ELSE uptime_monitor_state.last_boot_id
-                END,
-                last_checked_at = CASE
-                    WHEN excluded.last_minute_unix >= uptime_monitor_state.last_minute_unix THEN excluded.last_checked_at
-                    ELSE uptime_monitor_state.last_checked_at
-                END,
-                last_latency_ms = CASE
-                    WHEN excluded.last_minute_unix >= uptime_monitor_state.last_minute_unix THEN excluded.last_latency_ms
-                    ELSE uptime_monitor_state.last_latency_ms
+        .insert(uptimeMonitorState)
+        .values({
+            id: 1,
+            lastMinuteUnix: minuteUnix,
+            lastStatus: finalStatus,
+            lastReason: finalReason,
+            lastBootId: probe.bootId,
+            lastCheckedAt: checkedAt,
+            lastLatencyMs: probe.latencyMs,
+        })
+        .onConflictDoUpdate({
+            target: uptimeMonitorState.id,
+            set: {
+                lastMinuteUnix: sql`CASE
+                    WHEN excluded.last_minute_unix >= ${uptimeMonitorState.lastMinuteUnix} THEN excluded.last_minute_unix
+                    ELSE ${uptimeMonitorState.lastMinuteUnix}
                 END`,
-        )
-        .bind(minuteUnix, finalStatus, finalReason, probe.bootId, checkedAt, probe.latencyMs);
+                lastStatus: sql`CASE
+                    WHEN excluded.last_minute_unix >= ${uptimeMonitorState.lastMinuteUnix} THEN excluded.last_status
+                    ELSE ${uptimeMonitorState.lastStatus}
+                END`,
+                lastReason: sql`CASE
+                    WHEN excluded.last_minute_unix >= ${uptimeMonitorState.lastMinuteUnix} THEN excluded.last_reason
+                    ELSE ${uptimeMonitorState.lastReason}
+                END`,
+                lastBootId: sql`CASE
+                    WHEN excluded.last_minute_unix >= ${uptimeMonitorState.lastMinuteUnix} AND excluded.last_boot_id IS NOT NULL THEN excluded.last_boot_id
+                    ELSE ${uptimeMonitorState.lastBootId}
+                END`,
+                lastCheckedAt: sql`CASE
+                    WHEN excluded.last_minute_unix >= ${uptimeMonitorState.lastMinuteUnix} THEN excluded.last_checked_at
+                    ELSE ${uptimeMonitorState.lastCheckedAt}
+                END`,
+                lastLatencyMs: sql`CASE
+                    WHEN excluded.last_minute_unix >= ${uptimeMonitorState.lastMinuteUnix} THEN excluded.last_latency_ms
+                    ELSE ${uptimeMonitorState.lastLatencyMs}
+                END`,
+            },
+        });
 
     const crossedHour =
         prevState === null ||
@@ -285,23 +304,23 @@ export async function runUptimeCronCheck(
         Math.floor(prevState.last_minute_unix / 86400) !== Math.floor(minuteUnix / 86400) ||
         minuteUnix % 86400 === 0;
 
-    const batchStatements: D1PreparedStatementLike[] = [rollupStmt, stateStmt];
+    const batchStatements: BatchItem<"sqlite">[] = [rollupStmt, stateStmt];
     if (crossedHour) {
         batchStatements.push(
             db
-                .prepare(`DELETE FROM uptime_minutes WHERE minute_unix < ?`)
-                .bind(minuteUnix - MINUTE_RETENTION_SECONDS),
+                .delete(uptimeMinutes)
+                .where(lt(uptimeMinutes.minuteUnix, minuteUnix - MINUTE_RETENTION_SECONDS)),
         );
     }
     if (crossedDay) {
         batchStatements.push(
             db
-                .prepare(`DELETE FROM uptime_hourly WHERE hour_unix < ?`)
-                .bind(hourUnix - HOURLY_RETENTION_SECONDS),
+                .delete(uptimeHourly)
+                .where(lt(uptimeHourly.hourUnix, hourUnix - HOURLY_RETENTION_SECONDS)),
         );
     }
 
-    await executeD1WriteBatch(db, batchStatements);
+    await executeDrizzleBatch(db, batchStatements);
     clearAdminUptimeCache();
 
     return {
@@ -356,6 +375,7 @@ export function planScheduledCronWarmups(params: {
 /**
  * Prunes expired Better Auth / OAuth / rate_limit rows (epoch milliseconds) using the
  * expiry indexes so D1 storage stays bounded without full-table scans.
+ * Targets tables owned by `@vite-hub/auth` directly via the raw D1 binding.
  */
 export async function pruneExpiredAuthRows(db: D1DatabaseLike, nowMs = Date.now()): Promise<void> {
     const rateLimitCutoff = nowMs - RATE_LIMIT_RETENTION_MS;

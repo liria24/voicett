@@ -188,9 +188,14 @@ export function resolveSourceControlConfig(env: EnvRecord): SourceControlConfig 
     const resolvedRepos = resolveConfiguredRepos(env);
     const readOnly = parseReadOnlyFlag(readEnvString(env, "FORGES_GITHUB_READ_ONLY"));
 
-    const rawAppId = readEnvString(env, "FORGES_GITHUB_APP_ID");
-    const rawPrivateKey = readEnvString(env, "FORGES_GITHUB_PRIVATE_KEY");
-    const rawInstallationId = readEnvString(env, "FORGES_GITHUB_INSTALLATION_ID");
+    const rawAppId =
+        readEnvString(env, "VITEHUB_GITHUB_APP_ID") ?? readEnvString(env, "FORGES_GITHUB_APP_ID");
+    const rawPrivateKey =
+        readEnvString(env, "VITEHUB_GITHUB_PRIVATE_KEY") ??
+        readEnvString(env, "FORGES_GITHUB_PRIVATE_KEY");
+    const rawInstallationId =
+        readEnvString(env, "VITEHUB_GITHUB_INSTALLATION_ID") ??
+        readEnvString(env, "FORGES_GITHUB_INSTALLATION_ID");
 
     const missingEnv: string[] = [];
     if (!rawAppId) {

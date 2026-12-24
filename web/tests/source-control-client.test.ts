@@ -1,9 +1,14 @@
+import { Database } from "bun:sqlite";
 import { beforeEach, describe, expect, test } from "bun:test";
+import { readFileSync } from "node:fs";
+import { resolve } from "node:path";
 import { fake } from "forges/fake";
 import type { EnvRecord } from "../server/utils/env";
 import {
+    createConditionalGitHubRestFetch,
     createGitHubUserAgentFetch,
     createRepositoryIssue,
+    createSourceControlProvider,
     DEFAULT_SOURCE_CONTROL_REPOS,
     fetchSourceControlSnapshot,
     filterSourceControlSnapshot,
@@ -13,7 +18,6 @@ import {
     resetSourceControlCacheForTest,
     resolveInstallationIdForRepo,
     resolveSourceControlConfig,
-    signGitHubAppJwt,
     SOURCE_CONTROL_CACHE_TTL_MS,
     SOURCE_CONTROL_DEGRADED_CACHE_TTL_MS,
     SOURCE_CONTROL_USER_AGENT,
@@ -24,7 +28,15 @@ import {
     scheduleSwrRevalidation,
     writeSwrCache,
 } from "../server/utils/source-control-cache";
-import type { D1DatabaseLike, D1PreparedStatementLike } from "../server/utils/d1";
+import { createSqliteD1, execDrizzleMigrationSql, type SqliteTestD1 } from "./helpers/sqlite-d1";
+
+const SOURCE_CONTROL_CACHE_MIGRATION_SQL = readFileSync(
+    resolve(
+        import.meta.dir,
+        "../server/databases/default/migrations/0004_source_control_cache.sql",
+    ),
+    "utf8",
+);
 
 function createTestEnv(overrides?: EnvRecord): EnvRecord {
     return {
@@ -37,67 +49,29 @@ function createTestEnv(overrides?: EnvRecord): EnvRecord {
     };
 }
 
-function createMockD1(): { db: D1DatabaseLike; rows: Map<string, { payload_json: string; fetched_at: number; expires_at: number }> } {
-    const rows = new Map<string, { payload_json: string; fetched_at: number; expires_at: number }>();
-
-    const db: D1DatabaseLike = {
-        prepare(query: string): D1PreparedStatementLike {
-            let bound: unknown[] = [];
-            const stmt: D1PreparedStatementLike = {
-                bind(...values: unknown[]) {
-                    bound = values;
-                    return stmt;
-                },
-                async first<T = Record<string, unknown>>() {
-                    if (query.includes("FROM source_control_cache")) {
-                        const key = String(bound[0] ?? "");
-                        const hit = rows.get(key);
-                        return (hit ?? null) as T | null;
-                    }
-                    return null;
-                },
-                async all<T = Record<string, unknown>>() {
-                    return { results: [] as T[] };
-                },
-                async run() {
-                    if (query.includes("INSERT INTO source_control_cache")) {
-                        const key = String(bound[0] ?? "");
-                        if (query.includes("WHERE source_control_cache.expires_at <=")) {
-                            const existing = rows.get(key);
-                            const nowSec = Number(bound[3] ?? 0);
-                            if (existing && existing.expires_at > nowSec) {
-                                return { success: true, meta: { changes: 0 } };
-                            }
-                        }
-                        rows.set(key, {
-                            payload_json: String(bound[1] ?? ""),
-                            fetched_at: Number(bound[2] ?? 0),
-                            expires_at: Number(bound[3] ?? 0),
-                        });
-                        return { success: true, meta: { changes: 1 } };
-                    }
-                    if (query.includes("DELETE FROM source_control_cache")) {
-                        const pattern1 = String(bound[0] ?? "").replace(/%$/, "");
-                        const pattern2 = String(bound[1] ?? "").replace(/%$/, "");
-                        let changes = 0;
-                        for (const key of Array.from(rows.keys())) {
-                            if (
-                                (pattern1 && key.startsWith(pattern1)) ||
-                                (pattern2 && key.startsWith(pattern2))
-                            ) {
-                                rows.delete(key);
-                                changes++;
-                            }
-                        }
-                        return { success: true, meta: { changes } };
-                    }
-                    return { success: true };
-                },
-            };
-            return stmt;
+function createMockD1(): {
+    db: SqliteTestD1;
+    sqlite: Database;
+    rows: { readonly size: number; has(key: string): boolean };
+} {
+    const sqlite = new Database(":memory:");
+    execDrizzleMigrationSql(sqlite, SOURCE_CONTROL_CACHE_MIGRATION_SQL);
+    const db = createSqliteD1(sqlite);
+    const rows = {
+        get size(): number {
+            const row = sqlite.query(`SELECT COUNT(*) AS cnt FROM source_control_cache`).get() as
+                | { cnt: number }
+                | null;
+            return Number(row?.cnt ?? 0);
+        },
+        has(key: string): boolean {
+            const row = sqlite
+                .query(`SELECT 1 AS ok FROM source_control_cache WHERE cache_key = ? LIMIT 1`)
+                .get(key);
+            return row !== null && row !== undefined;
         },
     };
-    return { db, rows };
+    return { db, sqlite, rows };
 }
 
 async function generateTestRsaPkcs8Pem(): Promise<string> {
@@ -528,22 +502,9 @@ describe("Source Control config, multi-repo GraphQL, and 3-tier SWR cache", () =
         expect(seenUserAgent).toBe(SOURCE_CONTROL_USER_AGENT);
     });
 
-    test("caches install-id as public in Edge Cache while keeping install-token strictly isolate-memory-only (WB-H04) and gives JWT clock-skew headroom (WB-L07)", async () => {
+    test("caches install-id as public in Edge Cache while keeping install-token strictly isolate-memory-only (WB-H04) and delegates RS256 JWT + User-Agent to @vite-hub/forge", async () => {
         const pem = await generateTestRsaPkcs8Pem();
-        const nowMs = Date.parse("2026-12-23T12:00:00Z");
-
-        // WB-L07: JWT exp - iat = 540s (< 600s max) with iat = now - 60 and exp = now + 480.
-        const jwt = await signGitHubAppJwt(123456, pem, nowMs);
-        const payloadPart = jwt.split(".")[1]!;
-        const padded = payloadPart
-            .replace(/-/g, "+")
-            .replace(/_/g, "/")
-            .padEnd(Math.ceil(payloadPart.length / 4) * 4, "=");
-        const payload = JSON.parse(atob(padded)) as { iat: number; exp: number; iss: string };
-        const nowSec = Math.floor(nowMs / 1000);
-        expect(payload.iat).toBe(nowSec - 60);
-        expect(payload.exp).toBe(nowSec + 480);
-        expect(payload.exp - payload.iat).toBe(540);
+        const nowMs = Date.now();
 
         // WB-H04: install-id uses Cache-Control: public; install-token NEVER touches caches.default.
         const edgePuts: Array<{ url: string; cacheControl: string | null }> = [];
@@ -570,16 +531,37 @@ describe("Source Control config, multi-repo GraphQL, and 3-tier SWR cache", () =
             FORGES_GITHUB_REPOS: "liria24/voicett,liry24/voicevox-go",
         });
 
+        let capturedJwt: string | null = null;
+        let capturedUa: string | null = null;
         const installId = await resolveInstallationIdForRepo(
             config,
             { owner: "liry24", name: "voicevox-go", fullName: "liry24/voicevox-go" },
             {
                 nowMs,
                 edgeCache: mockCache,
-                fetchImpl: async () => new Response(JSON.stringify({ id: 555555 }), { status: 200 }),
+                fetchImpl: async (_input, init) => {
+                    const headers = new Headers(init?.headers);
+                    capturedUa = headers.get("user-agent");
+                    const auth = headers.get("authorization") ?? "";
+                    capturedJwt = auth.startsWith("Bearer ") ? auth.slice(7) : null;
+                    return new Response(JSON.stringify({ id: 555555 }), {
+                        status: 200,
+                        headers: { "content-type": "application/json" },
+                    });
+                },
             },
         );
         expect(installId).toBe(555555);
+        expect(capturedUa).toBe(SOURCE_CONTROL_USER_AGENT);
+        expect(capturedJwt).not.toBeNull();
+        const payloadPart = capturedJwt!.split(".")[1]!;
+        const padded = payloadPart
+            .replace(/-/g, "+")
+            .replace(/_/g, "/")
+            .padEnd(Math.ceil(payloadPart.length / 4) * 4, "=");
+        const payload = JSON.parse(atob(padded)) as { iat: number; exp: number; iss: string };
+        expect(String(payload.iss)).toBe("123456");
+        expect(payload.exp - payload.iat).toBeLessThanOrEqual(600);
         expect(edgePuts.length).toBe(1);
         expect(edgePuts[0]?.url).toContain("/install-id/");
         expect(edgePuts[0]?.cacheControl).toMatch(/^public, max-age=\d+$/);
@@ -591,12 +573,12 @@ describe("Source Control config, multi-repo GraphQL, and 3-tier SWR cache", () =
         edgePuts.length = 0;
         globalWithCaches.caches = { default: mockCache };
         try {
+            const futureExpiry = new Date(Date.now() + 50 * 60 * 1000).toISOString();
             const token = await getCachedInstallationTokenForId(123456, pem, 555555, {
-                nowMs,
                 fetchImpl: async () =>
                     new Response(
-                        JSON.stringify({ token: "ghs_secret_token", expires_at: "2026-12-23T13:00:00Z" }),
-                        { status: 201 },
+                        JSON.stringify({ token: "ghs_secret_token", expires_at: futureExpiry }),
+                        { status: 201, headers: { "content-type": "application/json" } },
                     ),
             });
             expect(token).toBe("ghs_secret_token");
@@ -609,6 +591,79 @@ describe("Source Control config, multi-repo GraphQL, and 3-tier SWR cache", () =
                 globalWithCaches.caches = prevCaches;
             }
         }
+    });
+
+    test("uses @vite-hub/forge conditionalFetch (If-None-Match -> 304 reuse across token rotation) and forgeProvider readOnly/User-Agent", async () => {
+        let seenIfNoneMatch: string | null = null;
+        let callCount = 0;
+        const baseFetch = async (_input: string | URL | Request, init?: RequestInit) => {
+            callCount += 1;
+            const headers = new Headers(init?.headers);
+            expect(headers.get("user-agent")).toBe(SOURCE_CONTROL_USER_AGENT);
+            if (callCount === 1) {
+                return new Response(JSON.stringify({ workflow_runs: [{ id: 77 }] }), {
+                    status: 200,
+                    headers: {
+                        "content-type": "application/json",
+                        etag: 'W/"runs-v1"',
+                    },
+                });
+            }
+            seenIfNoneMatch = headers.get("if-none-match");
+            return new Response(null, { status: 304, headers: { etag: 'W/"runs-v1"' } });
+        };
+
+        const wrapped = createConditionalGitHubRestFetch(123456, 987654, baseFetch);
+        const firstRes = await wrapped(
+            "https://api.github.com/repos/liria24/voicett/actions/runs?per_page=10",
+            {
+                method: "GET",
+                headers: { Authorization: "Bearer ghs_token_1", Accept: "application/vnd.github+json" },
+            },
+        );
+        expect(firstRes.status).toBe(200);
+        expect(await firstRes.json()).toEqual({ workflow_runs: [{ id: 77 }] });
+
+        // Rotated token on the same App installation identity reuses the cached ETag and 304 body!
+        const secondRes = await wrapped(
+            "https://api.github.com/repos/liria24/voicett/actions/runs?per_page=10",
+            {
+                method: "GET",
+                headers: { Authorization: "Bearer ghs_token_2", Accept: "application/vnd.github+json" },
+            },
+        );
+        expect(seenIfNoneMatch).toBe('W/"runs-v1"');
+        expect(secondRes.status).toBe(200);
+        expect(await secondRes.json()).toEqual({ workflow_runs: [{ id: 77 }] });
+
+        // Verify createSourceControlProvider sets User-Agent & enforces readOnly via @vite-hub/forge.
+        const pem = await generateTestRsaPkcs8Pem();
+        const futureExpiry = new Date(Date.now() + 50 * 60 * 1000).toISOString();
+        const seenUserAgents: string[] = [];
+        const provider = await createSourceControlProvider(
+            resolveSourceControlConfig({
+                VITEHUB_GITHUB_APP_ID: "123456",
+                VITEHUB_GITHUB_PRIVATE_KEY: pem,
+                VITEHUB_GITHUB_INSTALLATION_ID: "987654",
+                FORGES_GITHUB_READ_ONLY: "true",
+            }),
+            {
+                fetchImpl: async (_input, init) => {
+                    seenUserAgents.push(new Headers(init?.headers).get("user-agent") ?? "");
+                    return new Response(
+                        JSON.stringify({ token: "ghs_ro", expires_at: futureExpiry }),
+                        { status: 201, headers: { "content-type": "application/json" } },
+                    );
+                },
+            },
+        );
+        expect(seenUserAgents).toContain(SOURCE_CONTROL_USER_AGENT);
+        await expect(
+            provider.threads.create(
+                { forge: "github", instance: "github.com", owner: "liria24", name: "voicett" },
+                { kind: "issue", title: "Blocked", body: "read-only" },
+            ),
+        ).rejects.toThrow(/read-only/i);
     });
 
     test("keeps latest PR review per author (WB-M08), does not negative-cache rate-limited scanners (WB-M09), and uses short degraded TTL (WB-M14)", async () => {

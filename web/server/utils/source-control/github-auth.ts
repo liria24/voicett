@@ -1,136 +1,100 @@
-import type { FetchLike as ForgeFetchLike, ForgeProvider, RepoRef } from "forges";
-import { github } from "forges/github";
+import type { FetchLike as ForgeFetchLike } from "forges";
+import {
+    conditionalFetch,
+    forgeErrorStatus,
+    forgeMemoryCache,
+    type ForgeProvider,
+    forgeProvider,
+    type ForgeResponseCache,
+    githubAppCredentials,
+    type GitHubProvider,
+    type RepoRef,
+} from "vite-hub/forge";
 import {
     edgeCacheRequest,
     getEdgeCache,
     setBoundedMapEntry,
     writeEdgeJsonCache,
 } from "../edge-cache";
-import { isRecord } from "../env";
-import { fetchJsonWithTimeout } from "../http-client";
 import {
     createGitHubUserAgentFetch,
     type RepoSlug,
     SOURCE_CONTROL_CACHE_PREFIX,
     SOURCE_CONTROL_TIMEOUT_MS,
+    SOURCE_CONTROL_USER_AGENT,
     type SourceControlConfig,
     SourceControlError,
 } from "./config";
 
-const GITHUB_JWT_LIFETIME_SECONDS = 480;
-const GITHUB_TOKEN_REFRESH_MARGIN_MS = 60_000;
 const INSTALLATION_ID_CACHE_TTL_MS = 6 * 60 * 60 * 1000;
 const MAX_AUTH_CACHE_ENTRIES = 64;
+const REST_CONDITIONAL_CACHE_MAX_SIZE = 2 * 1024 * 1024;
+const REST_CONDITIONAL_CACHE_MAX_ENTRY_SIZE = 512 * 1024;
 
 interface MemoryCacheEntry<T> {
     value: T;
     expiresAt: number;
 }
 
-interface CachedInstallationToken {
-    token: string;
-    expiresAtMs: number;
-}
-
 const installationIdCache = new Map<string, MemoryCacheEntry<number>>();
-const installationTokenCache = new Map<string, CachedInstallationToken>();
-const rsaSigningKeyCache = new Map<string, CryptoKey>();
+let restConditionalCache: ForgeResponseCache = createRestConditionalCache();
+
+function createRestConditionalCache(): ForgeResponseCache {
+    return forgeMemoryCache({
+        maxSize: REST_CONDITIONAL_CACHE_MAX_SIZE,
+        maxEntrySize: REST_CONDITIONAL_CACHE_MAX_ENTRY_SIZE,
+    });
+}
 
 export function clearGitHubAuthCaches(): void {
     installationIdCache.clear();
-    installationTokenCache.clear();
-    rsaSigningKeyCache.clear();
+    restConditionalCache = createRestConditionalCache();
 }
 
-function toBase64UrlBytes(bytes: Uint8Array): string {
-    let binary = "";
-    for (const b of bytes) {
-        binary += String.fromCharCode(b);
+function readStatusFromForgeError(err: unknown): number | undefined {
+    const direct = forgeErrorStatus(err);
+    if (direct !== undefined) {
+        return direct;
     }
-    return btoa(binary).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/g, "");
-}
-
-function toBase64UrlString(text: string): string {
-    return btoa(text).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/g, "");
-}
-
-function derLengthBytes(length: number): number[] {
-    if (length < 128) {
-        return [length];
+    if (err instanceof Error && "cause" in err) {
+        return forgeErrorStatus((err as Error & { cause?: unknown }).cause);
     }
-    const bytes: number[] = [];
-    let remaining = length;
-    while (remaining > 0) {
-        bytes.unshift(remaining & 0xff);
-        remaining >>= 8;
-    }
-    return [0x80 | bytes.length, ...bytes];
+    return undefined;
 }
 
-function wrapPkcs1InPkcs8(der: Uint8Array): Uint8Array<ArrayBuffer> {
-    const algorithm = [
-        0x30, 0x0d, 0x06, 0x09, 0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x01, 0x05, 0x00,
-    ];
-    const octetString = [0x04, ...derLengthBytes(der.length), ...der];
-    const contents = [0x02, 0x01, 0x00, ...algorithm, ...octetString];
-    const wrapped = [0x30, ...derLengthBytes(contents.length), ...contents];
-    const out = new Uint8Array(new ArrayBuffer(wrapped.length));
-    out.set(wrapped);
-    return out;
+function normalizeCustomFetch(fetchImpl?: ForgeFetchLike): ForgeFetchLike | undefined {
+    if (!fetchImpl || fetchImpl === fetch) {
+        return undefined;
+    }
+    return fetchImpl;
 }
 
-async function importGitHubAppSigningKey(privateKeyPem: string): Promise<CryptoKey> {
-    const cached = rsaSigningKeyCache.get(privateKeyPem);
-    if (cached) {
-        return cached;
-    }
-    const isPkcs1 = privateKeyPem.includes("BEGIN RSA PRIVATE KEY");
-    const body = privateKeyPem.replace(/-----(?:BEGIN|END)[^-]+-----/g, "").replace(/\s+/g, "");
-    const binary = atob(body);
-    const der = new Uint8Array(new ArrayBuffer(binary.length));
-    for (let i = 0; i < binary.length; i++) {
-        der[i] = binary.charCodeAt(i);
-    }
-    const pkcs8: Uint8Array<ArrayBuffer> = isPkcs1 ? wrapPkcs1InPkcs8(der) : der;
-    const key = await crypto.subtle.importKey(
-        "pkcs8",
-        pkcs8,
-        { name: "RSASSA-PKCS1-v1_5", hash: "SHA-256" },
-        false,
-        ["sign"],
-    );
-    setBoundedMapEntry(rsaSigningKeyCache, privateKeyPem, key, 4);
-    return key;
+function toForgeFetch(fetchImpl?: ForgeFetchLike): typeof fetch | undefined {
+    return normalizeCustomFetch(fetchImpl) as typeof fetch | undefined;
 }
 
-export async function signGitHubAppJwt(
+/**
+ * Wraps authenticated GitHub REST GET calls with `User-Agent` injection plus ViteHub Forge's
+ * `conditionalFetch()` (`If-None-Match` / `304 Not Modified`), keyed by stable App installation
+ * identity so rotated installation tokens reuse cached ETags without burning primary rate limits.
+ */
+export function createConditionalGitHubRestFetch(
     appId: number,
-    privateKeyPem: string,
-    nowMs: number,
-): Promise<string> {
-    const key = await importGitHubAppSigningKey(privateKeyPem);
-    const nowSec = Math.floor(nowMs / 1000);
-    const header = toBase64UrlString(JSON.stringify({ alg: "RS256", typ: "JWT" }));
-    const payload = toBase64UrlString(
-        JSON.stringify({
-            iss: String(appId),
-            iat: nowSec - 60,
-            exp: nowSec + GITHUB_JWT_LIFETIME_SECONDS,
-        }),
-    );
-    const signingInput = `${header}.${payload}`;
-    const sig = await crypto.subtle.sign(
-        "RSASSA-PKCS1-v1_5",
-        key,
-        new TextEncoder().encode(signingInput),
-    );
-    return `${signingInput}.${toBase64UrlBytes(new Uint8Array(sig))}`;
+    installationId: number,
+    baseFetch?: ForgeFetchLike,
+): ForgeFetchLike {
+    const uaFetch = createGitHubUserAgentFetch(normalizeCustomFetch(baseFetch));
+    return conditionalFetch(uaFetch as typeof fetch, {
+        identity: `app:${appId}:${installationId}`,
+        cache: restConditionalCache,
+    }) as unknown as ForgeFetchLike;
 }
 
 /**
  * Resolves the GitHub App installation ID for a given repository owner.
  * Uses `FORGES_GITHUB_INSTALLATION_ID` directly for the primary owner and resolves other
- * owners (e.g. `liry24`) via `GET /repos/{owner}/{repo}/installation` with 6h public caching.
+ * owners (e.g. `liry24`) via `@vite-hub/forge` `githubAppCredentials().installation()` with
+ * 6h public Memory + Edge Cache.
  */
 export async function resolveInstallationIdForRepo(
     config: SourceControlConfig,
@@ -162,10 +126,11 @@ export async function resolveInstallationIdForRepo(
         return mem.value;
     }
 
+    const customFetch = normalizeCustomFetch(options?.fetchImpl);
     const edgeCache =
         options?.edgeCache !== undefined
             ? options.edgeCache
-            : options?.fetchImpl
+            : customFetch
               ? null
               : getEdgeCache();
     const edgeReq = edgeCacheRequest(SOURCE_CONTROL_CACHE_PREFIX, "install-id", cacheKey);
@@ -194,43 +159,32 @@ export async function resolveInstallationIdForRepo(
         }
     }
 
-    const jwt = await signGitHubAppJwt(config.appId, config.privateKey, nowMs);
-    const fetchImpl = createGitHubUserAgentFetch(options?.fetchImpl);
-    const res = await fetchJsonWithTimeout(
-        fetchImpl,
-        `https://api.github.com/repos/${encodeURIComponent(repo.owner)}/${encodeURIComponent(repo.name)}/installation`,
-        {
-            method: "GET",
-            headers: {
-                Accept: "application/vnd.github+json",
-                Authorization: `Bearer ${jwt}`,
-                "X-GitHub-Api-Version": "2022-11-28",
-            },
-        },
-        options?.timeoutMs ?? SOURCE_CONTROL_TIMEOUT_MS,
-    );
+    const creds = githubAppCredentials({
+        appId: config.appId,
+        privateKey: config.privateKey,
+        userAgent: SOURCE_CONTROL_USER_AGENT,
+        fetch: toForgeFetch(options?.fetchImpl),
+    });
 
-    if (res.status === 404) {
+    const timeoutMs = options?.timeoutMs ?? SOURCE_CONTROL_TIMEOUT_MS;
+    let installationId: number;
+    try {
+        installationId = await creds.installation(repo.fullName, AbortSignal.timeout(timeoutMs));
+    } catch (err) {
+        const status = readStatusFromForgeError(err);
+        if (status === 404) {
+            throw new SourceControlError(
+                404,
+                "github_app_not_installed",
+                `GitHub App is not installed on ${repo.fullName}. Install it on ${repo.owner} to enable access.`,
+            );
+        }
         throw new SourceControlError(
-            404,
-            "github_app_not_installed",
-            `GitHub App is not installed on ${repo.fullName}. Install it on ${repo.owner} to enable access.`,
-        );
-    }
-    if (!res.ok) {
-        throw new SourceControlError(
-            res.status === 401 || res.status === 403 ? res.status : 502,
+            status === 401 || status === 403 ? status : 502,
             "github_installation_lookup_failed",
-            `GitHub installation lookup failed for ${repo.fullName} (HTTP ${res.status}).`,
-        );
-    }
-
-    const payload = res.data;
-    if (!isRecord(payload) || typeof payload.id !== "number" || payload.id <= 0) {
-        throw new SourceControlError(
-            502,
-            "github_installation_lookup_invalid",
-            `GitHub installation lookup returned invalid payload for ${repo.fullName}.`,
+            status !== undefined
+                ? `GitHub installation lookup failed for ${repo.fullName} (HTTP ${status}).`
+                : `GitHub installation lookup failed for ${repo.fullName}.`,
         );
     }
 
@@ -238,21 +192,26 @@ export async function resolveInstallationIdForRepo(
     setBoundedMapEntry(
         installationIdCache,
         cacheKey,
-        { value: payload.id, expiresAt },
+        { value: installationId, expiresAt },
         MAX_AUTH_CACHE_ENTRIES,
     );
 
     writeEdgeJsonCache(
         edgeCache,
         edgeReq,
-        { id: payload.id, expiresAt },
+        { id: installationId, expiresAt },
         Math.floor(INSTALLATION_ID_CACHE_TTL_MS / 1000),
         options?.waitUntil,
     );
 
-    return payload.id;
+    return installationId;
 }
 
+/**
+ * Exchanges & caches GitHub App Installation Access Tokens strictly in isolate memory via
+ * `@vite-hub/forge`'s `githubAppCredentials().installationToken()` (Workers I/O-isolated,
+ * never written to Cloudflare Edge Cache).
+ */
 export async function getCachedInstallationTokenForId(
     appId: number,
     privateKey: string,
@@ -260,68 +219,36 @@ export async function getCachedInstallationTokenForId(
     options?: {
         fetchImpl?: ForgeFetchLike;
         waitUntil?: (promise: Promise<unknown>) => void;
-        nowMs?: number;
         timeoutMs?: number;
+        refresh?: boolean;
     },
 ): Promise<string> {
-    const nowMs = options?.nowMs ?? Date.now();
-    const tokenKey = `${appId}:${installationId}`;
-    const mem = installationTokenCache.get(tokenKey);
-    if (mem && mem.expiresAtMs - GITHUB_TOKEN_REFRESH_MARGIN_MS > nowMs) {
-        return mem.token;
-    }
-
-    // Installation Bearer tokens are sensitive credentials: keep strictly in isolate memory
-    // and never read from or write to shared Cloudflare Edge Cache.
-    const jwt = await signGitHubAppJwt(appId, privateKey, nowMs);
-    const fetchImpl = createGitHubUserAgentFetch(options?.fetchImpl);
-    const res = await fetchJsonWithTimeout(
-        fetchImpl,
-        `https://api.github.com/app/installations/${installationId}/access_tokens`,
-        {
-            method: "POST",
-            headers: {
-                Accept: "application/vnd.github+json",
-                Authorization: `Bearer ${jwt}`,
-                "X-GitHub-Api-Version": "2022-11-28",
-            },
-        },
-        options?.timeoutMs ?? SOURCE_CONTROL_TIMEOUT_MS,
-    );
-
-    if (!res.ok) {
+    const creds = githubAppCredentials({
+        appId,
+        privateKey,
+        userAgent: SOURCE_CONTROL_USER_AGENT,
+        fetch: toForgeFetch(options?.fetchImpl),
+    });
+    const timeoutMs = options?.timeoutMs ?? SOURCE_CONTROL_TIMEOUT_MS;
+    try {
+        const minted = await creds.installationToken(installationId, {
+            refresh: options?.refresh,
+            signal: AbortSignal.timeout(timeoutMs),
+        });
+        return minted.token;
+    } catch (err) {
+        const status = readStatusFromForgeError(err);
         throw new SourceControlError(
-            res.status === 401 || res.status === 403 ? res.status : 502,
+            status === 401 || status === 403 ? status : 502,
             "github_token_exchange_failed",
-            `GitHub installation token exchange failed (HTTP ${res.status}).`,
+            status !== undefined
+                ? `GitHub installation token exchange failed (HTTP ${status}).`
+                : "GitHub installation token exchange failed.",
         );
     }
-
-    const payload = res.data;
-    if (!isRecord(payload) || typeof payload.token !== "string" || payload.token.length === 0) {
-        throw new SourceControlError(
-            502,
-            "github_token_exchange_invalid",
-            "GitHub installation token response did not include a token.",
-        );
-    }
-
-    const parsedExpiry =
-        typeof payload.expires_at === "string" ? Date.parse(payload.expires_at) : Number.NaN;
-    const expiresAtMs = Number.isFinite(parsedExpiry) ? parsedExpiry : nowMs + 55 * 60 * 1000;
-    const entry: CachedInstallationToken = {
-        token: payload.token,
-        expiresAtMs,
-    };
-    setBoundedMapEntry(installationTokenCache, tokenKey, entry, 16);
-
-    return entry.token;
 }
 
-/**
- * Exchanges & caches GitHub App Installation Access Tokens for the primary installation.
- */
-export async function getCachedInstallationToken(
+export async function getCachedInstallationAuth(
     config: SourceControlConfig,
     options?: {
         fetchImpl?: ForgeFetchLike;
@@ -329,8 +256,9 @@ export async function getCachedInstallationToken(
         nowMs?: number;
         timeoutMs?: number;
         repo?: RepoSlug;
+        refresh?: boolean;
     },
-): Promise<string> {
+): Promise<{ installationId: number; token: string }> {
     if (!config.configured || !config.appId || !config.privateKey || !config.installationId) {
         throw new SourceControlError(
             503,
@@ -341,10 +269,34 @@ export async function getCachedInstallationToken(
     const installationId = options?.repo
         ? await resolveInstallationIdForRepo(config, options.repo, options)
         : config.installationId;
-    return getCachedInstallationTokenForId(config.appId, config.privateKey, installationId, options);
+    const token = await getCachedInstallationTokenForId(
+        config.appId,
+        config.privateKey,
+        installationId,
+        options,
+    );
+    return { installationId, token };
 }
 
-export function createSourceControlProvider(
+/**
+ * Exchanges & caches GitHub App Installation Access Tokens for the target repository's installation.
+ */
+export async function getCachedInstallationToken(
+    config: SourceControlConfig,
+    options?: {
+        fetchImpl?: ForgeFetchLike;
+        waitUntil?: (promise: Promise<unknown>) => void;
+        nowMs?: number;
+        timeoutMs?: number;
+        repo?: RepoSlug;
+        refresh?: boolean;
+    },
+): Promise<string> {
+    const auth = await getCachedInstallationAuth(config, options);
+    return auth.token;
+}
+
+export async function createSourceControlProvider(
     config: SourceControlConfig,
     options?: {
         readOnly?: boolean;
@@ -353,7 +305,7 @@ export function createSourceControlProvider(
         waitUntil?: (promise: Promise<unknown>) => void;
         repo?: RepoSlug;
     },
-): ForgeProvider {
+): Promise<GitHubProvider> {
     if (!config.configured || !config.appId || !config.privateKey || !config.installationId) {
         throw new SourceControlError(
             503,
@@ -361,20 +313,23 @@ export function createSourceControlProvider(
             config.error ?? "GitHub App credentials are not configured.",
         );
     }
-    return github({
-        auth: {
-            type: "token",
-            token: () =>
-                getCachedInstallationToken(config, {
-                    fetchImpl: options?.fetchImpl,
-                    waitUntil: options?.waitUntil,
-                    timeoutMs: options?.timeoutMs,
-                    repo: options?.repo,
-                }),
-        },
+    const { installationId, token } = await getCachedInstallationAuth(config, {
+        fetchImpl: options?.fetchImpl,
+        waitUntil: options?.waitUntil,
+        timeoutMs: options?.timeoutMs,
+        repo: options?.repo,
+    });
+    return forgeProvider({
+        forge: "github",
+        token,
         readOnly: options?.readOnly ?? config.readOnly,
         timeout: options?.timeoutMs ?? SOURCE_CONTROL_TIMEOUT_MS,
-        fetch: createGitHubUserAgentFetch(options?.fetchImpl),
+        userAgent: SOURCE_CONTROL_USER_AGENT,
+        conditionalRequests: {
+            identity: `app:${config.appId}:${installationId}`,
+            cache: restConditionalCache,
+        },
+        fetch: toForgeFetch(options?.fetchImpl),
     });
 }
 

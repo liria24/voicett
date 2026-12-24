@@ -4,7 +4,7 @@ import type {
     PublicUptimeResponse,
     UptimeWindow,
 } from "../../shared/types/voicett";
-import { readD1Database } from "./d1";
+import { resolveAppDatabase } from "./d1";
 import {
     edgeCacheRequest as buildScopedEdgeCacheRequest,
     getEdgeCache,
@@ -204,7 +204,7 @@ async function computeFreshPublicUptime(
 ): Promise<PublicUptimeResponse> {
     const nowSec = Math.floor(nowMs / 1000);
     const checkedAt = new Date(nowMs).toISOString();
-    const db = readD1Database(env);
+    const db = resolveAppDatabase(env);
 
     let uptimePayload: AdminUptimeResponse | null = null;
     let status: PublicServiceStatus = "unknown";
