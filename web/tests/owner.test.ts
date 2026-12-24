@@ -1,4 +1,4 @@
-import { beforeEach, describe, expect, test } from "bun:test";
+import { beforeEach, describe, expect, test } from "vitest";
 
 import type { EnvRecord } from "../server/utils/env";
 import { isBotOwner, resetOwnerCacheForTest, resolveBotOwnerIds } from "../server/utils/owner";

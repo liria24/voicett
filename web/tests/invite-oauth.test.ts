@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, setSystemTime, test } from "bun:test";
+import { afterEach, describe, expect, test, vi } from "vitest";
 
 import type { EnvRecord } from "../server/utils/env";
 import {
@@ -21,15 +21,16 @@ describe("Discord invite OAuth & domain-agnostic origin", () => {
     };
 
     afterEach(() => {
-        setSystemTime();
+        vi.useRealTimers();
     });
 
     test("seals and unseals invite state with VITEHUB_SECRET, rejects tampering/expiry, and supports key rotation", async () => {
         const baseMs = Date.UTC(2026, 11, 24, 0, 0, 0);
-        setSystemTime(new Date(baseMs));
+        vi.useFakeTimers();
+        vi.setSystemTime(new Date(baseMs));
         const state = await createSignedInviteState(env);
 
-        setSystemTime(new Date(baseMs + 60_000));
+        vi.setSystemTime(new Date(baseMs + 60_000));
         expect(await verifySignedInviteState(env, state, state)).toBe(true);
         // Mismatched cookie
         expect(await verifySignedInviteState(env, state, `${state}x`)).toBe(false);
@@ -51,7 +52,7 @@ describe("Discord invite OAuth & domain-agnostic origin", () => {
         };
         expect(await verifySignedInviteState(wrongSecretEnv, state, state)).toBe(false);
         // Expired (> 600s)
-        setSystemTime(new Date(baseMs + 700_000));
+        vi.setSystemTime(new Date(baseMs + 700_000));
         expect(await verifySignedInviteState(env, state, state)).toBe(false);
     });
 

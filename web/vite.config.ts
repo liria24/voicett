@@ -71,6 +71,7 @@ export default defineConfig({
         sortPackageJson: {},
         ignorePatterns: [
             ".nuxt/**",
+            "tests/fixtures/runtime/.nuxt/**",
             ".output/**",
             ".vitehub/**",
             ".wrangler/**",
@@ -87,6 +88,7 @@ export default defineConfig({
         ),
         ignorePatterns: [
             ".nuxt/**",
+            "tests/fixtures/runtime/.nuxt/**",
             ".output/**",
             ".vitehub/**",
             ".wrangler/**",
@@ -122,13 +124,6 @@ export default defineConfig({
                 files: ["app/**/*.{ts,vue}"],
                 rules: {
                     "no-restricted-imports": ["error", appImportRestrictions],
-                },
-            },
-            {
-                // Unit tests import admin-cache directly outside Nuxt auto-imports until Vitest/unimport migration.
-                files: ["app/utils/admin-cache.ts"],
-                rules: {
-                    "no-restricted-imports": "off",
                 },
             },
             {

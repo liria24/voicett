@@ -1,9 +1,7 @@
-import { Database } from "bun:sqlite";
-import { describe, expect, test } from "bun:test";
-import { readFileSync } from "node:fs";
-import { resolve } from "node:path";
+import type { DatabaseSync } from "node:sqlite";
 
 import { SecretEnv } from "vite-hub/env";
+import { describe, expect, test } from "vitest";
 
 import { parsePositiveSafeInt } from "../server/utils/admin-api";
 import type { D1DatabaseLike, D1PreparedStatementLike } from "../server/utils/d1";
@@ -32,57 +30,48 @@ import {
     upsertSecurityIncident,
 } from "../server/utils/security-store";
 import type { GoAdminSecurityResponse } from "../shared/types/security";
-import { createSqliteD1, execDrizzleMigrationSql } from "./helpers/sqlite-d1";
+import { openMigratedTestD1 } from "./helpers/sqlite-d1";
 import type { SqliteTestD1 } from "./helpers/sqlite-d1";
 
-const SECURITY_MIGRATION_SQL = readFileSync(
-    resolve(
-        import.meta.dir,
-        "../server/databases/default/migrations/20261224000000_security_monitoring/migration.sql",
-    ),
-    "utf8",
-);
+function createTestD1(): { sqlite: DatabaseSync; db: SqliteTestD1 } {
+    return openMigratedTestD1();
+}
 
-const SECURITY_INDEXES_MIGRATION_SQL = readFileSync(
-    resolve(import.meta.dir, "../server/databases/default/migrations/0006_security_indexes.sql"),
-    "utf8",
-);
+function insertAuthSession(
+    sqlite: DatabaseSync,
+    id: string,
+    userId: string,
+    ip: string,
+    ua: string,
+    createdAtMs: number,
+): void {
+    sqlite
+        .prepare(
+            `INSERT OR IGNORE INTO user (id, name, email, email_verified, created_at, updated_at)
+             VALUES (?, ?, ?, 1, ?, ?)`,
+        )
+        .run(userId, userId, `${userId}@users.discord.invalid`, createdAtMs, createdAtMs);
+    sqlite
+        .prepare(
+            `INSERT INTO session (id, expires_at, token, created_at, updated_at, ip_address, user_agent, user_id)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+        )
+        .run(id, createdAtMs + 3_600_000, `tok-${id}`, createdAtMs, createdAtMs, ip, ua, userId);
+}
 
-const AUTH_AND_UPTIME_TABLES_SQL = `
-CREATE TABLE session (
-    id TEXT PRIMARY KEY,
-    user_id TEXT NOT NULL,
-    ip_address TEXT,
-    user_agent TEXT,
-    created_at INTEGER NOT NULL
-);
-CREATE TABLE oauth_client (
-    client_id TEXT PRIMARY KEY,
-    name TEXT,
-    redirect_uris TEXT NOT NULL,
-    created_at INTEGER
-);
-CREATE TABLE rate_limit (
-    id TEXT PRIMARY KEY,
-    key TEXT NOT NULL UNIQUE,
-    count INTEGER NOT NULL,
-    last_request INTEGER NOT NULL
-);
-CREATE TABLE uptime_minutes (
-    minute_unix INTEGER PRIMARY KEY,
-    status TEXT NOT NULL,
-    reason TEXT,
-    boot_id TEXT,
-    latency_ms INTEGER,
-    checked_at INTEGER NOT NULL
-);
-`;
-
-function createTestD1(): { sqlite: Database; db: SqliteTestD1 } {
-    const sqlite = new Database(":memory:");
-    sqlite.exec(AUTH_AND_UPTIME_TABLES_SQL);
-    execDrizzleMigrationSql(sqlite, SECURITY_MIGRATION_SQL, SECURITY_INDEXES_MIGRATION_SQL);
-    return { sqlite, db: createSqliteD1(sqlite) };
+function insertOauthClient(
+    sqlite: DatabaseSync,
+    clientId: string,
+    name: string,
+    redirectUris: string,
+    createdAtMs: number | null,
+): void {
+    sqlite
+        .prepare(
+            `INSERT INTO oauth_client (id, client_id, name, redirect_uris, created_at)
+             VALUES (?, ?, ?, ?, ?)`,
+        )
+        .run(`row-${clientId}`, clientId, name, redirectUris, createdAtMs);
 }
 
 describe("security-request edge classification and burst tracking", () => {
@@ -496,7 +485,7 @@ describe("security-store deduplication, escalation, and pruning", () => {
 
         // Insert resolved incident with NULL resolved_at to verify sargable NULL branch too
         sqlite
-            .query(
+            .prepare(
                 `INSERT INTO security_incidents (
                     fingerprint, category, severity, status, title, description,
                     occurrence_count, first_seen_at, last_seen_at, resolved_at
@@ -541,18 +530,14 @@ describe("security-cron layered detection", () => {
         const t0Ms = Date.UTC(2026, 11, 24, 0, 0, 0);
 
         // Seed pre-existing legitimate session + OAuth client before initial bootstrap.
-        sqlite
-            .query(
-                `INSERT INTO session (id, user_id, ip_address, user_agent, created_at)
-                 VALUES ('s0', 'u1', '198.51.100.10', 'Chrome/140', ?)`,
-            )
-            .run(t0Ms - 60_000);
-        sqlite
-            .query(
-                `INSERT INTO oauth_client (client_id, name, redirect_uris, created_at)
-                 VALUES ('c0', 'Claude Desktop', '["http://127.0.0.1:9999/cb"]', ?)`,
-            )
-            .run(t0Ms - 60_000);
+        insertAuthSession(sqlite, "s0", "u1", "198.51.100.10", "Chrome/140", t0Ms - 60_000);
+        insertOauthClient(
+            sqlite,
+            "c0",
+            "Claude Desktop",
+            '["http://127.0.0.1:9999/cb"]',
+            t0Ms - 60_000,
+        );
 
         const botCounters: GoAdminSecurityResponse = {
             timestamp: new Date(t0Ms).toISOString(),
@@ -645,18 +630,8 @@ describe("security-cron layered detection", () => {
 
         // Tick 3 (+2 min): Second consecutive down minute + new unknown IP session + external OAuth DCR.
         const t2Ms = t0Ms + 2 * 60_000;
-        sqlite
-            .query(
-                `INSERT INTO session (id, user_id, ip_address, user_agent, created_at)
-                 VALUES ('s1', 'u1', '203.0.113.99', 'SuspiciousAgent/1.0', ?)`,
-            )
-            .run(t2Ms - 5_000);
-        sqlite
-            .query(
-                `INSERT INTO oauth_client (client_id, name, redirect_uris, created_at)
-                 VALUES ('c1', 'Evil Client', '["https://evil.example/cb"]', ?)`,
-            )
-            .run(t2Ms - 5_000);
+        insertAuthSession(sqlite, "s1", "u1", "203.0.113.99", "SuspiciousAgent/1.0", t2Ms - 5_000);
+        insertOauthClient(sqlite, "c1", "Evil Client", '["https://evil.example/cb"]', t2Ms - 5_000);
 
         await runSecurityCronChecks(env, {
             scheduledTimeMs: t2Ms,
@@ -746,12 +721,14 @@ describe("security-cron layered detection", () => {
         expect(firstLogin.asnObs?.seededBaseline).toBe(true);
 
         // Also Better Auth writes the owner's very first session row; next cron tick seeds owner_ip/owner_ua cleanly.
-        sqlite
-            .query(
-                `INSERT INTO session (id, user_id, ip_address, user_agent, created_at)
-                 VALUES ('first-sess', 'u-owner', '198.51.100.10', 'Mozilla/5.0', ?)`,
-            )
-            .run(t0Ms + 65_000);
+        insertAuthSession(
+            sqlite,
+            "first-sess",
+            "u-owner",
+            "198.51.100.10",
+            "Mozilla/5.0",
+            t0Ms + 65_000,
+        );
         await runSecurityCronChecks(env, {
             scheduledTimeMs: t0Ms + 120_000,
             uptimeResult: { recorded: true, status: "operational", reason: null, bootId: "boot-1" },
@@ -795,39 +772,25 @@ describe("security-cron layered detection", () => {
         const env: EnvRecord = { DB: db };
 
         // Bootstrap with 1 known session
-        sqlite
-            .query(
-                `INSERT INTO session (id, user_id, ip_address, user_agent, created_at)
-                 VALUES ('seed-0', 'u1', '198.51.100.1', 'KnownUA', ?)`,
-            )
-            .run(t0Ms - 10_000);
+        insertAuthSession(sqlite, "seed-0", "u1", "198.51.100.1", "KnownUA", t0Ms - 10_000);
         await runSecurityCronChecks(env, { scheduledTimeMs: t0Ms });
 
         // Insert 55 sessions at the EXACT same millisecond, with row #55 using a distinct unseen IP
         const tieMs = t0Ms + 5_000;
         for (let i = 0; i < 54; i++) {
             const id = `tie-${String(i).padStart(3, "0")}`;
-            sqlite
-                .query(
-                    `INSERT INTO session (id, user_id, ip_address, user_agent, created_at)
-                     VALUES (?, 'u1', '198.51.100.1', 'KnownUA', ?)`,
-                )
-                .run(id, tieMs);
+            insertAuthSession(sqlite, id, "u1", "198.51.100.1", "KnownUA", tieMs);
         }
-        sqlite
-            .query(
-                `INSERT INTO session (id, user_id, ip_address, user_agent, created_at)
-                 VALUES ('tie-054', 'u1', '203.0.113.250', 'KnownUA', ?)`,
-            )
-            .run(tieMs);
+        insertAuthSession(sqlite, "tie-054", "u1", "203.0.113.250", "KnownUA", tieMs);
 
         // Also insert an oauth_client with NULL created_at after bootstrap
-        sqlite
-            .query(
-                `INSERT INTO oauth_client (client_id, name, redirect_uris, created_at)
-                 VALUES ('null-ts-client', 'Null Time Client', '["https://evil.example/cb"]', NULL)`,
-            )
-            .run();
+        insertOauthClient(
+            sqlite,
+            "null-ts-client",
+            "Null Time Client",
+            '["https://evil.example/cb"]',
+            null,
+        );
 
         let batchCalls = 0;
         const origBatch = db.batch.bind(db);

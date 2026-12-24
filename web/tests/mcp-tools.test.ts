@@ -1,4 +1,4 @@
-import { describe, expect, test } from "bun:test";
+import { describe, expect, test } from "vitest";
 
 import createFeedbackIssue from "../server/mcp/tools/create_feedback_issue";
 import getCost from "../server/mcp/tools/get_cost";

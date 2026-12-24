@@ -2,7 +2,7 @@
     "extends": "./.nuxt/tsconfig.app.json",
     "compilerOptions": {
         "tsBuildInfoFile": "./.nuxt/cache/typecheck/tsconfig.tests.tsbuildinfo",
-        "types": ["bun", "node"]
+        "types": ["node"]
     },
     "include": [
         ".nuxt/nuxt.d.ts",

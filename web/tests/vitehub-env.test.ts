@@ -1,7 +1,6 @@
-import { describe, expect, test } from "bun:test";
-
 import { SecretEnv } from "vite-hub/env";
 import { runWithCloudflareEnv } from "vite-hub/env/server";
+import { describe, expect, test } from "vitest";
 
 import { appEnv } from "../server/env";
 import { resolveEdgeCacheOrigin } from "../server/utils/edge-cache";

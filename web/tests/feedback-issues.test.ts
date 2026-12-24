@@ -1,7 +1,6 @@
-import { Database } from "bun:sqlite";
-import { describe, expect, test } from "bun:test";
-import { readFileSync } from "node:fs";
-import { resolve } from "node:path";
+import type { DatabaseSync } from "node:sqlite";
+
+import { describe, expect, test } from "vitest";
 
 import type { EnvRecord } from "../server/utils/env";
 import {
@@ -14,24 +13,11 @@ import {
     reserveFeedbackIssueCreation,
     saveFeedbackIssueLink,
 } from "../server/utils/feedback-issues";
-import { createSqliteD1 } from "./helpers/sqlite-d1";
+import { openMigratedTestD1 } from "./helpers/sqlite-d1";
 import type { SqliteTestD1 } from "./helpers/sqlite-d1";
 
-const FEEDBACK_MIGRATION_SQL = readFileSync(
-    resolve(
-        import.meta.dir,
-        "../server/databases/default/migrations/20261223123912_feedback_issues/migration.sql",
-    ),
-    "utf8",
-);
-
-function createSqliteFeedbackD1(): { sqlite: Database; db: SqliteTestD1 } {
-    const sqlite = new Database(":memory:");
-    sqlite.exec(FEEDBACK_MIGRATION_SQL);
-    return {
-        sqlite,
-        db: createSqliteD1(sqlite),
-    };
+function createSqliteFeedbackD1(): { sqlite: DatabaseSync; db: SqliteTestD1 } {
+    return openMigratedTestD1();
 }
 
 describe("Feedback-to-GitHub-Issue D1 links", () => {

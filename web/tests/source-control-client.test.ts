@@ -1,9 +1,7 @@
-import { Database } from "bun:sqlite";
-import { beforeEach, describe, expect, test } from "bun:test";
-import { readFileSync } from "node:fs";
-import { resolve } from "node:path";
+import type { DatabaseSync } from "node:sqlite";
 
 import { fake } from "forges/fake";
+import { beforeEach, describe, expect, test } from "vitest";
 
 import type { EnvRecord } from "../server/utils/env";
 import {
@@ -30,16 +28,8 @@ import {
     SOURCE_CONTROL_USER_AGENT,
     SourceControlError,
 } from "../server/utils/source-control-client";
-import { createSqliteD1, execDrizzleMigrationSql } from "./helpers/sqlite-d1";
+import { openMigratedTestD1 } from "./helpers/sqlite-d1";
 import type { SqliteTestD1 } from "./helpers/sqlite-d1";
-
-const SOURCE_CONTROL_CACHE_MIGRATION_SQL = readFileSync(
-    resolve(
-        import.meta.dir,
-        "../server/databases/default/migrations/0004_source_control_cache.sql",
-    ),
-    "utf8",
-);
 
 function createTestEnv(overrides?: EnvRecord): EnvRecord {
     return {
@@ -53,22 +43,20 @@ function createTestEnv(overrides?: EnvRecord): EnvRecord {
 
 function createMockD1(): {
     db: SqliteTestD1;
-    sqlite: Database;
+    sqlite: DatabaseSync;
     rows: { readonly size: number; has(key: string): boolean };
 } {
-    const sqlite = new Database(":memory:");
-    execDrizzleMigrationSql(sqlite, SOURCE_CONTROL_CACHE_MIGRATION_SQL);
-    const db = createSqliteD1(sqlite);
+    const { sqlite, db } = openMigratedTestD1();
     const rows = {
         get size(): number {
-            const row = sqlite.query(`SELECT COUNT(*) AS cnt FROM source_control_cache`).get() as {
-                cnt: number;
-            } | null;
+            const row = sqlite.prepare(`SELECT COUNT(*) AS cnt FROM source_control_cache`).get() as
+                | { cnt: number }
+                | undefined;
             return Number(row?.cnt ?? 0);
         },
         has(key: string): boolean {
             const row = sqlite
-                .query(`SELECT 1 AS ok FROM source_control_cache WHERE cache_key = ? LIMIT 1`)
+                .prepare(`SELECT 1 AS ok FROM source_control_cache WHERE cache_key = ? LIMIT 1`)
                 .get(key);
             return row !== null && row !== undefined;
         },

@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, describe, expect, test } from "bun:test";
+import { afterEach, beforeEach, describe, expect, test } from "vitest";
 
 import { adminClientCache } from "../app/utils/admin-cache";
 import type { OverviewEnvelope } from "../shared/types/dashboard";

@@ -252,3 +252,7 @@ jobs:
         run: bun run test
       - if: needs.changes.outputs.web == 'true'
         run: bun run build
+      - if: needs.changes.outputs.web == 'true'
+        run: bun run check:wrangler
+      - if: needs.changes.outputs.web == 'true'
+        run: bun run test:worker
