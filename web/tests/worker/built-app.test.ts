@@ -97,4 +97,25 @@ describe.runIf(process.env.VOICETT_TEST_BUILT_WORKER === "true")("built Worker",
             await withoutSecret.close();
         }
     }, 30_000);
+
+    test("disables /api/dev/session in production builds even on loopback with opt-in flag", async () => {
+        const withDevFlag = await builtWorker({
+            secrets: {
+                VOICETT_DEV_LOCAL_AUTH: "1",
+                OWNER_USER_IDS: "111111111111111111",
+            },
+        });
+        try {
+            const getRes = await withDevFlag.server.fetch("/api/dev/session");
+            expect(getRes.status).toBe(404);
+
+            const postRes = await withDevFlag.server.fetch("/api/dev/session", {
+                method: "POST",
+            });
+            expect(postRes.status).toBe(404);
+            expect(postRes.headers.get("set-cookie")).toBeNull();
+        } finally {
+            await withDevFlag.close();
+        }
+    }, 30_000);
 });
