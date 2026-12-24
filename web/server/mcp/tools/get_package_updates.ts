@@ -6,12 +6,16 @@ import { getRuntimeEnv, scheduleWaitUntil } from "../../utils/runtime-env";
 export default defineMcpTool({
     title: "Get Package Updates and OSV Audit",
     description:
-        "Inspect go.mod, package.json, and web/package.json via forges, compare direct dependencies against Go Proxy and npm latest versions, and scan dependencies for known vulnerabilities on OSV.dev.",
+        "Inspect go.mod, package.json, web/package.json, and Cargo.toml across configured repositories, compare direct dependencies against Go Proxy, npm, and crates.io sparse index, and scan all dependencies on OSV.dev.",
     input: z.object({
         outdated_only: z
             .boolean()
             .default(false)
             .describe("Only include dependencies with major, minor, or patch updates available."),
+        repo: z
+            .string()
+            .optional()
+            .describe("Optional repository slug to filter dependencies and OSV alerts."),
         refresh: z
             .boolean()
             .default(false)
@@ -22,7 +26,7 @@ export default defineMcpTool({
         idempotentHint: true,
         openWorldHint: true,
     },
-    async handler({ outdated_only, refresh }, { event }) {
+    async handler({ outdated_only, repo, refresh }, { event }) {
         const env = getRuntimeEnv(event);
         const cacheOrigin = event ? new URL(event.req.url).origin : undefined;
         const snapshot = await fetchSourceControlPackagesSnapshot(env, {
@@ -30,17 +34,27 @@ export default defineMcpTool({
             cacheOrigin,
             waitUntil: (promise) => scheduleWaitUntil(event, promise),
         });
-        if (!outdated_only) {
-            return snapshot;
-        }
-        return {
-            ...snapshot,
-            dependencies: snapshot.dependencies.filter(
-                (dep) =>
+        const repoFilter = repo?.trim().toLowerCase();
+        const filteredDeps = snapshot.dependencies.filter((dep) => {
+            if (repoFilter && dep.repo.toLowerCase() !== repoFilter) {
+                return false;
+            }
+            if (outdated_only) {
+                return (
                     dep.update_kind === "major" ||
                     dep.update_kind === "minor" ||
-                    dep.update_kind === "patch",
-            ),
+                    dep.update_kind === "patch"
+                );
+            }
+            return true;
+        });
+        const filteredAlerts = repoFilter
+            ? snapshot.osv_alerts.filter((a) => (a.repo ?? "").toLowerCase() === repoFilter)
+            : snapshot.osv_alerts;
+        return {
+            ...snapshot,
+            dependencies: filteredDeps,
+            osv_alerts: filteredAlerts,
         };
     },
 });

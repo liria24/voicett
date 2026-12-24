@@ -9,7 +9,7 @@ export type SecurityAlertSource =
     | "github_advisory"
     | "osv";
 export type SecuritySeverity = "critical" | "high" | "medium" | "low" | "unknown";
-export type PackageEcosystem = "go" | "npm";
+export type PackageEcosystem = "go" | "npm" | "cargo";
 export type PackageUpdateKind =
     | "major"
     | "minor"
@@ -43,6 +43,7 @@ export interface SourceControlChecksSummary {
 }
 
 export interface SourceControlThreadItem {
+    repo: string;
     kind: SourceControlThreadKind;
     number: number;
     title: string;
@@ -63,6 +64,7 @@ export interface SourceControlThreadItem {
 }
 
 export interface SourceControlCiRunItem {
+    repo: string;
     id: string;
     name: string;
     workflow?: string;
@@ -78,6 +80,7 @@ export interface SourceControlCiRunItem {
 }
 
 export interface SourceControlSecurityAlert {
+    repo?: string;
     id: string;
     advisory_ids: string[];
     source: SecurityAlertSource;
@@ -110,6 +113,15 @@ export interface SourceControlRepoInfo {
     open_issues_count?: number;
 }
 
+export interface SourceControlRepoSummary extends SourceControlRepoInfo {
+    available: boolean;
+    error?: string;
+    pull_request_count: number;
+    issue_count: number;
+    security_alert_count: number;
+    latest_ci_state?: SourceControlCheckState;
+}
+
 export interface SourceControlRateLimit {
     remaining: number;
     limit: number;
@@ -122,10 +134,12 @@ export interface SourceControlSnapshot {
     can_write: boolean;
     fetched_at: string;
     cached: boolean;
+    stale?: boolean;
     error?: string;
     missing_env?: string[];
     state: SourceControlThreadState;
     repo: SourceControlRepoInfo;
+    repos: SourceControlRepoSummary[];
     rate_limit?: SourceControlRateLimit;
     pull_requests: SourceControlThreadItem[];
     issues: SourceControlThreadItem[];
@@ -136,6 +150,7 @@ export interface SourceControlSnapshot {
 }
 
 export interface PackageDependencyItem {
+    repo: string;
     manifest: string;
     ecosystem: PackageEcosystem;
     name: string;
@@ -165,9 +180,11 @@ export interface SourceControlPackagesSnapshot {
     available: boolean;
     fetched_at: string;
     cached: boolean;
+    stale?: boolean;
     error?: string;
     missing_env?: string[];
     repo: string;
+    repos: string[];
     manifests_read: string[];
     summary: PackageAuditSummary;
     dependencies: PackageDependencyItem[];

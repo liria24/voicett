@@ -22,9 +22,14 @@ export function sortSecurityAlertsBySeverity(
     });
 }
 
+function repoScope(alert: SourceControlSecurityAlert): string {
+    return (alert.repo ?? "").trim().toLowerCase();
+}
+
 /**
  * Merges GitHub security alerts with OSV.dev alerts, deduplicating overlapping advisories
- * by GHSA / CVE / GO identifier (or same ecosystem + package + normalized title).
+ * within the same repository by GHSA / CVE / GO / RUSTSEC identifier (or same repo + ecosystem
+ * + package + normalized title). Identical advisories in different repositories are preserved.
  */
 export function mergeAndDeduplicateSecurityAlerts(
     githubAlerts: readonly SourceControlSecurityAlert[],
@@ -35,27 +40,31 @@ export function mergeAndDeduplicateSecurityAlerts(
     const seenPkgTitles = new Set<string>();
 
     for (const alert of githubAlerts) {
+        const scope = repoScope(alert);
         for (const id of alert.advisory_ids) {
-            seenAdvisoryIds.add(id.toUpperCase());
+            seenAdvisoryIds.add(`${scope}|${id.toUpperCase()}`);
         }
         if (alert.package_name) {
             seenPkgTitles.add(
-                `${(alert.ecosystem ?? "").toLowerCase()}:${alert.package_name.toLowerCase()}:${alert.title.trim().toLowerCase()}`,
+                `${scope}|${(alert.ecosystem ?? "").toLowerCase()}:${alert.package_name.toLowerCase()}:${alert.title.trim().toLowerCase()}`,
             );
         }
     }
 
     for (const osv of osvAlerts) {
-        const hasIdOverlap = osv.advisory_ids.some((id) => seenAdvisoryIds.has(id.toUpperCase()));
+        const scope = repoScope(osv);
+        const hasIdOverlap = osv.advisory_ids.some((id) =>
+            seenAdvisoryIds.has(`${scope}|${id.toUpperCase()}`),
+        );
         const pkgKey = osv.package_name
-            ? `${(osv.ecosystem ?? "").toLowerCase()}:${osv.package_name.toLowerCase()}:${osv.title.trim().toLowerCase()}`
+            ? `${scope}|${(osv.ecosystem ?? "").toLowerCase()}:${osv.package_name.toLowerCase()}:${osv.title.trim().toLowerCase()}`
             : "";
         if (hasIdOverlap || (pkgKey && seenPkgTitles.has(pkgKey))) {
             continue;
         }
         merged.push(osv);
         for (const id of osv.advisory_ids) {
-            seenAdvisoryIds.add(id.toUpperCase());
+            seenAdvisoryIds.add(`${scope}|${id.toUpperCase()}`);
         }
         if (pkgKey) {
             seenPkgTitles.add(pkgKey);

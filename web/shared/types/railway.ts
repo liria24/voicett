@@ -1,3 +1,6 @@
+export const COST_RANGES = ["1h", "6h", "24h", "3d", "7d", "30d"] as const;
+export type CostRange = (typeof COST_RANGES)[number];
+
 export type RailwayMetricMeasurement =
     | "CPU_USAGE"
     | "MEMORY_USAGE_GB"
@@ -54,7 +57,7 @@ export interface RailwayCostSnapshot {
     fetched_at: string;
     cached: boolean;
     error?: string;
-    range: "24h" | "7d";
+    range: CostRange;
     estimated_monthly_usd: number;
     current_cycle_usd: number;
     billing?: RailwayBillingMeta;
@@ -62,4 +65,5 @@ export interface RailwayCostSnapshot {
     metrics: RailwayMetricSeries[];
     volume: RailwayVolumeStatus | null;
     latest_deployment: RailwayDeploymentInfo | null;
+    deployments?: RailwayDeploymentInfo[];
 }

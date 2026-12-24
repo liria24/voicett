@@ -1,4 +1,5 @@
 import type {
+    CostRange,
     RailwayBillingMeta,
     RailwayCostBreakdownItem,
     RailwayCostSnapshot,
@@ -71,6 +72,7 @@ interface CachedCoreSnapshot {
     breakdown: RailwayCostBreakdownItem[];
     volume: RailwayVolumeStatus | null;
     latest_deployment: RailwayDeploymentInfo | null;
+    deployments: RailwayDeploymentInfo[];
 }
 
 interface CachedMetricsSnapshot {
@@ -104,7 +106,7 @@ const DEFAULT_EDGE_CACHE_ORIGIN = "https://voicett.liria.me";
 
 function edgeCacheRequest(namespace: string, cacheKey: string, _origin: string): Request {
     return new Request(
-        `${DEFAULT_EDGE_CACHE_ORIGIN}/__internal-cache/railway-v4/${namespace}/${encodeURIComponent(cacheKey)}`,
+        `${DEFAULT_EDGE_CACHE_ORIGIN}/__internal-cache/railway-v5/${namespace}/${encodeURIComponent(cacheKey)}`,
     );
 }
 
@@ -572,24 +574,27 @@ function parseVolumeInstance(raw: unknown): RailwayVolumeStatus | null {
     };
 }
 
-function parseLatestDeployment(raw: unknown): RailwayDeploymentInfo | null {
+function parseDeployments(raw: unknown): RailwayDeploymentInfo[] {
     if (!isRecord(raw) || !Array.isArray(raw.edges) || raw.edges.length === 0) {
-        return null;
+        return [];
     }
-    const first = raw.edges[0];
-    if (!isRecord(first) || !isRecord(first.node)) {
-        return null;
+    const out: RailwayDeploymentInfo[] = [];
+    for (const edge of raw.edges) {
+        if (!isRecord(edge) || !isRecord(edge.node)) {
+            continue;
+        }
+        const node = edge.node;
+        if (typeof node.id !== "string" || typeof node.status !== "string") {
+            continue;
+        }
+        out.push({
+            id: node.id,
+            status: node.status,
+            created_at: typeof node.createdAt === "string" ? node.createdAt : "",
+            region: typeof node.region === "string" ? node.region : undefined,
+        });
     }
-    const node = first.node;
-    if (typeof node.id !== "string" || typeof node.status !== "string") {
-        return null;
-    }
-    return {
-        id: node.id,
-        status: node.status,
-        created_at: typeof node.createdAt === "string" ? node.createdAt : "",
-        region: typeof node.region === "string" ? node.region : undefined,
-    };
+    return out;
 }
 
 const PROJECT_BILLING_META_QUERY = `
@@ -653,7 +658,7 @@ function buildConsolidatedCoreQuery(params: {
 
     if (params.environmentId && params.serviceId) {
         varDecls.push("$environmentId: String!", "$serviceId: String!");
-        fields.push(`  deployments(first: 1, input: { projectId: $projectId, environmentId: $environmentId, serviceId: $serviceId }) {
+        fields.push(`  deployments(first: 50, input: { projectId: $projectId, environmentId: $environmentId, serviceId: $serviceId }) {
     edges {
       node {
         id
@@ -681,19 +686,61 @@ query ServiceMetrics($environmentId: String!, $serviceId: String, $startDate: Da
   }
 }`;
 
-export function normalizeRailwayRange(raw: string | undefined): "24h" | "7d" {
-    return (raw ?? "").trim().toLowerCase() === "7d" ? "7d" : "24h";
+export function normalizeRailwayRange(raw: string | undefined): CostRange {
+    switch ((raw ?? "").trim().toLowerCase()) {
+        case "1h":
+            return "1h";
+        case "6h":
+            return "6h";
+        case "3d":
+            return "3d";
+        case "7d":
+            return "7d";
+        case "30d":
+            return "30d";
+        default:
+            return "24h";
+    }
 }
 
-function sampleRateForRange(range: "24h" | "7d"): number {
-    // 24h -> 15-minute buckets (~96 pts), 7d -> 1-hour buckets (~168 pts)
-    return range === "7d" ? 3600 : 900;
+function windowMsForRange(range: CostRange): number {
+    switch (range) {
+        case "1h":
+            return 3600 * 1000;
+        case "6h":
+            return 6 * 3600 * 1000;
+        case "24h":
+            return 24 * 3600 * 1000;
+        case "3d":
+            return 3 * 24 * 3600 * 1000;
+        case "7d":
+            return 7 * 24 * 3600 * 1000;
+        case "30d":
+            return 30 * 24 * 3600 * 1000;
+    }
+}
+
+function sampleRateForRange(range: CostRange): number {
+    switch (range) {
+        case "1h":
+            return 60; // 1-minute buckets (~60 pts)
+        case "6h":
+            return 300; // 5-minute buckets (~72 pts)
+        case "24h":
+            return 900; // 15-minute buckets (~96 pts)
+        case "3d":
+            return 1800; // 30-minute buckets (~144 pts)
+        case "7d":
+            return 3600; // 1-hour buckets (~168 pts)
+        case "30d":
+            return 14400; // 4-hour buckets (~180 pts)
+    }
 }
 
 export async function fetchRailwayCostSnapshot(
     env: EnvRecord,
     options?: {
-        range?: "24h" | "7d";
+        range?: CostRange;
         includeMetrics?: boolean;
         refresh?: boolean;
         nowMs?: number;
@@ -727,6 +774,7 @@ export async function fetchRailwayCostSnapshot(
             metrics: [],
             volume: null,
             latest_deployment: null,
+            deployments: [],
         };
     }
 
@@ -762,6 +810,7 @@ export async function fetchRailwayCostSnapshot(
                 metrics: metricsList,
                 volume: cachedCore.volume,
                 latest_deployment: cachedCore.latest_deployment,
+                deployments: cachedCore.deployments ?? (cachedCore.latest_deployment ? [cachedCore.latest_deployment] : []),
             };
         }
     }
@@ -842,7 +891,8 @@ export async function fetchRailwayCostSnapshot(
             meta,
         });
         const volume = parseVolumeInstance(res?.data?.volumeInstance);
-        const latestDeployment = parseLatestDeployment(res?.data?.deployments);
+        const deployments = parseDeployments(res?.data?.deployments);
+        const latestDeployment = deployments[0] ?? null;
         const coreAvailable = Boolean(
             res?.data?.recentUsage || res?.data?.usage || volume || latestDeployment,
         );
@@ -866,6 +916,7 @@ export async function fetchRailwayCostSnapshot(
             breakdown: parsedCost.breakdown,
             volume,
             latest_deployment: latestDeployment,
+            deployments,
         };
         if (coreAvailable) {
             writeCache(
@@ -890,7 +941,7 @@ export async function fetchRailwayCostSnapshot(
         if (cachedMetrics) {
             return cachedMetrics;
         }
-        const metricWindowMs = range === "7d" ? 7 * 24 * 3600 * 1000 : 24 * 3600 * 1000;
+        const metricWindowMs = windowMsForRange(range);
         const metricStart = new Date(nowMs - metricWindowMs).toISOString();
         const sampleRateSeconds = sampleRateForRange(range);
 
@@ -961,5 +1012,6 @@ export async function fetchRailwayCostSnapshot(
         metrics: metricsSnap.metrics,
         volume: core.volume,
         latest_deployment: core.latest_deployment,
+        deployments: core.deployments,
     };
 }
