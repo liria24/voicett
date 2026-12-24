@@ -251,13 +251,15 @@ func (t *Tracker) Snapshot() Snapshot {
 	var rawBuf [maxRecentEvents + maxProbeEvents]ringEvent
 	t.mu.RLock()
 	bootID := t.bootID
+	sigCount := t.count
+	probeCount := t.probeCount
 	n := 0
-	for i := 0; i < t.count; i++ {
+	for i := 0; i < sigCount; i++ {
 		idx := (t.head - 1 - i + maxRecentEvents) % maxRecentEvents
 		rawBuf[n] = t.ring[idx]
 		n++
 	}
-	for i := 0; i < t.probeCount; i++ {
+	for i := 0; i < probeCount; i++ {
 		idx := (t.probeHead - 1 - i + maxProbeEvents) % maxProbeEvents
 		rawBuf[n] = t.probeRing[idx]
 		n++
@@ -265,7 +267,7 @@ func (t *Tracker) Snapshot() Snapshot {
 	t.mu.RUnlock()
 
 	raw := rawBuf[:n]
-	if t.probeCount > 0 && t.count > 0 {
+	if probeCount > 0 && sigCount > 0 {
 		slices.SortStableFunc(raw, func(a, b ringEvent) int {
 			if a.ts.After(b.ts) {
 				return -1
