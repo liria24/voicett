@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { formatNumber, formatUsd } from "~~/shared/utils/format";
 
-import { COST_RANGE_OPTIONS } from "~/composables/useCostData";
+import { COST_BILLING_MODE_OPTIONS, COST_RANGE_OPTIONS } from "~/composables/useCostData";
 
 definePageMeta({
     auth: "user",
@@ -13,20 +13,30 @@ useHead({
 
 const {
     selectedRange,
+    billingMode,
+    setBillingMode,
+    timeZone,
+    timeZoneLabel,
     errorMessage,
     loading,
+    lastUpdated,
     core,
     web,
     total30dStats,
+    billingBasisDescription,
     combinedMonthlyUsd,
+    combinedMonthlyLabel,
+    combinedMonthlyMeta,
     combinedMonthlyDetail,
+    coreUsageCardLabel,
+    coreUsageCardValue,
+    coreUsageCardMeta,
+    coreUsageCardDetail,
+    unitCostBasisLabel,
     costPer1kRequests,
     costPerVcHour,
-    corePlanLabel,
     coreSectionMeta,
     webSectionMeta,
-    cycleRangeDetail,
-    cycleForecastMeta,
     coreDeploymentHealthy,
     coreChartLabels,
     coreChartSeries,
@@ -45,7 +55,13 @@ const {
 </script>
 
 <template>
-    <AdminPanel id="cost" title="Cost" :loading="loading" @refresh="refreshAll">
+    <AdminPanel
+        id="cost"
+        title="Cost"
+        :loading="loading"
+        :last-updated="lastUpdated"
+        @refresh="refreshAll"
+    >
         <template #controls>
             <ResponsiveSegmentedControl
                 :model-value="selectedRange"
@@ -53,7 +69,7 @@ const {
                 label="Time range"
                 breakpoint="sm"
                 icon="i-ph-clock"
-                select-class="w-[104px] bg-white tabular-nums dark:bg-neutral-950"
+                select-class="w-26 bg-white tabular-nums dark:bg-neutral-950"
                 @update:model-value="selectRange($event)"
                 @hover="handleRangeHover($event)"
             />
@@ -85,33 +101,51 @@ const {
             class="mb-6"
         />
 
+        <!-- Two-axis billing mode selector (Billed incl. base plans vs Usage only) -->
+        <div class="mb-4 flex flex-wrap items-center justify-between gap-3">
+            <p class="text-[13px] text-neutral-500 dark:text-neutral-400">
+                {{ billingBasisDescription }}
+            </p>
+            <SegmentedControl
+                :model-value="billingMode"
+                :options="COST_BILLING_MODE_OPTIONS"
+                label="Billing calculation basis"
+                @update:model-value="setBillingMode($event)"
+            />
+        </div>
+
         <StatGrid :cols="4">
             <StatCard
-                label="Est. monthly"
+                :label="combinedMonthlyLabel"
                 :value="combinedMonthlyUsd !== null ? formatUsd(combinedMonthlyUsd) : '-'"
-                :meta="web?.configured && web.available ? 'Core + Web' : corePlanLabel"
+                :meta="combinedMonthlyMeta"
                 :detail="combinedMonthlyDetail"
             />
             <StatCard
-                label="Core cycle"
-                :value="core?.available ? formatUsd(core.current_cycle_usd) : '-'"
-                :meta="cycleForecastMeta"
-                :detail="cycleRangeDetail"
+                :label="coreUsageCardLabel"
+                :value="coreUsageCardValue"
+                :meta="coreUsageCardMeta"
+                :detail="coreUsageCardDetail"
             />
             <StatCard
                 label="Per 1k requests"
                 :value="costPer1kRequests !== null ? formatUsd(costPer1kRequests) : '-'"
+                :meta="unitCostBasisLabel"
                 :detail="`${formatNumber(total30dStats.requests)} reqs (30d)`"
             />
             <StatCard
                 label="Per VC hour"
                 :value="costPerVcHour !== null ? formatUsd(costPerVcHour) : '-'"
+                :meta="unitCostBasisLabel"
                 :detail="`${total30dStats.vcHours.toFixed(1)} hrs (30d)`"
             />
         </StatGrid>
 
         <AdminCostCoreCostSection
             :core="core"
+            :billing-mode="billingMode"
+            :time-zone="timeZone"
+            :time-zone-label="timeZoneLabel"
             :section-meta="coreSectionMeta"
             :deployment-healthy="coreDeploymentHealthy"
             :pending="corePending"
@@ -123,6 +157,9 @@ const {
 
         <AdminCostWebCostSection
             :web="web"
+            :billing-mode="billingMode"
+            :time-zone="timeZone"
+            :time-zone-label="timeZoneLabel"
             :section-meta="webSectionMeta"
             :pending="webPending"
             :chart-pending="webChartPending"

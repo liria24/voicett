@@ -7,9 +7,11 @@ const props = defineProps<{
     title: string;
     subtitle?: string;
     labels: string[];
+    tooltipLabels?: string[];
     series: ChartSeries[];
     unit?: string;
     rightUnit?: string;
+    emptyValueLabel?: string;
     markers?: ChartVerticalMarker[];
     markerLegendLabel?: string;
     height?: number;
@@ -21,6 +23,15 @@ const chartWidth = computed(() => props.aspectWidth ?? 640);
 const chartHeight = computed(() => props.height ?? 196);
 const aspectRatio = computed(() => chartWidth.value / chartHeight.value);
 const markerCount = computed(() => props.markers?.length ?? 0);
+const hasFiniteData = computed(() =>
+    props.series.some((s) => s.values.some((v) => typeof v === "number" && Number.isFinite(v))),
+);
+const emptyStateDescription = computed(() => {
+    if (props.labels.length > 0 && props.emptyValueLabel) {
+        return `${props.emptyValueLabel} for this range.`;
+    }
+    return "No data for this range.";
+});
 
 const ChartLoadingPlaceholder = defineComponent({
     name: "LineChartLoadingPlaceholder",
@@ -61,7 +72,7 @@ const AsyncChartCanvas = import.meta.client
                 <h2 class="text-[14px] font-semibold text-neutral-950 dark:text-white">
                     {{ title }}
                 </h2>
-                <span v-if="subtitle" class="text-[12px] text-neutral-400 dark:text-neutral-500">
+                <span v-if="subtitle" class="text-[13px] text-neutral-500 dark:text-neutral-400">
                     {{ subtitle }}
                 </span>
             </div>
@@ -124,11 +135,11 @@ const AsyncChartCanvas = import.meta.client
         </div>
 
         <div
-            v-else-if="labels.length === 0"
+            v-else-if="labels.length === 0 || !hasFiniteData"
             :style="{ aspectRatio: `${chartWidth} / ${chartHeight}` }"
             class="flex w-full items-center justify-center"
         >
-            <AdminEmptyState description="No data for this range." padding-class="p-0" />
+            <AdminEmptyState :description="emptyStateDescription" padding-class="p-0" />
         </div>
 
         <div v-else :style="{ aspectRatio: `${chartWidth} / ${chartHeight}` }" class="w-full">
@@ -138,9 +149,11 @@ const AsyncChartCanvas = import.meta.client
                     v-if="AsyncChartCanvas"
                     :title="title"
                     :labels="labels"
+                    :tooltip-labels="tooltipLabels"
                     :series="series"
                     :unit="unit"
                     :right-unit="rightUnit"
+                    :empty-value-label="emptyValueLabel"
                     :markers="markers"
                     :aspect-ratio="aspectRatio"
                 />

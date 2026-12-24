@@ -2,8 +2,8 @@ import type { RailwayMetricPoint } from "../types/railway";
 
 export interface MergedDualSeries {
     timestamps: number[];
-    leftValues: number[];
-    rightValues: number[];
+    leftValues: Array<number | null>;
+    rightValues: Array<number | null>;
 }
 
 export interface TimelineEventInput {
@@ -20,10 +20,31 @@ export interface ComputedTimelineMarker {
     detail?: string;
 }
 
+function computeMedianPositiveStep(sortedTimestamps: readonly number[]): number | null {
+    if (sortedTimestamps.length < 3) {
+        return null;
+    }
+    const diffs: number[] = [];
+    for (let i = 1; i < sortedTimestamps.length; i++) {
+        const dt = sortedTimestamps[i]! - sortedTimestamps[i - 1]!;
+        if (dt > 0) {
+            diffs.push(dt);
+        }
+    }
+    if (diffs.length < 2) {
+        return null;
+    }
+    diffs.sort((a, b) => a - b);
+    const mid = Math.floor(diffs.length / 2);
+    return diffs.length % 2 === 1 ? diffs[mid]! : (diffs[mid - 1]! + diffs[mid]!) / 2;
+}
+
 /**
  * Aligns two unix-second metric series onto a single sorted timestamp axis.
- * When one series is missing an exact timestamp, carries forward the nearest prior value
- * (or first available value) so dual-axis lines never drop artificially to zero.
+ * Computes cadence per individual series so minor cross-series jitter never collapses
+ * the gap threshold, carries forward only within a bounded jitter window (never backward
+ * before a series starts or indefinitely after it ends), and inserts `null` gap sentinels
+ * across genuine discontinuities (> 2.5x cadence).
  */
 export function mergeDualMetricSeries(
     left: readonly RailwayMetricPoint[],
@@ -42,22 +63,59 @@ export function mergeDualMetricSeries(
         rightMap.set(p.ts, p.value);
     }
 
-    const timestamps = Array.from(tsSet).sort((a, b) => a - b);
-    const leftValues: number[] = [];
-    const rightValues: number[] = [];
+    const leftSortedTs = Array.from(leftMap.keys()).sort((a, b) => a - b);
+    const rightSortedTs = Array.from(rightMap.keys()).sort((a, b) => a - b);
+    const rawTimestamps = Array.from(tsSet).sort((a, b) => a - b);
 
-    let lastLeft = left[0]?.value ?? 0;
-    let lastRight = right[0]?.value ?? 0;
+    const stepLeft = computeMedianPositiveStep(leftSortedTs);
+    const stepRight = computeMedianPositiveStep(rightSortedTs);
+    const perSeriesMax =
+        stepLeft !== null && stepRight !== null
+            ? Math.max(stepLeft, stepRight)
+            : (stepLeft ?? stepRight);
+    const medianStep = perSeriesMax ?? computeMedianPositiveStep(rawTimestamps);
+    const gapThreshold = medianStep !== null ? Math.max(medianStep * 2.5, 180) : null;
+    const carryForwardLimit =
+        medianStep !== null ? Math.max(medianStep * 1.5, 180) : Number.POSITIVE_INFINITY;
 
-    for (const ts of timestamps) {
+    const timestamps: number[] = [];
+    const leftValues: Array<number | null> = [];
+    const rightValues: Array<number | null> = [];
+
+    let lastLeft: number | null = null;
+    let lastLeftTs = Number.NEGATIVE_INFINITY;
+    let lastRight: number | null = null;
+    let lastRightTs = Number.NEGATIVE_INFINITY;
+
+    for (let i = 0; i < rawTimestamps.length; i++) {
+        const ts = rawTimestamps[i]!;
+        if (i > 0 && gapThreshold !== null) {
+            const prevTs = rawTimestamps[i - 1]!;
+            if (ts - prevTs > gapThreshold) {
+                timestamps.push(Math.floor((prevTs + ts) / 2));
+                leftValues.push(null);
+                rightValues.push(null);
+                lastLeft = null;
+                lastLeftTs = Number.NEGATIVE_INFINITY;
+                lastRight = null;
+                lastRightTs = Number.NEGATIVE_INFINITY;
+            }
+        }
         const l = leftMap.get(ts);
         if (l !== undefined) {
             lastLeft = l;
+            lastLeftTs = ts;
+        } else if (ts - lastLeftTs > carryForwardLimit) {
+            lastLeft = null;
         }
         const r = rightMap.get(ts);
         if (r !== undefined) {
             lastRight = r;
+            lastRightTs = ts;
+        } else if (ts - lastRightTs > carryForwardLimit) {
+            lastRight = null;
         }
+        timestamps.push(ts);
         leftValues.push(lastLeft);
         rightValues.push(lastRight);
     }

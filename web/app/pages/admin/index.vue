@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import type { CloudflareCostSnapshot } from "~~/shared/types/cloudflare";
 import type { OverviewEnvelope } from "~~/shared/types/dashboard";
 import type { RailwayCostSnapshot } from "~~/shared/types/railway";
 import type { AdminSecuritySnapshot } from "~~/shared/types/security";
@@ -12,12 +13,13 @@ import {
     formatNumber,
     formatPercent,
     formatRailwayPlan,
-    formatShortTime,
     formatTierLabel,
     formatUsd,
 } from "~~/shared/utils/format";
+import { buildContiguousTelemetryGrid } from "~~/shared/utils/timeseries-grid";
 
 import type { ChartSeries } from "~/components/LineChart.vue";
+import type { StackedBarSeries } from "~/components/StackedBarChart.vue";
 import { adminClientCache, useAutoRefreshState } from "~/utils/admin-cache";
 
 definePageMeta({
@@ -90,9 +92,14 @@ const uptime = shallowRef<AdminUptimeResponse | null>(
     initialData.value?.uptime ?? adminClientCache.getUptime(selectedUptimeWindow.value),
 );
 const railway = shallowRef<RailwayCostSnapshot | null>(adminClientCache.getRailwaySummary());
+const cloudflare = shallowRef<CloudflareCostSnapshot | null>(
+    adminClientCache.getCloudflareSummary(),
+);
 const securitySummary = shallowRef<AdminSecuritySnapshot | null>(
     initialData.value?.security ?? adminClientCache.getSecuritySummary(),
 );
+const { timeZone, timeZoneLabel } = useAdminTimeZone();
+const { billingMode } = useCostBillingMode();
 
 seedClientCache(
     initialData.value?.overview,
@@ -180,6 +187,8 @@ async function refreshAll(manual = false): Promise<void> {
         manual || !adminClientCache.isUptimeFresh(activeWindow, UPTIME_CACHE_TTL_MS);
     const shouldFetchRailway =
         manual || !adminClientCache.isRailwaySummaryFresh(RAILWAY_POLL_THROTTLE_MS);
+    const shouldFetchCloudflare =
+        manual || !adminClientCache.isCloudflareSummaryFresh(RAILWAY_POLL_THROTTLE_MS);
     const shouldFetchSecurity =
         manual || !adminClientCache.isSecuritySummaryFresh(SECURITY_POLL_THROTTLE_MS);
 
@@ -188,6 +197,7 @@ async function refreshAll(manual = false): Promise<void> {
         !shouldFetchSeries &&
         !shouldFetchUptime &&
         !shouldFetchRailway &&
+        !shouldFetchCloudflare &&
         !shouldFetchSecurity
     ) {
         return;
@@ -197,7 +207,7 @@ async function refreshAll(manual = false): Promise<void> {
     await refreshTask.run(async ({ signal, isCurrent }) => {
         refreshError.value = null;
         try {
-            const [ovRes, tsRes, upRes, rwRes, secRes] = await Promise.all([
+            const [ovRes, tsRes, upRes, rwRes, cfRes, secRes] = await Promise.all([
                 shouldFetchOverview
                     ? fetch(`/api/admin/overview${manual ? "?refresh=1" : ""}`, { signal })
                     : Promise.resolve(null),
@@ -210,6 +220,9 @@ async function refreshAll(manual = false): Promise<void> {
                 shouldFetchRailway
                     ? fetch(`/api/admin/railway?range=24h&metrics=0${refreshParam}`, { signal })
                     : Promise.resolve(null),
+                shouldFetchCloudflare
+                    ? fetch(`/api/admin/cloudflare?range=24h&metrics=0${refreshParam}`, { signal })
+                    : Promise.resolve(null),
                 shouldFetchSecurity
                     ? fetch(`/api/admin/security?summary=1&status=active&limit=5${refreshParam}`, {
                           signal,
@@ -217,7 +230,7 @@ async function refreshAll(manual = false): Promise<void> {
                     : Promise.resolve(null),
             ]);
 
-            for (const res of [ovRes, tsRes, upRes, rwRes, secRes]) {
+            for (const res of [ovRes, tsRes, upRes, rwRes, cfRes, secRes]) {
                 if (res && handleAuthFailure(res)) {
                     return;
                 }
@@ -272,6 +285,14 @@ async function refreshAll(manual = false): Promise<void> {
                     // Store only in the summary slot so `metrics=0` never overwrites
                     // `/admin/cost`'s `24h` chart freshness timestamp.
                     adminClientCache.setRailwaySummary(data);
+                }
+            }
+
+            if (cfRes && cfRes.ok) {
+                const data = (await cfRes.json()) as CloudflareCostSnapshot;
+                if (isCurrent()) {
+                    cloudflare.value = data;
+                    adminClientCache.setCloudflareSummary(data);
                 }
             }
 
@@ -359,42 +380,94 @@ const requestsDetail = computed(() => {
 
 const railwayPlanLabel = computed(() => formatRailwayPlan(railway.value?.billing?.plan));
 
-const monthlyDetail = computed(() => {
-    if (!railway.value) {
-        return "Loading...";
-    }
-    if (!railway.value.available) {
-        return railway.value.configured ? "Unavailable" : "Not configured";
-    }
-    const base = `${formatUsd(railway.value.current_cycle_usd)} cycle`;
-    if (railway.value.volume) {
-        return `${base} · ${Math.round(railway.value.volume.current_size_mb)}/${Math.round(railway.value.volume.size_mb)} MB`;
-    }
-    return base;
-});
-
-const chartLabels = computed(() =>
-    (series.value?.buckets ?? []).map((b) => formatShortTime(b.window_start, "24h")),
+const monthlyLabel = computed(() =>
+    billingMode.value === "billed" ? "Monthly bill" : "Monthly usage",
 );
 
-const requestChartSeries = computed<ChartSeries[]>(() => [
-    {
-        id: "requests",
-        label: "Total",
-        color: "var(--chart-1)",
-        values: (series.value?.buckets ?? []).map((b) => b.requests),
-    },
+const monthlyUsd = computed<number | null>(() => {
+    const rw = railway.value;
+    const cf = cloudflare.value;
+    const coreUsd = rw?.available
+        ? billingMode.value === "billed"
+            ? rw.estimated_monthly_usd
+            : rw.metered_monthly_usd
+        : null;
+    const webUsd =
+        cf?.configured && cf.available
+            ? billingMode.value === "billed"
+                ? cf.estimated_monthly_usd
+                : cf.overage_monthly_usd
+            : null;
+    if (coreUsd === null && webUsd === null) {
+        return null;
+    }
+    return (coreUsd ?? 0) + (webUsd ?? 0);
+});
+
+const monthlyMeta = computed(() => {
+    if (billingMode.value === "usage") {
+        return "Usage only";
+    }
+    const coreAvail = Boolean(railway.value?.available);
+    const webAvail = Boolean(cloudflare.value?.configured && cloudflare.value.available);
+    if (coreAvail && webAvail) {
+        return "Core + Web";
+    }
+    if (webAvail) {
+        return "Web";
+    }
+    return railwayPlanLabel.value;
+});
+
+const monthlyDetail = computed(() => {
+    const rw = railway.value;
+    const cf = cloudflare.value;
+    if (!rw && !cf) {
+        return "Loading...";
+    }
+    const coreAvail = Boolean(rw?.available);
+    const webAvail = Boolean(cf?.configured && cf.available);
+    if (!coreAvail && !webAvail) {
+        return rw?.configured || cf?.configured ? "Unavailable" : "Not configured";
+    }
+    if (coreAvail && webAvail) {
+        const coreUsd =
+            billingMode.value === "billed" ? rw!.estimated_monthly_usd : rw!.metered_monthly_usd;
+        const webUsd =
+            billingMode.value === "billed" ? cf!.estimated_monthly_usd : cf!.overage_monthly_usd;
+        return `Core ${formatUsd(coreUsd)} · Web ${formatUsd(webUsd)}`;
+    }
+    if (coreAvail) {
+        const base = `${formatUsd(rw!.metered_cycle_usd)} cycle`;
+        if (rw!.volume) {
+            return `${base} · ${Math.round(rw!.volume.current_size_mb)}/${Math.round(rw!.volume.size_mb)} MB`;
+        }
+        return base;
+    }
+    return `Web ${cf!.plan === "paid" ? "Paid" : "Free"}`;
+});
+
+const grid24h = computed(() => buildContiguousTelemetryGrid(series.value, "24h", timeZone.value));
+const chartSubtitle = computed(() => `24h · ${timeZoneLabel.value}`);
+
+const requestChartSeries = computed<StackedBarSeries[]>(() => [
     {
         id: "cache_hits",
         label: "Cache hit",
         color: "var(--chart-hit)",
-        values: (series.value?.buckets ?? []).map((b) => b.cache_hits),
+        values: grid24h.value.slots.map((s) => s.cacheHits),
+    },
+    {
+        id: "synthesized",
+        label: "Synthesized",
+        color: "var(--chart-1)",
+        values: grid24h.value.slots.map((s) => s.synthesizedRequests),
     },
     {
         id: "errors",
         label: "Errors",
         color: "var(--chart-err)",
-        values: (series.value?.buckets ?? []).map((b) => b.errors),
+        values: grid24h.value.slots.map((s) => s.errors),
     },
 ]);
 
@@ -403,19 +476,19 @@ const rssChartSeries = computed<ChartSeries[]>(() => [
         id: "parent",
         label: "Core",
         color: "var(--chart-1)",
-        values: (series.value?.buckets ?? []).map((b) => b.peak_parent_rss_mb),
+        values: grid24h.value.slots.map((s) => s.peakParentRssMb),
     },
     {
         id: "voicevox",
         label: "VOICEVOX",
         color: "var(--chart-2)",
-        values: (series.value?.buckets ?? []).map((b) => b.peak_voicevox_rss_mb),
+        values: grid24h.value.slots.map((s) => s.peakVoicevoxRssMb),
     },
     {
         id: "openjtalk",
         label: "Open JTalk",
         color: "var(--chart-3)",
-        values: (series.value?.buckets ?? []).map((b) => b.peak_ojt_rss_mb),
+        values: grid24h.value.slots.map((s) => s.peakOjtRssMb),
         dashed: true,
     },
 ]);
@@ -437,6 +510,7 @@ const uptimePending = computed(
         id="overview"
         title="Overview"
         :loading="refreshTask.loading.value || overviewPending"
+        :last-updated="envelope?.checked_at"
         :show-auto-refresh="true"
         :auto-refresh="autoRefresh"
         @refresh="refreshAll(true)"
@@ -507,14 +581,16 @@ const uptimePending = computed(
             />
             <StatCard
                 label="Requests (24h)"
+                to="/admin/usage"
                 :value="ov ? formatNumber(ov.telemetry.last_24h.requests) : '-'"
                 :meta="ov ? `RTF ${ov.telemetry.last_24h.rtf.toFixed(2)}` : undefined"
                 :detail="requestsDetail"
             />
             <StatCard
-                label="Est. monthly"
-                :value="railway?.available ? formatUsd(railway.estimated_monthly_usd) : '-'"
-                :meta="railwayPlanLabel"
+                :label="monthlyLabel"
+                to="/admin/cost"
+                :value="monthlyUsd !== null ? formatUsd(monthlyUsd) : '-'"
+                :meta="monthlyMeta"
                 :detail="monthlyDetail"
             />
         </StatGrid>
@@ -531,19 +607,23 @@ const uptimePending = computed(
         <AdminOverviewRuntimeSection :overview="ov" />
 
         <div class="mt-6 grid grid-cols-1 gap-6 lg:grid-cols-2">
-            <LineChart
-                title="Requests (24h)"
-                subtitle="UTC"
-                :labels="chartLabels"
+            <StackedBarChart
+                title="Requests"
+                :subtitle="chartSubtitle"
+                :labels="grid24h.labels"
+                :tooltip-labels="grid24h.tooltipLabels"
                 :series="requestChartSeries"
+                empty-value-label="No requests"
                 :loading="seriesPending"
             />
             <LineChart
-                title="Peak memory (24h)"
-                subtitle="UTC"
-                :labels="chartLabels"
+                title="Peak memory"
+                :subtitle="chartSubtitle"
+                :labels="grid24h.labels"
+                :tooltip-labels="grid24h.tooltipLabels"
                 :series="rssChartSeries"
                 unit="MB"
+                empty-value-label="Idle (no samples)"
                 :loading="seriesPending"
             />
         </div>

@@ -1,6 +1,5 @@
 <script setup lang="ts">
-import type { SegmentedOption } from "~~/shared/types/dashboard";
-import type { AdminGuildItem } from "~~/shared/types/voicett";
+import type { AdminGuildItem, TimeRange } from "~~/shared/types/voicett";
 import {
     formatAudioMs,
     formatDurationSeconds,
@@ -9,30 +8,84 @@ import {
     formatProviderName,
 } from "~~/shared/utils/format";
 
-type GuildSort = "requests" | "vc_time" | "dict";
+type GuildSortKey = "requests" | "cache" | "audio" | "vc_time" | "dict" | "last_active";
+type SortDirection = "desc" | "asc";
 
 const props = defineProps<{
     guilds: AdminGuildItem[];
+    range: TimeRange;
+    totalDictEntries?: number;
     pending: boolean;
 }>();
 
 const searchQuery = ref("");
-const sortBy = ref<GuildSort>("requests");
+const sortBy = ref<GuildSortKey>("requests");
+const sortDir = ref<SortDirection>("desc");
+const copiedGuildId = ref<string | null>(null);
+let copyResetTimer: ReturnType<typeof setTimeout> | null = null;
 
-const sortOptions: readonly SegmentedOption<GuildSort>[] = [
-    { value: "requests", label: "Requests" },
-    { value: "vc_time", label: "VC time" },
-    { value: "dict", label: "Dict" },
-];
+function toggleSort(key: GuildSortKey): void {
+    if (sortBy.value === key) {
+        sortDir.value = sortDir.value === "desc" ? "asc" : "desc";
+    } else {
+        sortBy.value = key;
+        sortDir.value = "desc";
+    }
+}
+
+function ariaSortFor(key: GuildSortKey): "ascending" | "descending" | "none" {
+    if (sortBy.value !== key) {
+        return "none";
+    }
+    return sortDir.value === "asc" ? "ascending" : "descending";
+}
+
+function isSortMetricMissing(g: AdminGuildItem, key: GuildSortKey): boolean {
+    if (key === "cache") {
+        return g.requests <= 0;
+    }
+    if (key === "last_active") {
+        return !g.last_active_day;
+    }
+    return false;
+}
+
+function sortMetricValue(g: AdminGuildItem, key: GuildSortKey): number | string {
+    switch (key) {
+        case "cache":
+            return g.cache_hit_rate;
+        case "audio":
+            return g.audio_ms_sum;
+        case "vc_time":
+            return g.active_vc_seconds;
+        case "dict":
+            return g.dict_count;
+        case "last_active":
+            return g.last_active_day ?? "";
+        default:
+            return g.requests;
+    }
+}
 
 const sortedGuilds = computed(() => {
+    const key = sortBy.value;
+    const dir = sortDir.value === "asc" ? 1 : -1;
     const list = [...props.guilds];
     list.sort((a, b) => {
-        if (sortBy.value === "vc_time") {
-            return b.active_vc_seconds - a.active_vc_seconds || b.requests - a.requests;
+        const aMissing = isSortMetricMissing(a, key);
+        const bMissing = isSortMetricMissing(b, key);
+        if (aMissing !== bMissing) {
+            return aMissing ? 1 : -1;
         }
-        if (sortBy.value === "dict") {
-            return b.dict_count - a.dict_count || b.requests - a.requests;
+        const va = sortMetricValue(a, key);
+        const vb = sortMetricValue(b, key);
+        if (typeof va === "string" && typeof vb === "string") {
+            const cmp = va.localeCompare(vb);
+            if (cmp !== 0) {
+                return cmp * dir;
+            }
+        } else if (va !== vb) {
+            return (Number(va) - Number(vb)) * dir;
         }
         return b.requests - a.requests || b.active_vc_seconds - a.active_vc_seconds;
     });
@@ -48,6 +101,55 @@ const filteredGuilds = computed(() => {
         (g) => g.name.toLowerCase().includes(q) || g.guild_id.includes(q),
     );
 });
+
+const headerSummary = computed(() => {
+    const total = props.guilds.length;
+    const shown = filteredGuilds.value.length;
+    const countLabel =
+        searchQuery.value.trim().length > 0
+            ? `${formatNumber(shown)} / ${formatNumber(total)}`
+            : formatNumber(total);
+    const parts = [props.range, `${countLabel} guilds`];
+    if (typeof props.totalDictEntries === "number" && props.totalDictEntries > 0) {
+        parts.push(`${formatNumber(props.totalDictEntries)} dict entries`);
+    }
+    return parts.join(" · ");
+});
+
+async function copyGuildId(guildId: string): Promise<void> {
+    if (typeof navigator === "undefined" || !navigator.clipboard) {
+        return;
+    }
+    try {
+        await navigator.clipboard.writeText(guildId);
+        copiedGuildId.value = guildId;
+        if (copyResetTimer !== null) {
+            clearTimeout(copyResetTimer);
+        }
+        copyResetTimer = setTimeout(() => {
+            copiedGuildId.value = null;
+            copyResetTimer = null;
+        }, 1600);
+    } catch {
+        // Ignore clipboard denial in restricted environments.
+    }
+}
+
+onBeforeUnmount(() => {
+    if (copyResetTimer !== null) {
+        clearTimeout(copyResetTimer);
+        copyResetTimer = null;
+    }
+});
+
+const sortableColumns: ReadonlyArray<{ key: GuildSortKey; label: string; isLast?: boolean }> = [
+    { key: "requests", label: "Requests" },
+    { key: "cache", label: "Cache" },
+    { key: "audio", label: "Audio" },
+    { key: "vc_time", label: "VC time" },
+    { key: "dict", label: "Dict / Prefs" },
+    { key: "last_active", label: "Last active", isLast: true },
+];
 </script>
 
 <template>
@@ -55,23 +157,24 @@ const filteredGuilds = computed(() => {
         class="mt-6 rounded-xl border border-neutral-200 bg-white p-5 dark:border-neutral-800 dark:bg-neutral-950"
     >
         <div class="mb-4 flex flex-wrap items-center justify-between gap-3">
-            <h2 class="text-[14px] font-semibold text-neutral-950 dark:text-white">Guilds</h2>
-
-            <div class="flex flex-wrap items-center gap-2">
-                <UInput
-                    v-model="searchQuery"
-                    type="search"
-                    icon="i-ph-magnifying-glass"
-                    placeholder="Filter name or ID"
-                    aria-label="Filter guilds by name or ID"
-                    color="neutral"
-                    variant="outline"
-                    size="sm"
-                    class="w-44 sm:w-52"
-                />
-
-                <SegmentedControl v-model="sortBy" :options="sortOptions" label="Sort guilds" />
+            <div class="flex flex-wrap items-baseline gap-2">
+                <h2 class="text-[14px] font-semibold text-neutral-950 dark:text-white">Guilds</h2>
+                <span class="text-[13px] tabular-nums text-neutral-500 dark:text-neutral-400">
+                    {{ headerSummary }}
+                </span>
             </div>
+
+            <UInput
+                v-model="searchQuery"
+                type="search"
+                icon="i-ph-magnifying-glass"
+                placeholder="Filter name or ID"
+                aria-label="Filter guilds by name or ID"
+                color="neutral"
+                variant="outline"
+                size="sm"
+                class="w-full sm:w-56"
+            />
         </div>
 
         <USkeleton v-if="pending" class="h-32 w-full rounded-lg" aria-hidden="true" />
@@ -90,12 +193,31 @@ const filteredGuilds = computed(() => {
                     >
                         <th class="pb-2.5 pr-4 font-medium">Guild</th>
                         <th class="pb-2.5 pr-4 font-medium">Engine</th>
-                        <th class="pb-2.5 pr-4 text-right font-medium">Requests</th>
-                        <th class="pb-2.5 pr-4 text-right font-medium">Cache</th>
-                        <th class="pb-2.5 pr-4 text-right font-medium">Audio</th>
-                        <th class="pb-2.5 pr-4 text-right font-medium">VC time</th>
-                        <th class="pb-2.5 pr-4 text-right font-medium">Dict / Prefs</th>
-                        <th class="pb-2.5 text-right font-medium">Last active</th>
+                        <th
+                            v-for="col in sortableColumns"
+                            :key="col.key"
+                            :aria-sort="ariaSortFor(col.key)"
+                            class="whitespace-nowrap pb-2.5 text-right font-medium"
+                            :class="col.isLast ? '' : 'pr-4'"
+                        >
+                            <button
+                                type="button"
+                                class="inline-flex cursor-pointer items-center gap-1 rounded transition-colors duration-150 hover:text-neutral-950 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-neutral-900 dark:hover:text-white dark:focus-visible:ring-white"
+                                :class="
+                                    sortBy === col.key
+                                        ? 'text-neutral-950 dark:text-white'
+                                        : 'text-neutral-500 dark:text-neutral-400'
+                                "
+                                @click="toggleSort(col.key)"
+                            >
+                                <span>{{ col.label }}</span>
+                                <UIcon
+                                    v-if="sortBy === col.key"
+                                    :name="sortDir === 'desc' ? 'i-ph-arrow-down' : 'i-ph-arrow-up'"
+                                    class="size-3.5 shrink-0"
+                                />
+                            </button>
+                        </th>
                     </tr>
                 </thead>
                 <tbody class="divide-y divide-neutral-100 dark:divide-neutral-900">
@@ -123,11 +245,35 @@ const filteredGuilds = computed(() => {
                                             />
                                         </UTooltip>
                                     </div>
-                                    <p
-                                        class="text-[13px] tabular-nums text-neutral-500 dark:text-neutral-400"
+                                    <button
+                                        type="button"
+                                        class="group/id inline-flex cursor-pointer items-center gap-1 rounded text-[13px] tabular-nums text-neutral-500 transition-colors duration-150 hover:text-neutral-900 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-neutral-900 dark:text-neutral-400 dark:hover:text-neutral-100 dark:focus-visible:ring-white"
+                                        :aria-label="
+                                            copiedGuildId === g.guild_id
+                                                ? `Copied guild ID ${g.guild_id}`
+                                                : `Copy guild ID ${g.guild_id}`
+                                        "
+                                        @click="copyGuildId(g.guild_id)"
                                     >
-                                        {{ g.guild_id }}
-                                    </p>
+                                        <span>
+                                            {{
+                                                copiedGuildId === g.guild_id ? "Copied" : g.guild_id
+                                            }}
+                                        </span>
+                                        <UIcon
+                                            :name="
+                                                copiedGuildId === g.guild_id
+                                                    ? 'i-ph-check'
+                                                    : 'i-ph-copy'
+                                            "
+                                            class="size-3.5 shrink-0 opacity-0 transition-opacity duration-150 group-hover/id:opacity-100 group-focus-visible/id:opacity-100"
+                                            :class="
+                                                copiedGuildId === g.guild_id
+                                                    ? 'opacity-100 text-emerald-600 dark:text-emerald-400'
+                                                    : ''
+                                            "
+                                        />
+                                    </button>
                                 </div>
                             </div>
                         </td>
@@ -150,7 +296,7 @@ const filteredGuilds = computed(() => {
                         <td
                             class="whitespace-nowrap py-3 pr-4 text-right tabular-nums text-neutral-600 dark:text-neutral-300"
                         >
-                            {{ formatPercent(g.cache_hit_rate) }}
+                            {{ g.requests > 0 ? formatPercent(g.cache_hit_rate) : "-" }}
                         </td>
                         <td
                             class="whitespace-nowrap py-3 pr-4 text-right tabular-nums text-neutral-600 dark:text-neutral-300"
@@ -177,5 +323,9 @@ const filteredGuilds = computed(() => {
                 </tbody>
             </table>
         </div>
+
+        <span class="sr-only" aria-live="polite">
+            {{ copiedGuildId ? `Copied guild ID ${copiedGuildId}` : "" }}
+        </span>
     </section>
 </template>

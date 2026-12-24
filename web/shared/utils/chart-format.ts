@@ -1,12 +1,12 @@
 export interface NumericChartSeries {
-    values: readonly number[];
+    values: readonly (number | null | undefined)[];
 }
 
 export function computeNiceMax(seriesList: readonly NumericChartSeries[]): number {
     let max = 0;
     for (const s of seriesList) {
         for (const v of s.values) {
-            if (Number.isFinite(v) && v > max) {
+            if (typeof v === "number" && Number.isFinite(v) && v > max) {
                 max = v;
             }
         }
@@ -25,14 +25,15 @@ export function computeYAxisTicks(maxVal: number): number[] {
     return [0, maxVal * 0.25, maxVal * 0.5, maxVal * 0.75, maxVal];
 }
 
-export function computeXTickValues(count: number): number[] {
+export function computeXTickValues(count: number, maxTicks = 5): number[] {
     if (count <= 0) {
         return [];
     }
-    if (count <= 5) {
+    const target = Math.max(2, Math.floor(maxTicks));
+    if (count <= target) {
         return Array.from({ length: count }, (_, i) => i);
     }
-    const step = Math.ceil((count - 1) / 4);
+    const step = Math.ceil((count - 1) / (target - 1));
     const out: number[] = [];
     for (let i = 0; i < count; i += step) {
         out.push(i);

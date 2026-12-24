@@ -10,7 +10,6 @@ import type {
     SourceControlThreadItem,
     SourceControlThreadState,
 } from "~~/shared/types/source-control";
-import { formatNumber } from "~~/shared/utils/format";
 import { mergeAndDeduplicateSecurityAlerts } from "~~/shared/utils/security-alerts";
 
 import { adminClientCache } from "~/utils/admin-cache";
@@ -315,11 +314,15 @@ export async function useSourceControlData() {
             (import.meta.server || packagesTask.loading.value || !packagesAttempted.value),
     );
 
-    const snapshotNowMs = computed<number | undefined>(() => {
-        const raw =
+    const lastUpdated = computed(
+        () =>
             activeSnapshot.value?.fetched_at ??
             openSnapshot.value?.fetched_at ??
-            packagesSnapshot.value?.fetched_at;
+            packagesSnapshot.value?.fetched_at,
+    );
+
+    const snapshotNowMs = computed<number | undefined>(() => {
+        const raw = lastUpdated.value;
         const parsed = raw ? Date.parse(raw) : Number.NaN;
         return Number.isFinite(parsed) ? parsed : undefined;
     });
@@ -365,12 +368,6 @@ export async function useSourceControlData() {
 
     const isMultiRepoScope = computed(() => selectedRepo.value === "all");
 
-    const scopedOpenPullRequests = computed<SourceControlThreadItem[]>(() =>
-        (openSnapshot.value?.pull_requests ?? []).filter((item) => matchesSelectedRepo(item.repo)),
-    );
-    const scopedOpenIssues = computed<SourceControlThreadItem[]>(() =>
-        (openSnapshot.value?.issues ?? []).filter((item) => matchesSelectedRepo(item.repo)),
-    );
     const scopedActivePullRequests = computed<SourceControlThreadItem[]>(() =>
         (activeSnapshot.value?.pull_requests ?? []).filter((item) =>
             matchesSelectedRepo(item.repo),
@@ -527,104 +524,6 @@ export async function useSourceControlData() {
         return "online";
     });
 
-    const securityDetail = computed(() => {
-        if (!openSnapshot.value) {
-            return "\u00A0";
-        }
-        if (!openSnapshot.value.configured) {
-            return "Not configured";
-        }
-        const c = securityCounts.value;
-        if (c.total === 0) {
-            return "No open advisories";
-        }
-        const parts: string[] = [];
-        if (c.critical > 0) {
-            parts.push(`${c.critical} critical`);
-        }
-        if (c.high > 0) {
-            parts.push(`${c.high} high`);
-        }
-        if (c.medium > 0) {
-            parts.push(`${c.medium} medium`);
-        }
-        if (c.low > 0) {
-            parts.push(`${c.low} low`);
-        }
-        return parts.join(" · ");
-    });
-
-    const prKpiMeta = computed(() => {
-        if (!openSnapshot.value?.configured) {
-            return undefined;
-        }
-        const failing = scopedOpenPullRequests.value.filter(
-            (p) => p.checks?.state === "failure",
-        ).length;
-        if (failing > 0) {
-            return `${failing} failing`;
-        }
-        const drafts = scopedOpenPullRequests.value.filter((p) => p.is_draft).length;
-        return drafts > 0 ? `${drafts} draft` : undefined;
-    });
-
-    const prKpiDetail = computed(() => {
-        if (!openSnapshot.value) {
-            return "\u00A0";
-        }
-        if (!openSnapshot.value.configured) {
-            return "Not configured";
-        }
-        const depCount = scopedDependencyPrs.value.length;
-        return depCount > 0 ? `${depCount} dependency PRs` : "No dependency PRs";
-    });
-
-    const issueKpiDetail = computed(() => {
-        const snap = openSnapshot.value;
-        if (!snap) {
-            return "\u00A0";
-        }
-        if (!snap.configured) {
-            return "Not configured";
-        }
-        const scopeLabel =
-            selectedRepo.value === "all"
-                ? `${repoSummaries.value.length} repositories`
-                : selectedRepo.value;
-        if (snap.rate_limit) {
-            return `${scopeLabel} · ${formatNumber(snap.rate_limit.remaining)} API left`;
-        }
-        return scopeLabel;
-    });
-
-    const packageKpiDetail = computed(() => {
-        const pkg = packagesSnapshot.value;
-        if (!pkg) {
-            if (packagesError.value) {
-                return "Failed to load";
-            }
-            return packagesPending.value ? "Scanning manifests..." : "\u00A0";
-        }
-        if (!pkg.configured) {
-            return "Not configured";
-        }
-        const s = scopedOutdatedCounts.value;
-        if (s.outdated === 0) {
-            return `${formatNumber(s.total)} direct deps up to date`;
-        }
-        const parts: string[] = [];
-        if (s.major > 0) {
-            parts.push(`${s.major} major`);
-        }
-        if (s.minor > 0) {
-            parts.push(`${s.minor} minor`);
-        }
-        if (s.patch > 0) {
-            parts.push(`${s.patch} patch`);
-        }
-        return parts.join(" · ");
-    });
-
     const workspaceTabs = computed<WorkspaceTabItem[]>(() => [
         {
             id: "pull_requests",
@@ -674,12 +573,11 @@ export async function useSourceControlData() {
         packagesLoading: packagesTask.loading,
         snapshotPending,
         packagesPending,
+        lastUpdated,
         snapshotNowMs,
         repoSummaries,
         repoFilterOptions,
         isMultiRepoScope,
-        scopedOpenPullRequests,
-        scopedOpenIssues,
         scopedDependencyPrs,
         scopedCiRuns,
         filteredSecurityAlerts,
@@ -690,11 +588,6 @@ export async function useSourceControlData() {
         outdatedCountByRepo,
         securityCounts,
         securityDot,
-        securityDetail,
-        prKpiMeta,
-        prKpiDetail,
-        issueKpiDetail,
-        packageKpiDetail,
         workspaceTabs,
         visibleThreads,
         toggleRepoSelection,

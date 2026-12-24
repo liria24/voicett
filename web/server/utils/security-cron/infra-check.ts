@@ -6,7 +6,7 @@ import type { EnvRecord } from "../env";
 import { fetchRailwayCostSnapshot } from "../railway-client";
 import {
     readRailwayMemoryPressureMiB,
-    readRailwayMonthlyThreshold,
+    readRailwayMonthlyThresholdConfig,
     resolveOpenIncidentsByFingerprint,
 } from "../security-store";
 import type { FetchLike } from "../voicett/transport";
@@ -69,23 +69,29 @@ export async function checkRailwayAnomalies(params: {
             return resolved;
         }
 
-        const configuredThreshold = readRailwayMonthlyThreshold(env);
+        const { threshold: configuredThreshold, explicit: hasExplicitThreshold } =
+            readRailwayMonthlyThresholdConfig(env);
         const includedCredit = railway.billing?.included_credit_usd ?? null;
+        // Respect an explicit operator threshold override; otherwise default to warning at 90% of included credit.
         const effectiveThreshold =
-            includedCredit !== null && includedCredit > 0
+            !hasExplicitThreshold && includedCredit !== null && includedCredit > 0
                 ? Math.min(configuredThreshold, includedCredit * 0.9)
                 : configuredThreshold;
+        const meteredMonthlyUsd = railway.metered_monthly_usd ?? railway.estimated_monthly_usd;
+        const meteredCycleUsd = railway.metered_cycle_usd ?? railway.current_cycle_usd;
 
-        if (railway.estimated_monthly_usd >= effectiveThreshold) {
+        if (meteredMonthlyUsd >= effectiveThreshold) {
             await trigger(
                 {
                     fingerprint: "railway:cost_threshold",
                     category: "infra_anomaly",
                     severity: "medium",
-                    title: `Railway estimated spend $${railway.estimated_monthly_usd.toFixed(2)}/mo exceeds threshold`,
-                    description: `Projected monthly Railway spend ($${railway.estimated_monthly_usd.toFixed(2)}) exceeded $${effectiveThreshold.toFixed(2)} threshold (current cycle: $${railway.current_cycle_usd.toFixed(2)}).`,
+                    title: `Railway metered spend $${meteredMonthlyUsd.toFixed(2)}/mo exceeds threshold`,
+                    description: `Projected monthly Railway metered spend ($${meteredMonthlyUsd.toFixed(2)}; billed estimate: $${railway.estimated_monthly_usd.toFixed(2)}) exceeded $${effectiveThreshold.toFixed(2)} threshold (current cycle usage: $${meteredCycleUsd.toFixed(2)}).`,
                     evidence: {
+                        metered_monthly_usd: meteredMonthlyUsd,
                         estimated_monthly_usd: railway.estimated_monthly_usd,
+                        metered_cycle_usd: meteredCycleUsd,
                         current_cycle_usd: railway.current_cycle_usd,
                         threshold_usd: Number(effectiveThreshold.toFixed(2)),
                     },
@@ -96,7 +102,7 @@ export async function checkRailwayAnomalies(params: {
             resolved += await resolveOpenIncidentsByFingerprint(
                 env,
                 "railway:cost_threshold",
-                "Railway estimated spend returned below threshold.",
+                "Railway metered spend returned below threshold.",
                 { nowSec, fetchImpl },
             );
         }

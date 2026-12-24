@@ -172,7 +172,10 @@ describe("Railway GraphQL cost client", () => {
         expect(snap1.configured).toBe(true);
         expect(snap1.available).toBe(true);
         expect(snap1.cached).toBe(false);
-        expect(snap1.estimated_monthly_usd).toBe(3.15);
+        expect(snap1.base_plan_usd).toBe(5);
+        expect(snap1.metered_monthly_usd).toBe(3.15);
+        expect(snap1.overage_monthly_usd).toBe(0);
+        expect(snap1.estimated_monthly_usd).toBe(5);
         expect(snap1.billing?.plan).toBe("HOBBY");
         expect(snap1.billing?.included_credit_usd).toBe(5);
         expect(snap1.billing?.cycle_days).toBe(30);
@@ -202,7 +205,8 @@ describe("Railway GraphQL cost client", () => {
             fetchImpl,
         });
         expect(snap7d.range).toBe("7d");
-        expect(snap7d.estimated_monthly_usd).toBe(3.15);
+        expect(snap7d.estimated_monthly_usd).toBe(5);
+        expect(snap7d.metered_monthly_usd).toBe(3.15);
         expect(getRequests()).toBe(4);
         expect(getMetaRequests()).toBe(1);
         expect(sampleRatesSeen).toEqual([900, 3600]);
@@ -292,10 +296,23 @@ describe("Railway GraphQL cost client", () => {
         });
 
         expect(parsed.observedHours).toBe(8);
-        expect(parsed.estimatedMonthlyUsd).toBeCloseTo(0.2067, 3);
-        // End-of-cycle forecast should be strictly between current MTD and full 31d run-rate
-        expect(parsed.cycleForecastUsd).toBeGreaterThan(parsed.currentCycleUsd);
-        expect(parsed.cycleForecastUsd).toBeLessThan(parsed.estimatedMonthlyUsd);
+        expect(parsed.basePlanUsd).toBe(5);
+        expect(parsed.meteredMonthlyUsd).toBeCloseTo(0.2067, 3);
+        expect(parsed.estimatedMonthlyUsd).toBe(5);
+        // End-of-cycle metered forecast should be strictly between current MTD and full 31d metered run-rate
+        expect(parsed.meteredCycleForecastUsd).toBeGreaterThan(parsed.meteredCycleUsd);
+        expect(parsed.meteredCycleForecastUsd).toBeLessThan(parsed.meteredMonthlyUsd);
+
+        // Overage above $5 Hobby included credit adds onto $5 base (billed = max($5, metered))
+        const overage = calculateRailwayRunRateBreakdown({
+            recentUsageRaw: [{ measurement: "MEMORY_USAGE_GB", value: 300 }],
+            cycleUsageRaw: [{ measurement: "MEMORY_USAGE_GB", value: 300 }],
+            nowMs,
+            meta,
+        });
+        expect(overage.meteredMonthlyUsd).toBeCloseTo(6.4583, 3);
+        expect(overage.overageMonthlyUsd).toBeCloseTo(1.4583, 3);
+        expect(overage.estimatedMonthlyUsd).toBeCloseTo(6.4583, 3);
     });
 
     test("skips metrics GraphQL POST when includeMetrics is false (Overview mode)", async () => {
@@ -317,7 +334,8 @@ describe("Railway GraphQL cost client", () => {
             fetchImpl,
         });
         expect(snap.available).toBe(true);
-        expect(snap.estimated_monthly_usd).toBe(3.15);
+        expect(snap.estimated_monthly_usd).toBe(5);
+        expect(snap.metered_monthly_usd).toBe(3.15);
         expect(snap.metrics).toEqual([]);
         // 1 core POST + 1 meta POST (0 metrics POST)
         expect(getRequests()).toBe(2);
@@ -342,8 +360,9 @@ describe("Railway GraphQL cost client", () => {
             nowMs: nowMs + 500,
             fetchImpl,
         });
-        expect(a.estimated_monthly_usd).toBe(3.15);
-        expect(b.estimated_monthly_usd).toBe(3.15);
+        expect(a.estimated_monthly_usd).toBe(5);
+        expect(b.estimated_monthly_usd).toBe(5);
+        expect(a.metered_monthly_usd).toBe(3.15);
         // Sequential reuse hits resolved core + meta caches (1 meta + 1 core + 1 24h + 1 7d = 4 total)
         expect(getMetaRequests()).toBe(1);
         expect(getRequests()).toBe(4);
@@ -449,7 +468,8 @@ describe("Railway GraphQL cost client", () => {
         });
 
         expect(parsed.observedHours).toBe(25 * 24);
-        expect(parsed.currentCycleUsd).toBeCloseTo(4.1667, 3);
+        expect(parsed.meteredCycleUsd).toBeCloseTo(4.1667, 3);
+        expect(parsed.meteredMonthlyUsd).toBeCloseTo(5.0, 2);
         expect(parsed.estimatedMonthlyUsd).toBeCloseTo(5.0, 2);
         expect(parsed.cycleForecastUsd).toBeCloseTo(5.0, 2);
 
@@ -461,6 +481,7 @@ describe("Railway GraphQL cost client", () => {
             meta: null,
         });
         expect(noMeta.observedHours).toBe(30 * 24);
+        expect(noMeta.basePlanUsd).toBe(0);
         expect(noMeta.estimatedMonthlyUsd).toBeCloseTo(noMeta.currentCycleUsd, 3);
     });
 

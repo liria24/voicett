@@ -11,7 +11,6 @@ import type {
 import { formatNumber } from "~~/shared/utils/format";
 
 import type { FeedbackIssueSubmitPayload } from "~/components/admin/feedback/IssueModal.vue";
-import type { SegmentedOption } from "~/components/SegmentedControl.vue";
 import { adminClientCache } from "~/utils/admin-cache";
 
 definePageMeta({
@@ -41,11 +40,16 @@ watch(issueModalOpen, (open) => {
     }
 });
 
-const filterOptions: readonly SegmentedOption<FeedbackFilter>[] = [
-    { value: "open", label: "Open" },
-    { value: "resolved", label: "Resolved" },
-    { value: "all", label: "All" },
-];
+const { timeZone } = useAdminTimeZone();
+const tabElements = new Map<FeedbackFilter, HTMLButtonElement>();
+
+function setTabRef(id: FeedbackFilter, el: unknown): void {
+    if (el instanceof HTMLButtonElement) {
+        tabElements.set(id, el);
+    } else {
+        tabElements.delete(id);
+    }
+}
 
 const reqFetch = useRequestFetch();
 const { handleAuthFailure } = useAdminAuth();
@@ -346,6 +350,39 @@ const emptyMessage = computed(() => {
     }
     return "No feedback submissions yet. Users can send reports with /feedback in Discord.";
 });
+
+const filterTabs = computed<Array<{ id: FeedbackFilter; label: string; count: number | null }>>(
+    () => [
+        { id: "open", label: "Open", count: data.value ? counts.value.open : null },
+        { id: "resolved", label: "Resolved", count: data.value ? counts.value.resolved : null },
+        { id: "all", label: "All", count: data.value ? counts.value.total : null },
+    ],
+);
+
+function onTabKeyDown(event: KeyboardEvent, currentIndex: number): void {
+    const tabs = filterTabs.value;
+    if (tabs.length === 0) {
+        return;
+    }
+    let nextIndex: number;
+    if (event.key === "ArrowRight") {
+        nextIndex = (currentIndex + 1) % tabs.length;
+    } else if (event.key === "ArrowLeft") {
+        nextIndex = (currentIndex - 1 + tabs.length) % tabs.length;
+    } else if (event.key === "Home") {
+        nextIndex = 0;
+    } else if (event.key === "End") {
+        nextIndex = tabs.length - 1;
+    } else {
+        return;
+    }
+    event.preventDefault();
+    const target = tabs[nextIndex];
+    if (target) {
+        void loadFeedback(target.id);
+        tabElements.get(target.id)?.focus();
+    }
+}
 </script>
 
 <template>
@@ -353,17 +390,9 @@ const emptyMessage = computed(() => {
         id="feedback"
         title="Feedback"
         :loading="filterTask.loading.value"
+        :last-updated="data?.timestamp"
         @refresh="loadFeedback(selectedFilter, true)"
     >
-        <template #controls>
-            <SegmentedControl
-                :model-value="selectedFilter"
-                :options="filterOptions"
-                label="Filter feedback status"
-                @update:model-value="loadFeedback($event)"
-            />
-        </template>
-
         <UAlert
             v-if="errorMessage"
             color="error"
@@ -393,33 +422,73 @@ const emptyMessage = computed(() => {
             </template>
         </UAlert>
 
-        <StatGrid :cols="3">
-            <StatCard
-                label="Open"
-                :value="data ? formatNumber(counts.open) : '-'"
-                detail="Awaiting review"
-            />
-            <StatCard
-                label="Resolved"
-                :value="data ? formatNumber(counts.resolved) : '-'"
-                detail="Handled submissions"
-            />
-            <StatCard
-                label="Total"
-                :value="data ? formatNumber(counts.total) : '-'"
-                detail="Received via /feedback"
-            />
-        </StatGrid>
+        <section
+            class="flex min-h-105 flex-col rounded-xl border border-neutral-200 bg-white dark:border-neutral-800 dark:bg-neutral-950"
+        >
+            <div
+                class="flex flex-wrap items-center justify-between gap-3 border-b border-neutral-200 px-5 pt-3 dark:border-neutral-800"
+            >
+                <div
+                    role="tablist"
+                    aria-label="Filter feedback status"
+                    class="-mb-px flex items-center gap-5 overflow-x-auto"
+                >
+                    <button
+                        v-for="(tab, idx) in filterTabs"
+                        :id="`fb-tab-${tab.id}`"
+                        :key="tab.id"
+                        :ref="(el) => setTabRef(tab.id, el)"
+                        type="button"
+                        role="tab"
+                        :aria-selected="selectedFilter === tab.id"
+                        :aria-controls="`fb-panel-${tab.id}`"
+                        :tabindex="selectedFilter === tab.id ? 0 : -1"
+                        class="inline-flex shrink-0 cursor-pointer items-baseline gap-1.5 border-b-2 pb-3 pt-1 text-[14px] font-medium transition-colors duration-150 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-neutral-900 dark:focus-visible:ring-white"
+                        :class="
+                            selectedFilter === tab.id
+                                ? 'border-neutral-950 text-neutral-950 dark:border-white dark:text-white'
+                                : 'border-transparent text-neutral-500 hover:text-neutral-900 dark:text-neutral-400 dark:hover:text-neutral-100'
+                        "
+                        @click="loadFeedback(tab.id)"
+                        @keydown="onTabKeyDown($event, idx)"
+                    >
+                        <span>{{ tab.label }}</span>
+                        <span
+                            class="text-[13px] tabular-nums"
+                            :class="
+                                selectedFilter === tab.id
+                                    ? 'text-neutral-600 dark:text-neutral-300'
+                                    : 'text-neutral-500 dark:text-neutral-400'
+                            "
+                        >
+                            {{ tab.count !== null ? formatNumber(tab.count) : "-" }}
+                        </span>
+                    </button>
+                </div>
 
-        <AdminFeedbackList
-            :items="items"
-            :pending="pending"
-            :empty-message="emptyMessage"
-            :issue-creation-enabled="issueCreationEnabled"
-            :updating-ids="updatingIds.busy.value"
-            @create-issue="openCreateIssueModal($event)"
-            @toggle-status="toggleStatus($event)"
-        />
+                <span class="pb-2.5 text-[13px] text-neutral-500 dark:text-neutral-400">
+                    Received via /feedback
+                </span>
+            </div>
+
+            <div
+                :id="`fb-panel-${selectedFilter}`"
+                role="tabpanel"
+                :aria-labelledby="`fb-tab-${selectedFilter}`"
+                class="flex-1 p-5"
+            >
+                <AdminFeedbackList
+                    :items="items"
+                    :pending="pending"
+                    :empty-message="emptyMessage"
+                    :issue-creation-enabled="issueCreationEnabled"
+                    :updating-ids="updatingIds.busy.value"
+                    :time-zone="timeZone"
+                    @create-issue="openCreateIssueModal($event)"
+                    @toggle-status="toggleStatus($event)"
+                />
+            </div>
+        </section>
 
         <AdminFeedbackIssueModal
             v-model:open="issueModalOpen"

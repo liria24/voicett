@@ -6,10 +6,12 @@ import type {
     AdminTimeSeriesResponse,
     TimeRange,
 } from "~~/shared/types/voicett";
-import { formatNumber, formatPercent, formatShortTime } from "~~/shared/utils/format";
+import { buildContiguousTelemetryGrid } from "~~/shared/utils/timeseries-grid";
 
+import type { UsageCacheSummary } from "~/components/admin/usage/BreakdownsSection.vue";
 import type { ChartSeries } from "~/components/LineChart.vue";
 import type { SegmentedOption } from "~/components/SegmentedControl.vue";
+import type { StackedBarSeries } from "~/components/StackedBarChart.vue";
 import { adminClientCache } from "~/utils/admin-cache";
 
 definePageMeta({
@@ -33,6 +35,7 @@ interface UsageInitialPayload {
 
 const selectedRange = ref<TimeRange>("7d");
 const errorMessage = ref<string | null>(null);
+const { timeZone, timeZoneLabel } = useAdminTimeZone();
 
 const rangeOptions: readonly SegmentedOption<TimeRange>[] = [
     { value: "24h", label: "24h" },
@@ -301,40 +304,31 @@ onMounted(() => {
 });
 
 const ov = computed(() => envelope.value?.overview ?? null);
-const buckets = computed(() => series.value?.buckets ?? []);
 
-const cacheHit7dDetail = computed(() => {
-    if (!ov.value) {
-        return undefined;
-    }
-    const last7 = ov.value.telemetry.last_7d;
-    const base = `${formatNumber(last7.requests)} reqs`;
-    return last7.errors > 0 ? `${base} · ${last7.errors} err` : base;
-});
-
-const chartLabels = computed(() =>
-    buckets.value.map((b) => formatShortTime(b.window_start, selectedRange.value)),
+const telemetryGrid = computed(() =>
+    buildContiguousTelemetryGrid(series.value, selectedRange.value, timeZone.value),
 );
 
-const providerVolumeSeries = computed<ChartSeries[]>(() => [
+const chartSubtitle = computed(() => `${selectedRange.value} · ${timeZoneLabel.value}`);
+
+const providerVolumeSeries = computed<StackedBarSeries[]>(() => [
     {
         id: "voicevox",
         label: "VOICEVOX",
         color: "var(--chart-1)",
-        values: buckets.value.map((b) => b.voicevox_requests),
+        values: telemetryGrid.value.slots.map((s) => s.voicevoxRequests),
     },
     {
         id: "chibi",
         label: "Chibi-TTS",
         color: "var(--chart-2)",
-        values: buckets.value.map((b) => b.chibi_requests),
+        values: telemetryGrid.value.slots.map((s) => s.chibiRequests),
     },
     {
         id: "openjtalk",
         label: "Open JTalk",
         color: "var(--chart-3)",
-        values: buckets.value.map((b) => b.openjtalk_requests),
-        dashed: true,
+        values: telemetryGrid.value.slots.map((s) => s.openjtalkRequests),
     },
 ]);
 
@@ -343,17 +337,55 @@ const latencySeries = computed<ChartSeries[]>(() => [
         id: "p95",
         label: "P95",
         color: "var(--chart-1)",
-        values: buckets.value.map((b) => b.p95_ms),
+        values: telemetryGrid.value.slots.map((s) => s.p95Ms),
     },
     {
         id: "p50",
         label: "P50",
         color: "var(--chart-2)",
-        values: buckets.value.map((b) => b.p50_ms),
+        values: telemetryGrid.value.slots.map((s) => s.p50Ms),
         dashed: true,
     },
 ]);
 
+const rangeCacheSummary = computed<UsageCacheSummary | null>(() => {
+    const rawBuckets = series.value?.buckets;
+    if (rawBuckets) {
+        let requests = 0;
+        let cacheHits = 0;
+        let errors = 0;
+        for (const b of rawBuckets) {
+            requests += b.requests;
+            cacheHits += b.cache_hits;
+            errors += b.errors;
+        }
+        const synthesized = Math.max(0, requests - cacheHits - errors);
+        return {
+            requests,
+            cacheHits,
+            synthesized,
+            errors,
+            hitRate: requests > 0 ? cacheHits / requests : 0,
+        };
+    }
+    if (ov.value && (selectedRange.value === "24h" || selectedRange.value === "7d")) {
+        const win =
+            selectedRange.value === "24h"
+                ? ov.value.telemetry.last_24h
+                : ov.value.telemetry.last_7d;
+        const synthesized = Math.max(0, win.requests - win.cache_hits - win.errors);
+        return {
+            requests: win.requests,
+            cacheHits: win.cache_hits,
+            synthesized,
+            errors: win.errors,
+            hitRate: win.cache_hit_rate,
+        };
+    }
+    return null;
+});
+
+const lastUpdated = computed(() => series.value?.timestamp ?? envelope.value?.checked_at);
 const overviewPending = computed(() => baseTask.loading.value && envelope.value === null);
 const activityPending = computed(() => baseTask.loading.value && activity.value === null);
 const seriesPending = computed(() => rangeTask.loading.value && series.value === null);
@@ -365,6 +397,7 @@ const guildsPending = computed(() => rangeTask.loading.value && guilds.value ===
         id="usage"
         title="Usage"
         :loading="baseTask.loading.value || rangeTask.loading.value"
+        :last-updated="lastUpdated"
         @refresh="loadAll(true)"
     >
         <template #controls>
@@ -384,61 +417,43 @@ const guildsPending = computed(() => rangeTask.loading.value && guilds.value ===
             class="mb-6"
         />
 
-        <StatGrid :cols="4">
-            <StatCard
-                label="Guilds"
-                :value="ov ? formatNumber(ov.total_guilds) : '-'"
-                :detail="
-                    ov
-                        ? `${formatNumber(ov.store.configured_guilds)} configured · ${formatNumber(ov.active_guilds_7d)} active (7d)`
-                        : undefined
-                "
-            />
-            <StatCard
-                label="Voice prefs"
-                :value="ov ? formatNumber(ov.store.total_user_prefs) : '-'"
-                :detail="
-                    ov
-                        ? `${formatNumber(ov.store.manual_user_prefs)} manual · ${formatNumber(ov.store.auto_user_prefs)} auto`
-                        : undefined
-                "
-            />
-            <StatCard
-                label="Dictionary"
-                :value="ov ? formatNumber(ov.store.total_dict_entries) : '-'"
-                :detail="ov ? `${formatNumber(ov.store.dict_guilds)} guilds` : undefined"
-            />
-            <StatCard
-                label="Cache hit (7d)"
-                :value="ov ? formatPercent(ov.telemetry.last_7d.cache_hit_rate) : '-'"
-                :detail="cacheHit7dDetail"
-            />
-        </StatGrid>
-
-        <div class="mt-6">
-            <ActivityHeatmap :activity="activity" :loading="activityPending" />
-        </div>
+        <ActivityHeatmap :activity="activity" :loading="activityPending" />
 
         <div class="mt-6 grid grid-cols-1 gap-6 lg:grid-cols-2">
-            <LineChart
+            <StackedBarChart
                 title="Requests by engine"
-                subtitle="UTC"
-                :labels="chartLabels"
+                :subtitle="chartSubtitle"
+                :labels="telemetryGrid.labels"
+                :tooltip-labels="telemetryGrid.tooltipLabels"
                 :series="providerVolumeSeries"
+                empty-value-label="No requests"
                 :loading="seriesPending"
             />
             <LineChart
                 title="Synthesis latency"
-                subtitle="UTC"
-                :labels="chartLabels"
+                :subtitle="chartSubtitle"
+                :labels="telemetryGrid.labels"
+                :tooltip-labels="telemetryGrid.tooltipLabels"
                 :series="latencySeries"
                 unit="ms"
+                empty-value-label="No syntheses"
                 :loading="seriesPending"
             />
         </div>
 
-        <AdminUsageBreakdownsSection :overview="ov" :pending="overviewPending" />
+        <AdminUsageBreakdownsSection
+            :overview="ov"
+            :range="selectedRange"
+            :cache-summary="rangeCacheSummary"
+            :pending="overviewPending"
+            :cache-pending="seriesPending && rangeCacheSummary === null"
+        />
 
-        <AdminUsageGuildsTable :guilds="guilds?.guilds ?? []" :pending="guildsPending" />
+        <AdminUsageGuildsTable
+            :guilds="guilds?.guilds ?? []"
+            :range="selectedRange"
+            :total-dict-entries="ov?.store.total_dict_entries"
+            :pending="guildsPending"
+        />
     </AdminPanel>
 </template>

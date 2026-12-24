@@ -77,10 +77,10 @@ const emit = defineEmits<{
                             thread.state === 'merged'
                                 ? 'text-violet-500'
                                 : thread.is_draft
-                                  ? 'text-neutral-400'
+                                  ? 'text-neutral-500 dark:text-neutral-400'
                                   : thread.state === 'open'
                                     ? 'text-emerald-500'
-                                    : 'text-neutral-400'
+                                    : 'text-neutral-500 dark:text-neutral-400'
                         "
                     />
                     <a
@@ -126,7 +126,7 @@ const emit = defineEmits<{
                     </template>
                     <template v-if="thread.head_branch && thread.base_branch">
                         <span aria-hidden="true">·</span>
-                        <span class="max-w-60 truncate font-mono text-[12px]">
+                        <span class="max-w-60 truncate font-mono text-[13px]">
                             {{ thread.head_branch }} → {{ thread.base_branch }}
                         </span>
                     </template>
@@ -164,7 +164,7 @@ const emit = defineEmits<{
                 <span>{{ checkStateLabel(thread.checks.state) }}</span>
                 <span
                     v-if="typeof thread.checks.total === 'number' && thread.checks.total > 0"
-                    class="tabular-nums text-neutral-400 dark:text-neutral-500"
+                    class="tabular-nums text-neutral-500 dark:text-neutral-400"
                 >
                     ({{ thread.checks.total }})
                 </span>

@@ -137,6 +137,8 @@ describe("Cloudflare Web cost & metrics client", () => {
         expect(snap1.cached).toBe(false);
         expect(snap1.plan).toBe("paid");
         expect(snap1.estimated_monthly_usd).toBe(5);
+        expect(snap1.overage_monthly_usd).toBe(0);
+        expect(snap1.overage_cycle_usd).toBe(0);
         expect(snap1.worker_summary?.requests).toBe(120_000);
         expect(snap1.worker_summary?.cpu_p50_ms).toBe(4.5);
         expect(snap1.worker_summary?.cpu_p99_ms).toBe(18.2);
@@ -199,6 +201,8 @@ describe("Cloudflare Web cost & metrics client", () => {
             cycleMs: 30 * 24 * 3600 * 1000,
         });
         expect(paidOverage.estimatedMonthlyUsd).toBe(8); // $5 base + $3 request overage
+        expect(paidOverage.overageMonthlyUsd).toBe(3);
+        expect(paidOverage.overageCycleUsd).toBe(0);
     });
 
     test("selects appropriate Cloudflare GraphQL time dimensions across 1h, 6h, 24h, 3d, 7d, and 30d", async () => {
@@ -509,6 +513,31 @@ describe("Cloudflare Web cost & metrics client", () => {
         expect(deployCalls).toBe(1);
         expect(queries[1]).toContain("WebWorkersSeries");
         expect(queries[1]).not.toContain("workersTotals");
+
+        // Overview mode (`includeMetrics: false`) skips workersSeries entirely when cold.
+        resetCloudflareCacheForTest();
+        const queriesCoreOnly: string[] = [];
+        const coreOnlySnap = await fetchCloudflareCostSnapshot(env, {
+            range: "24h",
+            includeMetrics: false,
+            nowMs,
+            fetchImpl: async (input, init) => {
+                const url =
+                    typeof input === "string"
+                        ? input
+                        : input instanceof URL
+                          ? input.href
+                          : input.url;
+                if (url.includes("/graphql")) {
+                    queriesCoreOnly.push(String(init?.body));
+                }
+                return mockFetch(input, init);
+            },
+        });
+        expect(coreOnlySnap.available).toBe(true);
+        expect(coreOnlySnap.metrics).toEqual([]);
+        expect(queriesCoreOnly[0]).toContain("WebCostCore");
+        expect(queriesCoreOnly[0]).not.toContain("workersSeries");
     });
 
     test("sanitizes errors, cancels unread non-2xx bodies, and uses short degraded TTL on partial failures", async () => {

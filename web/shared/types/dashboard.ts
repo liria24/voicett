@@ -30,7 +30,7 @@ export interface ChartSeries {
     id: string;
     label: string;
     color: string;
-    values: number[];
+    values: Array<number | null>;
     fill?: boolean;
     dashed?: boolean;
     yAxis?: "left" | "right";

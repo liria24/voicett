@@ -189,6 +189,8 @@ export function calculateCloudflareCostBreakdown(params: {
     cycleMs: number;
 }): {
     basePlanUsd: number;
+    overageCycleUsd: number;
+    overageMonthlyUsd: number;
     currentCycleUsd: number;
     estimatedMonthlyUsd: number;
     breakdown: CloudflareCostBreakdownItem[];
@@ -301,15 +303,19 @@ export function calculateCloudflareCostBreakdown(params: {
         },
     );
 
-    const currentCycleUsd = roundUsd(
-        basePlanUsd + reqOverageCur + cpuOverageCur + d1ReadCur + d1WriteCur + d1StorageEst,
+    const overageCycleUsd = roundUsd(
+        reqOverageCur + cpuOverageCur + d1ReadCur + d1WriteCur + d1StorageEst,
     );
-    const estimatedMonthlyUsd = roundUsd(
-        basePlanUsd + reqOverageEst + cpuOverageEst + d1ReadEst + d1WriteEst + d1StorageEst,
+    const overageMonthlyUsd = roundUsd(
+        reqOverageEst + cpuOverageEst + d1ReadEst + d1WriteEst + d1StorageEst,
     );
+    const currentCycleUsd = roundUsd(basePlanUsd + overageCycleUsd);
+    const estimatedMonthlyUsd = roundUsd(basePlanUsd + overageMonthlyUsd);
 
     return {
         basePlanUsd,
+        overageCycleUsd,
+        overageMonthlyUsd,
         currentCycleUsd,
         estimatedMonthlyUsd,
         breakdown,

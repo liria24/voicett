@@ -157,6 +157,7 @@ const uptimeSlot = createKeyedCacheSlot<UptimeWindow, AdminUptimeResponse>();
 const dailyActivitySlot = createCacheSlot<AdminDailyActivityResponse>();
 const railwaySummarySlot = createCacheSlot<RailwayCostSnapshot>();
 const railwaySlot = createKeyedCacheSlot<CostRange, RailwayCostSnapshot>();
+const cloudflareSummarySlot = createCacheSlot<CloudflareCostSnapshot>();
 const cloudflareSlot = createKeyedCacheSlot<CostRange, CloudflareCostSnapshot>();
 const feedbackSlot = createKeyedCacheSlot<FeedbackFilter, AdminFeedbackListResponse>();
 const sourceControlSlot = createKeyedCacheSlot<SourceControlThreadState, SourceControlSnapshot>();
@@ -252,12 +253,34 @@ export const adminClientCache = {
         }
     },
 
+    getCloudflareSummary: (): CloudflareCostSnapshot | null =>
+        cloudflareSummarySlot.get() ??
+        cloudflareSlot.get("24h") ??
+        cloudflareSlot.get("7d") ??
+        readTimed(cloudflareSlot.values()[0]),
+    isCloudflareSummaryFresh: (maxAgeMs: number): boolean =>
+        cloudflareSummarySlot.isFresh(maxAgeMs) ||
+        cloudflareSlot.values().some((entry) => isFresh(entry, maxAgeMs)),
+    setCloudflareSummary(value: CloudflareCostSnapshot): void {
+        cloudflareSummarySlot.set(value);
+    },
+
     getCloudflare: cloudflareSlot.get,
     isCloudflareFresh: cloudflareSlot.isFresh,
     setCloudflare(range: CostRange, value: CloudflareCostSnapshot): void {
-        cloudflareSlot.set(range, value);
+        const wrapped = cloudflareSlot.set(range, value);
+        if (wrapped) {
+            cloudflareSummarySlot.setEntry(wrapped);
+        }
     },
-    clearCloudflare: cloudflareSlot.clear,
+    clearCloudflare(range?: CostRange): void {
+        if (range) {
+            cloudflareSlot.clear(range);
+        } else {
+            cloudflareSlot.clear();
+            cloudflareSummarySlot.clear();
+        }
+    },
 
     getFeedback: feedbackSlot.get,
     isFeedbackFresh: feedbackSlot.isFresh,

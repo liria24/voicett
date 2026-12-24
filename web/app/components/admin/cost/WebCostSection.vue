@@ -9,9 +9,13 @@ import {
 } from "~~/shared/utils/format";
 
 import type { ChartSeries, ChartVerticalMarker } from "~/components/LineChart.vue";
+import type { CostBillingMode } from "~/composables/useCostBillingMode";
 
-defineProps<{
+const props = defineProps<{
     web: CloudflareCostSnapshot | null;
+    billingMode: CostBillingMode;
+    timeZone: string;
+    timeZoneLabel: string;
     sectionMeta: string;
     pending: boolean;
     chartPending: boolean;
@@ -19,6 +23,14 @@ defineProps<{
     chartSeries: ChartSeries[];
     deployMarkers: ChartVerticalMarker[];
 }>();
+
+const visibleBreakdown = computed(() => {
+    const rows = props.web?.breakdown ?? [];
+    if (props.billingMode === "usage") {
+        return rows.filter((row) => row.key !== "base_plan");
+    }
+    return rows;
+});
 
 function formatTriggerLabel(raw: string | undefined): string {
     if (!raw) {
@@ -46,11 +58,7 @@ function formatTriggerLabel(raw: string | undefined): string {
                 Web
             </h2>
             <span class="text-[13px] tabular-nums text-neutral-500 dark:text-neutral-400">
-                {{
-                    web?.configured && web.available
-                        ? `${formatUsd(web.estimated_monthly_usd)}/mo · ${sectionMeta}`
-                        : sectionMeta
-                }}
+                {{ sectionMeta }}
             </span>
         </div>
 
@@ -123,7 +131,7 @@ function formatTriggerLabel(raw: string | undefined): string {
                     </h3>
 
                     <AdminEmptyState
-                        v-if="web.breakdown.length === 0"
+                        v-if="visibleBreakdown.length === 0"
                         description="No usage data for this billing month."
                         padding-class="py-8"
                     />
@@ -153,7 +161,7 @@ function formatTriggerLabel(raw: string | undefined): string {
                                 </tr>
                             </thead>
                             <tbody class="divide-y divide-neutral-100 dark:divide-neutral-900">
-                                <tr v-for="row in web.breakdown" :key="row.key">
+                                <tr v-for="row in visibleBreakdown" :key="row.key">
                                     <td
                                         class="py-3 pr-4 font-medium text-neutral-950 dark:text-white"
                                     >
@@ -239,7 +247,7 @@ function formatTriggerLabel(raw: string | undefined): string {
                             <div class="flex items-center justify-between gap-2">
                                 <dt class="text-neutral-500 dark:text-neutral-400">Deployed</dt>
                                 <dd class="tabular-nums text-neutral-950 dark:text-white">
-                                    {{ formatDateTime(web.latest_deployment.created_at) }}
+                                    {{ formatDateTime(web.latest_deployment.created_at, timeZone) }}
                                 </dd>
                             </div>
                             <div class="flex items-center justify-between gap-2">
@@ -265,7 +273,7 @@ function formatTriggerLabel(raw: string | undefined): string {
             <div class="mt-6">
                 <LineChart
                     title="Requests & CPU"
-                    subtitle="UTC"
+                    :subtitle="timeZoneLabel"
                     :labels="chartLabels"
                     :series="chartSeries"
                     unit="reqs"

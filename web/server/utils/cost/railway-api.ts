@@ -33,7 +33,7 @@ import {
 import type { CachedProjectMeta } from "./railway-calc";
 
 const RAILWAY_GRAPHQL_ENDPOINT = "https://backboard.railway.com/graphql/v2";
-const RAILWAY_CACHE_PREFIX = "/__internal-cache/railway-v5";
+const RAILWAY_CACHE_PREFIX = "/__internal-cache/railway-v6";
 const RAILWAY_TIMEOUT_MS = 8000;
 const RAILWAY_CACHE_TTL_MS = 120_000;
 export const RAILWAY_DEGRADED_CACHE_TTL_MS = 20_000;
@@ -46,6 +46,11 @@ interface CachedCoreSnapshot {
     fetched_at: string;
     available: boolean;
     error?: string;
+    base_plan_usd: number;
+    metered_monthly_usd: number;
+    metered_cycle_usd: number;
+    overage_monthly_usd: number;
+    overage_cycle_usd: number;
     estimated_monthly_usd: number;
     current_cycle_usd: number;
     billing: RailwayBillingMeta;
@@ -333,6 +338,11 @@ export async function fetchRailwayCostSnapshot(
             cached: false,
             error: "RAILWAY_API_TOKEN and RAILWAY_PROJECT_ID are not configured.",
             range,
+            base_plan_usd: 0,
+            metered_monthly_usd: 0,
+            metered_cycle_usd: 0,
+            overage_monthly_usd: 0,
+            overage_cycle_usd: 0,
             estimated_monthly_usd: 0,
             current_cycle_usd: 0,
             breakdown: [],
@@ -383,6 +393,11 @@ export async function fetchRailwayCostSnapshot(
                 cached: true,
                 error: cachedCore.error ?? (includeMetrics ? cachedMetrics?.error : undefined),
                 range,
+                base_plan_usd: cachedCore.base_plan_usd,
+                metered_monthly_usd: cachedCore.metered_monthly_usd,
+                metered_cycle_usd: cachedCore.metered_cycle_usd,
+                overage_monthly_usd: cachedCore.overage_monthly_usd,
+                overage_cycle_usd: cachedCore.overage_cycle_usd,
                 estimated_monthly_usd: cachedCore.estimated_monthly_usd,
                 current_cycle_usd: cachedCore.current_cycle_usd,
                 billing: cachedCore.billing,
@@ -487,6 +502,7 @@ export async function fetchRailwayCostSnapshot(
         );
         const billing: RailwayBillingMeta = {
             plan: meta?.plan ?? null,
+            base_plan_usd: parsedCost.basePlanUsd,
             included_credit_usd: meta?.included_credit_usd ?? null,
             cycle_start: meta?.cycle_start ?? null,
             cycle_end: meta?.cycle_end ?? null,
@@ -494,11 +510,17 @@ export async function fetchRailwayCostSnapshot(
             project_created_at: meta?.project_created_at ?? null,
             observed_hours: parsedCost.observedHours,
             cycle_forecast_usd: parsedCost.cycleForecastUsd,
+            metered_cycle_forecast_usd: parsedCost.meteredCycleForecastUsd,
         };
         const result: CachedCoreSnapshot = {
             fetched_at: fetchedAt,
             available: coreAvailable,
             error: coreErrors.length > 0 ? coreErrors[0] : undefined,
+            base_plan_usd: parsedCost.basePlanUsd,
+            metered_monthly_usd: parsedCost.meteredMonthlyUsd,
+            metered_cycle_usd: parsedCost.meteredCycleUsd,
+            overage_monthly_usd: parsedCost.overageMonthlyUsd,
+            overage_cycle_usd: parsedCost.overageCycleUsd,
             estimated_monthly_usd: parsedCost.estimatedMonthlyUsd,
             current_cycle_usd: parsedCost.currentCycleUsd,
             billing,
@@ -608,6 +630,11 @@ export async function fetchRailwayCostSnapshot(
         cached: false,
         error: core.error ?? metricsSnap.error,
         range,
+        base_plan_usd: core.base_plan_usd,
+        metered_monthly_usd: core.metered_monthly_usd,
+        metered_cycle_usd: core.metered_cycle_usd,
+        overage_monthly_usd: core.overage_monthly_usd,
+        overage_cycle_usd: core.overage_cycle_usd,
         estimated_monthly_usd: core.estimated_monthly_usd,
         current_cycle_usd: core.current_cycle_usd,
         billing: core.billing,

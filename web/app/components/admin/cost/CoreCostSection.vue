@@ -5,13 +5,18 @@ import {
     formatDeploymentStatus,
     formatNumber,
     formatPercent,
+    formatRailwayPlan,
     formatUsd,
 } from "~~/shared/utils/format";
 
 import type { ChartSeries, ChartVerticalMarker } from "~/components/LineChart.vue";
+import type { CostBillingMode } from "~/composables/useCostBillingMode";
 
-defineProps<{
+const props = defineProps<{
     core: RailwayCostSnapshot | null;
+    billingMode: CostBillingMode;
+    timeZone: string;
+    timeZoneLabel: string;
     sectionMeta: string;
     deploymentHealthy: boolean;
     pending: boolean;
@@ -27,6 +32,31 @@ function formatUsageValue(value: number): string {
     }
     return formatNumber(value);
 }
+
+const planLabel = computed(() => formatRailwayPlan(props.core?.billing?.plan));
+const includedCreditUsd = computed(() => {
+    const raw = props.core?.billing?.included_credit_usd;
+    return typeof raw === "number" && raw > 0 ? raw : 0;
+});
+const hasBasePlan = computed(() => (props.core?.base_plan_usd ?? 0) > 0);
+const showBilledColumns = computed(() => props.billingMode === "billed" && hasBasePlan.value);
+
+const creditUsageRatio = computed(() => {
+    if (!props.core?.available || includedCreditUsd.value <= 0) {
+        return 0;
+    }
+    return props.core.metered_monthly_usd / includedCreditUsd.value;
+});
+
+const creditProgressColor = computed<"neutral" | "warning" | "error">(() => {
+    if (creditUsageRatio.value >= 1) {
+        return "error";
+    }
+    if (creditUsageRatio.value >= 0.85) {
+        return "warning";
+    }
+    return "neutral";
+});
 </script>
 
 <template>
@@ -38,20 +68,16 @@ function formatUsageValue(value: number): string {
                 Core
             </h2>
             <span class="text-[13px] tabular-nums text-neutral-500 dark:text-neutral-400">
-                {{
-                    core?.available
-                        ? `${formatUsd(core.estimated_monthly_usd)}/mo${sectionMeta ? ` · ${sectionMeta}` : ""}`
-                        : sectionMeta || "\u00A0"
-                }}
+                {{ sectionMeta || "\u00A0" }}
             </span>
         </div>
 
         <div class="grid grid-cols-1 gap-6 lg:grid-cols-3">
             <section
-                class="rounded-xl border border-neutral-200 bg-white p-5 lg:col-span-2 dark:border-neutral-800 dark:bg-neutral-950"
+                class="flex flex-col rounded-xl border border-neutral-200 bg-white p-5 lg:col-span-2 dark:border-neutral-800 dark:bg-neutral-950"
             >
                 <h3 class="mb-4 text-[14px] font-semibold text-neutral-950 dark:text-white">
-                    Resource breakdown
+                    Usage &amp; billing
                 </h3>
 
                 <USkeleton v-if="pending" class="h-40 w-full rounded-lg" aria-hidden="true" />
@@ -62,40 +88,157 @@ function formatUsageValue(value: number): string {
                     padding-class="py-8"
                 />
 
-                <div v-else class="overflow-x-auto">
-                    <table class="w-full text-left text-[14px]">
-                        <thead>
-                            <tr
-                                class="border-b border-neutral-200 text-[13px] text-neutral-500 dark:border-neutral-800 dark:text-neutral-400"
-                            >
-                                <th class="whitespace-nowrap pb-2.5 pr-4 font-medium">Resource</th>
-                                <th class="whitespace-nowrap pb-2.5 pr-4 text-right font-medium">
-                                    Usage (cycle)
-                                </th>
-                                <th class="whitespace-nowrap pb-2.5 text-right font-medium">
-                                    Est. monthly
-                                </th>
-                            </tr>
-                        </thead>
-                        <tbody class="divide-y divide-neutral-100 dark:divide-neutral-900">
-                            <tr v-for="row in core.breakdown" :key="row.measurement">
-                                <td class="py-3 pr-4 font-medium text-neutral-950 dark:text-white">
-                                    {{ row.label }}
-                                </td>
-                                <td
-                                    class="whitespace-nowrap py-3 pr-4 text-right text-[13px] tabular-nums text-neutral-600 dark:text-neutral-300"
+                <template v-else>
+                    <div class="overflow-x-auto">
+                        <table class="w-full text-left text-[14px]">
+                            <thead>
+                                <tr
+                                    class="border-b border-neutral-200 text-[13px] text-neutral-500 dark:border-neutral-800 dark:text-neutral-400"
                                 >
-                                    {{ formatUsageValue(row.current_value) }} {{ row.unit }}
-                                </td>
-                                <td
-                                    class="whitespace-nowrap py-3 text-right font-medium tabular-nums text-neutral-950 dark:text-white"
-                                >
-                                    {{ formatUsd(row.estimated_usd) }}
-                                </td>
-                            </tr>
-                        </tbody>
-                    </table>
-                </div>
+                                    <th class="whitespace-nowrap pb-2.5 pr-4 font-medium">
+                                        Resource
+                                    </th>
+                                    <th
+                                        class="whitespace-nowrap pb-2.5 pr-4 text-right font-medium"
+                                    >
+                                        Usage (cycle)
+                                    </th>
+                                    <th
+                                        v-if="showBilledColumns"
+                                        class="hidden whitespace-nowrap pb-2.5 pr-4 text-right font-medium sm:table-cell"
+                                    >
+                                        Metered / mo
+                                    </th>
+                                    <th class="whitespace-nowrap pb-2.5 text-right font-medium">
+                                        Est. monthly
+                                    </th>
+                                </tr>
+                            </thead>
+                            <tbody class="divide-y divide-neutral-100 dark:divide-neutral-900">
+                                <tr v-if="showBilledColumns">
+                                    <td
+                                        class="py-3 pr-4 font-medium text-neutral-950 dark:text-white"
+                                    >
+                                        Base plan{{ planLabel ? ` (${planLabel})` : "" }}
+                                    </td>
+                                    <td
+                                        class="whitespace-nowrap py-3 pr-4 text-right text-[13px] text-neutral-600 dark:text-neutral-300"
+                                    >
+                                        Active
+                                    </td>
+                                    <td
+                                        class="hidden whitespace-nowrap py-3 pr-4 text-right text-[13px] tabular-nums text-neutral-500 sm:table-cell dark:text-neutral-400"
+                                    >
+                                        {{
+                                            includedCreditUsd > 0
+                                                ? `${formatUsd(includedCreditUsd)} credit`
+                                                : "Subscription"
+                                        }}
+                                    </td>
+                                    <td
+                                        class="whitespace-nowrap py-3 text-right font-medium tabular-nums text-neutral-950 dark:text-white"
+                                    >
+                                        {{ formatUsd(core.base_plan_usd) }}
+                                    </td>
+                                </tr>
+
+                                <tr v-for="row in core.breakdown" :key="row.measurement">
+                                    <td
+                                        class="py-3 pr-4 font-medium text-neutral-950 dark:text-white"
+                                    >
+                                        <span>{{ row.label }}</span>
+                                        <p
+                                            v-if="showBilledColumns"
+                                            class="mt-0.5 text-[13px] font-normal tabular-nums text-neutral-500 sm:hidden dark:text-neutral-400"
+                                        >
+                                            {{ formatUsd(row.estimated_usd) }} metered
+                                        </p>
+                                    </td>
+                                    <td
+                                        class="whitespace-nowrap py-3 pr-4 text-right text-[13px] tabular-nums text-neutral-600 dark:text-neutral-300"
+                                    >
+                                        {{ formatUsageValue(row.current_value) }} {{ row.unit }}
+                                    </td>
+                                    <td
+                                        v-if="showBilledColumns"
+                                        class="hidden whitespace-nowrap py-3 pr-4 text-right text-[13px] tabular-nums text-neutral-500 sm:table-cell dark:text-neutral-400"
+                                    >
+                                        {{ formatUsd(row.estimated_usd) }}
+                                    </td>
+                                    <td
+                                        class="whitespace-nowrap py-3 text-right tabular-nums"
+                                        :class="
+                                            showBilledColumns
+                                                ? 'text-[13px] text-neutral-500 dark:text-neutral-400'
+                                                : 'font-medium text-neutral-950 dark:text-white'
+                                        "
+                                    >
+                                        {{
+                                            showBilledColumns
+                                                ? includedCreditUsd > 0
+                                                    ? core.overage_monthly_usd > 0
+                                                        ? "Metered"
+                                                        : "In credit"
+                                                    : formatUsd(row.estimated_usd)
+                                                : formatUsd(row.estimated_usd)
+                                        }}
+                                    </td>
+                                </tr>
+
+                                <tr v-if="showBilledColumns && core.overage_monthly_usd > 0">
+                                    <td
+                                        class="py-3 pr-4 font-medium text-rose-700 dark:text-rose-400"
+                                    >
+                                        Credit overage
+                                    </td>
+                                    <td
+                                        class="whitespace-nowrap py-3 pr-4 text-right text-[13px] tabular-nums text-neutral-600 dark:text-neutral-300"
+                                    >
+                                        Above {{ formatUsd(includedCreditUsd) }}
+                                    </td>
+                                    <td
+                                        class="hidden whitespace-nowrap py-3 pr-4 text-right text-[13px] tabular-nums text-neutral-500 sm:table-cell dark:text-neutral-400"
+                                    >
+                                        {{ formatUsd(core.metered_monthly_usd) }} total
+                                    </td>
+                                    <td
+                                        class="whitespace-nowrap py-3 text-right font-medium tabular-nums text-rose-700 dark:text-rose-400"
+                                    >
+                                        +{{ formatUsd(core.overage_monthly_usd) }}
+                                    </td>
+                                </tr>
+                            </tbody>
+                        </table>
+                    </div>
+
+                    <div
+                        v-if="includedCreditUsd > 0"
+                        class="mt-auto border-t border-neutral-100 pt-4 dark:border-neutral-900"
+                    >
+                        <div class="mb-1.5 flex items-baseline justify-between gap-2 text-[13px]">
+                            <span class="text-neutral-600 dark:text-neutral-300">
+                                Included credit usage (est. monthly)
+                            </span>
+                            <span class="tabular-nums">
+                                <span class="font-medium text-neutral-950 dark:text-white">
+                                    {{ formatUsd(core.metered_monthly_usd) }}
+                                </span>
+                                <span class="text-neutral-500 dark:text-neutral-400">
+                                    / {{ formatUsd(includedCreditUsd) }} ({{
+                                        formatPercent(creditUsageRatio, 0)
+                                    }})
+                                </span>
+                            </span>
+                        </div>
+                        <UProgress
+                            :model-value="Math.min(100, Math.round(creditUsageRatio * 1000) / 10)"
+                            :max="100"
+                            :color="creditProgressColor"
+                            size="sm"
+                            :ui="{ base: 'h-1.5 bg-neutral-100 dark:bg-neutral-900' }"
+                        />
+                    </div>
+                </template>
             </section>
 
             <section
@@ -111,7 +254,7 @@ function formatUsageValue(value: number): string {
                             class="text-[13px] font-medium tabular-nums"
                             :class="
                                 core.volume.usage_ratio > 0.85
-                                    ? 'text-amber-600 dark:text-amber-400'
+                                    ? 'text-amber-700 dark:text-amber-400'
                                     : 'text-neutral-500 dark:text-neutral-400'
                             "
                         >
@@ -172,13 +315,16 @@ function formatUsageValue(value: number): string {
                         <div class="flex items-center justify-between gap-2">
                             <dt class="text-neutral-500 dark:text-neutral-400">Deployed</dt>
                             <dd class="tabular-nums text-neutral-950 dark:text-white">
-                                {{ formatDateTime(core.latest_deployment.created_at) }}
+                                {{ formatDateTime(core.latest_deployment.created_at, timeZone) }}
                             </dd>
                         </div>
-                        <div class="flex items-center justify-between gap-2">
+                        <div
+                            v-if="core.latest_deployment.region"
+                            class="flex items-center justify-between gap-2"
+                        >
                             <dt class="text-neutral-500 dark:text-neutral-400">Region</dt>
                             <dd class="truncate text-neutral-950 dark:text-white">
-                                {{ core.latest_deployment.region ?? "asia-southeast1-eqsg3a" }}
+                                {{ core.latest_deployment.region }}
                             </dd>
                         </div>
                     </dl>
@@ -192,7 +338,7 @@ function formatUsageValue(value: number): string {
         <div class="mt-6">
             <LineChart
                 title="CPU & Memory"
-                subtitle="UTC"
+                :subtitle="timeZoneLabel"
                 :labels="chartLabels"
                 :series="chartSeries"
                 unit="vCPU"

@@ -5,6 +5,7 @@ export {
     readAllowedCountries,
     readRailwayMemoryPressureMiB,
     readRailwayMonthlyThreshold,
+    readRailwayMonthlyThresholdConfig,
 } from "./security/config-mappers";
 export {
     recordSecurityEvent,

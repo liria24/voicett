@@ -39,6 +39,7 @@ export default defineMcpTool({
             }),
             fetchCloudflareCostSnapshot(env, {
                 range,
+                includeMetrics: include_metrics,
                 refresh,
                 waitUntil,
             }),

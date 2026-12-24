@@ -38,6 +38,7 @@ const RAILWAY_UNIT_META: Record<string, { label: string; unit: string; usdPerUni
 export interface CachedProjectMeta {
     fetched_at: string;
     plan: string | null;
+    base_plan_usd: number;
     included_credit_usd: number | null;
     cycle_start: string | null;
     cycle_end: string | null;
@@ -46,9 +47,15 @@ export interface CachedProjectMeta {
 }
 
 export interface RunRateBreakdownResult {
+    basePlanUsd: number;
+    meteredMonthlyUsd: number;
+    meteredCycleUsd: number;
+    overageMonthlyUsd: number;
+    overageCycleUsd: number;
     estimatedMonthlyUsd: number;
     currentCycleUsd: number;
     cycleForecastUsd: number;
+    meteredCycleForecastUsd: number;
     observedHours: number;
     breakdown: RailwayCostBreakdownItem[];
 }
@@ -59,6 +66,17 @@ function readNumber(val: unknown): number {
 
 function roundUsd(v: number): number {
     return Math.round(v * 10000) / 10000;
+}
+
+function resolvePlanBaseUsd(plan: string | null): number {
+    switch ((plan ?? "").toUpperCase()) {
+        case "HOBBY":
+            return 5;
+        case "PRO":
+            return 20;
+        default:
+            return 0;
+    }
 }
 
 function resolvePlanCreditUsd(plan: string | null, planLimitRaw: unknown): number | null {
@@ -120,6 +138,7 @@ export function parseProjectBillingMeta(
     return {
         fetched_at: fetchedAt,
         plan,
+        base_plan_usd: resolvePlanBaseUsd(plan),
         included_credit_usd: resolvePlanCreditUsd(plan, workspace?.subscriptionPlanLimit),
         cycle_start: cycleStart,
         cycle_end: cycleEnd,
@@ -225,18 +244,33 @@ export function calculateRailwayRunRateBreakdown(params: {
         });
     }
 
-    let cycleForecastUsd = estimatedMonthlyUsd;
+    let meteredCycleForecastUsd = estimatedMonthlyUsd;
     if (Number.isFinite(cycleEndMs) && cycleEndMs > params.nowMs) {
         const remainingMs = cycleEndMs - params.nowMs;
-        cycleForecastUsd = currentCycleUsd + recentPeriodUsd * (remainingMs / observedMs);
+        meteredCycleForecastUsd = currentCycleUsd + recentPeriodUsd * (remainingMs / observedMs);
     } else if (Number.isFinite(cycleEndMs) && cycleEndMs <= params.nowMs) {
-        cycleForecastUsd = currentCycleUsd;
+        meteredCycleForecastUsd = currentCycleUsd;
     }
 
+    const basePlanUsd = params.meta?.base_plan_usd ?? 0;
+    const includedCreditUsd = Math.max(0, params.meta?.included_credit_usd ?? 0);
+    const meteredMonthlyUsd = roundUsd(estimatedMonthlyUsd);
+    const meteredCycleUsd = roundUsd(currentCycleUsd);
+    const roundedMeteredForecast = roundUsd(meteredCycleForecastUsd);
+    const overageMonthlyUsd = roundUsd(Math.max(0, meteredMonthlyUsd - includedCreditUsd));
+    const overageCycleUsd = roundUsd(Math.max(0, meteredCycleUsd - includedCreditUsd));
+    const overageForecastUsd = roundUsd(Math.max(0, roundedMeteredForecast - includedCreditUsd));
+
     return {
-        estimatedMonthlyUsd: roundUsd(estimatedMonthlyUsd),
-        currentCycleUsd: roundUsd(currentCycleUsd),
-        cycleForecastUsd: roundUsd(cycleForecastUsd),
+        basePlanUsd,
+        meteredMonthlyUsd,
+        meteredCycleUsd,
+        overageMonthlyUsd,
+        overageCycleUsd,
+        estimatedMonthlyUsd: roundUsd(basePlanUsd + overageMonthlyUsd),
+        currentCycleUsd: roundUsd(basePlanUsd + overageCycleUsd),
+        cycleForecastUsd: roundUsd(basePlanUsd + overageForecastUsd),
+        meteredCycleForecastUsd: roundedMeteredForecast,
         observedHours: Math.round((observedMs / 3_600_000) * 10) / 10,
         breakdown,
     };

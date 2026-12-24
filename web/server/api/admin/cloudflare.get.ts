@@ -6,8 +6,10 @@ import {
 
 export default defineAdminApiHandler(async ({ env, refresh, query, waitUntil }) => {
     const range = normalizeCloudflareRange(query.get("range") ?? undefined);
+    const includeMetrics = query.get("metrics") !== "0";
     return fetchCloudflareCostSnapshot(env, {
         range,
+        includeMetrics,
         refresh,
         waitUntil,
     });

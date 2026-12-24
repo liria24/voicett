@@ -1,8 +1,11 @@
 <script setup lang="ts">
+import { formatClockTime } from "~~/shared/utils/format";
+
 const props = defineProps<{
     id: string;
     title: string;
     loading?: boolean;
+    lastUpdated?: string;
     showAutoRefresh?: boolean;
     autoRefresh?: boolean;
 }>();
@@ -11,6 +14,12 @@ const emit = defineEmits<{
     refresh: [];
     "update:autoRefresh": [value: boolean];
 }>();
+
+const { timeZone, timeZoneLabel } = useAdminTimeZone();
+const refreshTooltip = computed(() => {
+    const clock = formatClockTime(props.lastUpdated, timeZone.value);
+    return clock ? `Refresh · Updated ${clock} ${timeZoneLabel.value}` : "Refresh";
+});
 
 const isNavigating = ref(false);
 const nuxtApp = useNuxtApp();
@@ -37,7 +46,7 @@ onBeforeUnmount(() => {
                     :ui="{
                         root: 'bg-white/90 backdrop-blur-md border-b border-neutral-200 dark:bg-black/90 dark:border-neutral-800 px-3 sm:px-6',
                         left: 'gap-1.5 sm:gap-2 min-w-0',
-                        title: 'text-[17px] font-semibold tracking-tight text-neutral-950 sm:text-[18px] dark:text-white',
+                        title: 'truncate text-[17px] font-semibold tracking-tight text-neutral-950 sm:text-[18px] dark:text-white',
                         right: 'gap-1.5 sm:gap-2',
                     }"
                 >
@@ -80,7 +89,7 @@ onBeforeUnmount(() => {
                             </UButton>
                         </UTooltip>
 
-                        <UTooltip text="Refresh">
+                        <UTooltip :text="refreshTooltip">
                             <UButton
                                 icon="i-ph-arrows-clockwise"
                                 color="neutral"
