@@ -1,7 +1,14 @@
+import { type D1DatabaseLike, readD1Database } from "./d1";
+import {
+    edgeCacheRequest as buildScopedEdgeCacheRequest,
+    getEdgeCache,
+    scheduleWork,
+    setBoundedMapEntry,
+    touchLruMapEntry,
+    writeEdgeJsonCache,
+} from "./edge-cache";
 import { type EnvRecord, isRecord } from "./env";
-import { type D1DatabaseLike, readD1Database } from "./uptime-monitor";
 
-const DEFAULT_EDGE_CACHE_ORIGIN = "https://voicett.liria.me";
 const CACHE_NAMESPACE_PREFIX = "/__internal-cache/source-control-v3";
 const MAX_MEMORY_ENTRIES = 64;
 const MAX_LEASE_ENTRIES = 64;
@@ -28,10 +35,6 @@ interface D1CacheRow {
 
 interface D1LeaseRow {
     expires_at: number;
-}
-
-interface WorkerCacheStorage {
-    default?: Cache;
 }
 
 export interface SwrCacheHit<T> {
@@ -87,18 +90,8 @@ function compoundKey(namespace: string, key: string): string {
     return `${namespace}:${key}`;
 }
 
-function getEdgeCache(): Cache | null {
-    if (typeof caches === "undefined") {
-        return null;
-    }
-    const storage = caches as unknown as WorkerCacheStorage;
-    return storage.default ?? null;
-}
-
 function edgeCacheRequest(namespace: string, key: string): Request {
-    return new Request(
-        `${DEFAULT_EDGE_CACHE_ORIGIN}${CACHE_NAMESPACE_PREFIX}/${encodeURIComponent(namespace)}/${encodeURIComponent(key)}`,
-    );
+    return buildScopedEdgeCacheRequest(CACHE_NAMESPACE_PREFIX, namespace, key);
 }
 
 function buildEdgeEnvelopeJson(
@@ -112,35 +105,14 @@ function buildEdgeEnvelopeJson(
 }
 
 function setMemoryEntry(fullKey: string, entry: MemorySwrEntry): void {
-    memoryCache.delete(fullKey);
-    memoryCache.set(fullKey, entry);
-    while (memoryCache.size > MAX_MEMORY_ENTRIES) {
-        const oldest = memoryCache.keys().next().value;
-        if (oldest === undefined) {
-            break;
-        }
-        memoryCache.delete(oldest);
-    }
+    setBoundedMapEntry(memoryCache, fullKey, entry, MAX_MEMORY_ENTRIES);
 }
 
 function setBoundedLease(fullKey: string, leaseUntilMs: number, nowMs: number): void {
-    revalidationLeaseCache.delete(fullKey);
-    revalidationLeaseCache.set(fullKey, leaseUntilMs);
-    if (revalidationLeaseCache.size <= MAX_LEASE_ENTRIES) {
-        return;
-    }
-    for (const [k, until] of revalidationLeaseCache) {
-        if (until <= nowMs) {
-            revalidationLeaseCache.delete(k);
-        }
-    }
-    while (revalidationLeaseCache.size > MAX_LEASE_ENTRIES) {
-        const oldest = revalidationLeaseCache.keys().next().value;
-        if (oldest === undefined) {
-            break;
-        }
-        revalidationLeaseCache.delete(oldest);
-    }
+    setBoundedMapEntry(revalidationLeaseCache, fullKey, leaseUntilMs, MAX_LEASE_ENTRIES, {
+        nowMs,
+        getExpiresAt: (until) => until,
+    });
 }
 
 function isUsable(
@@ -158,17 +130,6 @@ function isUsable(
         return { usable: true, stale: true };
     }
     return { usable: false, stale: true };
-}
-
-function scheduleWork(
-    work: Promise<unknown>,
-    waitUntil?: (promise: Promise<unknown>) => void,
-): void {
-    if (waitUntil) {
-        waitUntil(work);
-    } else {
-        void work;
-    }
 }
 
 async function readD1Entry<T>(
@@ -317,8 +278,7 @@ export async function readSwrCache<T>(options: ReadSwrCacheOptions): Promise<Swr
         const check = isUsable(mem, options.nowMs, options.staleGraceMs);
         if (check.usable) {
             // Maintain LRU recency on memory cache hit.
-            memoryCache.delete(fullKey);
-            memoryCache.set(fullKey, mem);
+            touchLruMapEntry(memoryCache, fullKey, mem);
             return {
                 value: mem.value as T,
                 stale: check.stale,
@@ -385,18 +345,13 @@ export async function readSwrCache<T>(options: ReadSwrCacheOptions): Promise<Swr
                         d1Entry.fetchedAtMs,
                         d1Entry.expiresAtMs,
                     );
-                    const backfillWork = edgeCache
-                        .put(
-                            edgeCacheRequest(options.namespace, options.key),
-                            new Response(envelopeJson, {
-                                headers: {
-                                    "Content-Type": "application/json",
-                                    "Cache-Control": `public, max-age=${remainingMaxAgeSeconds}`,
-                                },
-                            }),
-                        )
-                        .catch(() => undefined);
-                    scheduleWork(backfillWork, options.waitUntil);
+                    writeEdgeJsonCache(
+                        edgeCache,
+                        edgeCacheRequest(options.namespace, options.key),
+                        envelopeJson,
+                        remainingMaxAgeSeconds,
+                        options.waitUntil,
+                    );
                 }
                 return {
                     value: d1Entry.value,
@@ -436,18 +391,13 @@ export function writeSwrCache<T>(options: WriteSwrCacheOptions<T>): void {
             Math.floor(Math.max(options.ttlMs, options.staleGraceMs) / 1000),
         );
         const envelopeJson = buildEdgeEnvelopeJson(payloadJson, options.nowMs, expiresAtMs);
-        const edgeWork = edgeCache
-            .put(
-                edgeCacheRequest(options.namespace, options.key),
-                new Response(envelopeJson, {
-                    headers: {
-                        "Content-Type": "application/json",
-                        "Cache-Control": `public, max-age=${maxAgeSeconds}`,
-                    },
-                }),
-            )
-            .catch(() => undefined);
-        scheduleWork(edgeWork, options.waitUntil);
+        writeEdgeJsonCache(
+            edgeCache,
+            edgeCacheRequest(options.namespace, options.key),
+            envelopeJson,
+            maxAgeSeconds,
+            options.waitUntil,
+        );
     }
 
     if (db) {

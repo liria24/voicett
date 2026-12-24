@@ -18,7 +18,7 @@ import type {
     D1DatabaseLike,
     D1PreparedStatementLike,
     D1RunResult,
-} from "../server/utils/uptime-monitor";
+} from "../server/utils/d1";
 
 const FEEDBACK_MIGRATION_SQL = readFileSync(
     resolve(

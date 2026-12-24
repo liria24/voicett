@@ -30,7 +30,7 @@ import {
 import type {
     D1DatabaseLike,
     D1PreparedStatementLike,
-} from "../server/utils/uptime-monitor";
+} from "../server/utils/d1";
 
 const SECURITY_MIGRATION_SQL = readFileSync(
     resolve(

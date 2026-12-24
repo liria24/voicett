@@ -4,13 +4,18 @@ import type {
     PublicUptimeResponse,
     UptimeWindow,
 } from "../../shared/types/voicett";
+import { readD1Database } from "./d1";
+import {
+    edgeCacheRequest as buildScopedEdgeCacheRequest,
+    getEdgeCache,
+    writeEdgeJsonCache,
+} from "./edge-cache";
 import { type EnvRecord, readEnvString } from "./env";
 import { extractPathnameFast } from "./security-request";
 import {
     monitorStatusToPublicStatus,
     queryD1MonitorState,
     queryD1UptimeSnapshot,
-    readD1Database,
 } from "./uptime-monitor";
 import { type FetchLike, fetchVoicettHealth } from "./voicett-client";
 
@@ -61,24 +66,8 @@ interface MemoryCacheEntry<T> {
 const responseMemoryCache = new Map<string, MemoryCacheEntry<PublicUptimeResponse>>();
 const swrRevalidateCooldown = new Map<string, number>();
 
-interface WorkerCacheStorage {
-    default?: Cache;
-}
-
-function getEdgeCache(): Cache | null {
-    if (typeof caches === "undefined") {
-        return null;
-    }
-    const storage = caches as unknown as WorkerCacheStorage;
-    return storage.default ?? null;
-}
-
-const DEFAULT_CACHE_ORIGIN = "https://voicett.liria.me";
-
 function edgeCacheRequest(key: string): Request {
-    return new Request(
-        `${DEFAULT_CACHE_ORIGIN}/__internal-cache/public-uptime-v3/fresh/${encodeURIComponent(key)}`,
-    );
+    return buildScopedEdgeCacheRequest("/__internal-cache/public-uptime-v3", "fresh", key);
 }
 
 function sanitizeUptime(raw: AdminUptimeResponse): AdminUptimeResponse {
@@ -165,25 +154,7 @@ function writeEdgeCache(
     maxAgeSeconds: number,
     waitUntilFn?: (promise: Promise<unknown>) => void,
 ): void {
-    if (!edgeCache) {
-        return;
-    }
-    const work = edgeCache
-        .put(
-            edgeCacheRequest(cacheKey),
-            new Response(JSON.stringify(payload), {
-                headers: {
-                    "Content-Type": "application/json",
-                    "Cache-Control": `public, max-age=${maxAgeSeconds}`,
-                },
-            }),
-        )
-        .catch(() => undefined);
-    if (waitUntilFn) {
-        waitUntilFn(work);
-    } else {
-        void work;
-    }
+    writeEdgeJsonCache(edgeCache, edgeCacheRequest(cacheKey), payload, maxAgeSeconds, waitUntilFn);
 }
 
 export function resetPublicUptimeCacheForTest(): void {
@@ -195,7 +166,6 @@ export interface FetchPublicUptimeOptions {
     nowMs?: number;
     fetchImpl?: FetchLike;
     waitUntil?: (promise: Promise<unknown>) => void;
-    cacheOrigin?: string;
     edgeCache?: Cache | null;
 }
 

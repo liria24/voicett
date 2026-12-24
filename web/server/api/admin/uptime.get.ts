@@ -1,6 +1,7 @@
 import { HTTPError } from "vite-hub/server";
 import { defineAdminApiHandler } from "../../utils/admin-api";
-import { queryCachedAdminUptimeSnapshot, readD1Database } from "../../utils/uptime-monitor";
+import { readD1Database } from "../../utils/d1";
+import { queryCachedAdminUptimeSnapshot } from "../../utils/uptime-monitor";
 import { normalizeUptimeWindow } from "../../utils/voicett-client";
 
 export default defineAdminApiHandler(

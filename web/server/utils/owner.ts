@@ -1,9 +1,12 @@
+import {
+    DEFAULT_EDGE_CACHE_ORIGIN,
+    getEdgeCache,
+    writeEdgeJsonCache,
+} from "./edge-cache";
 import { type EnvRecord, readEnvCsv, readEnvString } from "./env";
 import { type FetchLike, fetchVoicettOwners } from "./voicett-client";
 
 const OWNERS_CACHE_TTL_MS = 60_000;
-const OWNER_COOKIE_TTL_SECONDS = 600;
-const DEFAULT_EDGE_CACHE_ORIGIN = "https://voicett.liria.me";
 
 interface CachedOwners {
     ids: ReadonlySet<string>;
@@ -17,20 +20,7 @@ interface EdgeOwnersPayload {
     synced: boolean;
 }
 
-interface WorkerCacheStorage {
-    default?: Cache;
-}
-
 let cachedOwners: CachedOwners | null = null;
-const hmacKeyCache = new Map<string, CryptoKey>();
-
-function getEdgeCache(): Cache | null {
-    if (typeof caches === "undefined") {
-        return null;
-    }
-    const storage = caches as unknown as WorkerCacheStorage;
-    return storage.default ?? null;
-}
 
 function edgeOwnersCacheRequest(baseUrl: string): Request {
     return new Request(
@@ -40,97 +30,6 @@ function edgeOwnersCacheRequest(baseUrl: string): Request {
 
 export function resetOwnerCacheForTest(): void {
     cachedOwners = null;
-    hmacKeyCache.clear();
-}
-
-function bytesToBase64Url(bytes: Uint8Array): string {
-    let binary = "";
-    for (const b of bytes) {
-        binary += String.fromCharCode(b);
-    }
-    return btoa(binary).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/g, "");
-}
-
-function constantTimeEqual(a: string, b: string): boolean {
-    if (a.length !== b.length) {
-        return false;
-    }
-    let diff = 0;
-    for (let i = 0; i < a.length; i++) {
-        diff |= a.charCodeAt(i) ^ b.charCodeAt(i);
-    }
-    return diff === 0;
-}
-
-async function getHmacKey(secret: string): Promise<CryptoKey> {
-    const existing = hmacKeyCache.get(secret);
-    if (existing) {
-        return existing;
-    }
-    const key = await crypto.subtle.importKey(
-        "raw",
-        new TextEncoder().encode(secret),
-        { name: "HMAC", hash: "SHA-256" },
-        false,
-        ["sign"],
-    );
-    hmacKeyCache.set(secret, key);
-    return key;
-}
-
-async function signPayload(secret: string, payload: string): Promise<string> {
-    const key = await getHmacKey(secret);
-    const sig = await crypto.subtle.sign("HMAC", key, new TextEncoder().encode(payload));
-    return bytesToBase64Url(new Uint8Array(sig));
-}
-
-export async function createOwnerCookieValue(
-    secret: string,
-    userId: string,
-    discordId: string,
-    nowMs = Date.now(),
-): Promise<string> {
-    const expSec = Math.floor(nowMs / 1000) + OWNER_COOKIE_TTL_SECONDS;
-    const payload = `${encodeURIComponent(userId)}.${encodeURIComponent(discordId)}.${expSec}`;
-    const sig = await signPayload(secret, payload);
-    return `${payload}.${sig}`;
-}
-
-export async function verifyOwnerCookieValue(
-    secret: string,
-    cookieValue: string,
-    expectedUserId: string,
-    nowMs = Date.now(),
-): Promise<string | null> {
-    const parts = cookieValue.split(".");
-    if (parts.length !== 4) {
-        return null;
-    }
-    const [encUid, encDid, expStr, sig] = parts;
-    if (!encUid || !encDid || !expStr || !sig) {
-        return null;
-    }
-    const expSec = Number(expStr);
-    if (!Number.isInteger(expSec) || expSec <= Math.floor(nowMs / 1000)) {
-        return null;
-    }
-    const payload = `${encUid}.${encDid}.${expStr}`;
-    const expectedSig = await signPayload(secret, payload);
-    if (!constantTimeEqual(sig, expectedSig)) {
-        return null;
-    }
-    let uid: string;
-    let did: string;
-    try {
-        uid = decodeURIComponent(encUid);
-        did = decodeURIComponent(encDid);
-    } catch {
-        return null;
-    }
-    if (uid !== expectedUserId || did.length === 0) {
-        return null;
-    }
-    return did;
 }
 
 /**
@@ -220,22 +119,13 @@ export async function resolveBotOwnerIds(
                 fetchedAt: nowMs,
                 synced: remote.synced,
             };
-            const putWork = edgeCache
-                .put(
-                    edgeOwnersCacheRequest(baseUrl),
-                    new Response(JSON.stringify(edgePayload), {
-                        headers: {
-                            "Content-Type": "application/json",
-                            "Cache-Control": `public, max-age=${Math.floor(OWNERS_CACHE_TTL_MS / 1000)}`,
-                        },
-                    }),
-                )
-                .catch(() => undefined);
-            if (options?.waitUntil) {
-                options.waitUntil(putWork);
-            } else {
-                void putWork;
-            }
+            writeEdgeJsonCache(
+                edgeCache,
+                edgeOwnersCacheRequest(baseUrl),
+                edgePayload,
+                Math.floor(OWNERS_CACHE_TTL_MS / 1000),
+                options?.waitUntil,
+            );
         }
         return { ids: merged, source: "voicett" };
     } catch {
@@ -274,11 +164,4 @@ export function extractUserDiscordId(user: Record<string, unknown>): string {
     const email = typeof user.email === "string" ? user.email : "";
     const match = /^(\d{17,22})@users\.discord\.invalid$/i.exec(email);
     return match?.[1] ?? "";
-}
-
-export class OwnerForbiddenError extends Error {
-    constructor(message = "Bot owner permissions could not be verified.") {
-        super(message);
-        this.name = "OwnerForbiddenError";
-    }
 }

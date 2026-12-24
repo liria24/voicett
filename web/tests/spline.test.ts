@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { buildMonotoneAreaPath, buildMonotonePath, buildMonotonePaths } from "../shared/utils/spline";
+import { buildMonotonePath, buildMonotonePaths } from "../shared/utils/spline";
 
 describe("Monotone cubic spline path builder", () => {
     test("handles 0, 1, and 2 points cleanly", () => {
@@ -40,7 +40,7 @@ describe("Monotone cubic spline path builder", () => {
     });
 
     test("closes monotone area path down to baselineY", () => {
-        const area = buildMonotoneAreaPath(
+        const { areaPath } = buildMonotonePaths(
             [
                 { x: 42, y: 120 },
                 { x: 142, y: 80 },
@@ -48,6 +48,6 @@ describe("Monotone cubic spline path builder", () => {
             ],
             172,
         );
-        expect(area.endsWith("L242.0,172.0 L42.0,172.0 Z")).toBe(true);
+        expect(areaPath.endsWith("L242.0,172.0 L42.0,172.0 Z")).toBe(true);
     });
 });

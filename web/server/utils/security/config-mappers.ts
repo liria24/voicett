@@ -1,0 +1,308 @@
+import type {
+    SecurityEventItem,
+    SecurityEventSeverity,
+    SecurityEventSource,
+    SecurityIncidentCategory,
+    SecurityIncidentCounts,
+    SecurityIncidentItem,
+    SecurityIncidentSeverity,
+    SecurityIncidentStatus,
+    SecurityIncidentStatusFilter,
+    SecurityKnownOriginItem,
+    SecurityMonitorHealth,
+    SecurityOriginKind,
+} from "../../../shared/types/security";
+import type { D1DatabaseLike, D1PreparedStatementLike } from "../d1";
+import { type EnvRecord, isRecord, readEnvCsv, readEnvString } from "../env";
+import { readAlertMinSeverity, readSecurityWebhookUrl } from "../security-notifier";
+import { sanitizeBoundedText } from "../security-request";
+import type {
+    CountRow,
+    KnownOriginDbRow,
+    SecurityEventDbRow,
+    SecurityEventInput,
+    SecurityIncidentDbRow,
+    SecurityMonitorStateRow,
+} from "./types";
+
+const MAX_JSON_BYTES = 2048;
+const DEFAULT_RAILWAY_MONTHLY_USD_THRESHOLD = 15;
+const DEFAULT_RAILWAY_MEMORY_PRESSURE_MIB = 768;
+
+export function toIso(unixSec: number): string {
+    return new Date(unixSec * 1000).toISOString().replace(/\.\d{3}Z$/, "Z");
+}
+
+export function clampString(raw: string | undefined, maxLen: number): string | null {
+    return sanitizeBoundedText(raw, maxLen, true) ?? null;
+}
+
+export function serializeBoundedJson(data: Record<string, unknown> | undefined): string | null {
+    if (!data || Object.keys(data).length === 0) {
+        return null;
+    }
+    try {
+        const raw = JSON.stringify(data);
+        if (raw.length <= MAX_JSON_BYTES) {
+            return raw;
+        }
+        return JSON.stringify({ truncated: true, preview: raw.slice(0, MAX_JSON_BYTES - 48) });
+    } catch {
+        return null;
+    }
+}
+
+function parseJsonRecord(raw: string | null): Record<string, unknown> | undefined {
+    if (!raw) {
+        return undefined;
+    }
+    try {
+        const parsed: unknown = JSON.parse(raw);
+        return isRecord(parsed) ? parsed : undefined;
+    } catch {
+        return undefined;
+    }
+}
+
+export function normalizeIncidentSeverity(raw: string): SecurityIncidentSeverity {
+    if (raw === "critical" || raw === "high" || raw === "medium" || raw === "low") {
+        return raw;
+    }
+    return "medium";
+}
+
+function normalizeSeverity(raw: string): SecurityEventSeverity {
+    if (raw === "info" || raw === "low" || raw === "medium" || raw === "high" || raw === "critical") {
+        return raw;
+    }
+    return "info";
+}
+
+function normalizeStatus(raw: string): SecurityIncidentStatus {
+    if (raw === "open" || raw === "acknowledged" || raw === "resolved" || raw === "false_positive") {
+        return raw;
+    }
+    return "open";
+}
+
+export function normalizeSecurityStatusFilter(
+    raw: string | undefined,
+): SecurityIncidentStatusFilter {
+    switch ((raw ?? "").trim().toLowerCase()) {
+        case "open":
+            return "open";
+        case "acknowledged":
+            return "acknowledged";
+        case "resolved":
+            return "resolved";
+        case "false_positive":
+            return "false_positive";
+        case "all":
+            return "all";
+        default:
+            return "active";
+    }
+}
+
+export function readRailwayMonthlyThreshold(env: EnvRecord): number {
+    const raw = readEnvString(env, "SECURITY_RAILWAY_MONTHLY_USD_THRESHOLD");
+    if (raw) {
+        const parsed = Number(raw);
+        if (Number.isFinite(parsed) && parsed > 0) {
+            return parsed;
+        }
+    }
+    return DEFAULT_RAILWAY_MONTHLY_USD_THRESHOLD;
+}
+
+export function readRailwayMemoryPressureMiB(env: EnvRecord): number {
+    const raw = readEnvString(env, "SECURITY_RAILWAY_MEMORY_PRESSURE_MIB");
+    if (raw) {
+        const parsed = Number(raw);
+        if (Number.isFinite(parsed) && parsed >= 128 && parsed <= 8192) {
+            return Math.round(parsed);
+        }
+    }
+    return DEFAULT_RAILWAY_MEMORY_PRESSURE_MIB;
+}
+
+export function readAllowedCountries(env: EnvRecord): string[] {
+    return Array.from(
+        new Set(
+            readEnvCsv(env, "SECURITY_ALLOWED_COUNTRIES")
+                .map((c) => c.toUpperCase())
+                .filter((c) => /^[A-Z]{2}$/.test(c)),
+        ),
+    );
+}
+
+export function emptyMonitorState(): SecurityMonitorStateRow {
+    return {
+        baseline_initialized: 0,
+        last_session_created_at_ms: 0,
+        last_oauth_client_created_at_ms: 0,
+        last_go_poll_at: 0,
+        last_go_boot_id: null,
+        last_go_counters_json: null,
+        last_infra_check_at: 0,
+        last_sc_check_at: 0,
+        last_feedback_scan_id: 0,
+        consecutive_down_minutes: 0,
+        consecutive_disconnected_minutes: 0,
+    };
+}
+
+export function normalizeMonitorStateRow(
+    row: SecurityMonitorStateRow | null | undefined,
+    fallback: SecurityMonitorStateRow,
+): SecurityMonitorStateRow {
+    if (!row) {
+        return fallback;
+    }
+    return {
+        baseline_initialized: Number(row.baseline_initialized ?? 0),
+        last_session_created_at_ms: Number(row.last_session_created_at_ms ?? 0),
+        last_oauth_client_created_at_ms: Number(row.last_oauth_client_created_at_ms ?? 0),
+        last_go_poll_at: Number(row.last_go_poll_at ?? 0),
+        last_go_boot_id: row.last_go_boot_id ?? null,
+        last_go_counters_json: row.last_go_counters_json ?? null,
+        last_infra_check_at: Number(row.last_infra_check_at ?? 0),
+        last_sc_check_at: Number(row.last_sc_check_at ?? 0),
+        last_feedback_scan_id: Number(row.last_feedback_scan_id ?? 0),
+        consecutive_down_minutes: Number(row.consecutive_down_minutes ?? 0),
+        consecutive_disconnected_minutes: Number(row.consecutive_disconnected_minutes ?? 0),
+    };
+}
+
+export function emptyIncidentCounts(): SecurityIncidentCounts {
+    return {
+        open_critical: 0,
+        open_high: 0,
+        open_medium: 0,
+        open_low: 0,
+        open_total: 0,
+        acknowledged_total: 0,
+        resolved_total: 0,
+        false_positive_total: 0,
+    };
+}
+
+export function aggregateCounts(rows: readonly CountRow[]): SecurityIncidentCounts {
+    const counts = emptyIncidentCounts();
+    for (const row of rows) {
+        const cnt = Number(row.cnt ?? 0);
+        if (row.status === "open") {
+            counts.open_total += cnt;
+            if (row.severity === "critical") counts.open_critical += cnt;
+            else if (row.severity === "high") counts.open_high += cnt;
+            else if (row.severity === "medium") counts.open_medium += cnt;
+            else if (row.severity === "low") counts.open_low += cnt;
+        } else if (row.status === "acknowledged") {
+            counts.acknowledged_total += cnt;
+        } else if (row.status === "resolved") {
+            counts.resolved_total += cnt;
+        } else if (row.status === "false_positive") {
+            counts.false_positive_total += cnt;
+        }
+    }
+    return counts;
+}
+
+export function mapIncidentRow(row: SecurityIncidentDbRow): SecurityIncidentItem {
+    return {
+        id: Number(row.id),
+        fingerprint: row.fingerprint,
+        category: row.category as SecurityIncidentCategory,
+        severity: normalizeIncidentSeverity(row.severity),
+        status: normalizeStatus(row.status),
+        title: row.title,
+        description: row.description,
+        evidence: parseJsonRecord(row.evidence_json),
+        occurrence_count: Number(row.occurrence_count ?? 1),
+        first_seen_at: toIso(Number(row.first_seen_at)),
+        last_seen_at: toIso(Number(row.last_seen_at)),
+        ...(row.last_notified_at ? { last_notified_at: toIso(Number(row.last_notified_at)) } : {}),
+        ...(row.resolved_at ? { resolved_at: toIso(Number(row.resolved_at)) } : {}),
+        ...(row.resolved_by ? { resolved_by: row.resolved_by } : {}),
+        ...(row.resolution_note ? { resolution_note: row.resolution_note } : {}),
+    };
+}
+
+export function mapEventRow(row: SecurityEventDbRow): SecurityEventItem {
+    return {
+        id: Number(row.id),
+        occurred_at: toIso(Number(row.occurred_at)),
+        source: row.source as SecurityEventSource,
+        event_type: row.event_type,
+        severity: normalizeSeverity(row.severity),
+        ...(row.actor_id ? { actor_id: row.actor_id } : {}),
+        ...(row.ip_address ? { ip_address: row.ip_address } : {}),
+        ...(row.country ? { country: row.country } : {}),
+        ...(row.asn ? { asn: row.asn } : {}),
+        ...(row.user_agent ? { user_agent: row.user_agent } : {}),
+        ...(row.path ? { path: row.path } : {}),
+        summary: row.summary,
+        metadata: parseJsonRecord(row.metadata_json),
+        ...(row.incident_id ? { incident_id: Number(row.incident_id) } : {}),
+    };
+}
+
+export function mapOriginRow(row: KnownOriginDbRow): SecurityKnownOriginItem {
+    return {
+        kind: row.kind as SecurityOriginKind,
+        value: row.value,
+        ...(row.label ? { label: row.label } : {}),
+        first_seen_at: toIso(Number(row.first_seen_at)),
+        last_seen_at: toIso(Number(row.last_seen_at)),
+        seen_count: Number(row.seen_count ?? 1),
+        trusted: Number(row.trusted ?? 0) === 1,
+    };
+}
+
+export function buildMonitorHealth(
+    env: EnvRecord,
+    state: SecurityMonitorStateRow,
+): SecurityMonitorHealth {
+    return {
+        webhook_configured: readSecurityWebhookUrl(env) !== null,
+        alert_min_severity: readAlertMinSeverity(env),
+        baseline_initialized: state.baseline_initialized === 1,
+        allowed_countries: readAllowedCountries(env),
+        railway_monthly_usd_threshold: readRailwayMonthlyThreshold(env),
+        ...(state.last_go_poll_at > 0 ? { last_go_poll_at: toIso(state.last_go_poll_at) } : {}),
+        ...(state.last_infra_check_at > 0
+            ? { last_infra_check_at: toIso(state.last_infra_check_at) }
+            : {}),
+        ...(state.last_sc_check_at > 0 ? { last_sc_check_at: toIso(state.last_sc_check_at) } : {}),
+    };
+}
+
+export function buildInsertEventStmt(
+    db: D1DatabaseLike,
+    input: SecurityEventInput,
+): D1PreparedStatementLike {
+    const occurredAt = input.occurredAtSec ?? Math.floor(Date.now() / 1000);
+    return db
+        .prepare(
+            `INSERT INTO security_events (
+                occurred_at, source, event_type, severity,
+                actor_id, ip_address, country, asn, user_agent, path,
+                summary, metadata_json, incident_id
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        )
+        .bind(
+            occurredAt,
+            input.source,
+            clampString(input.eventType, 64) ?? "unknown",
+            input.severity,
+            clampString(input.actorId, 96),
+            clampString(input.ipAddress, 64),
+            clampString(input.country, 8),
+            clampString(input.asn, 80),
+            clampString(input.userAgent, 200),
+            clampString(input.path, 160),
+            clampString(input.summary, 300) ?? "Security event",
+            serializeBoundedJson(input.metadata),
+            input.incidentId ?? null,
+        );
+}

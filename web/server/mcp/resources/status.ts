@@ -1,6 +1,6 @@
 import { defineMcpResource } from "vite-hub/mcp";
 import { fetchRailwayCostSnapshot } from "../../utils/railway-client";
-import { getRuntimeEnv, scheduleWaitUntil } from "../../utils/runtime-env";
+import { getRequestContext } from "../../utils/runtime-env";
 import { fetchVoicettOverviewEnvelope } from "../../utils/voicett-client";
 
 export default defineMcpResource({
@@ -10,13 +10,13 @@ export default defineMcpResource({
         "Compact JSON snapshot of voicett bot health, active voice sessions, runtime memory, and estimated Railway spend.",
     mimeType: "application/json",
     async handler(_uri, { event }) {
-        const env = getRuntimeEnv(event);
+        const { env, waitUntil } = getRequestContext(event);
         const [overview, railway] = await Promise.all([
             fetchVoicettOverviewEnvelope(env),
             fetchRailwayCostSnapshot(env, {
                 range: "24h",
                 includeMetrics: false,
-                waitUntil: (promise) => scheduleWaitUntil(event, promise),
+                waitUntil,
             }),
         ]);
 

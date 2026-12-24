@@ -1,0 +1,122 @@
+/**
+ * Canonical internal origin for synthetic Cloudflare Edge Cache keys (`caches.default`)
+ * and fallback public dashboard links when `PUBLIC_BASE_URL` is unset.
+ */
+export const DEFAULT_EDGE_CACHE_ORIGIN = "https://voicett.liria.me";
+
+export const UPTIME_HTML_CACHE_URL = `${DEFAULT_EDGE_CACHE_ORIGIN}/__internal-cache/uptime-html-v2`;
+
+interface WorkerCacheStorage {
+    default?: Cache;
+}
+
+export function getEdgeCache(): Cache | null {
+    if (typeof caches === "undefined") {
+        return null;
+    }
+    const storage = caches as unknown as WorkerCacheStorage;
+    return storage.default ?? null;
+}
+
+/**
+ * Builds a synthetic Cloudflare Edge Cache `Request` scoped under `DEFAULT_EDGE_CACHE_ORIGIN`.
+ */
+export function edgeCacheRequest(
+    pathPrefix: string,
+    namespace: string,
+    cacheKey: string,
+): Request {
+    return new Request(
+        `${DEFAULT_EDGE_CACHE_ORIGIN}${pathPrefix}/${encodeURIComponent(namespace)}/${encodeURIComponent(cacheKey)}`,
+    );
+}
+
+/**
+ * Schedules a detached background task via Cloudflare Workers `waitUntil` when present,
+ * ensuring rejected promises never become unhandled rejections.
+ */
+export function scheduleWork(
+    work: Promise<unknown>,
+    waitUntil?: (promise: Promise<unknown>) => void,
+): void {
+    const safeWork = work.catch(() => undefined);
+    if (waitUntil) {
+        waitUntil(safeWork);
+    } else {
+        void safeWork;
+    }
+}
+
+/**
+ * Inserts/promotes an entry in a bounded LRU `Map` (deleting oldest keys beyond `maxSize`).
+ * Optionally prunes expired entries before evicting active entries when `getExpiresAt` and `nowMs` are given.
+ */
+export function setBoundedMapEntry<K, V>(
+    map: Map<K, V>,
+    key: K,
+    value: V,
+    maxSize: number,
+    options?: {
+        nowMs?: number;
+        getExpiresAt?: (entry: V) => number;
+    },
+): void {
+    map.delete(key);
+    map.set(key, value);
+    if (map.size <= maxSize) {
+        return;
+    }
+    if (options?.nowMs !== undefined && options.getExpiresAt) {
+        const { nowMs, getExpiresAt } = options;
+        for (const [candidateKey, candidate] of map) {
+            if (getExpiresAt(candidate) <= nowMs) {
+                map.delete(candidateKey);
+            }
+        }
+    }
+    while (map.size > maxSize) {
+        const oldest = map.keys().next().value;
+        if (oldest === undefined) {
+            break;
+        }
+        map.delete(oldest);
+    }
+}
+
+/**
+ * Promotes an existing key to most-recently-used position in a JS `Map`.
+ */
+export function touchLruMapEntry<K, V>(map: Map<K, V>, key: K, value: V): void {
+    map.delete(key);
+    map.set(key, value);
+}
+
+/**
+ * Writes a JSON response to Cloudflare Edge Cache (`Cache-Control: public, max-age=...`)
+ * asynchronously via `scheduleWork`. Never use for sensitive credentials such as Bearer tokens.
+ */
+export function writeEdgeJsonCache(
+    edgeCache: Cache | null,
+    req: Request,
+    payload: unknown,
+    maxAgeSeconds: number,
+    waitUntil?: (promise: Promise<unknown>) => void,
+): void {
+    if (!edgeCache) {
+        return;
+    }
+    const safeMaxAge = Math.max(1, Math.floor(maxAgeSeconds));
+    const body = typeof payload === "string" ? payload : (JSON.stringify(payload) ?? "null");
+    scheduleWork(
+        edgeCache.put(
+            req,
+            new Response(body, {
+                headers: {
+                    "Content-Type": "application/json",
+                    "Cache-Control": `public, max-age=${safeMaxAge}`,
+                },
+            }),
+        ),
+        waitUntil,
+    );
+}

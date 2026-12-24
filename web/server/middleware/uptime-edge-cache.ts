@@ -1,21 +1,10 @@
 import { defineHandler } from "vite-hub/server";
+import { getEdgeCache, UPTIME_HTML_CACHE_URL } from "../utils/edge-cache";
+import { cancelResponseBody } from "../utils/http-client";
 import { isCacheableUptimeHtmlUrl } from "../utils/public-uptime";
 
-const UPTIME_HTML_CACHE_URL = "https://voicett.liria.me/__internal-cache/uptime-html-v2";
 const DEFAULT_CLIENT_CACHE_CONTROL =
     "public, max-age=30, s-maxage=60, stale-while-revalidate=300";
-
-interface WorkerCacheStorage {
-    default?: Cache;
-}
-
-function getEdgeCache(): Cache | null {
-    if (typeof caches === "undefined") {
-        return null;
-    }
-    const storage = caches as unknown as WorkerCacheStorage;
-    return storage.default ?? null;
-}
 
 interface UptimeRequestLike {
     method: string;
@@ -64,7 +53,7 @@ export default defineHandler(async (event) => {
                 headers,
             });
         }
-        await cached.body?.cancel().catch(() => undefined);
+        await cancelResponseBody(cached);
     } catch {
         // Fall through to live SSR on edge cache errors.
     }

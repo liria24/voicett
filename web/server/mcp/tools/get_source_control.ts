@@ -1,6 +1,6 @@
 import { defineMcpTool } from "vite-hub/mcp";
 import { z } from "zod";
-import { getRuntimeEnv, scheduleWaitUntil } from "../../utils/runtime-env";
+import { getRequestContext } from "../../utils/runtime-env";
 import {
     fetchSourceControlSnapshot,
     filterSourceControlSnapshot,
@@ -32,13 +32,11 @@ export default defineMcpTool({
         openWorldHint: true,
     },
     async handler({ state, repo, refresh }, { event }) {
-        const env = getRuntimeEnv(event);
-        const cacheOrigin = event ? new URL(event.req.url).origin : undefined;
+        const { env, waitUntil } = getRequestContext(event);
         const snapshot = await fetchSourceControlSnapshot(env, {
             state,
             refresh,
-            cacheOrigin,
-            waitUntil: (promise) => scheduleWaitUntil(event, promise),
+            waitUntil,
         });
         return filterSourceControlSnapshot(snapshot, repo);
     },

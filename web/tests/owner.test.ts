@@ -1,11 +1,9 @@
 import { beforeEach, describe, expect, test } from "bun:test";
 import type { EnvRecord } from "../server/utils/env";
 import {
-    createOwnerCookieValue,
     isBotOwner,
     resetOwnerCacheForTest,
     resolveBotOwnerIds,
-    verifyOwnerCookieValue,
 } from "../server/utils/owner";
 import type { FetchLike } from "../server/utils/voicett-client";
 
@@ -86,23 +84,5 @@ describe("Bot owner resolution", () => {
         };
 
         expect(await isBotOwner(env, "100000000000000001", { fetchImpl: failingFetch })).toBe(false);
-    });
-
-    test("signs and verifies short-lived owner verification cookies", async () => {
-        const secret = "test-better-auth-secret-value";
-        const nowMs = 1_750_000_000_000;
-        const cookie = await createOwnerCookieValue(secret, "user_1", "100000000000000001", nowMs);
-
-        expect(await verifyOwnerCookieValue(secret, cookie, "user_1", nowMs + 60_000)).toBe(
-            "100000000000000001",
-        );
-        // Rejects different Better Auth userId
-        expect(await verifyOwnerCookieValue(secret, cookie, "user_2", nowMs + 60_000)).toBeNull();
-        // Rejects expired cookie (> 10 minutes)
-        expect(await verifyOwnerCookieValue(secret, cookie, "user_1", nowMs + 601_000)).toBeNull();
-        // Rejects tampered cookie
-        expect(
-            await verifyOwnerCookieValue(secret, `${cookie}x`, "user_1", nowMs + 60_000),
-        ).toBeNull();
     });
 });

@@ -4,7 +4,7 @@ import {
     fetchSourceControlPackagesSnapshot,
     filterPackageUpdatesSnapshot,
 } from "../../utils/package-audit";
-import { getRuntimeEnv, scheduleWaitUntil } from "../../utils/runtime-env";
+import { getRequestContext } from "../../utils/runtime-env";
 
 export default defineMcpTool({
     title: "Get Package Updates and OSV Audit",
@@ -30,12 +30,10 @@ export default defineMcpTool({
         openWorldHint: true,
     },
     async handler({ outdated_only, repo, refresh }, { event }) {
-        const env = getRuntimeEnv(event);
-        const cacheOrigin = event ? new URL(event.req.url).origin : undefined;
+        const { env, waitUntil } = getRequestContext(event);
         const snapshot = await fetchSourceControlPackagesSnapshot(env, {
             refresh,
-            cacheOrigin,
-            waitUntil: (promise) => scheduleWaitUntil(event, promise),
+            waitUntil,
         });
         return filterPackageUpdatesSnapshot(snapshot, {
             repo,
