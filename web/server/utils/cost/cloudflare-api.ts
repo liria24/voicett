@@ -273,6 +273,7 @@ export async function fetchCloudflareCostSnapshot(
     env: EnvRecord,
     options?: {
         range?: CostRange;
+        includeMetrics?: boolean;
         refresh?: boolean;
         nowMs?: number;
         fetchImpl?: FetchLike;
@@ -280,6 +281,7 @@ export async function fetchCloudflareCostSnapshot(
     },
 ): Promise<CloudflareCostSnapshot> {
     const range = options?.range ?? "24h";
+    const includeMetrics = options?.includeMetrics !== false;
     const nowMs = options?.nowMs ?? Date.now();
     const fetchedAt = new Date(nowMs).toISOString();
 
@@ -301,6 +303,8 @@ export async function fetchCloudflareCostSnapshot(
             estimated_monthly_usd: 0,
             current_cycle_usd: 0,
             base_plan_usd: plan === "paid" ? 5 : 0,
+            overage_monthly_usd: 0,
+            overage_cycle_usd: 0,
             breakdown: [],
             worker_summary: null,
             d1: null,
@@ -320,7 +324,9 @@ export async function fetchCloudflareCostSnapshot(
     if (!options?.refresh) {
         [cachedCore, cachedSeries] = await Promise.all([
             readCloudflareCache(coreMemoryCache, edgeCache, "core", coreCacheKey, nowMs),
-            readCloudflareCache(seriesMemoryCache, edgeCache, "series", seriesCacheKey, nowMs),
+            includeMetrics
+                ? readCloudflareCache(seriesMemoryCache, edgeCache, "series", seriesCacheKey, nowMs)
+                : Promise.resolve(null),
         ]);
     }
 
@@ -329,7 +335,7 @@ export async function fetchCloudflareCostSnapshot(
 
     const assembleSnapshot = (
         core: CachedCloudflareCore,
-        series: CachedCloudflareSeries,
+        series: CachedCloudflareSeries | null,
         cached: boolean,
     ): CloudflareCostSnapshot => {
         const effectiveWorker: CloudflareWorkerSummary = core.worker_summary ?? {
@@ -351,30 +357,33 @@ export async function fetchCloudflareCostSnapshot(
             end: window.endIso,
             observed_hours: Math.round((window.observedMs / 3_600_000) * 10) / 10,
         };
-        const available = core.available || series.metrics.length > 0;
+        const metricsList = includeMetrics ? (series?.metrics ?? []) : [];
+        const available = core.available || metricsList.length > 0;
         return {
             configured: true,
             available,
-            fetched_at: series.fetched_at || core.fetched_at,
+            fetched_at: (includeMetrics ? series?.fetched_at : undefined) || core.fetched_at,
             cached,
-            error: core.error ?? series.error,
+            error: core.error ?? (includeMetrics ? series?.error : undefined),
             range,
             plan,
             script_name: scriptName,
             estimated_monthly_usd: computed.estimatedMonthlyUsd,
             current_cycle_usd: computed.currentCycleUsd,
             base_plan_usd: computed.basePlanUsd,
+            overage_monthly_usd: computed.overageMonthlyUsd,
+            overage_cycle_usd: computed.overageCycleUsd,
             billing_window: billingWindow,
             breakdown: computed.breakdown,
             worker_summary: core.worker_summary,
             d1: core.d1,
-            metrics: series.metrics,
+            metrics: metricsList,
             deployments: core.deployments,
             latest_deployment: core.latest_deployment,
         };
     };
 
-    if (cachedCore && cachedSeries) {
+    if (cachedCore && (!includeMetrics || cachedSeries)) {
         return assembleSnapshot(cachedCore, cachedSeries, true);
     }
 
@@ -390,10 +399,10 @@ export async function fetchCloudflareCostSnapshot(
     };
 
     const needCore = !cachedCore;
-    const needSeries = !cachedSeries;
+    const needSeries = includeMetrics && !cachedSeries;
 
     let resolvedCore: CachedCloudflareCore;
-    let resolvedSeries: CachedCloudflareSeries;
+    let resolvedSeries: CachedCloudflareSeries | null;
 
     if (needCore && needSeries) {
         // Cold load: fetch both core + series in 1 consolidated GraphQL POST + 1 deployments GET (2 total).
@@ -569,8 +578,8 @@ export async function fetchCloudflareCostSnapshot(
             );
         }
     } else {
-        // Core expired while series is still fresh: refresh core + deployments only.
-        resolvedSeries = cachedSeries!;
+        // Core expired while series is still fresh (or `includeMetrics: false`): refresh core + deployments only.
+        resolvedSeries = includeMetrics ? cachedSeries! : null;
         const coreErrors: string[] = [];
         const [gqlRes, depRes] = await Promise.all([
             fetchCfJson(fetchImpl, CLOUDFLARE_GRAPHQL_ENDPOINT, {

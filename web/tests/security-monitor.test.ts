@@ -4,11 +4,14 @@ import { SecretEnv } from "vite-hub/env";
 import { describe, expect, test } from "vitest";
 
 import { parsePositiveSafeInt } from "../server/utils/admin-api";
+import { resolveAppDatabase } from "../server/utils/d1";
 import type { D1DatabaseLike, D1PreparedStatementLike } from "../server/utils/d1";
 import { readEnvString } from "../server/utils/env";
 import type { EnvRecord } from "../server/utils/env";
+import { resetRailwayCacheForTest } from "../server/utils/railway-client";
 import { getRuntimeEnv } from "../server/utils/runtime-env";
 import { runSecurityCronChecks } from "../server/utils/security-cron";
+import { checkRailwayAnomalies } from "../server/utils/security-cron/infra-check";
 import {
     classifyHighRiskProbePath,
     SecurityBurstTracker,
@@ -813,5 +816,95 @@ describe("security-cron layered detection", () => {
         ).toBe(true);
         // Batched & deduplicated origin writes keep total batch calls minimal (read batch + 1 origin batch)
         expect(batchCalls).toBeLessThanOrEqual(4);
+    });
+
+    test("evaluates Railway cost anomaly threshold against metered spend rather than Hobby $5 base plan", async () => {
+        resetSecuritySnapshotCacheForTest();
+        resetRailwayCacheForTest();
+        const { db } = createTestD1();
+        const env: EnvRecord = {
+            DB: db,
+            RAILWAY_API_TOKEN: "rw-token",
+            RAILWAY_PROJECT_ID: "p-cost-check",
+        };
+        const triggered: string[] = [];
+        const trigger = async (input: { fingerprint: string }) => {
+            triggered.push(input.fingerprint);
+        };
+
+        const makeMockFetch =
+            (memGbMin7d: number) => async (_url: RequestInfo | URL, init?: RequestInit) => {
+                const body = JSON.parse(String(init?.body)) as { query: string };
+                if (body.query.includes("RailwayProjectBillingMeta")) {
+                    return new Response(
+                        JSON.stringify({
+                            data: {
+                                project: {
+                                    createdAt: "2026-01-01T00:00:00Z",
+                                    workspace: {
+                                        plan: "HOBBY",
+                                        subscriptionPlanLimit: { includedUsageDollars: 5 },
+                                        customer: {
+                                            billingPeriod: {
+                                                start: "2026-12-01T00:00:00Z",
+                                                end: "2026-12-31T00:00:00Z",
+                                            },
+                                        },
+                                    },
+                                },
+                            },
+                        }),
+                        { status: 200 },
+                    );
+                }
+                return new Response(
+                    JSON.stringify({
+                        data: {
+                            recentUsage: [{ measurement: "MEMORY_USAGE_GB", value: memGbMin7d }],
+                            usage: [{ measurement: "MEMORY_USAGE_GB", value: memGbMin7d }],
+                        },
+                    }),
+                    { status: 200 },
+                );
+            };
+
+        // Case 1: $2.00/mo metered (2016 GB·min/7d) -> $5.00 billed on Hobby. Must NOT false-alarm against $4.50 threshold.
+        await checkRailwayAnomalies({
+            db: resolveAppDatabase(env)!,
+            env,
+            nowSec: Math.floor(Date.parse("2026-12-20T00:00:00Z") / 1000),
+            fetchImpl: makeMockFetch(2016),
+            trigger,
+        });
+        expect(triggered).not.toContain("railway:cost_threshold");
+
+        // Case 2: $4.80/mo metered (4838.4 GB·min/7d) -> exceeds default $4.50 (90% of $5 credit) threshold and MUST alert.
+        resetRailwayCacheForTest();
+        await checkRailwayAnomalies({
+            db: resolveAppDatabase(env)!,
+            env,
+            nowSec: Math.floor(Date.parse("2026-12-20T00:00:00Z") / 1000),
+            fetchImpl: makeMockFetch(4838.4),
+            trigger,
+        });
+        expect(triggered).toContain("railway:cost_threshold");
+
+        // Case 3: Explicit SECURITY_RAILWAY_MONTHLY_USD_THRESHOLD=10 MUST NOT be silently overridden down to $4.50.
+        resetRailwayCacheForTest();
+        const explicitTriggered: string[] = [];
+        const envWithExplicitCap: EnvRecord = {
+            ...env,
+            SECURITY_RAILWAY_MONTHLY_USD_THRESHOLD: "10",
+        };
+        await checkRailwayAnomalies({
+            db: resolveAppDatabase(envWithExplicitCap)!,
+            env: envWithExplicitCap,
+            nowSec: Math.floor(Date.parse("2026-12-20T00:00:00Z") / 1000),
+            fetchImpl: makeMockFetch(4838.4),
+            trigger: async (input) => {
+                explicitTriggered.push(input.fingerprint);
+            },
+        });
+        expect(explicitTriggered).not.toContain("railway:cost_threshold");
     });
 });

@@ -15,10 +15,17 @@ import {
 import type { PackageViewFilter } from "~/composables/useSourceControlData";
 import { checkDotClass, checkStateLabel, updateTextClass } from "~/utils/source-control-styles";
 
-defineProps<{
+const props = defineProps<{
     packageView: PackageViewFilter;
     openSnapshot: SourceControlSnapshot | null;
     packagesSnapshot: SourceControlPackagesSnapshot | null;
+    outdatedCounts?: {
+        total: number;
+        outdated: number;
+        major: number;
+        minor: number;
+        patch: number;
+    };
     dependencyPrs: SourceControlThreadItem[];
     dependencies: PackageDependencyItem[];
     snapshotPending: boolean;
@@ -30,6 +37,24 @@ defineProps<{
     isMultiRepoScope: boolean;
     snapshotNowMs?: number;
 }>();
+
+const outdatedBreakdownSummary = computed(() => {
+    const s = props.outdatedCounts;
+    if (!s || s.outdated <= 0) {
+        return "";
+    }
+    const parts: string[] = [];
+    if (s.major > 0) {
+        parts.push(`${s.major} major`);
+    }
+    if (s.minor > 0) {
+        parts.push(`${s.minor} minor`);
+    }
+    if (s.patch > 0) {
+        parts.push(`${s.patch} patch`);
+    }
+    return parts.join(" · ");
+});
 
 const emit = defineEmits<{
     retrySnapshot: [];
@@ -158,6 +183,12 @@ const emit = defineEmits<{
         />
 
         <div v-else class="overflow-x-auto">
+            <p
+                v-if="outdatedBreakdownSummary"
+                class="mb-3 text-[13px] tabular-nums text-neutral-500 dark:text-neutral-400"
+            >
+                {{ outdatedBreakdownSummary }}
+            </p>
             <table class="w-full text-left text-[14px]">
                 <thead>
                     <tr

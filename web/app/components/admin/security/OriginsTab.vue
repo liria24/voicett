@@ -4,7 +4,6 @@ import { formatRelativeTime } from "~~/shared/utils/format";
 
 defineProps<{
     origins: SecurityKnownOriginItem[];
-    baselineInitialized: boolean;
     busyKeys: ReadonlySet<string>;
     snapshotNowMs?: number;
 }>();
@@ -15,92 +14,87 @@ const emit = defineEmits<{
 </script>
 
 <template>
-    <section
-        class="mt-6 rounded-xl border border-neutral-200 bg-white p-5 dark:border-neutral-800 dark:bg-neutral-950"
-    >
-        <div class="mb-4 flex items-baseline justify-between gap-2">
-            <h2 class="text-[14px] font-semibold text-neutral-950 dark:text-white">
-                Known owner &amp; OAuth origins
-            </h2>
-            <span class="text-[13px] text-neutral-500 dark:text-neutral-400">
-                Baseline: {{ baselineInitialized ? "Initialized" : "Pending first Cron" }}
-            </span>
-        </div>
+    <AdminEmptyState
+        v-if="origins.length === 0"
+        description="No learned origins yet."
+        padding-class="py-16"
+    />
 
-        <AdminEmptyState
-            v-if="origins.length === 0"
-            description="No learned origins yet."
-            padding-class="py-10"
-        />
-
-        <div v-else class="overflow-x-auto">
-            <table class="w-full text-left text-[13px]">
-                <thead>
-                    <tr
-                        class="border-b border-neutral-200 text-[12px] text-neutral-500 dark:border-neutral-800 dark:text-neutral-400"
+    <div v-else class="overflow-x-auto">
+        <table class="w-full text-left text-[14px]">
+            <thead>
+                <tr
+                    class="border-b border-neutral-200 text-[13px] text-neutral-500 dark:border-neutral-800 dark:text-neutral-400"
+                >
+                    <th class="pb-2.5 pr-4 font-medium">Kind</th>
+                    <th class="pb-2.5 pr-4 font-medium">Value</th>
+                    <th class="pb-2.5 pr-4 font-medium">Seen</th>
+                    <th class="pb-2.5 pr-4 font-medium">Status</th>
+                    <th class="pb-2.5 text-right font-medium">Action</th>
+                </tr>
+            </thead>
+            <tbody class="divide-y divide-neutral-100 dark:divide-neutral-900">
+                <tr v-for="origin in origins" :key="`${origin.kind}:${origin.value}`">
+                    <td
+                        class="whitespace-nowrap py-3 pr-4 font-mono text-[13px] text-neutral-600 dark:text-neutral-300"
                     >
-                        <th class="pb-2 pr-3 font-medium">Kind</th>
-                        <th class="pb-2 pr-3 font-medium">Value</th>
-                        <th class="pb-2 pr-3 font-medium">Seen</th>
-                        <th class="pb-2 pr-3 font-medium">Status</th>
-                        <th class="pb-2 text-right font-medium">Action</th>
-                    </tr>
-                </thead>
-                <tbody class="divide-y divide-neutral-100 dark:divide-neutral-900">
-                    <tr v-for="origin in origins" :key="`${origin.kind}:${origin.value}`">
-                        <td
-                            class="py-2.5 pr-3 font-mono text-[12px] text-neutral-600 dark:text-neutral-400"
-                        >
-                            {{ origin.kind }}
-                        </td>
-                        <td
-                            class="max-w-xs truncate py-2.5 pr-3 font-mono text-[12px] text-neutral-900 dark:text-neutral-100"
-                            :title="origin.value"
-                        >
-                            {{ origin.value }}
-                        </td>
-                        <td
-                            class="py-2.5 pr-3 whitespace-nowrap tabular-nums text-neutral-500 dark:text-neutral-400"
-                        >
-                            {{ origin.seen_count }}x ·
-                            {{ formatRelativeTime(origin.last_seen_at, snapshotNowMs) }}
-                        </td>
-                        <td class="py-2.5 pr-3">
-                            <UBadge
-                                :color="origin.trusted ? 'success' : 'neutral'"
-                                variant="subtle"
-                                size="xs"
-                            >
-                                {{ origin.trusted ? "Trusted" : "Observed" }}
-                            </UBadge>
-                        </td>
-                        <td class="py-2.5 text-right whitespace-nowrap">
-                            <UButton
-                                color="neutral"
-                                variant="ghost"
-                                size="xs"
-                                :label="origin.trusted ? 'Untrust' : 'Trust'"
-                                :loading="busyKeys.has(`${origin.kind}:${origin.value}`)"
-                                @click="
-                                    emit(
-                                        'mutateOrigin',
-                                        origin,
-                                        origin.trusted ? 'untrust' : 'trust',
-                                    )
+                        {{ origin.kind }}
+                    </td>
+                    <td
+                        class="max-w-xs truncate py-3 pr-4 font-mono text-[13px] text-neutral-950 dark:text-white"
+                        :title="origin.value"
+                    >
+                        {{ origin.value }}
+                    </td>
+                    <td
+                        class="whitespace-nowrap py-3 pr-4 text-[13px] tabular-nums text-neutral-500 dark:text-neutral-400"
+                    >
+                        {{ origin.seen_count }}x ·
+                        {{ formatRelativeTime(origin.last_seen_at, snapshotNowMs) }}
+                    </td>
+                    <td class="whitespace-nowrap py-3 pr-4 text-[13px]">
+                        <span class="inline-flex items-center gap-1.5">
+                            <span
+                                class="h-1.5 w-1.5 rounded-full"
+                                :class="
+                                    origin.trusted
+                                        ? 'bg-emerald-500'
+                                        : 'bg-neutral-400 dark:bg-neutral-600'
                                 "
                             />
-                            <UButton
-                                color="neutral"
-                                variant="ghost"
-                                size="xs"
-                                label="Remove"
-                                :loading="busyKeys.has(`${origin.kind}:${origin.value}`)"
-                                @click="emit('mutateOrigin', origin, 'delete')"
-                            />
-                        </td>
-                    </tr>
-                </tbody>
-            </table>
-        </div>
-    </section>
+                            <span
+                                :class="
+                                    origin.trusted
+                                        ? 'font-medium text-neutral-950 dark:text-white'
+                                        : 'text-neutral-500 dark:text-neutral-400'
+                                "
+                            >
+                                {{ origin.trusted ? "Trusted" : "Observed" }}
+                            </span>
+                        </span>
+                    </td>
+                    <td class="whitespace-nowrap py-3 text-right">
+                        <UButton
+                            color="neutral"
+                            variant="ghost"
+                            size="xs"
+                            :label="origin.trusted ? 'Untrust' : 'Trust'"
+                            :loading="busyKeys.has(`${origin.kind}:${origin.value}`)"
+                            @click="
+                                emit('mutateOrigin', origin, origin.trusted ? 'untrust' : 'trust')
+                            "
+                        />
+                        <UButton
+                            color="neutral"
+                            variant="ghost"
+                            size="xs"
+                            label="Remove"
+                            :loading="busyKeys.has(`${origin.kind}:${origin.value}`)"
+                            @click="emit('mutateOrigin', origin, 'delete')"
+                        />
+                    </td>
+                </tr>
+            </tbody>
+        </table>
+    </div>
 </template>

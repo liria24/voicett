@@ -118,15 +118,22 @@ export function normalizeSecurityStatusFilter(
     }
 }
 
-export function readRailwayMonthlyThreshold(env: EnvRecord): number {
+export function readRailwayMonthlyThresholdConfig(env: EnvRecord): {
+    threshold: number;
+    explicit: boolean;
+} {
     const raw = readEnvString(env, "SECURITY_RAILWAY_MONTHLY_USD_THRESHOLD");
     if (raw) {
         const parsed = Number(raw);
         if (Number.isFinite(parsed) && parsed > 0) {
-            return parsed;
+            return { threshold: parsed, explicit: true };
         }
     }
-    return DEFAULT_RAILWAY_MONTHLY_USD_THRESHOLD;
+    return { threshold: DEFAULT_RAILWAY_MONTHLY_USD_THRESHOLD, explicit: false };
+}
+
+export function readRailwayMonthlyThreshold(env: EnvRecord): number {
+    return readRailwayMonthlyThresholdConfig(env).threshold;
 }
 
 export function readRailwayMemoryPressureMiB(env: EnvRecord): number {

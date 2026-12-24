@@ -36,6 +36,7 @@ const leftPad = 32;
 const topPad = 20;
 
 const hoveredCell = ref<HeatmapCell | null>(null);
+const pinnedCell = ref<HeatmapCell | null>(null);
 const scrollContainer = ref<HTMLDivElement | null>(null);
 const svgRef = ref<SVGSVGElement | null>(null);
 const scrollLeftPx = ref(0);
@@ -142,6 +143,7 @@ watch(
     () => props.activity,
     () => {
         hoveredCell.value = null;
+        pinnedCell.value = null;
         cachedSvgRect = null;
         void nextTick(scrollToLatest);
     },
@@ -309,17 +311,17 @@ function onSvgPointerEnter(): void {
 }
 
 function onSvgPointerLeave(): void {
-    hoveredCell.value = null;
+    hoveredCell.value = pinnedCell.value;
     cachedSvgRect = null;
 }
 
-function onSvgPointerMove(event: PointerEvent): void {
+function resolveCellFromPointer(clientX: number, clientY: number): HeatmapCell | null {
     const rect = cachedSvgRect ?? syncSvgRect();
     if (!rect || rect.width <= 0 || rect.height <= 0) {
-        return;
+        return null;
     }
-    const svgX = ((event.clientX - rect.left) / rect.width) * svgWidth.value;
-    const svgY = ((event.clientY - rect.top) / rect.height) * svgHeight;
+    const svgX = ((clientX - rect.left) / rect.width) * svgWidth.value;
+    const svgY = ((clientY - rect.top) / rect.height) * svgHeight;
     const col = Math.floor((svgX - leftPad) / step);
     const row = Math.floor((svgY - topPad) / step);
     const localX = svgX - leftPad - col * step;
@@ -334,13 +336,118 @@ function onSvgPointerMove(event: PointerEvent): void {
         localY < 0 ||
         localY > cellSize
     ) {
-        hoveredCell.value = null;
+        return null;
+    }
+    return calendarData.value.cellLookup.get(`${col}:${row}`) ?? null;
+}
+
+function onSvgPointerMove(event: PointerEvent): void {
+    if (event.pointerType === "touch") {
         return;
     }
-    const match = calendarData.value.cellLookup.get(`${col}:${row}`) ?? null;
+    const match = resolveCellFromPointer(event.clientX, event.clientY);
     if (hoveredCell.value?.day !== match?.day) {
         hoveredCell.value = match;
     }
+}
+
+function onSvgClick(event: MouseEvent): void {
+    syncScrollMetrics();
+    syncSvgRect();
+    const match = resolveCellFromPointer(event.clientX, event.clientY);
+    if (!match || pinnedCell.value?.day === match.day) {
+        pinnedCell.value = null;
+        hoveredCell.value = null;
+        return;
+    }
+    pinnedCell.value = match;
+    hoveredCell.value = match;
+}
+
+function findLastValidCell(): HeatmapCell | null {
+    const cells = calendarData.value.cells;
+    for (let i = cells.length - 1; i >= 0; i--) {
+        const c = cells[i];
+        if (c && !c.inFuture) {
+            return c;
+        }
+    }
+    return null;
+}
+
+function findFirstValidCell(): HeatmapCell | null {
+    const cells = calendarData.value.cells;
+    for (let i = 0; i < cells.length; i++) {
+        const c = cells[i];
+        if (c && !c.inFuture) {
+            return c;
+        }
+    }
+    return null;
+}
+
+function onSvgKeyDown(event: KeyboardEvent): void {
+    const cur = hoveredCell.value ?? findLastValidCell();
+    if (!cur) {
+        return;
+    }
+    let next: HeatmapCell | null;
+    if (event.key === "Escape") {
+        pinnedCell.value = null;
+        hoveredCell.value = null;
+        return;
+    }
+    if (event.key === "Home") {
+        next = findFirstValidCell();
+    } else if (event.key === "End") {
+        next = findLastValidCell();
+    } else if (
+        event.key === "ArrowLeft" ||
+        event.key === "ArrowRight" ||
+        event.key === "ArrowUp" ||
+        event.key === "ArrowDown"
+    ) {
+        const deltaCol = event.key === "ArrowLeft" ? -1 : event.key === "ArrowRight" ? 1 : 0;
+        const deltaRow = event.key === "ArrowUp" ? -1 : event.key === "ArrowDown" ? 1 : 0;
+        let nextCol = cur.col + deltaCol;
+        let nextRow = cur.row + deltaRow;
+        if (nextRow < 0) {
+            nextRow = 6;
+            nextCol -= 1;
+        } else if (nextRow > 6) {
+            nextRow = 0;
+            nextCol += 1;
+        }
+        next = calendarData.value.cellLookup.get(`${nextCol}:${nextRow}`) ?? cur;
+    } else {
+        return;
+    }
+    event.preventDefault();
+    const el = scrollContainer.value;
+    if (el && next && svgWidth.value > 0 && el.scrollWidth > el.clientWidth) {
+        const renderedWidth = svgRenderedWidthPx.value || el.scrollWidth;
+        const cellLeftPx = ((leftPad + next.col * step) / svgWidth.value) * renderedWidth;
+        const cellRightPx =
+            ((leftPad + next.col * step + cellSize) / svgWidth.value) * renderedWidth;
+        const padPx = 24;
+        if (cellLeftPx < el.scrollLeft + padPx) {
+            el.scrollLeft = Math.max(0, cellLeftPx - padPx);
+        } else if (cellRightPx > el.scrollLeft + el.clientWidth - padPx) {
+            el.scrollLeft = Math.min(
+                el.scrollWidth - el.clientWidth,
+                cellRightPx - el.clientWidth + padPx,
+            );
+        }
+    }
+    syncScrollMetrics();
+    syncSvgRect();
+    pinnedCell.value = next;
+    hoveredCell.value = next;
+}
+
+function onSvgBlur(): void {
+    pinnedCell.value = null;
+    hoveredCell.value = null;
 }
 
 const tooltipStyle = computed<CSSProperties>(() => {
@@ -397,6 +504,20 @@ const hoveredCellDetail = computed(() => {
     return parts.join(" · ");
 });
 
+const srAnnouncement = computed(() => {
+    const cell = hoveredCell.value;
+    if (!cell) {
+        return "";
+    }
+    const reqText =
+        cell.requests > 0
+            ? `${formatNumber(cell.requests)} ${cell.requests === 1 ? "request" : "requests"}`
+            : "No requests";
+    return hoveredCellDetail.value
+        ? `${formatCalendarDayUtc(cell.day)}: ${reqText} (${hoveredCellDetail.value})`
+        : `${formatCalendarDayUtc(cell.day)}: ${reqText}`;
+});
+
 const weekdayLabels: Array<{ row: number; label: string }> = [
     { row: 1, label: "Mon" },
     { row: 3, label: "Wed" },
@@ -435,14 +556,10 @@ const legendLevels: Array<0 | 1 | 2 | 3 | 4> = [0, 1, 2, 3, 4];
             </div>
         </div>
 
-        <UEmpty
+        <AdminEmptyState
             v-else-if="!activity || calendarData.weeks === 0"
-            variant="naked"
             description="No daily activity data."
-            :ui="{
-                root: 'py-10',
-                description: 'text-[13px] text-neutral-500 dark:text-neutral-400',
-            }"
+            padding-class="py-10"
         />
 
         <div v-else class="relative" @pointerleave="onSvgPointerLeave">
@@ -454,11 +571,15 @@ const legendLevels: Array<0 | 1 | 2 | 3 | 4> = [0, 1, 2, 3, 4];
                 <svg
                     ref="svgRef"
                     :viewBox="`0 0 ${svgWidth} ${svgHeight}`"
-                    class="block h-auto w-full min-w-175 select-none"
+                    tabindex="0"
+                    class="block h-auto w-full min-w-175 cursor-pointer select-none rounded-sm focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-neutral-900 dark:focus-visible:ring-white"
                     role="img"
-                    aria-label="Daily usage contribution heatmap"
+                    aria-label="Daily usage contribution heatmap. Use arrow keys or tap a day to inspect activity."
                     @pointerenter="onSvgPointerEnter"
                     @pointermove="onSvgPointerMove"
+                    @click="onSvgClick"
+                    @keydown="onSvgKeyDown"
+                    @blur="onSvgBlur"
                 >
                     <g v-memo="[calendarData]">
                         <text
@@ -466,7 +587,7 @@ const legendLevels: Array<0 | 1 | 2 | 3 | 4> = [0, 1, 2, 3, 4];
                             :key="`m-${m.col}-${m.label}`"
                             :x="leftPad + m.col * step"
                             :y="12"
-                            class="fill-neutral-500 text-[11px] dark:fill-neutral-400"
+                            class="fill-neutral-500 text-[12px] dark:fill-neutral-400"
                         >
                             {{ m.label }}
                         </text>
@@ -476,7 +597,7 @@ const legendLevels: Array<0 | 1 | 2 | 3 | 4> = [0, 1, 2, 3, 4];
                             :key="wd.label"
                             x="0"
                             :y="topPad + wd.row * step + 10"
-                            class="fill-neutral-500 text-[11px] dark:fill-neutral-400"
+                            class="fill-neutral-500 text-[12px] dark:fill-neutral-400"
                         >
                             {{ wd.label }}
                         </text>
@@ -562,6 +683,7 @@ const legendLevels: Array<0 | 1 | 2 | 3 | 4> = [0, 1, 2, 3, 4];
                     <span>More</span>
                 </div>
             </div>
+            <span class="sr-only" aria-live="polite">{{ srAnnouncement }}</span>
         </div>
     </section>
 </template>

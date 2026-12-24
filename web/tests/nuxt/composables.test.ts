@@ -53,4 +53,46 @@ describe("Nuxt composables", () => {
         busy.remove("a");
         expect(busy.has("a")).toBe(false);
     });
+
+    test("useCostBillingMode defaults to billed and persists mode toggles", async () => {
+        resetCostBillingModeForTest();
+        window.localStorage.removeItem("voicett:cost-billing-mode");
+        let modeApi!: ReturnType<typeof useCostBillingMode>;
+        const Host = defineComponent({
+            setup() {
+                modeApi = useCostBillingMode();
+                return () => null;
+            },
+        });
+        const wrapper = await mountSuspended(Host);
+        try {
+            expect(modeApi.billingMode.value).toBe("billed");
+            modeApi.setBillingMode("usage");
+            expect(modeApi.billingMode.value).toBe("usage");
+            expect(window.localStorage.getItem("voicett:cost-billing-mode")).toBe("usage");
+        } finally {
+            wrapper.unmount();
+            window.localStorage.removeItem("voicett:cost-billing-mode");
+            resetCostBillingModeForTest();
+        }
+    });
+
+    test("useAdminTimeZone resolves a valid timezone and short label after mount", async () => {
+        resetAdminTimeZoneForTest();
+        let tzApi!: ReturnType<typeof useAdminTimeZone>;
+        const Host = defineComponent({
+            setup() {
+                tzApi = useAdminTimeZone();
+                return () => null;
+            },
+        });
+        const wrapper = await mountSuspended(Host);
+        try {
+            expect(tzApi.timeZone.value.length).toBeGreaterThan(0);
+            expect(tzApi.timeZoneLabel.value.length).toBeGreaterThan(0);
+        } finally {
+            wrapper.unmount();
+            resetAdminTimeZoneForTest();
+        }
+    });
 });

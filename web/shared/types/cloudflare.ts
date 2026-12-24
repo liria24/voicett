@@ -67,6 +67,8 @@ export interface CloudflareCostSnapshot {
     estimated_monthly_usd: number;
     current_cycle_usd: number;
     base_plan_usd: number;
+    overage_monthly_usd: number;
+    overage_cycle_usd: number;
     billing_window?: CloudflareBillingWindow;
     breakdown: CloudflareCostBreakdownItem[];
     worker_summary: CloudflareWorkerSummary | null;

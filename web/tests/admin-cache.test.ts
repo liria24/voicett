@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, describe, expect, test } from "vitest";
 
 import { adminClientCache } from "../app/utils/admin-cache";
+import type { CloudflareCostSnapshot } from "../shared/types/cloudflare";
 import type { OverviewEnvelope } from "../shared/types/dashboard";
 import type { RailwayCostSnapshot } from "../shared/types/railway";
 import type { AdminSecuritySnapshot } from "../shared/types/security";
@@ -75,6 +76,11 @@ describe("adminClientCache.clearAll and dedup (WB-M21)", () => {
             cached: false,
             range: "24h",
             fetched_at: "2026-12-24T00:00:00Z",
+            base_plan_usd: 0,
+            metered_monthly_usd: 0,
+            metered_cycle_usd: 0,
+            overage_monthly_usd: 0,
+            overage_cycle_usd: 0,
             current_cycle_usd: 0,
             estimated_monthly_usd: 0,
             breakdown: [],
@@ -82,6 +88,29 @@ describe("adminClientCache.clearAll and dedup (WB-M21)", () => {
             volume: null,
             latest_deployment: null,
         } satisfies RailwayCostSnapshot);
+        adminClientCache.setCloudflareSummary({
+            configured: true,
+            available: true,
+            cached: false,
+            range: "24h",
+            plan: "paid",
+            script_name: "voicett-web",
+            fetched_at: "2026-12-24T00:00:00Z",
+            base_plan_usd: 5,
+            overage_monthly_usd: 0,
+            overage_cycle_usd: 0,
+            current_cycle_usd: 5,
+            estimated_monthly_usd: 5,
+            breakdown: [],
+            worker_summary: null,
+            d1: null,
+            metrics: [],
+            deployments: [],
+            latest_deployment: null,
+        } satisfies CloudflareCostSnapshot);
+        // Summary slot must stay isolated from the 24h chart range slot.
+        expect(adminClientCache.getCloudflare("24h")).toBeNull();
+        expect(adminClientCache.getCloudflareSummary()?.estimated_monthly_usd).toBe(5);
         adminClientCache.setFeedback("open", {
             timestamp: "2026-12-24T00:00:00Z",
             status: "open",
@@ -168,6 +197,7 @@ describe("adminClientCache.clearAll and dedup (WB-M21)", () => {
         expect(adminClientCache.getRailway("24h")).toBeNull();
         expect(adminClientCache.getRailwaySummary()).toBeNull();
         expect(adminClientCache.getCloudflare("24h")).toBeNull();
+        expect(adminClientCache.getCloudflareSummary()).toBeNull();
         expect(adminClientCache.getFeedback("open")).toBeNull();
         expect(adminClientCache.getSourceControl("open")).toBeNull();
         expect(adminClientCache.getSourceControlPackages()).toBeNull();

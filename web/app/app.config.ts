@@ -46,5 +46,36 @@ export default defineAppConfig({
                 content: "text-[13px]",
             },
         },
+        alert: {
+            compoundVariants: [
+                {
+                    color: "warning",
+                    variant: "subtle",
+                    class: {
+                        root: "bg-amber-50/80 text-amber-950 ring-amber-200 dark:bg-amber-950/35 dark:text-amber-100 dark:ring-amber-900/70",
+                        icon: "text-amber-700 dark:text-amber-400",
+                        description: "text-amber-900 dark:text-amber-200",
+                    },
+                },
+                {
+                    color: "error",
+                    variant: "subtle",
+                    class: {
+                        root: "bg-rose-50/80 text-rose-950 ring-rose-200 dark:bg-rose-950/35 dark:text-rose-100 dark:ring-rose-900/70",
+                        icon: "text-rose-700 dark:text-rose-400",
+                        description: "text-rose-900 dark:text-rose-200",
+                    },
+                },
+                {
+                    color: "success",
+                    variant: "subtle",
+                    class: {
+                        root: "bg-emerald-50/80 text-emerald-950 ring-emerald-200 dark:bg-emerald-950/35 dark:text-emerald-100 dark:ring-emerald-900/70",
+                        icon: "text-emerald-700 dark:text-emerald-400",
+                        description: "text-emerald-900 dark:text-emerald-200",
+                    },
+                },
+            ],
+        },
     },
 });

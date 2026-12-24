@@ -1,34 +1,104 @@
 const numberFormatter = new Intl.NumberFormat("en-US");
 
-const dateTimeFormatter = new Intl.DateTimeFormat("en-US", {
-    month: "short",
-    day: "numeric",
-    hour: "2-digit",
-    minute: "2-digit",
-    hour12: false,
-    timeZone: "UTC",
-});
+const MAX_FORMATTER_CACHE_ENTRIES = 64;
+const formatterCache = new Map<string, Intl.DateTimeFormat>();
 
-const clockTimeFormatter = new Intl.DateTimeFormat("en-US", {
-    hour: "2-digit",
-    minute: "2-digit",
-    hour12: false,
-    timeZone: "UTC",
-});
+const KNOWN_TZ_SHORT_LABELS: Readonly<Record<string, string>> = {
+    UTC: "UTC",
+    "Etc/UTC": "UTC",
+    "Etc/GMT": "UTC",
+    "Asia/Tokyo": "JST",
+    "Asia/Seoul": "KST",
+    "Asia/Singapore": "SGT",
+    "Asia/Shanghai": "CST",
+    "Asia/Hong_Kong": "HKT",
+    "Asia/Taipei": "CST",
+};
 
-const shortDateFormatter = new Intl.DateTimeFormat("en-US", {
-    month: "short",
-    day: "numeric",
-    timeZone: "UTC",
-});
+function normalizeTimeZone(timeZone?: string): string {
+    const trimmed = timeZone?.trim();
+    return trimmed && trimmed.length > 0 ? trimmed : "UTC";
+}
 
-const shortDateHourFormatter = new Intl.DateTimeFormat("en-US", {
-    month: "short",
-    day: "numeric",
-    hour: "2-digit",
-    hour12: false,
-    timeZone: "UTC",
-});
+function getCachedFormatter(
+    cacheKey: string,
+    options: Intl.DateTimeFormatOptions,
+): Intl.DateTimeFormat {
+    const hit = formatterCache.get(cacheKey);
+    if (hit) {
+        return hit;
+    }
+    let fmt: Intl.DateTimeFormat;
+    try {
+        fmt = new Intl.DateTimeFormat("en-US", options);
+    } catch {
+        fmt = new Intl.DateTimeFormat("en-US", { ...options, timeZone: "UTC" });
+    }
+    if (formatterCache.size >= MAX_FORMATTER_CACHE_ENTRIES) {
+        const firstKey = formatterCache.keys().next().value;
+        if (firstKey !== undefined) {
+            formatterCache.delete(firstKey);
+        }
+    }
+    formatterCache.set(cacheKey, fmt);
+    return fmt;
+}
+
+export function getTimeZoneShortLabel(timeZone?: string, refDate = new Date()): string {
+    const tz = normalizeTimeZone(timeZone);
+    const known = KNOWN_TZ_SHORT_LABELS[tz];
+    if (known) {
+        return known;
+    }
+    const fmt = getCachedFormatter(`tzName:${tz}`, {
+        timeZone: tz,
+        timeZoneName: "short",
+    });
+    const part = fmt.formatToParts(refDate).find((p) => p.type === "timeZoneName")?.value;
+    return part && part.trim().length > 0 ? part.trim() : tz;
+}
+
+function getDateTimeFormatter(timeZone?: string): Intl.DateTimeFormat {
+    const tz = normalizeTimeZone(timeZone);
+    return getCachedFormatter(`dateTime:${tz}`, {
+        month: "short",
+        day: "numeric",
+        hour: "2-digit",
+        minute: "2-digit",
+        hour12: false,
+        timeZone: tz,
+    });
+}
+
+function getClockTimeFormatter(timeZone?: string): Intl.DateTimeFormat {
+    const tz = normalizeTimeZone(timeZone);
+    return getCachedFormatter(`clockTime:${tz}`, {
+        hour: "2-digit",
+        minute: "2-digit",
+        hour12: false,
+        timeZone: tz,
+    });
+}
+
+function getShortDateFormatter(timeZone?: string): Intl.DateTimeFormat {
+    const tz = normalizeTimeZone(timeZone);
+    return getCachedFormatter(`shortDate:${tz}`, {
+        month: "short",
+        day: "numeric",
+        timeZone: tz,
+    });
+}
+
+function getShortDateHourFormatter(timeZone?: string): Intl.DateTimeFormat {
+    const tz = normalizeTimeZone(timeZone);
+    return getCachedFormatter(`shortDateHour:${tz}`, {
+        month: "short",
+        day: "numeric",
+        hour: "2-digit",
+        hour12: false,
+        timeZone: tz,
+    });
+}
 
 const calendarDateUtcFormatter = new Intl.DateTimeFormat("en-US", {
     month: "short",
@@ -39,12 +109,6 @@ const calendarDateUtcFormatter = new Intl.DateTimeFormat("en-US", {
 
 const shortMonthUtcFormatter = new Intl.DateTimeFormat("en-US", {
     month: "short",
-    timeZone: "UTC",
-});
-
-const cycleDateUtcFormatter = new Intl.DateTimeFormat("en-US", {
-    month: "short",
-    day: "numeric",
     timeZone: "UTC",
 });
 
@@ -113,7 +177,7 @@ export function formatAudioMs(ms: number): string {
     return formatDurationSeconds(Math.round(ms / 1000));
 }
 
-export function formatDateTime(iso: string | undefined): string {
+export function formatDateTime(iso: string | undefined, timeZone?: string): string {
     if (!iso) {
         return "-";
     }
@@ -121,10 +185,11 @@ export function formatDateTime(iso: string | undefined): string {
     if (Number.isNaN(d.getTime())) {
         return iso;
     }
-    return `${dateTimeFormatter.format(d)} UTC`;
+    const tz = normalizeTimeZone(timeZone);
+    return `${getDateTimeFormatter(tz).format(d)} ${getTimeZoneShortLabel(tz, d)}`;
 }
 
-export function formatClockTime(iso: string | undefined): string {
+export function formatClockTime(iso: string | undefined, timeZone?: string): string {
     if (!iso) {
         return "";
     }
@@ -132,24 +197,44 @@ export function formatClockTime(iso: string | undefined): string {
     if (Number.isNaN(d.getTime())) {
         return "";
     }
-    return clockTimeFormatter.format(d);
+    return getClockTimeFormatter(timeZone).format(d);
 }
 
 export function formatShortTime(
     unixSeconds: number,
     range: "1h" | "6h" | "24h" | "3d" | "7d" | "30d",
+    timeZone?: string,
 ): string {
     const d = new Date(unixSeconds * 1000);
     if (Number.isNaN(d.getTime())) {
         return "";
     }
     if (range === "1h" || range === "6h" || range === "24h") {
-        return clockTimeFormatter.format(d);
+        return getClockTimeFormatter(timeZone).format(d);
     }
     if (range === "30d") {
-        return shortDateFormatter.format(d);
+        return getShortDateFormatter(timeZone).format(d);
     }
-    return shortDateHourFormatter.format(d);
+    return getShortDateHourFormatter(timeZone).format(d);
+}
+
+export function formatSlotRange(
+    startUnix: number,
+    stepSeconds: number,
+    range: "24h" | "7d" | "30d",
+    timeZone?: string,
+): string {
+    const tz = normalizeTimeZone(timeZone);
+    const start = new Date(startUnix * 1000);
+    if (Number.isNaN(start.getTime())) {
+        return "";
+    }
+    if (range === "30d") {
+        return `${getShortDateFormatter(tz).format(start)} (${getTimeZoneShortLabel(tz, start)})`;
+    }
+    const end = new Date((startUnix + Math.max(60, stepSeconds)) * 1000);
+    const tzLabel = getTimeZoneShortLabel(tz, start);
+    return `${getShortDateFormatter(tz).format(start)}, ${getClockTimeFormatter(tz).format(start)}–${getClockTimeFormatter(tz).format(end)} ${tzLabel}`;
 }
 
 export function formatCalendarDayUtc(dayIso: string): string {
@@ -168,13 +253,14 @@ export function formatShortMonthUtc(dayIso: string): string {
     return shortMonthUtcFormatter.format(d);
 }
 
-export function formatHourRange(startUnix: number, endUnix: number): string {
+export function formatHourRange(startUnix: number, endUnix: number, timeZone?: string): string {
     const start = new Date(startUnix * 1000);
     const end = new Date(endUnix * 1000);
     if (Number.isNaN(start.getTime()) || Number.isNaN(end.getTime())) {
         return "";
     }
-    return `${shortDateFormatter.format(start)}, ${clockTimeFormatter.format(start)}-${clockTimeFormatter.format(end)} UTC`;
+    const tz = normalizeTimeZone(timeZone);
+    return `${getShortDateFormatter(tz).format(start)}, ${getClockTimeFormatter(tz).format(start)}-${getClockTimeFormatter(tz).format(end)} ${getTimeZoneShortLabel(tz, start)}`;
 }
 
 export function formatProviderName(provider: string): string {
@@ -267,9 +353,10 @@ export function formatRailwayPlan(plan: string | null | undefined): string | und
     }
 }
 
-export function formatCycleRangeUtc(
+export function formatCycleRange(
     startIso: string | null | undefined,
     endIso: string | null | undefined,
+    timeZone?: string,
 ): string | undefined {
     if (!startIso || !endIso) {
         return undefined;
@@ -279,7 +366,15 @@ export function formatCycleRangeUtc(
     if (Number.isNaN(start.getTime()) || Number.isNaN(end.getTime())) {
         return undefined;
     }
-    return `${cycleDateUtcFormatter.format(start)} – ${cycleDateUtcFormatter.format(end)}`;
+    const fmt = getShortDateFormatter(timeZone);
+    return `${fmt.format(start)} – ${fmt.format(end)}`;
+}
+
+export function formatCycleRangeUtc(
+    startIso: string | null | undefined,
+    endIso: string | null | undefined,
+): string | undefined {
+    return formatCycleRange(startIso, endIso, "UTC");
 }
 
 export function formatRunRateWindow(observedHours: number | undefined): string {
@@ -295,7 +390,11 @@ export function formatRunRateWindow(observedHours: number | undefined): string {
     return `${Math.max(1, Math.round(observedHours))}h run-rate`;
 }
 
-export function formatRelativeTime(iso: string | undefined, nowMs = Date.now()): string {
+export function formatRelativeTime(
+    iso: string | undefined,
+    nowMs = Date.now(),
+    timeZone?: string,
+): string {
     if (!iso) {
         return "-";
     }
@@ -319,7 +418,7 @@ export function formatRelativeTime(iso: string | undefined, nowMs = Date.now()):
     if (diffDays < 30) {
         return `${diffDays}d ago`;
     }
-    return shortDateFormatter.format(new Date(ts));
+    return getShortDateFormatter(timeZone).format(new Date(ts));
 }
 
 export function formatSecuritySeverity(severity: string): string {

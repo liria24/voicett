@@ -30,7 +30,9 @@ const windowOptions: readonly SegmentedOption<UptimeWindow>[] = [
     { value: "90d", label: "90d" },
 ];
 
+const { timeZone } = useAdminTimeZone();
 const hoverIndex = ref<number | null>(null);
+const pinnedIndex = ref<number | null>(null);
 const barsContainerRef = ref<HTMLElement | null>(null);
 let cachedBarsRect: { left: number; width: number } | null = null;
 let resizeObserver: ResizeObserver | null = null;
@@ -46,29 +48,84 @@ function syncBarsRect(): { left: number; width: number } | null {
     return cachedBarsRect;
 }
 
+function resolveIndexFromClientX(clientX: number): number | null {
+    const count = buckets.value.length;
+    if (count === 0) {
+        return null;
+    }
+    const rect = cachedBarsRect ?? syncBarsRect();
+    if (!rect || rect.width <= 0) {
+        return null;
+    }
+    const ratio = (clientX - rect.left) / rect.width;
+    return Math.min(count - 1, Math.max(0, Math.floor(ratio * count)));
+}
+
 function onBarsPointerEnter(): void {
     syncBarsRect();
 }
 
 function onBarsPointerLeave(): void {
-    hoverIndex.value = null;
+    hoverIndex.value = pinnedIndex.value;
     cachedBarsRect = null;
 }
 
 function onBarsPointerMove(event: PointerEvent): void {
+    if (event.pointerType === "touch") {
+        return;
+    }
+    const idx = resolveIndexFromClientX(event.clientX);
+    if (idx !== null && hoverIndex.value !== idx) {
+        hoverIndex.value = idx;
+    }
+}
+
+function onBarsClick(event: MouseEvent): void {
+    const idx = resolveIndexFromClientX(event.clientX);
+    if (idx === null) {
+        pinnedIndex.value = null;
+        hoverIndex.value = null;
+        return;
+    }
+    if (pinnedIndex.value === idx) {
+        pinnedIndex.value = null;
+        hoverIndex.value = null;
+    } else {
+        pinnedIndex.value = idx;
+        hoverIndex.value = idx;
+    }
+}
+
+function onBarsKeyDown(event: KeyboardEvent): void {
     const count = buckets.value.length;
     if (count === 0) {
         return;
     }
-    const rect = cachedBarsRect ?? syncBarsRect();
-    if (!rect || rect.width <= 0) {
+    const cur = hoverIndex.value ?? count - 1;
+    let next: number;
+    if (event.key === "ArrowLeft") {
+        next = Math.max(0, cur - 1);
+    } else if (event.key === "ArrowRight") {
+        next = Math.min(count - 1, cur + 1);
+    } else if (event.key === "Home") {
+        next = 0;
+    } else if (event.key === "End") {
+        next = count - 1;
+    } else if (event.key === "Escape") {
+        pinnedIndex.value = null;
+        hoverIndex.value = null;
+        return;
+    } else {
         return;
     }
-    const ratio = (event.clientX - rect.left) / rect.width;
-    const idx = Math.min(count - 1, Math.max(0, Math.floor(ratio * count)));
-    if (hoverIndex.value !== idx) {
-        hoverIndex.value = idx;
-    }
+    event.preventDefault();
+    pinnedIndex.value = next;
+    hoverIndex.value = next;
+}
+
+function onBarsBlur(): void {
+    pinnedIndex.value = null;
+    hoverIndex.value = null;
 }
 
 function bindResizeObserver(): void {
@@ -102,6 +159,7 @@ watch(
     () => props.window,
     () => {
         hoverIndex.value = null;
+        pinnedIndex.value = null;
         cachedBarsRect = null;
     },
 );
@@ -192,9 +250,9 @@ function statusText(status: UptimeStatus): string {
 
 function bucketHeading(bucket: AdminUptimeBucket): string {
     if (props.window === "72h") {
-        return formatHourRange(bucket.start_unix, bucket.end_unix);
+        return formatHourRange(bucket.start_unix, bucket.end_unix, timeZone.value);
     }
-    return formatCalendarDayUtc(bucket.label);
+    return `${formatCalendarDayUtc(bucket.label)} (UTC)`;
 }
 
 function bucketIncidentDetail(
@@ -218,7 +276,7 @@ function bucketIncidentDetail(
             restarts > 0 ? (restarts === 1 ? " (restart)" : ` (${restarts} restarts)`) : "";
         return {
             text: `${formatDurationMinutes(degMins)} degraded${suffix}`,
-            toneClass: "text-amber-600 dark:text-amber-400",
+            toneClass: "text-amber-700 dark:text-amber-400",
         };
     }
     return {
@@ -230,6 +288,16 @@ function bucketIncidentDetail(
 const hoveredIncident = computed(() =>
     hoveredBucket.value ? bucketIncidentDetail(hoveredBucket.value) : null,
 );
+
+const srAnnouncement = computed(() => {
+    const bucket = hoveredBucket.value;
+    if (!bucket) {
+        return "";
+    }
+    const pct = bucket.status !== "no_data" ? ` ${bucket.uptime_pct.toFixed(1)}%` : "";
+    const inc = hoveredIncident.value ? ` (${hoveredIncident.value.text})` : "";
+    return `${bucketHeading(bucket)}: ${statusText(bucket.status)}${pct}${inc}`;
+});
 </script>
 
 <template>
@@ -283,14 +351,18 @@ const hoveredIncident = computed(() =>
         <div v-else class="relative" @pointerleave="onBarsPointerLeave">
             <div
                 ref="barsContainerRef"
-                class="group/bars flex h-8 items-stretch"
+                tabindex="0"
+                class="group/bars flex h-8 cursor-pointer items-stretch rounded-sm focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-neutral-900 dark:focus-visible:ring-white"
                 :class="
                     props.window === '90d' ? 'gap-px sm:gap-0.5' : 'gap-px sm:gap-0.5 md:gap-0.75'
                 "
                 role="img"
-                aria-label="Service uptime history"
+                aria-label="Service uptime history. Use left and right arrow keys or tap to inspect intervals."
                 @pointerenter="onBarsPointerEnter"
                 @pointermove="onBarsPointerMove"
+                @click="onBarsClick"
+                @keydown="onBarsKeyDown"
+                @blur="onBarsBlur"
             >
                 <div
                     v-for="(bucket, idx) in buckets"
@@ -336,6 +408,7 @@ const hoveredIncident = computed(() =>
                     {{ hoveredIncident.text }}
                 </p>
             </div>
+            <span class="sr-only" aria-live="polite">{{ srAnnouncement }}</span>
         </div>
 
         <div

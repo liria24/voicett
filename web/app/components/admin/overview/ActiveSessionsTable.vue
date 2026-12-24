@@ -87,7 +87,7 @@ defineProps<{
                             :class="
                                 sess.auto_read_vc_chat
                                     ? 'text-neutral-950 dark:text-white'
-                                    : 'text-neutral-400 dark:text-neutral-500'
+                                    : 'text-neutral-500 dark:text-neutral-400'
                             "
                         >
                             {{ sess.auto_read_vc_chat ? "On" : "Off" }}

@@ -40,6 +40,7 @@ export default defineMcpResource({
                 railway_estimated_monthly_usd: railway.available
                     ? railway.estimated_monthly_usd
                     : null,
+                railway_metered_monthly_usd: railway.available ? railway.metered_monthly_usd : null,
                 railway_current_cycle_usd: railway.available ? railway.current_cycle_usd : null,
                 latest_deployment_status: railway.latest_deployment?.status ?? null,
             },

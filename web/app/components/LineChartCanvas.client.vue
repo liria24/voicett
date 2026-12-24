@@ -22,22 +22,24 @@ import type { ChartSeries, ChartVerticalMarker } from "./LineChart.vue";
 interface PlotRow {
     idx: number;
     seriesId: string;
-    value: number;
+    value: number | null;
 }
 
 const props = defineProps<{
     title: string;
     labels: string[];
+    tooltipLabels?: string[];
     series: ChartSeries[];
     unit?: string;
     rightUnit?: string;
+    emptyValueLabel?: string;
     markers?: ChartVerticalMarker[];
     aspectRatio: number;
 }>();
 
 const chartUid = useId().replaceAll(/[^a-zA-Z0-9_-]/g, "");
 
-const monotoneCurve: ChartCurve = {
+const monotoneCurve = computed<ChartCurve>(() => ({
     line: (points) => buildMonotonePath(points.map(([x, y]) => ({ x, y }))),
     area: (top, bottom) => {
         if (top.length === 0 || bottom.length === 0) {
@@ -50,6 +52,11 @@ const monotoneCurve: ChartCurve = {
             return "";
         }
         if (top.length === 1) {
+            // Only draw a narrow strip when the entire dataset is 1 point;
+            // on multi-slot gapped series, isolated points are rendered cleanly as dots.
+            if (props.labels.length > 1) {
+                return "";
+            }
             const half = 8;
             const x0 = (firstTop[0] - half).toFixed(1);
             const x1 = (firstTop[0] + half).toFixed(1);
@@ -60,7 +67,7 @@ const monotoneCurve: ChartCurve = {
         const topPath = buildMonotonePath(top.map(([x, y]) => ({ x, y })));
         return `${topPath} L${lastBottom[0].toFixed(1)},${lastBottom[1].toFixed(1)} L${firstBottom[0].toFixed(1)},${firstBottom[1].toFixed(1)} Z`;
     },
-};
+}));
 
 const leftSeries = computed(() => props.series.filter((s) => s.yAxis !== "right"));
 const rightSeries = computed(() => props.series.filter((s) => s.yAxis === "right"));
@@ -79,6 +86,22 @@ const seriesById = computed(() => {
     });
     return map;
 });
+
+const populatedIndices = computed<number[]>(() => {
+    const out: number[] = [];
+    for (let i = 0; i < props.labels.length; i++) {
+        const hasVal = props.series.some((s) => {
+            const v = s.values[i];
+            return typeof v === "number" && Number.isFinite(v);
+        });
+        if (hasVal) {
+            out.push(i);
+        }
+    }
+    return out;
+});
+
+const hasNullSlots = computed(() => populatedIndices.value.length < props.labels.length);
 
 const validMarkers = computed<ChartVerticalMarker[]>(() => {
     const xMax = Math.max(0, props.labels.length - 1);
@@ -111,38 +134,68 @@ const chartDefinition = computed(() => {
     }));
 
     const rowsBySeriesId = new Map<string, PlotRow[]>();
+    const dotRowsBySeriesId = new Map<
+        string,
+        Array<{ idx: number; seriesId: string; value: number }>
+    >();
     for (const s of props.series) {
-        rowsBySeriesId.set(
-            s.id,
-            props.labels.map((_, i) => ({
+        const rows: PlotRow[] = props.labels.map((_, i) => {
+            const raw = s.values[i];
+            return {
                 idx: i,
                 seriesId: s.id,
-                value: Number.isFinite(s.values[i]) ? Math.max(0, s.values[i] ?? 0) : 0,
-            })),
-        );
+                value: typeof raw === "number" && Number.isFinite(raw) ? Math.max(0, raw) : null,
+            };
+        });
+        rowsBySeriesId.set(s.id, rows);
+
+        // Render visible dot markers for isolated points (or single-point datasets) so
+        // non-contiguous active slots never disappear between null gaps.
+        const isolatedDots: Array<{ idx: number; seriesId: string; value: number }> = [];
+        for (let i = 0; i < rows.length; i++) {
+            const cur = rows[i]!;
+            if (cur.value === null) {
+                continue;
+            }
+            const prevVal = i > 0 ? rows[i - 1]!.value : null;
+            const nextVal = i < rows.length - 1 ? rows[i + 1]!.value : null;
+            if (isSinglePoint || (prevVal === null && nextVal === null)) {
+                isolatedDots.push({ idx: cur.idx, seriesId: cur.seriesId, value: cur.value });
+            }
+        }
+        if (isolatedDots.length > 0) {
+            dotRowsBySeriesId.set(s.id, isolatedDots);
+        }
     }
+
+    const activeCurve = monotoneCurve.value;
 
     function buildAxisMarks<YScale extends "y2" | undefined = undefined>(
         seriesList: readonly ChartSeries[],
         yScale?: YScale,
     ) {
-        const areas = seriesList.map((s) => {
+        const areas = seriesList.flatMap((s) => {
+            if (s.fill === false) {
+                return [];
+            }
             const idx = seriesById.value.get(s.id)?.order ?? 0;
             const gradId = gradients[idx]?.id ?? `area-${chartUid}-${idx}`;
             const rows = rowsBySeriesId.get(s.id) ?? [];
-            return decorative(
-                areaY(rows, {
-                    x: "idx",
-                    y1: 0,
-                    y2: "value",
-                    z: "seriesId",
-                    color: "seriesId",
-                    yScale,
-                    curve: monotoneCurve,
-                    fill: `url(#${gradId})`,
-                    fillOpacity: 1,
-                }),
-            );
+            return [
+                decorative(
+                    areaY(rows, {
+                        x: "idx",
+                        y1: 0,
+                        y2: "value",
+                        z: "seriesId",
+                        color: "seriesId",
+                        yScale,
+                        curve: activeCurve,
+                        fill: `url(#${gradId})`,
+                        fillOpacity: 1,
+                    }),
+                ),
+            ];
         });
         const lines = seriesList.map((s) => {
             const rows = rowsBySeriesId.get(s.id) ?? [];
@@ -153,31 +206,34 @@ const chartDefinition = computed(() => {
                 z: "seriesId",
                 color: "seriesId",
                 yScale,
-                curve: monotoneCurve,
+                curve: activeCurve,
                 strokeWidth: 1.75,
                 strokeDasharray: s.dashed ? "4 3" : undefined,
                 lineCap: "round",
                 lineJoin: "round",
             });
         });
-        const dots = isSinglePoint
-            ? seriesList.map((s) => {
-                  const rows = rowsBySeriesId.get(s.id) ?? [];
-                  return decorative(
-                      dot(rows, {
-                          id: `${s.id}-dot`,
-                          x: "idx",
-                          y: "value",
-                          z: "seriesId",
-                          color: "seriesId",
-                          yScale,
-                          r: 4,
-                          stroke: "var(--chart-ring)",
-                          strokeWidth: 1.5,
-                      }),
-                  );
-              })
-            : [];
+        const dots = seriesList.flatMap((s) => {
+            const dotRows = dotRowsBySeriesId.get(s.id);
+            if (!dotRows || dotRows.length === 0) {
+                return [];
+            }
+            return [
+                decorative(
+                    dot(dotRows, {
+                        id: `${s.id}-dot`,
+                        x: "idx",
+                        y: "value",
+                        z: "seriesId",
+                        color: "seriesId",
+                        yScale,
+                        r: 3.5,
+                        stroke: "var(--chart-ring)",
+                        strokeWidth: 1.5,
+                    }),
+                ),
+            ];
+        });
         return { areas, lines, dots };
     }
 
@@ -263,7 +319,8 @@ const chartDefinition = computed(() => {
         },
         svgAnimation: false,
         focus: "group-x" as const,
-        maxFocusDistance: Number.POSITIVE_INFINITY,
+        // Prevent crosshair from snapping across wide idle/outage gaps onto distant active points.
+        maxFocusDistance: hasNullSlots.value ? 28 : Number.POSITIVE_INFINITY,
     };
 
     if (hasRightAxis.value) {
@@ -353,18 +410,44 @@ const resolvedSeriesMeta = computed(() =>
 const nearbyMarkersByIndex = computed<Map<number, ChartVerticalMarker[]>>(() => {
     const map = new Map<number, ChartVerticalMarker[]>();
     const maxIdx = props.labels.length - 1;
-    if (maxIdx < 0 || validMarkers.value.length === 0) {
+    const populated = populatedIndices.value;
+    if (maxIdx < 0 || validMarkers.value.length === 0 || populated.length === 0) {
         return map;
     }
+    const populatedSet = new Set(populated);
+    const pushMarker = (idx: number, marker: ChartVerticalMarker): void => {
+        const list = map.get(idx);
+        if (!list) {
+            map.set(idx, [marker]);
+        } else if (list.length < 2 && !list.some((m) => m.id === marker.id)) {
+            list.push(marker);
+        }
+    };
+
     for (const marker of validMarkers.value) {
         const minI = Math.max(0, Math.ceil(marker.x - 0.65));
         const maxI = Math.min(maxIdx, Math.floor(marker.x + 0.65));
+        let attached = false;
         for (let i = minI; i <= maxI; i++) {
-            const list = map.get(i);
-            if (!list) {
-                map.set(i, [marker]);
-            } else if (list.length < 2) {
-                list.push(marker);
+            if (populatedSet.has(i)) {
+                pushMarker(i, marker);
+                attached = true;
+            }
+        }
+        // If a deployment landed inside a null gap, attach it to the nearest populated point(s)
+        // on either side so operators can still inspect it via tooltip.
+        if (!attached) {
+            let bestDist = Number.POSITIVE_INFINITY;
+            let nearestIdx: number | null = null;
+            for (const pIdx of populated) {
+                const dist = Math.abs(pIdx - marker.x);
+                if (dist < bestDist) {
+                    bestDist = dist;
+                    nearestIdx = pIdx;
+                }
+            }
+            if (nearestIdx !== null) {
+                pushMarker(nearestIdx, marker);
             }
         }
     }
@@ -374,6 +457,7 @@ const nearbyMarkersByIndex = computed<Map<number, ChartVerticalMarker[]>>(() => 
 // Cache computed tooltip payloads per xIdx; resets automatically when series/labels/markers change.
 const tooltipCache = computed<Map<number, TooltipDisplay>>(() => {
     void props.labels;
+    void props.tooltipLabels;
     void resolvedSeriesMeta.value;
     void nearbyMarkersByIndex.value;
     void props.series;
@@ -391,7 +475,7 @@ function buildTooltipDisplay(points: readonly ChartPoint<unknown>[]): TooltipDis
         }
     }
 
-    const title = xIdx >= 0 ? (props.labels[xIdx] ?? "") : "";
+    const title = xIdx >= 0 ? (props.tooltipLabels?.[xIdx] ?? props.labels[xIdx] ?? "") : "";
     const metaList = resolvedSeriesMeta.value;
     const rows: TooltipRowDisplay[] = [];
 
@@ -452,7 +536,10 @@ function buildTooltipDisplay(points: readonly ChartPoint<unknown>[]): TooltipDis
                 >
                     {{ tip.title }}
                 </p>
-                <div class="space-y-1">
+                <p v-if="tip.rows.length === 0" class="text-neutral-500 dark:text-neutral-400">
+                    {{ emptyValueLabel ?? "No samples" }}
+                </p>
+                <div v-else class="space-y-1">
                     <div
                         v-for="row in tip.rows"
                         :key="row.id"

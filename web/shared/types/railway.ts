@@ -42,6 +42,7 @@ export interface RailwayDeploymentInfo {
 
 export interface RailwayBillingMeta {
     plan: string | null;
+    base_plan_usd: number;
     included_credit_usd: number | null;
     cycle_start: string | null;
     cycle_end: string | null;
@@ -49,6 +50,7 @@ export interface RailwayBillingMeta {
     project_created_at: string | null;
     observed_hours: number;
     cycle_forecast_usd: number;
+    metered_cycle_forecast_usd: number;
 }
 
 export interface RailwayCostSnapshot {
@@ -58,6 +60,11 @@ export interface RailwayCostSnapshot {
     cached: boolean;
     error?: string;
     range: CostRange;
+    base_plan_usd: number;
+    metered_monthly_usd: number;
+    metered_cycle_usd: number;
+    overage_monthly_usd: number;
+    overage_cycle_usd: number;
     estimated_monthly_usd: number;
     current_cycle_usd: number;
     billing?: RailwayBillingMeta;

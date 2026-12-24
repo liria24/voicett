@@ -12,8 +12,8 @@ import {
 describe("chart-format helpers (WR-M06)", () => {
     test("computeNiceMax picks clean axis upper bounds", () => {
         expect(computeNiceMax([{ values: [] }])).toBe(1);
-        expect(computeNiceMax([{ values: [0, 0, Number.NaN] }])).toBe(1);
-        expect(computeNiceMax([{ values: [12, 34, 88] }])).toBe(100);
+        expect(computeNiceMax([{ values: [0, null, undefined, Number.NaN] }])).toBe(1);
+        expect(computeNiceMax([{ values: [12, null, 34, 88] }])).toBe(100);
         expect(computeNiceMax([{ values: [0.12, 0.45] }])).toBeCloseTo(0.8, 6);
         expect(computeNiceMax([{ values: [180] }, { values: [350] }])).toBe(400);
     });
@@ -27,6 +27,8 @@ describe("chart-format helpers (WR-M06)", () => {
         expect(computeXTickValues(1)).toEqual([0]);
         expect(computeXTickValues(4)).toEqual([0, 1, 2, 3]);
         expect(computeXTickValues(24)).toEqual([0, 6, 12, 18, 23]);
+        expect(computeXTickValues(56, 3)).toEqual([0, 28, 55]);
+        expect(computeXTickValues(24, 3)).toEqual([0, 12, 23]);
     });
 
     test("formatYAxisTick scales precision based on axis max", () => {

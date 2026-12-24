@@ -25,7 +25,7 @@ const emit = defineEmits<{
 <template>
     <!-- Fixed-geometry 3-repository overview & scope selector strip (zero CLS) -->
     <div
-        class="mt-6 grid grid-cols-1 gap-px overflow-hidden rounded-xl border border-neutral-200 bg-neutral-200 md:grid-cols-3 dark:border-neutral-800 dark:bg-neutral-800"
+        class="grid grid-cols-1 gap-px overflow-hidden rounded-xl border border-neutral-200 bg-neutral-200 md:grid-cols-3 dark:border-neutral-800 dark:bg-neutral-800"
         role="region"
         aria-label="Monitored repositories"
     >
@@ -35,7 +35,7 @@ const emit = defineEmits<{
             class="group relative flex min-h-20.5 flex-col justify-between transition-colors duration-150"
             :class="
                 selectedRepo === repo.full_name
-                    ? 'bg-neutral-100/90 dark:bg-neutral-900'
+                    ? 'bg-neutral-100 ring-1 ring-inset ring-neutral-900/15 dark:bg-neutral-900 dark:ring-white/20'
                     : 'bg-white hover:bg-neutral-50 dark:bg-neutral-950 dark:hover:bg-neutral-900/60'
             "
         >
@@ -61,8 +61,21 @@ const emit = defineEmits<{
                     >
                         {{ repo.name }}
                     </span>
-                    <span class="shrink-0 text-[13px] text-neutral-500 dark:text-neutral-400">
+                    <span
+                        class="shrink-0 text-[13px]"
+                        :class="
+                            selectedRepo === repo.full_name
+                                ? 'text-neutral-600 dark:text-neutral-300'
+                                : 'text-neutral-500 dark:text-neutral-400'
+                        "
+                    >
                         {{ repo.owner }}
+                    </span>
+                    <span
+                        v-if="selectedRepo === repo.full_name"
+                        class="shrink-0 text-[13px] font-medium text-neutral-950 dark:text-white"
+                    >
+                        · Active
                     </span>
                 </div>
 
@@ -71,7 +84,9 @@ const emit = defineEmits<{
                     :class="
                         repo.error
                             ? 'text-amber-700 dark:text-amber-400'
-                            : 'text-neutral-500 dark:text-neutral-400'
+                            : selectedRepo === repo.full_name
+                              ? 'text-neutral-600 dark:text-neutral-300'
+                              : 'text-neutral-500 dark:text-neutral-400'
                     "
                     :title="repo.error"
                 >
@@ -106,7 +121,7 @@ const emit = defineEmits<{
                 :href="repo.url"
                 target="_blank"
                 rel="noopener noreferrer"
-                class="absolute right-3 top-3 inline-flex items-center rounded p-1 text-neutral-400 transition-colors duration-150 hover:text-neutral-950 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-neutral-900 dark:text-neutral-500 dark:hover:text-white dark:focus-visible:ring-white"
+                class="absolute right-3 top-3 inline-flex items-center rounded p-1 text-neutral-500 transition-colors duration-150 hover:text-neutral-950 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-neutral-900 dark:text-neutral-400 dark:hover:text-white dark:focus-visible:ring-white"
                 :aria-label="`Open ${repo.full_name} on GitHub`"
             >
                 <UIcon name="i-ph-arrow-up-right" class="size-4" />

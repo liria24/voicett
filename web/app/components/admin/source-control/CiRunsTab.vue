@@ -102,7 +102,7 @@ const emit = defineEmits<{
                         class="hidden whitespace-nowrap py-2.5 pr-4 font-mono text-[13px] text-neutral-600 sm:table-cell dark:text-neutral-300"
                     >
                         {{ run.branch ?? "-" }}
-                        <span v-if="run.sha" class="ml-1 text-neutral-400 dark:text-neutral-500">
+                        <span v-if="run.sha" class="ml-1 text-neutral-500 dark:text-neutral-400">
                             {{ run.sha.slice(0, 7) }}
                         </span>
                     </td>
