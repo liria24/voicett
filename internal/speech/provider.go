@@ -16,19 +16,20 @@ import (
 	"unicode/utf8"
 
 	"github.com/liria24/voicett/internal/store"
+	"golang.org/x/text/unicode/norm"
 )
 
 const (
-	// DefaultTTSCacheMaxBytes caps /data/tts_cache.db at 256 MiB via Window-LRU + time-decaying LFU.
-	DefaultTTSCacheMaxBytes int64 = 256 * 1024 * 1024
+	// DefaultTTSCacheMaxBytes caps /data/audio_cache.db at 64 MiB via Window-LRU + time-decaying LFU.
+	DefaultTTSCacheMaxBytes int64 = 64 * 1024 * 1024
 
 	// minBurstBoostRunes excludes short reusable phrases (<= 20 runes) from burst speed-boost
 	// so hype/chat bursts still hit and populate normal-speed cache entries.
 	minBurstBoostRunes = 21
-	// maxCacheableChunkRunes skips caching long one-off sentences (> 55 runes) to avoid
+	// maxCacheableChunkRunes skips caching long one-off sentences (> 70 runes) to avoid
 	// SQLite write/WAL/Window churn for ultra-low-repeat utterances.
-	maxCacheableChunkRunes = 55
-	// maxCacheableOpusBytes bounds the largest individual Opus blob admitted to tts_cache.db.
+	maxCacheableChunkRunes = 70
+	// maxCacheableOpusBytes bounds the largest individual Opus blob admitted to audio_cache.db.
 	maxCacheableOpusBytes = 32 * 1024
 
 	MinSpeedScale = 0.50
@@ -59,6 +60,17 @@ var ErrOpusRescaleUnsupported = errors.New("speech: opus rescaling unavailable w
 // OpusRescaler rescales a 4-byte LE length-prefixed 24 kHz mono Opus stream by linear gainRatio.
 type OpusRescaler interface {
 	RescaleOpus24kMono(blob []byte, gainRatio float64) ([]byte, error)
+}
+
+// OpusRescaler48k rescales a 4-byte LE length-prefixed 48 kHz mono Opus stream by linear gainRatio.
+type OpusRescaler48k interface {
+	RescaleOpus48kMono(blob []byte, gainRatio float64) ([]byte, error)
+}
+
+// IdleDrainable is implemented by pooled native resources (such as libopus pools) that can
+// destroy idle C allocations on 0-VC idle transitions without permanently closing the pool.
+type IdleDrainable interface {
+	DrainIdle()
 }
 
 // SynthesisRequest describes a single chunk synthesis request routed to a SpeechProvider.
@@ -213,30 +225,88 @@ func NormalizeRequest(req SynthesisRequest) SynthesisRequest {
 	return out
 }
 
+// normalizeCacheText canonicalizes surface variants for audio cache keys without altering
+// the text sent to TTS engines. It applies NFKC, ASCII lowercasing, collapsing 3+ consecutive
+// 'w' laughter runs to "www", normalizing and deduplicating consecutive '！'/'？', and trimming
+// trailing Japanese periods ('。'). Trailing '！' and '？' are strictly preserved because both
+// VOICEVOX and Chibi-TTS use them to control sentence-final prosody.
+func normalizeCacheText(s string) string {
+	nfkc := strings.TrimSpace(norm.NFKC.String(s))
+	if nfkc == "" {
+		return ""
+	}
+	var b strings.Builder
+	b.Grow(len(nfkc))
+	wRun := 0
+	var prevEmitted rune
+	for _, r := range nfkc {
+		if r >= 'A' && r <= 'Z' {
+			r = 'a' + (r - 'A')
+		}
+		switch r {
+		case '!':
+			r = '！'
+		case '?':
+			r = '？'
+		}
+		if r == 'w' {
+			wRun++
+			if wRun > 3 {
+				continue
+			}
+		} else {
+			wRun = 0
+		}
+		if (r == '！' || r == '？') && prevEmitted == r {
+			continue
+		}
+		b.WriteRune(r)
+		prevEmitted = r
+	}
+	out := b.String()
+	if trimmed := strings.TrimRight(out, "。"); trimmed != "" {
+		return trimmed
+	}
+	return out
+}
+
+func quantizeCacheSpeed(speed float64) float64 {
+	return math.Round(speed*20.0) / 20.0
+}
+
+func quantizeCachePitch(provider string, nativePitch float64) float64 {
+	q := math.Round(NormalizePitchToScale(provider, nativePitch)*2.0) / 2.0
+	if math.Abs(q) < 1e-9 {
+		return 0.0
+	}
+	return q
+}
+
 // CacheKeyV3 computes the deterministic SHA-256 cache key isolating provider, voice/style,
-// clamped acoustic parameters, volume, and normalized text.
+// quantized acoustic parameters, volume, and cache-normalized text.
 func CacheKeyV3(req SynthesisRequest) (cacheKey string, textHash string) {
-	norm := NormalizeRequest(req)
-	th := sha256.Sum256([]byte(norm.Text))
+	normReq := NormalizeRequest(req)
+	cacheText := normalizeCacheText(normReq.Text)
+	th := sha256.Sum256([]byte(cacheText))
 	textHash = hex.EncodeToString(th[:])
 
-	voiceKey := norm.VoiceID
-	if norm.Provider == ProviderVoicevox {
-		voiceKey = fmt.Sprintf("style:%d", norm.StyleID)
+	voiceKey := normReq.VoiceID
+	if normReq.Provider == ProviderVoicevox {
+		voiceKey = fmt.Sprintf("style:%d", normReq.StyleID)
 	}
 	alphaKey := "default"
-	if norm.AlphaScale != nil {
-		alphaKey = fmt.Sprintf("%.3f", *norm.AlphaScale)
+	if normReq.AlphaScale != nil {
+		alphaKey = fmt.Sprintf("%.3f", *normReq.AlphaScale)
 	}
 
-	rawKey := fmt.Sprintf("v3|%s|%s|spd%.2f|pit%.3f|alp%s|vol%d|%s",
-		norm.Provider,
+	rawKey := fmt.Sprintf("v3|%s|%s|spd%.2f|pit%.1f|alp%s|vol%d|%s",
+		normReq.Provider,
 		voiceKey,
-		norm.SpeedScale,
-		norm.PitchScale,
+		quantizeCacheSpeed(normReq.SpeedScale),
+		quantizeCachePitch(normReq.Provider, normReq.PitchScale),
 		alphaKey,
-		norm.VolumePercent,
-		norm.Text,
+		normReq.VolumePercent,
+		cacheText,
 	)
 	full := sha256.Sum256([]byte(rawKey))
 	cacheKey = hex.EncodeToString(full[:])
@@ -287,6 +357,7 @@ type Router struct {
 	nowFn           func() time.Time
 	telemetry       *TelemetryCollector
 	rescaler        OpusRescaler
+	rescaler48k     OpusRescaler48k
 	syncCacheWrites bool
 
 	flightsMu sync.Mutex
@@ -337,11 +408,22 @@ func WithRouterTelemetry(c *TelemetryCollector) RouterOption {
 	}
 }
 
-// WithRouterOpusRescaler enables cross-guild canonical vol100 VOICEVOX cache sharing by rescaling
-// cached 24 kHz mono Opus streams in-process (~1.5 ms) for guilds configured with VolumePercent != 100.
+// WithRouterOpusRescaler enables cross-guild canonical vol100 cache sharing by rescaling
+// cached 24 kHz mono (VOICEVOX/Chibi) and, when supported, 48 kHz mono (Open JTalk) Opus
+// streams in-process (~1.5 ms) for guilds configured with VolumePercent != 100.
 func WithRouterOpusRescaler(rescaler OpusRescaler) RouterOption {
 	return func(r *Router) {
 		r.rescaler = rescaler
+		if r48, ok := rescaler.(OpusRescaler48k); ok {
+			r.rescaler48k = r48
+		}
+	}
+}
+
+// WithRouterOpusRescaler48k attaches a 48 kHz mono Opus rescaler for Open JTalk canonical vol100 cache sharing.
+func WithRouterOpusRescaler48k(rescaler OpusRescaler48k) RouterOption {
+	return func(r *Router) {
+		r.rescaler48k = rescaler
 	}
 }
 
@@ -416,9 +498,37 @@ func (r *Router) Shutdown(ctx context.Context) {
 	}
 }
 
+func (r *Router) supportsCanonicalVolume(provider string) bool {
+	switch provider {
+	case ProviderVoicevox, ProviderChibi:
+		return r.rescaler != nil
+	case ProviderOpenJTalk:
+		return r.rescaler48k != nil
+	default:
+		return false
+	}
+}
+
+func (r *Router) rescaleOpusForProvider(provider string, blob []byte, gainRatio float64) ([]byte, error) {
+	switch provider {
+	case ProviderVoicevox, ProviderChibi:
+		if r.rescaler == nil {
+			return nil, ErrOpusRescaleUnsupported
+		}
+		return r.rescaler.RescaleOpus24kMono(blob, gainRatio)
+	case ProviderOpenJTalk:
+		if r.rescaler48k == nil {
+			return nil, ErrOpusRescaleUnsupported
+		}
+		return r.rescaler48k.RescaleOpus48kMono(blob, gainRatio)
+	default:
+		return nil, ErrOpusRescaleUnsupported
+	}
+}
+
 // Synthesize resolves cache first (never waking voicevox-go on cache hit), coalesces concurrent
 // identical misses across guilds via waiter-refcounted singleflight, shares canonical vol100
-// VOICEVOX entries across guilds via fast in-process Opus rescaling, and persists eligible results.
+// entries across guilds via fast in-process Opus rescaling, and persists eligible results.
 func (r *Router) Synthesize(ctx context.Context, req SynthesisRequest) ([]byte, bool, error) {
 	norm := NormalizeRequest(req)
 	if norm.Text == "" {
@@ -438,7 +548,7 @@ func (r *Router) Synthesize(ctx context.Context, req SynthesisRequest) ([]byte, 
 	// always hit and populate the normal-speed cache during active multi-VC chat bursts.
 	boosted := norm.SpeedBoostMultiplier > 1.0 && runeCount >= minBurstBoostRunes
 
-	useCanonicalVol := norm.Provider == ProviderVoicevox && r.rescaler != nil
+	useCanonicalVol := r.supportsCanonicalVolume(norm.Provider)
 	needsRescale := useCanonicalVol && norm.VolumePercent != DefaultVolumePercent
 
 	lookupReq := norm
@@ -456,11 +566,12 @@ func (r *Router) Synthesize(ctx context.Context, req SynthesisRequest) ([]byte, 
 			r.telemetry.RecordForGuild(guildID, norm.Provider, true, nil, r.nowFn().Sub(start).Milliseconds(), nil, cachedBlob)
 			return cachedBlob, true, nil
 		}
-		if rescaled, err := r.rescaler.RescaleOpus24kMono(cachedBlob, float64(norm.VolumePercent)/float64(DefaultVolumePercent)); err == nil {
+		if rescaled, err := r.rescaleOpusForProvider(norm.Provider, cachedBlob, float64(norm.VolumePercent)/float64(DefaultVolumePercent)); err == nil {
 			r.telemetry.RecordForGuild(guildID, norm.Provider, true, nil, r.nowFn().Sub(start).Milliseconds(), nil, rescaled)
 			return rescaled, true, nil
 		} else if !errors.Is(err, ErrOpusRescaleUnsupported) {
 			r.logger.Warn("failed to rescale cached opus blob; falling back to direct synthesis",
+				slog.String("provider", norm.Provider),
 				slog.Int("volume_percent", norm.VolumePercent),
 				slog.Any("err", err),
 			)
@@ -502,12 +613,13 @@ func (r *Router) Synthesize(ctx context.Context, req SynthesisRequest) ([]byte, 
 	}
 
 	if rescaleAfter {
-		rescaled, rErr := r.rescaler.RescaleOpus24kMono(opusBlob, float64(norm.VolumePercent)/float64(DefaultVolumePercent))
+		rescaled, rErr := r.rescaleOpusForProvider(norm.Provider, opusBlob, float64(norm.VolumePercent)/float64(DefaultVolumePercent))
 		if rErr == nil {
 			return rescaled, coalescedHit, nil
 		}
 		if !errors.Is(rErr, ErrOpusRescaleUnsupported) {
 			r.logger.Warn("failed to rescale synthesized opus blob; falling back to direct synthesis",
+				slog.String("provider", norm.Provider),
 				slog.Int("volume_percent", norm.VolumePercent),
 				slog.Any("err", rErr),
 			)

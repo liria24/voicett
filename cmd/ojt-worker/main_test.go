@@ -206,3 +206,29 @@ func TestLoadWorkerConfigLRUVoices(t *testing.T) {
 		t.Fatalf("clamped high LRUVoices = %d (err=%v), want 3", cfg.LRUVoices, err)
 	}
 }
+
+func TestOJTWorkerEventDrivenIdleTimer(t *testing.T) {
+	voiceDir := t.TempDir()
+	eng := &fakeEngine{}
+	exitCh := make(chan struct{}, 1)
+	ws, err := newWorkerServer(voiceDir, eng, 40*time.Millisecond, nil, func() {
+		select {
+		case exitCh <- struct{}{}:
+		default:
+		}
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ws.startIdleTimer()
+	defer ws.stopIdleTimer()
+
+	select {
+	case <-exitCh:
+	case <-time.After(time.Second):
+		t.Fatal("expected event-driven idle timer to trigger exit")
+	}
+	if !ws.draining.Load() {
+		t.Fatal("expected draining=true after idle timer exit")
+	}
+}

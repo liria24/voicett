@@ -15,6 +15,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -22,19 +23,20 @@ const (
 	VoicevoxModeEmbedded = "embedded"
 	VoicevoxModeRemote   = "remote"
 
-	DefaultVoicevoxBin            = "/usr/local/bin/voicevox-go"
-	DefaultVoicevoxModelsDir      = "/var/lib/voicevox/models"
-	DefaultVoicevoxVVMTier        = "commercial"
-	DefaultVoicevoxIdleTTL        = 20 * time.Second
-	DefaultVoicevoxBaseIdleTTL    = 60 * time.Second
-	DefaultVoicevoxBurstIdleTTL   = 40 * time.Second
-	DefaultVoicevoxMinDwellTTL    = 15 * time.Second
-	DefaultVoicevoxStopGrace      = 15 * time.Second
-	DefaultVoicevoxLazyCacheMaxMB = 512
-	DefaultVoicevoxMaxRSSMB       = 340
-	DefaultVoicevoxThreads        = 1
-	DefaultVoicevoxMaxConcurrency = 2
-	DefaultEmbeddedHTTPTimeout    = 70 * time.Second
+	DefaultVoicevoxBin                 = "/usr/local/bin/voicevox-go"
+	DefaultVoicevoxModelsDir           = "/var/lib/voicevox/models"
+	DefaultVoicevoxVVMTier             = "commercial"
+	DefaultVoicevoxIdleTTL             = 15 * time.Second
+	DefaultVoicevoxBaseIdleTTL         = 45 * time.Second
+	DefaultVoicevoxBurstIdleTTL        = 20 * time.Second
+	DefaultVoicevoxMinDwellTTL         = 15 * time.Second
+	DefaultVoicevoxUnclaimedPrewarmTTL = 15 * time.Second
+	DefaultVoicevoxStopGrace           = 3 * time.Second
+	DefaultVoicevoxLazyCacheMaxMB      = 512
+	DefaultVoicevoxMaxRSSMB            = 340
+	DefaultVoicevoxThreads             = 2
+	DefaultVoicevoxMaxConcurrency      = 1
+	DefaultEmbeddedHTTPTimeout         = 70 * time.Second
 
 	defaultDumpSpeakersMaxBytes = 4 * 1024 * 1024
 )
@@ -74,7 +76,44 @@ type VoicevoxSupervisorConfig struct {
 // Process memory drops strictly to 0 MB whenever stopped.
 type VoicevoxSupervisor struct {
 	udsProcessSupervisor
-	cfg VoicevoxSupervisorConfig
+	cfg         VoicevoxSupervisorConfig
+	peerMu      sync.RWMutex
+	peerStateFn func() SupervisorState
+}
+
+// SetPeerStateFunc registers the Open JTalk supervisor's State() callback so shared naist-jdic
+// dictionary pages are evicted only when neither worker is starting or running.
+func (s *VoicevoxSupervisor) SetPeerStateFunc(fn func() SupervisorState) {
+	if s == nil {
+		return
+	}
+	s.peerMu.Lock()
+	s.peerStateFn = fn
+	s.peerMu.Unlock()
+}
+
+func (s *VoicevoxSupervisor) peerState() SupervisorState {
+	s.peerMu.RLock()
+	fn := s.peerStateFn
+	s.peerMu.RUnlock()
+	if fn == nil {
+		return StateStopped
+	}
+	return fn()
+}
+
+func (s *VoicevoxSupervisor) evictPostExitPageCache() {
+	EvictFilePageCache(s.cfg.BinaryPath, false)
+	EvictGlobPageCache(
+		"/usr/local/lib/libvoicevox_core.so*",
+		"/usr/local/lib/libvoicevox_onnxruntime.so*",
+	)
+	EvictDirPageCache(s.cfg.ModelsDir, []string{".vvm"}, false)
+	// syncFirst=true provides defense-in-depth so freshly downloaded lazy VVMs on OverlayFS
+	// are flushed before POSIX_FADV_DONTNEED even against older voicevox-go releases (<= 0.6.0).
+	EvictDirPageCache(s.ResolvedCacheDir(), []string{".vvm"}, true)
+	evictOpenJTalkDictIfPeerStopped(s.cfg.OpenJTalkDicDir, s.peerState)
+	LogCgroupMemoryDiagnostic(s.logger, "voicevox_worker_exited")
 }
 
 // NewVoicevoxSupervisor creates a supervisor wired to an HTTP client dialing over the configured UNIX socket.
@@ -122,6 +161,7 @@ func NewVoicevoxSupervisor(cfg VoicevoxSupervisorConfig, logger *slog.Logger) *V
 		euidFn:              cfg.euidFn,
 		testArgs:            cfg.testArgs,
 		buildEnv:            func() []string { return s.BuildChildEnv(false) },
+		beforeStopped:       s.evictPostExitPageCache,
 		onReadyFn:           func() func(context.Context) { return s.cfg.OnReady },
 		onExitFn:            func() func() { return s.cfg.OnExit },
 	}, logger)
@@ -198,7 +238,7 @@ func (s *VoicevoxSupervisor) BuildChildEnv(forDumpSpeakers bool) []string {
 			"VV_BASE_IDLE_TTL="+DefaultVoicevoxBaseIdleTTL.String(),
 			"VV_BURST_IDLE_TTL="+DefaultVoicevoxBurstIdleTTL.String(),
 			"VV_MIN_DWELL_TTL="+DefaultVoicevoxMinDwellTTL.String(),
-			"VV_UNCLAIMED_PREWARM_TTL=20s",
+			"VV_UNCLAIMED_PREWARM_TTL="+DefaultVoicevoxUnclaimedPrewarmTTL.String(),
 			"VV_MAX_RSS_MB="+strconv.Itoa(s.cfg.MaxRSSMB),
 			"VV_CORE_ORT_ARENA=disabled",
 			"VV_CORE_GLOBAL_THREADS="+strconv.Itoa(globalThreads),
@@ -210,7 +250,8 @@ func (s *VoicevoxSupervisor) BuildChildEnv(forDumpSpeakers bool) []string {
 			"VV_CORE_MMAP_VVM=true",
 			"VV_CORE_ORT_MEM_PATTERN=true",
 			"VV_CORE_ORT_FLUSH_TO_ZERO=true",
-			"GOMEMLIMIT=96MiB",
+			"GOMEMLIMIT=32MiB",
+			"GOGC=50",
 		)
 		if baseURL := strings.TrimRight(strings.TrimSpace(s.cfg.VVMBaseURL), "/"); baseURL != "" {
 			env = append(env, "VV_VVM_BASE_URL="+baseURL)
@@ -293,12 +334,19 @@ func (s *VoicevoxSupervisor) DumpSpeakers(ctx context.Context) ([]Style, error) 
 	cmd.Stdout = stdout
 	cmd.Stderr = stderr
 
-	if err := cmd.Run(); err != nil {
+	runErr := cmd.Run()
+	// Evict binary/library/model page cache populated during startup --dump-speakers.
+	if s.State() == StateStopped {
+		EvictFilePageCache(s.cfg.BinaryPath, false)
+		EvictGlobPageCache("/usr/local/lib/libvoicevox_core.so*", "/usr/local/lib/libvoicevox_onnxruntime.so*")
+		EvictDirPageCache(s.cfg.ModelsDir, []string{".vvm"}, false)
+	}
+	if runErr != nil {
 		tail := strings.TrimSpace(stderr.String())
 		if tail != "" {
-			return nil, fmt.Errorf("voicevox --dump-speakers failed: %w (stderr: %s)", err, tail)
+			return nil, fmt.Errorf("voicevox --dump-speakers failed: %w (stderr: %s)", runErr, tail)
 		}
-		return nil, fmt.Errorf("voicevox --dump-speakers failed: %w", err)
+		return nil, fmt.Errorf("voicevox --dump-speakers failed: %w", runErr)
 	}
 	if stdout.overflow {
 		return nil, errors.New("voicevox --dump-speakers output exceeded 4 MiB limit")

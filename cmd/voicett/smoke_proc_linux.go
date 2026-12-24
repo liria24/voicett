@@ -30,6 +30,10 @@ func findOpenJTalkWorkerProcesses() ([]procInfo, error) {
 	return findProcessesByComm("ojt-worker")
 }
 
+func findChibiWorkerProcesses() ([]procInfo, error) {
+	return findProcessesByComm("chibi-worker")
+}
+
 func findProcessesByComm(commName string) ([]procInfo, error) {
 	entries, err := os.ReadDir("/proc")
 	if err != nil {

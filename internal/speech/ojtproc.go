@@ -6,13 +6,14 @@ import (
 	"log/slog"
 	"os/exec"
 	"strings"
+	"sync"
 	"time"
 )
 
 const (
 	DefaultOpenJTalkWorkerBin = "/usr/local/bin/ojt-worker"
-	DefaultOpenJTalkIdleTTL   = 20 * time.Second
-	DefaultOpenJTalkStopGrace = 15 * time.Second
+	DefaultOpenJTalkIdleTTL   = 15 * time.Second
+	DefaultOpenJTalkStopGrace = 3 * time.Second
 	defaultOJTHTTPTimeout     = 30 * time.Second
 )
 
@@ -42,7 +43,37 @@ type OpenJTalkSupervisorConfig struct {
 // Memory drops strictly to 0 MB whenever stopped.
 type OpenJTalkSupervisor struct {
 	udsProcessSupervisor
-	cfg OpenJTalkSupervisorConfig
+	cfg         OpenJTalkSupervisorConfig
+	peerMu      sync.RWMutex
+	peerStateFn func() SupervisorState
+}
+
+// SetPeerStateFunc registers the voicevox-go supervisor's State() callback so shared naist-jdic
+// dictionary pages are evicted only when neither worker is starting or running.
+func (s *OpenJTalkSupervisor) SetPeerStateFunc(fn func() SupervisorState) {
+	if s == nil {
+		return
+	}
+	s.peerMu.Lock()
+	s.peerStateFn = fn
+	s.peerMu.Unlock()
+}
+
+func (s *OpenJTalkSupervisor) peerState() SupervisorState {
+	s.peerMu.RLock()
+	fn := s.peerStateFn
+	s.peerMu.RUnlock()
+	if fn == nil {
+		return StateStopped
+	}
+	return fn()
+}
+
+func (s *OpenJTalkSupervisor) evictPostExitPageCache() {
+	EvictFilePageCache(s.cfg.BinaryPath, false)
+	EvictDirPageCache(s.cfg.VoiceDir, []string{".htsvoice"}, false)
+	evictOpenJTalkDictIfPeerStopped(s.cfg.DicDir, s.peerState)
+	LogCgroupMemoryDiagnostic(s.logger, "ojt_worker_exited")
 }
 
 // NewOpenJTalkSupervisor creates a supervisor wired to an HTTP client dialing over the configured UNIX socket.
@@ -80,6 +111,7 @@ func NewOpenJTalkSupervisor(cfg OpenJTalkSupervisorConfig, logger *slog.Logger) 
 		euidFn:              cfg.euidFn,
 		testArgs:            cfg.testArgs,
 		buildEnv:            s.BuildChildEnv,
+		beforeStopped:       s.evictPostExitPageCache,
 	}, logger)
 	return s
 }
@@ -108,7 +140,8 @@ func (s *OpenJTalkSupervisor) BuildChildEnv() []string {
 		"OJT_VOICE_DIR="+s.cfg.VoiceDir,
 		"OJT_LRU_VOICES=2",
 		"OJT_LOG_LEVEL="+slogLevelName(s.cfg.LogLevel),
-		"GOMEMLIMIT=32MiB",
+		"GOMEMLIMIT=16MiB",
+		"GOGC=50",
 	)
 	if len(s.cfg.testEnv) > 0 {
 		env = append(env, s.cfg.testEnv...)

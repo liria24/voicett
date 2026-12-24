@@ -33,16 +33,17 @@ type pendingCacheTouch struct {
 }
 
 const (
-	mainCacheSizeKB     = -1000            // ~1 MiB per conn
-	mainMmapSizeBytes   = 16 * 1024 * 1024 // 16 MiB mmap for compact metadata/stats DB
-	mainReaderMaxConns  = 4
-	audioCacheSizeKB    = -1000 // ~1 MiB per conn
-	audioReaderMaxConns = 4
+	mainCacheSizeKB     = -256 // ~256 KiB per conn
+	mainMmapSizeBytes   = 0    // disable mmap so DB pages never pin cgroup file cache while idle
+	mainReaderMaxConns  = 2
+	audioCacheSizeKB    = -128 // ~128 KiB per conn
+	audioReaderMaxConns = 2
+	readerConnMaxIdle   = 30 * time.Second
 )
 
 // Store manages two separated SQLite databases (voicett.db and audio_cache.db),
 // each split into a single-connection immediate-locking writer pool and a
-// bounded query_only reader pool (up to 4 concurrent readers, 2 idle).
+// bounded query_only reader pool (up to 2 concurrent readers, 1 warm idle closed after 30s).
 type Store struct {
 	dataDir string
 	main    dbPair
@@ -136,6 +137,7 @@ func openPair(ctx context.Context, dbPath string, migrateFn func(context.Context
 	}
 	writer.SetMaxOpenConns(1)
 	writer.SetMaxIdleConns(1)
+	writer.SetConnMaxIdleTime(60 * time.Second)
 
 	if err := writer.PingContext(ctx); err != nil {
 		_ = writer.Close()
@@ -154,7 +156,8 @@ func openPair(ctx context.Context, dbPath string, migrateFn func(context.Context
 		return dbPair{}, fmt.Errorf("open reader: %w", err)
 	}
 	reader.SetMaxOpenConns(readerMaxConns)
-	reader.SetMaxIdleConns(readerMaxConns)
+	reader.SetMaxIdleConns(1)
+	reader.SetConnMaxIdleTime(readerConnMaxIdle)
 
 	if err := reader.PingContext(ctx); err != nil {
 		_ = reader.Close()
@@ -202,6 +205,7 @@ func buildSQLiteDSNWithOptions(dbPath string, isWriter bool, cacheSizeKB, mmapSi
 	q.Add("_pragma", "foreign_keys(ON)")
 	q.Add("_pragma", "temp_store(MEMORY)")
 	q.Add("_pragma", "journal_size_limit(16777216)")
+	q.Add("_pragma", "auto_vacuum(INCREMENTAL)")
 	if cacheSizeKB != 0 {
 		q.Add("_pragma", fmt.Sprintf("cache_size(%d)", cacheSizeKB))
 	}
@@ -232,6 +236,27 @@ func (s *Store) CacheReader() *sql.DB {
 // CacheWriter returns the single-connection writer pool for audio_cache.db.
 func (s *Store) CacheWriter() *sql.DB {
 	return s.cache.writer
+}
+
+// IdleMaintenance flushes buffered cache hit touches, runs passive WAL checkpoints,
+// incremental vacuum, and PRAGMA shrink_memory on both SQLite writers, and advises the
+// Linux kernel to drop clean file page cache for the database and WAL files.
+func (s *Store) IdleMaintenance(ctx context.Context) {
+	if s == nil {
+		return
+	}
+	_ = s.flushPendingCacheTouches(ctx)
+	for _, pair := range []*dbPair{&s.main, &s.cache} {
+		if pair.writer != nil {
+			_, _ = pair.writer.ExecContext(ctx, "PRAGMA wal_checkpoint(PASSIVE);")
+			_, _ = pair.writer.ExecContext(ctx, "PRAGMA incremental_vacuum(64);")
+			_, _ = pair.writer.ExecContext(ctx, "PRAGMA shrink_memory;")
+		}
+		if pair.path != "" {
+			evictFilePageCache(pair.path, true)
+			evictFilePageCache(pair.path+"-wal", true)
+		}
+	}
 }
 
 // Close flushes pending audio cache hit metadata, closes reader pools,

@@ -319,6 +319,7 @@ type TelemetryCollectorConfig struct {
 	OpenJTalkSupervisor *OpenJTalkSupervisor
 	VoicevoxMetrics     ProcessMetricsSource
 	OpenJTalkMetrics    ProcessMetricsSource
+	ChibiMetrics        ProcessMetricsSource
 	Logger              *slog.Logger
 	Now                 func() time.Time
 	SampleInterval      time.Duration
@@ -334,6 +335,7 @@ type TelemetryCollector struct {
 	residency      *ResidencyController
 	vvMetrics      ProcessMetricsSource
 	ojtMetrics     ProcessMetricsSource
+	chibiMetrics   ProcessMetricsSource
 	logger         *slog.Logger
 	nowFn          func() time.Time
 	sampleInterval time.Duration
@@ -420,6 +422,7 @@ func NewTelemetryCollector(cfg TelemetryCollectorConfig) *TelemetryCollector {
 		residency:      cfg.Residency,
 		vvMetrics:      vvMetrics,
 		ojtMetrics:     ojtMetrics,
+		chibiMetrics:   cfg.ChibiMetrics,
 		logger:         logger.With(slog.String("component", "tts-telemetry")),
 		nowFn:          nowFn,
 		sampleInterval: sampleInterval,
@@ -847,6 +850,22 @@ func (c *TelemetryCollector) FlushWindow(ctx context.Context) error {
 	return firstErr
 }
 
+func (c *TelemetryCollector) isIdleForSampling() bool {
+	if c.currentActiveVCs.Load() > 0 {
+		return false
+	}
+	if c.vvMetrics != nil && c.vvMetrics.IsRunning() {
+		return false
+	}
+	if c.ojtMetrics != nil && c.ojtMetrics.IsRunning() {
+		return false
+	}
+	if c.chibiMetrics != nil && c.chibiMetrics.IsRunning() {
+		return false
+	}
+	return true
+}
+
 // Run executes the periodic sampler and hourly rollup loop until ctx is canceled.
 func (c *TelemetryCollector) Run(ctx context.Context) {
 	if c == nil {
@@ -862,7 +881,9 @@ func (c *TelemetryCollector) Run(ctx context.Context) {
 		case <-ctx.Done():
 			return
 		case <-sampleTicker.C:
-			c.SampleOnce(ctx)
+			if !c.isIdleForSampling() {
+				c.SampleOnce(ctx)
+			}
 		case <-rollupTicker.C:
 			fCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
 			_ = c.FlushWindow(fCtx)

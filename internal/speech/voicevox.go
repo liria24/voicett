@@ -493,6 +493,7 @@ func (c *VoicevoxClient) postV1TTS(ctx context.Context, norm SynthesisRequest) (
 		VolumeScale:     EffectiveVolumeGain(norm.VolumePercent),
 		OutputFormat:    "length_prefixed_opus",
 		OpusBitrate:     defaultVoicevoxBitrate,
+		Stream:          true,
 	}
 	bodyBytes, err := json.Marshal(payload)
 	if err != nil {

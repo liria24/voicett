@@ -51,10 +51,13 @@ type AppConfig struct {
 	OpenJTalkIdleTTL       time.Duration
 	OpenJTalkStopGrace     time.Duration
 	ChibiModelsDir         string
+	ChibiWorkerBin         string
+	ChibiUnixSocket        string
 	ChibiIdleTTL           time.Duration
 	ChibiStopGrace         time.Duration
 	ChibiMaxConcurrency    int
 	SingleEngineMode       bool
+	PrewarmOnJoin          bool
 	LogLevel               slog.Level
 }
 
@@ -232,10 +235,13 @@ func LoadConfig() (AppConfig, error) {
 		OpenJTalkIdleTTL:       ojtIdleTTL,
 		OpenJTalkStopGrace:     ojtStopGrace,
 		ChibiModelsDir:         envOr("CHIBI_MODELS_DIR", speech.DefaultChibiModelsDir),
+		ChibiWorkerBin:         envOr("CHIBI_WORKER_BIN", speech.DefaultChibiWorkerBin),
+		ChibiUnixSocket:        strings.TrimSpace(os.Getenv("CHIBI_UNIX_SOCKET")),
 		ChibiIdleTTL:           chibiIdleTTL,
 		ChibiStopGrace:         chibiStopGrace,
 		ChibiMaxConcurrency:    chibiConcurrency,
 		SingleEngineMode:       parseBoolEnvDefault(os.Getenv("SINGLE_ENGINE_MODE"), true),
+		PrewarmOnJoin:          parseBoolEnvDefault(os.Getenv("PREWARM_ON_JOIN"), true),
 		LogLevel:               parseLogLevel(os.Getenv("LOG_LEVEL")),
 	}, nil
 }
@@ -243,8 +249,10 @@ func LoadConfig() (AppConfig, error) {
 // BotConfig builds the structured bot.Config from AppConfig.
 func (c AppConfig) BotConfig() bot.Config {
 	return bot.Config{
-		Token:        c.DiscordToken,
-		OwnerGuildID: c.OwnerGuildID,
+		Token:              c.DiscordToken,
+		DataDir:            c.DataDir,
+		OwnerGuildID:       c.OwnerGuildID,
+		DisableJoinPrewarm: !c.PrewarmOnJoin,
 		Voicevox: bot.VoicevoxConfig{
 			Mode:           c.VoicevoxMode,
 			URL:            c.VoicevoxURL,
@@ -274,6 +282,8 @@ func (c AppConfig) BotConfig() bot.Config {
 		},
 		Chibi: bot.ChibiConfig{
 			ModelsDir:      c.ChibiModelsDir,
+			WorkerBin:      c.ChibiWorkerBin,
+			UnixSocket:     c.ChibiUnixSocket,
 			IdleTTL:        c.ChibiIdleTTL,
 			StopGrace:      c.ChibiStopGrace,
 			MaxConcurrency: c.ChibiMaxConcurrency,

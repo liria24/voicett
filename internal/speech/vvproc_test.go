@@ -291,19 +291,19 @@ func TestVoicevoxSupervisorEnvAllowlistAndPrivilegeConfig(t *testing.T) {
 		"VV_UNIX_SOCKET=/run/voicevox/voicevox.sock",
 		"VV_UNIX_SOCKET_MODE=0660",
 		"VV_WATCH_STDIN=true",
-		"VV_IDLE_EXIT_TTL=20s",
+		"VV_IDLE_EXIT_TTL=15s",
 		"VV_LAZY_VVM_TIER=commercial",
 		"VV_ACQUIRE_WAIT_TIMEOUT=6s",
-		"VV_CPU_NUM_THREADS=1",
+		"VV_CPU_NUM_THREADS=2",
 		"VV_BASE_SLOTS=1",
 		"VV_MAX_SLOTS=2",
-		"VV_BASE_IDLE_TTL=1m0s",
-		"VV_BURST_IDLE_TTL=40s",
+		"VV_BASE_IDLE_TTL=45s",
+		"VV_BURST_IDLE_TTL=20s",
 		"VV_MIN_DWELL_TTL=15s",
-		"VV_UNCLAIMED_PREWARM_TTL=20s",
+		"VV_UNCLAIMED_PREWARM_TTL=15s",
 		"VV_MAX_RSS_MB=340",
 		"VV_CORE_ORT_ARENA=disabled",
-		"VV_CORE_GLOBAL_THREADS=0",
+		"VV_CORE_GLOBAL_THREADS=2",
 		"VV_CORE_TALK_ONLY=true",
 		"VV_CORE_LAZY_JTALK=true",
 		"VV_CORE_PURGE_JTALK_ON_EMPTY=true",
@@ -312,7 +312,8 @@ func TestVoicevoxSupervisorEnvAllowlistAndPrivilegeConfig(t *testing.T) {
 		"VV_CORE_MMAP_VVM=true",
 		"VV_CORE_ORT_MEM_PATTERN=true",
 		"VV_CORE_ORT_FLUSH_TO_ZERO=true",
-		"GOMEMLIMIT=96MiB",
+		"GOMEMLIMIT=32MiB",
+		"GOGC=50",
 	} {
 		if !strings.Contains(workerJoined, want) {
 			t.Fatalf("worker env missing %q\nenv:\n%s", want, workerJoined)
@@ -323,15 +324,15 @@ func TestVoicevoxSupervisorEnvAllowlistAndPrivilegeConfig(t *testing.T) {
 	}
 	assertCommandCredential(t, rootSup.buildCommand(nil, nil, false), true)
 
-	// Threads=2 enables shared global thread pool matching VV_CPU_NUM_THREADS.
-	sup2 := NewVoicevoxSupervisor(VoicevoxSupervisorConfig{
+	// Threads=1 disables shared global thread pool (VV_CORE_GLOBAL_THREADS=0).
+	sup1 := NewVoicevoxSupervisor(VoicevoxSupervisorConfig{
 		BinaryPath: "/usr/local/bin/voicevox-go",
-		Threads:    2,
+		Threads:    1,
 		euidFn:     func() int { return 0 },
 	}, nil)
-	env2 := strings.Join(sup2.BuildChildEnv(false), "\n")
-	if !strings.Contains(env2, "VV_CPU_NUM_THREADS=2") || !strings.Contains(env2, "VV_CORE_GLOBAL_THREADS=2") {
-		t.Fatalf("expected Threads=2 to emit VV_CPU_NUM_THREADS=2 and VV_CORE_GLOBAL_THREADS=2:\n%s", env2)
+	env1 := strings.Join(sup1.BuildChildEnv(false), "\n")
+	if !strings.Contains(env1, "VV_CPU_NUM_THREADS=1") || !strings.Contains(env1, "VV_CORE_GLOBAL_THREADS=0") {
+		t.Fatalf("expected Threads=1 to emit VV_CPU_NUM_THREADS=1 and VV_CORE_GLOBAL_THREADS=0:\n%s", env1)
 	}
 
 	dumpEnv := rootSup.BuildChildEnv(true)
@@ -943,5 +944,82 @@ func TestVoicevoxSupervisorWaiterOnCanceledAttemptRetriesCleanly(t *testing.T) {
 	}
 	if sup.State() != StateRunning {
 		t.Fatalf("expected StateRunning after retry, got %s", sup.State())
+	}
+}
+
+func TestSupervisorBeforeStoppedSerializesBeforeRespawn(t *testing.T) {
+	pidDir, err := os.MkdirTemp("", "vvbefore-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(pidDir) })
+	pidLog := filepath.Join(pidDir, "pids.log")
+
+	sup, _ := newTestHelperSupervisor(t, []string{
+		"TEST_VV_PID_LOG=" + pidLog,
+		"TEST_VV_IDLE_EXIT_MS=100",
+	}, 2*time.Second)
+	defer func() {
+		sCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		defer cancel()
+		_ = sup.Shutdown(sCtx)
+	}()
+
+	enteredBeforeStopped := make(chan struct{}, 1)
+	releaseBeforeStopped := make(chan struct{})
+	var beforeStoppedFinished atomic.Bool
+	var stateDuringHook atomic.Int32
+	var hookOnce sync.Once
+
+	sup.spec.beforeStopped = func() {
+		hookOnce.Do(func() {
+			stateDuringHook.Store(int32(sup.State()))
+			enteredBeforeStopped <- struct{}{}
+			<-releaseBeforeStopped
+			beforeStoppedFinished.Store(true)
+		})
+	}
+
+	vv := NewVoicevoxClient("", nil, nil, nil, WithVoicevoxSupervisor(sup))
+	if _, err := vv.SynthesizeRaw(context.Background(), SynthesisRequest{Text: "フックテスト", StyleID: 3}); err != nil {
+		t.Fatalf("initial SynthesizeRaw: %v", err)
+	}
+
+	// Wait for idle auto-exit to enter beforeStopped.
+	select {
+	case <-enteredBeforeStopped:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for beforeStopped hook")
+	}
+	if got := SupervisorState(stateDuringHook.Load()); got != StateStopping {
+		t.Fatalf("expected StateStopping during beforeStopped hook, got %s", got)
+	}
+
+	// Start concurrent EnsureRunning while beforeStopped is still running; it MUST block until hook finishes!
+	respawnDone := make(chan error, 1)
+	go func() {
+		respawnDone <- sup.EnsureRunning(context.Background())
+	}()
+
+	select {
+	case err := <-respawnDone:
+		t.Fatalf("EnsureRunning returned early before beforeStopped finished (err=%v, finished=%v)", err, beforeStoppedFinished.Load())
+	case <-time.After(80 * time.Millisecond):
+	}
+
+	close(releaseBeforeStopped)
+	select {
+	case err := <-respawnDone:
+		if err != nil {
+			t.Fatalf("EnsureRunning after beforeStopped failed: %v", err)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for EnsureRunning after beforeStopped released")
+	}
+	if !beforeStoppedFinished.Load() {
+		t.Fatal("expected beforeStopped to finish before EnsureRunning succeeded")
+	}
+	if pids := readLines(pidLog); len(pids) != 2 {
+		t.Fatalf("expected 2 PIDs after serialized respawn, got %v", pids)
 	}
 }

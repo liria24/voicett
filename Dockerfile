@@ -1,6 +1,6 @@
 # syntax=docker/dockerfile:1
 
-FROM ghcr.io/liry24/voicevox-go:0.6.0-minimal AS voicevox-dist
+FROM ghcr.io/liry24/voicevox-go:0.6.1-minimal AS voicevox-dist
 
 FROM debian:trixie-slim AS voices-downloader
 
@@ -82,6 +82,10 @@ RUN set -eux; \
       export RUSTFLAGS="-C target-cpu=${CHIBI_AMD64_CPU}"; \
     fi; \
     cargo test -p chibi-capi; \
+    CARGO_PROFILE_RELEASE_OPT_LEVEL=s \
+    CARGO_PROFILE_RELEASE_LTO=thin \
+    CARGO_PROFILE_RELEASE_CODEGEN_UNITS=1 \
+    CARGO_PROFILE_RELEASE_STRIP=symbols \
     cargo build --release -p chibi-capi; \
     mkdir -p /out/lib/pkgconfig /out/include; \
     cp target/release/libchibi_tts_c.a /out/lib/libchibi_tts_c.a; \
@@ -196,8 +200,9 @@ RUN go mod download
 
 COPY . .
 
-RUN CGO_ENABLED=1 go build -trimpath -ldflags="-s -w" -o /out/voicett ./cmd/voicett \
- && CGO_ENABLED=1 go build -trimpath -ldflags="-s -w" -o /out/ojt-worker ./cmd/ojt-worker
+RUN CGO_ENABLED=1 go build -tags nochibi -trimpath -ldflags="-s -w" -o /out/voicett ./cmd/voicett \
+ && CGO_ENABLED=1 go build -trimpath -ldflags="-s -w" -o /out/ojt-worker ./cmd/ojt-worker \
+ && CGO_ENABLED=1 go build -trimpath -ldflags="-s -w" -o /out/chibi-worker ./cmd/chibi-worker
 
 FROM debian:trixie-slim AS runtime
 
@@ -234,6 +239,7 @@ COPY THIRD_PARTY_NOTICES.md /usr/share/licenses/voicett/THIRD_PARTY_NOTICES.md
 
 COPY --from=builder /out/voicett /usr/local/bin/voicett
 COPY --from=builder /out/ojt-worker /usr/local/bin/ojt-worker
+COPY --from=builder /out/chibi-worker /usr/local/bin/chibi-worker
 COPY --from=builder /usr/local/lib/libdave.so /usr/local/lib/libdave.so
 
 RUN ldconfig

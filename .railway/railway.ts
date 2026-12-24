@@ -44,7 +44,8 @@ export default defineRailway(() => {
             RAILWAY_RUN_UID: "0",
             RAILWAY_DEPLOYMENT_DRAINING_SECONDS: "30",
             DATA_DIR: "/data",
-            GOMEMLIMIT: "384MiB",
+            GOMEMLIMIT: "64MiB",
+            MALLOC_ARENA_MAX: "2",
             VOICEVOX_VVM_TIER: "commercial",
             OIDC_AUDIENCE: "https://voicett-api.internal",
             OIDC_ISSUER: preserve(),
@@ -60,6 +61,7 @@ export default defineRailway(() => {
             VOICEVOX_MAX_CONCURRENCY: preserve(),
             VOICEVOX_MAX_RSS_MB: preserve(),
             SINGLE_ENGINE_MODE: preserve(),
+            PREWARM_ON_JOIN: preserve(),
         },
     });
 

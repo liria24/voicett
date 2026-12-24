@@ -90,11 +90,11 @@ func TestGuildSettingsDefaultAndPersistence(t *testing.T) {
 	if cacheVersion != 1 {
 		t.Fatalf("expected audio_cache.db schema_migrations version 1, got %d", cacheVersion)
 	}
-	if got := s.MainReader().Stats().MaxOpenConnections; got != 4 {
-		t.Fatalf("expected MainReader MaxOpenConnections=4, got %d", got)
+	if got := s.MainReader().Stats().MaxOpenConnections; got != 2 {
+		t.Fatalf("expected MainReader MaxOpenConnections=2, got %d", got)
 	}
-	if got := s.CacheReader().Stats().MaxOpenConnections; got != 4 {
-		t.Fatalf("expected CacheReader MaxOpenConnections=4, got %d", got)
+	if got := s.CacheReader().Stats().MaxOpenConnections; got != 2 {
+		t.Fatalf("expected CacheReader MaxOpenConnections=2, got %d", got)
 	}
 
 	errCh := make(chan error, 8)
@@ -540,29 +540,79 @@ func TestSQLitePageCacheAndReaderPoolLimits(t *testing.T) {
 	ctx := context.Background()
 
 	pools := []struct {
-		name    string
-		wantMax int
-		db      interface {
+		name          string
+		wantMax       int
+		wantCacheSize int
+		db            interface {
 			QueryRowContext(context.Context, string, ...any) *sql.Row
 			Stats() sql.DBStats
 		}
 	}{
-		{"voicett writer", 1, s.MainWriter()},
-		{"voicett reader", 4, s.MainReader()},
-		{"audio_cache writer", 1, s.CacheWriter()},
-		{"audio_cache reader", 4, s.CacheReader()},
+		{"voicett writer", 1, mainCacheSizeKB, s.MainWriter()},
+		{"voicett reader", 2, mainCacheSizeKB, s.MainReader()},
+		{"audio_cache writer", 1, audioCacheSizeKB, s.CacheWriter()},
+		{"audio_cache reader", 2, audioCacheSizeKB, s.CacheReader()},
 	}
 	for _, p := range pools {
 		var cacheSize int
 		if err := p.db.QueryRowContext(ctx, `PRAGMA cache_size;`).Scan(&cacheSize); err != nil {
 			t.Fatalf("%s PRAGMA cache_size: %v", p.name, err)
 		}
-		if cacheSize != -1000 {
-			t.Fatalf("%s cache_size = %d, want -1000", p.name, cacheSize)
+		if cacheSize != p.wantCacheSize {
+			t.Fatalf("%s cache_size = %d, want %d", p.name, cacheSize, p.wantCacheSize)
 		}
 		if got := p.db.Stats().MaxOpenConnections; got != p.wantMax {
 			t.Fatalf("%s MaxOpenConnections = %d, want %d", p.name, got, p.wantMax)
 		}
+	}
+
+	var mmapSize int
+	if err := s.MainWriter().QueryRowContext(ctx, `PRAGMA mmap_size;`).Scan(&mmapSize); err != nil {
+		t.Fatalf("PRAGMA mmap_size: %v", err)
+	}
+	if mmapSize != 0 {
+		t.Fatalf("voicett mmap_size = %d, want 0", mmapSize)
+	}
+
+	var autoVacuum int
+	if err := s.CacheWriter().QueryRowContext(ctx, `PRAGMA auto_vacuum;`).Scan(&autoVacuum); err != nil {
+		t.Fatalf("PRAGMA auto_vacuum: %v", err)
+	}
+	if autoVacuum != 2 {
+		t.Fatalf("audio_cache auto_vacuum = %d, want 2 (INCREMENTAL)", autoVacuum)
+	}
+}
+
+func TestStoreIdleMaintenanceFlushesTouchesAndKeepsDBHealthy(t *testing.T) {
+	s := openTestStore(t)
+	ctx := context.Background()
+	t0 := time.Unix(1750000000, 0).UTC()
+
+	if err := s.PutAudioCache(ctx, AudioCacheEntry{
+		CacheKey:       "maint-key",
+		Provider:       "voicevox",
+		StyleID:        3,
+		SpeedScale:     1.0,
+		TextHash:       "h",
+		OpusBlob:       []byte{1, 2, 3, 4},
+		LastAccessedAt: t0,
+		CreatedAt:      t0,
+		ScoreUpdatedAt: t0,
+	}, 1024); err != nil {
+		t.Fatal(err)
+	}
+	if hit, err := s.GetAudioCache(ctx, "maint-key", t0.Add(time.Minute)); err != nil || hit == nil {
+		t.Fatalf("GetAudioCache before IdleMaintenance: hit=%+v err=%v", hit, err)
+	}
+
+	s.IdleMaintenance(ctx)
+
+	var score float64
+	if err := s.CacheReader().QueryRowContext(ctx, `SELECT hit_score FROM audio_cache WHERE cache_key = 'maint-key';`).Scan(&score); err != nil {
+		t.Fatalf("query hit_score after IdleMaintenance: %v", err)
+	}
+	if score <= 1.0 {
+		t.Fatalf("expected IdleMaintenance to flush buffered hit touch (hit_score > 1.0), got %f", score)
 	}
 }
 

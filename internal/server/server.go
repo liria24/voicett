@@ -15,6 +15,7 @@ import (
 	"log/slog"
 	"net"
 	"net/http"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -212,7 +213,7 @@ func NewServer(cfg Config, healthFn HealthProvider, logger *slog.Logger) *Server
 		ReadHeaderTimeout: 5 * time.Second,
 		ReadTimeout:       15 * time.Second,
 		WriteTimeout:      15 * time.Second,
-		IdleTimeout:       90 * time.Second,
+		IdleTimeout:       15 * time.Second,
 	}
 	return s
 }
@@ -278,17 +279,47 @@ func (s *Server) Shutdown(ctx context.Context) error {
 }
 
 // handleHealth never contacts voicevox-go so idle teardown remains unaffected.
-// It returns an opaque process boot_id so external monitors can detect mid-interval restarts.
+// It returns an opaque process boot_id so external monitors can detect mid-interval restarts,
+// encoding the compact JSON directly to avoid reflection and map allocations on frequent probes.
 func (s *Server) handleHealth(w http.ResponseWriter, _ *http.Request) {
 	var modules map[string]bool
 	if s.healthFn != nil {
 		modules = s.healthFn()
 	}
-	writeJSON(w, http.StatusOK, map[string]any{
-		"status":  "ok",
-		"boot_id": s.bootID,
-		"modules": modules,
-	})
+	buf := make([]byte, 0, 128)
+	buf = append(buf, `{"boot_id":`...)
+	buf = strconv.AppendQuote(buf, s.bootID)
+	buf = append(buf, `,"modules":`...)
+	if modules == nil {
+		buf = append(buf, "null"...)
+	} else {
+		buf = append(buf, '{')
+		if len(modules) > 0 {
+			keys := make([]string, 0, len(modules))
+			for k := range modules {
+				keys = append(keys, k)
+			}
+			slices.Sort(keys)
+			for i, k := range keys {
+				if i > 0 {
+					buf = append(buf, ',')
+				}
+				buf = strconv.AppendQuote(buf, k)
+				buf = append(buf, ':')
+				buf = strconv.AppendBool(buf, modules[k])
+			}
+		}
+		buf = append(buf, '}')
+	}
+	buf = append(buf, `,"status":"ok"}`...)
+	buf = append(buf, '\n')
+
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	w.Header().Set("X-Content-Type-Options", "nosniff")
+	w.Header().Set("Cache-Control", "no-store")
+	w.Header().Set("Content-Length", strconv.Itoa(len(buf)))
+	w.WriteHeader(http.StatusOK)
+	_, _ = w.Write(buf)
 }
 
 func (s *Server) handleTelemetry(w http.ResponseWriter, r *http.Request) {
