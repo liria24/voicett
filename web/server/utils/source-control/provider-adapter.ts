@@ -8,6 +8,7 @@ import type {
     SecurityAlert,
     Thread,
 } from "forges";
+
 import type {
     SecurityScannerStatus,
     SourceControlActor,
@@ -21,11 +22,8 @@ import type {
     SourceControlThreadState,
 } from "../../../shared/types/source-control";
 import { sortSecurityAlertsBySeverity } from "../../../shared/utils/security-alerts";
-import {
-    type RepoSlug,
-    SOURCE_CONTROL_CACHE_TTL_MS,
-    SOURCE_CONTROL_DEGRADED_CACHE_TTL_MS,
-} from "./config";
+import { SOURCE_CONTROL_CACHE_TTL_MS, SOURCE_CONTROL_DEGRADED_CACHE_TTL_MS } from "./config";
+import type { RepoSlug } from "./config";
 import { makeRepoRef } from "./github-auth";
 import {
     extractAdvisoryIds,
@@ -33,12 +31,8 @@ import {
     isUnavailableAlertError,
     mapAlertKindToSource,
 } from "./mappers";
-import {
-    type CommonRepoSlice,
-    commonRepoCacheKey,
-    readCommonRepoCache,
-    writeCommonRepoCache,
-} from "./repo-cache";
+import { commonRepoCacheKey, readCommonRepoCache, writeCommonRepoCache } from "./repo-cache";
+import type { CommonRepoSlice } from "./repo-cache";
 
 const SECURITY_ALERT_KINDS = ["dependency", "code_scanning", "secret", "advisory"] as const;
 type GitHubAlertKind = (typeof SECURITY_ALERT_KINDS)[number];
@@ -350,7 +344,9 @@ export async function fetchSingleRepoViaProvider(
             writeCommonRepoCache(
                 commonKey,
                 commonSlice,
-                hasCommonErrors ? SOURCE_CONTROL_DEGRADED_CACHE_TTL_MS : SOURCE_CONTROL_CACHE_TTL_MS,
+                hasCommonErrors
+                    ? SOURCE_CONTROL_DEGRADED_CACHE_TTL_MS
+                    : SOURCE_CONTROL_CACHE_TTL_MS,
                 null,
                 nowMs,
             );

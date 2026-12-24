@@ -10,7 +10,7 @@ export async function cancelResponseBody(res: Response): Promise<void> {
  * Escapes a string literal for safe embedding inside double-quoted GraphQL query arguments.
  */
 export function escapeGraphqlString(value: string): string {
-    return value.replace(/\\/g, "\\\\").replace(/"/g, '\\"');
+    return value.replaceAll("\\", String.raw`\\`).replaceAll('"', String.raw`\"`);
 }
 
 function mergeDefaultHeaders(

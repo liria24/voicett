@@ -1,9 +1,4 @@
 <script setup lang="ts">
-import {
-    scannerDotClass,
-    severityDotClass,
-    severityTextClass,
-} from "~/utils/source-control-styles";
 import type {
     SecurityScannerStatus,
     SourceControlSecurityAlert,
@@ -16,6 +11,12 @@ import {
     formatSecuritySeverity,
     formatSecuritySource,
 } from "~~/shared/utils/format";
+
+import {
+    scannerDotClass,
+    severityDotClass,
+    severityTextClass,
+} from "~/utils/source-control-styles";
 
 defineProps<{
     scanners: SecurityScannerStatus[];

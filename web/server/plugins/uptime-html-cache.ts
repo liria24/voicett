@@ -1,10 +1,8 @@
 import { definePlugin } from "nitro";
 import type { H3Event } from "vite-hub/server";
+
 import { getEdgeCache, UPTIME_HTML_CACHE_URL } from "../utils/edge-cache";
-import {
-    isCacheableUptimeHtmlResponse,
-    isCacheableUptimeHtmlUrl,
-} from "../utils/public-uptime";
+import { isCacheableUptimeHtmlResponse, isCacheableUptimeHtmlUrl } from "../utils/public-uptime";
 import { scheduleWaitUntil } from "../utils/runtime-env";
 
 const NORMAL_TTL_SECONDS = 60;

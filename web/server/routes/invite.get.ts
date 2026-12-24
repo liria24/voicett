@@ -1,4 +1,5 @@
 import { defineHandler } from "vite-hub/server";
+
 import { readDiscordClientId } from "../utils/env";
 import {
     buildDiscordInviteUrl,

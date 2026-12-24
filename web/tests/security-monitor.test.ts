@@ -2,17 +2,20 @@ import { Database } from "bun:sqlite";
 import { describe, expect, test } from "bun:test";
 import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
+
 import { SecretEnv } from "vite-hub/env";
-import type { GoAdminSecurityResponse } from "../shared/types/security";
+
 import { parsePositiveSafeInt } from "../server/utils/admin-api";
-import { type EnvRecord, readEnvString } from "../server/utils/env";
+import type { D1DatabaseLike, D1PreparedStatementLike } from "../server/utils/d1";
+import { readEnvString } from "../server/utils/env";
+import type { EnvRecord } from "../server/utils/env";
+import { getRuntimeEnv } from "../server/utils/runtime-env";
 import { runSecurityCronChecks } from "../server/utils/security-cron";
 import {
     classifyHighRiskProbePath,
     SecurityBurstTracker,
     shouldSampleBurstIncident,
 } from "../server/utils/security-request";
-import { getRuntimeEnv } from "../server/utils/runtime-env";
 import {
     SecurityIncidentConflictError,
     fetchOptionalBotSecurity,
@@ -28,11 +31,9 @@ import {
     updateSecurityIncidentStatus,
     upsertSecurityIncident,
 } from "../server/utils/security-store";
-import type {
-    D1DatabaseLike,
-    D1PreparedStatementLike,
-} from "../server/utils/d1";
-import { createSqliteD1, execDrizzleMigrationSql, type SqliteTestD1 } from "./helpers/sqlite-d1";
+import type { GoAdminSecurityResponse } from "../shared/types/security";
+import { createSqliteD1, execDrizzleMigrationSql } from "./helpers/sqlite-d1";
+import type { SqliteTestD1 } from "./helpers/sqlite-d1";
 
 const SECURITY_MIGRATION_SQL = readFileSync(
     resolve(
@@ -43,10 +44,7 @@ const SECURITY_MIGRATION_SQL = readFileSync(
 );
 
 const SECURITY_INDEXES_MIGRATION_SQL = readFileSync(
-    resolve(
-        import.meta.dir,
-        "../server/databases/default/migrations/0006_security_indexes.sql",
-    ),
+    resolve(import.meta.dir, "../server/databases/default/migrations/0006_security_indexes.sql"),
     "utf8",
 );
 
@@ -174,7 +172,9 @@ describe("security-request edge classification and burst tracking", () => {
             for (const k of keys) {
                 expect(readEnvString(env, k)).toBe(`val-${k}`);
             }
-            expect(readRailwayMemoryPressureMiB({ SECURITY_RAILWAY_MEMORY_PRESSURE_MIB: "896" })).toBe(896);
+            expect(
+                readRailwayMemoryPressureMiB({ SECURITY_RAILWAY_MEMORY_PRESSURE_MIB: "896" }),
+            ).toBe(896);
             expect(readRailwayMemoryPressureMiB({})).toBe(768);
         } finally {
             for (const k of keys) {
@@ -666,9 +666,9 @@ describe("security-cron layered detection", () => {
         });
         const snap2 = await querySecuritySnapshot(env, { status: "active" });
         expect(snap2.incidents.some((i) => i.fingerprint === "uptime:outage")).toBe(true);
-        expect(snap2.incidents.some((i) => i.fingerprint === "auth:new_session_ip:203.0.113.99")).toBe(
-            true,
-        );
+        expect(
+            snap2.incidents.some((i) => i.fingerprint === "auth:new_session_ip:203.0.113.99"),
+        ).toBe(true);
         expect(snap2.incidents.some((i) => i.fingerprint === "oauth:new_client:c1")).toBe(true);
 
         // Tick 4 (+6 min): Bot recovers (auto-resolves outage) and Go auth failures spike (+8).
@@ -756,7 +756,10 @@ describe("security-cron layered detection", () => {
             scheduledTimeMs: t0Ms + 120_000,
             uptimeResult: { recorded: true, status: "operational", reason: null, bootId: "boot-1" },
         });
-        const snapAfterFirst = await querySecuritySnapshot(env, { status: "active", refresh: true });
+        const snapAfterFirst = await querySecuritySnapshot(env, {
+            status: "active",
+            refresh: true,
+        });
         expect(snapAfterFirst.incidents.some((i) => i.category === "account_takeover")).toBe(false);
 
         // Step 3: Subsequent login from a genuinely new country (US) DOES trigger High account_takeover alert.
@@ -774,7 +777,10 @@ describe("security-cron layered detection", () => {
         expect(secondLogin.incidentTriggered).toBe(true);
         expect(secondLogin.countryObs?.trusted).toBe(false);
 
-        const snapAfterSecond = await querySecuritySnapshot(env, { status: "active", refresh: true });
+        const snapAfterSecond = await querySecuritySnapshot(env, {
+            status: "active",
+            refresh: true,
+        });
         const takeover = snapAfterSecond.incidents.find(
             (i) => i.fingerprint === "auth:new_country:owner-42:US",
         );
@@ -824,7 +830,7 @@ describe("security-cron layered detection", () => {
             .run();
 
         let batchCalls = 0;
-        const origBatch = db.batch!.bind(db);
+        const origBatch = db.batch.bind(db);
         const countedDb: D1DatabaseLike = {
             prepare: db.prepare.bind(db),
             async batch<T = Record<string, unknown>>(stmts: readonly D1PreparedStatementLike[]) {
@@ -836,12 +842,12 @@ describe("security-cron layered detection", () => {
         await runSecurityCronChecks({ ...env, DB: countedDb }, { scheduledTimeMs: t0Ms + 60_000 });
 
         const snap = await querySecuritySnapshot(env, { status: "active", refresh: true });
-        expect(snap.incidents.some((i) => i.fingerprint === "auth:new_session_ip:203.0.113.250")).toBe(
-            true,
-        );
-        expect(snap.incidents.some((i) => i.fingerprint === "oauth:new_client:null-ts-client")).toBe(
-            true,
-        );
+        expect(
+            snap.incidents.some((i) => i.fingerprint === "auth:new_session_ip:203.0.113.250"),
+        ).toBe(true);
+        expect(
+            snap.incidents.some((i) => i.fingerprint === "oauth:new_client:null-ts-client"),
+        ).toBe(true);
         // Batched & deduplicated origin writes keep total batch calls minimal (read batch + 1 origin batch)
         expect(batchCalls).toBeLessThanOrEqual(4);
     });

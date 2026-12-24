@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { type CSSProperties, computed, onBeforeUnmount, onMounted, ref, watch } from "vue";
+import type { CSSProperties } from "vue";
 import type {
     AdminUptimeBucket,
     AdminUptimeResponse,
@@ -11,6 +11,7 @@ import {
     formatDurationMinutes,
     formatHourRange,
 } from "~~/shared/utils/format";
+
 import type { SegmentedOption } from "./SegmentedControl.vue";
 
 const props = defineProps<{
@@ -196,7 +197,9 @@ function bucketHeading(bucket: AdminUptimeBucket): string {
     return formatCalendarDayUtc(bucket.label);
 }
 
-function bucketIncidentDetail(bucket: AdminUptimeBucket): { text: string; toneClass: string } | null {
+function bucketIncidentDetail(
+    bucket: AdminUptimeBucket,
+): { text: string; toneClass: string } | null {
     if (bucket.downtime_minutes <= 0) {
         return null;
     }
@@ -212,11 +215,7 @@ function bucketIncidentDetail(bucket: AdminUptimeBucket): { text: string; toneCl
     }
     if (degMins > 0 && downMins === 0) {
         const suffix =
-            restarts > 0
-                ? restarts === 1
-                    ? " (restart)"
-                    : ` (${restarts} restarts)`
-                : "";
+            restarts > 0 ? (restarts === 1 ? " (restart)" : ` (${restarts} restarts)`) : "";
         return {
             text: `${formatDurationMinutes(degMins)} degraded${suffix}`,
             toneClass: "text-amber-600 dark:text-amber-400",
@@ -239,9 +238,7 @@ const hoveredIncident = computed(() =>
     >
         <div class="mb-4 flex flex-wrap items-center justify-between gap-3">
             <div class="flex items-baseline gap-2.5">
-                <h2 class="text-[14px] font-semibold text-neutral-950 dark:text-white">
-                    Uptime
-                </h2>
+                <h2 class="text-[14px] font-semibold text-neutral-950 dark:text-white">Uptime</h2>
                 <span
                     v-if="uptime?.has_data"
                     class="text-[13px] font-medium tabular-nums text-neutral-600 dark:text-neutral-300"
@@ -287,7 +284,9 @@ const hoveredIncident = computed(() =>
             <div
                 ref="barsContainerRef"
                 class="group/bars flex h-8 items-stretch"
-                :class="props.window === '90d' ? 'gap-px sm:gap-[2px]' : 'gap-px sm:gap-[2px] md:gap-[3px]'"
+                :class="
+                    props.window === '90d' ? 'gap-px sm:gap-0.5' : 'gap-px sm:gap-0.5 md:gap-0.75'
+                "
                 role="img"
                 aria-label="Service uptime history"
                 @pointerenter="onBarsPointerEnter"
@@ -307,7 +306,7 @@ const hoveredIncident = computed(() =>
             <div
                 v-if="hoveredBucket"
                 :style="tooltipStyle"
-                class="pointer-events-none absolute bottom-[calc(100%+10px)] z-20 min-w-[172px] rounded-lg border border-neutral-200 bg-white/95 px-3 py-2 text-[13px] shadow-sm backdrop-blur-sm dark:border-neutral-800 dark:bg-neutral-950/95"
+                class="pointer-events-none absolute bottom-[calc(100%+10px)] z-20 min-w-43 rounded-lg border border-neutral-200 bg-white/95 px-3 py-2 text-[13px] shadow-sm backdrop-blur-sm dark:border-neutral-800 dark:bg-neutral-950/95"
             >
                 <p class="font-medium tabular-nums text-neutral-950 dark:text-white">
                     {{ bucketHeading(hoveredBucket) }}

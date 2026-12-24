@@ -1,5 +1,6 @@
 import { defineMcpTool, McpToolError } from "vite-hub/mcp";
 import { z } from "zod";
+
 import { getRuntimeEnv } from "../../utils/runtime-env";
 import { updateVoicettFeedbackStatus, VoicettApiError } from "../../utils/voicett-client";
 
@@ -8,14 +9,8 @@ export default defineMcpTool({
     description:
         "Mark a Discord /feedback submission as resolved or reopen it as open by numeric ID.",
     input: z.object({
-        id: z
-            .number()
-            .int()
-            .positive()
-            .describe("Numeric feedback ID from list_feedback."),
-        status: z
-            .enum(["open", "resolved"])
-            .describe("Target status for the feedback item."),
+        id: z.number().int().positive().describe("Numeric feedback ID from list_feedback."),
+        status: z.enum(["open", "resolved"]).describe("Target status for the feedback item."),
     }),
     annotations: {
         readOnlyHint: false,

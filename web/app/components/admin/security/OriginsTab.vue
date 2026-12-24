@@ -82,7 +82,11 @@ const emit = defineEmits<{
                                 :label="origin.trusted ? 'Untrust' : 'Trust'"
                                 :loading="busyKeys.has(`${origin.kind}:${origin.value}`)"
                                 @click="
-                                    emit('mutateOrigin', origin, origin.trusted ? 'untrust' : 'trust')
+                                    emit(
+                                        'mutateOrigin',
+                                        origin,
+                                        origin.trusted ? 'untrust' : 'trust',
+                                    )
                                 "
                             />
                             <UButton

@@ -1,8 +1,7 @@
 <script setup lang="ts" generic="T extends string">
-export interface SegmentedOption<V extends string = string> {
-    value: V;
-    label: string;
-}
+import type { SegmentedOption } from "~~/shared/types/dashboard";
+
+export type { SegmentedOption };
 
 const props = defineProps<{
     modelValue: T;

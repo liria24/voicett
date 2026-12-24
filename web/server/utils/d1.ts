@@ -1,10 +1,13 @@
 import type { BatchItem, BatchResponse } from "drizzle-orm/batch";
-import { type AnyD1Database, drizzle } from "drizzle-orm/d1";
+import { drizzle } from "drizzle-orm/d1";
+import type { AnyD1Database } from "drizzle-orm/d1";
 import type { SQLiteAsyncDatabase } from "drizzle-orm/sqlite-core";
 import { useDatabase } from "vite-hub/database";
 import { useDatabaseBinding } from "vite-hub/database/cloudflare";
+
 import defaultDatabase from "../databases/default";
-import { type EnvRecord, isRecord } from "./env";
+import { isRecord } from "./env";
+import type { EnvRecord } from "./env";
 
 function readDefaultDatabaseId(config: unknown): string {
     if (isRecord(config) && typeof config.databaseId === "string" && config.databaseId.length > 0) {
@@ -98,7 +101,10 @@ function wrapStatementForDrizzle(stmt: D1PreparedStatementLike): D1PreparedState
 }
 
 function normalizeD1ClientForDrizzle(d1: D1DatabaseLike): AnyD1Database {
-    const stmtMeta = new WeakMap<D1PreparedStatementLike, { query: string; stmt: D1PreparedStatementLike }>();
+    const stmtMeta = new WeakMap<
+        D1PreparedStatementLike,
+        { query: string; stmt: D1PreparedStatementLike }
+    >();
     const hasBatch = typeof d1.batch === "function";
 
     const wrapped: D1DatabaseLike = {
@@ -135,7 +141,11 @@ function normalizeD1ClientForDrizzle(d1: D1DatabaseLike): AnyD1Database {
                 const meta = stmtMeta.get(stmt);
                 const query = meta?.query ?? "";
                 const trimmed = query.trimStart().toUpperCase();
-                if (trimmed.startsWith("SELECT") || trimmed.startsWith("WITH") || /\bRETURNING\b/i.test(query)) {
+                if (
+                    trimmed.startsWith("SELECT") ||
+                    trimmed.startsWith("WITH") ||
+                    /\bRETURNING\b/i.test(query)
+                ) {
                     const res = await stmt.all<T>();
                     out.push({ results: res.results ?? [], success: true, meta: { changes: 0 } });
                 } else {
@@ -183,8 +193,8 @@ function tryResolveViteHubDatabase(): VoicettDatabase | null {
         const entry = useDatabase();
         // Touch `$client` so an unconfigured Cloudflare deployment without a DB binding
         // fails fast here and degrades cleanly to `null`.
-        Reflect.get(entry.db as object, "$client");
-        return entry.db as unknown as VoicettDatabase;
+        Reflect.get(entry.db, "$client");
+        return entry.db;
     } catch {
         return null;
     }
@@ -216,7 +226,7 @@ export function resolveRawD1Binding(env?: EnvRecord): D1DatabaseLike | null {
         return explicit;
     }
     try {
-        return useDatabaseBinding("default") as unknown as D1DatabaseLike;
+        return useDatabaseBinding("default");
     } catch {
         return null;
     }

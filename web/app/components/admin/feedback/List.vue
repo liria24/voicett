@@ -79,7 +79,7 @@ const emit = defineEmits<{
                     </div>
 
                     <p
-                        class="mt-2 max-w-[65ch] whitespace-pre-wrap break-words text-[14px] leading-relaxed text-neutral-900 dark:text-neutral-100"
+                        class="mt-2 max-w-[65ch] whitespace-pre-wrap wrap-break-word text-[14px] leading-relaxed text-neutral-900 dark:text-neutral-100"
                     >
                         {{ item.message }}
                     </p>
@@ -145,9 +145,7 @@ const emit = defineEmits<{
                         variant="outline"
                         size="sm"
                         :icon="
-                            item.status === 'open'
-                                ? 'i-ph-check'
-                                : 'i-ph-arrow-counter-clockwise'
+                            item.status === 'open' ? 'i-ph-check' : 'i-ph-arrow-counter-clockwise'
                         "
                         :label="item.status === 'open' ? 'Resolve' : 'Reopen'"
                         :loading="updatingIds.has(item.id)"

@@ -79,12 +79,7 @@
 }
 
 body {
-    font-family:
-        "Inter",
-        -apple-system,
-        BlinkMacSystemFont,
-        "Segoe UI",
-        sans-serif;
+    font-family: "Inter", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
     background-color: var(--ui-bg);
     color: var(--ui-text);
     -webkit-font-smoothing: antialiased;

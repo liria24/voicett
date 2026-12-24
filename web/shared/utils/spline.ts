@@ -106,7 +106,7 @@ export function buildMonotonePaths(
         return { linePath: "", areaPath: "" };
     }
     const first = points[0];
-    const last = points[points.length - 1];
+    const last = points.at(-1);
     if (!first || !last) {
         return { linePath: "", areaPath: "" };
     }

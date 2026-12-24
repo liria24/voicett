@@ -1,23 +1,7 @@
 <script setup lang="ts">
-import { computed, defineAsyncComponent, defineComponent, h } from "vue";
+import type { ChartSeries, ChartVerticalMarker } from "~~/shared/types/dashboard";
 
-export interface ChartSeries {
-    id: string;
-    label: string;
-    color: string;
-    values: number[];
-    fill?: boolean;
-    dashed?: boolean;
-    yAxis?: "left" | "right";
-    unit?: string;
-}
-
-export interface ChartVerticalMarker {
-    id: string;
-    x: number;
-    label: string;
-    detail?: string;
-}
+export type { ChartSeries, ChartVerticalMarker };
 
 const props = defineProps<{
     title: string;
@@ -77,10 +61,7 @@ const AsyncChartCanvas = import.meta.client
                 <h2 class="text-[14px] font-semibold text-neutral-950 dark:text-white">
                     {{ title }}
                 </h2>
-                <span
-                    v-if="subtitle"
-                    class="text-[12px] text-neutral-400 dark:text-neutral-500"
-                >
+                <span v-if="subtitle" class="text-[12px] text-neutral-400 dark:text-neutral-500">
                     {{ subtitle }}
                 </span>
             </div>
@@ -150,11 +131,7 @@ const AsyncChartCanvas = import.meta.client
             <AdminEmptyState description="No data for this range." padding-class="p-0" />
         </div>
 
-        <div
-            v-else
-            :style="{ aspectRatio: `${chartWidth} / ${chartHeight}` }"
-            class="w-full"
-        >
+        <div v-else :style="{ aspectRatio: `${chartWidth} / ${chartHeight}` }" class="w-full">
             <ClientOnly>
                 <component
                     :is="AsyncChartCanvas"
@@ -168,10 +145,7 @@ const AsyncChartCanvas = import.meta.client
                     :aspect-ratio="aspectRatio"
                 />
                 <template #fallback>
-                    <div
-                        class="flex h-full w-full items-end px-2 pb-4 pt-2"
-                        aria-hidden="true"
-                    >
+                    <div class="flex h-full w-full items-end px-2 pb-4 pt-2" aria-hidden="true">
                         <USkeleton class="h-full w-full rounded-lg" />
                     </div>
                 </template>

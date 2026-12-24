@@ -1,7 +1,8 @@
 <script setup lang="ts">
-import { severityBadgeColor } from "~/utils/security-styles";
 import type { SecurityEventItem } from "~~/shared/types/security";
 import { formatDateTime, formatNumber } from "~~/shared/utils/format";
+
+import { severityBadgeColor } from "~/utils/security-styles";
 
 defineProps<{
     events: SecurityEventItem[];

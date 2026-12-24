@@ -2,6 +2,7 @@ import { Database } from "bun:sqlite";
 import { describe, expect, test } from "bun:test";
 import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
+
 import type { EnvRecord } from "../server/utils/env";
 import {
     PENDING_ISSUE_RESERVATION_TTL_SECONDS,
@@ -13,7 +14,8 @@ import {
     reserveFeedbackIssueCreation,
     saveFeedbackIssueLink,
 } from "../server/utils/feedback-issues";
-import { createSqliteD1, type SqliteTestD1 } from "./helpers/sqlite-d1";
+import { createSqliteD1 } from "./helpers/sqlite-d1";
+import type { SqliteTestD1 } from "./helpers/sqlite-d1";
 
 const FEEDBACK_MIGRATION_SQL = readFileSync(
     resolve(

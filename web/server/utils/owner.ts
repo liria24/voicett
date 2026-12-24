@@ -1,10 +1,8 @@
-import {
-    DEFAULT_EDGE_CACHE_ORIGIN,
-    getEdgeCache,
-    writeEdgeJsonCache,
-} from "./edge-cache";
-import { type EnvRecord, readEnvCsv, readEnvString } from "./env";
-import { type FetchLike, fetchVoicettOwners } from "./voicett-client";
+import { DEFAULT_EDGE_CACHE_ORIGIN, getEdgeCache, writeEdgeJsonCache } from "./edge-cache";
+import { readEnvCsv, readEnvString } from "./env";
+import type { EnvRecord } from "./env";
+import { fetchVoicettOwners } from "./voicett-client";
+import type { FetchLike } from "./voicett-client";
 
 const OWNERS_CACHE_TTL_MS = 60_000;
 
@@ -69,7 +67,8 @@ export async function resolveBotOwnerIds(
         try {
             const cachedRes = await edgeCache.match(edgeOwnersCacheRequest(baseUrl));
             if (cachedRes) {
-                const parsed = (await cachedRes.json()) as Partial<EdgeOwnersPayload>;
+                const raw: unknown = await cachedRes.json();
+                const parsed = raw as Partial<EdgeOwnersPayload>;
                 if (
                     Array.isArray(parsed.ids) &&
                     typeof parsed.fetchedAt === "number" &&

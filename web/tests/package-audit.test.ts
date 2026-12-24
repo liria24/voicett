@@ -1,5 +1,7 @@
 import { beforeEach, describe, expect, test } from "bun:test";
+
 import { fake } from "forges/fake";
+
 import type { EnvRecord } from "../server/utils/env";
 import {
     MAX_REGISTRY_MEMORY_ENTRIES,
@@ -219,7 +221,11 @@ describe("Package audit & OSV.dev scanner (Go, npm, Cargo)", () => {
                     { repo: "liria24/voicett", path: "go.mod", content: SAMPLE_GO_MOD },
                     { repo: "liria24/voicett", path: "package.json", content: SAMPLE_ROOT_PKG },
                     { repo: "liria24/voicett", path: "web/package.json", content: SAMPLE_WEB_PKG },
-                    { repo: "liry24/voicevox_core", path: "Cargo.toml", content: SAMPLE_CARGO_TOML },
+                    {
+                        repo: "liry24/voicevox_core",
+                        path: "Cargo.toml",
+                        content: SAMPLE_CARGO_TOML,
+                    },
                 ],
             },
         });
@@ -228,13 +234,19 @@ describe("Package audit & OSV.dev scanner (Go, npm, Cargo)", () => {
         let fetchCalls = 0;
         const mockFetch: FetchLike = async (input, init) => {
             fetchCalls++;
-            const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+            const url =
+                typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
 
             if (url === "https://api.osv.dev/v1/querybatch") {
                 const payload = JSON.parse(String(init?.body)) as {
-                    queries: Array<{ package: { name: string; ecosystem: string }; version: string }>;
+                    queries: Array<{
+                        package: { name: string; ecosystem: string };
+                        version: string;
+                    }>;
                 };
-                osvEcosystems = Array.from(new Set(payload.queries.map((q) => q.package.ecosystem)));
+                osvEcosystems = Array.from(
+                    new Set(payload.queries.map((q) => q.package.ecosystem)),
+                );
                 const results = payload.queries.map((q) =>
                     q.package.name === "anyhow"
                         ? { vulns: [{ id: "RUSTSEC-2026-0001", modified: "2026-12-20T00:00:00Z" }] }
@@ -281,14 +293,20 @@ describe("Package audit & OSV.dev scanner (Go, npm, Cargo)", () => {
                 return new Response(JSON.stringify({ version: "1.5.0" }), { status: 200 });
             }
             if (url.includes("index.crates.io/an/yh/anyhow")) {
-                return new Response(JSON.stringify({ name: "anyhow", vers: "1.0.100", yanked: false }), {
-                    status: 200,
-                });
+                return new Response(
+                    JSON.stringify({ name: "anyhow", vers: "1.0.100", yanked: false }),
+                    {
+                        status: 200,
+                    },
+                );
             }
             if (url.includes("index.crates.io/as/yn/async_zip")) {
-                return new Response(JSON.stringify({ name: "async_zip", vers: "0.0.17", yanked: false }), {
-                    status: 200,
-                });
+                return new Response(
+                    JSON.stringify({ name: "async_zip", vers: "0.0.17", yanked: false }),
+                    {
+                        status: 200,
+                    },
+                );
             }
             if (url.includes("index.crates.io/co/ds/codspeed-divan-compat")) {
                 return new Response(
@@ -498,10 +516,12 @@ replace ( // replacements
             );
         }
         // Higher major version followed by a maintenance backport and a yanked release at tail.
-        lines.push(JSON.stringify({ name: "bigcrate", vers: "2.1.0", yanked: false }));
-        lines.push(JSON.stringify({ name: "bigcrate", vers: "1.0.201", yanked: false }));
-        lines.push(JSON.stringify({ name: "bigcrate", vers: "2.2.0", yanked: true }));
-        lines.push("{malformed json line");
+        lines.push(
+            JSON.stringify({ name: "bigcrate", vers: "2.1.0", yanked: false }),
+            JSON.stringify({ name: "bigcrate", vers: "1.0.201", yanked: false }),
+            JSON.stringify({ name: "bigcrate", vers: "2.2.0", yanked: true }),
+            "{malformed json line",
+        );
 
         expect(parseCratesIndexLatest(lines.join("\n"))).toBe("2.1.0");
     });
@@ -519,7 +539,8 @@ replace ( // replacements
 
         const fetchedDetailIds: string[] = [];
         const mockFetch: FetchLike = async (input, init) => {
-            const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+            const url =
+                typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
             if (url === "https://api.osv.dev/v1/querybatch") {
                 const payload = JSON.parse(String(init?.body)) as { queries: unknown[] };
                 return new Response(
@@ -609,7 +630,8 @@ replace ( // replacements
         let pkg1Fetches = 0;
         const mockFetch: FetchLike = async (input) => {
             externalFetches++;
-            const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+            const url =
+                typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
             if (url === "https://api.osv.dev/v1/querybatch") {
                 return new Response(JSON.stringify({ results: [] }), { status: 200 });
             }
@@ -708,7 +730,8 @@ replace ( // replacements
         // Original shortExpiry (nowMs + 5_000) is honored, NOT extended to nowMs + 6h.
         let refetchedAfterShortExpiry = false;
         const expiryCheckFetch: FetchLike = async (input) => {
-            const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+            const url =
+                typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
             if (url === "https://api.osv.dev/v1/querybatch") {
                 return new Response(JSON.stringify({ results: [] }), { status: 200 });
             }
@@ -723,7 +746,9 @@ replace ( // replacements
                         repo: "liria24/voicett",
                         path: "package.json",
                         content: JSON.stringify({
-                            dependencies: { [`edge-pkg-${MAX_REGISTRY_MEMORY_ENTRIES + 19}`]: "1.0.0" },
+                            dependencies: {
+                                [`edge-pkg-${MAX_REGISTRY_MEMORY_ENTRIES + 19}`]: "1.0.0",
+                            },
                         }),
                     },
                 ],
@@ -750,12 +775,17 @@ replace ( // replacements
                 repos: [{ repo: "liria24/voicett" }, { repo: "liry24/voicevox_core" }],
                 files: [
                     { repo: "liria24/voicett", path: "go.mod", content: SAMPLE_GO_MOD },
-                    { repo: "liry24/voicevox_core", path: "Cargo.toml", content: SAMPLE_CARGO_TOML },
+                    {
+                        repo: "liry24/voicevox_core",
+                        path: "Cargo.toml",
+                        content: SAMPLE_CARGO_TOML,
+                    },
                 ],
             },
         });
         const mockFetch: FetchLike = async (input, init) => {
-            const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+            const url =
+                typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
             if (url === "https://api.osv.dev/v1/querybatch") {
                 const payload = JSON.parse(String(init?.body)) as {
                     queries: Array<{ package: { name: string } }>;
@@ -773,17 +803,19 @@ replace ( // replacements
             }
             if (url.includes("/v1/vulns/")) {
                 return new Response(
-                    JSON.stringify({ id: "RUSTSEC-2026-0001", database_specific: { severity: "HIGH" } }),
+                    JSON.stringify({
+                        id: "RUSTSEC-2026-0001",
+                        database_specific: { severity: "HIGH" },
+                    }),
                     { status: 200 },
                 );
             }
             if (url.includes("proxy.golang.org")) {
                 return new Response(JSON.stringify({ Version: "v2.0.0" }), { status: 200 });
             }
-            return new Response(
-                JSON.stringify({ name: "anyhow", vers: "1.0.99", yanked: false }),
-                { status: 200 },
-            );
+            return new Response(JSON.stringify({ name: "anyhow", vers: "1.0.99", yanked: false }), {
+                status: 200,
+            });
         };
 
         const nowMs = Date.parse("2026-12-23T12:00:00Z");
@@ -868,7 +900,8 @@ replace ( // replacements
             FORGES_GITHUB_REPOS: "liria24/voicett",
         };
         const mockFetch: FetchLike = async (input) => {
-            const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+            const url =
+                typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
             if (url.includes("/access_tokens")) {
                 return new Response(
                     JSON.stringify({ token: "ghs_test", expires_at: "2026-12-23T14:00:00Z" }),

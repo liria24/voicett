@@ -1,5 +1,5 @@
 import { beforeEach, describe, expect, test } from "bun:test";
-import type { EnvRecord } from "../server/utils/env";
+
 import {
     CLOUDFLARE_DEGRADED_CACHE_TTL_MS,
     calculateCloudflareCostBreakdown,
@@ -8,6 +8,7 @@ import {
     normalizeCloudflareRange,
     resetCloudflareCacheForTest,
 } from "../server/utils/cloudflare-client";
+import type { EnvRecord } from "../server/utils/env";
 import type { FetchLike } from "../server/utils/voicett-client";
 
 function createCloudflareMockFetch(): {
@@ -17,7 +18,8 @@ function createCloudflareMockFetch(): {
     let requests = 0;
     const fetchImpl: FetchLike = async (input) => {
         requests++;
-        const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+        const url =
+            typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
 
         if (url.includes("/graphql")) {
             return new Response(
@@ -28,7 +30,11 @@ function createCloudflareMockFetch(): {
                                 {
                                     workersTotals: [
                                         {
-                                            sum: { requests: 120_000, errors: 3, subrequests: 42_000 },
+                                            sum: {
+                                                requests: 120_000,
+                                                errors: 3,
+                                                subrequests: 42_000,
+                                            },
                                             quantiles: { cpuTimeP50: 4_500, cpuTimeP99: 18_200 },
                                         },
                                     ],
@@ -156,7 +162,13 @@ describe("Cloudflare Web cost & metrics client", () => {
     test("computes Free plan ($0) and Paid overage costs accurately", () => {
         const free = calculateCloudflareCostBreakdown({
             plan: "free",
-            worker: { requests: 50_000, errors: 0, subrequests: 1_000, cpu_p50_ms: 2, cpu_p99_ms: 8 },
+            worker: {
+                requests: 50_000,
+                errors: 0,
+                subrequests: 1_000,
+                cpu_p50_ms: 2,
+                cpu_p99_ms: 8,
+            },
             d1: {
                 database_size_bytes: 1_000_000,
                 storage_limit_bytes: 5 * 1024 ** 3,
@@ -198,27 +210,67 @@ describe("Cloudflare Web cost & metrics client", () => {
 
         const seenQueries: string[] = [];
         const mockFetch: FetchLike = async (input, init) => {
-            const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+            const url =
+                typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
             if (url.includes("/graphql")) {
                 const body = JSON.parse(String(init?.body)) as { query: string };
                 seenQueries.push(body.query);
                 const seriesRow = body.query.includes("datetimeMinute")
-                    ? { dimensions: { datetimeMinute: "2026-12-23T13:45:00Z" }, sum: { requests: 12, errors: 0 }, quantiles: { cpuTimeP50: 2500 } }
+                    ? {
+                          dimensions: { datetimeMinute: "2026-12-23T13:45:00Z" },
+                          sum: { requests: 12, errors: 0 },
+                          quantiles: { cpuTimeP50: 2500 },
+                      }
                     : body.query.includes("datetimeFiveMinutes")
-                      ? { dimensions: { datetimeFiveMinutes: "2026-12-23T13:30:00Z" }, sum: { requests: 45, errors: 0 }, quantiles: { cpuTimeP50: 3100 } }
+                      ? {
+                            dimensions: { datetimeFiveMinutes: "2026-12-23T13:30:00Z" },
+                            sum: { requests: 45, errors: 0 },
+                            quantiles: { cpuTimeP50: 3100 },
+                        }
                       : body.query.includes("date_ASC")
-                        ? { dimensions: { date: "2026-12-20" }, sum: { requests: 4200, errors: 1 }, quantiles: { cpuTimeP50: 4100 } }
-                        : { dimensions: { datetimeHour: "2026-12-23T12:00:00Z" }, sum: { requests: 300, errors: 0 }, quantiles: { cpuTimeP50: 3600 } };
+                        ? {
+                              dimensions: { date: "2026-12-20" },
+                              sum: { requests: 4200, errors: 1 },
+                              quantiles: { cpuTimeP50: 4100 },
+                          }
+                        : {
+                              dimensions: { datetimeHour: "2026-12-23T12:00:00Z" },
+                              sum: { requests: 300, errors: 0 },
+                              quantiles: { cpuTimeP50: 3600 },
+                          };
                 return new Response(
                     JSON.stringify({
                         data: {
                             viewer: {
                                 accounts: [
                                     {
-                                        workersTotals: [{ sum: { requests: 1000, errors: 0, subrequests: 100 }, quantiles: { cpuTimeP50: 3000, cpuTimeP99: 10000 } }],
+                                        workersTotals: [
+                                            {
+                                                sum: {
+                                                    requests: 1000,
+                                                    errors: 0,
+                                                    subrequests: 100,
+                                                },
+                                                quantiles: { cpuTimeP50: 3000, cpuTimeP99: 10000 },
+                                            },
+                                        ],
                                         workersSeries: [seriesRow],
-                                        d1Analytics: [{ sum: { readQueries: 10, writeQueries: 5, rowsRead: 20, rowsWritten: 5 } }],
-                                        d1Storage: [{ dimensions: { date: "2026-12-23" }, max: { databaseSizeBytes: 4096 } }],
+                                        d1Analytics: [
+                                            {
+                                                sum: {
+                                                    readQueries: 10,
+                                                    writeQueries: 5,
+                                                    rowsRead: 20,
+                                                    rowsWritten: 5,
+                                                },
+                                            },
+                                        ],
+                                        d1Storage: [
+                                            {
+                                                dimensions: { date: "2026-12-23" },
+                                                max: { databaseSizeBytes: 4096 },
+                                            },
+                                        ],
                                     },
                                 ],
                             },
@@ -227,7 +279,9 @@ describe("Cloudflare Web cost & metrics client", () => {
                     { status: 200 },
                 );
             }
-            return new Response(JSON.stringify({ success: true, result: { deployments: [] } }), { status: 200 });
+            return new Response(JSON.stringify({ success: true, result: { deployments: [] } }), {
+                status: 200,
+            });
         };
 
         const env: EnvRecord = {
@@ -236,10 +290,26 @@ describe("Cloudflare Web cost & metrics client", () => {
         };
         const nowMs = Date.parse("2026-12-23T14:00:00Z");
 
-        const s1h = await fetchCloudflareCostSnapshot(env, { range: "1h", nowMs, fetchImpl: mockFetch });
-        const s6h = await fetchCloudflareCostSnapshot(env, { range: "6h", nowMs, fetchImpl: mockFetch });
-        const s3d = await fetchCloudflareCostSnapshot(env, { range: "3d", nowMs, fetchImpl: mockFetch });
-        const s30d = await fetchCloudflareCostSnapshot(env, { range: "30d", nowMs, fetchImpl: mockFetch });
+        const s1h = await fetchCloudflareCostSnapshot(env, {
+            range: "1h",
+            nowMs,
+            fetchImpl: mockFetch,
+        });
+        const s6h = await fetchCloudflareCostSnapshot(env, {
+            range: "6h",
+            nowMs,
+            fetchImpl: mockFetch,
+        });
+        const s3d = await fetchCloudflareCostSnapshot(env, {
+            range: "3d",
+            nowMs,
+            fetchImpl: mockFetch,
+        });
+        const s30d = await fetchCloudflareCostSnapshot(env, {
+            range: "30d",
+            nowMs,
+            fetchImpl: mockFetch,
+        });
 
         expect(s1h.metrics[0]?.requests).toBe(12);
         expect(s6h.metrics[0]?.requests).toBe(45);
@@ -316,7 +386,8 @@ describe("Cloudflare Web cost & metrics client", () => {
         // Verify GraphQL query asks for valid quantiles and NEVER nonexistent sum/avg cpuTime.
         const seenQueries: string[] = [];
         const mockFetch: FetchLike = async (input, init) => {
-            const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+            const url =
+                typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
             if (url.includes("/graphql")) {
                 const body = JSON.parse(String(init?.body)) as { query: string };
                 seenQueries.push(body.query);
@@ -368,15 +439,14 @@ describe("Cloudflare Web cost & metrics client", () => {
         let deployCalls = 0;
         const queries: string[] = [];
         const mockFetch: FetchLike = async (input, init) => {
-            const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+            const url =
+                typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
             if (url.includes("/deployments")) {
                 deployCalls++;
                 return new Response(
                     JSON.stringify({
                         result: {
-                            deployments: [
-                                { id: "d1", created_on: "2026-12-23T12:00:00Z" },
-                            ],
+                            deployments: [{ id: "d1", created_on: "2026-12-23T12:00:00Z" }],
                         },
                     }),
                     { status: 200 },
@@ -418,7 +488,11 @@ describe("Cloudflare Web cost & metrics client", () => {
         const env: EnvRecord = { CLOUDFLARE_API_TOKEN: "t", CLOUDFLARE_ACCOUNT_ID: "a" };
         const nowMs = Date.parse("2026-12-23T14:00:00Z");
 
-        const s24 = await fetchCloudflareCostSnapshot(env, { range: "24h", nowMs, fetchImpl: mockFetch });
+        const s24 = await fetchCloudflareCostSnapshot(env, {
+            range: "24h",
+            nowMs,
+            fetchImpl: mockFetch,
+        });
         expect(s24.deployments.length).toBe(1);
         expect(graphqlCalls).toBe(1);
         expect(deployCalls).toBe(1);
@@ -442,7 +516,8 @@ describe("Cloudflare Web cost & metrics client", () => {
         let deployCalls = 0;
         let graphqlCalls = 0;
         const mockFetch: FetchLike = async (input) => {
-            const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+            const url =
+                typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
             if (url.includes("/deployments")) {
                 deployCalls++;
                 const stream = new ReadableStream<Uint8Array>({
@@ -489,7 +564,11 @@ describe("Cloudflare Web cost & metrics client", () => {
         const env: EnvRecord = { CLOUDFLARE_API_TOKEN: "t", CLOUDFLARE_ACCOUNT_ID: "a" };
         const nowMs = Date.parse("2026-12-23T14:00:00Z");
 
-        const s1 = await fetchCloudflareCostSnapshot(env, { range: "24h", nowMs, fetchImpl: mockFetch });
+        const s1 = await fetchCloudflareCostSnapshot(env, {
+            range: "24h",
+            nowMs,
+            fetchImpl: mockFetch,
+        });
         expect(s1.available).toBe(true); // GraphQL succeeded, deployments 502 -> partial failure
         expect(s1.error).toBe("Cloudflare deployments returned HTTP 502.");
         expect(canceledBodies).toBe(1);

@@ -1,6 +1,4 @@
 <script setup lang="ts">
-import type { SegmentedOption } from "~/components/SegmentedControl.vue";
-import { adminClientCache } from "~/utils/admin-cache";
 import type {
     AdminSecurityIncidentUpdateResponse,
     AdminSecuritySnapshot,
@@ -11,6 +9,9 @@ import type {
     SecurityKnownOriginItem,
 } from "~~/shared/types/security";
 import { formatNumber } from "~~/shared/utils/format";
+
+import type { SegmentedOption } from "~/components/SegmentedControl.vue";
+import { adminClientCache } from "~/utils/admin-cache";
 
 definePageMeta({
     layout: "admin",
@@ -104,7 +105,9 @@ async function loadSecurity(filter: SecurityIncidentStatusFilter, force = false)
                 event_limit: "80",
                 include_bot: "0",
             });
-            if (force) params.set("refresh", "1");
+            if (force) {
+                params.set("refresh", "1");
+            }
             const res = await fetch(`/api/admin/security?${params.toString()}`, { signal });
             if (handleAuthFailure(res) || !isCurrent()) {
                 return;
@@ -161,7 +164,9 @@ async function loadBotSignals(force = false): Promise<void> {
                 include_origins: "0",
                 include_bot: "1",
             });
-            if (force) params.set("refresh", "1");
+            if (force) {
+                params.set("refresh", "1");
+            }
             const res = await fetch(`/api/admin/security?${params.toString()}`, { signal });
             if (handleAuthFailure(res) || !isCurrent()) {
                 return;
@@ -231,8 +236,7 @@ async function updateIncident(
                 const errPayload = (await res.json().catch(() => null)) as {
                     message?: string;
                 } | null;
-                errorMessage.value =
-                    errPayload?.message ?? "Failed to update incident status.";
+                errorMessage.value = errPayload?.message ?? "Failed to update incident status.";
                 return;
             }
             const updated = (await res.json()) as AdminSecurityIncidentUpdateResponse;

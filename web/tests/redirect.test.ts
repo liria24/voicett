@@ -1,4 +1,5 @@
 import { describe, expect, test } from "bun:test";
+
 import { isSafeOAuthRedirectUrl, resolveSafeRedirectTarget } from "../app/utils/redirect";
 
 describe("resolveSafeRedirectTarget (WB-M20)", () => {
@@ -15,10 +16,10 @@ describe("resolveSafeRedirectTarget (WB-M20)", () => {
     test("rejects protocol-relative and backslash open-redirect payloads", () => {
         expect(resolveSafeRedirectTarget("//evil.com")).toBe("/admin");
         expect(resolveSafeRedirectTarget("///evil.com")).toBe("/admin");
-        expect(resolveSafeRedirectTarget("/\\evil.com")).toBe("/admin");
-        expect(resolveSafeRedirectTarget("/\\\\evil.com")).toBe("/admin");
-        expect(resolveSafeRedirectTarget("/admin\\evil.com")).toBe("/admin");
-        expect(resolveSafeRedirectTarget("\\evil.com")).toBe("/admin");
+        expect(resolveSafeRedirectTarget(String.raw`/\evil.com`)).toBe("/admin");
+        expect(resolveSafeRedirectTarget(String.raw`/\\evil.com`)).toBe("/admin");
+        expect(resolveSafeRedirectTarget(String.raw`/admin\evil.com`)).toBe("/admin");
+        expect(resolveSafeRedirectTarget(String.raw`\evil.com`)).toBe("/admin");
     });
 
     test("rejects external URLs, dangerous schemes, control chars, and invalid inputs", () => {
@@ -68,7 +69,7 @@ describe("isSafeOAuthRedirectUrl (WB-L17 RFC 8252 MCP-safe blocklist)", () => {
         expect(isSafeOAuthRedirectUrl("")).toBe(false);
         expect(isSafeOAuthRedirectUrl("   ")).toBe(false);
         expect(isSafeOAuthRedirectUrl("//evil.com")).toBe(false);
-        expect(isSafeOAuthRedirectUrl("/\\evil.com")).toBe(false);
+        expect(isSafeOAuthRedirectUrl(String.raw`/\evil.com`)).toBe(false);
         expect(isSafeOAuthRedirectUrl(null)).toBe(false);
         expect(isSafeOAuthRedirectUrl(undefined)).toBe(false);
     });

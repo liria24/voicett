@@ -1,4 +1,5 @@
 import type { ForgeProvider } from "forges";
+
 import type {
     PackageAuditSummary,
     PackageDependencyItem,
@@ -8,22 +9,20 @@ import type {
 } from "../../../shared/types/source-control";
 import { getEdgeCache } from "../edge-cache";
 import type { EnvRecord } from "../env";
-import type { FetchLike } from "../voicett/transport";
 import { readSwrCache, scheduleSwrRevalidation, writeSwrCache } from "../source-control-cache";
-import { resolveSourceControlConfig, type SourceControlConfig } from "../source-control/config";
+import { resolveSourceControlConfig } from "../source-control/config";
+import type { SourceControlConfig } from "../source-control/config";
+import type { FetchLike } from "../voicett/transport";
 import {
     MAX_PACKAGE_AUDIT_SUBREQUESTS,
     MAX_REGISTRY_LOOKUPS,
     readRegistryItemMemory,
-    type RegistryLookupResult,
     runWithConcurrency,
     SubrequestBudget,
 } from "./budget-cache";
+import type { RegistryLookupResult } from "./budget-cache";
 import type { ParsedManifestDependency } from "./manifest-parsers";
-import {
-    fetchRepoManifestsViaGraphQL,
-    fetchRepoManifestsViaProvider,
-} from "./manifests-loader";
+import { fetchRepoManifestsViaGraphQL, fetchRepoManifestsViaProvider } from "./manifests-loader";
 import { queryOsvVulnerabilities } from "./osv-client";
 import { lookupLatestVersion, registryPageUrl } from "./registry-client";
 import { classifyPackageUpdate } from "./semver";

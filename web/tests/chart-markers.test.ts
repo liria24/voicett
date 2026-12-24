@@ -1,8 +1,6 @@
 import { describe, expect, test } from "bun:test";
-import {
-    mergeDualMetricSeries,
-    projectEventsToChartMarkers,
-} from "../shared/utils/chart-markers";
+
+import { mergeDualMetricSeries, projectEventsToChartMarkers } from "../shared/utils/chart-markers";
 
 describe("Dual-axis chart series merging & deploy vertical markers", () => {
     test("merges differing timestamp arrays and carries forward missing values", () => {

@@ -1,7 +1,4 @@
-import type {
-    PromptInjectionAssessment,
-    PromptInjectionRiskLevel,
-} from "../types/security";
+import type { PromptInjectionAssessment, PromptInjectionRiskLevel } from "../types/security";
 
 interface DetectionRule {
     id: string;
@@ -9,8 +6,7 @@ interface DetectionRule {
     pattern: RegExp;
 }
 
-const MARKDOWN_IMAGE_EXFIL_RE =
-    /!\[[^\]]{0,200}\]\(\s*https?:\/\/[^)?\s]{1,512}\?[^)\s]{1,512}\)/i;
+const MARKDOWN_IMAGE_EXFIL_RE = /!\[[^\]]{0,200}\]\(\s*https?:\/\/[^)?\s]{1,512}\?[^)\s]{1,512}\)/i;
 
 const PROMPT_INJECTION_RULES: readonly DetectionRule[] = [
     // Instruction override attempts (EN / JA)
@@ -84,7 +80,8 @@ const SENSITIVE_SECRET_RULES: readonly { id: string; pattern: RegExp }[] = [
     },
     {
         id: "discord_webhook_url",
-        pattern: /https:\/\/(?:canary\.|ptb\.)?discord(?:app)?\.com\/api\/webhooks\/\d+\/[A-Za-z0-9_-]{20,}/i,
+        pattern:
+            /https:\/\/(?:canary\.|ptb\.)?discord(?:app)?\.com\/api\/webhooks\/\d+\/[A-Za-z0-9_-]{20,}/i,
     },
     {
         id: "discord_bot_token",
@@ -121,7 +118,9 @@ function scoreToRiskLevel(score: number): PromptInjectionRiskLevel {
  * Evaluates untrusted text (such as Discord /feedback messages, usernames, or guild names)
  * for indirect prompt injection patterns targeting admin AI/MCP workflows.
  */
-export function assessPromptInjection(...inputs: readonly (string | null | undefined)[]): PromptInjectionAssessment {
+export function assessPromptInjection(
+    ...inputs: readonly (string | null | undefined)[]
+): PromptInjectionAssessment {
     const combined = inputs
         .filter((part): part is string => typeof part === "string" && part.length > 0)
         .join("\n");
@@ -152,7 +151,9 @@ export function assessPromptInjection(...inputs: readonly (string | null | undef
  * Detects leaked secrets or external Markdown image exfiltration vectors before outbound writes
  * (e.g., creating public GitHub issues from feedback).
  */
-export function detectSensitiveSecretPatterns(...inputs: readonly (string | null | undefined)[]): string[] {
+export function detectSensitiveSecretPatterns(
+    ...inputs: readonly (string | null | undefined)[]
+): string[] {
     const combined = inputs
         .filter((part): part is string => typeof part === "string" && part.length > 0)
         .join("\n");

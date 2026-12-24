@@ -1,14 +1,12 @@
 <script setup lang="ts">
-import { checkDotClass, checkStateLabel } from "~/utils/source-control-styles";
-import type {
-    SourceControlCiRunItem,
-    SourceControlSnapshot,
-} from "~~/shared/types/source-control";
+import type { SourceControlCiRunItem, SourceControlSnapshot } from "~~/shared/types/source-control";
 import {
     formatDurationSeconds,
     formatRelativeTime,
     formatRepoShortName,
 } from "~~/shared/utils/format";
+
+import { checkDotClass, checkStateLabel } from "~/utils/source-control-styles";
 
 defineProps<{
     openSnapshot: SourceControlSnapshot | null;

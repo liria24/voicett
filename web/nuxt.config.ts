@@ -11,7 +11,7 @@ export default defineNuxtConfig({
                 lang: "en",
             },
             meta: [
-                { charset: "utf-8" },
+                { charset: "utf8" },
                 { name: "viewport", content: "width=device-width, initial-scale=1" },
                 { name: "color-scheme", content: "light dark" },
                 { name: "robots", content: "noindex, nofollow" },

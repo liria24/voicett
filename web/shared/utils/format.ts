@@ -260,7 +260,9 @@ export function formatRailwayPlan(plan: string | null | undefined): string | und
             return "Enterprise";
         default: {
             const cleaned = plan.trim();
-            return cleaned ? cleaned.charAt(0).toUpperCase() + cleaned.slice(1).toLowerCase() : undefined;
+            return cleaned
+                ? cleaned.charAt(0).toUpperCase() + cleaned.slice(1).toLowerCase()
+                : undefined;
         }
     }
 }

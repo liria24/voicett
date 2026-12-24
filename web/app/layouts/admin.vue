@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import type { NavigationMenuItem } from "@nuxt/ui";
+
 import { adminClientCache } from "~/utils/admin-cache";
 
 // Nuxt 5 `useCookie` stores plain strings by default, but Nuxt UI persists `{ size, collapsed }`.
@@ -124,7 +125,11 @@ onMounted(() => {
 });
 
 onBeforeUnmount(() => {
-    if (idleHandle !== null && typeof window !== "undefined" && typeof window.cancelIdleCallback === "function") {
+    if (
+        idleHandle !== null &&
+        typeof window !== "undefined" &&
+        typeof window.cancelIdleCallback === "function"
+    ) {
         window.cancelIdleCallback(idleHandle);
         idleHandle = null;
     }
@@ -158,7 +163,7 @@ onBeforeUnmount(() => {
                 body: 'px-2.5 py-3 gap-2',
                 footer: 'border-t border-neutral-200 dark:border-neutral-800 p-2.5',
                 content:
-                    'bg-white dark:bg-neutral-950 max-w-[272px] border-e border-neutral-200 dark:border-neutral-800',
+                    'bg-white dark:bg-neutral-950 max-w-68 border-e border-neutral-200 dark:border-neutral-800',
             }"
         >
             <template #header="{ collapsed }">
@@ -169,10 +174,7 @@ onBeforeUnmount(() => {
                     aria-label="voicett home"
                 >
                     <BrandIcon :size="collapsed ? 'md' : 'sm'" />
-                    <span
-                        v-if="!collapsed"
-                        class="text-[15px] font-semibold tracking-[-0.025em]"
-                    >
+                    <span v-if="!collapsed" class="text-[15px] font-semibold tracking-tight">
                         voicett
                     </span>
                 </ULink>
@@ -187,9 +189,7 @@ onBeforeUnmount(() => {
                     variant="pill"
                     tooltip
                     :ui="{
-                        link: collapsed
-                            ? 'justify-center py-2.5'
-                            : 'py-2 text-[14px] font-medium',
+                        link: collapsed ? 'justify-center py-2.5' : 'py-2 text-[14px] font-medium',
                         linkLeadingIcon: 'size-4',
                     }"
                 />
@@ -203,9 +203,7 @@ onBeforeUnmount(() => {
                     tooltip
                     class="mt-auto"
                     :ui="{
-                        link: collapsed
-                            ? 'justify-center py-2.5'
-                            : 'py-2 text-[13px] font-medium',
+                        link: collapsed ? 'justify-center py-2.5' : 'py-2 text-[13px] font-medium',
                         linkLeadingIcon: 'size-4',
                     }"
                 />

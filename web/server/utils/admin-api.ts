@@ -1,7 +1,10 @@
 import { requireAuth } from "vite-hub/auth/server";
-import { defineHandler, HTTPError, type H3Event } from "vite-hub/server";
+import { defineHandler, HTTPError } from "vite-hub/server";
+import type { H3Event } from "vite-hub/server";
+
 import type { OwnerProfile } from "../../shared/types/dashboard";
-import { type EnvRecord, isRecord } from "./env";
+import { isRecord } from "./env";
+import type { EnvRecord } from "./env";
 import { extractUserDiscordId, isBotOwner } from "./owner";
 import { createWaitUntil, getRuntimeEnv, scheduleWaitUntil } from "./runtime-env";
 import {
@@ -39,11 +42,7 @@ export function parsePositiveSafeInt(raw: unknown): number | null {
 /**
  * Parses a positive safe integer or throws a standardized HTTP 400 `HTTPError`.
  */
-export function requirePositiveSafeInt(
-    raw: unknown,
-    errorCode: string,
-    message: string,
-): number {
+export function requirePositiveSafeInt(raw: unknown, errorCode: string, message: string): number {
     const id = parsePositiveSafeInt(raw);
     if (id === null) {
         throw new HTTPError({
@@ -182,7 +181,7 @@ export function defineAdminApiHandler<T>(
         }
 
         const waitUntil = createWaitUntil(event);
-        const discordId = extractUserDiscordId(user as Record<string, unknown>);
+        const discordId = extractUserDiscordId(user);
         if (
             !discordId ||
             !(await isBotOwner(env, discordId, {

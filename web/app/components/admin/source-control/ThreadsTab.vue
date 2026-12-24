@@ -1,16 +1,17 @@
 <script setup lang="ts">
-import {
-    checkDotClass,
-    checkStateLabel,
-    safeHexColor,
-    visibleThreadLabels,
-} from "~/utils/source-control-styles";
 import type {
     SourceControlSnapshot,
     SourceControlThreadItem,
     SourceControlThreadState,
 } from "~~/shared/types/source-control";
 import { formatRelativeTime, formatRepoShortName } from "~~/shared/utils/format";
+
+import {
+    checkDotClass,
+    checkStateLabel,
+    safeHexColor,
+    visibleThreadLabels,
+} from "~/utils/source-control-styles";
 
 defineProps<{
     kind: "pull_requests" | "issues";

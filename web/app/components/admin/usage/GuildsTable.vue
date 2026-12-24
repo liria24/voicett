@@ -1,6 +1,5 @@
 <script setup lang="ts">
-import { computed, ref } from "vue";
-import type { SegmentedOption } from "~/components/SegmentedControl.vue";
+import type { SegmentedOption } from "~~/shared/types/dashboard";
 import type { AdminGuildItem } from "~~/shared/types/voicett";
 import {
     formatAudioMs,

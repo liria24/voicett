@@ -1,5 +1,6 @@
 import { setBoundedMapEntry } from "../edge-cache";
-import { type EnvRecord, readEnvString } from "../env";
+import { readEnvString } from "../env";
+import type { EnvRecord } from "../env";
 import { cancelResponseBody, fetchWithTimeout } from "../http-client";
 import {
     acquireVoicettAuthToken,

@@ -1,8 +1,8 @@
 <script setup lang="ts">
-import { computed } from "vue";
-import type { DistributionSegment } from "~/components/BarDistribution.vue";
 import type { AdminOverviewResponse } from "~~/shared/types/voicett";
 import { formatNumber, formatPercent, formatProviderName } from "~~/shared/utils/format";
+
+import type { DistributionSegment } from "~/components/BarDistribution.vue";
 
 const props = defineProps<{
     overview: AdminOverviewResponse | null;
@@ -126,11 +126,7 @@ const adoptionRates = computed(() => {
         </section>
     </div>
 
-    <div
-        v-else-if="pending"
-        class="mt-6 grid grid-cols-1 gap-6 lg:grid-cols-3"
-        aria-hidden="true"
-    >
+    <div v-else-if="pending" class="mt-6 grid grid-cols-1 gap-6 lg:grid-cols-3" aria-hidden="true">
         <USkeleton class="h-44 rounded-xl" />
         <USkeleton class="h-44 rounded-xl" />
         <USkeleton class="h-44 rounded-xl" />
@@ -152,7 +148,7 @@ const adoptionRates = computed(() => {
             <li
                 v-for="(v, idx) in overview.store.popular_voices"
                 :key="`${v.provider}-${v.style_id ?? v.voice_id}-${idx}`"
-                class="flex items-center justify-between gap-4 border-b border-neutral-100 py-2.5 last:border-b-0 md:[&:nth-last-child(-n+2)]:border-b-0 dark:border-neutral-900"
+                class="flex items-center justify-between gap-4 border-b border-neutral-100 py-2.5 last:border-b-0 md:nth-last-[-n+2]:border-b-0 dark:border-neutral-900"
             >
                 <div class="flex min-w-0 items-baseline gap-3">
                     <span

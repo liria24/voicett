@@ -1,4 +1,5 @@
 import { HTTPError } from "vite-hub/server";
+
 import { defineAdminApiHandler } from "../../../utils/admin-api";
 import { scheduleWaitUntil } from "../../../utils/runtime-env";
 import { readSecurityWebhookUrl, sendDiscordSecurityAlert } from "../../../utils/security-notifier";
@@ -58,20 +59,18 @@ export default defineAdminApiHandler(
                 status: result.status,
                 error: result.error,
             });
-            let friendlyMessage = "Discord webhook delivery failed. Please check server logs and retry.";
+            let friendlyMessage =
+                "Discord webhook delivery failed. Please check server logs and retry.";
             if (result.error === "webhook_timeout") {
                 friendlyMessage = "Discord webhook request timed out. Please try again.";
             } else if (result.error === "webhook_network_error") {
                 friendlyMessage = "Unable to connect to Discord webhook. Please try again later.";
-            } else if (
-                result.status === 401 ||
-                result.status === 403 ||
-                result.status === 404
-            ) {
+            } else if (result.status === 401 || result.status === 403 || result.status === 404) {
                 friendlyMessage =
                     "Discord rejected the configured webhook URL. Verify SECURITY_WEBHOOK_URL.";
             } else if (result.status === 429) {
-                friendlyMessage = "Discord webhook is currently rate-limited. Please retry shortly.";
+                friendlyMessage =
+                    "Discord webhook is currently rate-limited. Please retry shortly.";
             }
             throw new HTTPError({
                 status: 502,

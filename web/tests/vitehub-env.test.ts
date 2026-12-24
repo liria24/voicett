@@ -1,6 +1,8 @@
 import { describe, expect, test } from "bun:test";
+
 import { SecretEnv } from "vite-hub/env";
 import { runWithCloudflareEnv } from "vite-hub/env/server";
+
 import { appEnv } from "../server/env";
 import { resolveEdgeCacheOrigin } from "../server/utils/edge-cache";
 import { readEnvString } from "../server/utils/env";
@@ -21,7 +23,8 @@ describe("ViteHub native Server Env (appEnv) and public URL resolution", () => {
             RAILWAY_API_TOKEN: "railway-token-val",
             CLOUDFLARE_API_TOKEN: "cf-token-val",
             FORGES_GITHUB_APP_ID: "123456",
-            FORGES_GITHUB_PRIVATE_KEY: "-----BEGIN PRIVATE KEY-----\nabc\n-----END PRIVATE KEY-----",
+            FORGES_GITHUB_PRIVATE_KEY:
+                "-----BEGIN PRIVATE KEY-----\nabc\n-----END PRIVATE KEY-----",
             FORGES_GITHUB_INSTALLATION_ID: "987654",
             SECURITY_WEBHOOK_URL: "https://discord.com/api/webhooks/1/secret",
         };
@@ -106,9 +109,8 @@ describe("ViteHub native Server Env (appEnv) and public URL resolution", () => {
         );
         expect(overridden).toBe("https://custom.example.com");
 
-        const invalidFallback = runWithCloudflareEnv(
-            { VITEHUB_PUBLIC_URL: "not-a-url" },
-            () => resolveEdgeCacheOrigin(),
+        const invalidFallback = runWithCloudflareEnv({ VITEHUB_PUBLIC_URL: "not-a-url" }, () =>
+            resolveEdgeCacheOrigin(),
         );
         expect(invalidFallback).toBe("https://voicett.liria.me");
     });

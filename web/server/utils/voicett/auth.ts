@@ -1,4 +1,5 @@
-import { type EnvRecord, isRecord, readEnvString, readOidcBinding } from "../env";
+import { isRecord, readEnvString, readOidcBinding } from "../env";
+import type { EnvRecord } from "../env";
 
 const OIDC_EXPIRY_BUFFER_MS = 60_000;
 const OIDC_FALLBACK_CACHE_TTL_MS = 60_000;
@@ -45,8 +46,8 @@ function parseJwtExpiryMs(token: string): number | null {
     }
     try {
         const padded = payloadPart
-            .replace(/-/g, "+")
-            .replace(/_/g, "/")
+            .replaceAll("-", "+")
+            .replaceAll("_", "/")
             .padEnd(Math.ceil(payloadPart.length / 4) * 4, "=");
         const decoded: unknown = JSON.parse(atob(padded));
         if (isRecord(decoded) && typeof decoded.exp === "number" && Number.isFinite(decoded.exp)) {
@@ -91,9 +92,7 @@ export async function acquireVoicettAuthToken(
         }
 
         const audience = readEnvString(env, "OIDC_AUDIENCE");
-        const raw = audience
-            ? await binding.getToken({ aud: audience })
-            : await binding.getToken();
+        const raw = audience ? await binding.getToken({ aud: audience }) : await binding.getToken();
         const token = typeof raw === "string" ? raw : raw.token;
         if (!token || token.trim().length === 0) {
             throw new VoicettApiError(

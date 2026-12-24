@@ -1,6 +1,7 @@
 import { and, desc, eq, gt, inArray, lt, sql } from "drizzle-orm";
 import { chunkParameters } from "vite-hub/database";
 import type { H3Event } from "vite-hub/server";
+
 import type { FeedbackLinkedIssue } from "../../shared/types/source-control";
 import type {
     AdminFeedbackIssueCreateResponse,
@@ -140,10 +141,7 @@ export async function getFeedbackIssueLink(
             .select()
             .from(feedbackIssues)
             .where(
-                and(
-                    eq(feedbackIssues.feedbackId, feedbackId),
-                    gt(feedbackIssues.issueNumber, 0),
-                ),
+                and(eq(feedbackIssues.feedbackId, feedbackId), gt(feedbackIssues.issueNumber, 0)),
             )
             .limit(1);
         if (!row || Number(row.issueNumber) <= 0) {
@@ -336,9 +334,7 @@ export async function listEnrichedFeedback(
     ]);
     const links = recent.links;
     if (recent.truncated) {
-        const missingIds = response.items
-            .map((item) => item.id)
-            .filter((id) => !links.has(id));
+        const missingIds = response.items.map((item) => item.id).filter((id) => !links.has(id));
         if (missingIds.length > 0) {
             const extra = await listFeedbackIssueLinks(env, missingIds);
             for (const [id, link] of extra) {
@@ -409,7 +405,8 @@ export function checkFeedbackIssueDlp(params: {
             source: params.source,
             eventType: "dlp_issue_blocked",
             actorId: params.actorId,
-            path: params.source === "mcp" ? "mcp:create_feedback_issue" : "/api/admin/feedback/issue",
+            path:
+                params.source === "mcp" ? "mcp:create_feedback_issue" : "/api/admin/feedback/issue",
             summary: `Blocked issue creation for feedback #${params.feedbackId}: ${hits.join(", ")}`,
             metadata: { feedback_id: params.feedbackId, rules: hits, client: params.clientName },
         },
@@ -486,11 +483,7 @@ export async function createFeedbackIssueWorkflow(
 
     let created;
     try {
-        created = await createRepositoryIssue(
-            env,
-            { title, body, labels },
-            { waitUntil },
-        );
+        created = await createRepositoryIssue(env, { title, body, labels }, { waitUntil });
     } catch (err) {
         if (reservation.status === "reserved") {
             await releaseFeedbackIssueReservation(env, feedbackId);
@@ -541,11 +534,13 @@ export async function createFeedbackIssueWorkflow(
     ]);
     const linkSaved = saveRes.status === "fulfilled" && saveRes.value === true;
     if (!linkSaved) {
+        const reason: unknown =
+            saveRes.status === "rejected" ? saveRes.reason : "write_returned_false";
         console.error(`${logPrefix} failed to persist feedback-to-issue link`, {
             feedbackId,
             repo: linkedIssue.repo,
             issueNumber: linkedIssue.issue_number,
-            error: saveRes.status === "rejected" ? saveRes.reason : "write_returned_false",
+            error: reason,
         });
     }
 

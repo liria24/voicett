@@ -1,4 +1,5 @@
 import type { FetchLike as ForgeFetchLike, ForgeProvider } from "forges";
+
 import type {
     SecurityScannerStatus,
     SourceControlCiRunItem,
@@ -22,14 +23,13 @@ import {
 import {
     buildSnapshotCacheKey,
     createGitHubUserAgentFetch,
-    type RepoSlug,
     resolveSourceControlConfig,
     SOURCE_CONTROL_CACHE_TTL_MS,
     SOURCE_CONTROL_DEGRADED_CACHE_TTL_MS,
     SOURCE_CONTROL_STALE_GRACE_MS,
-    type SourceControlConfig,
     SourceControlError,
 } from "./config";
+import type { RepoSlug, SourceControlConfig } from "./config";
 import {
     clearGitHubAuthCaches,
     createConditionalGitHubRestFetch,
@@ -39,21 +39,16 @@ import {
 } from "./github-auth";
 import { fetchOwnerReposViaGraphQL } from "./github-graphql";
 import { fetchRepoActionsRunsRest, fetchRepoRestSecurityAlerts } from "./github-rest";
-import {
-    aggregateScannerStatuses,
-    getErrorName,
-    sortCiRunsDesc,
-    sortThreadsDesc,
-} from "./mappers";
+import { aggregateScannerStatuses, getErrorName, sortCiRunsDesc, sortThreadsDesc } from "./mappers";
 import { fetchSingleRepoViaProvider } from "./provider-adapter";
 import {
     clearRepoCommonCaches,
-    type CommonRepoSlice,
     commonRepoCacheKey,
     invalidateSourceControlSnapshotCache,
     readCommonRepoCache,
     writeCommonRepoCache,
 } from "./repo-cache";
+import type { CommonRepoSlice } from "./repo-cache";
 
 export interface FetchSourceControlOptions {
     state?: SourceControlThreadState;
@@ -220,8 +215,7 @@ async function fetchLiveSourceControlSnapshot(
                         err,
                     );
                     const msg =
-                        err instanceof SourceControlError &&
-                        err.code === "github_app_not_installed"
+                        err instanceof SourceControlError && err.code === "github_app_not_installed"
                             ? err.message
                             : `Failed to authenticate for ${firstRepo.owner}`;
                     for (const repo of ownerRepos) {

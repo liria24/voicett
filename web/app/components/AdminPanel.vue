@@ -29,11 +29,7 @@ onBeforeUnmount(() => {
 </script>
 
 <template>
-    <UDashboardPanel
-        :id="props.id"
-        class="bg-neutral-50 dark:bg-black"
-        :ui="{ body: 'p-0' }"
-    >
+    <UDashboardPanel :id="props.id" class="bg-neutral-50 dark:bg-black" :ui="{ body: 'p-0' }">
         <template #header>
             <div class="relative">
                 <UDashboardNavbar
@@ -41,16 +37,12 @@ onBeforeUnmount(() => {
                     :ui="{
                         root: 'bg-white/90 backdrop-blur-md border-b border-neutral-200 dark:bg-black/90 dark:border-neutral-800 px-3 sm:px-6',
                         left: 'gap-1.5 sm:gap-2 min-w-0',
-                        title: 'text-[17px] font-semibold tracking-[-0.025em] text-neutral-950 sm:text-[18px] dark:text-white',
+                        title: 'text-[17px] font-semibold tracking-tight text-neutral-950 sm:text-[18px] dark:text-white',
                         right: 'gap-1.5 sm:gap-2',
                     }"
                 >
                     <template #leading>
-                        <UDashboardSidebarCollapse
-                            color="neutral"
-                            variant="ghost"
-                            size="sm"
-                        />
+                        <UDashboardSidebarCollapse color="neutral" variant="ghost" size="sm" />
                     </template>
 
                     <template #right>

@@ -1,14 +1,9 @@
 import { and, eq, sql } from "drizzle-orm";
+
 import type { SecurityOriginKind } from "../../../shared/types/security";
 import { securityKnownOrigins, securityMonitorState } from "../../databases/default";
-import {
-    executeDrizzleBatch,
-    readAffectedRows,
-    resolveAppDatabase,
-    toAppDatabase,
-    type VoicettDatabase,
-    type VoicettDatabaseInput,
-} from "../d1";
+import { executeDrizzleBatch, readAffectedRows, resolveAppDatabase, toAppDatabase } from "../d1";
+import type { VoicettDatabase, VoicettDatabaseInput } from "../d1";
 import type { EnvRecord } from "../env";
 import type { RequestNetworkInfo } from "../security-request";
 import type { FetchLike } from "../voicett/transport";
@@ -18,17 +13,13 @@ import {
     normalizeMonitorStateRow,
     readAllowedCountries,
 } from "./config-mappers";
-import {
-    recordSecurityEvent,
-    reportSecurityIncident,
-    upsertSecurityIncident,
-} from "./incidents";
-import {
-    type BatchOriginObservationInput,
-    invalidateSecuritySnapshotCache,
-    type ObservedKnownOriginResult,
-    type ObserveKnownOriginOptions,
-    type SecurityMonitorStateRow,
+import { recordSecurityEvent, reportSecurityIncident, upsertSecurityIncident } from "./incidents";
+import { invalidateSecuritySnapshotCache } from "./types";
+import type {
+    BatchOriginObservationInput,
+    ObservedKnownOriginResult,
+    ObserveKnownOriginOptions,
+    SecurityMonitorStateRow,
 } from "./types";
 
 export async function readSecurityMonitorState(
@@ -160,7 +151,9 @@ export async function observeKnownOrigin(
         }
         const isNew = Number(row.seenCount) === 1;
         const trusted = Number(row.trusted) === 1;
-        const seededBaseline = Boolean(options?.seedIfEmpty && !options?.trusted && isNew && trusted);
+        const seededBaseline = Boolean(
+            options?.seedIfEmpty && !options?.trusted && isNew && trusted,
+        );
         return { isNew, trusted, seededBaseline };
     } catch {
         return { isNew: false, trusted: false, seededBaseline: false };
@@ -431,10 +424,7 @@ export async function deleteKnownOrigin(
     const res = await db
         .delete(securityKnownOrigins)
         .where(
-            and(
-                eq(securityKnownOrigins.kind, kind),
-                eq(securityKnownOrigins.value, cleanValue),
-            ),
+            and(eq(securityKnownOrigins.kind, kind), eq(securityKnownOrigins.value, cleanValue)),
         );
     const deleted = readAffectedRows(res) > 0;
     if (deleted) {

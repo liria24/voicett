@@ -25,3 +25,26 @@ export interface InviteCallbackProps {
     guildIconUrl?: string;
     discordServerUrl?: string;
 }
+
+export interface ChartSeries {
+    id: string;
+    label: string;
+    color: string;
+    values: number[];
+    fill?: boolean;
+    dashed?: boolean;
+    yAxis?: "left" | "right";
+    unit?: string;
+}
+
+export interface ChartVerticalMarker {
+    id: string;
+    x: number;
+    label: string;
+    detail?: string;
+}
+
+export interface SegmentedOption<V extends string = string> {
+    value: V;
+    label: string;
+}

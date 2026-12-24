@@ -1,13 +1,5 @@
 <script setup lang="ts">
-import {
-    type CSSProperties,
-    computed,
-    nextTick,
-    onBeforeUnmount,
-    onMounted,
-    ref,
-    watch,
-} from "vue";
+import type { CSSProperties } from "vue";
 import type { AdminDailyActivityResponse, DailyActivityItem } from "~~/shared/types/voicett";
 import {
     formatAudioMs,
@@ -462,7 +454,7 @@ const legendLevels: Array<0 | 1 | 2 | 3 | 4> = [0, 1, 2, 3, 4];
                 <svg
                     ref="svgRef"
                     :viewBox="`0 0 ${svgWidth} ${svgHeight}`"
-                    class="block h-auto w-full min-w-[700px] select-none"
+                    class="block h-auto w-full min-w-175 select-none"
                     role="img"
                     aria-label="Daily usage contribution heatmap"
                     @pointerenter="onSvgPointerEnter"
@@ -525,7 +517,7 @@ const legendLevels: Array<0 | 1 | 2 | 3 | 4> = [0, 1, 2, 3, 4];
             <div
                 v-if="hoveredCell"
                 :style="tooltipStyle"
-                class="pointer-events-none absolute bottom-[calc(100%+8px)] z-20 min-w-[172px] rounded-lg border border-neutral-200 bg-white/95 px-3 py-2 text-[13px] shadow-sm backdrop-blur-sm dark:border-neutral-800 dark:bg-neutral-950/95"
+                class="pointer-events-none absolute bottom-[calc(100%+8px)] z-20 min-w-43 rounded-lg border border-neutral-200 bg-white/95 px-3 py-2 text-[13px] shadow-sm backdrop-blur-sm dark:border-neutral-800 dark:bg-neutral-950/95"
             >
                 <p class="font-medium tabular-nums text-neutral-950 dark:text-white">
                     {{ formatCalendarDayUtc(hoveredCell.day) }}

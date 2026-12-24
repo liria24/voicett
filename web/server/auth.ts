@@ -3,15 +3,13 @@ import { defineAuth } from "vite-hub/auth";
 import { authDatabase } from "vite-hub/auth/database";
 import { mcpOAuth } from "vite-hub/auth/mcp";
 import { getRuntimeContext } from "vite-hub/runtime";
+
 import { readDiscordClientId, readDiscordClientSecret } from "./utils/env";
 import { resolveTrustedOrigins } from "./utils/origin";
 import { extractUserDiscordId, isBotOwner } from "./utils/owner";
 import { getRuntimeEnv } from "./utils/runtime-env";
-import {
-    extractRequestNetworkInfo,
-    type RequestLike,
-    securityBurstTracker,
-} from "./utils/security-request";
+import { extractRequestNetworkInfo, securityBurstTracker } from "./utils/security-request";
+import type { RequestLike } from "./utils/security-request";
 import {
     recordOwnerSignInSecurity,
     reportSecurityIncident,

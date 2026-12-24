@@ -38,11 +38,7 @@ export function getEdgeCache(): Cache | null {
 /**
  * Builds a synthetic Cloudflare Edge Cache `Request` scoped under `resolveEdgeCacheOrigin()`.
  */
-export function edgeCacheRequest(
-    pathPrefix: string,
-    namespace: string,
-    cacheKey: string,
-): Request {
+export function edgeCacheRequest(pathPrefix: string, namespace: string, cacheKey: string): Request {
     return new Request(
         `${resolveEdgeCacheOrigin()}${pathPrefix}/${encodeURIComponent(namespace)}/${encodeURIComponent(cacheKey)}`,
     );

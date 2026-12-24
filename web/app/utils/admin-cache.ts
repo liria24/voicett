@@ -2,10 +2,7 @@ import { onMounted, ref } from "vue";
 import type { CloudflareCostSnapshot } from "~~/shared/types/cloudflare";
 import type { OverviewEnvelope } from "~~/shared/types/dashboard";
 import type { CostRange, RailwayCostSnapshot } from "~~/shared/types/railway";
-import type {
-    AdminSecuritySnapshot,
-    SecurityIncidentStatusFilter,
-} from "~~/shared/types/security";
+import type { AdminSecuritySnapshot, SecurityIncidentStatusFilter } from "~~/shared/types/security";
 import type {
     SourceControlPackagesSnapshot,
     SourceControlSnapshot,

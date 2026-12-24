@@ -24,7 +24,12 @@ export type SecurityIncidentStatus = "open" | "acknowledged" | "resolved" | "fal
 
 export type SecurityIncidentStatusFilter = SecurityIncidentStatus | "active" | "all";
 
-export type SecurityOriginKind = "owner_ip" | "owner_country" | "owner_asn" | "owner_ua" | "oauth_client";
+export type SecurityOriginKind =
+    | "owner_ip"
+    | "owner_country"
+    | "owner_asn"
+    | "owner_ua"
+    | "oauth_client";
 
 export type PromptInjectionRiskLevel = "none" | "low" | "medium" | "high";
 

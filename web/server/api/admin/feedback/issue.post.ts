@@ -1,4 +1,5 @@
 import { HTTPError } from "vite-hub/server";
+
 import type { AdminFeedbackIssueCreateResponse } from "../../../../shared/types/voicett";
 import {
     defineAdminApiHandler,

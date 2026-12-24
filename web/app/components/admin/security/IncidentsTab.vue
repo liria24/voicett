@@ -1,12 +1,13 @@
 <script setup lang="ts">
-import type { SegmentedOption } from "~/components/SegmentedControl.vue";
-import { severityBadgeColor } from "~/utils/security-styles";
 import type {
     SecurityIncidentItem,
     SecurityIncidentStatus,
     SecurityIncidentStatusFilter,
 } from "~~/shared/types/security";
 import { formatNumber, formatRelativeTime } from "~~/shared/utils/format";
+
+import type { SegmentedOption } from "~/components/SegmentedControl.vue";
+import { severityBadgeColor } from "~/utils/security-styles";
 
 defineProps<{
     incidents: SecurityIncidentItem[];

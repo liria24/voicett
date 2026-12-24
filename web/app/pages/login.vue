@@ -21,9 +21,7 @@ if (import.meta.server) {
     const existing = await refresh();
     if (existing?.user) {
         const search = route.fullPath.slice(route.path.length);
-        const target = hasOAuthQuery.value
-            ? `/oauth/consent${search}`
-            : safeRedirectTarget.value;
+        const target = hasOAuthQuery.value ? `/oauth/consent${search}` : safeRedirectTarget.value;
         await navigateTo(target, { replace: true });
     }
 }
@@ -82,7 +80,7 @@ async function signInWithDiscord(): Promise<void> {
     <main
         class="flex min-h-screen flex-col items-center justify-center bg-neutral-50 px-4 py-12 dark:bg-black"
     >
-        <div class="w-full max-w-[360px]">
+        <div class="w-full max-w-90">
             <div
                 class="rounded-2xl border border-neutral-200 bg-white p-8 dark:border-neutral-800 dark:bg-neutral-950"
             >

@@ -1,10 +1,7 @@
-import { type D1DatabaseLike, executeD1QueryBatch, type VoicettDatabase } from "../d1";
-import {
-    type BatchOriginObservationInput,
-    knownOriginBatchKey,
-    observeKnownOriginsBatch,
-    type SecurityMonitorStateRow,
-} from "../security-store";
+import { executeD1QueryBatch } from "../d1";
+import type { D1DatabaseLike, VoicettDatabase } from "../d1";
+import { knownOriginBatchKey, observeKnownOriginsBatch } from "../security-store";
+import type { BatchOriginObservationInput, SecurityMonitorStateRow } from "../security-store";
 import type { TriggerFn } from "./types";
 
 const RATE_LIMIT_SPIKE_THRESHOLD = 20;
@@ -138,9 +135,9 @@ export async function checkBetterAuthTables(
         )
         .bind(rateLimitCutoff, RATE_LIMIT_SPIKE_THRESHOLD);
 
-    let sessions: SessionRow[] = [];
-    let clients: OAuthClientRow[] = [];
-    let rateLimits: RateLimitRow[] = [];
+    let sessions: SessionRow[];
+    let clients: OAuthClientRow[];
+    let rateLimits: RateLimitRow[];
 
     try {
         const [sessRows, cliRows, rlRows] = await executeD1QueryBatch(db, [
@@ -161,7 +158,7 @@ export async function checkBetterAuthTables(
     // Drain any remaining same-millisecond tie rows when the initial 50-row batch is saturated.
     let sameMsSaturated = false;
     if (initialSessionBatchFull && sessions.length > 0) {
-        const lastInitial = sessions[sessions.length - 1];
+        const lastInitial = sessions.at(-1);
         const tieMs =
             lastInitial &&
             typeof lastInitial.created_at === "number" &&
@@ -187,7 +184,7 @@ export async function checkBetterAuthTables(
                         break;
                     }
                     sessions.push(...extraRows);
-                    afterId = extraRows[extraRows.length - 1]?.id ?? afterId;
+                    afterId = extraRows.at(-1)?.id ?? afterId;
                     if (extraRows.length < AUTH_SCAN_BATCH_LIMIT) {
                         break;
                     }
@@ -230,7 +227,9 @@ export async function checkBetterAuthTables(
     // Advance cursors and update per-isolate boundary deduplication state.
     let nextBoundaryMs = state.last_session_created_at_ms;
     const nextBoundaryIds = new Set<string>(
-        prevBoundary && prevBoundary.ms === state.last_session_created_at_ms ? prevBoundary.ids : [],
+        prevBoundary && prevBoundary.ms === state.last_session_created_at_ms
+            ? prevBoundary.ids
+            : [],
     );
     let nextLastId =
         prevBoundary && prevBoundary.ms === state.last_session_created_at_ms

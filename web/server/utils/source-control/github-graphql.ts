@@ -1,4 +1,5 @@
 import type { FetchLike as ForgeFetchLike } from "forges";
+
 import type {
     SecurityScannerStatus,
     SourceControlActor,
@@ -11,7 +12,8 @@ import type {
 } from "../../../shared/types/source-control";
 import { isRecord } from "../env";
 import { escapeGraphqlString, fetchJsonWithTimeout } from "../http-client";
-import { type RepoSlug, SOURCE_CONTROL_TIMEOUT_MS } from "./config";
+import { SOURCE_CONTROL_TIMEOUT_MS } from "./config";
+import type { RepoSlug } from "./config";
 import { isDependencyPrFields, mapRollupState, normalizeSeverity } from "./mappers";
 
 export interface GraphQLBatchResult {
@@ -173,7 +175,7 @@ function parseGraphqlPr(raw: unknown, repoFullName: string): SourceControlThread
 
     let checks: SourceControlChecksSummary | undefined;
     if (isRecord(raw.commits) && Array.isArray(raw.commits.nodes)) {
-        const lastCommitNode = raw.commits.nodes[0];
+        const lastCommitNode: unknown = raw.commits.nodes[0];
         if (isRecord(lastCommitNode) && isRecord(lastCommitNode.commit)) {
             const rollup = lastCommitNode.commit.statusCheckRollup;
             if (isRecord(rollup)) {
@@ -288,7 +290,8 @@ function parseGraphqlVulnerabilityAlert(
               ? `Vulnerability in ${pkgName}`
               : "Dependabot security alert";
     const fixedVersion =
-        isRecord(vuln.firstPatchedVersion) && typeof vuln.firstPatchedVersion.identifier === "string"
+        isRecord(vuln.firstPatchedVersion) &&
+        typeof vuln.firstPatchedVersion.identifier === "string"
             ? vuln.firstPatchedVersion.identifier
             : undefined;
     const url =
@@ -322,7 +325,11 @@ function parseGraphqlVulnerabilityAlert(
 function isGraphqlPermissionOrUnavailableError(errItem: Record<string, unknown>): boolean {
     if (typeof errItem.type === "string") {
         const errType = errItem.type.trim().toUpperCase();
-        if (errType === "FORBIDDEN" || errType === "INSUFFICIENT_SCOPES" || errType === "NOT_FOUND") {
+        if (
+            errType === "FORBIDDEN" ||
+            errType === "INSUFFICIENT_SCOPES" ||
+            errType === "NOT_FOUND"
+        ) {
             return true;
         }
         return false;

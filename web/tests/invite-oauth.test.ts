@@ -1,4 +1,5 @@
 import { afterEach, describe, expect, setSystemTime, test } from "bun:test";
+
 import type { EnvRecord } from "../server/utils/env";
 import {
     INVITE_STATE_COOKIE_NAME,
@@ -85,7 +86,9 @@ describe("Discord invite OAuth & domain-agnostic origin", () => {
         expect(url.searchParams.get("client_id")).toBe("12345");
         expect(url.searchParams.get("response_type")).toBe("code");
         expect(url.searchParams.get("scope")).toBe("bot applications.commands");
-        expect(url.searchParams.get("redirect_uri")).toBe("https://voicett.liria.me/invite/callback");
+        expect(url.searchParams.get("redirect_uri")).toBe(
+            "https://voicett.liria.me/invite/callback",
+        );
     });
 
     test("parses cookie value and exchanges Discord invite code for guild metadata", async () => {

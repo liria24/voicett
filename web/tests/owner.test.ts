@@ -1,10 +1,7 @@
 import { beforeEach, describe, expect, test } from "bun:test";
+
 import type { EnvRecord } from "../server/utils/env";
-import {
-    isBotOwner,
-    resetOwnerCacheForTest,
-    resolveBotOwnerIds,
-} from "../server/utils/owner";
+import { isBotOwner, resetOwnerCacheForTest, resolveBotOwnerIds } from "../server/utils/owner";
 import type { FetchLike } from "../server/utils/voicett-client";
 
 function jsonResponse(body: unknown, status = 200): Response {
@@ -71,7 +68,9 @@ describe("Bot owner resolution", () => {
         };
 
         expect(await isBotOwner(env, "555555555555555555", { fetchImpl: failingFetch })).toBe(true);
-        expect(await isBotOwner(env, "999999999999999999", { fetchImpl: failingFetch })).toBe(false);
+        expect(await isBotOwner(env, "999999999999999999", { fetchImpl: failingFetch })).toBe(
+            false,
+        );
     });
 
     test("fails closed when backend fails and OWNER_USER_IDS is empty", async () => {
@@ -83,6 +82,8 @@ describe("Bot owner resolution", () => {
             },
         };
 
-        expect(await isBotOwner(env, "100000000000000001", { fetchImpl: failingFetch })).toBe(false);
+        expect(await isBotOwner(env, "100000000000000001", { fetchImpl: failingFetch })).toBe(
+            false,
+        );
     });
 });

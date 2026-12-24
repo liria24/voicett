@@ -1,5 +1,4 @@
 <script setup lang="ts">
-import { computed } from "vue";
 import type { GoAdminSecurityResponse } from "~~/shared/types/security";
 import { formatRelativeTime } from "~~/shared/utils/format";
 
@@ -16,7 +15,9 @@ const emit = defineEmits<{
 
 const botCounterRows = computed(() => {
     const c = props.botSecurity?.counters;
-    if (!c) return [];
+    if (!c) {
+        return [];
+    }
     return [
         { label: "HTTP Auth Failures (401)", value: c.http_auth_failures },
         { label: "HTTP Static Bearer Uses", value: c.http_static_bearer_uses },
@@ -120,7 +121,9 @@ const recentBotEvents = computed(() => (props.botSecurity?.recent_events ?? []).
                         class="py-2"
                     >
                         <div class="flex items-center justify-between gap-2">
-                            <span class="font-mono font-medium text-neutral-900 dark:text-neutral-100">
+                            <span
+                                class="font-mono font-medium text-neutral-900 dark:text-neutral-100"
+                            >
                                 {{ ev.kind }}
                             </span>
                             <span class="tabular-nums text-neutral-500 dark:text-neutral-400">

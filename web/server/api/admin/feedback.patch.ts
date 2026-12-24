@@ -1,4 +1,5 @@
 import { HTTPError } from "vite-hub/server";
+
 import {
     defineAdminApiHandler,
     readJsonObjectBody,

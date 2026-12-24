@@ -10,14 +10,16 @@ import {
     getEdgeCache,
     writeEdgeJsonCache,
 } from "./edge-cache";
-import { type EnvRecord, readEnvString } from "./env";
+import { readEnvString } from "./env";
+import type { EnvRecord } from "./env";
 import { extractPathnameFast } from "./security-request";
 import {
     monitorStatusToPublicStatus,
     queryD1MonitorState,
     queryD1UptimeSnapshot,
 } from "./uptime-monitor";
-import { type FetchLike, fetchVoicettHealth } from "./voicett-client";
+import { fetchVoicettHealth } from "./voicett-client";
+import type { FetchLike } from "./voicett-client";
 
 export const PUBLIC_UPTIME_FRESH_TTL_MS = 60_000;
 export const PUBLIC_UPTIME_OUTAGE_TTL_MS = 15_000;
@@ -123,7 +125,8 @@ async function readCacheEntry(
         try {
             const cachedRes = await edgeCache.match(edgeCacheRequest(cacheKey));
             if (cachedRes) {
-                const parsed = (await cachedRes.json()) as PublicUptimeResponse;
+                const raw: unknown = await cachedRes.json();
+                const parsed = raw as PublicUptimeResponse;
                 const checkedMs = Date.parse(parsed.checked_at);
                 const freshTtl = ttlForStatus(parsed.status);
                 const freshUntil = Number.isFinite(checkedMs)
@@ -207,7 +210,7 @@ async function computeFreshPublicUptime(
     const db = resolveAppDatabase(env);
 
     let uptimePayload: AdminUptimeResponse | null = null;
-    let status: PublicServiceStatus = "unknown";
+    let status: PublicServiceStatus;
     let stale = false;
 
     if (db) {
@@ -292,9 +295,14 @@ export async function fetchPublicUptime(
                     expiresAt: guardUntil,
                 });
                 options.waitUntil(
-                    computeFreshPublicUptime(env, window, cacheKey, edgeCache, nowMs, options).catch(
-                        () => undefined,
-                    ),
+                    computeFreshPublicUptime(
+                        env,
+                        window,
+                        cacheKey,
+                        edgeCache,
+                        nowMs,
+                        options,
+                    ).catch(() => undefined),
                 );
             }
         }

@@ -1,11 +1,12 @@
 import { describe, expect, test } from "bun:test";
-import type { SecurityIncidentItem } from "../shared/types/security";
+
 import type { EnvRecord } from "../server/utils/env";
 import {
     isValidDiscordWebhookUrl,
     sendDiscordSecurityAlert,
     shouldNotifyIncident,
 } from "../server/utils/security-notifier";
+import type { SecurityIncidentItem } from "../shared/types/security";
 
 const VALID_WEBHOOK =
     "https://discord.com/api/webhooks/123456789012345678/abcdefghijklmnopqrstuvwxyz1234567890";
@@ -27,9 +28,9 @@ const SAMPLE_INCIDENT: SecurityIncidentItem = {
 describe("security-notifier", () => {
     test("validates Discord webhook URLs strictly to prevent SSRF", () => {
         expect(isValidDiscordWebhookUrl(VALID_WEBHOOK)).toBe(true);
-        expect(
-            isValidDiscordWebhookUrl(`${VALID_WEBHOOK}?thread_id=987654321098765432`),
-        ).toBe(true);
+        expect(isValidDiscordWebhookUrl(`${VALID_WEBHOOK}?thread_id=987654321098765432`)).toBe(
+            true,
+        );
         expect(isValidDiscordWebhookUrl("http://169.254.169.254/latest/meta-data")).toBe(false);
         expect(isValidDiscordWebhookUrl("https://evil.example/api/webhooks/123/abc")).toBe(false);
         expect(isValidDiscordWebhookUrl("https://discord.com/api/v10/users/@me")).toBe(false);
