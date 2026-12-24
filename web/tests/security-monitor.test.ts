@@ -3,6 +3,7 @@ import { describe, expect, test } from "bun:test";
 import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
 import type { GoAdminSecurityResponse } from "../shared/types/security";
+import { parsePositiveSafeInt } from "../server/utils/admin-api";
 import type { EnvRecord } from "../server/utils/env";
 import { runSecurityCronChecks } from "../server/utils/security-cron";
 import {
@@ -12,12 +13,17 @@ import {
 } from "../server/utils/security-request";
 import { getRuntimeEnv } from "../server/utils/runtime-env";
 import {
+    SecurityIncidentConflictError,
+    fetchOptionalBotSecurity,
+    observeKnownOrigin,
     pruneExpiredSecurityRows,
     querySecuritySnapshot,
     querySecuritySummary,
     readRailwayMemoryPressureMiB,
+    recordOwnerSignInSecurity,
     recordSecurityEvent,
     resetSecuritySnapshotCacheForTest,
+    resolveOpenIncidentsByFingerprint,
     updateSecurityIncidentStatus,
     upsertSecurityIncident,
 } from "../server/utils/security-store";
@@ -30,6 +36,14 @@ const SECURITY_MIGRATION_SQL = readFileSync(
     resolve(
         import.meta.dir,
         "../server/databases/default/migrations/20261224000000_security_monitoring/migration.sql",
+    ),
+    "utf8",
+);
+
+const SECURITY_INDEXES_MIGRATION_SQL = readFileSync(
+    resolve(
+        import.meta.dir,
+        "../server/databases/default/migrations/0006_security_indexes.sql",
     ),
     "utf8",
 );
@@ -85,10 +99,12 @@ function toSqlParams(values: unknown[]): SqlParam[] {
 function createTestD1(): { sqlite: Database; db: D1DatabaseLike } {
     const sqlite = new Database(":memory:");
     sqlite.exec(AUTH_AND_UPTIME_TABLES_SQL);
-    for (const stmt of SECURITY_MIGRATION_SQL.split("--> statement-breakpoint")) {
-        const trimmed = stmt.trim();
-        if (trimmed.length > 0) {
-            sqlite.exec(trimmed);
+    for (const sqlText of [SECURITY_MIGRATION_SQL, SECURITY_INDEXES_MIGRATION_SQL]) {
+        for (const stmt of sqlText.split("--> statement-breakpoint")) {
+            const trimmed = stmt.trim();
+            if (trimmed.length > 0) {
+                sqlite.exec(trimmed);
+            }
         }
     }
 
@@ -142,14 +158,44 @@ function createTestD1(): { sqlite: Database; db: D1DatabaseLike } {
 }
 
 describe("security-request edge classification and burst tracking", () => {
-    test("classifies high-risk probes and skips normal app routes in O(1)", () => {
+    test("classifies high-risk probes, does not shadow /admin.php, and normalizes slashes/percent-encoding", () => {
         expect(classifyHighRiskProbePath("/.env")).toBe("secret_probe");
         expect(classifyHighRiskProbePath("/.git/config")).toBe("secret_probe");
+        expect(classifyHighRiskProbePath("/%2eenv")).toBe("secret_probe");
+        expect(classifyHighRiskProbePath("//.env")).toBe("secret_probe");
+        expect(classifyHighRiskProbePath("/%E0%A4%A/.env")).toBeNull();
+        expect(classifyHighRiskProbePath("/%2e%65nv")).toBe("secret_probe");
         expect(classifyHighRiskProbePath("/wp-login.php")).toBe("scanner_probe");
+        expect(classifyHighRiskProbePath("/admin.php")).toBe("scanner_probe");
+        expect(classifyHighRiskProbePath("/admin.sql")).toBe("scanner_probe");
+        expect(classifyHighRiskProbePath("/admin.bak")).toBe("scanner_probe");
+        expect(classifyHighRiskProbePath("///admin.php")).toBe("scanner_probe");
+        expect(classifyHighRiskProbePath("/admin%2ephp")).toBe("scanner_probe");
         expect(classifyHighRiskProbePath("/admin")).toBeNull();
+        expect(classifyHighRiskProbePath("/admin/")).toBeNull();
+        expect(classifyHighRiskProbePath("/admin/security")).toBeNull();
         expect(classifyHighRiskProbePath("/api/admin/overview")).toBeNull();
         expect(classifyHighRiskProbePath("/uptime")).toBeNull();
         expect(classifyHighRiskProbePath("/.well-known/oauth-authorization-server")).toBeNull();
+    });
+
+    test("validates positive safe integers strictly without accepting booleans, floats, or arrays", () => {
+        expect(parsePositiveSafeInt(1)).toBe(1);
+        expect(parsePositiveSafeInt(42)).toBe(42);
+        expect(parsePositiveSafeInt("42")).toBe(42);
+        expect(parsePositiveSafeInt(" 99 ")).toBe(99);
+        expect(parsePositiveSafeInt(true)).toBeNull();
+        expect(parsePositiveSafeInt(false)).toBeNull();
+        expect(parsePositiveSafeInt([1])).toBeNull();
+        expect(parsePositiveSafeInt(1.9)).toBeNull();
+        expect(parsePositiveSafeInt(0)).toBeNull();
+        expect(parsePositiveSafeInt(-5)).toBeNull();
+        expect(parsePositiveSafeInt("01")).toBeNull();
+        expect(parsePositiveSafeInt("1.5")).toBeNull();
+        expect(parsePositiveSafeInt(Number.NaN)).toBeNull();
+        expect(parsePositiveSafeInt(Number.POSITIVE_INFINITY)).toBeNull();
+        expect(parsePositiveSafeInt(null)).toBeNull();
+        expect(parsePositiveSafeInt(undefined)).toBeNull();
     });
 
     test("tracks sliding window counts and resets after window expiry", () => {
@@ -294,6 +340,246 @@ describe("security-store deduplication, escalation, and pruning", () => {
 
         const summary = await querySecuritySummary(env);
         expect(summary.counts.open_total).toBe(0);
+    });
+
+    test("throws SecurityIncidentConflictError when reopening an incident while an active duplicate fingerprint exists", async () => {
+        resetSecuritySnapshotCacheForTest();
+        const { db } = createTestD1();
+        const env: EnvRecord = { DB: db };
+
+        const first = await upsertSecurityIncident(env, {
+            fingerprint: "uptime:outage",
+            category: "infra_anomaly",
+            severity: "critical",
+            title: "First outage",
+            description: "Outage 1",
+            nowSec: 1_766_534_400,
+            notify: false,
+        });
+        expect(first.incident).not.toBeNull();
+        await updateSecurityIncidentStatus(env, first.incident!.id, "resolved", "owner-1");
+
+        const second = await upsertSecurityIncident(env, {
+            fingerprint: "uptime:outage",
+            category: "infra_anomaly",
+            severity: "critical",
+            title: "Second outage",
+            description: "Outage 2",
+            nowSec: 1_766_534_500,
+            notify: false,
+        });
+        expect(second.incident).not.toBeNull();
+
+        let caught: unknown;
+        try {
+            await updateSecurityIncidentStatus(env, first.incident!.id, "open", "owner-1");
+        } catch (err) {
+            caught = err;
+        }
+        expect(caught).toBeInstanceOf(SecurityIncidentConflictError);
+        expect((caught as SecurityIncidentConflictError).activeIncidentId).toBe(
+            second.incident!.id,
+        );
+
+        // Once the active duplicate is resolved, reopening the earlier incident succeeds.
+        await updateSecurityIncidentStatus(env, second.incident!.id, "resolved", "owner-1");
+        const reopened = await updateSecurityIncidentStatus(
+            env,
+            first.incident!.id,
+            "acknowledged",
+            "owner-1",
+        );
+        expect(reopened.incident?.status).toBe("acknowledged");
+    });
+
+    test("handles concurrent INSERT unique conflict with full escalation update and does not fallback on non-unique errors", async () => {
+        resetSecuritySnapshotCacheForTest();
+        const { db } = createTestD1();
+        let webhookCalls = 0;
+        const envBase: EnvRecord = {
+            SECURITY_WEBHOOK_URL:
+                "https://discord.com/api/webhooks/123456789012345678/abcdefghijklmnopqrstuvwxyz1234567890",
+        };
+        const fakeFetch = async () => {
+            webhookCalls++;
+            return new Response(null, { status: 204 });
+        };
+
+        // Pre-seed a medium open incident (notified)
+        await upsertSecurityIncident(
+            { ...envBase, DB: db },
+            {
+                fingerprint: "race:probe:9.9.9.9",
+                category: "unauthorized_access",
+                severity: "medium",
+                title: "Initial medium probe",
+                description: "Initial",
+                nowSec: 1_766_534_400,
+                fetchImpl: fakeFetch,
+            },
+        );
+        expect(webhookCalls).toBe(1);
+
+        // Wrap DB so the initial SELECT misses once, forcing INSERT to hit UNIQUE constraint
+        let missOnce = true;
+        const racedDb: D1DatabaseLike = {
+            prepare(query: string) {
+                const real = db.prepare(query);
+                if (missOnce && query.includes("FROM security_incidents") && query.includes("WHERE fingerprint = ?")) {
+                    const wrap = (stmt: D1PreparedStatementLike): D1PreparedStatementLike => ({
+                        bind(...values: unknown[]) {
+                            return wrap(stmt.bind(...values));
+                        },
+                        async first<T = Record<string, unknown>>() {
+                            if (missOnce) {
+                                missOnce = false;
+                                return null;
+                            }
+                            return stmt.first<T>();
+                        },
+                        all: (stmt.all).bind(stmt),
+                        run: (stmt.run).bind(stmt),
+                    });
+                    return wrap(real);
+                }
+                return real;
+            },
+            batch: db.batch?.bind(db),
+        };
+
+        const racedRes = await upsertSecurityIncident(
+            { ...envBase, DB: racedDb },
+            {
+                fingerprint: "race:probe:9.9.9.9",
+                category: "unauthorized_access",
+                severity: "high",
+                title: "Escalated high probe",
+                description: "Escalated on conflict",
+                evidence: { escalated_reason: "burst" },
+                nowSec: 1_766_534_420,
+                fetchImpl: fakeFetch,
+            },
+        );
+        expect(racedRes.created).toBe(false);
+        expect(racedRes.incident?.severity).toBe("high");
+        expect(racedRes.incident?.title).toBe("Escalated high probe");
+        expect(racedRes.incident?.occurrence_count).toBe(2);
+        expect(racedRes.notified).toBe(true);
+        expect(webhookCalls).toBe(2);
+
+        // Non-UNIQUE D1 failure on INSERT must NOT execute a fallback UPDATE
+        let updateCalled = false;
+        const failingDb: D1DatabaseLike = {
+            prepare(query: string) {
+                const stmt: D1PreparedStatementLike = {
+                    bind() {
+                        return stmt;
+                    },
+                    async first<T = Record<string, unknown>>(): Promise<T | null> {
+                        if (query.includes("INSERT INTO security_incidents")) {
+                            throw new Error("D1_OVERLOADED: transient backend timeout");
+                        }
+                        if (query.includes("UPDATE security_incidents")) {
+                            updateCalled = true;
+                        }
+                        return null;
+                    },
+                    async all<T = Record<string, unknown>>() {
+                        return { results: [] as T[] };
+                    },
+                    async run() {
+                        return { success: true, meta: { changes: 0 } };
+                    },
+                };
+                return stmt;
+            },
+        };
+        const failedRes = await upsertSecurityIncident(
+            { DB: failingDb },
+            {
+                fingerprint: "fail:test",
+                category: "infra_anomaly",
+                severity: "medium",
+                title: "Failure test",
+                description: "Should not run fallback update",
+                notify: false,
+            },
+        );
+        expect(failedRes.incident).toBeNull();
+        expect(updateCalled).toBe(false);
+    });
+
+    test("records audit event on resolveOpenIncidentsByFingerprint and prunes untrusted origins + sargable resolved incidents", async () => {
+        resetSecuritySnapshotCacheForTest();
+        const { sqlite, db } = createTestD1();
+        const env: EnvRecord = { DB: db };
+        const t0 = 1_766_534_400;
+
+        const created = await upsertSecurityIncident(env, {
+            fingerprint: "uptime:outage",
+            category: "infra_anomaly",
+            severity: "critical",
+            title: "Outage",
+            description: "Bot down",
+            nowSec: t0,
+            notify: false,
+        });
+        expect(created.incident).not.toBeNull();
+
+        const resolvedCount = await resolveOpenIncidentsByFingerprint(
+            env,
+            "uptime:outage",
+            "Recovered automatically",
+            { nowSec: t0 + 60, notify: false },
+        );
+        expect(resolvedCount).toBe(1);
+
+        const snapAfterResolve = await querySecuritySnapshot(env, { status: "all", refresh: true });
+        expect(
+            snapAfterResolve.recent_events.some(
+                (e) =>
+                    e.event_type === "incident_auto_resolved" &&
+                    e.incident_id === created.incident!.id,
+            ),
+        ).toBe(true);
+
+        // Insert resolved incident with NULL resolved_at to verify sargable NULL branch too
+        sqlite
+            .query(
+                `INSERT INTO security_incidents (
+                    fingerprint, category, severity, status, title, description,
+                    occurrence_count, first_seen_at, last_seen_at, resolved_at
+                ) VALUES ('null:resolved', 'infra_anomaly', 'low', 'resolved', 'Old null resolved_at', 'desc', 1, ?, ?, NULL)`,
+            )
+            .run(t0, t0);
+
+        // Seed trusted old origin, untrusted old origin, and untrusted recent origin
+        await observeKnownOrigin(db, "owner_country", "JP", { trusted: true, nowSec: t0 });
+        await observeKnownOrigin(db, "owner_ip", "198.51.100.5", { trusted: false, nowSec: t0 });
+        await observeKnownOrigin(db, "owner_ip", "198.51.100.6", {
+            trusted: false,
+            nowSec: t0 + 190 * 86400,
+        });
+
+        await pruneExpiredSecurityRows(db, t0 + 200 * 86400);
+
+        const snapAfterPrune = await querySecuritySnapshot(env, { status: "all", refresh: true });
+        expect(snapAfterPrune.incidents.length).toBe(0);
+        const originValues = snapAfterPrune.known_origins.map((o) => `${o.kind}:${o.value}`);
+        expect(originValues).toContain("owner_country:JP"); // trusted retained
+        expect(originValues).toContain("owner_ip:198.51.100.6"); // recent untrusted retained
+        expect(originValues).not.toContain("owner_ip:198.51.100.5"); // old untrusted pruned
+    });
+
+    test("sanitizes raw internal errors in fetchOptionalBotSecurity", async () => {
+        const res = await fetchOptionalBotSecurity(
+            { VOICETT_API_BASE_URL: "http://127.0.0.1:1" },
+            { includeBot: true, refresh: true },
+        );
+        expect(res.botSecurity).toBeNull();
+        expect(res.botSecurityError).toBeDefined();
+        expect(res.botSecurityError).not.toContain("127.0.0.1");
+        expect(res.botSecurityError).not.toContain("ECONNREFUSED");
     });
 });
 
@@ -472,5 +758,140 @@ describe("security-cron layered detection", () => {
             fetchImpl: mockFeedbackFetch,
         });
         expect(feedbackFetches).toBe(2);
+    });
+
+    test("NEW-02: first owner Discord login after cron baseline init seeds owner_country/owner_asn as trusted without false alert", async () => {
+        resetSecuritySnapshotCacheForTest();
+        const { sqlite, db } = createTestD1();
+        const t0Ms = Date.UTC(2026, 11, 24, 0, 0, 0);
+        const t0Sec = Math.floor(t0Ms / 1000);
+        const env: EnvRecord = { DB: db };
+
+        // Step 1: Fresh deploy with 0 sessions; first 1m cron tick sets baseline_initialized = 1
+        // even though Better Auth's session table has no country/asn columns.
+        await runSecurityCronChecks(env, {
+            scheduledTimeMs: t0Ms,
+            uptimeResult: { recorded: true, status: "operational", reason: null, bootId: "boot-1" },
+        });
+        const snapInit = await querySecuritySnapshot(env, { status: "active", refresh: true });
+        expect(snapInit.monitor.baseline_initialized).toBe(true);
+
+        // Step 2: Owner completes first Discord OAuth login from JP / AS12345.
+        const firstLogin = await recordOwnerSignInSecurity(env, {
+            discordId: "owner-42",
+            net: {
+                ipAddress: "198.51.100.10",
+                country: "JP",
+                asn: "AS12345 (ISP)",
+                userAgent: "Mozilla/5.0",
+                path: "/api/auth/callback/discord",
+            },
+            nowSec: t0Sec + 65,
+        });
+        expect(firstLogin.incidentTriggered).toBe(false);
+        expect(firstLogin.countryObs?.trusted).toBe(true);
+        expect(firstLogin.countryObs?.seededBaseline).toBe(true);
+        expect(firstLogin.asnObs?.trusted).toBe(true);
+        expect(firstLogin.asnObs?.seededBaseline).toBe(true);
+
+        // Also Better Auth writes the owner's very first session row; next cron tick seeds owner_ip/owner_ua cleanly.
+        sqlite
+            .query(
+                `INSERT INTO session (id, user_id, ip_address, user_agent, created_at)
+                 VALUES ('first-sess', 'u-owner', '198.51.100.10', 'Mozilla/5.0', ?)`,
+            )
+            .run(t0Ms + 65_000);
+        await runSecurityCronChecks(env, {
+            scheduledTimeMs: t0Ms + 120_000,
+            uptimeResult: { recorded: true, status: "operational", reason: null, bootId: "boot-1" },
+        });
+        const snapAfterFirst = await querySecuritySnapshot(env, { status: "active", refresh: true });
+        expect(snapAfterFirst.incidents.some((i) => i.category === "account_takeover")).toBe(false);
+
+        // Step 3: Subsequent login from a genuinely new country (US) DOES trigger High account_takeover alert.
+        const secondLogin = await recordOwnerSignInSecurity(env, {
+            discordId: "owner-42",
+            net: {
+                ipAddress: "203.0.113.55",
+                country: "US",
+                asn: "AS64512 (Other)",
+                userAgent: "curl/8.0",
+                path: "/api/auth/callback/discord",
+            },
+            nowSec: t0Sec + 180,
+        });
+        expect(secondLogin.incidentTriggered).toBe(true);
+        expect(secondLogin.countryObs?.trusted).toBe(false);
+
+        const snapAfterSecond = await querySecuritySnapshot(env, { status: "active", refresh: true });
+        const takeover = snapAfterSecond.incidents.find(
+            (i) => i.fingerprint === "auth:new_country:owner-42:US",
+        );
+        expect(takeover).toBeDefined();
+        expect(takeover?.severity).toBe("high");
+    });
+
+    test("WB-L01 & WP-L01: processes >50 same-ms sessions without boundary loss, catches NULL oauth_client created_at, and batches origin writes", async () => {
+        resetSecuritySnapshotCacheForTest();
+        const { sqlite, db } = createTestD1();
+        const t0Ms = Date.UTC(2026, 11, 24, 1, 0, 0);
+        const env: EnvRecord = { DB: db };
+
+        // Bootstrap with 1 known session
+        sqlite
+            .query(
+                `INSERT INTO session (id, user_id, ip_address, user_agent, created_at)
+                 VALUES ('seed-0', 'u1', '198.51.100.1', 'KnownUA', ?)`,
+            )
+            .run(t0Ms - 10_000);
+        await runSecurityCronChecks(env, { scheduledTimeMs: t0Ms });
+
+        // Insert 55 sessions at the EXACT same millisecond, with row #55 using a distinct unseen IP
+        const tieMs = t0Ms + 5_000;
+        for (let i = 0; i < 54; i++) {
+            const id = `tie-${String(i).padStart(3, "0")}`;
+            sqlite
+                .query(
+                    `INSERT INTO session (id, user_id, ip_address, user_agent, created_at)
+                     VALUES (?, 'u1', '198.51.100.1', 'KnownUA', ?)`,
+                )
+                .run(id, tieMs);
+        }
+        sqlite
+            .query(
+                `INSERT INTO session (id, user_id, ip_address, user_agent, created_at)
+                 VALUES ('tie-054', 'u1', '203.0.113.250', 'KnownUA', ?)`,
+            )
+            .run(tieMs);
+
+        // Also insert an oauth_client with NULL created_at after bootstrap
+        sqlite
+            .query(
+                `INSERT INTO oauth_client (client_id, name, redirect_uris, created_at)
+                 VALUES ('null-ts-client', 'Null Time Client', '["https://evil.example/cb"]', NULL)`,
+            )
+            .run();
+
+        let batchCalls = 0;
+        const origBatch = db.batch!.bind(db);
+        const countedDb: D1DatabaseLike = {
+            prepare: db.prepare.bind(db),
+            async batch<T = Record<string, unknown>>(stmts: readonly D1PreparedStatementLike[]) {
+                batchCalls++;
+                return origBatch<T>(stmts);
+            },
+        };
+
+        await runSecurityCronChecks({ ...env, DB: countedDb }, { scheduledTimeMs: t0Ms + 60_000 });
+
+        const snap = await querySecuritySnapshot(env, { status: "active", refresh: true });
+        expect(snap.incidents.some((i) => i.fingerprint === "auth:new_session_ip:203.0.113.250")).toBe(
+            true,
+        );
+        expect(snap.incidents.some((i) => i.fingerprint === "oauth:new_client:null-ts-client")).toBe(
+            true,
+        );
+        // Batched & deduplicated origin writes keep total batch calls minimal (read batch + 1 origin batch)
+        expect(batchCalls).toBeLessThanOrEqual(4);
     });
 });

@@ -11,6 +11,16 @@ import { resolveSourceControlConfig } from "./source-control-client";
 import { readD1Database } from "./uptime-monitor";
 import { fetchVoicettFeedback } from "./voicett-client";
 
+const PENDING_ISSUE_NUMBER = 0;
+const PENDING_ISSUE_TITLE = "__pending__";
+export const PENDING_ISSUE_RESERVATION_TTL_SECONDS = 60;
+
+export type FeedbackIssueReservationResult =
+    | { status: "reserved" }
+    | { status: "already_linked"; linkedIssue: FeedbackLinkedIssue }
+    | { status: "in_progress" }
+    | { status: "no_db" };
+
 interface FeedbackIssueDbRow {
     feedback_id: number;
     repo: string;
@@ -50,6 +60,7 @@ export async function listRecentFeedbackIssueLinks(
             .prepare(
                 `SELECT feedback_id, repo, issue_number, issue_url, issue_title, created_at
                  FROM feedback_issues
+                 WHERE issue_number > 0
                  ORDER BY feedback_id DESC
                  LIMIT ?`,
             )
@@ -57,6 +68,9 @@ export async function listRecentFeedbackIssueLinks(
             .all<FeedbackIssueDbRow>();
         const rows = res.results ?? [];
         for (const row of rows) {
+            if (Number(row.issue_number) <= 0) {
+                continue;
+            }
             const link = rowToLinkedIssue(row);
             links.set(link.feedback_id, link);
         }
@@ -97,11 +111,15 @@ export async function listFeedbackIssueLinks(
                 .prepare(
                     `SELECT feedback_id, repo, issue_number, issue_url, issue_title, created_at
                      FROM feedback_issues
-                     WHERE feedback_id IN (${placeholders})`,
+                     WHERE feedback_id IN (${placeholders})
+                       AND issue_number > 0`,
                 )
                 .bind(...chunk)
                 .all<FeedbackIssueDbRow>();
             for (const row of res.results ?? []) {
+                if (Number(row.issue_number) <= 0) {
+                    continue;
+                }
                 const link = rowToLinkedIssue(row);
                 out.set(link.feedback_id, link);
             }
@@ -126,13 +144,146 @@ export async function getFeedbackIssueLink(
             .prepare(
                 `SELECT feedback_id, repo, issue_number, issue_url, issue_title, created_at
                  FROM feedback_issues
+                 WHERE feedback_id = ?
+                   AND issue_number > 0`,
+            )
+            .bind(feedbackId)
+            .first<FeedbackIssueDbRow>();
+        if (!row || Number(row.issue_number) <= 0) {
+            return null;
+        }
+        return rowToLinkedIssue(row);
+    } catch {
+        return null;
+    }
+}
+
+/**
+ * Atomically reserves a `feedback_id` row (`issue_number = 0`) in D1 before calling the external
+ * GitHub API so concurrent requests cannot create duplicate issues for the same feedback item.
+ * Expired pending reservations (>60s old) are purged first to prevent permanent locks after crashes.
+ */
+export async function reserveFeedbackIssueCreation(
+    env: EnvRecord,
+    feedbackId: number,
+    nowSec = Math.floor(Date.now() / 1000),
+): Promise<FeedbackIssueReservationResult> {
+    const db = readD1Database(env);
+    if (!db || !Number.isSafeInteger(feedbackId) || feedbackId <= 0) {
+        return { status: "no_db" };
+    }
+    const expiryCutoff = nowSec - PENDING_ISSUE_RESERVATION_TTL_SECONDS;
+    try {
+        await db
+            .prepare(
+                `DELETE FROM feedback_issues
+                 WHERE issue_number = ?
+                   AND created_at < ?`,
+            )
+            .bind(PENDING_ISSUE_NUMBER, expiryCutoff)
+            .run();
+
+        const insertRes = await db
+            .prepare(
+                `INSERT OR IGNORE INTO feedback_issues
+                    (feedback_id, repo, issue_number, issue_url, issue_title, created_at)
+                 VALUES (?, '', ?, '', ?, ?)`,
+            )
+            .bind(feedbackId, PENDING_ISSUE_NUMBER, PENDING_ISSUE_TITLE, nowSec)
+            .run();
+
+        if (Number(insertRes.meta?.changes ?? 0) > 0) {
+            return { status: "reserved" };
+        }
+
+        const existing = await db
+            .prepare(
+                `SELECT feedback_id, repo, issue_number, issue_url, issue_title, created_at
+                 FROM feedback_issues
                  WHERE feedback_id = ?`,
             )
             .bind(feedbackId)
             .first<FeedbackIssueDbRow>();
-        return row ? rowToLinkedIssue(row) : null;
-    } catch {
-        return null;
+
+        if (existing && Number(existing.issue_number) > 0) {
+            return { status: "already_linked", linkedIssue: rowToLinkedIssue(existing) };
+        }
+        return { status: "in_progress" };
+    } catch (err) {
+        console.warn("[feedback-issues] failed to reserve feedback issue creation", err);
+        return { status: "no_db" };
+    }
+}
+
+/**
+ * Releases an uncommitted pending reservation (`issue_number = 0`) when external issue creation fails.
+ */
+export async function releaseFeedbackIssueReservation(
+    env: EnvRecord,
+    feedbackId: number,
+): Promise<boolean> {
+    const db = readD1Database(env);
+    if (!db || !Number.isSafeInteger(feedbackId) || feedbackId <= 0) {
+        return false;
+    }
+    try {
+        const res = await db
+            .prepare(
+                `DELETE FROM feedback_issues
+                 WHERE feedback_id = ?
+                   AND issue_number = ?`,
+            )
+            .bind(feedbackId, PENDING_ISSUE_NUMBER)
+            .run();
+        return Number(res.meta?.changes ?? 0) > 0;
+    } catch (err) {
+        console.warn("[feedback-issues] failed to release feedback issue reservation", err);
+        return false;
+    }
+}
+
+/**
+ * Commits a reserved `feedback_issues` row with the created GitHub issue metadata via `UPDATE`.
+ * Falls back to `saveFeedbackIssueLink` if the pending reservation expired during a slow GitHub API call.
+ */
+export async function commitFeedbackIssueReservation(
+    env: EnvRecord,
+    link: FeedbackLinkedIssue,
+): Promise<boolean> {
+    const db = readD1Database(env);
+    if (!db || !Number.isSafeInteger(link.issue_number) || link.issue_number <= 0) {
+        return false;
+    }
+    const createdUnix = Math.floor((Date.parse(link.created_at) || Date.now()) / 1000);
+    try {
+        const res = await db
+            .prepare(
+                `UPDATE feedback_issues
+                 SET repo = ?,
+                     issue_number = ?,
+                     issue_url = ?,
+                     issue_title = ?,
+                     created_at = ?
+                 WHERE feedback_id = ?
+                   AND issue_number = ?`,
+            )
+            .bind(
+                link.repo,
+                link.issue_number,
+                link.issue_url,
+                link.issue_title,
+                createdUnix,
+                link.feedback_id,
+                PENDING_ISSUE_NUMBER,
+            )
+            .run();
+        if (Number(res.meta?.changes ?? 0) > 0) {
+            return true;
+        }
+        return await saveFeedbackIssueLink(env, link);
+    } catch (err) {
+        console.warn("[feedback-issues] failed to commit feedback issue reservation", err);
+        return false;
     }
 }
 
@@ -141,16 +292,23 @@ export async function saveFeedbackIssueLink(
     link: FeedbackLinkedIssue,
 ): Promise<boolean> {
     const db = readD1Database(env);
-    if (!db) {
+    if (!db || !Number.isSafeInteger(link.issue_number) || link.issue_number <= 0) {
         return false;
     }
     const createdUnix = Math.floor((Date.parse(link.created_at) || Date.now()) / 1000);
     try {
-        await db
+        const res = await db
             .prepare(
-                `INSERT OR IGNORE INTO feedback_issues
+                `INSERT INTO feedback_issues
                     (feedback_id, repo, issue_number, issue_url, issue_title, created_at)
-                 VALUES (?, ?, ?, ?, ?, ?)`,
+                 VALUES (?, ?, ?, ?, ?, ?)
+                 ON CONFLICT(feedback_id) DO UPDATE SET
+                    repo = excluded.repo,
+                    issue_number = excluded.issue_number,
+                    issue_url = excluded.issue_url,
+                    issue_title = excluded.issue_title,
+                    created_at = excluded.created_at
+                 WHERE feedback_issues.issue_number = 0`,
             )
             .bind(
                 link.feedback_id,
@@ -161,8 +319,9 @@ export async function saveFeedbackIssueLink(
                 createdUnix,
             )
             .run();
-        return true;
-    } catch {
+        return Number(res.meta?.changes ?? 0) > 0;
+    } catch (err) {
+        console.warn("[feedback-issues] failed to save feedback issue link", err);
         return false;
     }
 }

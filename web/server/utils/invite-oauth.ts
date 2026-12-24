@@ -261,9 +261,15 @@ export async function exchangeDiscordInviteCode(
         clearTimeout(timer);
     }
     if (!res.ok) {
+        await res.body?.cancel().catch(() => undefined);
         return null;
     }
-    const payload: unknown = await res.json();
+    let payload: unknown;
+    try {
+        payload = await res.json();
+    } catch {
+        return null;
+    }
     if (!isRecord(payload) || !isRecord(payload.guild)) {
         return null;
     }

@@ -6,6 +6,8 @@ import {
     type D1DatabaseLike,
     type D1PreparedStatementLike,
     classifyD1Bucket,
+    planScheduledCronWarmups,
+    probeBotHealth,
     pruneExpiredAuthRows,
     queryD1MonitorState,
     queryD1UptimeSnapshot,
@@ -740,5 +742,78 @@ describe("Hybrid D1 uptime monitor (Cron + boot_id)", () => {
         expect((sqlite.query(`SELECT COUNT(*) AS c FROM oauth_refresh_token`).get() as { c: number }).c).toBe(1);
         expect((sqlite.query(`SELECT COUNT(*) AS c FROM oauth_client_assertion`).get() as { c: number }).c).toBe(1);
         expect((sqlite.query(`SELECT COUNT(*) AS c FROM rate_limit`).get() as { c: number }).c).toBe(1);
+    });
+
+    test("WP-H02: enforces total wall-clock elapsed budget (HTTP attempts + sleeps <= 20s) in probeBotHealth", async () => {
+        let clockMs = 1_000_000;
+        let attempts = 0;
+        const sleeps: number[] = [];
+
+        // Each HTTP attempt hangs 5s before failing; worst-case must stay <= 20s wall clock.
+        const outcome = await probeBotHealth("https://api.voicett.liria.me", {
+            nowFn: () => clockMs,
+            fetchImpl: async () => {
+                attempts++;
+                clockMs += 5_000;
+                throw new Error("timeout");
+            },
+            sleepImpl: async (ms) => {
+                sleeps.push(ms);
+                clockMs += ms;
+            },
+        });
+
+        const totalElapsedMs = clockMs - 1_000_000;
+        expect(outcome.kind).toBe("down");
+        expect(totalElapsedMs).toBeLessThanOrEqual(20_000);
+        expect(attempts).toBe(2);
+        expect(sleeps).toEqual([5_000]);
+    });
+
+    test("WP-H02: staggers Cron warmups off :00 / :05 and skips warmups when down or over budget", () => {
+        // 00:00 UTC (daily pruning boundary) must NOT run SC or package warmups
+        const atMidnight = planScheduledCronWarmups({
+            scheduledTimeMs: Date.UTC(2026, 11, 24, 0, 0, 0),
+            elapsedMs: 1_000,
+            uptimeResult: { recorded: true, status: "operational" },
+        });
+        expect(atMidnight.runSourceControlWarmup).toBe(false);
+        expect(atMidnight.runPackageAuditWarmup).toBe(false);
+
+        // :03 runs Source Control warmup only
+        const atMin03 = planScheduledCronWarmups({
+            scheduledTimeMs: Date.UTC(2026, 11, 24, 0, 3, 0),
+            elapsedMs: 1_000,
+            uptimeResult: { recorded: true, status: "operational" },
+        });
+        expect(atMin03.runSourceControlWarmup).toBe(true);
+        expect(atMin03.runPackageAuditWarmup).toBe(false);
+
+        // 06:07 runs Package Audit warmup only (off :05 5m Go poll)
+        const atMin07 = planScheduledCronWarmups({
+            scheduledTimeMs: Date.UTC(2026, 11, 24, 6, 7, 0),
+            elapsedMs: 1_000,
+            uptimeResult: { recorded: true, status: "operational" },
+        });
+        expect(atMin07.runSourceControlWarmup).toBe(false);
+        expect(atMin07.runPackageAuditWarmup).toBe(true);
+
+        // Skips warmups when bot is down
+        const whileDown = planScheduledCronWarmups({
+            scheduledTimeMs: Date.UTC(2026, 11, 24, 0, 3, 0),
+            elapsedMs: 1_000,
+            uptimeResult: { recorded: true, status: "down" },
+        });
+        expect(whileDown.runSourceControlWarmup).toBe(false);
+        expect(whileDown.skippedReason).toBe("bot_down");
+
+        // Skips warmups when probe consumed high wall-clock budget
+        const overBudget = planScheduledCronWarmups({
+            scheduledTimeMs: Date.UTC(2026, 11, 24, 0, 3, 0),
+            elapsedMs: 19_000,
+            uptimeResult: { recorded: true, status: "degraded" },
+        });
+        expect(overBudget.runSourceControlWarmup).toBe(false);
+        expect(overBudget.skippedReason).toBe("budget_exceeded");
     });
 });

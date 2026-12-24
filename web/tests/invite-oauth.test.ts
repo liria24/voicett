@@ -89,4 +89,29 @@ describe("Discord invite OAuth & domain-agnostic origin", () => {
         expect(guild?.name).toBe("Voice Lounge");
         expect(guild?.iconUrl).toContain("/icons/987654321098765432/a_hash.png");
     });
+
+    test("cancels response body on non-2xx error and handles malformed JSON gracefully", async () => {
+        let bodyCancelled = false;
+        const stream = new ReadableStream({
+            cancel() {
+                bodyCancelled = true;
+            },
+        });
+        const non2xxRes = await exchangeDiscordInviteCode(
+            env,
+            "bad-code",
+            "https://voicett.liria.me/invite/callback",
+            async () => new Response(stream, { status: 400 }),
+        );
+        expect(non2xxRes).toBeNull();
+        expect(bodyCancelled).toBe(true);
+
+        const badJsonRes = await exchangeDiscordInviteCode(
+            env,
+            "weird-code",
+            "https://voicett.liria.me/invite/callback",
+            async () => new Response("<html>not json</html>", { status: 200 }),
+        );
+        expect(badJsonRes).toBeNull();
+    });
 });

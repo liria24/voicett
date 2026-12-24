@@ -8,6 +8,8 @@ import {
     setKnownOriginTrust,
 } from "../../../utils/security-store";
 
+const MAX_LABEL_LENGTH = 120;
+
 const VALID_KINDS = new Set<SecurityOriginKind>([
     "owner_ip",
     "owner_country",
@@ -30,6 +32,16 @@ export default defineAdminApiHandler(
                 status: 400,
                 message: "Invalid origin kind or value.",
                 data: { error: "invalid_origin", message: "Invalid origin kind or value." },
+            });
+        }
+        if (label !== undefined && label.length > MAX_LABEL_LENGTH) {
+            throw new HTTPError({
+                status: 400,
+                message: `Label must be at most ${MAX_LABEL_LENGTH} characters.`,
+                data: {
+                    error: "invalid_label",
+                    message: `Label must be at most ${MAX_LABEL_LENGTH} characters.`,
+                },
             });
         }
 

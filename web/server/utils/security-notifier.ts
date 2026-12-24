@@ -3,6 +3,7 @@ import type {
     SecurityIncidentSeverity,
 } from "../../shared/types/security";
 import { type EnvRecord, readEnvString } from "./env";
+import { resolvePublicOrigin } from "./origin";
 import { sanitizeBoundedText } from "./security-request";
 import type { FetchLike } from "./voicett-client";
 
@@ -133,10 +134,7 @@ export async function sendDiscordSecurityAlert(
         return { sent: false, error: "webhook_unconfigured" };
     }
 
-    const baseUrl = (readEnvString(env, "PUBLIC_BASE_URL") ?? DEFAULT_PUBLIC_URL).replace(
-        /\/+$/,
-        "",
-    );
+    const baseUrl = resolvePublicOrigin(DEFAULT_PUBLIC_URL, env);
     const dashboardUrl =
         incident.id > 0
             ? `${baseUrl}/admin/security?incident=${incident.id}`
@@ -184,6 +182,7 @@ export async function sendDiscordSecurityAlert(
                 "Content-Type": "application/json",
             },
             body: JSON.stringify(payload),
+            redirect: "error",
             signal: controller.signal,
         });
         await res.body?.cancel().catch(() => undefined);
@@ -192,9 +191,11 @@ export async function sendDiscordSecurityAlert(
         }
         return { sent: true, status: res.status };
     } catch (err) {
+        console.warn("[security-notifier] webhook delivery error", err);
+        const isTimeout = err instanceof Error && err.name === "AbortError";
         return {
             sent: false,
-            error: err instanceof Error ? err.message : "webhook_network_error",
+            error: isTimeout ? "webhook_timeout" : "webhook_network_error",
         };
     } finally {
         clearTimeout(timer);

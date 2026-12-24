@@ -1,4 +1,5 @@
 import { defineHandler } from "vite-hub/server";
+import { isCacheableUptimeHtmlUrl } from "../utils/public-uptime";
 
 const UPTIME_HTML_CACHE_URL = "https://voicett.liria.me/__internal-cache/uptime-html-v2";
 const DEFAULT_CLIENT_CACHE_CONTROL =
@@ -23,11 +24,7 @@ interface UptimeRequestLike {
 }
 
 function isCacheableUptimeHtmlRequest(req: UptimeRequestLike): boolean {
-    if (req.method !== "GET") {
-        return false;
-    }
-    const url = new URL(req.url);
-    if ((url.pathname !== "/uptime" && url.pathname !== "/uptime/") || url.search.length > 0) {
+    if (req.method !== "GET" || !isCacheableUptimeHtmlUrl(req.url)) {
         return false;
     }
     const accept = req.headers.get("accept") ?? "";
@@ -67,6 +64,7 @@ export default defineHandler(async (event) => {
                 headers,
             });
         }
+        await cached.body?.cancel().catch(() => undefined);
     } catch {
         // Fall through to live SSR on edge cache errors.
     }

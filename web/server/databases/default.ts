@@ -1,4 +1,5 @@
-import { integer, primaryKey, sqliteTable, text } from "drizzle-orm/sqlite-core";
+import { desc, sql } from "drizzle-orm";
+import { index, integer, primaryKey, sqliteTable, text, uniqueIndex } from "drizzle-orm/sqlite-core";
 import { defineDatabase } from "vite-hub/database";
 
 export const uptimeMinutes = sqliteTable("uptime_minutes", {
@@ -39,47 +40,72 @@ export const feedbackIssues = sqliteTable("feedback_issues", {
     createdAt: integer("created_at").notNull(),
 });
 
-export const sourceControlCache = sqliteTable("source_control_cache", {
-    cacheKey: text("cache_key").primaryKey(),
-    payloadJson: text("payload_json").notNull(),
-    fetchedAt: integer("fetched_at").notNull(),
-    expiresAt: integer("expires_at").notNull(),
-});
+export const sourceControlCache = sqliteTable(
+    "source_control_cache",
+    {
+        cacheKey: text("cache_key").primaryKey(),
+        payloadJson: text("payload_json").notNull(),
+        fetchedAt: integer("fetched_at").notNull(),
+        expiresAt: integer("expires_at").notNull(),
+    },
+    (table) => [index("sourceControlCache_expiresAt_idx").on(table.expiresAt)],
+);
 
-export const securityEvents = sqliteTable("security_events", {
-    id: integer("id").primaryKey({ autoIncrement: true }),
-    occurredAt: integer("occurred_at").notNull(),
-    source: text("source").notNull(),
-    eventType: text("event_type").notNull(),
-    severity: text("severity").notNull(),
-    actorId: text("actor_id"),
-    ipAddress: text("ip_address"),
-    country: text("country"),
-    asn: text("asn"),
-    userAgent: text("user_agent"),
-    path: text("path"),
-    summary: text("summary").notNull(),
-    metadataJson: text("metadata_json"),
-    incidentId: integer("incident_id"),
-});
+export const securityEvents = sqliteTable(
+    "security_events",
+    {
+        id: integer("id").primaryKey({ autoIncrement: true }),
+        occurredAt: integer("occurred_at").notNull(),
+        source: text("source").notNull(),
+        eventType: text("event_type").notNull(),
+        severity: text("severity").notNull(),
+        actorId: text("actor_id"),
+        ipAddress: text("ip_address"),
+        country: text("country"),
+        asn: text("asn"),
+        userAgent: text("user_agent"),
+        path: text("path"),
+        summary: text("summary").notNull(),
+        metadataJson: text("metadata_json"),
+        incidentId: integer("incident_id"),
+    },
+    (table) => [
+        index("securityEvents_occurredAt_idx").on(desc(table.occurredAt)),
+        index("securityEvents_occurredAtId_idx").on(desc(table.occurredAt), desc(table.id)),
+        index("securityEvents_typeOccurred_idx").on(table.eventType, desc(table.occurredAt)),
+        index("securityEvents_incidentId_idx").on(table.incidentId),
+    ],
+);
 
-export const securityIncidents = sqliteTable("security_incidents", {
-    id: integer("id").primaryKey({ autoIncrement: true }),
-    fingerprint: text("fingerprint").notNull(),
-    category: text("category").notNull(),
-    severity: text("severity").notNull(),
-    status: text("status").notNull().default("open"),
-    title: text("title").notNull(),
-    description: text("description").notNull(),
-    evidenceJson: text("evidence_json"),
-    occurrenceCount: integer("occurrence_count").notNull().default(1),
-    firstSeenAt: integer("first_seen_at").notNull(),
-    lastSeenAt: integer("last_seen_at").notNull(),
-    lastNotifiedAt: integer("last_notified_at"),
-    resolvedAt: integer("resolved_at"),
-    resolvedBy: text("resolved_by"),
-    resolutionNote: text("resolution_note"),
-});
+export const securityIncidents = sqliteTable(
+    "security_incidents",
+    {
+        id: integer("id").primaryKey({ autoIncrement: true }),
+        fingerprint: text("fingerprint").notNull(),
+        category: text("category").notNull(),
+        severity: text("severity").notNull(),
+        status: text("status").notNull().default("open"),
+        title: text("title").notNull(),
+        description: text("description").notNull(),
+        evidenceJson: text("evidence_json"),
+        occurrenceCount: integer("occurrence_count").notNull().default(1),
+        firstSeenAt: integer("first_seen_at").notNull(),
+        lastSeenAt: integer("last_seen_at").notNull(),
+        lastNotifiedAt: integer("last_notified_at"),
+        resolvedAt: integer("resolved_at"),
+        resolvedBy: text("resolved_by"),
+        resolutionNote: text("resolution_note"),
+    },
+    (table) => [
+        index("securityIncidents_statusLastSeen_idx").on(table.status, desc(table.lastSeenAt)),
+        index("securityIncidents_statusResolvedAt_idx").on(table.status, table.resolvedAt),
+        index("securityIncidents_lastSeen_idx").on(desc(table.lastSeenAt)),
+        index("securityIncidents_statusSeverity_idx").on(table.status, table.severity),
+        uniqueIndex("securityIncidents_activeFingerprint_uidx")
+            .on(table.fingerprint)
+            .where(sql`${table.status} IN ('open', 'acknowledged')`),
+    ],
+);
 
 export const securityKnownOrigins = sqliteTable(
     "security_known_origins",
@@ -92,7 +118,13 @@ export const securityKnownOrigins = sqliteTable(
         seenCount: integer("seen_count").notNull().default(1),
         trusted: integer("trusted").notNull().default(0),
     },
-    (table) => [primaryKey({ columns: [table.kind, table.value] })],
+    (table) => [
+        primaryKey({ columns: [table.kind, table.value] }),
+        index("securityKnownOrigins_trustedLastSeen_idx").on(
+            desc(table.trusted),
+            desc(table.lastSeenAt),
+        ),
+    ],
 );
 
 export const securityMonitorState = sqliteTable("security_monitor_state", {

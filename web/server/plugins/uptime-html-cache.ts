@@ -1,5 +1,9 @@
 import { definePlugin } from "nitro";
 import type { H3Event } from "vite-hub/server";
+import {
+    isCacheableUptimeHtmlResponse,
+    isCacheableUptimeHtmlUrl,
+} from "../utils/public-uptime";
 import { scheduleWaitUntil } from "../utils/runtime-env";
 
 const UPTIME_HTML_CACHE_URL = "https://voicett.liria.me/__internal-cache/uptime-html-v2";
@@ -38,22 +42,11 @@ function extractTtlSeconds(cacheControl: string | null): number {
  */
 export default definePlugin((nitro) => {
     nitro.hooks.hook("response", (res, event) => {
-        if (res.status !== 200) {
-            return;
-        }
-        if (res.headers.get("x-uptime-cache") === "HIT" || res.headers.has("set-cookie")) {
-            return;
-        }
-        const contentType = res.headers.get("content-type") ?? "";
-        if (!contentType.includes("text/html")) {
+        if (!isCacheableUptimeHtmlResponse(res)) {
             return;
         }
         const req = event.req;
-        if (req.method !== "GET") {
-            return;
-        }
-        const url = new URL(req.url);
-        if ((url.pathname !== "/uptime" && url.pathname !== "/uptime/") || url.search.length > 0) {
+        if (req.method !== "GET" || !isCacheableUptimeHtmlUrl(req.url)) {
             return;
         }
         const edgeCache = getEdgeCache();
