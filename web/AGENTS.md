@@ -1,0 +1,49 @@
+# web/AGENTS.md
+
+`web/`（Nuxt 5 / Nitro 3 / ViteHub / Cloudflare Workers / D1）向けの規約です。共通方針はルート [AGENTS.md](../AGENTS.md) を参照してください。
+
+## スタイル・公開ページロードマップ
+
+- **管理画面（`/admin/**` および管理系認証）**: 英語統一・モノクローム基調のミニマル UI を維持します。
+- **公開ページ（`/uptime` および将来のエンドユーザー向けページ）**: 管理画面のスタイル規約は適用しません。`/uptime` を起点に `@vite-hub/i18n` による多言語化、エンドユーザー向けの独自デザイン、Playwright + `axe-core` によるアクセシビリティ監査を段階的に導入していくロードマップとします。
+- **検索エンジン非公開の原則**: サイト全体はデフォルトで `noindex` とし、公開意図のあるページ（`/uptime` 等）のみ明示的にインデックスを許可します。
+
+## ViteHub 採用方針・非採用判断
+
+- **ViteHub 公開サブパス**: ViteHub のランタイム API は `@vite-hub/*` を直接参照せず、必ず `vite-hub/*` の公開サブパスから import してください。
+- **ネイティブプリミティブの優先**:
+  - D1 クエリは自前生 SQL を増やさず `useDatabase()`（Drizzle ORM + `db.batch()` + `chunkParameters()`）を使います（Better Auth 管理テーブルのみ raw D1 バインディング経由）。
+  - 環境変数・シークレットは `web/server/env.ts`（`defineEnv` + `secret: true`）で一元宣言し、OAuth state 等の署名・暗号化は `vite-hub/env` の `seal()` / `unseal()` を使います（Workers 固有バインディングのみ `vite-hub/runtime` 経由）。
+  - GitHub App 連携・条件付き取得は手書き JWT/DER 実装を増やさず `vite-hub/forge` を使います。
+- **意図的に不採用としている機能（再導入しない）**:
+  - `@vite-hub/kv` / `vite-hub/cache`: 無料枠書込上限・最小 TTL 制約のため不採用（現行の Edge Cache + D1 SWR を維持）。
+  - `@vite-hub/webhooks`: Paid プラン / Queue 強制のため不採用。
+  - `@vite-hub/schedule`: 毎分 Cron での D1 実行ログ負荷のため不採用（現行 Cron プラグインを維持）。
+  - D1 `readReplication: true`: 日本からの利用中心のため不採用。
+
+## SSR・フロントエンド・型チェック境界
+
+- **SSR とクライアントの分離**:
+  - チャート等の重量級・ブラウザ専用ライブラリは SSR バンドルへ混入させず、クライアント専用境界（`.client.vue` / `.client.ts` + `<ClientOnly>`）へ分離します。
+  - 高速な内部データ（Go API / D1・キャッシュ済スナップショット）は SSR で返し、低速な外部 API 取得は SSR クリティカルパスから外してクライアント側で競合制御（中断可能）付きで取得します（SSR キャッシュ読込でバックグラウンド再取得を連鎖させない）。
+  - テーマ（ダークモード）や描画領域は SSR 時点から安定させ、FOUC やレイアウトシフト（CLS）を起こさない設計を維持します。
+- **Nuxt 5 / TypeScript の制約**:
+  - Nuxt 5 の `useCookie` へオブジェクトを保存するコンポーネント（サイドバー等）はシリアライザ（`serializer: "json"` 等）を明示します。
+  - 型チェックは `nuxt typecheck`（`vue-tsc`）を維持します（`vize` は不採用）。`vue-tsc` の対応が整うまで TypeScript 7 へ上げないでください。
+
+## Cloudflare Workers・D1・認証・MCP ガードレール
+
+- **リクエスト跨ぎ I/O Promise 共有禁止**: Cloudflare Workers では進行中の `fetch` / D1 `Promise` をモジュールスコープでリクエスト間共有（singleflight）しないでください。キャッシュには必ず解決済みのプレーン値のみを保持します。
+- **Edge Cache（Cache API）の前提**:
+  - 対象ゾーンのオリジン・公開キャッシュ条件（`public`）・Cookie 非混在・非ブロッキング書き込み（`waitUntil`）を前提に設計し、HTML キャッシュ時はクライアント向け `Cache-Control` を破壊しません。
+  - GitHub Installation Token 等の機密 Bearer 資格情報は共有 Edge Cache へ書き込まず、isolate メモリ限定とします。
+- **外部 API の `User-Agent` とサブリクエスト予算**: Workers の `fetch` は既定で `User-Agent` を付与しないため要求する外部 API（GitHub 等）へ明示付与し、外部 fetch＋Edge Cache の合算が Workers サブリクエスト上限を超えないよう予算制御します。
+- **Better Auth / `mcpOAuth`**: `mcpOAuth(...)` は `defineAuth(...)` 内にインライン記述し、`session.cookieCache` を維持します（トップレベル定義やファクトリ化はバンドラ／静的スキャナと衝突します）。
+- **D1 エポック単位の区別**: アプリ独自テーブルは **Unix 秒**、Better Auth / `rate_limit` テーブルは **Unix ミリ秒** です。期限計算・削除クエリで混同しないでください。
+- **MCP とセキュリティ境界**: 各ツールは入力スキーマ・説明・副作用メタデータ（`readOnlyHint` / `idempotentHint` / `openWorldHint` / `destructiveHint`）を明示し、書き込み系ツールは再実行されても安全な冪等設計とします。ユーザー投稿や外部テレメトリは untrusted data として DLP / インジェクションガードを通します。
+
+## ローカル開発・検証・Cloudflare 運用
+
+- **現行チェック**: `web/` で `bun run lint`, `bun run typecheck`, `bun run test`, `bun run build` がすべて通ることを確認してください（TypeScript の `any` は厳禁）。
+- **ローカル認証バイパス方針**: ローカル開発向けバイパスを導入する際は、他リポジトリ（Pocket ID 構成等）をそのまま移植せず、`voicett` の認証構成（Discord OAuth + Bot Owner 判定 + 開発用バックエンド連携）に最適化した `import.meta.dev` 限定の最小構成とします。
+- **Cloudflare 運用**: Cloudflare の確認・操作は `cf` CLI を優先し、`wrangler` は `cf` で代替できない操作および生成済み設定の検証に限定します。本番 D1 や本番設定への破壊的変更は明示確認なしに行わないでください。
