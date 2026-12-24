@@ -256,3 +256,7 @@ jobs:
         run: bun run check:wrangler
       - if: needs.changes.outputs.web == 'true'
         run: bun run test:worker
+      - if: needs.changes.outputs.web == 'true'
+        run: bun x playwright install --with-deps --only-shell chromium
+      - if: needs.changes.outputs.web == 'true'
+        run: bun run test:a11y

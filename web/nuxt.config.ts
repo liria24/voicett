@@ -1,4 +1,5 @@
 import { appEnv } from "./server/env.ts";
+import { PUBLIC_I18N_COOKIE, PUBLIC_I18N_LOCALES } from "./shared/constants/i18n.ts";
 
 export default defineNuxtConfig({
     modules: ["@nuxt/ui", "vite-hub/nuxt"],
@@ -43,6 +44,32 @@ export default defineNuxtConfig({
 
     routeRules: {
         "/": { redirect: { to: "/invite", status: 302 } },
+        "/admin": {
+            appLayout: "admin",
+            headers: {
+                "Cache-Control": "private, no-store",
+                "X-Robots-Tag": "noindex, nofollow",
+            },
+        },
+        "/admin/**": {
+            appLayout: "admin",
+            headers: {
+                "Cache-Control": "private, no-store",
+                "X-Robots-Tag": "noindex, nofollow",
+            },
+        },
+        "/login": {
+            headers: {
+                "Cache-Control": "private, no-store",
+                "X-Robots-Tag": "noindex, nofollow",
+            },
+        },
+        "/oauth/**": {
+            headers: {
+                "Cache-Control": "private, no-store",
+                "X-Robots-Tag": "noindex, nofollow",
+            },
+        },
         "/icon.png": {
             headers: {
                 "Cache-Control": "public, max-age=604800, stale-while-revalidate=86400",
@@ -79,6 +106,10 @@ export default defineNuxtConfig({
         publicUrl: "https://voicett.liria.me",
         env: appEnv,
         console: false,
+        i18n: {
+            locales: [...PUBLIC_I18N_LOCALES],
+            cookie: PUBLIC_I18N_COOKIE,
+        },
         mcp: {
             route: "/mcp",
             auth: true,

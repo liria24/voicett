@@ -14,7 +14,6 @@ import type { SegmentedOption } from "~/components/SegmentedControl.vue";
 import { adminClientCache } from "~/utils/admin-cache";
 
 definePageMeta({
-    layout: "admin",
     auth: "user",
 });
 

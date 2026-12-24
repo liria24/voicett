@@ -77,6 +77,7 @@ export default defineConfig({
             ".wrangler/**",
             ".tmp/**",
             "node_modules/**",
+            "locales/**",
             "server/databases/default/migrations/**",
         ],
         overrides: [{ files: ["**/*.yml", "**/*.yaml", "**/*.md"], options: { tabWidth: 2 } }],

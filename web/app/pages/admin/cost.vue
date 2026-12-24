@@ -4,7 +4,6 @@ import { formatNumber, formatUsd } from "~~/shared/utils/format";
 import { COST_RANGE_OPTIONS } from "~/composables/useCostData";
 
 definePageMeta({
-    layout: "admin",
     auth: "user",
 });
 

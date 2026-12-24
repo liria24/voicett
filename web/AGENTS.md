@@ -5,7 +5,7 @@
 ## スタイル・公開ページロードマップ
 
 - **管理画面（`/admin/**` および管理系認証）**: 英語統一・モノクローム基調のミニマル UI を維持します。
-- **公開ページ（`/uptime` および将来のエンドユーザー向けページ）**: 管理画面のスタイル規約は適用しません。`/uptime` を起点に `@vite-hub/i18n` による多言語化、エンドユーザー向けの独自デザイン、Playwright + `axe-core` によるアクセシビリティ監査を段階的に導入していくロードマップとします。
+- **公開ページ（`/uptime` および将来のエンドユーザー向けページ）**: 管理画面のスタイル規約は適用しません。コンポーネントは `components/public/` へ分離し、`vite-hub/i18n` による多言語化（`/uptime` の Edge HTML キャッシュはロケール単位で分離）、エンドユーザー向けの独自デザイン、Playwright + `axe-core` による Light / Dark・多言語アクセシビリティ監査（`test:a11y`）を適用します。
 - **検索エンジン非公開の原則**: サイト全体はデフォルトで `noindex` とし、公開意図のあるページ（`/uptime` 等）のみ明示的にインデックスを許可します。
 
 ## ViteHub 採用方針・非採用判断
@@ -44,6 +44,6 @@
 
 ## ローカル開発・検証・Cloudflare 運用
 
-- **現行チェック**: `web/` で `bun run format:check`, `bun run lint`, `bun run lint:tailwind`, `bun run check:doctor`, `bun run typecheck`, `bun run test`（Vitest 統一、`bun test` は不使用。Nuxt auto-import 依存テストは `tests/nuxt/` へ配置）, `bun run build`, `bun run check:wrangler`, `bun run test:worker` がすべて通ることを確認してください（TypeScript の `any` は厳禁）。
+- **現行チェック**: `web/` で `bun run format:check`, `bun run lint`, `bun run lint:tailwind`, `bun run check:doctor`, `bun run typecheck`, `bun run test`（Vitest 統一、`bun test` は不使用。Nuxt auto-import 依存テストは `tests/nuxt/` へ配置）, `bun run build`, `bun run check:wrangler`, `bun run test:worker`, `bun run test:a11y` がすべて通ることを確認してください（TypeScript の `any` は厳禁）。
 - **ローカル認証バイパス方針**: ローカル開発向けバイパスは `voicett` の認証構成（Discord OAuth + Bot Owner 判定）に合わせ、`import.meta.dev`・ループバック限定・明示オプトイン（`VOICETT_DEV_LOCAL_AUTH=1`）で Better Auth 実セッションを発行する最小構成とし、本番ビルドでは常に 404 で無効化します。
 - **Cloudflare 運用**: Cloudflare の確認・操作は `cf` CLI を優先し、`wrangler` は `cf` で代替できない操作および生成済み設定の検証に限定します。本番 D1 や本番設定への破壊的変更は明示確認なしに行わないでください。

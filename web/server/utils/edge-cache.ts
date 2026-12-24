@@ -21,7 +21,16 @@ export function resolveEdgeCacheOrigin(): string {
  */
 export const DEFAULT_EDGE_CACHE_ORIGIN = resolveEdgeCacheOrigin();
 
-export const UPTIME_HTML_CACHE_URL = `${DEFAULT_EDGE_CACHE_ORIGIN}/__internal-cache/uptime-html-v2`;
+export const UPTIME_HTML_CACHE_PREFIX = `${DEFAULT_EDGE_CACHE_ORIGIN}/__internal-cache/uptime-html-v3`;
+
+/**
+ * Builds the locale-partitioned synthetic Cloudflare Edge Cache URL for `/uptime` SSR HTML
+ * so English and Japanese pages are cached independently without cross-locale leakage.
+ */
+export function uptimeHtmlCacheUrl(locale: string): string {
+    const normalized = locale.trim().toLowerCase() || "en";
+    return `${UPTIME_HTML_CACHE_PREFIX}/${encodeURIComponent(normalized)}`;
+}
 
 interface WorkerCacheStorage {
     default?: Cache;

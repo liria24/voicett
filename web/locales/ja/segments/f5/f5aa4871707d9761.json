@@ -1,0 +1,10 @@
+{
+  "hash": "f5aa4871707d9761",
+  "source": "{pct}% uptime · {down} down",
+  "text": "稼働率 {pct}%・停止 {down}",
+  "origin": "human",
+  "review": "edited",
+  "derived": "fresh",
+  "by": "voicett",
+  "updatedAt": "2026-12-24T09:03:40.176Z"
+}
