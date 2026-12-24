@@ -102,11 +102,13 @@ func (p *Pipeline) RecoverVoiceConn(guildID snowflake.ID, failedConn voice.Conn,
 			select {
 			case <-sess.ctx.Done():
 				return
+			case <-p.drainCh:
+				return
 			case <-t.C:
 			}
 			p.mu.Lock()
 			cur, exists := p.sessions[guildID]
-			if !exists || cur != sess || cur.moving || cur.getConn() != failedConn {
+			if p.shuttingDown || p.draining.Load() || !exists || cur != sess || cur.moving || cur.getConn() != failedConn {
 				p.mu.Unlock()
 				return
 			}
@@ -153,13 +155,12 @@ func (p *Pipeline) RecoverVoiceConn(guildID snowflake.ID, failedConn voice.Conn,
 
 	go func() {
 		defer moveCancel()
-		gMu := p.guildConnLock(guildID)
-		gMu.Lock()
-		defer gMu.Unlock()
+		unlockGuild := p.lockGuildConn(guildID)
+		defer unlockGuild()
 
 		p.mu.Lock()
 		cur, ok := p.sessions[guildID]
-		if !ok || cur != sess || cur.moveGen != myGen {
+		if p.shuttingDown || p.draining.Load() || !ok || cur != sess || cur.moveGen != myGen {
 			p.mu.Unlock()
 			return
 		}
@@ -168,12 +169,25 @@ func (p *Pipeline) RecoverVoiceConn(guildID snowflake.ID, failedConn voice.Conn,
 		p.mu.Unlock()
 
 		if oldConn != nil {
+			if p.draining.Load() {
+				mgr, _ := p.getVoiceManager()
+				closeVoiceConnLocally(mgr, guildID, oldConn)
+				return
+			}
 			p.closeConnAndWaitDisconnectAck(moveCtx, guildID, oldConn, ackWait)
+			// Opcode 4 Leave was already sent: invalidate old voiceToken so any subsequent
+			// handoff skips direct re-attach rather than stalling up to 5s on a dead token.
+			p.mu.Lock()
+			if curAfter, exists := p.sessions[guildID]; exists && curAfter == sess {
+				curAfter.voiceToken = ""
+				curAfter.needsRemoteDisconnect = false
+			}
+			p.mu.Unlock()
 		}
 
 		p.mu.Lock()
 		cur, ok = p.sessions[guildID]
-		if !ok || cur != sess || cur.moveGen != myGen {
+		if p.shuttingDown || p.draining.Load() || !ok || cur != sess || cur.moveGen != myGen {
 			p.mu.Unlock()
 			return
 		}
@@ -186,16 +200,19 @@ func (p *Pipeline) RecoverVoiceConn(guildID snowflake.ID, failedConn voice.Conn,
 				case <-moveCtx.Done():
 					t.Stop()
 					return
+				case <-p.drainCh:
+					t.Stop()
+					return
 				case <-t.C:
 				}
 			}
-			if moveCtx.Err() != nil {
+			if moveCtx.Err() != nil || p.draining.Load() {
 				return
 			}
 
 			p.mu.Lock()
 			cur, ok = p.sessions[guildID]
-			if p.shuttingDown || !ok || cur != sess || cur.moveGen != myGen {
+			if p.shuttingDown || p.draining.Load() || !ok || cur != sess || cur.moveGen != myGen {
 				p.mu.Unlock()
 				return
 			}
@@ -206,6 +223,9 @@ func (p *Pipeline) RecoverVoiceConn(guildID snowflake.ID, failedConn voice.Conn,
 				isStage := ins.IsStageChannel(curVC)
 				cnt, known := ins.NonBotMemberCount(guildID, curVC)
 				if isStage || (known && cnt == 0) {
+					if p.draining.Load() {
+						return
+					}
 					p.logger.Info("aborting voice recovery for empty or stage voice channel",
 						slog.String("guild_id", guildID.String()),
 						slog.String("channel_id", curVC.String()),
@@ -223,7 +243,7 @@ func (p *Pipeline) RecoverVoiceConn(guildID snowflake.ID, failedConn voice.Conn,
 
 			p.mu.Lock()
 			cur, ok = p.sessions[guildID]
-			if p.shuttingDown || !ok || cur != sess || cur.moveGen != myGen {
+			if p.shuttingDown || p.draining.Load() || !ok || cur != sess || cur.moveGen != myGen {
 				p.mu.Unlock()
 				return
 			}
@@ -236,19 +256,26 @@ func (p *Pipeline) RecoverVoiceConn(guildID snowflake.ID, failedConn voice.Conn,
 			oCancel()
 			if err == nil {
 				p.mu.Lock()
+				draining := p.draining.Load()
 				cur2, ok := p.sessions[guildID]
-				if p.shuttingDown || !ok || cur2 != sess || cur2.moveGen != myGen {
+				if p.shuttingDown || draining || !ok || cur2 != sess || cur2.moveGen != myGen {
+					useLocal := p.shuttingDown || draining
 					p.mu.Unlock()
 					if sess.takeIfConn(newConn) {
-						nCtx, nCancel := context.WithTimeout(context.Background(), voiceCloseTimeout)
-						closeVoiceConn(nCtx, newConn)
-						nCancel()
+						if useLocal {
+							closeVoiceConnLocally(mgr, guildID, newConn)
+						} else {
+							nCtx, nCancel := context.WithTimeout(context.Background(), voiceCloseTimeout)
+							closeVoiceConn(nCtx, newConn)
+							nCancel()
+						}
 					}
 					return
 				}
 				cur2.moving = false
 				newStream := newSessionOpusProvider()
 				cur2.setStream(newStream)
+				cur2.notifyReady()
 				p.ensureWorkerStartedLocked(cur2)
 				p.mu.Unlock()
 
@@ -268,11 +295,21 @@ func (p *Pipeline) RecoverVoiceConn(guildID snowflake.ID, failedConn voice.Conn,
 				slog.Any("err", err),
 			)
 			if sess.takeIfConn(newConn) {
+				if p.draining.Load() {
+					closeVoiceConnLocally(mgr, guildID, newConn)
+					return
+				}
 				p.closeConnAndWaitDisconnectAck(moveCtx, guildID, newConn, switchWait)
+				p.mu.Lock()
+				if curAfter, exists := p.sessions[guildID]; exists && curAfter == sess {
+					curAfter.voiceToken = ""
+					curAfter.needsRemoteDisconnect = false
+				}
+				p.mu.Unlock()
 			}
 		}
 
-		if moveCtx.Err() == nil {
+		if moveCtx.Err() == nil && !p.draining.Load() {
 			p.logger.Error("failed to recover voice connection after retries",
 				slog.String("guild_id", guildID.String()),
 				slog.String("channel_id", vcID.String()),
@@ -334,7 +371,11 @@ func newRecoveringConnCreateFuncWithGateway(p *Pipeline, baseGW voice.GatewayCre
 						mu.Lock()
 						c := createdConn
 						mu.Unlock()
-						if c != nil && p.notifyHandoffProbe(c, err) {
+						probeErr := err
+						if probeErr == nil {
+							probeErr = errors.New("voice gateway closed before session description")
+						}
+						if c != nil && p.notifyHandoffProbe(c, probeErr) {
 							return
 						}
 						if c != nil && p.RecoverVoiceConn(guildID, c, err) {

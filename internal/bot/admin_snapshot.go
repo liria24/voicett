@@ -301,9 +301,10 @@ func (b *Bot) AdminGuildsSnapshot(ctx context.Context, rangeParam string, limit 
 
 	// Collect candidate guild IDs first and sort strictly on activity criteria before loading
 	// per-guild settings/dict/user_prefs counts for only the top `limit` winners.
-	guildIDSet := make(map[string]struct{})
-	for _, m := range b.guildMeta.All() {
-		guildIDSet[m.ID.String()] = struct{}{}
+	metaByID := b.guildMeta.SnapshotByIDString()
+	guildIDSet := make(map[string]struct{}, len(metaByID))
+	for gid := range metaByID {
+		guildIDSet[gid] = struct{}{}
 	}
 	if b.store != nil {
 		knownIDs, idErr := b.store.ListKnownGuildIDs(ctx)
@@ -383,10 +384,7 @@ func (b *Bot) AdminGuildsSnapshot(ctx context.Context, rangeParam string, limit 
 	items := make([]AdminGuildItem, 0, len(candidates))
 	for _, cand := range candidates {
 		gid := cand.guildID
-		var meta GuildMeta
-		if parsed, err := snowflake.Parse(gid); err == nil {
-			meta, _ = b.guildMeta.Get(parsed)
-		}
+		meta := metaByID[gid]
 		name := strings.TrimSpace(meta.Name)
 		if name == "" {
 			name = gid

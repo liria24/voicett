@@ -76,7 +76,8 @@ func (b *Bot) submitFeedback(
 		return store.FeedbackEntry{}, fmt.Sprintf("⚠️ 内容は %d 文字以内で入力してください。", store.MaxFeedbackMessageRunes), nil
 	}
 
-	if waitSec := b.remainingFeedbackCooldownSeconds(userID); waitSec > 0 {
+	reservedAt, waitSec := b.tryReserveFeedbackCooldown(userID)
+	if waitSec > 0 {
 		b.security.RecordFeedbackCooldownHit(guildID.String(), userID.String())
 		return store.FeedbackEntry{}, fmt.Sprintf("⏳ 連続送信はできません。あと %d 秒ほどお待ちください。", waitSec), nil
 	}
@@ -96,10 +97,10 @@ func (b *Bot) submitFeedback(
 		CreatedAt: b.nowFn().UTC(),
 	})
 	if err != nil {
+		b.rollbackFeedbackCooldown(userID, reservedAt)
 		return store.FeedbackEntry{}, "", err
 	}
 
-	b.recordFeedbackCooldown(userID)
 	b.security.RecordFeedbackSubmitted(saved.ID)
 	b.logger.Info("received user feedback",
 		slog.Int64("feedback_id", saved.ID),
@@ -109,35 +110,26 @@ func (b *Bot) submitFeedback(
 	return saved, "✅ フィードバックを送信しました。ご協力ありがとうございます！", nil
 }
 
-func (b *Bot) remainingFeedbackCooldownSeconds(userID snowflake.ID) int {
+func (b *Bot) tryReserveFeedbackCooldown(userID snowflake.ID) (time.Time, int) {
 	now := b.nowFn()
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	last, ok := b.feedbackCooldowns[userID]
-	if !ok {
-		return 0
-	}
-	rem := feedbackCooldown - now.Sub(last)
-	if rem <= 0 {
-		delete(b.feedbackCooldowns, userID)
-		return 0
-	}
-	secs := int(rem.Seconds())
-	if rem%time.Second > 0 {
-		secs++
-	}
-	if secs < 1 {
-		secs = 1
-	}
-	return secs
-}
-
-func (b *Bot) recordFeedbackCooldown(userID snowflake.ID) {
-	now := b.nowFn()
-	b.mu.Lock()
-	defer b.mu.Unlock()
+	b.feedbackMu.Lock()
+	defer b.feedbackMu.Unlock()
 	if b.feedbackCooldowns == nil {
 		b.feedbackCooldowns = make(map[snowflake.ID]time.Time)
+	}
+	if last, ok := b.feedbackCooldowns[userID]; ok {
+		rem := feedbackCooldown - now.Sub(last)
+		if rem > 0 {
+			secs := int(rem.Seconds())
+			if rem%time.Second > 0 {
+				secs++
+			}
+			if secs < 1 {
+				secs = 1
+			}
+			return time.Time{}, secs
+		}
+		delete(b.feedbackCooldowns, userID)
 	}
 	if len(b.feedbackCooldowns) > 1024 {
 		for uid, ts := range b.feedbackCooldowns {
@@ -147,6 +139,18 @@ func (b *Bot) recordFeedbackCooldown(userID snowflake.ID) {
 		}
 	}
 	b.feedbackCooldowns[userID] = now
+	return now, 0
+}
+
+func (b *Bot) rollbackFeedbackCooldown(userID snowflake.ID, reservedAt time.Time) {
+	if reservedAt.IsZero() {
+		return
+	}
+	b.feedbackMu.Lock()
+	defer b.feedbackMu.Unlock()
+	if cur, ok := b.feedbackCooldowns[userID]; ok && cur.Equal(reservedAt) {
+		delete(b.feedbackCooldowns, userID)
+	}
 }
 
 func formatFeedbackAuthor(u discord.User) string {

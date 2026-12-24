@@ -374,3 +374,72 @@ func TestResidencyControllerPrunesRecentModelsWithoutVCChurn(t *testing.T) {
 		return snap.Policy.MaxSlots == 2 && snap.RecentVVMs == 0
 	})
 }
+
+func TestResidencyControllerRetriesFailedPolicyAndReusesPruneTimer(t *testing.T) {
+	now := time.Unix(1750000000, 0).UTC()
+	var clockMu sync.Mutex
+	clock := func() time.Time {
+		clockMu.Lock()
+		defer clockMu.Unlock()
+		return now
+	}
+	advance := func(d time.Duration) {
+		clockMu.Lock()
+		now = now.Add(d)
+		clockMu.Unlock()
+	}
+
+	var attempts atomic.Int32
+	var succeeded atomic.Bool
+	rc := NewResidencyController(ResidencyControllerConfig{
+		BaseMaxRSSMB:     DefaultVoicevoxMaxRSSMB,
+		CgroupLimitBytes: 4 << 30,
+		ParentReserveMB:  512,
+		RecentWindow:     2 * time.Minute,
+		Now:              clock,
+		ApplyPolicy: func(_ context.Context, _ VoicevoxPoolPolicy) error {
+			if attempts.Add(1) == 1 {
+				return errors.New("transient worker timeout")
+			}
+			succeeded.Store(true)
+			return nil
+		},
+	})
+	defer rc.Close()
+
+	// PIPE-09: First apply fails -> must NOT commit lastAppliedPolicy; subsequent event must retry.
+	rc.OnSessionsChanged(1)
+	waitUntil(t, time.Second, "first policy attempt executed", func() bool {
+		return attempts.Load() == 1
+	})
+	rc.mu.Lock()
+	committed := rc.hasAppliedPolicy
+	rc.mu.Unlock()
+	if committed {
+		t.Fatal("expected hasAppliedPolicy=false after transient apply failure")
+	}
+
+	// Same VC count / model recording triggers retry and succeeds.
+	rc.RecordVoicevoxModel("0.vvm")
+	waitUntil(t, time.Second, "policy retry succeeded", func() bool {
+		return succeeded.Load()
+	})
+	if attempts.Load() < 2 {
+		t.Fatalf("expected >= 2 attempts after transient failure, got %d", attempts.Load())
+	}
+
+	// PIPE-22: Recording additional models when earliest timestamp is unchanged must NOT recreate pruneTimer.
+	rc.mu.Lock()
+	genBefore := rc.pruneGen
+	rc.mu.Unlock()
+	advance(10 * time.Second)
+	rc.RecordVoicevoxModel("1.vvm")
+	advance(10 * time.Second)
+	rc.RecordVoicevoxModel("2.vvm")
+	rc.mu.Lock()
+	genAfter := rc.pruneGen
+	rc.mu.Unlock()
+	if genAfter != genBefore {
+		t.Fatalf("expected pruneTimer reused when earliest expiry unchanged (gen %d -> %d)", genBefore, genAfter)
+	}
+}

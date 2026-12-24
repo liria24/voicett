@@ -22,10 +22,10 @@ func (b *Bot) handleSettingsEditOpen(e *events.ComponentInteractionCreate) {
 		b.replyComponentEphemeral(e, errMsgManageRequired)
 		return
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
 	guildStr := e.GuildID().String()
-	cfg, err := b.store.GetGuildSettings(ctx, guildStr)
+	cfg, err := b.loadGuildSettings(ctx, guildStr)
 	if err != nil {
 		b.logger.Error("failed to load guild settings for modal", slog.String("guild_id", guildStr), slog.Any("err", err))
 		b.replyComponentEphemeral(e, errMsgGenericLoad)
@@ -95,7 +95,7 @@ func (b *Bot) handleSettingsSelectProvider(e *events.ComponentInteractionCreate)
 
 func (b *Bot) switchGuildProviderFromComponent(ctx context.Context, e *events.ComponentInteractionCreate, target string, toggleNext bool) {
 	guildStr := e.GuildID().String()
-	cfg, err := b.store.GetGuildSettings(ctx, guildStr)
+	cfg, err := b.loadGuildSettings(ctx, guildStr)
 	if err != nil {
 		b.logger.Error("failed to load guild settings for provider switch", slog.String("guild_id", guildStr), slog.Any("err", err))
 		b.replyComponentEphemeral(e, errMsgGenericLoad)
@@ -128,7 +128,7 @@ func (b *Bot) handleSettingsSelectVoice(e *events.ComponentInteractionCreate) {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	guildStr := e.GuildID().String()
-	cfg, err := b.store.GetGuildSettings(ctx, guildStr)
+	cfg, err := b.loadGuildSettings(ctx, guildStr)
 	if err != nil {
 		b.logger.Error("failed to load guild settings for select", slog.String("guild_id", guildStr), slog.Any("err", err))
 		b.replyComponentEphemeral(e, errMsgGenericLoad)
@@ -170,7 +170,7 @@ func (b *Bot) handleSettingsEditModalSubmit(e *events.ModalSubmitInteractionCrea
 	guildID := *e.GuildID()
 	guildStr := guildID.String()
 
-	cfg, err := b.store.GetGuildSettings(ctx, guildStr)
+	cfg, err := b.loadGuildSettings(ctx, guildStr)
 	if err != nil {
 		b.logger.Error("failed to load guild settings on modal submit", slog.String("guild_id", guildStr), slog.Any("err", err))
 		b.replyModalEphemeral(e, errMsgGenericLoad)

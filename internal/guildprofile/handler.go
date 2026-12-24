@@ -2,6 +2,7 @@ package guildprofile
 
 import (
 	"context"
+	"errors"
 	"log/slog"
 	"net/http"
 	"time"
@@ -55,7 +56,7 @@ func (h *Handler) buildCard(avatarURL, notice string) []discord.LayoutComponent 
 // HandleSlashCommand renders the ephemeral V2 profile management card when permitted.
 func (h *Handler) HandleSlashCommand(e *events.ApplicationCommandInteractionCreate, canManage bool) {
 	if !canManage {
-		discordx.ReplyEphemeral(e, h.cfg.Logger, defaultManageDeniedMsg)
+		discordx.ReplyEphemeral(e, h.cfg.Logger, h.cfg.ManageDeniedMsg)
 		return
 	}
 	_ = e.CreateMessage(discord.NewMessageCreateV2(
@@ -137,17 +138,17 @@ func (h *Handler) HandleModalSubmit(
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
 
-	in, err := ParseUpdateFromModal(ctx, e.Data, h.cfg.HTTPClient)
+	notice, err := applyModalUpdate(ctx, e.Client().Rest, h.cfg.HTTPClient, guildID, e.Data)
 	if err != nil {
-		_, _ = e.Client().Rest.UpdateInteractionResponse(
-			e.ApplicationID(),
-			e.Token(),
-			discord.NewMessageUpdate().WithContent("⚠️ "+err.Error()),
-		)
-		return true
-	}
-	notice, err := ApplyUpdate(ctx, e.Client().Rest, guildID, in)
-	if err != nil {
+		var parseErr *modalParseError
+		if errors.As(err, &parseErr) {
+			_, _ = e.Client().Rest.UpdateInteractionResponse(
+				e.ApplicationID(),
+				e.Token(),
+				discord.NewMessageUpdate().WithContent("⚠️ "+parseErr.Error()),
+			)
+			return true
+		}
 		notice = "⚠️ " + err.Error()
 	}
 	_, _ = e.Client().Rest.UpdateInteractionResponse(

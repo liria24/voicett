@@ -24,6 +24,7 @@ const (
 	restRecoveryLimit      = 50
 	maxProcessedMessageIDs = 512
 	maxCachedVoiceStates   = 2048
+	maxCachedStageChannels = 512
 )
 
 // HandoffGatewayState stores the Discord Gateway session coordinates needed for Opcode 6 RESUME.
@@ -173,12 +174,14 @@ func ConsumeHandoffState(dataDir string) (*HandoffState, error) {
 	return &state, nil
 }
 
-// messageDedup is a bounded FIFO ring set used to make message ingestion idempotent across
+// messageDedup is a bounded FIFO circular ring set used to make message ingestion idempotent across
 // persisted queues, Gateway RESUME replays, REST fallback fetches, and live MESSAGE_CREATE events.
 type messageDedup struct {
 	mu    sync.Mutex
 	cap   int
-	order []snowflake.ID
+	ring  []snowflake.ID
+	head  int
+	count int
 	seen  map[snowflake.ID]struct{}
 }
 
@@ -187,10 +190,21 @@ func newMessageDedup(capacity int) *messageDedup {
 		capacity = maxProcessedMessageIDs
 	}
 	return &messageDedup{
-		cap:   capacity,
-		order: make([]snowflake.ID, 0, capacity),
-		seen:  make(map[snowflake.ID]struct{}, capacity),
+		cap:  capacity,
+		ring: make([]snowflake.ID, capacity),
+		seen: make(map[snowflake.ID]struct{}, capacity),
 	}
+}
+
+// Has reports whether id has already been recorded without mutating the ring set.
+func (d *messageDedup) Has(id snowflake.ID) bool {
+	if d == nil || id == 0 {
+		return false
+	}
+	d.mu.Lock()
+	_, exists := d.seen[id]
+	d.mu.Unlock()
+	return exists
 }
 
 // Add records id and returns true if it had not been seen before (or if id == 0).
@@ -226,13 +240,16 @@ func (d *messageDedup) Seed(ids []snowflake.ID) {
 }
 
 func (d *messageDedup) addLocked(id snowflake.ID) {
-	if len(d.order) >= d.cap {
-		oldest := d.order[0]
-		copy(d.order, d.order[1:])
-		d.order = d.order[:len(d.order)-1]
+	if d.count < d.cap {
+		idx := (d.head + d.count) % d.cap
+		d.ring[idx] = id
+		d.count++
+	} else {
+		oldest := d.ring[d.head]
 		delete(d.seen, oldest)
+		d.ring[d.head] = id
+		d.head = (d.head + 1) % d.cap
 	}
-	d.order = append(d.order, id)
 	d.seen[id] = struct{}{}
 }
 
@@ -243,11 +260,15 @@ func (d *messageDedup) Snapshot() []snowflake.ID {
 	}
 	d.mu.Lock()
 	defer d.mu.Unlock()
-	if len(d.order) == 0 {
+	if d.count == 0 {
 		return nil
 	}
-	out := make([]snowflake.ID, len(d.order))
-	copy(out, d.order)
+	out := make([]snowflake.ID, d.count)
+	first := min(d.count, d.cap-d.head)
+	copy(out[:first], d.ring[d.head:d.head+first])
+	if first < d.count {
+		copy(out[first:], d.ring[:d.count-first])
+	}
 	return out
 }
 

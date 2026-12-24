@@ -115,4 +115,7 @@ func TestCardsAndModalsRespectDiscordLimits(t *testing.T) {
 	if !strings.Contains(string(helpRaw), "/feedback") || strings.Contains(string(helpRaw), "/telemetry") {
 		t.Fatalf("expected help card to include /feedback and exclude /telemetry, got %s", string(helpRaw))
 	}
+	if !strings.Contains(string(helpRaw), "`/`") {
+		t.Fatalf("expected help card to document '/' prefix exclusion, got %s", string(helpRaw))
+	}
 }

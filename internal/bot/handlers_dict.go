@@ -34,7 +34,7 @@ func (b *Bot) checkDictComponentPerm(ctx context.Context, e *events.ComponentInt
 }
 
 func (b *Bot) handleDictAddOpen(e *events.ComponentInteractionCreate) {
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
 	customID, _ := componentCustomID(e)
 	page, _ := strconv.Atoi(strings.TrimPrefix(customID, ttsui.CustomIDDictAddPrefix))
@@ -46,7 +46,7 @@ func (b *Bot) handleDictAddOpen(e *events.ComponentInteractionCreate) {
 }
 
 func (b *Bot) handleDictRemoveOpen(e *events.ComponentInteractionCreate) {
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
 	customID, _ := componentCustomID(e)
 	page, _ := strconv.Atoi(strings.TrimPrefix(customID, ttsui.CustomIDDictRemovePrefix))

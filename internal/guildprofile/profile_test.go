@@ -14,6 +14,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/disgoorg/disgo/discord"
+	"github.com/disgoorg/disgo/events"
 	"github.com/disgoorg/disgo/rest"
 	"github.com/disgoorg/omit"
 	"github.com/disgoorg/snowflake/v2"
@@ -247,5 +248,137 @@ func TestApplyUpdateAndResetForbiddenFallback(t *testing.T) {
 	msg, err = ApplyReset(ctx, upReset, 100)
 	if err != nil || len(upReset.calls) != 2 || upReset.calls[1].Nick != nil || !upReset.calls[1].Avatar.OK {
 		t.Fatalf("unexpected reset fallback: msg=%q calls=%+v err=%v", msg, upReset.calls, err)
+	}
+}
+
+func TestApplyUpdateSequentialAvatarAndBanner(t *testing.T) {
+	ctx := context.Background()
+	tinyPNG := makeTinyPNG(t)
+	avatar := discord.NewIconRaw(discord.IconTypePNG, tinyPNG)
+	banner := discord.NewIconRaw(discord.IconTypePNG, tinyPNG)
+	nick := "読み上げ"
+
+	// Both Avatar and Banner must be sent in separate UpdateCurrentMember requests
+	// so two large Base64 payloads are never JSON-marshaled simultaneously (BOT-P01).
+	up := &fakeMemberUpdater{}
+	msg, err := ApplyUpdate(ctx, up, 100, UpdateInput{
+		Nick:   &nick,
+		Avatar: avatar,
+		Banner: banner,
+	})
+	if err != nil {
+		t.Fatalf("expected sequential update to succeed, got err=%v", err)
+	}
+	if len(up.calls) != 2 {
+		t.Fatalf("expected 2 sequential UpdateCurrentMember calls, got %d", len(up.calls))
+	}
+	if !up.calls[0].Avatar.OK || up.calls[0].Banner.OK {
+		t.Fatalf("first call must carry avatar only, got avatar=%v banner=%v", up.calls[0].Avatar.OK, up.calls[0].Banner.OK)
+	}
+	if up.calls[1].Avatar.OK || !up.calls[1].Banner.OK {
+		t.Fatalf("second call must carry banner only, got avatar=%v banner=%v", up.calls[1].Avatar.OK, up.calls[1].Banner.OK)
+	}
+	if !strings.Contains(msg, "ニックネーム・アバター・バナー") {
+		t.Fatalf("unexpected notice: %q", msg)
+	}
+}
+
+func TestParseUpdateFromModalCombinedSizeBound(t *testing.T) {
+	ctx := context.Background()
+	tinyPNG := makeTinyPNG(t)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write(tinyPNG)
+	}))
+	defer srv.Close()
+	u, _ := url.Parse(srv.URL)
+	allowed := map[string]bool{strings.ToLower(u.Hostname()): true}
+
+	avatarID := snowflake.ID(1001)
+	bannerID := snowflake.ID(1002)
+	data := discord.ModalSubmitInteractionData{
+		CustomID: CustomIDModal("voicett"),
+		Components: []discord.LayoutComponent{
+			discord.NewLabel("アバター", discord.FileUploadComponent{CustomID: "avatar", Values: []snowflake.ID{avatarID}}),
+			discord.NewLabel("バナー", discord.FileUploadComponent{CustomID: "banner", Values: []snowflake.ID{bannerID}}),
+		},
+		Resolved: discord.ResolvedData{
+			Attachments: map[snowflake.ID]discord.Attachment{
+				avatarID: {ID: avatarID, URL: srv.URL + "/a.png", Size: 5 * 1024 * 1024},
+				bannerID: {ID: bannerID, URL: srv.URL + "/b.png", Size: 5 * 1024 * 1024},
+			},
+		},
+	}
+	if _, err := parseUpdateFromModalWithHosts(ctx, data, srv.Client(), allowed, false); err == nil {
+		t.Fatal("expected combined >8MB attachment pair to be rejected by ParseUpdateFromModal")
+	}
+
+	// Sequential modal apply handles avatar then banner without holding both in memory at once.
+	var fetchOrder []string
+	seqSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		fetchOrder = append(fetchOrder, r.URL.Path)
+		_, _ = w.Write(tinyPNG)
+	}))
+	defer seqSrv.Close()
+	su, _ := url.Parse(seqSrv.URL)
+	seqAllowed := map[string]bool{strings.ToLower(su.Hostname()): true}
+	seqData := discord.ModalSubmitInteractionData{
+		CustomID: CustomIDModal("voicett"),
+		Components: []discord.LayoutComponent{
+			discord.NewLabel("アバター", discord.FileUploadComponent{CustomID: "avatar", Values: []snowflake.ID{avatarID}}),
+			discord.NewLabel("バナー", discord.FileUploadComponent{CustomID: "banner", Values: []snowflake.ID{bannerID}}),
+		},
+		Resolved: discord.ResolvedData{
+			Attachments: map[snowflake.ID]discord.Attachment{
+				avatarID: {ID: avatarID, URL: seqSrv.URL + "/avatar.png", Size: len(tinyPNG)},
+				bannerID: {ID: bannerID, URL: seqSrv.URL + "/banner.png", Size: len(tinyPNG)},
+			},
+		},
+	}
+	var eventsOrder []string
+	up := &fakeMemberUpdater{
+		fn: func(upd discord.CurrentMemberUpdate) error {
+			if upd.Avatar.OK {
+				eventsOrder = append(eventsOrder, "patch-avatar")
+			}
+			if upd.Banner.OK {
+				eventsOrder = append(eventsOrder, "patch-banner")
+			}
+			return nil
+		},
+	}
+	msg, err := applyModalUpdateWithHosts(ctx, up, seqSrv.Client(), 100, seqData, seqAllowed, false)
+	if err != nil {
+		t.Fatalf("expected sequential modal update to succeed, got err=%v", err)
+	}
+	if len(fetchOrder) != 2 || fetchOrder[0] != "/avatar.png" || fetchOrder[1] != "/banner.png" {
+		t.Fatalf("unexpected fetch order: %v", fetchOrder)
+	}
+	if len(eventsOrder) != 2 || eventsOrder[0] != "patch-avatar" || eventsOrder[1] != "patch-banner" {
+		t.Fatalf("unexpected patch order: %v", eventsOrder)
+	}
+	if !strings.Contains(msg, "アバター・バナー") {
+		t.Fatalf("unexpected modal update notice: %q", msg)
+	}
+}
+
+func TestHandleSlashCommandUsesConfiguredManageDeniedMsg(t *testing.T) {
+	const customDenied = "⛔ カスタム権限エラーメッセージ"
+	h := NewHandler(HandlerConfig{
+		Prefix:          "voicett",
+		BotDisplayName:  "voicett",
+		ManageDeniedMsg: customDenied,
+	})
+	var gotContent string
+	e := &events.ApplicationCommandInteractionCreate{
+		Respond: func(_ discord.InteractionResponseType, data discord.InteractionResponseData, _ ...rest.RequestOpt) error {
+			if mc, ok := data.(discord.MessageCreate); ok {
+				gotContent = mc.Content
+			}
+			return nil
+		},
+	}
+	h.HandleSlashCommand(e, false)
+	if gotContent != customDenied {
+		t.Fatalf("HandleSlashCommand denied message = %q, want %q", gotContent, customDenied)
 	}
 }

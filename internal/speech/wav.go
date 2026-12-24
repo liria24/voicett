@@ -19,7 +19,19 @@ const (
 	// BaseVolumeGain calibrates 100% display volume to 0.40 linear PCM amplitude so VOICEVOX
 	// speech sits comfortably alongside typical Discord voice chat microphones.
 	BaseVolumeGain = 0.40
+	// maxLinearScaleGain caps Q15 fixed-point gain (64x = +36dB) to prevent int64 overflow in Go/C.
+	maxLinearScaleGain = 64.0
 )
+
+func gainToScaleQ15(gain float64) int64 {
+	if math.IsNaN(gain) || math.IsInf(gain, -1) || gain <= 0 {
+		return 0
+	}
+	if math.IsInf(gain, 1) || gain > maxLinearScaleGain {
+		gain = maxLinearScaleGain
+	}
+	return int64(math.Round(gain * 32768.0))
+}
 
 // ParsePCM48kStereoWAV parses a RIFF/WAVE payload and verifies it contains uncompressed
 // 48 kHz 16-bit stereo PCM audio, returning the raw PCM sample bytes.
@@ -122,7 +134,7 @@ func EffectiveVolumeGain(percent int) float64 {
 // ScalePCM16LE scales signed 16-bit little-endian PCM samples into a new slice with int16 clamping.
 func ScalePCM16LE(pcm []byte, gain float64) []byte {
 	out := make([]byte, len(pcm))
-	if gain <= 0 {
+	if math.IsNaN(gain) || math.IsInf(gain, -1) || gain <= 0 {
 		return out
 	}
 	copy(out, pcm)
@@ -137,11 +149,11 @@ func ScalePCM16LEInPlace(pcm []byte, gain float64) {
 		return
 	}
 	limit := len(pcm) &^ 1
-	if gain <= 0 {
+	if math.IsNaN(gain) || math.IsInf(gain, -1) || gain <= 0 {
 		clear(pcm[:limit])
 		return
 	}
-	scaleQ15 := int64(math.Round(gain * 32768.0))
+	scaleQ15 := gainToScaleQ15(gain)
 	for i := 0; i < limit; i += 2 {
 		sample := int64(int16(binary.LittleEndian.Uint16(pcm[i : i+2])))
 		prod := sample * scaleQ15

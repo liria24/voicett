@@ -8,9 +8,11 @@ import (
 	"log/slog"
 	"regexp"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
+	"time"
 	"unicode/utf8"
 
 	"github.com/liria24/voicett/internal/store"
@@ -29,7 +31,55 @@ const (
 	MaxDictResultRunes = 2000
 	// MaxDictExpansionRunes is kept as an alias for PR #6 compatibility.
 	MaxDictExpansionRunes = HardMaxChunkRunes * 10
+	// maxCachedGuildDicts bounds DictCache heap residency across guild churn.
+	maxCachedGuildDicts = 256
+	// maxFallbackRegexCache caps the fallback compilation cache for uncompiled DictRules.
+	maxFallbackRegexCache = 64
 )
+
+var (
+	zeroWidthProbes = []string{"", "a", "aa", "a a", "あ", "1", "a\nb"}
+
+	fallbackRegexCacheMu sync.RWMutex
+	fallbackRegexCache   = make(map[string]*regexp.Regexp)
+)
+
+func hasZeroWidthMatch(re *regexp.Regexp) bool {
+	if re == nil {
+		return true
+	}
+	if re.MatchString("") {
+		return true
+	}
+	for _, probe := range zeroWidthProbes[1:] {
+		for _, loc := range re.FindAllStringIndex(probe, -1) {
+			if loc[0] == loc[1] {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func compileDictRegexCached(pattern string) *regexp.Regexp {
+	fallbackRegexCacheMu.RLock()
+	re, ok := fallbackRegexCache[pattern]
+	fallbackRegexCacheMu.RUnlock()
+	if ok {
+		return re
+	}
+	compiled, err := regexp.Compile(pattern)
+	if err != nil || hasZeroWidthMatch(compiled) {
+		return nil
+	}
+	fallbackRegexCacheMu.Lock()
+	if len(fallbackRegexCache) >= maxFallbackRegexCache {
+		clear(fallbackRegexCache)
+	}
+	fallbackRegexCache[pattern] = compiled
+	fallbackRegexCacheMu.Unlock()
+	return compiled
+}
 
 // ErrInvalidRegex indicates a dictionary regex failed RE2 compilation or matched the empty string.
 var ErrInvalidRegex = errors.New("正規表現の構文が不正です")
@@ -46,7 +96,8 @@ type DictRule struct {
 }
 
 func validateAndCompilePattern(pattern string, isRegex bool) (*regexp.Regexp, error) {
-	if strings.TrimSpace(pattern) == "" {
+	pattern = strings.TrimSpace(pattern)
+	if pattern == "" {
 		return nil, errors.New("単語／パターンは空にできません")
 	}
 	if utf8.RuneCountInString(pattern) > MaxDictPatternRunes {
@@ -57,7 +108,7 @@ func validateAndCompilePattern(pattern string, isRegex bool) (*regexp.Regexp, er
 		if err != nil {
 			return nil, fmt.Errorf("%w: %v", ErrInvalidRegex, err)
 		}
-		if re.MatchString("") {
+		if hasZeroWidthMatch(re) {
 			return nil, fmt.Errorf("%w: 空文字に一致する正規表現は登録できません", ErrInvalidRegex)
 		}
 		return re, nil
@@ -122,11 +173,10 @@ func ApplyDictRules(text string, rules []DictRule) string {
 		if r.IsRegex {
 			re := r.compiled
 			if re == nil {
-				compiled, err := regexp.Compile(r.Pattern)
-				if err != nil || compiled.MatchString("") {
+				re = compileDictRegexCached(r.Pattern)
+				if re == nil {
 					continue
 				}
-				re = compiled
 			}
 			next, truncated = replaceAllRegexBounded(out, re, rep, MaxDictResultRunes)
 		} else {
@@ -204,6 +254,39 @@ func replaceAllLiteralBounded(s, old, repl string, maxRunes int) (string, bool) 
 	}
 }
 
+func writeBytesBounded(b *strings.Builder, s []byte, written, maxRunes int) (int, bool) {
+	if len(s) == 0 {
+		return written, written >= maxRunes
+	}
+	remaining := maxRunes - written
+	if remaining <= 0 {
+		return written, true
+	}
+	if len(s) <= remaining {
+		b.Write(s)
+		return written + utf8.RuneCount(s), false
+	}
+	count := 0
+	for i := 0; i < len(s); {
+		if count >= remaining {
+			b.Write(s[:i])
+			return maxRunes, true
+		}
+		_, size := utf8.DecodeRune(s[i:])
+		i += size
+		count++
+	}
+	b.Write(s)
+	return written + count, false
+}
+
+func mayUseStartAnchor(pattern string) bool {
+	return strings.ContainsAny(pattern, "^") ||
+		strings.Contains(pattern, `\A`) ||
+		strings.Contains(pattern, `\b`) ||
+		strings.Contains(pattern, `\B`)
+}
+
 func replaceAllRegexBounded(s string, re *regexp.Regexp, repl string, maxRunes int) (string, bool) {
 	if s == "" {
 		return s, false
@@ -211,7 +294,68 @@ func replaceAllRegexBounded(s string, re *regexp.Regexp, repl string, maxRunes i
 	if repl == "" {
 		return re.ReplaceAllString(s, ""), false
 	}
-	matches := re.FindAllStringSubmatchIndex(s, maxRunes+1)
+
+	// Fast path when pattern has no start/word-boundary anchors: stream match-by-match
+	// to avoid upfront 2001-slice allocation and handle >maxRunes matches cleanly.
+	if !mayUseStartAnchor(re.String()) {
+		loc := re.FindStringSubmatchIndex(s)
+		if loc == nil {
+			return s, false
+		}
+		var b strings.Builder
+		b.Grow(min(len(s), maxRunes*4))
+		var expandBuf []byte
+		written := 0
+		pos := 0
+		for loc != nil {
+			sub := s[pos:]
+			var truncated bool
+			written, truncated = writeRunesBounded(&b, sub[:loc[0]], written, maxRunes)
+			if truncated {
+				return b.String(), true
+			}
+			expandBuf = re.ExpandString(expandBuf[:0], repl, sub, loc)
+			written, truncated = writeBytesBounded(&b, expandBuf, written, maxRunes)
+			if truncated {
+				return b.String(), true
+			}
+			advance := loc[1]
+			if advance == 0 {
+				// Defensive guard against zero-width matches: advance by one rune.
+				if pos >= len(s) {
+					break
+				}
+				_, size := utf8.DecodeRuneInString(s[pos:])
+				written, truncated = writeRunesBounded(&b, s[pos:pos+size], written, maxRunes)
+				if truncated {
+					return b.String(), true
+				}
+				pos += size
+			} else {
+				pos += advance
+			}
+			if pos >= len(s) {
+				break
+			}
+			loc = re.FindStringSubmatchIndex(s[pos:])
+		}
+		if pos < len(s) {
+			_, truncated := writeRunesBounded(&b, s[pos:], written, maxRunes)
+			return b.String(), truncated
+		}
+		return b.String(), false
+	}
+
+	// Anchored pattern path: compute tight match bound when replacement has fixed non-empty length,
+	// or scan all matches when backreferences may expand to empty strings so tail matches are not skipped.
+	matchLimit := -1
+	if !strings.ContainsRune(repl, '$') {
+		replRunes := utf8.RuneCountInString(repl)
+		if replRunes > 0 {
+			matchLimit = (maxRunes+replRunes-1)/replRunes + 1
+		}
+	}
+	matches := re.FindAllStringSubmatchIndex(s, matchLimit)
 	if len(matches) == 0 {
 		return s, false
 	}
@@ -227,16 +371,11 @@ func replaceAllRegexBounded(s string, re *regexp.Regexp, repl string, maxRunes i
 			return b.String(), true
 		}
 		expandBuf = re.ExpandString(expandBuf[:0], repl, s, loc)
-		written, truncated = writeRunesBounded(&b, string(expandBuf), written, maxRunes)
+		written, truncated = writeBytesBounded(&b, expandBuf, written, maxRunes)
 		if truncated {
 			return b.String(), true
 		}
 		pos = loc[1]
-	}
-	if len(matches) == maxRunes+1 {
-		// Remaining input after maxRunes+1 matches: keep bounded prefix only.
-		_, truncated := writeRunesBounded(&b, s[pos:], written, maxRunes)
-		return b.String(), truncated
 	}
 	_, truncated := writeRunesBounded(&b, s[pos:], written, maxRunes)
 	return b.String(), truncated
@@ -286,14 +425,30 @@ func truncateRunes(s string, maxRunes int) string {
 	return b.String()
 }
 
-// DictCache caches compiled per-guild DictRules in memory and invalidates on edits.
+// CachedDictEntry holds a stored dictionary entry alongside pre-lowercased autocomplete search keys.
+type CachedDictEntry struct {
+	Entry            store.DictEntry
+	PatternLower     string
+	ReplacementLower string
+	IDTag            string
+}
+
+type dictCacheEntry struct {
+	rules    []DictRule
+	entries  []CachedDictEntry
+	lastUsed atomic.Int64
+}
+
+// DictCache caches compiled per-guild DictRules and pre-indexed autocomplete entries in memory
+// with a bounded LRU cap and invalidation on edits/guild leave.
 type DictCache struct {
 	store  store.ConfigStore
 	logger *slog.Logger
+	maxCap int
 
 	mu      sync.RWMutex
 	version atomic.Uint64
-	rules   map[string][]DictRule
+	rules   map[string]*dictCacheEntry
 }
 
 // NewDictCache creates a DictCache backed by st.
@@ -304,7 +459,75 @@ func NewDictCache(st store.ConfigStore, logger *slog.Logger) *DictCache {
 	return &DictCache{
 		store:  st,
 		logger: logger.With(slog.String("component", "speech-dict")),
-		rules:  make(map[string][]DictRule),
+		maxCap: maxCachedGuildDicts,
+		rules:  make(map[string]*dictCacheEntry),
+	}
+}
+
+func (c *DictCache) loadAndCache(ctx context.Context, guildID string) (*dictCacheEntry, error) {
+	c.mu.RLock()
+	cached, ok := c.rules[guildID]
+	c.mu.RUnlock()
+	if ok {
+		cached.lastUsed.Store(time.Now().UnixNano())
+		return cached, nil
+	}
+
+	loadVer := c.version.Load()
+	entries, err := c.store.ListDictEntries(ctx, guildID)
+	if err != nil {
+		return nil, err
+	}
+	compiled := make([]DictRule, 0, len(entries))
+	indexed := make([]CachedDictEntry, 0, len(entries))
+	for _, e := range entries {
+		indexed = append(indexed, CachedDictEntry{
+			Entry:            e,
+			PatternLower:     strings.ToLower(e.Pattern),
+			ReplacementLower: strings.ToLower(e.Replacement),
+			IDTag:            "#" + strconv.FormatInt(e.EntryID, 10),
+		})
+		rule, rErr := ValidateAndCompileDictEntry(e)
+		if rErr != nil {
+			c.logger.Warn("skipping invalid dict entry",
+				slog.String("guild_id", guildID),
+				slog.Int64("entry_id", e.EntryID),
+				slog.Any("err", rErr),
+			)
+			continue
+		}
+		compiled = append(compiled, rule)
+	}
+
+	item := &dictCacheEntry{
+		rules:   compiled,
+		entries: indexed,
+	}
+	item.lastUsed.Store(time.Now().UnixNano())
+
+	c.mu.Lock()
+	if c.version.Load() == loadVer {
+		if _, exists := c.rules[guildID]; !exists && c.maxCap > 0 && len(c.rules) >= c.maxCap {
+			c.evictOldestLocked()
+		}
+		c.rules[guildID] = item
+	}
+	c.mu.Unlock()
+	return item, nil
+}
+
+func (c *DictCache) evictOldestLocked() {
+	var oldestKey string
+	var oldestAt int64
+	for k, v := range c.rules {
+		ts := v.lastUsed.Load()
+		if oldestKey == "" || ts < oldestAt {
+			oldestKey = k
+			oldestAt = ts
+		}
+	}
+	if oldestKey != "" {
+		delete(c.rules, oldestKey)
 	}
 }
 
@@ -313,39 +536,24 @@ func (c *DictCache) Get(ctx context.Context, guildID string) []DictRule {
 	if c == nil || c.store == nil || guildID == "" {
 		return nil
 	}
-	c.mu.RLock()
-	cached, ok := c.rules[guildID]
-	c.mu.RUnlock()
-	if ok {
-		return cached
-	}
-
-	loadVer := c.version.Load()
-	entries, err := c.store.ListDictEntries(ctx, guildID)
+	item, err := c.loadAndCache(ctx, guildID)
 	if err != nil {
 		c.logger.Warn("failed to load guild dictionary", slog.String("guild_id", guildID), slog.Any("err", err))
 		return nil
 	}
-	compiled := make([]DictRule, 0, len(entries))
-	for _, e := range entries {
-		rule, err := ValidateAndCompileDictEntry(e)
-		if err != nil {
-			c.logger.Warn("skipping invalid dict entry",
-				slog.String("guild_id", guildID),
-				slog.Int64("entry_id", e.EntryID),
-				slog.Any("err", err),
-			)
-			continue
-		}
-		compiled = append(compiled, rule)
-	}
+	return item.rules
+}
 
-	c.mu.Lock()
-	if c.version.Load() == loadVer {
-		c.rules[guildID] = compiled
+// GetEntries returns cached dictionary entries with pre-lowercased search keys for autocomplete.
+func (c *DictCache) GetEntries(ctx context.Context, guildID string) ([]CachedDictEntry, error) {
+	if c == nil || c.store == nil || guildID == "" {
+		return nil, nil
 	}
-	c.mu.Unlock()
-	return compiled
+	item, err := c.loadAndCache(ctx, guildID)
+	if err != nil {
+		return nil, err
+	}
+	return item.entries, nil
 }
 
 // Invalidate drops cached compiled rules for guildID so the next message reloads from SQLite.

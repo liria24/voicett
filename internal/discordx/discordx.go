@@ -1,6 +1,7 @@
 package discordx
 
 import (
+	"context"
 	"log/slog"
 
 	"github.com/disgoorg/disgo/bot"
@@ -56,7 +57,7 @@ func EditDeferred(e *events.ApplicationCommandInteractionCreate, logger *slog.Lo
 		e.Token(),
 		discord.NewMessageUpdate().WithContent(content),
 	); err != nil && logger != nil {
-		logger.Log(nil, level, "failed to edit deferred response", slog.Any("err", err))
+		logger.Log(context.Background(), level, "failed to edit deferred response", slog.Any("err", err))
 	}
 }
 

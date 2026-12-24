@@ -112,8 +112,12 @@ func fillSegment(img *image.RGBA, x0, y0, x1, y1, radius float64, c color.RGBA) 
 	dx := x1 - x0
 	dy := y1 - y0
 	lenSq := dx*dx + dy*dy
-	for y := 0; y < iconSize; y++ {
-		for x := 0; x < iconSize; x++ {
+	minX := max(0, int(math.Floor(math.Min(x0, x1)-radius-1)))
+	maxX := min(iconSize-1, int(math.Ceil(math.Max(x0, x1)+radius+1)))
+	minY := max(0, int(math.Floor(math.Min(y0, y1)-radius-1)))
+	maxY := min(iconSize-1, int(math.Ceil(math.Max(y0, y1)+radius+1)))
+	for y := minY; y <= maxY; y++ {
+		for x := minX; x <= maxX; x++ {
 			px := float64(x) + 0.5
 			py := float64(y) + 0.5
 			t := 0.0
@@ -152,7 +156,7 @@ func blendPixel(img *image.RGBA, x, y int, src color.RGBA, alpha float64) {
 
 func encodePNG(img *image.RGBA) []byte {
 	var buf bytes.Buffer
-	enc := png.Encoder{CompressionLevel: png.BestCompression}
+	enc := png.Encoder{CompressionLevel: png.DefaultCompression}
 	if err := enc.Encode(&buf, img); err != nil {
 		panic("appemoji: encode png: " + err.Error())
 	}
