@@ -197,6 +197,9 @@ func (c *VoicevoxClient) Prewarm(ctx context.Context, styleIDs []int, unclaimed 
 }
 
 func (c *VoicevoxClient) postPrewarm(ctx context.Context, styleIDs []int, unclaimed bool) ([]string, error) {
+	reqCtx, cancel := withDefaultTimeout(ctx, defaultVoicevoxPrewarmRPCTimeout)
+	defer cancel()
+
 	bodyBytes, err := json.Marshal(prewarmRequest{
 		StyleIDs:  styleIDs,
 		Unclaimed: unclaimed,
@@ -204,7 +207,7 @@ func (c *VoicevoxClient) postPrewarm(ctx context.Context, styleIDs []int, unclai
 	if err != nil {
 		return nil, err
 	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.baseURL+"/v1/prewarm", bytes.NewReader(bodyBytes))
+	req, err := http.NewRequestWithContext(reqCtx, http.MethodPost, c.baseURL+"/v1/prewarm", bytes.NewReader(bodyBytes))
 	if err != nil {
 		return nil, err
 	}
@@ -264,11 +267,14 @@ func (c *VoicevoxClient) UnloadAll(ctx context.Context) error {
 		return nil
 	}
 
+	reqCtx, cancel := withDefaultTimeout(ctx, defaultVoicevoxControlRPCTimeout)
+	defer cancel()
+
 	bodyBytes, err := json.Marshal(unloadRequest{All: true})
 	if err != nil {
 		return err
 	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.baseURL+"/v1/unload", bytes.NewReader(bodyBytes))
+	req, err := http.NewRequestWithContext(reqCtx, http.MethodPost, c.baseURL+"/v1/unload", bytes.NewReader(bodyBytes))
 	if err != nil {
 		return err
 	}
@@ -304,11 +310,14 @@ func (c *VoicevoxClient) UpdatePoolPolicy(ctx context.Context, policy VoicevoxPo
 		return nil
 	}
 
+	reqCtx, cancel := withDefaultTimeout(ctx, defaultVoicevoxControlRPCTimeout)
+	defer cancel()
+
 	bodyBytes, err := json.Marshal(policy)
 	if err != nil {
 		return fmt.Errorf("voicevox marshal /v1/pool/policy: %w", err)
 	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodPut, c.baseURL+"/v1/pool/policy", bytes.NewReader(bodyBytes))
+	req, err := http.NewRequestWithContext(reqCtx, http.MethodPut, c.baseURL+"/v1/pool/policy", bytes.NewReader(bodyBytes))
 	if err != nil {
 		return err
 	}

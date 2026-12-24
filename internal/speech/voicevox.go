@@ -18,16 +18,29 @@ import (
 )
 
 const (
-	maxSynthesisWAVBytes             int64 = 16 * 1024 * 1024
-	maxSynthesisOpusBytes            int64 = 8 * 1024 * 1024
-	defaultVoicevoxBitrate                 = 24000
-	defaultCatalogSyncTTL                  = 6 * time.Hour
-	defaultCatalogSyncInitialBackoff       = 30 * time.Second
-	defaultCatalogSyncMaxBackoff           = 10 * time.Minute
+	maxSynthesisWAVBytes              int64 = 16 * 1024 * 1024
+	maxSynthesisOpusBytes             int64 = 8 * 1024 * 1024
+	defaultVoicevoxBitrate                  = 24000
+	defaultCatalogSyncTTL                   = 6 * time.Hour
+	defaultCatalogSyncInitialBackoff        = 30 * time.Second
+	defaultCatalogSyncMaxBackoff            = 10 * time.Minute
+	defaultVoicevoxBufferedRPCTimeout       = 60 * time.Second
+	defaultVoicevoxPrewarmRPCTimeout        = 30 * time.Second
+	defaultVoicevoxControlRPCTimeout        = 15 * time.Second
 
 	// DefaultPrewarmCooldown suppresses duplicate prewarms for the same style_id.
 	DefaultPrewarmCooldown = 30 * time.Second
 )
+
+func withDefaultTimeout(ctx context.Context, d time.Duration) (context.Context, context.CancelFunc) {
+	if d <= 0 {
+		return ctx, func() {}
+	}
+	if deadline, ok := ctx.Deadline(); ok && time.Until(deadline) <= d {
+		return ctx, func() {}
+	}
+	return context.WithTimeout(ctx, d)
+}
 
 // VoicevoxClient communicates with liry24/voicevox-go via its 1-RTT POST /v1/tts Opus endpoint,
 // dynamic GET /speakers catalog sync, and smart /v1/prewarm + /v1/unload lifecycle hooks.
@@ -287,27 +300,17 @@ func (c *VoicevoxClient) TryEvictIfIdleFor(ctx context.Context, minIdle time.Dur
 }
 
 var (
-	_ IdleManagedProvider = (*VoicevoxClient)(nil)
-	_ EvictableEngine     = (*VoicevoxClient)(nil)
+	_ IdleManagedProvider     = (*VoicevoxClient)(nil)
+	_ EvictableEngine         = (*VoicevoxClient)(nil)
+	_ StreamingSpeechProvider = (*VoicevoxClient)(nil)
 )
 
 // SynthesizeRaw sends a 1-RTT POST /v1/tts request to voicevox-go and returns 4-byte LE
 // length-prefixed Opus frames ready for disgo voice.NewOpusReader.
 func (c *VoicevoxClient) SynthesizeRaw(ctx context.Context, req SynthesisRequest) ([]byte, error) {
-	norm := req
-	norm.Provider = ProviderVoicevox
-	norm = NormalizeRequest(norm)
-	if norm.Text == "" {
-		return nil, errors.New("speech: empty synthesis text")
-	}
-	if utf8.RuneCountInString(norm.Text) > HardMaxChunkRunes {
-		return nil, fmt.Errorf("speech: chunk exceeds hard cap (%d runes)", HardMaxChunkRunes)
-	}
-	if norm.StyleID < 0 {
-		return nil, fmt.Errorf("speech: invalid voicevox style_id %d", norm.StyleID)
-	}
-	if c.baseURL == "" {
-		return nil, errors.New("speech: VOICEVOX_URL is not configured")
+	norm, err := c.validateSynthesisRequest(req)
+	if err != nil {
+		return nil, err
 	}
 
 	if c.supervisor == nil && c.beforeLoad != nil && (c.wakeup == nil || !c.wakeup.IsRecentlyAwake()) {
@@ -317,25 +320,21 @@ func (c *VoicevoxClient) SynthesizeRaw(ctx context.Context, req SynthesisRequest
 	defer endActivity()
 
 	if c.synthSem != nil {
+		semStart := c.nowFn()
 		select {
 		case c.synthSem <- struct{}{}:
 			defer func() { <-c.synthSem }()
+			if sink := metricsSinkFromContext(ctx); sink != nil {
+				sink.SemWaitMs = c.nowFn().Sub(semStart).Milliseconds()
+			}
 		case <-ctx.Done():
 			return nil, ctx.Err()
 		}
 	}
 
-	var gen uint64
-	if c.supervisor != nil {
-		var err error
-		gen, err = c.supervisor.ensureRunningGen(ctx)
-		if err != nil {
-			return nil, err
-		}
-	} else if c.wakeup != nil {
-		if err := c.wakeup.EnsureAwake(ctx); err != nil {
-			return nil, err
-		}
+	gen, err := c.ensureReady(ctx)
+	if err != nil {
+		return nil, err
 	}
 
 	opusBlob, modelID, err := c.postV1TTS(ctx, norm)
@@ -359,17 +358,122 @@ func (c *VoicevoxClient) SynthesizeRaw(ctx context.Context, req SynthesisRequest
 		}
 	}
 
+	c.recordSynthesisSuccess(modelID, norm.StyleID)
+	return opusBlob, nil
+}
+
+// SynthesizeStream sends a streaming POST /v1/tts request to voicevox-go and invokes onFrame
+// for each raw Opus packet payload as soon as it arrives over HTTP chunked encoding.
+// Activity and concurrency leases remain held until EOF or error; retries only occur before
+// any frame has been emitted to onFrame.
+func (c *VoicevoxClient) SynthesizeStream(ctx context.Context, req SynthesisRequest, onFrame func(opusFrame []byte) error) error {
+	if onFrame == nil {
+		return errors.New("speech: nil stream frame callback")
+	}
+	norm, err := c.validateSynthesisRequest(req)
+	if err != nil {
+		return err
+	}
+
+	if c.supervisor == nil && c.beforeLoad != nil && (c.wakeup == nil || !c.wakeup.IsRecentlyAwake()) {
+		c.beforeLoad(ctx)
+	}
+	endActivity := c.beginActivity()
+	defer endActivity()
+
+	if c.synthSem != nil {
+		semStart := c.nowFn()
+		select {
+		case c.synthSem <- struct{}{}:
+			defer func() { <-c.synthSem }()
+			if sink := metricsSinkFromContext(ctx); sink != nil {
+				sink.SemWaitMs = c.nowFn().Sub(semStart).Milliseconds()
+			}
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
+
+	gen, err := c.ensureReady(ctx)
+	if err != nil {
+		return err
+	}
+
+	modelID, emittedAny, err := c.postV1TTSStream(ctx, norm, onFrame)
+	if err != nil && !emittedAny {
+		if c.supervisor != nil {
+			if ctx.Err() == nil && isEmbeddedRetryable(err) {
+				if recErr := c.supervisor.RecoverFromError(ctx, gen); recErr != nil {
+					return recErr
+				}
+				modelID, _, err = c.postV1TTSStream(ctx, norm, onFrame)
+			}
+		} else if c.wakeup != nil && isRemoteRetryable(err) {
+			c.wakeup.MarkPossiblySleeping()
+			if wakeErr := c.wakeup.EnsureAwake(ctx); wakeErr != nil {
+				return wakeErr
+			}
+			modelID, _, err = c.postV1TTSStream(ctx, norm, onFrame)
+		}
+	}
+	if err != nil {
+		return err
+	}
+
+	c.recordSynthesisSuccess(modelID, norm.StyleID)
+	return nil
+}
+
+func (c *VoicevoxClient) validateSynthesisRequest(req SynthesisRequest) (SynthesisRequest, error) {
+	norm := req
+	norm.Provider = ProviderVoicevox
+	norm = NormalizeRequest(norm)
+	if norm.Text == "" {
+		return SynthesisRequest{}, errors.New("speech: empty synthesis text")
+	}
+	if utf8.RuneCountInString(norm.Text) > HardMaxChunkRunes {
+		return SynthesisRequest{}, fmt.Errorf("speech: chunk exceeds hard cap (%d runes)", HardMaxChunkRunes)
+	}
+	if norm.StyleID < 0 {
+		return SynthesisRequest{}, fmt.Errorf("speech: invalid voicevox style_id %d", norm.StyleID)
+	}
+	if c.baseURL == "" {
+		return SynthesisRequest{}, errors.New("speech: VOICEVOX_URL is not configured")
+	}
+	return norm, nil
+}
+
+func (c *VoicevoxClient) ensureReady(ctx context.Context) (uint64, error) {
+	spawnStart := c.nowFn()
+	var gen uint64
+	if c.supervisor != nil {
+		var err error
+		gen, err = c.supervisor.ensureRunningGen(ctx)
+		if err != nil {
+			return 0, err
+		}
+	} else if c.wakeup != nil {
+		if err := c.wakeup.EnsureAwake(ctx); err != nil {
+			return 0, err
+		}
+	}
+	if sink := metricsSinkFromContext(ctx); sink != nil {
+		sink.SpawnMs = c.nowFn().Sub(spawnStart).Milliseconds()
+	}
+	return gen, nil
+}
+
+func (c *VoicevoxClient) recordSynthesisSuccess(modelID string, styleID int) {
 	if c.supervisor != nil {
 		c.supervisor.MarkWorkSucceeded()
 	} else if c.wakeup != nil {
 		c.wakeup.MarkAwake()
 	}
 	if c.prewarm != nil {
-		c.prewarm.RecordActivity(norm.StyleID)
+		c.prewarm.RecordActivity(styleID)
 	}
-	c.notifyModelUsed(modelID, norm.StyleID)
+	c.notifyModelUsed(modelID, styleID)
 	c.SyncCatalogIfNeeded()
-	return opusBlob, nil
 }
 
 func (c *VoicevoxClient) notifyModelUsed(modelID string, styleID int) {
@@ -389,6 +493,9 @@ func (c *VoicevoxClient) notifyModelUsed(modelID string, styleID int) {
 }
 
 func (c *VoicevoxClient) postV1TTS(ctx context.Context, norm SynthesisRequest) ([]byte, string, error) {
+	reqCtx, cancel := withDefaultTimeout(ctx, defaultVoicevoxBufferedRPCTimeout)
+	defer cancel()
+
 	payload := v1TTSRequest{
 		Text:            norm.Text,
 		StyleID:         norm.StyleID,
@@ -402,7 +509,7 @@ func (c *VoicevoxClient) postV1TTS(ctx context.Context, norm SynthesisRequest) (
 	}
 
 	opusBlob, hdr, trailer, err := postUDSTTS(
-		ctx,
+		reqCtx,
 		c.httpClient,
 		c.baseURL+"/v1/tts",
 		"voicevox /v1/tts",
@@ -419,6 +526,46 @@ func (c *VoicevoxClient) postV1TTS(ctx context.Context, norm SynthesisRequest) (
 		populateVoicevoxMetrics(sink, hdr, trailer)
 	}
 	return opusBlob, modelID, nil
+}
+
+func (c *VoicevoxClient) postV1TTSStream(ctx context.Context, norm SynthesisRequest, onFrame func([]byte) error) (string, bool, error) {
+	reqCtx, cancel := withDefaultTimeout(ctx, synthFlightMaxBudget)
+	defer cancel()
+
+	payload := v1TTSRequest{
+		Text:            norm.Text,
+		StyleID:         norm.StyleID,
+		SpeedScale:      norm.SpeedScale,
+		PitchScale:      norm.PitchScale,
+		IntonationScale: 1.0,
+		VolumeScale:     EffectiveVolumeGain(norm.VolumePercent),
+		OutputFormat:    "length_prefixed_opus",
+		OpusBitrate:     defaultVoicevoxBitrate,
+		Stream:          true,
+	}
+
+	hdr, trailer, emittedAny, err := postUDSTTSStream(
+		reqCtx,
+		c.httpClient,
+		c.baseURL+"/v1/tts",
+		"voicevox /v1/tts",
+		payload,
+		"application/x-opus-le32, application/x-length-prefixed-opus, application/x-opus-framed",
+		c.applyAuth,
+		onFrame,
+	)
+	if hdr != nil {
+		if sink := metricsSinkFromContext(ctx); sink != nil {
+			populateVoicevoxMetrics(sink, hdr, trailer)
+			sink.Streamed = true
+		}
+	}
+	if err != nil {
+		return "", emittedAny, err
+	}
+
+	modelID := headerOrTrailer(hdr, trailer, "X-VV-Model-Id")
+	return modelID, emittedAny, nil
 }
 
 func (c *VoicevoxClient) applyAuth(req *http.Request) {

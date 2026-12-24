@@ -23,6 +23,16 @@ const (
 	// maxCacheableChunkRunes skips caching long one-off sentences (> 70 runes) to avoid
 	// SQLite write/WAL/Window churn for ultra-low-repeat utterances.
 	maxCacheableChunkRunes = 70
+	// maxCanonicalVolumeStreamRunes caps cross-guild canonical vol100 rescaling for non-100%
+	// guilds when streaming is available. Short reusable phrases (<= 24 runes, <= ~2.4s audio)
+	// still share canonical vol100 cache entries with zero TTFB penalty, while longer utterances
+	// stream directly at target volume without tandem Opus re-encoding.
+	maxCanonicalVolumeStreamRunes = 24
+	// streamPrebufferFrames waits for ~1.3s of buffered Opus audio (or upstream EOF) before
+	// committing playback. Against voicevox-go's 38f (~0.41s) + 188f (~2.01s) slicing, short
+	// utterances commit immediately on Slice 0 EOF while long utterances commit on Slice 0+1
+	// (~2.4s buffered), preventing post-Slice-0 underruns up to RTF 0.65.
+	streamPrebufferFrames = 65
 	// maxCacheableOpusBytes bounds the largest individual Opus blob admitted to audio_cache.db.
 	maxCacheableOpusBytes = 32 * 1024
 
@@ -307,13 +317,52 @@ func CacheKeyV3(req SynthesisRequest) (cacheKey string, textHash string) {
 	return cacheKey, textHash
 }
 
+// OpusStream delivers raw Opus packet payloads progressively as synthesis runs.
+// Callers must always call Close() to release flight waiter references.
+type OpusStream interface {
+	// WaitPrebuffer blocks until at least minFrames Opus frames are available, upstream finishes,
+	// or ctx is canceled.
+	WaitPrebuffer(ctx context.Context, minFrames int) error
+	// TryNextFrame returns the next raw Opus packet (without the 4-byte LE prefix) without blocking.
+	// Returns (frame, true, nil) when a frame is ready, (nil, false, nil) on temporary underrun,
+	// (nil, false, io.EOF) on clean completion, or (nil, false, err) on upstream failure after
+	// draining any already-received frames.
+	TryNextFrame() (frame []byte, ok bool, err error)
+	// UpstreamDone returns a channel closed once upstream synthesis finishes (EOF, error, or cancel).
+	UpstreamDone() <-chan struct{}
+	// UpstreamErr returns the non-nil upstream synthesis error once UpstreamDone is closed, or nil on clean EOF / while running.
+	UpstreamErr() error
+	// TotalFrames returns (totalFrames, true) once upstream synthesis finishes, or (currentFrames, false) while streaming.
+	TotalFrames() (int, bool)
+	// LastUpstreamProgressUnixNano returns the UnixNano timestamp of the most recent frame received
+	// from upstream (or stream start before frame 0) for upstream stall detection.
+	LastUpstreamProgressUnixNano() int64
+	// Close detaches this reader from the underlying synthesis flight (idempotent).
+	Close()
+}
+
 // SpeechProvider synthesizes a normalized text chunk directly into 4-byte LE length-prefixed Opus frames.
 type SpeechProvider interface {
 	Name() string
 	SynthesizeRaw(ctx context.Context, req SynthesisRequest) ([]byte, error)
 }
 
+// StreamingSpeechProvider is an optional extension of SpeechProvider that emits raw Opus packet
+// payloads progressively via onFrame as synthesis runs. Implementations must retain concurrency
+// and activity leases until returning and must not retry once the first frame has been emitted.
+type StreamingSpeechProvider interface {
+	SpeechProvider
+	SynthesizeStream(ctx context.Context, req SynthesisRequest, onFrame func(opusFrame []byte) error) error
+}
+
 // Synthesizer synthesizes short text chunks into length-prefixed Opus frame blobs with caching.
 type Synthesizer interface {
 	Synthesize(ctx context.Context, req SynthesisRequest) (opusBlob []byte, cacheHit bool, err error)
+}
+
+// StreamingSynthesizer is an optional extension of Synthesizer supporting progressive streaming
+// playback while preserving cache hits and cross-guild flight coalescing.
+type StreamingSynthesizer interface {
+	Synthesizer
+	SynthesizeStream(ctx context.Context, req SynthesisRequest) (stream OpusStream, cacheHit bool, err error)
 }

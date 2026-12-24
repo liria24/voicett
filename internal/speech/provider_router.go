@@ -15,8 +15,13 @@ import (
 )
 
 const (
-	cacheWriteQueueSize  = 64
-	synthFlightMaxBudget = 2 * time.Minute
+	cacheWriteQueueSize         = 64
+	synthFlightMaxBudget        = 2 * time.Minute
+	fallbackDirectTimeout       = 60 * time.Second
+	slowStreamTTFBThresholdMs   = 2500
+	slowStreamRTFThreshold      = 0.85
+	slowStreamMinAudioForRTFMs  = 1000
+	slowBufferedWallThresholdMs = 4000
 )
 
 type cacheWriteJob struct {
@@ -27,15 +32,6 @@ type cacheWriteJob struct {
 type inFlightWrite struct {
 	blob []byte
 	seq  uint64
-}
-
-type synthFlight struct {
-	ctx     context.Context
-	cancel  context.CancelFunc
-	waiters int
-	done    chan struct{}
-	blob    []byte
-	err     error
 }
 
 // Router dispatches SynthesisRequests to registered SpeechProviders backed by tts_cache.db.
@@ -51,7 +47,7 @@ type Router struct {
 	syncCacheWrites bool
 
 	flightsMu sync.Mutex
-	flights   map[string]*synthFlight
+	flights   map[string]*streamFlight
 
 	inFlightMu     sync.RWMutex
 	inFlightWrites map[string]inFlightWrite
@@ -128,7 +124,7 @@ func NewRouter(st store.AudioCacheStore, logger *slog.Logger, opts []RouterOptio
 		maxCache:  DefaultTTSCacheMaxBytes,
 		logger:    logger.With(slog.String("component", "speech-router")),
 		nowFn:     time.Now,
-		flights:   make(map[string]*synthFlight),
+		flights:   make(map[string]*streamFlight),
 	}
 	for _, p := range providers {
 		if p != nil {
@@ -216,23 +212,38 @@ func (r *Router) rescaleOpusForProvider(provider string, blob []byte, gainRatio 
 	}
 }
 
-// Synthesize resolves cache first (never waking voicevox-go on cache hit), coalesces concurrent
-// identical misses across guilds via waiter-refcounted singleflight, shares canonical vol100
-// entries across guilds via fast in-process Opus rescaling, and persists eligible results.
-func (r *Router) Synthesize(ctx context.Context, req SynthesisRequest) ([]byte, bool, error) {
+type resolvedRoute struct {
+	norm         SynthesisRequest
+	runeCount    int
+	provider     SpeechProvider
+	isStreamProv bool
+	guildID      string
+	start        time.Time
+	now          time.Time
+
+	synthReq     SynthesisRequest
+	flightKey    string
+	cacheKey     string
+	textHash     string
+	shouldCache  bool
+	rescaleAfter bool
+}
+
+func (r *Router) resolveCacheOrRoute(ctx context.Context, req SynthesisRequest) ([]byte, resolvedRoute, bool, error) {
 	norm := NormalizeRequest(req)
 	if norm.Text == "" {
-		return nil, false, errors.New("speech: empty synthesis text")
+		return nil, resolvedRoute{}, false, errors.New("speech: empty synthesis text")
 	}
 	runeCount := utf8.RuneCountInString(norm.Text)
 	if runeCount > HardMaxChunkRunes {
-		return nil, false, fmt.Errorf("speech: chunk exceeds hard cap (%d runes)", HardMaxChunkRunes)
+		return nil, resolvedRoute{}, false, fmt.Errorf("speech: chunk exceeds hard cap (%d runes)", HardMaxChunkRunes)
 	}
 
 	provider, ok := r.providers[norm.Provider]
 	if !ok {
-		return nil, false, fmt.Errorf("%w: %q", ErrUnknownProvider, norm.Provider)
+		return nil, resolvedRoute{}, false, fmt.Errorf("%w: %q", ErrUnknownProvider, norm.Provider)
 	}
+	_, isStreamProv := provider.(StreamingSpeechProvider)
 
 	// Only apply burst speed-boost to longer chunks so short high-reuse phrases (<= 20 runes)
 	// always hit and populate the normal-speed cache during active multi-VC chat bursts.
@@ -254,11 +265,11 @@ func (r *Router) Synthesize(ctx context.Context, req SynthesisRequest) ([]byte, 
 	if cachedBlob, ok := r.lookupCache(ctx, cacheKey, now); ok {
 		if !needsRescale {
 			r.telemetry.RecordForGuild(guildID, norm.Provider, true, nil, r.nowFn().Sub(start).Milliseconds(), nil, cachedBlob)
-			return cachedBlob, true, nil
+			return cachedBlob, resolvedRoute{start: start}, true, nil
 		}
 		if rescaled, err := r.rescaleOpusForProvider(norm.Provider, cachedBlob, float64(norm.VolumePercent)/float64(DefaultVolumePercent)); err == nil {
 			r.telemetry.RecordForGuild(guildID, norm.Provider, true, nil, r.nowFn().Sub(start).Milliseconds(), nil, rescaled)
-			return rescaled, true, nil
+			return rescaled, resolvedRoute{start: start}, true, nil
 		} else if !errors.Is(err, ErrOpusRescaleUnsupported) {
 			r.logger.Warn("failed to rescale cached opus blob; falling back to direct synthesis",
 				slog.String("provider", norm.Provider),
@@ -273,63 +284,122 @@ func (r *Router) Synthesize(ctx context.Context, req SynthesisRequest) ([]byte, 
 		cacheKey, textHash = CacheKeyV3(norm)
 		if exactBlob, exactOK := r.lookupCache(ctx, cacheKey, now); exactOK {
 			r.telemetry.RecordForGuild(guildID, norm.Provider, true, nil, r.nowFn().Sub(start).Milliseconds(), nil, exactBlob)
-			return exactBlob, true, nil
+			return exactBlob, resolvedRoute{start: start}, true, nil
 		}
 	}
 
-	var (
-		synthReq     SynthesisRequest
-		flightKey    string
-		shouldCache  bool
-		rescaleAfter bool
-	)
-	if boosted {
-		synthReq = norm
-		synthReq.SpeedScale = ClampSpeedScale(norm.SpeedScale * norm.SpeedBoostMultiplier)
-		// Key includes effective speed & volume so boosted misses never collide with normal cache flights.
-		flightKey = fmt.Sprintf("boost|%s|spd%.2f|vol%d", cacheKey, synthReq.SpeedScale, synthReq.VolumePercent)
-		shouldCache = false
-		rescaleAfter = false
-	} else {
-		synthReq = lookupReq
-		flightKey = fmt.Sprintf("norm|%s|spd%.2f|vol%d", cacheKey, synthReq.SpeedScale, synthReq.VolumePercent)
-		shouldCache = r.store != nil && runeCount <= maxCacheableChunkRunes
-		rescaleAfter = needsRescale
-	}
+	// For streaming providers with non-100% guild volume:
+	//   - <= maxCanonicalVolumeStreamRunes (24): share canonical vol100 cache & rescale (zero TTFB penalty).
+	//   - > 24 runes (or boosted): stream directly at target volume without tandem Opus re-encoding.
+	directVolStream := isStreamProv && needsRescale && runeCount > maxCanonicalVolumeStreamRunes
 
-	opusBlob, coalescedHit, err := r.synthesizeCoalesced(ctx, guildID, flightKey, provider, synthReq, cacheKey, textHash, shouldCache, start, now)
+	route := resolvedRoute{
+		norm:         norm,
+		runeCount:    runeCount,
+		provider:     provider,
+		isStreamProv: isStreamProv,
+		guildID:      guildID,
+		start:        start,
+		now:          now,
+		cacheKey:     cacheKey,
+		textHash:     textHash,
+	}
+	switch {
+	case boosted:
+		route.synthReq = norm
+		route.synthReq.SpeedScale = ClampSpeedScale(norm.SpeedScale * norm.SpeedBoostMultiplier)
+		// Key includes effective speed & volume so boosted misses never collide with normal cache flights.
+		route.flightKey = fmt.Sprintf("boost|%s|spd%.2f|vol%d", cacheKey, route.synthReq.SpeedScale, route.synthReq.VolumePercent)
+		route.shouldCache = false
+		route.rescaleAfter = false
+	case directVolStream:
+		route.synthReq = norm
+		route.flightKey = fmt.Sprintf("direct|%s|spd%.2f|vol%d", cacheKey, route.synthReq.SpeedScale, route.synthReq.VolumePercent)
+		route.shouldCache = false
+		route.rescaleAfter = false
+	default:
+		route.synthReq = lookupReq
+		route.flightKey = fmt.Sprintf("norm|%s|spd%.2f|vol%d", cacheKey, route.synthReq.SpeedScale, route.synthReq.VolumePercent)
+		route.shouldCache = r.store != nil && runeCount <= maxCacheableChunkRunes
+		route.rescaleAfter = needsRescale
+	}
+	return nil, route, false, nil
+}
+
+// Synthesize resolves cache first (never waking voicevox-go on cache hit), coalesces concurrent
+// identical misses across guilds via waiter-refcounted singleflight, shares canonical vol100
+// entries across guilds via fast in-process Opus rescaling, and persists eligible results.
+func (r *Router) Synthesize(ctx context.Context, req SynthesisRequest) ([]byte, bool, error) {
+	cachedBlob, route, hit, err := r.resolveCacheOrRoute(ctx, req)
 	if err != nil {
 		return nil, false, err
 	}
+	if hit {
+		return cachedBlob, true, nil
+	}
+	return r.synthesizeBufferedRoute(ctx, route)
+}
 
-	if rescaleAfter {
-		rescaled, rErr := r.rescaleOpusForProvider(norm.Provider, opusBlob, float64(norm.VolumePercent)/float64(DefaultVolumePercent))
-		if rErr == nil {
-			return rescaled, coalescedHit, nil
-		}
-		if !errors.Is(rErr, ErrOpusRescaleUnsupported) {
-			r.logger.Warn("failed to rescale synthesized opus blob; falling back to direct synthesis",
-				slog.String("provider", norm.Provider),
-				slog.Int("volume_percent", norm.VolumePercent),
-				slog.Any("err", rErr),
-			)
-		}
-		directStart := r.nowFn()
-		var sink *SynthesisMetrics
-		directCtx := ctx
-		if r.telemetry != nil {
-			sink = &SynthesisMetrics{}
-			directCtx = withMetricsSink(ctx, sink)
-		}
-		directBlob, dErr := provider.SynthesizeRaw(directCtx, norm)
-		r.telemetry.RecordForGuild(guildID, norm.Provider, false, dErr, r.nowFn().Sub(directStart).Milliseconds(), sink, directBlob)
-		if dErr != nil {
-			return nil, false, dErr
-		}
-		return directBlob, false, nil
+// SynthesizeStream resolves cache first (returning an immediately ready OpusStream without waking
+// sleeping workers) and streams progressive Opus frames directly from StreamingSpeechProviders
+// while coalescing concurrent identical misses across guilds.
+func (r *Router) SynthesizeStream(ctx context.Context, req SynthesisRequest) (OpusStream, bool, error) {
+	cachedBlob, route, hit, err := r.resolveCacheOrRoute(ctx, req)
+	if err != nil {
+		return nil, false, err
+	}
+	if hit {
+		return newReadyOpusStream(cachedBlob, route.start), true, nil
 	}
 
+	f, joined, err := r.acquireStreamFlight(ctx, route)
+	if err != nil {
+		return nil, false, err
+	}
+	if route.rescaleAfter {
+		return newRescaledFlightStream(r, ctx, route, f, joined), joined, nil
+	}
+	rd := newFlightStreamReader(r, ctx, route.flightKey, f, joined, route.guildID, route.synthReq.Provider, route.start)
+	return rd, joined, nil
+}
+
+func (r *Router) synthesizeBufferedRoute(ctx context.Context, route resolvedRoute) ([]byte, bool, error) {
+	opusBlob, coalescedHit, err := r.synthesizeCoalesced(ctx, route)
+	if err != nil {
+		return nil, false, err
+	}
+	if route.rescaleAfter {
+		return r.rescaleOrFallbackDirect(ctx, route, opusBlob, coalescedHit)
+	}
 	return opusBlob, coalescedHit, nil
+}
+
+func (r *Router) rescaleOrFallbackDirect(ctx context.Context, route resolvedRoute, opusBlob []byte, coalescedHit bool) ([]byte, bool, error) {
+	rescaled, rErr := r.rescaleOpusForProvider(route.norm.Provider, opusBlob, float64(route.norm.VolumePercent)/float64(DefaultVolumePercent))
+	if rErr == nil {
+		return rescaled, coalescedHit, nil
+	}
+	if !errors.Is(rErr, ErrOpusRescaleUnsupported) {
+		r.logger.Warn("failed to rescale synthesized opus blob; falling back to direct synthesis",
+			slog.String("provider", route.norm.Provider),
+			slog.Int("volume_percent", route.norm.VolumePercent),
+			slog.Any("err", rErr),
+		)
+	}
+	directStart := r.nowFn()
+	var sink *SynthesisMetrics
+	directCtx, directCancel := withDefaultTimeout(ctx, fallbackDirectTimeout)
+	defer directCancel()
+	if r.telemetry != nil {
+		sink = &SynthesisMetrics{}
+		directCtx = withMetricsSink(directCtx, sink)
+	}
+	directBlob, dErr := route.provider.SynthesizeRaw(directCtx, route.norm)
+	r.telemetry.RecordForGuild(route.guildID, route.norm.Provider, false, dErr, r.nowFn().Sub(directStart).Milliseconds(), sink, directBlob)
+	if dErr != nil {
+		return nil, false, dErr
+	}
+	return directBlob, false, nil
 }
 
 func (r *Router) lookupCache(ctx context.Context, cacheKey string, now time.Time) ([]byte, bool) {
@@ -349,67 +419,72 @@ func (r *Router) lookupCache(ctx context.Context, cacheKey string, now time.Time
 	return nil, false
 }
 
-func (r *Router) synthesizeCoalesced(
-	ctx context.Context,
-	guildID string,
-	flightKey string,
-	provider SpeechProvider,
-	synthReq SynthesisRequest,
-	cacheKey string,
-	textHash string,
-	shouldCache bool,
-	start time.Time,
-	now time.Time,
-) ([]byte, bool, error) {
+func (r *Router) acquireStreamFlight(ctx context.Context, route resolvedRoute) (*streamFlight, bool, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, false, err
 	}
 
 	r.flightsMu.Lock()
-	f, joined := r.flights[flightKey]
+	f, joined := r.flights[route.flightKey]
 	if joined {
 		f.waiters++
 	} else {
 		fCtx, fCancel := context.WithTimeout(context.Background(), synthFlightMaxBudget)
-		f = &synthFlight{
-			ctx:     fCtx,
-			cancel:  fCancel,
-			waiters: 1,
-			done:    make(chan struct{}),
-		}
-		r.flights[flightKey] = f
-		go r.runSynthFlight(guildID, flightKey, f, provider, synthReq, cacheKey, textHash, shouldCache, start, now)
+		f = newStreamFlight(fCtx, fCancel, route.runeCount, route.start, r.nowFn)
+		r.flights[route.flightKey] = f
+		go r.runStreamFlight(route, f)
 	}
 	r.flightsMu.Unlock()
+	return f, joined, nil
+}
+
+func (r *Router) synthesizeCoalesced(ctx context.Context, route resolvedRoute) ([]byte, bool, error) {
+	f, joined, err := r.acquireStreamFlight(ctx, route)
+	if err != nil {
+		return nil, false, err
+	}
 
 	select {
 	case <-f.done:
-		r.releaseFlightWaiter(flightKey, f)
-		if f.err != nil {
-			if joined {
-				r.telemetry.RecordForGuild(guildID, synthReq.Provider, false, f.err, r.nowFn().Sub(start).Milliseconds(), nil, nil)
+		r.releaseFlightWaiter(route.flightKey, f)
+		raw, fErr := f.snapshotResult()
+		if fErr != nil {
+			if joined && !isBenignWaiterCancel(f, fErr) {
+				r.telemetry.RecordForGuild(route.guildID, route.synthReq.Provider, false, fErr, r.nowFn().Sub(route.start).Milliseconds(), nil, nil)
 			}
-			return nil, false, f.err
+			return nil, false, fErr
 		}
 		if joined {
 			// Followers reuse the leader's inference without double-counting SynthMsSum or VVMLoads.
-			r.telemetry.RecordForGuild(guildID, synthReq.Provider, true, nil, r.nowFn().Sub(start).Milliseconds(), nil, f.blob)
-			return f.blob, true, nil
+			r.telemetry.RecordForGuild(route.guildID, route.synthReq.Provider, true, nil, r.nowFn().Sub(route.start).Milliseconds(), nil, raw)
+			return raw, true, nil
 		}
-		return f.blob, false, nil
+		return raw, false, nil
 	case <-ctx.Done():
-		r.releaseFlightWaiter(flightKey, f)
+		r.releaseFlightWaiter(route.flightKey, f)
 		return nil, false, ctx.Err()
 	}
 }
 
-func (r *Router) releaseFlightWaiter(flightKey string, f *synthFlight) {
+func isBenignWaiterCancel(f *streamFlight, err error) bool {
+	if f == nil || err == nil || !f.canceledByWaiters.Load() {
+		return false
+	}
+	return errors.Is(err, context.Canceled) || errors.Is(f.ctx.Err(), context.Canceled)
+}
+
+func (r *Router) releaseFlightWaiter(flightKey string, f *streamFlight) {
 	var cancel context.CancelFunc
 	r.flightsMu.Lock()
-	f.waiters--
+	if f.waiters > 0 {
+		f.waiters--
+	}
 	if f.waiters == 0 && r.flights[flightKey] == f {
 		delete(r.flights, flightKey)
-		cancel = f.cancel
+		if !f.finished.Load() {
+			f.canceledByWaiters.Store(true)
+			cancel = f.cancel
+		}
 	}
 	r.flightsMu.Unlock()
 	if cancel != nil {
@@ -417,42 +492,137 @@ func (r *Router) releaseFlightWaiter(flightKey string, f *synthFlight) {
 	}
 }
 
-func (r *Router) runSynthFlight(
-	guildID string,
-	flightKey string,
-	f *synthFlight,
-	provider SpeechProvider,
-	synthReq SynthesisRequest,
-	cacheKey string,
-	textHash string,
-	shouldCache bool,
-	start time.Time,
-	now time.Time,
-) {
+func (r *Router) runStreamFlight(route resolvedRoute, f *streamFlight) {
 	defer f.cancel()
 
-	var sink *SynthesisMetrics
-	synthCtx := f.ctx
-	if r.telemetry != nil {
-		sink = &SynthesisMetrics{}
-		synthCtx = withMetricsSink(f.ctx, sink)
-	}
-	opusBlob, err := provider.SynthesizeRaw(synthCtx, synthReq)
-	r.telemetry.RecordForGuild(guildID, synthReq.Provider, false, err, r.nowFn().Sub(start).Milliseconds(), sink, opusBlob)
-	if err == nil && shouldCache && len(opusBlob) > 0 && len(opusBlob) <= maxCacheableOpusBytes {
-		r.enqueueCacheWrite(f.ctx, synthReq, cacheKey, textHash, opusBlob, now)
+	sink := &SynthesisMetrics{}
+	synthCtx := withMetricsSink(f.ctx, sink)
+
+	var err error
+	if sp, ok := route.provider.(StreamingSpeechProvider); ok {
+		sink.Streamed = true
+		err = sp.SynthesizeStream(synthCtx, route.synthReq, f.appendFrame)
+	} else {
+		var blob []byte
+		blob, err = route.provider.SynthesizeRaw(synthCtx, route.synthReq)
+		if err == nil {
+			f.setBlob(blob)
+		}
 	}
 
-	f.blob = opusBlob
-	f.err = err
-
-	r.flightsMu.Lock()
-	if r.flights[flightKey] == f {
-		delete(r.flights, flightKey)
+	raw, frames := f.finalizeBuffer(err)
+	wallMs := r.nowFn().Sub(route.start).Milliseconds()
+	if sink.Streamed && f.prebufferReached.Load() {
+		sink.TTFBMs = f.ttfbMs.Load()
+		sink.TTFBKnown = true
 	}
-	r.flightsMu.Unlock()
 
+	if err != nil {
+		// Remove failed flights from the coalescing map before waking waiters so
+		// incoming callers never attach to an already-failed flight.
+		r.flightsMu.Lock()
+		if r.flights[route.flightKey] == f {
+			delete(r.flights, route.flightKey)
+		}
+		r.flightsMu.Unlock()
+	}
+
+	r.recordFlightTelemetry(route, f, sink, raw, frames, wallMs, err)
+
+	if err == nil && route.shouldCache && len(raw) > 0 && len(raw) <= maxCacheableOpusBytes {
+		r.enqueueCacheWrite(f.ctx, route.synthReq, route.cacheKey, route.textHash, raw, route.now)
+	}
+
+	if err == nil {
+		r.flightsMu.Lock()
+		if r.flights[route.flightKey] == f {
+			delete(r.flights, route.flightKey)
+		}
+		r.flightsMu.Unlock()
+	}
+
+	f.markDone(err)
 	close(f.done)
+}
+
+func (r *Router) recordFlightTelemetry(
+	route resolvedRoute,
+	f *streamFlight,
+	sink *SynthesisMetrics,
+	raw []byte,
+	frames int,
+	wallMs int64,
+	err error,
+) {
+	if err != nil {
+		if isBenignWaiterCancel(f, err) {
+			// Benign waiter-driven cancel (e.g. /skip mid-stream or deploy-drain requeue):
+			// never inflate error counters. If playback had already committed (prebuffer reached),
+			// record the partial non-error request; if canceled pre-commit, skip recording entirely.
+			if f.prebufferReached.Load() && frames > 0 {
+				partialSink := *sink
+				if partialSink.AudioMs <= 0 {
+					partialSink.AudioMs = int64(frames * opusFrameDurationMs)
+				}
+				if partialSink.SynthMs <= 0 && partialSink.QueryMs <= 0 && partialSink.OpusMs <= 0 {
+					partialSink.SynthMs = max(wallMs-partialSink.LoadMs-partialSink.SemWaitMs-partialSink.SpawnMs, 0)
+				}
+				r.telemetry.RecordForGuild(route.guildID, route.synthReq.Provider, false, nil, wallMs, &partialSink, raw)
+			}
+			return
+		}
+		r.telemetry.RecordForGuild(route.guildID, route.synthReq.Provider, false, err, wallMs, sink, nil)
+		return
+	}
+
+	r.telemetry.RecordForGuild(route.guildID, route.synthReq.Provider, false, nil, wallMs, sink, raw)
+	r.logSlowSynthesisIfNeeded(route, sink, frames, wallMs)
+}
+
+func (r *Router) logSlowSynthesisIfNeeded(route resolvedRoute, sink *SynthesisMetrics, frames int, wallMs int64) {
+	if r.logger == nil || sink == nil {
+		return
+	}
+	audioMs := sink.AudioMs
+	if audioMs <= 0 && frames > 0 {
+		audioMs = int64(frames * opusFrameDurationMs)
+	}
+	synthTotalMs := sink.QueryMs + sink.SynthMs + sink.OpusMs
+	if synthTotalMs <= 0 {
+		synthTotalMs = max(wallMs-sink.LoadMs-sink.SemWaitMs-sink.SpawnMs, 0)
+	}
+	var rtf float64
+	if audioMs > 0 {
+		rtf = float64(synthTotalMs) / float64(audioMs)
+	}
+
+	slow := false
+	if sink.Streamed {
+		slow = sink.TTFBMs > slowStreamTTFBThresholdMs || (audioMs >= slowStreamMinAudioForRTFMs && rtf > slowStreamRTFThreshold)
+	} else {
+		slow = wallMs > slowBufferedWallThresholdMs
+	}
+	if !slow {
+		return
+	}
+
+	// Strictly privacy-safe attributes only (never log utterance text, hashes, or user IDs).
+	r.logger.Warn("slow tts synthesis",
+		slog.String("provider", route.synthReq.Provider),
+		slog.Int("chunk_runes", route.runeCount),
+		slog.Bool("streamed", sink.Streamed),
+		slog.Bool("slot_hit", sink.SlotHit),
+		slog.Int64("sem_wait_ms", sink.SemWaitMs),
+		slog.Int64("spawn_ms", sink.SpawnMs),
+		slog.Int64("load_ms", sink.LoadMs),
+		slog.Int64("query_ms", sink.QueryMs),
+		slog.Int64("synth_ms", sink.SynthMs),
+		slog.Int64("opus_ms", sink.OpusMs),
+		slog.Int64("audio_ms", audioMs),
+		slog.Int64("ttfb_ms", sink.TTFBMs),
+		slog.Int64("wall_ms", wallMs),
+		slog.Float64("rtf", round3(rtf)),
+	)
 }
 
 func (r *Router) enqueueCacheWrite(
@@ -477,7 +647,9 @@ func (r *Router) enqueueCacheWrite(
 		ScoreUpdatedAt: now,
 	}
 	if r.syncCacheWrites || r.cacheWriteCh == nil {
-		if err := r.store.PutAudioCache(ctx, entry, r.maxCache); err != nil {
+		wCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+		defer cancel()
+		if err := r.store.PutAudioCache(wCtx, entry, r.maxCache); err != nil {
 			r.logger.Warn("failed to write tts_cache.db", slog.Any("err", err))
 		}
 		return
@@ -495,3 +667,8 @@ func (r *Router) enqueueCacheWrite(
 	}
 	r.inFlightMu.Unlock()
 }
+
+var (
+	_ Synthesizer          = (*Router)(nil)
+	_ StreamingSynthesizer = (*Router)(nil)
+)

@@ -42,6 +42,25 @@ const (
 	// chunkPrefetchLead starts synthesizing chunk k+1 this long before chunk k finishes playing
 	// so inter-chunk gaps stay zero while early /skip avoids wasting chunk k+1 CPU.
 	chunkPrefetchLead = 2 * time.Second
+
+	// streamingChunkPrefetchLead gives streaming VOICEVOX chunk k+1 enough headroom to fill
+	// Slice 0 + Slice 1 prebuffer (~1.0-1.5s warm) before chunk k finishes playing.
+	streamingChunkPrefetchLead = 3 * time.Second
+
+	// maxNonStreamingPrefetchLead bounds dynamic rune-based prefetch lead for non-streaming providers.
+	maxNonStreamingPrefetchLead = 10 * time.Second
+
+	// defaultUpstreamStallTimeout aborts a streaming utterance if upstream stops producing frames
+	// before EOF for this duration.
+	defaultUpstreamStallTimeout = 15 * time.Second
+
+	// defaultMinConsumerStallTimeout floors consumer stall detection above voiceReadyWait so
+	// transient DAVE handshakes and Voice 4006 recoveries are never prematurely aborted.
+	defaultMinConsumerStallTimeout = 25 * time.Second
+
+	// defaultMaxChunkPlaybackDuration caps wall duration of any single streaming chunk playback,
+	// matching synthFlightMaxBudget so 100-rune chunks at 0.50x speed plus recovery finish safely.
+	defaultMaxChunkPlaybackDuration = 2 * time.Minute
 )
 
 type guildLockEntry struct {
@@ -64,6 +83,10 @@ type Pipeline struct {
 	silenceFn              func() time.Duration
 	drainTailFn            func() time.Duration
 	playbackTimeoutFn      func(opusBlob []byte) time.Duration
+	prebufferFrames        int
+	upstreamStallTimeout   time.Duration
+	consumerStallTimeout   time.Duration
+	maxPlaybackDuration    time.Duration
 	disconnectAckWait      time.Duration
 	switchAckWait          time.Duration
 	voiceReadyWait         time.Duration
@@ -106,6 +129,9 @@ func NewPipeline(synth Synthesizer, logger *slog.Logger) *Pipeline {
 		silenceFn:              func() time.Duration { return silenceFlushGrace },
 		drainTailFn:            func() time.Duration { return drainTailGrace },
 		playbackTimeoutFn:      defaultPlaybackTimeout,
+		prebufferFrames:        streamPrebufferFrames,
+		upstreamStallTimeout:   defaultUpstreamStallTimeout,
+		maxPlaybackDuration:    defaultMaxChunkPlaybackDuration,
 		disconnectAckWait:      defaultDisconnectAckWait,
 		switchAckWait:          defaultSwitchAckWait,
 		voiceReadyWait:         defaultVoiceReadyWait,

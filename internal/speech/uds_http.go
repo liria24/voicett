@@ -1,6 +1,7 @@
 package speech
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"encoding/binary"
@@ -132,12 +133,163 @@ func postUDSTTS(
 		}
 	}
 
+	trailerAudioDeclared := trailerDeclaresHeader(resp.Header, resp.Trailer, "X-VV-Audio-Ms")
 	opusBlob, err := readAndNormalizeOpusBody(resp.Body, resp.ContentLength, resp.Header.Get("Content-Type"), maxSynthesisOpusBytes, op)
 	if err != nil {
 		return nil, nil, nil, err
 	}
 	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+	if trailerAudioDeclared && strings.TrimSpace(resp.Trailer.Get("X-VV-Audio-Ms")) == "" {
+		return nil, nil, nil, fmt.Errorf("%s: %w (missing X-VV-Audio-Ms trailer)", op, io.ErrUnexpectedEOF)
+	}
 	return opusBlob, resp.Header, resp.Trailer, nil
+}
+
+func trailerDeclaresHeader(h, tr http.Header, key string) bool {
+	canon := http.CanonicalHeaderKey(key)
+	if _, ok := tr[canon]; ok {
+		return true
+	}
+	for _, raw := range h.Values("Trailer") {
+		for _, part := range strings.Split(raw, ",") {
+			if strings.EqualFold(strings.TrimSpace(part), key) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// postUDSTTSStream sends a POST request to a TTS /v1/tts endpoint and streams each raw Opus packet
+// payload to onFrame as soon as it arrives over HTTP chunked encoding.
+// Unlike postUDSTTS, it intentionally never calls drainAndCloseBody on resp.Body so canceling a
+// stream mid-synthesis closes the connection immediately rather than waiting for remaining slices.
+func postUDSTTSStream(
+	ctx context.Context,
+	client *http.Client,
+	endpointURL string,
+	op string,
+	payload any,
+	accept string,
+	applyAuth func(*http.Request),
+	onFrame func(pkt []byte) error,
+) (http.Header, http.Header, bool, error) {
+	bodyBytes, err := json.Marshal(payload)
+	if err != nil {
+		return nil, nil, false, fmt.Errorf("marshal %s: %w", op, err)
+	}
+
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpointURL, bytes.NewReader(bodyBytes))
+	if err != nil {
+		return nil, nil, false, err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	if accept != "" {
+		req.Header.Set("Accept", accept)
+	}
+	if applyAuth != nil {
+		applyAuth(req)
+	}
+
+	resp, err := client.Do(req)
+	if err != nil {
+		return nil, nil, false, &udsTransportError{op: op, err: err}
+	}
+	defer func() { _ = resp.Body.Close() }()
+
+	if resp.StatusCode != http.StatusOK {
+		body, _ := io.ReadAll(io.LimitReader(resp.Body, 1024))
+		return nil, nil, false, &udsHTTPError{
+			op:     op,
+			status: resp.StatusCode,
+			body:   strings.TrimSpace(string(body)),
+		}
+	}
+
+	if resp.ContentLength > maxSynthesisOpusBytes {
+		return resp.Header, resp.Trailer, false, errOpusBodyTooLarge
+	}
+
+	ct := strings.ToLower(resp.Header.Get("Content-Type"))
+	isBE16 := strings.Contains(ct, "application/x-opus-framed")
+	trailerAudioDeclared := trailerDeclaresHeader(resp.Header, resp.Trailer, "X-VV-Audio-Ms")
+
+	br := bufio.NewReaderSize(resp.Body, 8*1024)
+	var (
+		hdrBuf         [4]byte
+		pktBuf         = make([]byte, 512)
+		emitted        int
+		totalLE32Bytes int64
+	)
+	hdrSize := 4
+	if isBE16 {
+		hdrSize = 2
+	}
+
+	for {
+		_, err := io.ReadFull(br, hdrBuf[:hdrSize])
+		if err != nil {
+			if errors.Is(err, io.EOF) {
+				break
+			}
+			if errors.Is(err, io.ErrUnexpectedEOF) && emitted > 0 {
+				if isBE16 {
+					return resp.Header, resp.Trailer, true, fmt.Errorf("opus-framed: truncated 2-byte length prefix: %w", io.ErrUnexpectedEOF)
+				}
+				return resp.Header, resp.Trailer, true, fmt.Errorf("length-prefixed-opus: truncated 4-byte length prefix: %w", io.ErrUnexpectedEOF)
+			}
+			return resp.Header, resp.Trailer, emitted > 0, &udsTransportError{op: op, err: fmt.Errorf("read /v1/tts body: %w", err)}
+		}
+
+		var pktLen int
+		if isBE16 {
+			pktLen = int(binary.BigEndian.Uint16(hdrBuf[:2]))
+		} else {
+			pktLen = int(binary.LittleEndian.Uint32(hdrBuf[:4]))
+		}
+		if pktLen <= 0 || pktLen > maxOpusPacketBytes {
+			if isBE16 {
+				return resp.Header, resp.Trailer, emitted > 0, fmt.Errorf("opus-framed: invalid packet length %d", pktLen)
+			}
+			return resp.Header, resp.Trailer, emitted > 0, fmt.Errorf("length-prefixed-opus: invalid packet length %d", pktLen)
+		}
+		if totalLE32Bytes+4+int64(pktLen) > maxSynthesisOpusBytes {
+			return resp.Header, resp.Trailer, emitted > 0, errOpusBodyTooLarge
+		}
+		if pktLen > cap(pktBuf) {
+			pktBuf = make([]byte, pktLen)
+		}
+		pkt := pktBuf[:pktLen]
+		if _, err := io.ReadFull(br, pkt); err != nil {
+			if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
+				if emitted > 0 {
+					if isBE16 {
+						return resp.Header, resp.Trailer, true, fmt.Errorf("opus-framed: truncated packet payload: %w", io.ErrUnexpectedEOF)
+					}
+					return resp.Header, resp.Trailer, true, fmt.Errorf("length-prefixed-opus: truncated packet payload: %w", io.ErrUnexpectedEOF)
+				}
+				return resp.Header, resp.Trailer, false, &udsTransportError{op: op, err: fmt.Errorf("read /v1/tts body: %w", io.ErrUnexpectedEOF)}
+			}
+			return resp.Header, resp.Trailer, emitted > 0, &udsTransportError{op: op, err: fmt.Errorf("read /v1/tts body: %w", err)}
+		}
+
+		if err := onFrame(pkt); err != nil {
+			return resp.Header, resp.Trailer, emitted > 0, err
+		}
+		emitted++
+		totalLE32Bytes += 4 + int64(pktLen)
+	}
+
+	if emitted == 0 {
+		return resp.Header, resp.Trailer, false, errors.New("voicevox /v1/tts returned empty opus stream")
+	}
+	// If the server declared X-VV-Audio-Ms as an HTTP trailer (multi-slice streaming response),
+	// verify the trailer arrived on clean EOF so proxy-stripped mid-stream aborts never pollute cache.
+	if trailerAudioDeclared && strings.TrimSpace(resp.Trailer.Get("X-VV-Audio-Ms")) == "" {
+		return resp.Header, resp.Trailer, true, fmt.Errorf("%s: %w (missing X-VV-Audio-Ms trailer)", op, io.ErrUnexpectedEOF)
+	}
+
+	return resp.Header, resp.Trailer, true, nil
 }
 
 func readBoundedOpusBody(body io.Reader, contentLength, maxBytes int64) ([]byte, error) {

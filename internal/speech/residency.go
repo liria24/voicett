@@ -13,7 +13,8 @@ import (
 
 const (
 	// DefaultRecentVVMWindow bounds the sliding window of distinct VOICEVOX models counted for MaxSlots.
-	DefaultRecentVVMWindow = 2 * time.Minute
+	// Exceeds BaseIdleTTL (90s) + IdleExitTTL (15s) so active models never expire from tracking prematurely.
+	DefaultRecentVVMWindow = 3 * time.Minute
 	// DefaultDemoteDelay delays tier/slot demotions to avoid thrashing across brief VC reconnects.
 	DefaultDemoteDelay = 20 * time.Second
 	// DefaultParentReserveMB is reserved for the parent Go process when GOMEMLIMIT is unset.
@@ -231,13 +232,12 @@ func (c *ResidencyController) computePolicyLocked(activeVCs int, recentVVMs int)
 		}
 	case activeVCs <= 2:
 		tier = TierEco
-		maxSlots := 2
-		if activeVCs == 1 {
-			maxSlots = clampInt(recentVVMs, 1, 2)
-		}
+		// Allow MaxSlots=2 from the start in TierEco (BaseSlots=1, BurstIdleTTL=20s):
+		// single-speaker VCs consume 0 extra RAM (slot 2 stays empty), while 2-speaker
+		// alternation avoids first-switch eviction+reload thrashing before RecordVoicevoxModel runs.
 		policy = VoicevoxPoolPolicy{
 			BaseSlots:           1,
-			MaxSlots:            maxSlots,
+			MaxSlots:            2,
 			BaseIdleTTLSeconds:  DefaultVoicevoxBaseIdleTTL.Seconds(),
 			BurstIdleTTLSeconds: DefaultVoicevoxBurstIdleTTL.Seconds(),
 			MinDwellTTLSeconds:  DefaultVoicevoxMinDwellTTL.Seconds(),
@@ -250,7 +250,7 @@ func (c *ResidencyController) computePolicyLocked(activeVCs int, recentVVMs int)
 		policy = VoicevoxPoolPolicy{
 			BaseSlots:           2,
 			MaxSlots:            clampInt(recentVVMs, 2, 4),
-			BaseIdleTTLSeconds:  75,
+			BaseIdleTTLSeconds:  120,
 			BurstIdleTTLSeconds: 45,
 			MinDwellTTLSeconds:  20,
 			MaxRSSMB:            480,
@@ -262,7 +262,7 @@ func (c *ResidencyController) computePolicyLocked(activeVCs int, recentVVMs int)
 		policy = VoicevoxPoolPolicy{
 			BaseSlots:           2,
 			MaxSlots:            clampInt(recentVVMs, 3, 6),
-			BaseIdleTTLSeconds:  90,
+			BaseIdleTTLSeconds:  150,
 			BurstIdleTTLSeconds: 50,
 			MinDwellTTLSeconds:  20,
 			MaxRSSMB:            640,
