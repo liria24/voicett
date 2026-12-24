@@ -1,6 +1,9 @@
 <script setup lang="ts">
 import type { NavigationMenuItem } from "@nuxt/ui";
 
+// Nuxt 5 `useCookie` stores plain strings by default, but Nuxt UI persists `{ size, collapsed }`.
+const SIDEBAR_COOKIE_OPTIONS = { serializer: "json" };
+
 const route = useRoute();
 const { user, signOut } = useUserSession();
 
@@ -85,6 +88,7 @@ async function handleSignOut(): Promise<void> {
     <UDashboardGroup
         storage="cookie"
         storage-key="voicett-admin"
+        :storage-options="SIDEBAR_COOKIE_OPTIONS"
         unit="px"
         class="bg-neutral-50 text-neutral-950 dark:bg-black dark:text-neutral-50"
     >
