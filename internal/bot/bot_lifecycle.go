@@ -1,0 +1,534 @@
+package bot
+
+import (
+	"context"
+	"fmt"
+	"log/slog"
+	"os"
+	"runtime"
+	"runtime/debug"
+	"time"
+
+	"github.com/disgoorg/disgo"
+	"github.com/disgoorg/disgo/bot"
+	"github.com/disgoorg/disgo/cache"
+	"github.com/disgoorg/disgo/discord"
+	"github.com/disgoorg/disgo/gateway"
+	"github.com/disgoorg/disgo/voice"
+	"github.com/liria24/voicett/internal/speech"
+	"github.com/liria24/voicett/internal/store"
+)
+
+func (b *Bot) setHealthyIfRunning(v bool) bool {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if v && b.shuttingDown.Load() {
+		return false
+	}
+	b.healthy.Store(v)
+	return true
+}
+
+func (b *Bot) setClientReadyIfRunning(v bool) bool {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if v && (b.shuttingDown.Load() || b.client == nil) {
+		return false
+	}
+	b.clientReady.Store(v)
+	return true
+}
+
+// Start connects the tts Discord client with DAVE E2EE support (`golibdave.NewSession` when built with CGO).
+// When a fresh handoff.json exists on the Volume, Lane A (Gateway RESUME + Voice re-attach) and
+// Lane B (pre-synthesis of pending utterances + catalog/app/command sync) start in parallel.
+func (b *Bot) Start(ctx context.Context) error {
+	bootCtx, bootCancel := context.WithCancel(ctx)
+	b.mu.Lock()
+	b.setBootMode(bootModeCold)
+	b.shuttingDown.Store(false)
+	b.bootCancel = bootCancel
+	b.mu.Unlock()
+	defer func() {
+		b.mu.Lock()
+		b.bootCancel = nil
+		b.mu.Unlock()
+		bootCancel()
+	}()
+
+	speech.LogMountTypes(b.logger, "/", "/var/cache", os.TempDir(), b.cfg.DataDir)
+	speech.LogCgroupMemoryDiagnostic(b.logger, "startup")
+
+	telCtx, telCancel := context.WithCancel(ctx)
+	telDone := make(chan struct{})
+	b.mu.Lock()
+	b.telCancel = telCancel
+	b.telDone = telDone
+	b.mu.Unlock()
+	go func() {
+		defer close(telDone)
+		b.telemetry.Run(telCtx)
+	}()
+	defer func() {
+		b.mu.Lock()
+		sd := b.shuttingDown.Load()
+		b.mu.Unlock()
+		if !sd {
+			telCancel()
+			<-telDone
+		}
+	}()
+
+	if b.cfg.Token == "" {
+		if b.vvSupervisor != nil {
+			syncCtx, syncCancel := context.WithTimeout(bootCtx, 15*time.Second)
+			if err := b.SyncEmbeddedCatalogOnStartup(syncCtx); err != nil && bootCtx.Err() == nil {
+				b.logger.Warn("embedded voicevox startup catalog sync failed", slog.Any("err", err))
+			}
+			syncCancel()
+		}
+		b.logger.Warn("DISCORD_TOKEN not set; tts Discord client disabled")
+		b.mu.Lock()
+		if b.shuttingDown.Load() {
+			b.mu.Unlock()
+			return nil
+		}
+		b.bootCancel = nil
+		b.healthy.Store(true)
+		b.mu.Unlock()
+		defer b.setHealthyIfRunning(false)
+		<-ctx.Done()
+		return nil
+	}
+
+	var handoff *HandoffState
+	if b.cfg.DataDir != "" {
+		h, hErr := ConsumeHandoffState(b.cfg.DataDir)
+		if hErr != nil {
+			b.logger.Warn("failed to load deploy handoff state; falling back to fresh IDENTIFY", slog.Any("err", hErr))
+		} else {
+			handoff = h
+		}
+	}
+	resuming := handoff != nil && handoff.CanResume(b.nowFn().UTC())
+	if handoff != nil && !resuming {
+		b.logger.Info("skipping stale or incomplete deploy handoff state; using fresh IDENTIFY",
+			slog.Time("saved_at", handoff.SavedAt),
+		)
+	}
+
+	gwOpts := []gateway.ConfigOpt{
+		gateway.WithCompression(gateway.CompressionZlibPayload),
+		gateway.WithIntents(
+			gateway.IntentGuilds,
+			gateway.IntentGuildVoiceStates,
+			gateway.IntentGuildMessages,
+			gateway.IntentMessageContent,
+		),
+		gateway.WithPresenceOpts(
+			gateway.WithCustomActivity(defaultStatusMessage),
+			gateway.WithOnlineStatus(discord.OnlineStatusOnline),
+		),
+	}
+	if resuming {
+		gwOpts = append(gwOpts,
+			gateway.WithSessionID(handoff.Gateway.SessionID),
+			gateway.WithSequence(handoff.Gateway.Sequence),
+		)
+		if handoff.Gateway.ResumeURL != "" {
+			gwOpts = append(gwOpts, gateway.WithResumeURL(handoff.Gateway.ResumeURL))
+		}
+	}
+
+	// On cold start, run catalog sync in parallel with disgo client construction + REST bootstrap.
+	var coldCatalogDone chan struct{}
+	if !resuming && b.vvSupervisor != nil {
+		coldCatalogDone = make(chan struct{})
+		go func() {
+			defer close(coldCatalogDone)
+			syncCtx, syncCancel := context.WithTimeout(bootCtx, 15*time.Second)
+			defer syncCancel()
+			if err := b.SyncEmbeddedCatalogOnStartup(syncCtx); err != nil && bootCtx.Err() == nil {
+				b.logger.Warn("embedded voicevox startup catalog sync failed", slog.Any("err", err))
+			}
+		}()
+	}
+
+	clientOpts := []bot.ConfigOpt{
+		bot.WithCacheConfigOpts(
+			cache.WithCaches(
+				cache.FlagChannels,
+				cache.FlagVoiceStates,
+			),
+			cache.WithChannelCachePolicy(func(ch discord.GuildChannel) bool {
+				return ch.Type() == discord.ChannelTypeGuildStageVoice
+			}),
+			cache.WithMemberCache(newBotFlagMemberCache()),
+		),
+		bot.WithVoiceManagerConfigOpts(
+			voice.WithDaveSessionCreateFunc(newDaveSessionCreateFunc(b.logger)),
+			voice.WithConnCreateFunc(speech.NewRecoveringConnCreateFunc(b.pipeline)),
+		),
+		bot.WithEventListeners(b.dispatcher),
+	}
+	// On RESUME with a persisted ResumeURL, construct gateway.New directly after disgo.New so we
+	// skip the synchronous GET /gateway REST round-trip (~150-300ms) on the Lane A critical path.
+	directResumeGW := resuming && handoff.Gateway.ResumeURL != ""
+	if !directResumeGW {
+		clientOpts = append(clientOpts, bot.WithGatewayConfigOpts(gwOpts...))
+	}
+
+	client, err := disgo.New(b.cfg.Token, clientOpts...)
+	if err != nil {
+		return fmt.Errorf("tts disgo.New: %w", err)
+	}
+	if directResumeGW {
+		directOpts := append([]gateway.ConfigOpt{
+			gateway.WithURL(gateway.URL),
+			gateway.WithLogger(b.logger),
+			gateway.WithDefaultRateLimiterConfigOpts(gateway.WithRateLimiterLogger(b.logger)),
+			gateway.WithOS(runtime.GOOS),
+			gateway.WithBrowser(disgo.Name),
+			gateway.WithDevice(disgo.Name),
+		}, gwOpts...)
+		client.Gateway = gateway.New(
+			b.cfg.Token,
+			client.EventManager.HandleGatewayEvent,
+			func(g gateway.Gateway, closeErr error) {
+				b.setHealthyIfRunning(false)
+				b.logger.Error("gateway closed unexpectedly and can't reconnect",
+					slog.Int("shard_id", g.ShardID()),
+					slog.Any("err", closeErr),
+				)
+			},
+			directOpts...,
+		)
+	}
+
+	b.mu.Lock()
+	if b.shuttingDown.Load() {
+		b.mu.Unlock()
+		cCtx, cCancel := context.WithTimeout(context.Background(), 5*time.Second)
+		client.Close(cCtx)
+		cCancel()
+		return nil
+	}
+	b.client = client
+	b.clientReady.Store(true)
+	b.mu.Unlock()
+	defer func() {
+		b.mu.Lock()
+		shouldClose := b.client == client && !b.shuttingDown.Load()
+		if shouldClose {
+			b.client = nil
+			b.clientReady.Store(false)
+		}
+		b.mu.Unlock()
+		if shouldClose {
+			cCtx, cCancel := context.WithTimeout(context.Background(), 5*time.Second)
+			client.Close(cCtx)
+			cCancel()
+		}
+	}()
+
+	if resuming {
+		// Lane A prep: hydrate caches and restore VC sessions BEFORE OpenGateway so RESUMED
+		// events and Voice re-attach have SelfUser, VoiceStates, and PendingUtterances ready.
+		b.prepareHandoffRestore(client, handoff)
+		// Lane B: run priority prewarm, catalog sync, app metadata, emojis, and slash command
+		// sync concurrently while Lane A connects Gateway + Voice + DAVE. Tracked for clean Shutdown.
+		laneBCtx, laneBCancel := context.WithCancel(bootCtx)
+		laneBDone := make(chan struct{})
+		b.mu.Lock()
+		b.laneBCancel = laneBCancel
+		b.laneBDone = laneBDone
+		b.mu.Unlock()
+		go func() {
+			defer close(laneBDone)
+			b.runHandoffLaneB(laneBCtx, client, handoff)
+		}()
+		defer func() {
+			laneBCancel()
+			<-laneBDone
+		}()
+	} else {
+		b.pipeline.SetInspector(disgoVoiceInspector{client: client})
+		if err := b.syncAppAndCommands(bootCtx, client, true); err != nil {
+			if b.shuttingDown.Load() {
+				return nil
+			}
+			return fmt.Errorf("tts startup bootstrap: %w", err)
+		}
+		if coldCatalogDone != nil {
+			select {
+			case <-coldCatalogDone:
+			case <-bootCtx.Done():
+				if b.shuttingDown.Load() {
+					return nil
+				}
+				return bootCtx.Err()
+			}
+		}
+	}
+
+	if err := client.OpenGateway(bootCtx); err != nil {
+		if b.shuttingDown.Load() {
+			return nil
+		}
+		return fmt.Errorf("tts OpenGateway: %w", err)
+	}
+	b.mu.Lock()
+	if b.shuttingDown.Load() {
+		b.mu.Unlock()
+		return nil
+	}
+	b.bootCancel = nil
+	b.healthy.Store(true)
+	b.mu.Unlock()
+	defer b.setHealthyIfRunning(false)
+
+	<-ctx.Done()
+	return nil
+}
+
+// Shutdown executes the deploy handoff sequence when a Discord Gateway session is active:
+//  1. BeginDrain (stop starting new messages; keep accepting incoming MESSAGE_CREATE into queues)
+//  2. WaitDrain (finish any already-started utterance + trailing silence frames + jitter tail)
+//  3. Close Gateway with Close Code 4000 (preserving Discord session & VC presence) and wait for
+//     all tracked in-flight Gateway event handlers to finish enqueueing
+//  4. Atomically write handoff.json (+ SQLite active_sessions backup)
+//  5. Tear down local voice sockets WITHOUT sending Opcode 4 (channel_id=null) and close REST only
+//  6. Stop telemetry, router, and local TTS workers in strict serial order.
+func (b *Bot) Shutdown(ctx context.Context) error {
+	b.mu.Lock()
+	b.shuttingDown.Store(true)
+	bootCancel := b.bootCancel
+	b.bootCancel = nil
+	laneBCancel := b.laneBCancel
+	laneBDone := b.laneBDone
+	b.laneBCancel = nil
+	b.laneBDone = nil
+	b.mu.Unlock()
+
+	if bootCancel != nil {
+		bootCancel()
+	}
+	if laneBCancel != nil {
+		laneBCancel()
+	}
+	b.cancelIdleMaintenance()
+	b.handoff.Reset()
+
+	// 1-2. Drain any currently-playing single message to completion while keeping Gateway open
+	// and continuing to accept newly arriving chat messages into guild queues.
+	// Keep b.healthy true throughout active utterance drain so /health accurately reports
+	// live Discord voice availability (with draining=true) until Gateway actually closes.
+	b.pipeline.BeginDrain()
+	drainCtx := ctx
+	var drainCancel context.CancelFunc
+	if deadline, ok := ctx.Deadline(); ok {
+		rem := time.Until(deadline)
+		reserve := min(10*time.Second, rem/3)
+		if rem > reserve {
+			drainCtx, drainCancel = context.WithDeadline(ctx, deadline.Add(-reserve))
+		}
+	}
+	if err := b.pipeline.WaitDrain(drainCtx); err != nil {
+		b.logger.Warn("tts utterance drain did not complete before deadline", slog.Any("err", err))
+	}
+	if drainCancel != nil {
+		drainCancel()
+	}
+
+	// 3. Close Gateway with non-1000/1001 code (4000) to stop receiving events while preserving
+	// the Discord session and VC membership, then freeze & wait for tracked in-flight event handlers.
+	b.mu.Lock()
+	b.healthy.Store(false)
+	client := b.client
+	b.client = nil
+	b.clientReady.Store(false)
+	b.mu.Unlock()
+
+	var lastAcceptedSeq int
+	if client != nil && client.Gateway != nil {
+		gwCtx, gwCancel := context.WithTimeout(ctx, 2*time.Second)
+		client.Gateway.CloseWithCode(gwCtx, speech.HandoffCloseCode, "deploy handoff")
+		gwCancel()
+
+		evCtx, evCancel := context.WithTimeout(ctx, 5*time.Second)
+		var evErr error
+		lastAcceptedSeq, evErr = b.dispatcher.CloseAndWait(evCtx)
+		if evErr != nil {
+			b.logger.Warn("in-flight gateway event drain incomplete; persisting contiguous completed seq",
+				slog.Int("safe_seq", lastAcceptedSeq),
+				slog.Any("err", evErr),
+			)
+		}
+		evCancel()
+	}
+
+	// 4. Snapshot and atomically persist handoff.json + SQLite active_sessions backup.
+	if b.store != nil {
+		snaps := b.pipeline.ActiveSessions()
+		now := b.nowFn().UTC()
+		rows := make([]store.ActiveSession, 0, len(snaps))
+		for _, snap := range snaps {
+			rows = append(rows, store.ActiveSession{
+				GuildID:        snap.GuildID.String(),
+				VoiceChannelID: snap.VoiceChannelID.String(),
+				TextChannelID:  snap.TextChannelID.String(),
+				SavedAt:        now,
+			})
+		}
+		b.activeSessMu.Lock()
+		saveErr := b.store.SaveActiveSessions(ctx, rows)
+		b.activeSessMu.Unlock()
+		if saveErr != nil {
+			b.logger.Warn("failed to persist active tts sessions on shutdown", slog.Any("err", saveErr))
+		}
+	}
+
+	handoffSaved := false
+	if client != nil && client.Gateway != nil && b.cfg.DataDir != "" {
+		if state, ok := b.buildHandoffState(client, lastAcceptedSeq); ok {
+			if err := WriteHandoffState(b.cfg.DataDir, state); err != nil {
+				b.logger.Warn("failed to write deploy handoff state; falling back to normal close", slog.Any("err", err))
+			} else {
+				handoffSaved = true
+				b.logger.Info("persisted deploy handoff state",
+					slog.Int("sessions", len(state.Sessions)),
+					slog.Int("sequence", state.Gateway.Sequence),
+					slog.Int("processed_ids", len(state.ProcessedMessageIDs)),
+				)
+			}
+		}
+	}
+
+	if laneBDone != nil {
+		lbCtx, lbCancel := context.WithTimeout(ctx, 2*time.Second)
+		select {
+		case <-laneBDone:
+		case <-lbCtx.Done():
+		}
+		lbCancel()
+	}
+
+	// 5. Detach local voice sockets without sending Opcode 4 when handoff succeeded;
+	// otherwise perform standard disconnect & client close.
+	if handoffSaved {
+		b.pipeline.ShutdownForHandoff(ctx)
+		if client != nil {
+			if client.Rest != nil {
+				client.Rest.Close(ctx)
+			}
+			if client.HTTPServer != nil {
+				client.HTTPServer.Close(ctx)
+			}
+		}
+	} else {
+		b.pipeline.Shutdown(ctx)
+	}
+
+	// 6. Tear down prewarms, telemetry, residency, router, and local TTS workers.
+	b.cancelAllPrewarms()
+	b.mu.Lock()
+	telCancel := b.telCancel
+	telDone := b.telDone
+	b.telCancel = nil
+	b.telDone = nil
+	b.mu.Unlock()
+	if telCancel != nil {
+		telCancel()
+	}
+	if telDone != nil {
+		select {
+		case <-telDone:
+		case <-ctx.Done():
+		}
+	}
+	if err := b.telemetry.FlushWindow(ctx); err != nil {
+		b.logger.Warn("tts telemetry flush on shutdown failed", slog.Any("err", err))
+	}
+	b.residency.Close()
+	b.router.Shutdown(ctx)
+	// Close Chibi before Open JTalk so Chibi stops borrowing the shared OpusEncoder pool before disposal.
+	_ = b.chibi.Close()
+	if err := b.openjtalk.Shutdown(ctx); err != nil {
+		b.logger.Warn("openjtalk shutdown incomplete", slog.Any("err", err))
+	}
+
+	if b.vvSupervisor != nil {
+		if err := b.vvSupervisor.Shutdown(ctx); err != nil {
+			b.logger.Warn("voicevox supervisor shutdown incomplete", slog.Any("err", err))
+		}
+	} else if b.voicevox != nil {
+		if err := b.voicevox.UnloadAll(ctx); err != nil {
+			b.logger.Debug("voicevox /v1/unload failed on shutdown", slog.Any("err", err))
+		}
+	}
+
+	if !handoffSaved && client != nil {
+		client.Close(ctx)
+	}
+	return nil
+}
+
+func (b *Bot) idleMaintenanceDelay() time.Duration {
+	d := max(b.cfg.Voicevox.StopGrace, b.cfg.OpenJTalk.StopGrace, b.cfg.Chibi.StopGrace)
+	if d <= 0 {
+		d = speech.DefaultVoicevoxStopGrace
+	}
+	return d + 2*time.Second
+}
+
+func (b *Bot) scheduleIdleMaintenance() {
+	if b.shuttingDown.Load() {
+		return
+	}
+	delay := b.idleMaintenanceDelay()
+	b.idleMaintMu.Lock()
+	if b.idleMaintTimer != nil {
+		b.idleMaintTimer.Stop()
+	}
+	b.idleMaintGen++
+	gen := b.idleMaintGen
+	b.idleMaintTimer = time.AfterFunc(delay, func() {
+		b.runIdleMaintenance(gen)
+	})
+	b.idleMaintMu.Unlock()
+}
+
+func (b *Bot) cancelIdleMaintenance() {
+	b.idleMaintMu.Lock()
+	b.idleMaintGen++
+	if b.idleMaintTimer != nil {
+		b.idleMaintTimer.Stop()
+		b.idleMaintTimer = nil
+	}
+	b.idleMaintMu.Unlock()
+}
+
+func (b *Bot) runIdleMaintenance(gen uint64) {
+	b.idleMaintMu.Lock()
+	if b.idleMaintGen != gen {
+		b.idleMaintMu.Unlock()
+		return
+	}
+	b.idleMaintTimer = nil
+	b.idleMaintMu.Unlock()
+
+	if b.shuttingDown.Load() || b.pipeline.ActiveSessionCount() > 0 {
+		return
+	}
+	if b.store != nil {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		b.store.IdleMaintenance(ctx)
+		cancel()
+	}
+	if drainable, ok := b.sharedEnc.(speech.IdleDrainable); ok {
+		drainable.DrainIdle()
+	}
+	runtime.GC()
+	debug.FreeOSMemory()
+	speech.LogCgroupMemoryDiagnostic(b.logger, "idle_maintenance")
+}

@@ -4,12 +4,10 @@ import (
 	"bytes"
 	"cmp"
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"log/slog"
-	"net/http"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -351,34 +349,16 @@ func (p *OpenJTalkProvider) postWorkerTTS(ctx context.Context, voice OpenJTalkVo
 		AlphaScale:   norm.AlphaScale,
 		VolumeGain:   EffectiveVolumeGain(norm.VolumePercent),
 	}
-	bodyBytes, err := json.Marshal(payload)
-	if err != nil {
-		return nil, fmt.Errorf("openjtalk marshal /v1/tts: %w", err)
-	}
-
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, "http://unix/v1/tts", bytes.NewReader(bodyBytes))
-	if err != nil {
-		return nil, err
-	}
-	req.Header.Set("Content-Type", "application/json")
-	req.Header.Set("Accept", "application/x-length-prefixed-opus")
-
-	resp, err := p.supervisor.HTTPClient().Do(req)
-	if err != nil {
-		return nil, &voicevoxTransportError{op: "ojt /v1/tts", err: err}
-	}
-	defer drainAndCloseBody(resp.Body)
-
-	if resp.StatusCode != http.StatusOK {
-		body, _ := io.ReadAll(io.LimitReader(resp.Body, 1024))
-		return nil, &voicevoxHTTPError{
-			op:     "ojt /v1/tts",
-			status: resp.StatusCode,
-			body:   strings.TrimSpace(string(body)),
-		}
-	}
-
-	return readAndNormalizeOpusBody(resp.Body, resp.ContentLength, resp.Header.Get("Content-Type"), maxSynthesisOpusBytes, "ojt /v1/tts")
+	opusBlob, _, _, err := postUDSTTS(
+		ctx,
+		p.supervisor.HTTPClient(),
+		"http://unix/v1/tts",
+		"ojt /v1/tts",
+		payload,
+		"application/x-length-prefixed-opus",
+		nil,
+	)
+	return opusBlob, err
 }
 
 // Shutdown stops the resident ojt-worker subprocess (if any) and closes the OpusEncoder.

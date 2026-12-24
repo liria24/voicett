@@ -13,6 +13,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/liria24/voicett/internal/pagecache"
 	sqlite "modernc.org/sqlite"
 )
 
@@ -336,8 +337,8 @@ func (s *Store) IdleMaintenance(ctx context.Context) {
 			_, _ = pair.writer.ExecContext(ctx, "PRAGMA shrink_memory;")
 		}
 		if pair.path != "" {
-			evictFilePageCache(pair.path, true)
-			evictFilePageCache(pair.path+"-wal", true)
+			pagecache.EvictFile(pair.path, true)
+			pagecache.EvictFile(pair.path+"-wal", true)
 		}
 	}
 }

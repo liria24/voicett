@@ -232,10 +232,7 @@ func TestTrackedEventDispatcherOrdersVoiceKickBeforeResumed(t *testing.T) {
 	vcConn := &trackingVoiceConn{}
 	b.pipeline.SetVoiceManager(&trackingVoiceMgr{conn: vcConn}, 999)
 
-	b.handoffMu.Lock()
-	b.handoffPending = true
-	b.handoffSessions[100] = HandoffVoiceSession{GuildID: 100, VoiceChannelID: 200, TextChannelID: 300}
-	b.handoffMu.Unlock()
+	b.handoff.seedPending(HandoffVoiceSession{GuildID: 100, VoiceChannelID: 200, TextChannelID: 300})
 	b.pipeline.RestoreHandoffSessions([]speech.HandoffSessionState{{
 		GuildID:        100,
 		VoiceChannelID: 200,
@@ -565,9 +562,7 @@ func TestBotInvalidSessionFallbackRESTDifferentialRecovery(t *testing.T) {
 	}
 
 	// Empty LastSeenMessages must still recover first-ever messages using synthetic timestamp snowflake!
-	b.handoffMu.Lock()
-	b.handoffSavedAt = now.Add(-10 * time.Second)
-	b.handoffMu.Unlock()
+	b.handoff.setSavedAt(now.Add(-10 * time.Second))
 	firstMsgID := snowflake.New(now.Add(-2 * time.Second))
 	emptyLastSeenFetcher := &fakeMessagesFetcher{
 		msgs: []discord.Message{

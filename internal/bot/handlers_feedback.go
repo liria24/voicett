@@ -63,8 +63,8 @@ func (b *Bot) submitFeedback(
 	category string,
 	rawMessage string,
 ) (store.FeedbackEntry, string, error) {
-	if b.store == nil {
-		return store.FeedbackEntry{}, "", fmt.Errorf("store unavailable")
+	if err := b.requireStore(); err != nil {
+		return store.FeedbackEntry{}, "", err
 	}
 
 	msg := strings.TrimSpace(rawMessage)

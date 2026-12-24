@@ -64,8 +64,7 @@ func TestChibiWorkerServerEndpointsValidationAndIdleExit(t *testing.T) {
 		default:
 		}
 	})
-	ws.nowFn = func() time.Time { return now }
-	ws.lastActivity = now
+	ws.lifecycle.SetClock(func() time.Time { return now }, now)
 
 	handler := ws.handler()
 
@@ -120,20 +119,20 @@ func TestChibiWorkerServerEndpointsValidationAndIdleExit(t *testing.T) {
 	}
 
 	// 5. Idle exit check respects TTL.
-	if ws.shouldIdleExit() {
-		t.Fatal("shouldIdleExit must be false before TTL")
+	if ws.lifecycle.ShouldIdleExit() {
+		t.Fatal("ShouldIdleExit must be false before TTL")
 	}
 	now = now.Add(21 * time.Second)
-	if !ws.shouldIdleExit() {
-		t.Fatal("shouldIdleExit must be true after TTL")
+	if !ws.lifecycle.ShouldIdleExit() {
+		t.Fatal("ShouldIdleExit must be true after TTL")
 	}
 
 	// 6. /v1/unload {all:true, exit_when_idle:true} marks draining and triggers exit.
 	unloadBody := []byte(`{"all":true,"exit_when_idle":true}`)
 	rec = httptest.NewRecorder()
 	handler.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/v1/unload", bytes.NewReader(unloadBody)))
-	if rec.Code != http.StatusOK || !ws.draining.Load() {
-		t.Fatalf("POST /v1/unload unexpected: code=%d draining=%v", rec.Code, ws.draining.Load())
+	if rec.Code != http.StatusOK || !ws.lifecycle.IsDraining() {
+		t.Fatalf("POST /v1/unload unexpected: code=%d draining=%v", rec.Code, ws.lifecycle.IsDraining())
 	}
 	select {
 	case <-exitCh:
@@ -163,15 +162,15 @@ func TestChibiWorkerEventDrivenIdleTimer(t *testing.T) {
 		default:
 		}
 	})
-	ws.startIdleTimer()
-	defer ws.stopIdleTimer()
+	ws.lifecycle.StartIdleTimer()
+	defer ws.lifecycle.StopIdleTimer()
 
 	select {
 	case <-exitCh:
 	case <-time.After(time.Second):
 		t.Fatal("expected event-driven idle timer to trigger exit")
 	}
-	if !ws.draining.Load() {
+	if !ws.lifecycle.IsDraining() {
 		t.Fatal("expected draining=true after idle timer exit")
 	}
 }
@@ -182,8 +181,8 @@ func TestChibiWorkerUnloadExitsOnlyOnExitWhenIdle(t *testing.T) {
 	ws := newWorkerServer(eng, time.Minute, nil, func() {
 		exitCalls.Add(1)
 	})
-	ws.startIdleTimer()
-	defer ws.stopIdleTimer()
+	ws.lifecycle.StartIdleTimer()
+	defer ws.lifecycle.StopIdleTimer()
 	handler := ws.handler()
 
 	// all:true with exit_when_idle:false must NOT drain or exit chibi-worker.
@@ -192,8 +191,8 @@ func TestChibiWorkerUnloadExitsOnlyOnExitWhenIdle(t *testing.T) {
 	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"exiting":false`) {
 		t.Fatalf("expected exiting=false for all=true,exit_when_idle=false, got code=%d body=%s", rec.Code, rec.Body.String())
 	}
-	if ws.draining.Load() || exitCalls.Load() != 0 {
-		t.Fatalf("expected worker still healthy and non-exiting: draining=%v exits=%d", ws.draining.Load(), exitCalls.Load())
+	if ws.lifecycle.IsDraining() || exitCalls.Load() != 0 {
+		t.Fatalf("expected worker still healthy and non-exiting: draining=%v exits=%d", ws.lifecycle.IsDraining(), exitCalls.Load())
 	}
 	recHealth := httptest.NewRecorder()
 	handler.ServeHTTP(recHealth, httptest.NewRequest(http.MethodGet, "/health", nil))
@@ -207,11 +206,9 @@ func TestChibiWorkerUnloadExitsOnlyOnExitWhenIdle(t *testing.T) {
 	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"exiting":true`) {
 		t.Fatalf("expected exiting=true for exit_when_idle=true, got code=%d body=%s", rec.Code, rec.Body.String())
 	}
-	ws.inFlightMu.Lock()
-	timerAfter := ws.idleTimer
-	ws.inFlightMu.Unlock()
-	if timerAfter != nil || !ws.draining.Load() {
-		t.Fatalf("expected idle timer stopped and draining=true, timer=%v draining=%v", timerAfter, ws.draining.Load())
+	armedAfter, _ := ws.lifecycle.IdleTimerState()
+	if armedAfter || !ws.lifecycle.IsDraining() {
+		t.Fatalf("expected idle timer stopped and draining=true, armed=%v draining=%v", armedAfter, ws.lifecycle.IsDraining())
 	}
 	deadline := time.Now().Add(time.Second)
 	for time.Now().Before(deadline) && exitCalls.Load() == 0 {

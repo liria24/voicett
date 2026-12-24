@@ -19,7 +19,7 @@ func (b *Bot) checkDictComponentPerm(ctx context.Context, e *events.ComponentInt
 		return true, true
 	}
 	guildStr := e.GuildID().String()
-	cfg, err := b.settingsCache.GetGuildSettings(ctx, b.store, guildStr)
+	cfg, err := b.loadGuildSettings(ctx, guildStr)
 	if err != nil {
 		b.logger.Error("failed to load guild settings for "+action, slog.String("guild_id", guildStr), slog.Any("err", err))
 		b.replyComponentEphemeral(e, errMsgGenericLoad)
@@ -79,13 +79,13 @@ func (b *Bot) handleDictRefresh(e *events.ComponentInteractionCreate) {
 }
 
 func (b *Bot) updateDictListPage(ctx context.Context, e *events.ComponentInteractionCreate, guildStr string, page int, canManage bool, notice string) {
-	guildCfg, err := b.settingsCache.GetGuildSettings(ctx, b.store, guildStr)
+	guildCfg, err := b.loadGuildSettings(ctx, guildStr)
 	if err != nil {
 		b.logger.Error("failed to load guild settings for dict page", slog.String("guild_id", guildStr), slog.Any("err", err))
 		b.replyComponentEphemeral(e, errMsgGenericLoad)
 		return
 	}
-	entries, err := b.store.ListDictEntries(ctx, guildStr)
+	entries, err := b.listDictEntries(ctx, guildStr)
 	if err != nil {
 		b.logger.Error("failed to list dict entries", slog.String("guild_id", guildStr), slog.Any("err", err))
 		b.replyComponentEphemeral(e, errMsgGenericList)
@@ -101,7 +101,7 @@ func (b *Bot) handleDictAddModalSubmit(e *events.ModalSubmitInteractionCreate) {
 	userStr := e.User().ID.String()
 	canManage := hasManageGuild(e.Member())
 
-	guildCfg, err := b.settingsCache.GetGuildSettings(ctx, b.store, guildStr)
+	guildCfg, err := b.loadGuildSettings(ctx, guildStr)
 	if err != nil {
 		b.logger.Error("failed to load guild settings on dict add modal", slog.String("guild_id", guildStr), slog.Any("err", err))
 		b.replyModalEphemeral(e, errMsgGenericLoad)
@@ -140,7 +140,7 @@ func (b *Bot) handleDictAddModalSubmit(e *events.ModalSubmitInteractionCreate) {
 		kind = "正規表現"
 	}
 	notice := fmt.Sprintf("✅ 辞書に登録しました（`#%d` / %s）: `%s` → `%s`", saved.EntryID, kind, saved.Pattern, saved.Replacement)
-	entries, err := b.store.ListDictEntries(ctx, guildStr)
+	entries, err := b.listDictEntries(ctx, guildStr)
 	if err != nil {
 		b.replyModalEphemeral(e, notice)
 		return
@@ -154,7 +154,7 @@ func (b *Bot) handleDictRemoveModalSubmit(e *events.ModalSubmitInteractionCreate
 	guildStr := e.GuildID().String()
 	canManage := hasManageGuild(e.Member())
 
-	guildCfg, err := b.settingsCache.GetGuildSettings(ctx, b.store, guildStr)
+	guildCfg, err := b.loadGuildSettings(ctx, guildStr)
 	if err != nil {
 		b.logger.Error("failed to load guild settings on dict remove modal", slog.String("guild_id", guildStr), slog.Any("err", err))
 		b.replyModalEphemeral(e, errMsgGenericLoad)
@@ -167,7 +167,7 @@ func (b *Bot) handleDictRemoveModalSubmit(e *events.ModalSubmitInteractionCreate
 	}
 	page, _ := strconv.Atoi(strings.TrimPrefix(e.Data.CustomID, ttsui.CustomIDModalDictRemovePrefix))
 	rawTarget := strings.TrimSpace(e.Data.Text("target"))
-	entries, err := b.store.ListDictEntries(ctx, guildStr)
+	entries, err := b.listDictEntries(ctx, guildStr)
 	if err != nil {
 		b.logger.Error("failed to list dict entries on remove modal", slog.String("guild_id", guildStr), slog.Any("err", err))
 		b.replyModalEphemeral(e, errMsgGenericList)
@@ -196,7 +196,7 @@ func (b *Bot) handleDictRemoveModalSubmit(e *events.ModalSubmitInteractionCreate
 		return
 	}
 	notice := fmt.Sprintf("🗑️ 辞書エントリ `#%d`（`%s` → `%s`）を削除しました。", target.EntryID, target.Pattern, target.Replacement)
-	updatedEntries, err := b.store.ListDictEntries(ctx, guildStr)
+	updatedEntries, err := b.listDictEntries(ctx, guildStr)
 	if err != nil {
 		b.replyModalEphemeral(e, notice)
 		return

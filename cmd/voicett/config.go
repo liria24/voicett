@@ -83,12 +83,9 @@ func LoadConfig() (AppConfig, error) {
 		return AppConfig{}, fmt.Errorf("OWNER_USER_IDS: %w", err)
 	}
 
-	ojtConcurrency := 2
-	if raw := strings.TrimSpace(os.Getenv("OPEN_JTALK_MAX_CONCURRENCY")); raw != "" {
-		ojtConcurrency, err = strconv.Atoi(raw)
-		if err != nil || ojtConcurrency < 1 || ojtConcurrency > 4 {
-			return AppConfig{}, fmt.Errorf("invalid OPEN_JTALK_MAX_CONCURRENCY %q (expected 1..4)", raw)
-		}
+	ojtConcurrency, err := parseIntRangeEnv("OPEN_JTALK_MAX_CONCURRENCY", 2, 1, 4)
+	if err != nil {
+		return AppConfig{}, err
 	}
 
 	vvURL := strings.TrimSpace(os.Getenv("VOICEVOX_URL"))
@@ -120,28 +117,19 @@ func LoadConfig() (AppConfig, error) {
 		}
 	}
 
-	vvMaxRSSMB := speech.DefaultVoicevoxMaxRSSMB
-	if raw := strings.TrimSpace(os.Getenv("VOICEVOX_MAX_RSS_MB")); raw != "" {
-		vvMaxRSSMB, err = strconv.Atoi(raw)
-		if err != nil || vvMaxRSSMB <= 0 {
-			return AppConfig{}, fmt.Errorf("invalid VOICEVOX_MAX_RSS_MB %q (expected positive integer)", raw)
-		}
+	vvMaxRSSMB, err := parsePositiveIntEnv("VOICEVOX_MAX_RSS_MB", speech.DefaultVoicevoxMaxRSSMB)
+	if err != nil {
+		return AppConfig{}, err
 	}
 
-	vvThreads := speech.DefaultVoicevoxThreads
-	if raw := strings.TrimSpace(os.Getenv("VOICEVOX_THREADS")); raw != "" {
-		vvThreads, err = strconv.Atoi(raw)
-		if err != nil || vvThreads < 1 || vvThreads > 4 {
-			return AppConfig{}, fmt.Errorf("invalid VOICEVOX_THREADS %q (expected 1..4)", raw)
-		}
+	vvThreads, err := parseIntRangeEnv("VOICEVOX_THREADS", speech.DefaultVoicevoxThreads, 1, 4)
+	if err != nil {
+		return AppConfig{}, err
 	}
 
-	vvMaxConc := speech.DefaultVoicevoxMaxConcurrency
-	if raw := strings.TrimSpace(os.Getenv("VOICEVOX_MAX_CONCURRENCY")); raw != "" {
-		vvMaxConc, err = strconv.Atoi(raw)
-		if err != nil || vvMaxConc < 1 || vvMaxConc > 4 {
-			return AppConfig{}, fmt.Errorf("invalid VOICEVOX_MAX_CONCURRENCY %q (expected 1..4)", raw)
-		}
+	vvMaxConc, err := parseIntRangeEnv("VOICEVOX_MAX_CONCURRENCY", speech.DefaultVoicevoxMaxConcurrency, 1, 4)
+	if err != nil {
+		return AppConfig{}, err
 	}
 
 	vvIdleTTL, err := parseDurationEnv("VOICEVOX_IDLE_TTL", speech.DefaultVoicevoxIdleTTL)
@@ -170,12 +158,9 @@ func LoadConfig() (AppConfig, error) {
 	if err != nil {
 		return AppConfig{}, err
 	}
-	chibiConcurrency := speech.DefaultChibiMaxConc
-	if raw := strings.TrimSpace(os.Getenv("CHIBI_MAX_CONCURRENCY")); raw != "" {
-		chibiConcurrency, err = strconv.Atoi(raw)
-		if err != nil || chibiConcurrency < 1 || chibiConcurrency > 4 {
-			return AppConfig{}, fmt.Errorf("invalid CHIBI_MAX_CONCURRENCY %q (expected 1..4)", raw)
-		}
+	chibiConcurrency, err := parseIntRangeEnv("CHIBI_MAX_CONCURRENCY", speech.DefaultChibiMaxConc, 1, 4)
+	if err != nil {
+		return AppConfig{}, err
 	}
 
 	oidcIssuer := strings.TrimSpace(os.Getenv("OIDC_ISSUER"))
@@ -201,11 +186,9 @@ func LoadConfig() (AppConfig, error) {
 	}
 
 	shutdownTimeout := 25 * time.Second
-	if raw := strings.TrimSpace(os.Getenv("RAILWAY_DEPLOYMENT_DRAINING_SECONDS")); raw != "" {
-		secs, convErr := strconv.Atoi(raw)
-		if convErr != nil || secs <= 0 {
-			return AppConfig{}, fmt.Errorf("invalid RAILWAY_DEPLOYMENT_DRAINING_SECONDS %q (expected positive integer)", raw)
-		}
+	if secs, err := parsePositiveIntEnv("RAILWAY_DEPLOYMENT_DRAINING_SECONDS", 0); err != nil {
+		return AppConfig{}, err
+	} else if secs > 0 {
 		total := time.Duration(secs) * time.Second
 		if total > 5*time.Second {
 			shutdownTimeout = total - 5*time.Second
@@ -353,6 +336,30 @@ func parseBoolEnvDefault(raw string, def bool) bool {
 	default:
 		return def
 	}
+}
+
+func parseIntRangeEnv(key string, def, minV, maxV int) (int, error) {
+	raw := strings.TrimSpace(os.Getenv(key))
+	if raw == "" {
+		return def, nil
+	}
+	v, err := strconv.Atoi(raw)
+	if err != nil || v < minV || v > maxV {
+		return 0, fmt.Errorf("invalid %s %q (expected %d..%d)", key, raw, minV, maxV)
+	}
+	return v, nil
+}
+
+func parsePositiveIntEnv(key string, def int) (int, error) {
+	raw := strings.TrimSpace(os.Getenv(key))
+	if raw == "" {
+		return def, nil
+	}
+	v, err := strconv.Atoi(raw)
+	if err != nil || v <= 0 {
+		return 0, fmt.Errorf("invalid %s %q (expected positive integer)", key, raw)
+	}
+	return v, nil
 }
 
 func parseDurationEnv(key string, def time.Duration) (time.Duration, error) {
