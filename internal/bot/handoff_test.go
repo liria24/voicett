@@ -582,3 +582,270 @@ func TestBotInvalidSessionFallbackRESTDifferentialRecovery(t *testing.T) {
 	}
 	_ = b.Shutdown(ctx)
 }
+
+type failingOnceVoiceConn struct {
+	voice.Conn
+	openCalls atomic.Int32
+	failFirst bool
+}
+
+func (c *failingOnceVoiceConn) Open(_ context.Context, _ snowflake.ID, _, _ bool) error {
+	if c.openCalls.Add(1) == 1 && c.failFirst {
+		return context.DeadlineExceeded
+	}
+	return nil
+}
+func (c *failingOnceVoiceConn) Close(_ context.Context)                        {}
+func (c *failingOnceVoiceConn) SetOpusFrameProvider(_ voice.OpusFrameProvider) {}
+func (c *failingOnceVoiceConn) Gateway() voice.Gateway                         { return nil }
+func (c *failingOnceVoiceConn) UDP() voice.UDPConn                             { return nil }
+
+type scriptedVoiceMgr struct {
+	mu      sync.Mutex
+	factory func(snowflake.ID) voice.Conn
+	conns   map[snowflake.ID]voice.Conn
+}
+
+func (m *scriptedVoiceMgr) CreateConn(gid snowflake.ID) voice.Conn {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.conns == nil {
+		m.conns = make(map[snowflake.ID]voice.Conn)
+	}
+	if c, ok := m.conns[gid]; ok {
+		return c
+	}
+	c := m.factory(gid)
+	m.conns[gid] = c
+	return c
+}
+func (m *scriptedVoiceMgr) GetConn(gid snowflake.ID) voice.Conn {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.conns[gid]
+}
+func (m *scriptedVoiceMgr) RemoveConn(gid snowflake.ID) {
+	m.mu.Lock()
+	delete(m.conns, gid)
+	m.mu.Unlock()
+}
+func (m *scriptedVoiceMgr) Close(_ context.Context) {}
+
+func waitForBootMode(t *testing.T, b *Bot, want string) {
+	t.Helper()
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if b.BootMode() == want {
+			return
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	t.Fatalf("timed out waiting for BootMode=%q, got %q", want, b.BootMode())
+}
+
+func TestBotBootModeTransitions(t *testing.T) {
+	ctx := context.Background()
+	st, err := store.Open(ctx, t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close(ctx)
+
+	newTestClient := func() *bot.Client {
+		return &bot.Client{
+			ApplicationID: 999,
+			Caches: cache.New(
+				cache.WithCaches(cache.FlagChannels, cache.FlagVoiceStates),
+				cache.WithMemberCache(newBotFlagMemberCache()),
+			),
+			VoiceManager: voice.NewManager(func(context.Context, snowflake.ID, *snowflake.ID, bool, bool) error { return nil }, 999),
+		}
+	}
+
+	// 1. Idle handoff (0 sessions): cold -> handoff_pending -> handoff_resumed, unaffected by later reconnects.
+	b1 := NewBot(Config{Voicevox: VoicevoxConfig{Mode: speech.VoicevoxModeRemote, URL: "http://127.0.0.1:1"}}, st, nil, nil)
+	if b1.BootMode() != BootModeCold || b1.Draining() {
+		t.Fatalf("expected initial cold/non-draining, got mode=%q draining=%v", b1.BootMode(), b1.Draining())
+	}
+	b1.prepareHandoffRestore(newTestClient(), &HandoffState{
+		Version:   handoffStateVersion,
+		SavedAt:   time.Now().UTC(),
+		BotUserID: 999,
+	})
+	if b1.BootMode() != BootModeHandoffPending {
+		t.Fatalf("expected handoff_pending after prepareHandoffRestore, got %q", b1.BootMode())
+	}
+	b1.onResumed(&events.Resumed{})
+	if b1.BootMode() != BootModeHandoffResumed {
+		t.Fatalf("expected handoff_resumed after idle onResumed, got %q", b1.BootMode())
+	}
+	// Later routine reconnect / ready must NOT overwrite resolved boot_mode.
+	b1.handleHandoffReadyFallback()
+	b1.onResumed(&events.Resumed{})
+	if b1.BootMode() != BootModeHandoffResumed {
+		t.Fatalf("expected resolved handoff_resumed preserved across later events, got %q", b1.BootMode())
+	}
+	_ = b1.Shutdown(ctx)
+
+	// 2. Active VC seamless handoff (Attempt 2 same-channel Op4 succeeds) -> handoff_resumed.
+	b2 := NewBot(Config{Voicevox: VoicevoxConfig{Mode: speech.VoicevoxModeRemote, URL: "http://127.0.0.1:1"}}, st, nil, nil)
+	b2.prepareHandoffRestore(newTestClient(), &HandoffState{
+		Version:   handoffStateVersion,
+		SavedAt:   time.Now().UTC(),
+		BotUserID: 999,
+		Sessions: []HandoffVoiceSession{{
+			GuildID:        100,
+			VoiceChannelID: 200,
+			TextChannelID:  300,
+			VCMemberIDs:    []snowflake.ID{42},
+		}},
+	})
+	b2.pipeline.SetVoiceManager(&scriptedVoiceMgr{
+		factory: func(snowflake.ID) voice.Conn { return &failingOnceVoiceConn{failFirst: false} },
+	}, 999)
+	b2.onResumed(&events.Resumed{})
+	waitForBootMode(t, b2, BootModeHandoffResumed)
+	_ = b2.Shutdown(ctx)
+
+	// 3. Active VC leave+rejoin fallback (Attempt 2 fails -> Attempt 3 succeeds) -> handoff_fallback.
+	b3 := NewBot(Config{Voicevox: VoicevoxConfig{Mode: speech.VoicevoxModeRemote, URL: "http://127.0.0.1:1"}}, st, nil, nil)
+	b3.prepareHandoffRestore(newTestClient(), &HandoffState{
+		Version:   handoffStateVersion,
+		SavedAt:   time.Now().UTC(),
+		BotUserID: 999,
+		Sessions: []HandoffVoiceSession{{
+			GuildID:        101,
+			VoiceChannelID: 201,
+			TextChannelID:  301,
+			VCMemberIDs:    []snowflake.ID{42},
+		}},
+	})
+	var connIdx atomic.Int32
+	b3.pipeline.SetVoiceManager(&scriptedVoiceMgr{
+		factory: func(snowflake.ID) voice.Conn {
+			return &failingOnceVoiceConn{failFirst: connIdx.Add(1) == 1}
+		},
+	}, 999)
+	b3.onResumed(&events.Resumed{})
+	waitForBootMode(t, b3, BootModeHandoffFallback)
+	_ = b3.Shutdown(ctx)
+
+	// 4. INVALID_SESSION fallback (onReady while handoffPending) -> handoff_fallback.
+	// A subsequent routine onResumed must NOT clear remaining handoffFallback / handoffSessions.
+	b4 := NewBot(Config{Voicevox: VoicevoxConfig{Mode: speech.VoicevoxModeRemote, URL: "http://127.0.0.1:1"}}, st, nil, nil)
+	b4.prepareHandoffRestore(newTestClient(), &HandoffState{
+		Version:   handoffStateVersion,
+		SavedAt:   time.Now().UTC(),
+		BotUserID: 999,
+		Sessions: []HandoffVoiceSession{{
+			GuildID:        104,
+			VoiceChannelID: 204,
+			TextChannelID:  304,
+			VCMemberIDs:    []snowflake.ID{42},
+		}},
+	})
+	b4.handleHandoffReadyFallback()
+	if b4.BootMode() != BootModeHandoffFallback {
+		t.Fatalf("expected handoff_fallback on INVALID_SESSION, got %q", b4.BootMode())
+	}
+	b4.onResumed(&events.Resumed{})
+	if hs, ok := b4.popHandoffFallbackSession(104); !ok || hs.VoiceChannelID != 204 {
+		t.Fatalf("expected routine onResumed to preserve pending fallback session 104, got ok=%v hs=%+v", ok, hs)
+	}
+	_ = b4.Shutdown(ctx)
+
+	// 5. Multi-guild mixed handoff (guild 105 seamless, guild 106 Attempt-3 fallback) -> handoff_fallback.
+	b5 := NewBot(Config{Voicevox: VoicevoxConfig{Mode: speech.VoicevoxModeRemote, URL: "http://127.0.0.1:1"}}, st, nil, nil)
+	b5.prepareHandoffRestore(newTestClient(), &HandoffState{
+		Version:   handoffStateVersion,
+		SavedAt:   time.Now().UTC(),
+		BotUserID: 999,
+		Sessions: []HandoffVoiceSession{
+			{GuildID: 105, VoiceChannelID: 205, TextChannelID: 305, VCMemberIDs: []snowflake.ID{42}},
+			{GuildID: 106, VoiceChannelID: 206, TextChannelID: 306, VCMemberIDs: []snowflake.ID{42}},
+		},
+	})
+	var guild106Calls atomic.Int32
+	b5.pipeline.SetVoiceManager(&scriptedVoiceMgr{
+		factory: func(gid snowflake.ID) voice.Conn {
+			if gid == 106 {
+				return &failingOnceVoiceConn{failFirst: guild106Calls.Add(1) == 1}
+			}
+			return &failingOnceVoiceConn{failFirst: false}
+		},
+	}, 999)
+	b5.onResumed(&events.Resumed{})
+	waitForBootMode(t, b5, BootModeHandoffFallback)
+	_ = b5.Shutdown(ctx)
+}
+
+func TestBotShutdownKeepsHealthyDuringUtteranceDrain(t *testing.T) {
+	ctx := context.Background()
+	st, err := store.Open(ctx, t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close(ctx)
+
+	b := NewBot(Config{Voicevox: VoicevoxConfig{Mode: speech.VoicevoxModeRemote, URL: "http://127.0.0.1:1"}}, st, nil, nil)
+	b.healthy.Store(true)
+
+	// Block WaitDrain by using a synthetic pipeline with a slow in-flight chunk synthesis.
+	synthStarted := make(chan struct{})
+	allowFinish := make(chan struct{})
+	b.pipeline = speech.NewPipeline(blockingSynth{
+		onSynthesize: func(_ context.Context, _ speech.SynthesisRequest) ([]byte, bool, error) {
+			select {
+			case <-synthStarted:
+			default:
+				close(synthStarted)
+			}
+			<-allowFinish
+			return nil, false, context.Canceled
+		},
+	}, nil)
+	b.pipeline.SetVoiceManager(fakeVoiceMgr{}, 999)
+	ready := make(chan error, 1)
+	_ = b.pipeline.Join(ctx, 100, 200, 300, map[snowflake.ID]struct{}{42: {}}, func(err error) { ready <- err })
+	<-ready
+	_, _ = b.pipeline.EnqueueTextWithMessageID(100, 300, 9001, "ドレインテスト", speech.SynthesisRequest{
+		Provider: speech.ProviderOpenJTalk, VoiceID: "mei_normal",
+	}, nil, 90, true)
+	<-synthStarted
+
+	done := make(chan error, 1)
+	go func() {
+		done <- b.Shutdown(ctx)
+	}()
+
+	// Wait until Shutdown enters draining; b.Healthy() must remain true while draining!
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) && !b.Draining() {
+		time.Sleep(5 * time.Millisecond)
+	}
+	if !b.Draining() {
+		t.Fatal("expected Draining() == true once Shutdown begins")
+	}
+	if !b.Healthy() {
+		t.Fatal("expected Healthy() to remain true while draining active utterance before Gateway close")
+	}
+
+	close(allowFinish)
+	if err := <-done; err != nil {
+		t.Fatalf("Shutdown: %v", err)
+	}
+	if !b.Draining() {
+		t.Fatal("expected Draining() == true after Shutdown")
+	}
+	if b.Healthy() {
+		t.Fatal("expected Healthy() == false once Gateway cutover/teardown ran")
+	}
+}
+
+type blockingSynth struct {
+	onSynthesize func(context.Context, speech.SynthesisRequest) ([]byte, bool, error)
+}
+
+func (s blockingSynth) Synthesize(ctx context.Context, req speech.SynthesisRequest) ([]byte, bool, error) {
+	return s.onSynthesize(ctx, req)
+}

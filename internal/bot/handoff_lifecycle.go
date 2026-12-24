@@ -73,9 +73,17 @@ func (b *Bot) prepareHandoffRestore(client *bot.Client, h *HandoffState) {
 
 	specs := make([]speech.HandoffSessionState, 0, len(h.Sessions))
 	b.handoffMu.Lock()
+	if b.handoffCleanTimer != nil {
+		b.handoffCleanTimer.Stop()
+		b.handoffCleanTimer = nil
+	}
+	b.handoffGen++
+	b.handoffReattachLeft = 0
+	b.handoffReattachDegraded = false
 	b.handoffPending = true
 	b.handoffFallback = false
 	b.handoffSavedAt = h.SavedAt
+	b.setBootMode(bootModeHandoffPending)
 	clear(b.handoffSessions)
 	for _, hs := range h.Sessions {
 		if hs.GuildID == 0 || hs.VoiceChannelID == 0 || hs.TextChannelID == 0 {
@@ -205,7 +213,9 @@ func (b *Bot) syncAppAndCommands(ctx context.Context, client *bot.Client, strict
 	b.authz.SyncApplication(app)
 	b.appID.Store(uint64(app.ID))
 	b.appSynced.Store(true)
-	b.clientReady.Store(true)
+	if !b.shuttingDown.Load() {
+		b.clientReady.Store(true)
+	}
 	b.pipeline.SetVoiceManager(client.VoiceManager, app.ID)
 
 	emojiCtx, emojiCancel := context.WithTimeout(ctx, 10*time.Second)
@@ -231,20 +241,38 @@ func (b *Bot) syncAppAndCommands(ctx context.Context, client *bot.Client, strict
 
 func (b *Bot) onResumed(_ *events.Resumed) {
 	b.handoffMu.Lock()
-	wasPending := b.handoffPending
+	if !b.handoffPending {
+		b.handoffMu.Unlock()
+		b.logger.Info("tts gateway resumed")
+		return
+	}
 	b.handoffPending = false
 	b.handoffFallback = false
+	if b.handoffCleanTimer != nil {
+		b.handoffCleanTimer.Stop()
+		b.handoffCleanTimer = nil
+	}
 	guildIDs := make([]snowflake.ID, 0, len(b.handoffSessions))
 	for gid := range b.handoffSessions {
 		guildIDs = append(guildIDs, gid)
 	}
 	clear(b.handoffSessions)
-	b.handoffMu.Unlock()
 
-	if !wasPending {
-		b.logger.Info("tts gateway resumed")
+	if b.shuttingDown.Load() {
+		b.handoffMu.Unlock()
 		return
 	}
+	b.handoffGen++
+	gen := b.handoffGen
+	if len(guildIDs) == 0 {
+		b.handoffReattachLeft = 0
+		b.handoffReattachDegraded = false
+		b.setBootMode(bootModeHandoffResumed)
+	} else {
+		b.handoffReattachLeft = len(guildIDs)
+		b.handoffReattachDegraded = false
+	}
+	b.handoffMu.Unlock()
 
 	b.logger.Info("tts gateway resumed from deploy handoff", slog.Int("restored_sessions", len(guildIDs)))
 	for _, gid := range guildIDs {
@@ -252,13 +280,34 @@ func (b *Bot) onResumed(_ *events.Resumed) {
 		go func() {
 			rCtx, cancel := context.WithTimeout(context.Background(), 25*time.Second)
 			defer cancel()
-			if err := b.pipeline.ReattachHandoffVoice(rCtx, guildID); err != nil {
+			seamless, err := b.pipeline.ReattachHandoffVoice(rCtx, guildID)
+			if err != nil {
 				b.logger.Warn("handoff voice reattach failed",
 					slog.String("guild_id", guildID.String()),
 					slog.Any("err", err),
 				)
 			}
+			b.finishHandoffReattach(gen, seamless && err == nil)
 		}()
+	}
+}
+
+func (b *Bot) finishHandoffReattach(gen uint64, seamless bool) {
+	b.handoffMu.Lock()
+	defer b.handoffMu.Unlock()
+	if b.handoffGen != gen || b.handoffReattachLeft <= 0 {
+		return
+	}
+	if !seamless {
+		b.handoffReattachDegraded = true
+	}
+	b.handoffReattachLeft--
+	if b.handoffReattachLeft == 0 {
+		if b.handoffReattachDegraded {
+			b.setBootMode(bootModeHandoffFallback)
+		} else {
+			b.setBootMode(bootModeHandoffResumed)
+		}
 	}
 }
 
@@ -268,8 +317,12 @@ func (b *Bot) handleHandoffReadyFallback() {
 		b.handoffMu.Unlock()
 		return
 	}
+	b.handoffGen++
+	b.handoffReattachLeft = 0
+	b.handoffReattachDegraded = false
 	b.handoffPending = false
 	b.handoffFallback = true
+	b.setBootMode(bootModeHandoffFallback)
 	pendingCount := len(b.handoffSessions)
 	if b.handoffCleanTimer != nil {
 		b.handoffCleanTimer.Stop()

@@ -16,6 +16,7 @@ import (
 
 	"github.com/liria24/voicett/internal/oidc"
 	"github.com/liria24/voicett/internal/security"
+	"github.com/liria24/voicett/internal/supervisor"
 )
 
 type stubVerifier struct {
@@ -89,6 +90,100 @@ func TestHealthEndpoint(t *testing.T) {
 	}
 	if resp3.BootID == "" || resp3.BootID == resp.BootID {
 		t.Fatalf("expected distinct boot_id on restarted server: got %q vs %q", resp3.BootID, resp.BootID)
+	}
+}
+
+func TestHealthEndpointMetaDrainingAndShutdownPriority(t *testing.T) {
+	var draining atomic.Bool
+	var bootMode atomic.Value
+	bootMode.Store("handoff_pending")
+
+	srvDefault := NewServer(Config{}, nil, nil)
+	if got := srvDefault.ShutdownPriority(); got != supervisor.ShutdownPriorityIngress {
+		t.Fatalf("expected default ShutdownPriority=%d, got %d", supervisor.ShutdownPriorityIngress, got)
+	}
+
+	srv := NewServer(Config{
+		ShutdownPriority: supervisor.ShutdownPriorityDispatcher,
+		OIDCVerifier:     stubVerifier{validToken: "oidc-jwt"},
+		HealthMetaProvider: func() HealthMeta {
+			return HealthMeta{
+				BootMode: bootMode.Load().(string),
+				Draining: draining.Load(),
+			}
+		},
+	}, func() map[string]bool {
+		return map[string]bool{"voicett": true, "http": true}
+	}, nil)
+	srv.SetAdminFeedbackUpdateProvider(func(_ context.Context, id int64, status string) (any, error) {
+		return map[string]any{"id": id, "status": status}, nil
+	})
+
+	if got := srv.ShutdownPriority(); got != supervisor.ShutdownPriorityDispatcher {
+		t.Fatalf("expected custom ShutdownPriority=%d, got %d", supervisor.ShutdownPriorityDispatcher, got)
+	}
+
+	checkHealth := func(wantMode string, wantDraining bool) {
+		t.Helper()
+		rec := httptest.NewRecorder()
+		srv.Handler().ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/health", nil))
+		if rec.Code != http.StatusOK {
+			t.Fatalf("expected 200, got %d", rec.Code)
+		}
+		var resp struct {
+			Status   string          `json:"status"`
+			BootID   string          `json:"boot_id"`
+			BootMode string          `json:"boot_mode"`
+			Draining bool            `json:"draining"`
+			Modules  map[string]bool `json:"modules"`
+		}
+		if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+			t.Fatalf("unmarshal health: %v (%s)", err, rec.Body.String())
+		}
+		if resp.Status != "ok" || resp.BootMode != wantMode || resp.Draining != wantDraining || !resp.Modules["voicett"] {
+			t.Fatalf("unexpected health response: got %+v want mode=%q draining=%v", resp, wantMode, wantDraining)
+		}
+	}
+
+	checkHealth("handoff_pending", false)
+
+	bootMode.Store("handoff_resumed")
+	checkHealth("handoff_resumed", false)
+
+	// Entering drain keeps GET /health returning 200 with draining=true, while PATCH rejects with 503.
+	draining.Store(true)
+	checkHealth("handoff_resumed", true)
+
+	reqPatch := httptest.NewRequest(http.MethodPatch, "/v1/admin/feedback/42", strings.NewReader(`{"status":"resolved"}`))
+	reqPatch.Header.Set("Authorization", "Bearer oidc-jwt")
+	recPatch := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(recPatch, reqPatch)
+	if recPatch.Code != http.StatusServiceUnavailable {
+		t.Fatalf("expected 503 for PATCH while draining, got %d: %s", recPatch.Code, recPatch.Body.String())
+	}
+
+	// Verify strict RFC 8259 JSON escaping for control characters and quotes in /health strings.
+	srvEsc := NewServer(Config{
+		BootID: "boot\x07\"\\\nend",
+		HealthMetaProvider: func() HealthMeta {
+			return HealthMeta{BootMode: "cold\x0b", Draining: false}
+		},
+	}, func() map[string]bool {
+		return map[string]bool{"mod\t1": true}
+	}, nil)
+	recEsc := httptest.NewRecorder()
+	srvEsc.Handler().ServeHTTP(recEsc, httptest.NewRequest(http.MethodGet, "/health", nil))
+	var escaped struct {
+		BootID   string          `json:"boot_id"`
+		BootMode string          `json:"boot_mode"`
+		Modules  map[string]bool `json:"modules"`
+		Status   string          `json:"status"`
+	}
+	if err := json.Unmarshal(recEsc.Body.Bytes(), &escaped); err != nil {
+		t.Fatalf("RFC 8259 JSON unmarshal failed: %v (%s)", err, recEsc.Body.String())
+	}
+	if escaped.BootID != "boot\x07\"\\\nend" || escaped.BootMode != "cold\x0b" || !escaped.Modules["mod\t1"] {
+		t.Fatalf("unexpected escaped health round-trip: %+v", escaped)
 	}
 }
 

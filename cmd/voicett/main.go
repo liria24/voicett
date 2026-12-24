@@ -94,7 +94,15 @@ func runServer() error {
 	var sup *supervisor.Supervisor
 	httpMod := server.NewServer(
 		server.Config{
-			Addr:                 cfg.HTTPAddr,
+			Addr: cfg.HTTPAddr,
+			// Keep /health reachable while voiceBot drains any active utterance during deploy handoff.
+			ShutdownPriority: supervisor.ShutdownPriorityDispatcher,
+			HealthMetaProvider: func() server.HealthMeta {
+				return server.HealthMeta{
+					BootMode: voiceBot.BootMode(),
+					Draining: voiceBot.Draining(),
+				}
+			},
 			TelemetryBearerToken: cfg.TelemetryBearerToken,
 			OIDCVerifier:         oidcVerifier,
 			AllowStaticBearer:    cfg.OIDCAllowStaticBearer,

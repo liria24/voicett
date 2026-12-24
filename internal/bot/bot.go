@@ -34,6 +34,22 @@ const (
 	defaultStatusMessage = "Let me in with /join"
 	prewarmCallTimeout   = 60 * time.Second
 	autoReconnectMaxAgeS = 120
+
+	// BootModeCold indicates a standard cold startup without a deploy handoff.
+	BootModeCold = "cold"
+	// BootModeHandoffPending indicates Gateway RESUME / Voice reattach is in progress from handoff.json.
+	BootModeHandoffPending = "handoff_pending"
+	// BootModeHandoffResumed indicates Gateway RESUME and all active VC reattaches completed seamlessly.
+	BootModeHandoffResumed = "handoff_resumed"
+	// BootModeHandoffFallback indicates deploy handoff fell back to INVALID_SESSION IDENTIFY or VC leave+rejoin.
+	BootModeHandoffFallback = "handoff_fallback"
+)
+
+const (
+	bootModeCold int32 = iota
+	bootModeHandoffPending
+	bootModeHandoffResumed
+	bootModeHandoffFallback
 )
 
 // VoicevoxConfig configures embedded or remote voicevox-go integration.
@@ -144,12 +160,16 @@ type Bot struct {
 	lastSeen          *lastSeenTracker
 	dispatcher        *trackedEventDispatcher
 
-	handoffMu         sync.Mutex
-	handoffPending    bool
-	handoffFallback   bool
-	handoffSavedAt    time.Time
-	handoffSessions   map[snowflake.ID]HandoffVoiceSession
-	handoffCleanTimer *time.Timer
+	handoffMu               sync.Mutex
+	handoffPending          bool
+	handoffFallback         bool
+	handoffSavedAt          time.Time
+	handoffSessions         map[snowflake.ID]HandoffVoiceSession
+	handoffCleanTimer       *time.Timer
+	handoffGen              uint64
+	handoffReattachLeft     int
+	handoffReattachDegraded bool
+	bootMode                atomic.Int32
 }
 
 // NewBot creates a new TTS Bot module wired with Open JTalk, embedded/remote voicevox-go,
@@ -502,10 +522,34 @@ func (b *Bot) ShutdownPriority() int { return supervisor.ShutdownPriorityWorkers
 // Healthy reports whether the tts module is active.
 func (b *Bot) Healthy() bool { return b.healthy.Load() }
 
+// Draining reports whether the bot has started graceful shutdown/handoff draining.
+func (b *Bot) Draining() bool { return b.shuttingDown.Load() }
+
+// BootMode returns how the current process started ("cold", "handoff_pending",
+// "handoff_resumed", or "handoff_fallback") without acquiring locks.
+func (b *Bot) BootMode() string {
+	switch b.bootMode.Load() {
+	case bootModeHandoffPending:
+		return BootModeHandoffPending
+	case bootModeHandoffResumed:
+		return BootModeHandoffResumed
+	case bootModeHandoffFallback:
+		return BootModeHandoffFallback
+	default:
+		return BootModeCold
+	}
+}
+
+func (b *Bot) setBootMode(mode int32) {
+	b.bootMode.Store(mode)
+}
+
 // Start connects the tts Discord client with DAVE E2EE support (`golibdave.NewSession` when built with CGO).
 // When a fresh handoff.json exists on the Volume, Lane A (Gateway RESUME + Voice re-attach) and
 // Lane B (pre-synthesis of pending utterances + catalog/app/command sync) start in parallel.
 func (b *Bot) Start(ctx context.Context) error {
+	b.setBootMode(bootModeCold)
+	b.shuttingDown.Store(false)
 	speech.LogMountTypes(b.logger, "/", "/var/cache", os.TempDir(), b.cfg.DataDir)
 	speech.LogCgroupMemoryDiagnostic(b.logger, "startup")
 
@@ -533,6 +577,9 @@ func (b *Bot) Start(ctx context.Context) error {
 			syncCancel()
 		}
 		b.logger.Warn("DISCORD_TOKEN not set; tts Discord client disabled")
+		if b.shuttingDown.Load() {
+			return nil
+		}
 		b.healthy.Store(true)
 		defer b.healthy.Store(false)
 		<-ctx.Done()
@@ -697,6 +744,9 @@ func (b *Bot) Start(ctx context.Context) error {
 	if err := client.OpenGateway(ctx); err != nil {
 		return fmt.Errorf("tts OpenGateway: %w", err)
 	}
+	if b.shuttingDown.Load() {
+		return nil
+	}
 
 	b.healthy.Store(true)
 	defer b.healthy.Store(false)
@@ -715,10 +765,12 @@ func (b *Bot) Start(ctx context.Context) error {
 //  6. Stop telemetry, router, and local TTS workers in strict serial order.
 func (b *Bot) Shutdown(ctx context.Context) error {
 	b.shuttingDown.Store(true)
-	b.healthy.Store(false)
 	b.cancelIdleMaintenance()
 
 	b.handoffMu.Lock()
+	b.handoffGen++
+	b.handoffReattachLeft = 0
+	b.handoffReattachDegraded = false
 	if b.handoffCleanTimer != nil {
 		b.handoffCleanTimer.Stop()
 		b.handoffCleanTimer = nil
@@ -741,6 +793,8 @@ func (b *Bot) Shutdown(ctx context.Context) error {
 
 	// 1-2. Drain any currently-playing single message to completion while keeping Gateway open
 	// and continuing to accept newly arriving chat messages into guild queues.
+	// Keep b.healthy true throughout active utterance drain so /health accurately reports
+	// live Discord voice availability (with draining=true) until Gateway actually closes.
 	b.pipeline.BeginDrain()
 	drainCtx := ctx
 	var drainCancel context.CancelFunc
@@ -760,6 +814,7 @@ func (b *Bot) Shutdown(ctx context.Context) error {
 
 	// 3. Close Gateway with non-1000/1001 code (4000) to stop receiving events while preserving
 	// the Discord session and VC membership, then freeze & wait for tracked in-flight event handlers.
+	b.healthy.Store(false)
 	b.mu.Lock()
 	client := b.client
 	b.client = nil

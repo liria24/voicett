@@ -458,8 +458,9 @@ func TestPipelineRestoreHandoffPreSynthesizesAndWaitsForVoiceDAVEBarrier(t *test
 	}
 
 	// Now Lane A completes Direct Voice Re-attach, but DAVE is still NOT ready.
-	if err := p.ReattachHandoffVoice(context.Background(), guildID); err != nil {
-		t.Fatalf("ReattachHandoffVoice: %v", err)
+	seamless, err := p.ReattachHandoffVoice(context.Background(), guildID)
+	if err != nil || !seamless {
+		t.Fatalf("ReattachHandoffVoice: seamless=%v err=%v", seamless, err)
 	}
 	if conn.openCalls.Load() != 0 {
 		t.Fatalf("direct voice reattach must not call conn.Open (Opcode 4), got %d", conn.openCalls.Load())
@@ -532,8 +533,9 @@ func TestPipelineReattachHandoffVoiceFallbacks(t *testing.T) {
 			VCMemberIDs:    []snowflake.ID{42},
 		}})
 
-		if err := p.ReattachHandoffVoice(context.Background(), 140); err != nil {
-			t.Fatalf("ReattachHandoffVoice fallback A: %v", err)
+		seamless, err := p.ReattachHandoffVoice(context.Background(), 140)
+		if err != nil || !seamless {
+			t.Fatalf("ReattachHandoffVoice fallback A: seamless=%v err=%v", seamless, err)
 		}
 		if directConn.closeCalls.Load() != 0 {
 			t.Fatalf("failed direct conn must be torn down locally (0 conn.Close), got %d", directConn.closeCalls.Load())
@@ -584,8 +586,9 @@ func TestPipelineReattachHandoffVoiceFallbacks(t *testing.T) {
 			VCMemberIDs:    []snowflake.ID{42},
 		}})
 
-		if err := p.ReattachHandoffVoice(context.Background(), 142); err != nil {
-			t.Fatalf("ReattachHandoffVoice 4006 fast fallback: %v", err)
+		seamless, err := p.ReattachHandoffVoice(context.Background(), 142)
+		if err != nil || seamless {
+			t.Fatalf("ReattachHandoffVoice 4006 fast fallback: want seamless=false err=nil, got seamless=%v err=%v", seamless, err)
 		}
 		if createCount.Load() != 2 {
 			t.Fatalf("expected direct 4006 to skip Attempt 2 (2 total conns), got %d", createCount.Load())
@@ -628,8 +631,9 @@ func TestPipelineReattachHandoffVoiceFallbacks(t *testing.T) {
 			TextChannelID:  341,
 			VCMemberIDs:    []snowflake.ID{42},
 		}})
-		if err := p.ReattachHandoffVoice(context.Background(), 141); err != nil {
-			t.Fatalf("ReattachHandoffVoice fallback B: %v", err)
+		seamless, err := p.ReattachHandoffVoice(context.Background(), 141)
+		if err != nil || seamless {
+			t.Fatalf("ReattachHandoffVoice fallback B: want seamless=false err=nil, got seamless=%v err=%v", seamless, err)
 		}
 		if sameChConn.closeCalls.Load() != 1 {
 			t.Fatalf("expected clean leave on timed-out same-channel conn, got %d", sameChConn.closeCalls.Load())
@@ -731,8 +735,9 @@ func TestPipelineRestoreHandoffPreserves33ItemQueueAndLeavesEmptyVC(t *testing.T
 		VoiceChannelID: 261,
 		TextChannelID:  361,
 	}})
-	if err := p2.ReattachHandoffVoice(context.Background(), 161); err != nil {
-		t.Fatalf("ReattachHandoffVoice empty VC: %v", err)
+	seamless, err := p2.ReattachHandoffVoice(context.Background(), 161)
+	if err != nil || !seamless {
+		t.Fatalf("ReattachHandoffVoice empty VC: seamless=%v err=%v", seamless, err)
 	}
 	if _, _, ok := p2.MonitoredChannels(161); ok {
 		t.Fatal("expected empty VC session removed during ReattachHandoffVoice")

@@ -208,9 +208,13 @@ export interface AdminGuildsResponse {
     guilds: AdminGuildItem[];
 }
 
+export type BootMode = "cold" | "handoff_pending" | "handoff_resumed" | "handoff_fallback";
+
 export interface HealthResponse {
     status: string;
     boot_id?: string;
+    boot_mode?: BootMode;
+    draining?: boolean;
     modules?: Record<string, boolean>;
 }
 
