@@ -1,7 +1,9 @@
 import { beforeEach, describe, expect, test } from "bun:test";
 import type { EnvRecord } from "../server/utils/env";
 import {
+    CLOUDFLARE_DEGRADED_CACHE_TTL_MS,
     calculateCloudflareCostBreakdown,
+    estimateMeanCpuMsFromQuantiles,
     fetchCloudflareCostSnapshot,
     normalizeCloudflareRange,
     resetCloudflareCacheForTest,
@@ -247,5 +249,270 @@ describe("Cloudflare Web cost & metrics client", () => {
         expect(seenQueries[1]).toContain("datetimeFiveMinutes");
         expect(seenQueries[2]).toContain("datetimeHour");
         expect(seenQueries[3]).toContain("date_ASC");
+    });
+
+    test("estimates mean CPU from valid multi-quantiles (never nonexistent sum/avg cpuTime) and aligns Free-plan daily units", async () => {
+        // Multi-quantile trapezoidal estimate captures right-skewed tail accurately.
+        const meanSkewed = estimateMeanCpuMsFromQuantiles({
+            requests: 1_000_000,
+            errors: 0,
+            subrequests: 0,
+            cpu_p25_ms: 1,
+            cpu_p50_ms: 2,
+            cpu_p75_ms: 4,
+            cpu_p90_ms: 10,
+            cpu_p99_ms: 50,
+            cpu_p999_ms: 120,
+        });
+        expect(meanSkewed).toBeCloseTo(6.01, 2);
+
+        // Constant distribution yields exact value.
+        const meanConst = estimateMeanCpuMsFromQuantiles({
+            requests: 100,
+            errors: 0,
+            subrequests: 0,
+            cpu_p25_ms: 5,
+            cpu_p50_ms: 5,
+            cpu_p75_ms: 5,
+            cpu_p90_ms: 5,
+            cpu_p99_ms: 5,
+            cpu_p999_ms: 5,
+        });
+        expect(meanConst).toBe(5);
+
+        // Free-plan breakdown displays daily averages matching "/ day" quotas.
+        const free = calculateCloudflareCostBreakdown({
+            plan: "free",
+            worker: {
+                requests: 150_000,
+                errors: 0,
+                subrequests: 0,
+                cpu_p50_ms: 2,
+                cpu_p99_ms: 8,
+            },
+            d1: {
+                database_size_bytes: 1_000_000,
+                storage_limit_bytes: 5 * 1024 ** 3,
+                usage_ratio: 0.0002,
+                read_queries: 100,
+                write_queries: 50,
+                rows_read: 1_500_000,
+                rows_written: 15_000,
+            },
+            observedMs: 15 * 24 * 3600 * 1000,
+            cycleMs: 30 * 24 * 3600 * 1000,
+        });
+        const reqRow = free.breakdown.find((b) => b.key === "workers_requests");
+        const readRow = free.breakdown.find((b) => b.key === "d1_rows_read");
+        const writeRow = free.breakdown.find((b) => b.key === "d1_rows_written");
+        expect(reqRow?.current_value).toBe(10_000);
+        expect(reqRow?.display_usage).toContain("/ day");
+        expect(reqRow?.included_quota).toBe("100K / day");
+        expect(readRow?.current_value).toBe(100_000);
+        expect(readRow?.display_usage).toContain("/ day");
+        expect(writeRow?.current_value).toBe(1_000);
+        expect(writeRow?.display_usage).toContain("/ day");
+
+        // Verify GraphQL query asks for valid quantiles and NEVER nonexistent sum/avg cpuTime.
+        const seenQueries: string[] = [];
+        const mockFetch: FetchLike = async (input, init) => {
+            const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+            if (url.includes("/graphql")) {
+                const body = JSON.parse(String(init?.body)) as { query: string };
+                seenQueries.push(body.query);
+                return new Response(
+                    JSON.stringify({
+                        data: {
+                            viewer: {
+                                accounts: [
+                                    {
+                                        workersTotals: [
+                                            {
+                                                sum: { requests: 1000, errors: 0, subrequests: 10 },
+                                                quantiles: {
+                                                    cpuTimeP25: 1_000,
+                                                    cpuTimeP50: 2_000,
+                                                    cpuTimeP75: 4_000,
+                                                    cpuTimeP90: 10_000,
+                                                    cpuTimeP99: 50_000,
+                                                    cpuTimeP999: 120_000,
+                                                },
+                                            },
+                                        ],
+                                        workersSeries: [],
+                                        d1Analytics: [],
+                                        d1Storage: [],
+                                    },
+                                ],
+                            },
+                        },
+                    }),
+                    { status: 200 },
+                );
+            }
+            return new Response(JSON.stringify({ result: { deployments: [] } }), { status: 200 });
+        };
+
+        const snap = await fetchCloudflareCostSnapshot(
+            { CLOUDFLARE_API_TOKEN: "t", CLOUDFLARE_ACCOUNT_ID: "a" },
+            { range: "24h", nowMs: Date.parse("2026-12-23T14:00:00Z"), fetchImpl: mockFetch },
+        );
+        expect(seenQueries[0]).toContain("cpuTimeP25");
+        expect(seenQueries[0]).toContain("cpuTimeP999");
+        expect(seenQueries[0]).not.toMatch(/\b(?:sum|avg)\s*\{[^}]*cpuTime/i);
+        expect(snap.worker_summary?.estimated_cpu_mean_ms).toBeCloseTo(6.01, 2);
+    });
+
+    test("decouples range-independent core data from series cache on range switch", async () => {
+        let graphqlCalls = 0;
+        let deployCalls = 0;
+        const queries: string[] = [];
+        const mockFetch: FetchLike = async (input, init) => {
+            const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+            if (url.includes("/deployments")) {
+                deployCalls++;
+                return new Response(
+                    JSON.stringify({
+                        result: {
+                            deployments: [
+                                { id: "d1", created_on: "2026-12-23T12:00:00Z" },
+                            ],
+                        },
+                    }),
+                    { status: 200 },
+                );
+            }
+            graphqlCalls++;
+            const body = JSON.parse(String(init?.body)) as { query: string };
+            queries.push(body.query);
+            return new Response(
+                JSON.stringify({
+                    data: {
+                        viewer: {
+                            accounts: [
+                                {
+                                    workersTotals: [
+                                        {
+                                            sum: { requests: 5000, errors: 0, subrequests: 100 },
+                                            quantiles: { cpuTimeP50: 2_000, cpuTimeP99: 8_000 },
+                                        },
+                                    ],
+                                    workersSeries: [
+                                        {
+                                            dimensions: { datetimeHour: "2026-12-23T12:00:00Z" },
+                                            sum: { requests: 100, errors: 0 },
+                                            quantiles: { cpuTimeP50: 2_000 },
+                                        },
+                                    ],
+                                    d1Analytics: [],
+                                    d1Storage: [],
+                                },
+                            ],
+                        },
+                    },
+                }),
+                { status: 200 },
+            );
+        };
+
+        const env: EnvRecord = { CLOUDFLARE_API_TOKEN: "t", CLOUDFLARE_ACCOUNT_ID: "a" };
+        const nowMs = Date.parse("2026-12-23T14:00:00Z");
+
+        const s24 = await fetchCloudflareCostSnapshot(env, { range: "24h", nowMs, fetchImpl: mockFetch });
+        expect(s24.deployments.length).toBe(1);
+        expect(graphqlCalls).toBe(1);
+        expect(deployCalls).toBe(1);
+
+        // Switching to 7d reuses cached core & deployments and queries only workersSeries.
+        const s7d = await fetchCloudflareCostSnapshot(env, {
+            range: "7d",
+            nowMs: nowMs + 10_000,
+            fetchImpl: mockFetch,
+        });
+        expect(s7d.deployments.length).toBe(1);
+        expect(s7d.worker_summary?.requests).toBe(5000);
+        expect(graphqlCalls).toBe(2);
+        expect(deployCalls).toBe(1);
+        expect(queries[1]).toContain("WebWorkersSeries");
+        expect(queries[1]).not.toContain("workersTotals");
+    });
+
+    test("sanitizes errors, cancels unread non-2xx bodies, and uses short degraded TTL on partial failures", async () => {
+        let canceledBodies = 0;
+        let deployCalls = 0;
+        let graphqlCalls = 0;
+        const mockFetch: FetchLike = async (input) => {
+            const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+            if (url.includes("/deployments")) {
+                deployCalls++;
+                const stream = new ReadableStream<Uint8Array>({
+                    start(controller) {
+                        controller.enqueue(new TextEncoder().encode("internal stack trace secret"));
+                    },
+                    cancel() {
+                        canceledBodies++;
+                    },
+                });
+                return new Response(stream, { status: 502 });
+            }
+            graphqlCalls++;
+            return new Response(
+                JSON.stringify({
+                    data: {
+                        viewer: {
+                            accounts: [
+                                {
+                                    workersTotals: [
+                                        {
+                                            sum: { requests: 1000, errors: 0, subrequests: 10 },
+                                            quantiles: { cpuTimeP50: 2_000, cpuTimeP99: 6_000 },
+                                        },
+                                    ],
+                                    workersSeries: [
+                                        {
+                                            dimensions: { datetimeHour: "2026-12-23T12:00:00Z" },
+                                            sum: { requests: 100, errors: 0 },
+                                            quantiles: { cpuTimeP50: 2_000 },
+                                        },
+                                    ],
+                                    d1Analytics: [],
+                                    d1Storage: [],
+                                },
+                            ],
+                        },
+                    },
+                }),
+                { status: 200 },
+            );
+        };
+
+        const env: EnvRecord = { CLOUDFLARE_API_TOKEN: "t", CLOUDFLARE_ACCOUNT_ID: "a" };
+        const nowMs = Date.parse("2026-12-23T14:00:00Z");
+
+        const s1 = await fetchCloudflareCostSnapshot(env, { range: "24h", nowMs, fetchImpl: mockFetch });
+        expect(s1.available).toBe(true); // GraphQL succeeded, deployments 502 -> partial failure
+        expect(s1.error).toBe("Cloudflare deployments returned HTTP 502.");
+        expect(canceledBodies).toBe(1);
+        expect(deployCalls).toBe(1);
+        expect(graphqlCalls).toBe(1);
+
+        // Still cached within short degraded TTL (10s < 20s)
+        const s2 = await fetchCloudflareCostSnapshot(env, {
+            range: "24h",
+            nowMs: nowMs + 10_000,
+            fetchImpl: mockFetch,
+        });
+        expect(s2.cached).toBe(true);
+        expect(deployCalls).toBe(1);
+        expect(graphqlCalls).toBe(1);
+
+        // Core expires after CLOUDFLARE_DEGRADED_CACHE_TTL_MS instead of 2 minutes (series still warm -> refreshes core only).
+        await fetchCloudflareCostSnapshot(env, {
+            range: "24h",
+            nowMs: nowMs + CLOUDFLARE_DEGRADED_CACHE_TTL_MS + 1_000,
+            fetchImpl: mockFetch,
+        });
+        expect(deployCalls).toBe(2);
+        expect(graphqlCalls).toBe(2);
     });
 });

@@ -1,6 +1,9 @@
 import { defineMcpTool } from "vite-hub/mcp";
 import { z } from "zod";
-import { fetchSourceControlPackagesSnapshot } from "../../utils/package-audit";
+import {
+    fetchSourceControlPackagesSnapshot,
+    filterPackageUpdatesSnapshot,
+} from "../../utils/package-audit";
 import { getRuntimeEnv, scheduleWaitUntil } from "../../utils/runtime-env";
 
 export default defineMcpTool({
@@ -34,27 +37,9 @@ export default defineMcpTool({
             cacheOrigin,
             waitUntil: (promise) => scheduleWaitUntil(event, promise),
         });
-        const repoFilter = repo?.trim().toLowerCase();
-        const filteredDeps = snapshot.dependencies.filter((dep) => {
-            if (repoFilter && dep.repo.toLowerCase() !== repoFilter) {
-                return false;
-            }
-            if (outdated_only) {
-                return (
-                    dep.update_kind === "major" ||
-                    dep.update_kind === "minor" ||
-                    dep.update_kind === "patch"
-                );
-            }
-            return true;
+        return filterPackageUpdatesSnapshot(snapshot, {
+            repo,
+            outdatedOnly: outdated_only,
         });
-        const filteredAlerts = repoFilter
-            ? snapshot.osv_alerts.filter((a) => (a.repo ?? "").toLowerCase() === repoFilter)
-            : snapshot.osv_alerts;
-        return {
-            ...snapshot,
-            dependencies: filteredDeps,
-            osv_alerts: filteredAlerts,
-        };
     },
 });

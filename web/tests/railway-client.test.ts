@@ -1,6 +1,7 @@
 import { beforeEach, describe, expect, test } from "bun:test";
 import type { EnvRecord } from "../server/utils/env";
 import {
+    RAILWAY_DEGRADED_CACHE_TTL_MS,
     RAILWAY_META_CACHE_TTL_MS,
     calculateRailwayRunRateBreakdown,
     downsampleRailwayPoints,
@@ -9,6 +10,7 @@ import {
     parseProjectBillingMeta,
     resetRailwayCacheForTest,
 } from "../server/utils/railway-client";
+import { formatCycleRangeUtc } from "../shared/utils/format";
 import type { FetchLike } from "../server/utils/voicett-client";
 
 const DAY_MS = 24 * 3600 * 1000;
@@ -413,5 +415,111 @@ describe("Railway GraphQL cost client", () => {
             expect(snap.range).toBe(range);
         }
         expect(sampleRatesSeen).toEqual([60, 300, 900, 1800, 3600, 14400]);
+    });
+
+    test("clamps cycleUsage fallback observed window to cycleMs instead of 7d (prevents ~4.3x overestimate)", () => {
+        const nowMs = Date.parse("2026-12-26T00:00:00Z"); // 25 days into 30-day cycle
+        const meta = parseProjectBillingMeta(
+            {
+                createdAt: "2026-01-01T00:00:00Z",
+                workspace: {
+                    plan: "HOBBY",
+                    customer: {
+                        billingPeriod: {
+                            start: "2026-12-01T00:00:00Z",
+                            end: "2026-12-31T00:00:00Z", // 30 days
+                        },
+                    },
+                },
+            },
+            new Date(nowMs).toISOString(),
+        );
+
+        // 18,000 GB-min over 25 days = $4.1667 current cycle -> 30d run-rate = $5.00 (1.2x), NOT $17.86 (4.29x)!
+        const parsed = calculateRailwayRunRateBreakdown({
+            recentUsageRaw: [],
+            cycleUsageRaw: [{ measurement: "MEMORY_USAGE_GB", value: 18_000 }],
+            nowMs,
+            meta,
+        });
+
+        expect(parsed.observedHours).toBe(25 * 24);
+        expect(parsed.currentCycleUsd).toBeCloseTo(4.1667, 3);
+        expect(parsed.estimatedMonthlyUsd).toBeCloseTo(5.0, 2);
+        expect(parsed.cycleForecastUsd).toBeCloseTo(5.0, 2);
+
+        // Even when meta is unavailable on cycleUsage fallback, never inflate by 30/7 (~4.3x).
+        const noMeta = calculateRailwayRunRateBreakdown({
+            recentUsageRaw: [],
+            cycleUsageRaw: [{ measurement: "MEMORY_USAGE_GB", value: 18_000 }],
+            nowMs,
+            meta: null,
+        });
+        expect(noMeta.observedHours).toBe(30 * 24);
+        expect(noMeta.estimatedMonthlyUsd).toBeCloseTo(noMeta.currentCycleUsd, 3);
+    });
+
+    test("sanitizes raw exceptions, cancels non-2xx bodies, and shortens TTL on partial failures", async () => {
+        let canceledBodies = 0;
+        let coreCalls = 0;
+        const mockFetch: FetchLike = async (_url, init) => {
+            const body = JSON.parse(String(init?.body)) as { query: string };
+            if (body.query.includes("RailwayProjectBillingMeta")) {
+                return new Response(JSON.stringify({ data: null }), { status: 200 });
+            }
+            if (body.query.includes("metrics(")) {
+                const stream = new ReadableStream<Uint8Array>({
+                    start(controller) {
+                        controller.enqueue(new TextEncoder().encode("gateway error"));
+                    },
+                    cancel() {
+                        canceledBodies++;
+                    },
+                });
+                return new Response(stream, { status: 503 });
+            }
+            coreCalls++;
+            return new Response(
+                JSON.stringify({
+                    data: {
+                        volumeInstance: { id: "vol-1", currentSizeMB: 100, sizeMB: 1000 },
+                    },
+                    errors: [{ message: "Internal database shard timeout: pg://secret-host" }],
+                }),
+                { status: 200 },
+            );
+        };
+
+        const env: EnvRecord = {
+            RAILWAY_API_TOKEN: "rw-token",
+            RAILWAY_PROJECT_ID: "p1",
+            RAILWAY_ENVIRONMENT_ID: "env1",
+            RAILWAY_SERVICE_ID: "svc1",
+            RAILWAY_VOLUME_ID: "vol-1",
+        };
+        const nowMs = Date.parse("2026-12-20T00:00:00Z");
+
+        const snap1 = await fetchRailwayCostSnapshot(env, { range: "24h", nowMs, fetchImpl: mockFetch });
+        expect(snap1.available).toBe(true);
+        expect(snap1.error).toBe("Railway API returned an error.");
+        expect(snap1.error).not.toContain("pg://secret-host");
+        expect(canceledBodies).toBe(1);
+        expect(coreCalls).toBe(1);
+
+        // Expires after RAILWAY_DEGRADED_CACHE_TTL_MS instead of 2 minutes.
+        await fetchRailwayCostSnapshot(env, {
+            range: "24h",
+            includeMetrics: false,
+            nowMs: nowMs + RAILWAY_DEGRADED_CACHE_TTL_MS + 1_000,
+            fetchImpl: mockFetch,
+        });
+        expect(coreCalls).toBe(2);
+    });
+
+    test("formatCycleRangeUtc formats UTC cycle boundaries consistently", () => {
+        expect(formatCycleRangeUtc("2026-12-01T00:00:00Z", "2026-12-31T00:00:00Z")).toBe(
+            "Dec 1 – Dec 31",
+        );
+        expect(formatCycleRangeUtc(null, "2026-12-31T00:00:00Z")).toBeUndefined();
     });
 });

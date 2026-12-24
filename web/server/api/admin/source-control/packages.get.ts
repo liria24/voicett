@@ -10,7 +10,10 @@ export default defineAdminApiHandler(async ({ event, env, refresh, query }) => {
     const waitUntil = (promise: Promise<unknown>) => scheduleWaitUntil(event, promise);
 
     if (cacheOnly && !refresh) {
-        const cached = await readCachedSourceControlPackagesSnapshot(env, { waitUntil });
+        const cached = await readCachedSourceControlPackagesSnapshot(env, {
+            revalidate: false,
+            waitUntil,
+        });
         return cached;
     }
 

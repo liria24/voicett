@@ -38,6 +38,12 @@ const shortMonthUtcFormatter = new Intl.DateTimeFormat("en-US", {
     timeZone: "UTC",
 });
 
+const cycleDateUtcFormatter = new Intl.DateTimeFormat("en-US", {
+    month: "short",
+    day: "numeric",
+    timeZone: "UTC",
+});
+
 export function formatNumber(n: number): string {
     return numberFormatter.format(Math.round(n));
 }
@@ -267,12 +273,7 @@ export function formatCycleRangeUtc(
     if (Number.isNaN(start.getTime()) || Number.isNaN(end.getTime())) {
         return undefined;
     }
-    const fmt = new Intl.DateTimeFormat("en-US", {
-        month: "short",
-        day: "numeric",
-        timeZone: "UTC",
-    });
-    return `${fmt.format(start)} – ${fmt.format(end)}`;
+    return `${cycleDateUtcFormatter.format(start)} – ${cycleDateUtcFormatter.format(end)}`;
 }
 
 export function formatRunRateWindow(observedHours: number | undefined): string {

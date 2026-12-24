@@ -304,4 +304,99 @@ describe("voicett OIDC client", () => {
         expect(forced.online).toBe(false);
         expect(calls).toBe(2);
     });
+
+    test("keeps abort timeout active through res.json() body read and cancels unread 304 / error bodies", async () => {
+        let canceled304 = 0;
+        let canceledError = 0;
+        const env: EnvRecord = {
+            VOICETT_API_BASE_URL: "https://api.voicett.liria.me",
+            VOICETT_OIDC: {
+                getToken: async () => "shared-jwt",
+            },
+        };
+
+        // 1. Non-2xx and 304 bodies are canceled cleanly.
+        let tsCalls = 0;
+        const cancelMockFetch: FetchLike = async (_input, init) => {
+            tsCalls++;
+            const inm = new Headers(init?.headers).get("if-none-match");
+            if (tsCalls === 1) {
+                return new Response(
+                    JSON.stringify({
+                        timestamp: "2026-12-23T00:00:00Z",
+                        range: "24h",
+                        buckets: [],
+                    }),
+                    { status: 200, headers: { ETag: 'W/"v1"' } },
+                );
+            }
+            if (inm === 'W/"v1"') {
+                const body304 = new ReadableStream<Uint8Array>({
+                    cancel() {
+                        canceled304++;
+                    },
+                });
+                return new Response(body304, { status: 304, headers: { ETag: 'W/"v1"' } });
+            }
+            const errBody = new ReadableStream<Uint8Array>({
+                start(controller) {
+                    controller.enqueue(new TextEncoder().encode("internal error body"));
+                },
+                cancel() {
+                    canceledError++;
+                },
+            });
+            return new Response(errBody, { status: 500 });
+        };
+
+        await fetchVoicettTimeSeries(env, "24h", { fetchImpl: cancelMockFetch, token: "shared-jwt" });
+        await fetchVoicettTimeSeries(env, "24h", {
+            fetchImpl: cancelMockFetch,
+            token: "shared-jwt",
+            refresh: true,
+        });
+        expect(canceled304).toBe(1);
+
+        await expect(
+            fetchVoicettTimeSeries(env, "7d", { fetchImpl: cancelMockFetch, token: "shared-jwt" }),
+        ).rejects.toBeInstanceOf(VoicettApiError);
+        expect(canceledError).toBe(1);
+
+        // 2. Abort signal stays active while reading slow response body (res.json()).
+        let signalAbortedDuringBody = false;
+        const hangingBodyFetch: FetchLike = async (_input, init) => {
+            const signal = init?.signal;
+            const res = new Response("{}", { status: 200 });
+            Object.defineProperty(res, "json", {
+                value: () =>
+                    new Promise((_resolve, reject) => {
+                        signal?.addEventListener("abort", () => {
+                            signalAbortedDuringBody = true;
+                            reject(new DOMException("Aborted", "AbortError"));
+                        });
+                    }),
+            });
+            return res;
+        };
+
+        const { fetchVoicettHealth } = await import("../server/utils/voicett-client");
+        await expect(fetchVoicettHealth(env, hangingBodyFetch, 30)).rejects.toMatchObject({
+            status: 502,
+            code: "upstream_unreachable",
+        });
+        expect(signalAbortedDuringBody).toBe(true);
+
+        // 3. Overview envelope sanitizes internal network error strings.
+        const leakFetch: FetchLike = async () => {
+            throw new Error("connect ECONNREFUSED 10.0.0.42:8080 internal-secret");
+        };
+        const ov = await fetchVoicettOverviewEnvelope(env, {
+            fetchImpl: leakFetch,
+            token: "shared-jwt",
+            refresh: true,
+        });
+        expect(ov.online).toBe(false);
+        expect(ov.error).toBe("Bot API is currently unreachable.");
+        expect(ov.error).not.toContain("10.0.0.42");
+    });
 });
