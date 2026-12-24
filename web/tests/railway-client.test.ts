@@ -5,6 +5,7 @@ import {
     calculateRailwayRunRateBreakdown,
     downsampleRailwayPoints,
     fetchRailwayCostSnapshot,
+    normalizeRailwayRange,
     parseProjectBillingMeta,
     resetRailwayCacheForTest,
 } from "../server/utils/railway-client";
@@ -388,5 +389,29 @@ describe("Railway GraphQL cost client", () => {
         expect(parsed.estimatedMonthlyUsd).toBe(0);
         expect(parsed.currentCycleUsd).toBe(0);
         expect(parsed.breakdown.length).toBeGreaterThan(0);
+    });
+
+    test("supports 1h, 6h, 24h, 3d, 7d, and 30d ranges with appropriate sample rates", async () => {
+        expect(normalizeRailwayRange("1h")).toBe("1h");
+        expect(normalizeRailwayRange("6h")).toBe("6h");
+        expect(normalizeRailwayRange("3d")).toBe("3d");
+        expect(normalizeRailwayRange("30d")).toBe("30d");
+        expect(normalizeRailwayRange("invalid")).toBe("24h");
+
+        const sampleRatesSeen: number[] = [];
+        const { fetchImpl } = createRailwayMockFetch(sampleRatesSeen);
+        const nowMs = Date.parse("2026-12-20T00:00:00Z");
+        const env: EnvRecord = {
+            RAILWAY_API_TOKEN: "rw-token",
+            RAILWAY_PROJECT_ID: "p1",
+            RAILWAY_ENVIRONMENT_ID: "env1",
+            RAILWAY_SERVICE_ID: "svc1",
+        };
+
+        for (const range of ["1h", "6h", "24h", "3d", "7d", "30d"] as const) {
+            const snap = await fetchRailwayCostSnapshot(env, { range, nowMs, fetchImpl });
+            expect(snap.range).toBe(range);
+        }
+        expect(sampleRatesSeen).toEqual([60, 300, 900, 1800, 3600, 14400]);
     });
 });

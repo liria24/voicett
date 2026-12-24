@@ -8,6 +8,7 @@ import type {
     CloudflareWorkerSummary,
     CloudflareWorkersPlan,
 } from "../../shared/types/cloudflare";
+import type { CostRange } from "../../shared/types/railway";
 import { formatBytes, formatCompactNumber } from "../../shared/utils/format";
 import { type EnvRecord, isRecord, readEnvString } from "./env";
 import type { FetchLike } from "./voicett-client";
@@ -69,8 +70,75 @@ export function resetCloudflareCacheForTest(): void {
     snapshotMemoryCache.clear();
 }
 
-export function normalizeCloudflareRange(raw: string | undefined): "24h" | "7d" {
-    return (raw ?? "").trim().toLowerCase() === "7d" ? "7d" : "24h";
+export function normalizeCloudflareRange(raw: string | undefined): CostRange {
+    switch ((raw ?? "").trim().toLowerCase()) {
+        case "1h":
+            return "1h";
+        case "6h":
+            return "6h";
+        case "3d":
+            return "3d";
+        case "7d":
+            return "7d";
+        case "30d":
+            return "30d";
+        default:
+            return "24h";
+    }
+}
+
+interface CloudflareRangeSpec {
+    windowMs: number;
+    dimension: "datetimeMinute" | "datetimeFiveMinutes" | "datetimeHour" | "date";
+    orderBy: string;
+    limit: number;
+}
+
+function cloudflareRangeSpec(range: CostRange): CloudflareRangeSpec {
+    switch (range) {
+        case "1h":
+            return {
+                windowMs: 3600 * 1000,
+                dimension: "datetimeMinute",
+                orderBy: "datetimeMinute_ASC",
+                limit: 100,
+            };
+        case "6h":
+            return {
+                windowMs: 6 * 3600 * 1000,
+                dimension: "datetimeFiveMinutes",
+                orderBy: "datetimeFiveMinutes_ASC",
+                limit: 100,
+            };
+        case "24h":
+            return {
+                windowMs: 24 * 3600 * 1000,
+                dimension: "datetimeHour",
+                orderBy: "datetimeHour_ASC",
+                limit: 48,
+            };
+        case "3d":
+            return {
+                windowMs: 3 * 24 * 3600 * 1000,
+                dimension: "datetimeHour",
+                orderBy: "datetimeHour_ASC",
+                limit: 96,
+            };
+        case "7d":
+            return {
+                windowMs: 7 * 24 * 3600 * 1000,
+                dimension: "datetimeHour",
+                orderBy: "datetimeHour_ASC",
+                limit: 200,
+            };
+        case "30d":
+            return {
+                windowMs: 30 * 24 * 3600 * 1000,
+                dimension: "date",
+                orderBy: "date_ASC",
+                limit: 40,
+            };
+    }
 }
 
 function resolvePlan(raw: string | undefined): CloudflareWorkersPlan {
@@ -229,7 +297,8 @@ export function calculateCloudflareCostBreakdown(params: {
     };
 }
 
-const WEB_METRICS_QUERY = `
+function buildWebMetricsQuery(spec: CloudflareRangeSpec): string {
+    return `
 query WebCostMetrics(
   $accountTag: String!
   $scriptName: String!
@@ -251,11 +320,11 @@ query WebCostMetrics(
         quantiles { cpuTimeP50 cpuTimeP99 }
       }
       workersSeries: workersInvocationsAdaptive(
-        limit: 200
-        orderBy: [datetimeHour_ASC]
+        limit: ${spec.limit}
+        orderBy: [${spec.orderBy}]
         filter: { scriptName: $scriptName, datetime_geq: $rangeStartIso, datetime_leq: $endIso }
       ) {
-        dimensions { datetimeHour }
+        dimensions { ${spec.dimension} }
         sum { requests errors }
         quantiles { cpuTimeP50 }
       }
@@ -276,6 +345,18 @@ query WebCostMetrics(
     }
   }
 }`;
+}
+
+function parseSeriesTimestampMs(raw: unknown): number {
+    if (typeof raw !== "string" || raw.trim().length === 0) {
+        return Number.NaN;
+    }
+    const trimmed = raw.trim();
+    if (/^\d{4}-\d{2}-\d{2}$/.test(trimmed)) {
+        return Date.parse(`${trimmed}T00:00:00Z`);
+    }
+    return Date.parse(trimmed);
+}
 
 function parseDeploymentsPayload(raw: unknown): CloudflareDeploymentInfo[] {
     if (!isRecord(raw)) {
@@ -290,7 +371,7 @@ function parseDeploymentsPayload(raw: unknown): CloudflareDeploymentInfo[] {
     }
 
     const out: CloudflareDeploymentInfo[] = [];
-    for (const item of list.slice(0, 20)) {
+    for (const item of list.slice(0, 50)) {
         if (!isRecord(item) || typeof item.id !== "string" || typeof item.created_on !== "string") {
             continue;
         }
@@ -336,7 +417,7 @@ async function fetchJsonTimeout(
 export async function fetchCloudflareCostSnapshot(
     env: EnvRecord,
     options?: {
-        range?: "24h" | "7d";
+        range?: CostRange;
         refresh?: boolean;
         nowMs?: number;
         fetchImpl?: FetchLike;
@@ -404,8 +485,8 @@ export async function fetchCloudflareCostSnapshot(
 
     const fetchImpl = options?.fetchImpl ?? fetch;
     const window = monthWindowUtc(nowMs);
-    const rangeWindowMs = range === "7d" ? 7 * DAY_MS : DAY_MS;
-    const rangeStartIso = new Date(nowMs - rangeWindowMs).toISOString();
+    const rangeSpec = cloudflareRangeSpec(range);
+    const rangeStartIso = new Date(nowMs - rangeSpec.windowMs).toISOString();
     const storageStartDate = new Date(nowMs - 7 * DAY_MS).toISOString().slice(0, 10);
     const nowIso = new Date(nowMs).toISOString();
 
@@ -422,7 +503,7 @@ export async function fetchCloudflareCostSnapshot(
             method: "POST",
             headers,
             body: JSON.stringify({
-                query: WEB_METRICS_QUERY,
+                query: buildWebMetricsQuery(rangeSpec),
                 variables: {
                     accountTag: accountId,
                     scriptName,
@@ -507,8 +588,13 @@ export async function fetchCloudflareCostSnapshot(
                     if (!isRecord(row) || !isRecord(row.dimensions)) {
                         continue;
                     }
-                    const dt = row.dimensions.datetimeHour;
-                    const parsedMs = typeof dt === "string" ? Date.parse(dt) : Number.NaN;
+                    const dt =
+                        row.dimensions[rangeSpec.dimension] ??
+                        row.dimensions.datetimeHour ??
+                        row.dimensions.datetimeMinute ??
+                        row.dimensions.datetimeFiveMinutes ??
+                        row.dimensions.date;
+                    const parsedMs = parseSeriesTimestampMs(dt);
                     if (!Number.isFinite(parsedMs)) {
                         continue;
                     }

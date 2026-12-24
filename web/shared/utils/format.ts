@@ -125,12 +125,15 @@ export function formatClockTime(iso: string | undefined): string {
     return clockTimeFormatter.format(d);
 }
 
-export function formatShortTime(unixSeconds: number, range: "24h" | "7d" | "30d"): string {
+export function formatShortTime(
+    unixSeconds: number,
+    range: "1h" | "6h" | "24h" | "3d" | "7d" | "30d",
+): string {
     const d = new Date(unixSeconds * 1000);
     if (Number.isNaN(d.getTime())) {
         return "";
     }
-    if (range === "24h") {
+    if (range === "1h" || range === "6h" || range === "24h") {
         return clockTimeFormatter.format(d);
     }
     if (range === "30d") {

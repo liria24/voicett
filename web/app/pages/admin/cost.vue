@@ -4,7 +4,11 @@ import type { SegmentedOption } from "~/components/SegmentedControl.vue";
 import { adminClientCache } from "~/utils/admin-cache";
 import type { CloudflareCostSnapshot } from "~~/shared/types/cloudflare";
 import type { OverviewEnvelope } from "~~/shared/types/dashboard";
-import type { RailwayCostSnapshot } from "~~/shared/types/railway";
+import {
+    COST_RANGES,
+    type CostRange,
+    type RailwayCostSnapshot,
+} from "~~/shared/types/railway";
 import type { AdminGuildsResponse } from "~~/shared/types/voicett";
 import {
     mergeDualMetricSeries,
@@ -33,8 +37,6 @@ useHead({
     title: "Cost - voicett",
 });
 
-type CostRange = "24h" | "7d";
-
 const COST_CACHE_TTL_MS = 120_000;
 const OVERVIEW_CACHE_TTL_MS = 30_000;
 const NON_LIVE_RAILWAY_DEPLOY_STATUSES = new Set([
@@ -49,9 +51,18 @@ const selectedRange = ref<CostRange>("24h");
 const errorMessage = ref<string | null>(null);
 
 const rangeOptions: readonly SegmentedOption<CostRange>[] = [
+    { value: "1h", label: "1h" },
+    { value: "6h", label: "6h" },
     { value: "24h", label: "24h" },
+    { value: "3d", label: "3d" },
     { value: "7d", label: "7d" },
+    { value: "30d", label: "30d" },
 ];
+
+const rangeSelectItems = rangeOptions.map((opt) => ({
+    value: opt.value,
+    label: opt.label,
+}));
 
 const reqFetch = useRequestFetch();
 
@@ -78,15 +89,26 @@ if (
     adminClientCache.setOverview(initialOverview.value);
 }
 
-const railwayByRange = ref<Partial<Record<CostRange, RailwayCostSnapshot>>>({
-    "24h": adminClientCache.getRailway("24h") ?? undefined,
-    "7d": adminClientCache.getRailway("7d") ?? undefined,
-});
+function buildInitialRangeMap<T>(
+    getter: (range: CostRange) => T | null,
+): Partial<Record<CostRange, T>> {
+    const out: Partial<Record<CostRange, T>> = {};
+    for (const r of COST_RANGES) {
+        const val = getter(r);
+        if (val) {
+            out[r] = val;
+        }
+    }
+    return out;
+}
 
-const cloudflareByRange = ref<Partial<Record<CostRange, CloudflareCostSnapshot>>>({
-    "24h": adminClientCache.getCloudflare("24h") ?? undefined,
-    "7d": adminClientCache.getCloudflare("7d") ?? undefined,
-});
+const railwayByRange = ref<Partial<Record<CostRange, RailwayCostSnapshot>>>(
+    buildInitialRangeMap((r) => adminClientCache.getRailway(r)),
+);
+
+const cloudflareByRange = ref<Partial<Record<CostRange, CloudflareCostSnapshot>>>(
+    buildInitialRangeMap((r) => adminClientCache.getCloudflare(r)),
+);
 
 const railwaySummary = ref<RailwayCostSnapshot | null>(adminClientCache.getRailwaySummary());
 const guilds30d = ref<AdminGuildsResponse | null>(adminClientCache.getGuilds("30d"));
@@ -344,7 +366,6 @@ async function loadInitial(): Promise<void> {
 
 async function refreshAll(): Promise<void> {
     const range = selectedRange.value;
-    const sibling: CostRange = range === "24h" ? "7d" : "24h";
     errorMessage.value = null;
     prefetchController?.abort();
     inFlightPrefetch = null;
@@ -369,7 +390,7 @@ async function refreshAll(): Promise<void> {
             } else {
                 const data = (await rwRes.json()) as RailwayCostSnapshot;
                 if (isCurrent() && data.range === range) {
-                    adminClientCache.clearRailway(sibling);
+                    adminClientCache.clearRailway();
                     railwayByRange.value = { [range]: data };
                     storeCoreSnapshot(data);
                 }
@@ -377,7 +398,7 @@ async function refreshAll(): Promise<void> {
             if (cfRes.ok) {
                 const data = (await cfRes.json()) as CloudflareCostSnapshot;
                 if (isCurrent() && data.range === range) {
-                    adminClientCache.clearCloudflare(sibling);
+                    adminClientCache.clearCloudflare();
                     cloudflareByRange.value = { [range]: data };
                     storeWebSnapshot(data);
                 }
@@ -417,12 +438,16 @@ const core = computed<RailwayCostSnapshot | null>(
     () =>
         activeCoreRange.value ??
         railwayByRange.value["24h"] ??
-        railwayByRange.value["7d"] ??
+        Object.values(railwayByRange.value)[0] ??
         railwaySummary.value,
 );
 
 const web = computed<CloudflareCostSnapshot | null>(
-    () => activeWebRange.value ?? cloudflareByRange.value["24h"] ?? cloudflareByRange.value["7d"] ?? null,
+    () =>
+        activeWebRange.value ??
+        cloudflareByRange.value["24h"] ??
+        Object.values(cloudflareByRange.value)[0] ??
+        null,
 );
 
 const total30dStats = computed(() => {
@@ -673,13 +698,30 @@ const webChartPending = computed(
         @refresh="refreshAll"
     >
         <template #controls>
-            <SegmentedControl
-                :model-value="selectedRange"
-                :options="rangeOptions"
-                label="Time range"
-                @update:model-value="selectRange($event)"
-                @hover="handleRangeHover($event)"
-            />
+            <div class="hidden sm:block">
+                <SegmentedControl
+                    :model-value="selectedRange"
+                    :options="rangeOptions"
+                    label="Time range"
+                    @update:model-value="selectRange($event)"
+                    @hover="handleRangeHover($event)"
+                />
+            </div>
+            <div class="sm:hidden">
+                <USelect
+                    :model-value="selectedRange"
+                    :items="rangeSelectItems"
+                    value-key="value"
+                    label-key="label"
+                    icon="i-ph-clock"
+                    color="neutral"
+                    variant="outline"
+                    size="sm"
+                    aria-label="Time range"
+                    class="w-[104px] bg-white tabular-nums dark:bg-neutral-950"
+                    @update:model-value="selectRange($event as CostRange)"
+                />
+            </div>
         </template>
 
         <UAlert

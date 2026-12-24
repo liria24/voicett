@@ -10,7 +10,7 @@ export default defineMcpTool({
         "Fetch Core (Railway) estimated monthly and current-cycle spend, resource breakdown, persistent volume usage, deployment history, CPU/memory time-series, and Web (Cloudflare Workers + D1) usage, cost, and deployments.",
     input: z.object({
         range: z
-            .enum(["24h", "7d"])
+            .enum(["1h", "6h", "24h", "3d", "7d", "30d"])
             .default("24h")
             .describe("Time window for metric series."),
         include_metrics: z

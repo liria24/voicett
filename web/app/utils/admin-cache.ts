@@ -1,7 +1,7 @@
 import { onMounted, ref } from "vue";
 import type { CloudflareCostSnapshot } from "~~/shared/types/cloudflare";
 import type { OverviewEnvelope } from "~~/shared/types/dashboard";
-import type { RailwayCostSnapshot } from "~~/shared/types/railway";
+import type { CostRange, RailwayCostSnapshot } from "~~/shared/types/railway";
 import type {
     SourceControlPackagesSnapshot,
     SourceControlSnapshot,
@@ -36,8 +36,8 @@ interface AdminClientCacheStore {
     uptimeByWindow: Partial<Record<UptimeWindow, TimedCacheEntry<AdminUptimeResponse>>>;
     dailyActivity: TimedCacheEntry<AdminDailyActivityResponse> | null;
     railwaySummary: TimedCacheEntry<RailwayCostSnapshot> | null;
-    railwayByRange: Partial<Record<"24h" | "7d", TimedCacheEntry<RailwayCostSnapshot>>>;
-    cloudflareByRange: Partial<Record<"24h" | "7d", TimedCacheEntry<CloudflareCostSnapshot>>>;
+    railwayByRange: Partial<Record<CostRange, TimedCacheEntry<RailwayCostSnapshot>>>;
+    cloudflareByRange: Partial<Record<CostRange, TimedCacheEntry<CloudflareCostSnapshot>>>;
     feedbackByFilter: Partial<Record<FeedbackFilter, TimedCacheEntry<AdminFeedbackListResponse>>>;
     sourceControlByState: Partial<
         Record<SourceControlThreadState, TimedCacheEntry<SourceControlSnapshot>>
@@ -158,29 +158,29 @@ export const adminClientCache = {
     getRailwaySummary: (): RailwayCostSnapshot | null =>
         readTimed(store.railwaySummary) ??
         readTimed(store.railwayByRange["24h"]) ??
-        readTimed(store.railwayByRange["7d"]),
+        readTimed(store.railwayByRange["7d"]) ??
+        readTimed(Object.values(store.railwayByRange)[0]),
     isRailwaySummaryFresh: (maxAgeMs: number): boolean =>
         isFresh(store.railwaySummary, maxAgeMs) ||
-        isFresh(store.railwayByRange["24h"], maxAgeMs) ||
-        isFresh(store.railwayByRange["7d"], maxAgeMs),
+        Object.values(store.railwayByRange).some((entry) => isFresh(entry, maxAgeMs)),
     setRailwaySummary(value: RailwayCostSnapshot): void {
         if (isBrowser()) {
             store.railwaySummary = wrapEntry(value);
         }
     },
 
-    getRailway: (range: "24h" | "7d"): RailwayCostSnapshot | null =>
+    getRailway: (range: CostRange): RailwayCostSnapshot | null =>
         readTimed(store.railwayByRange[range]),
-    isRailwayFresh: (range: "24h" | "7d", maxAgeMs: number): boolean =>
+    isRailwayFresh: (range: CostRange, maxAgeMs: number): boolean =>
         isFresh(store.railwayByRange[range], maxAgeMs),
-    setRailway(range: "24h" | "7d", value: RailwayCostSnapshot): void {
+    setRailway(range: CostRange, value: RailwayCostSnapshot): void {
         if (isBrowser()) {
             const wrapped = wrapEntry(value);
             store.railwayByRange[range] = wrapped;
             store.railwaySummary = wrapped;
         }
     },
-    clearRailway(range?: "24h" | "7d"): void {
+    clearRailway(range?: CostRange): void {
         if (!isBrowser()) {
             return;
         }
@@ -192,16 +192,16 @@ export const adminClientCache = {
         }
     },
 
-    getCloudflare: (range: "24h" | "7d"): CloudflareCostSnapshot | null =>
+    getCloudflare: (range: CostRange): CloudflareCostSnapshot | null =>
         readTimed(store.cloudflareByRange[range]),
-    isCloudflareFresh: (range: "24h" | "7d", maxAgeMs: number): boolean =>
+    isCloudflareFresh: (range: CostRange, maxAgeMs: number): boolean =>
         isFresh(store.cloudflareByRange[range], maxAgeMs),
-    setCloudflare(range: "24h" | "7d", value: CloudflareCostSnapshot): void {
+    setCloudflare(range: CostRange, value: CloudflareCostSnapshot): void {
         if (isBrowser()) {
             store.cloudflareByRange[range] = wrapEntry(value);
         }
     },
-    clearCloudflare(range?: "24h" | "7d"): void {
+    clearCloudflare(range?: CostRange): void {
         if (!isBrowser()) {
             return;
         }

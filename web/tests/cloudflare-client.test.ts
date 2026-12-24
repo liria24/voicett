@@ -3,6 +3,7 @@ import type { EnvRecord } from "../server/utils/env";
 import {
     calculateCloudflareCostBreakdown,
     fetchCloudflareCostSnapshot,
+    normalizeCloudflareRange,
     resetCloudflareCacheForTest,
 } from "../server/utils/cloudflare-client";
 import type { FetchLike } from "../server/utils/voicett-client";
@@ -184,5 +185,67 @@ describe("Cloudflare Web cost & metrics client", () => {
             cycleMs: 30 * 24 * 3600 * 1000,
         });
         expect(paidOverage.estimatedMonthlyUsd).toBe(8); // $5 base + $3 request overage
+    });
+
+    test("selects appropriate Cloudflare GraphQL time dimensions across 1h, 6h, 24h, 3d, 7d, and 30d", async () => {
+        expect(normalizeCloudflareRange("1h")).toBe("1h");
+        expect(normalizeCloudflareRange("6h")).toBe("6h");
+        expect(normalizeCloudflareRange("3d")).toBe("3d");
+        expect(normalizeCloudflareRange("30d")).toBe("30d");
+        expect(normalizeCloudflareRange("unknown")).toBe("24h");
+
+        const seenQueries: string[] = [];
+        const mockFetch: FetchLike = async (input, init) => {
+            const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+            if (url.includes("/graphql")) {
+                const body = JSON.parse(String(init?.body)) as { query: string };
+                seenQueries.push(body.query);
+                const seriesRow = body.query.includes("datetimeMinute")
+                    ? { dimensions: { datetimeMinute: "2026-12-23T13:45:00Z" }, sum: { requests: 12, errors: 0 }, quantiles: { cpuTimeP50: 2500 } }
+                    : body.query.includes("datetimeFiveMinutes")
+                      ? { dimensions: { datetimeFiveMinutes: "2026-12-23T13:30:00Z" }, sum: { requests: 45, errors: 0 }, quantiles: { cpuTimeP50: 3100 } }
+                      : body.query.includes("date_ASC")
+                        ? { dimensions: { date: "2026-12-20" }, sum: { requests: 4200, errors: 1 }, quantiles: { cpuTimeP50: 4100 } }
+                        : { dimensions: { datetimeHour: "2026-12-23T12:00:00Z" }, sum: { requests: 300, errors: 0 }, quantiles: { cpuTimeP50: 3600 } };
+                return new Response(
+                    JSON.stringify({
+                        data: {
+                            viewer: {
+                                accounts: [
+                                    {
+                                        workersTotals: [{ sum: { requests: 1000, errors: 0, subrequests: 100 }, quantiles: { cpuTimeP50: 3000, cpuTimeP99: 10000 } }],
+                                        workersSeries: [seriesRow],
+                                        d1Analytics: [{ sum: { readQueries: 10, writeQueries: 5, rowsRead: 20, rowsWritten: 5 } }],
+                                        d1Storage: [{ dimensions: { date: "2026-12-23" }, max: { databaseSizeBytes: 4096 } }],
+                                    },
+                                ],
+                            },
+                        },
+                    }),
+                    { status: 200 },
+                );
+            }
+            return new Response(JSON.stringify({ success: true, result: { deployments: [] } }), { status: 200 });
+        };
+
+        const env: EnvRecord = {
+            CLOUDFLARE_API_TOKEN: "cf-token",
+            CLOUDFLARE_ACCOUNT_ID: "acct-123",
+        };
+        const nowMs = Date.parse("2026-12-23T14:00:00Z");
+
+        const s1h = await fetchCloudflareCostSnapshot(env, { range: "1h", nowMs, fetchImpl: mockFetch });
+        const s6h = await fetchCloudflareCostSnapshot(env, { range: "6h", nowMs, fetchImpl: mockFetch });
+        const s3d = await fetchCloudflareCostSnapshot(env, { range: "3d", nowMs, fetchImpl: mockFetch });
+        const s30d = await fetchCloudflareCostSnapshot(env, { range: "30d", nowMs, fetchImpl: mockFetch });
+
+        expect(s1h.metrics[0]?.requests).toBe(12);
+        expect(s6h.metrics[0]?.requests).toBe(45);
+        expect(s3d.metrics[0]?.requests).toBe(300);
+        expect(s30d.metrics[0]?.ts).toBe(Date.parse("2026-12-20T00:00:00Z") / 1000);
+        expect(seenQueries[0]).toContain("datetimeMinute");
+        expect(seenQueries[1]).toContain("datetimeFiveMinutes");
+        expect(seenQueries[2]).toContain("datetimeHour");
+        expect(seenQueries[3]).toContain("date_ASC");
     });
 });

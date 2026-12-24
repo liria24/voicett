@@ -1,3 +1,5 @@
+import type { CostRange } from "./railway";
+
 export type CloudflareWorkersPlan = "paid" | "free";
 
 export interface CloudflareCostBreakdownItem {
@@ -54,7 +56,7 @@ export interface CloudflareCostSnapshot {
     fetched_at: string;
     cached: boolean;
     error?: string;
-    range: "24h" | "7d";
+    range: CostRange;
     plan: CloudflareWorkersPlan;
     script_name: string;
     estimated_monthly_usd: number;
