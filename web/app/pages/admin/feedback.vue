@@ -156,9 +156,11 @@ function attachLinkedIssue(
     if (feedbackUpdate) {
         nextCounts = feedbackUpdate.counts;
         nextTimestamp = feedbackUpdate.timestamp;
+        const existingItem = currentData.items.find((entry) => entry.id === feedbackId);
         const updatedItem: AdminFeedbackItem = {
             ...feedbackUpdate.item,
             linked_issue: linkedIssue,
+            ...(existingItem?.security_risk ? { security_risk: existingItem.security_risk } : {}),
         };
         const matchesCurrentFilter =
             currentFilter === "all" || updatedItem.status === currentFilter;
@@ -325,9 +327,11 @@ async function toggleStatus(item: AdminFeedbackItem): Promise<void> {
             return;
         }
         const updated = (await res.json()) as AdminFeedbackUpdateResponse;
-        const mergedUpdatedItem: AdminFeedbackItem = item.linked_issue
-            ? { ...updated.item, linked_issue: item.linked_issue }
-            : updated.item;
+        const mergedUpdatedItem: AdminFeedbackItem = {
+            ...updated.item,
+            ...(item.linked_issue ? { linked_issue: item.linked_issue } : {}),
+            ...(item.security_risk ? { security_risk: item.security_risk } : {}),
+        };
         const currentFilter = selectedFilter.value;
         const currentData = data.value;
 
@@ -528,6 +532,23 @@ const emptyMessage = computed(() => {
                         >
                             {{ item.message }}
                         </p>
+
+                        <div
+                            v-if="
+                                item.security_risk &&
+                                (item.security_risk.risk_level === 'medium' ||
+                                    item.security_risk.risk_level === 'high')
+                            "
+                            class="mt-2 flex flex-wrap items-center gap-2 rounded-lg border border-amber-200 bg-amber-50 px-2.5 py-1.5 text-[12px] text-amber-900 dark:border-amber-900/60 dark:bg-amber-950/40 dark:text-amber-200"
+                        >
+                            <UIcon name="i-ph-shield-warning" class="size-3.5 shrink-0" />
+                            <span class="font-medium">
+                                Prompt injection risk ({{ item.security_risk.risk_level }})
+                            </span>
+                            <span class="text-amber-700 dark:text-amber-300">
+                                {{ item.security_risk.signals.join(", ") }}
+                            </span>
+                        </div>
 
                         <p
                             v-if="item.resolved_at"

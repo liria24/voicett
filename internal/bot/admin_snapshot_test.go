@@ -93,4 +93,20 @@ func TestAdminSnapshotsAndOwnerSync(t *testing.T) {
 	if act.Days != 90 || act.TotalRequests < 1 || act.ActiveDays < 1 {
 		t.Fatalf("unexpected daily activity snapshot: %+v", act)
 	}
+
+	b.SecurityTracker().SetBootID("test-boot")
+	b.recordDMRejected(ownerID, "slash")
+	if _, err := b.saveDictEntry(ctx, "12345", ownerID.String(), "[", "bad", true, 100); err == nil {
+		t.Fatalf("expected invalid regex error")
+	}
+	if _, err := b.saveDictEntry(ctx, "12345", ownerID.String(), "test", "テスト", false, 100); err != nil {
+		t.Fatalf("saveDictEntry valid: %v", err)
+	}
+	secSnap, err := b.AdminSecuritySnapshot(ctx)
+	if err != nil {
+		t.Fatalf("AdminSecuritySnapshot: %v", err)
+	}
+	if secSnap.BootID != "test-boot" || secSnap.Counters.DMRejected != 1 || secSnap.Counters.DictInvalidRegex != 1 || secSnap.Counters.DictMutations != 1 {
+		t.Fatalf("unexpected security snapshot: %+v", secSnap)
+	}
 }

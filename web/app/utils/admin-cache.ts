@@ -3,6 +3,10 @@ import type { CloudflareCostSnapshot } from "~~/shared/types/cloudflare";
 import type { OverviewEnvelope } from "~~/shared/types/dashboard";
 import type { CostRange, RailwayCostSnapshot } from "~~/shared/types/railway";
 import type {
+    AdminSecuritySnapshot,
+    SecurityIncidentStatusFilter,
+} from "~~/shared/types/security";
+import type {
     SourceControlPackagesSnapshot,
     SourceControlSnapshot,
     SourceControlThreadState,
@@ -43,6 +47,10 @@ interface AdminClientCacheStore {
         Record<SourceControlThreadState, TimedCacheEntry<SourceControlSnapshot>>
     >;
     sourceControlPackages: TimedCacheEntry<SourceControlPackagesSnapshot> | null;
+    securitySummary: TimedCacheEntry<AdminSecuritySnapshot> | null;
+    securityByFilter: Partial<
+        Record<SecurityIncidentStatusFilter, TimedCacheEntry<AdminSecuritySnapshot>>
+    >;
     selectedUptimeWindow: UptimeWindow;
 }
 
@@ -58,6 +66,8 @@ const store: AdminClientCacheStore = {
     feedbackByFilter: {},
     sourceControlByState: {},
     sourceControlPackages: null,
+    securitySummary: null,
+    securityByFilter: {},
     selectedUptimeWindow: "72h",
 };
 
@@ -272,6 +282,50 @@ export const adminClientCache = {
     clearSourceControlPackages(): void {
         if (isBrowser()) {
             store.sourceControlPackages = null;
+        }
+    },
+
+    getSecuritySummary: (): AdminSecuritySnapshot | null =>
+        readTimed(store.securitySummary) ?? readTimed(store.securityByFilter.active),
+    isSecuritySummaryFresh: (maxAgeMs: number): boolean =>
+        isFresh(store.securitySummary, maxAgeMs) || isFresh(store.securityByFilter.active, maxAgeMs),
+    setSecuritySummary(value: AdminSecuritySnapshot): void {
+        if (isBrowser()) {
+            store.securitySummary = wrapEntry(value);
+        }
+    },
+
+    getSecurity: (filter: SecurityIncidentStatusFilter): AdminSecuritySnapshot | null =>
+        readTimed(store.securityByFilter[filter]),
+    isSecurityFresh: (filter: SecurityIncidentStatusFilter, maxAgeMs: number): boolean =>
+        isFresh(store.securityByFilter[filter], maxAgeMs),
+    setSecurity(filter: SecurityIncidentStatusFilter, value: AdminSecuritySnapshot): void {
+        if (isBrowser()) {
+            const wrapped = wrapEntry(value);
+            store.securityByFilter[filter] = wrapped;
+            if (filter === "active") {
+                store.securitySummary = wrapped;
+            }
+        }
+    },
+    clearSecurityExcept(keep?: SecurityIncidentStatusFilter): void {
+        if (!isBrowser()) {
+            return;
+        }
+        if (keep !== "active") {
+            store.securitySummary = null;
+        }
+        for (const f of [
+            "active",
+            "open",
+            "acknowledged",
+            "resolved",
+            "false_positive",
+            "all",
+        ] as SecurityIncidentStatusFilter[]) {
+            if (f !== keep) {
+                delete store.securityByFilter[f];
+            }
         }
     },
 };

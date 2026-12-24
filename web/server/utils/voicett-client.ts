@@ -1,4 +1,5 @@
 import type { OverviewEnvelope } from "../../shared/types/dashboard";
+import type { GoAdminSecurityResponse } from "../../shared/types/security";
 import type {
     AdminDailyActivityResponse,
     AdminFeedbackListResponse,
@@ -595,6 +596,27 @@ export async function updateVoicettFeedbackStatus(
     );
     invalidateReadPrefix(env, "feedback:");
     return data;
+}
+
+export async function fetchVoicettSecurity(
+    env: EnvRecord,
+    opts?: VoicettRequestOptions,
+): Promise<GoAdminSecurityResponse> {
+    const resolved = opts ?? {};
+    return cachedRead(env, "security", resolved, async (previous) => {
+        const { data, etag } = await requestVoicettJson<GoAdminSecurityResponse>(
+            env,
+            "/v1/admin/security",
+            {
+                authenticated: true,
+                fetchImpl: resolved.fetchImpl,
+                token: resolved.token,
+                ifNoneMatch: previous?.etag,
+                cachedValue: previous?.value,
+            },
+        );
+        return { value: data, etag };
+    });
 }
 
 export function normalizeTimeRange(raw: string | undefined): TimeRange {

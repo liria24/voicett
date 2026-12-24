@@ -1,3 +1,4 @@
+import type { PromptInjectionAssessment } from "./security";
 import type { FeedbackLinkedIssue } from "./source-control";
 
 export type TimeRange = "24h" | "7d" | "30d";
@@ -291,6 +292,7 @@ export interface AdminFeedbackItem {
     created_at: string;
     resolved_at?: string;
     linked_issue?: FeedbackLinkedIssue;
+    security_risk?: PromptInjectionAssessment;
 }
 
 export interface AdminFeedbackListResponse {

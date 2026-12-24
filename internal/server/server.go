@@ -23,6 +23,7 @@ import (
 	"time"
 
 	"github.com/liria24/voicett/internal/oidc"
+	"github.com/liria24/voicett/internal/security"
 	"github.com/liria24/voicett/internal/supervisor"
 	"golang.org/x/sync/singleflight"
 )
@@ -98,6 +99,9 @@ type Server struct {
 	adminActivityFn       atomic.Pointer[func(context.Context, int) (any, error)]
 	adminFeedbackListFn   atomic.Pointer[func(context.Context, string, int) (any, error)]
 	adminFeedbackUpdateFn atomic.Pointer[func(context.Context, int64, string) (any, error)]
+	adminSecurityFn       atomic.Pointer[func(context.Context) (any, error)]
+	secTracker            atomic.Pointer[security.Tracker]
+	lastAuthWarnNs        atomic.Int64
 	logger                *slog.Logger
 
 	snapMu    sync.RWMutex
@@ -180,6 +184,23 @@ func (s *Server) SetAdminFeedbackUpdateProvider(fn func(context.Context, int64, 
 	s.adminFeedbackUpdateFn.Store(&fn)
 }
 
+// SetAdminSecurityProvider registers the handler backing GET /v1/admin/security.
+func (s *Server) SetAdminSecurityProvider(fn func(context.Context) (any, error)) {
+	if fn == nil {
+		s.adminSecurityFn.Store(nil)
+		return
+	}
+	s.adminSecurityFn.Store(&fn)
+}
+
+// SetSecurityTracker attaches a lightweight in-memory security telemetry tracker.
+func (s *Server) SetSecurityTracker(tracker *security.Tracker) {
+	s.secTracker.Store(tracker)
+}
+
+// BootID returns the opaque process boot identifier exposed via /health.
+func (s *Server) BootID() string { return s.bootID }
+
 func generateBootID() string {
 	var raw [16]byte
 	if _, err := rand.Read(raw[:]); err == nil {
@@ -214,6 +235,7 @@ func NewServer(cfg Config, healthFn HealthProvider, logger *slog.Logger) *Server
 		ReadTimeout:       15 * time.Second,
 		WriteTimeout:      15 * time.Second,
 		IdleTimeout:       15 * time.Second,
+		MaxHeaderBytes:    32 << 10,
 	}
 	return s
 }
@@ -239,7 +261,46 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /v1/admin/activity", s.handleAdminActivity)
 	mux.HandleFunc("GET /v1/admin/feedback", s.handleAdminFeedbackList)
 	mux.HandleFunc("PATCH /v1/admin/feedback/{id}", s.handleAdminFeedbackUpdate)
-	return mux
+	mux.HandleFunc("GET /v1/admin/security", s.handleAdminSecurity)
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.RequestURI != "*" {
+			h, pattern := mux.Handler(r)
+			if pattern != "" {
+				// Avoid a second ServeMux lookup for static routes (e.g. GET /health,
+				// GET /v1/admin/security); only wildcard routes need mux.ServeHTTP to
+				// populate PathValue parameters.
+				if strings.Contains(pattern, "{") {
+					mux.ServeHTTP(w, r)
+					return
+				}
+				h.ServeHTTP(w, r)
+				return
+			}
+			sw := &statusCaptureWriter{ResponseWriter: w, status: http.StatusOK}
+			h.ServeHTTP(sw, r)
+			if sw.status == http.StatusNotFound {
+				if tr := s.secTracker.Load(); tr != nil {
+					tr.RecordHTTPNotFoundProbe(r.URL.Path)
+				}
+			}
+			return
+		}
+		mux.ServeHTTP(w, r)
+	})
+}
+
+type statusCaptureWriter struct {
+	http.ResponseWriter
+	status      int
+	wroteHeader bool
+}
+
+func (w *statusCaptureWriter) WriteHeader(code int) {
+	if !w.wroteHeader {
+		w.status = code
+		w.wroteHeader = true
+	}
+	w.ResponseWriter.WriteHeader(code)
 }
 
 // Start binds and serves HTTP traffic until ctx is cancelled.
@@ -492,6 +553,18 @@ func (s *Server) handleAdminFeedbackUpdate(w http.ResponseWriter, r *http.Reques
 	writeJSONForRequest(w, r, http.StatusOK, res, false)
 }
 
+func (s *Server) handleAdminSecurity(w http.ResponseWriter, r *http.Request) {
+	if !s.authenticateAdminOIDC(w, r) {
+		return
+	}
+	fnPtr := s.adminSecurityFn.Load()
+	if fnPtr == nil || *fnPtr == nil {
+		writeJSONError(w, http.StatusServiceUnavailable, "admin_unavailable", "admin security provider is not configured")
+		return
+	}
+	s.serveCachedAdminJSON(w, r, "security", adminSnapTTL, "failed to read security snapshot", *fnPtr)
+}
+
 func (s *Server) invalidateSnapCachePrefix(prefix string) {
 	s.snapMu.Lock()
 	defer s.snapMu.Unlock()
@@ -537,7 +610,7 @@ func (s *Server) serveCachedAdminJSON(
 			expiresAt: time.Now().Add(ttl),
 		}
 		s.snapMu.Lock()
-		if len(s.snapCache) >= maxSnapCacheEntries {
+		if len(s.snapCache) > 0 {
 			nowClear := time.Now()
 			for k, v := range s.snapCache {
 				if !nowClear.Before(v.expiresAt) {
@@ -563,8 +636,10 @@ func (s *Server) serveCachedAdminJSON(
 
 func normalizeFeedbackStatusFilter(raw string) string {
 	switch strings.ToLower(strings.TrimSpace(raw)) {
-	case "open", "resolved":
-		return strings.ToLower(strings.TrimSpace(raw))
+	case "open":
+		return "open"
+	case "resolved":
+		return "resolved"
 	default:
 		return "all"
 	}
@@ -572,8 +647,12 @@ func normalizeFeedbackStatusFilter(raw string) string {
 
 func normalizeRangeParam(raw string) string {
 	switch strings.ToLower(strings.TrimSpace(raw)) {
-	case "24h", "7d", "30d":
-		return strings.ToLower(strings.TrimSpace(raw))
+	case "24h":
+		return "24h"
+	case "7d":
+		return "7d"
+	case "30d":
+		return "30d"
 	default:
 		return "24h"
 	}
@@ -588,6 +667,17 @@ func extractBearerToken(r *http.Request) (string, bool) {
 	return token, token != ""
 }
 
+func isOIDCJWKSFetchError(err error) bool {
+	return errors.Is(err, oidc.ErrJWKSFetch)
+}
+
+func (s *Server) logAuthWarnRateLimited(msg string, path string, err error) {
+	nowNs := time.Now().UnixNano()
+	if prev := s.lastAuthWarnNs.Load(); nowNs-prev >= int64(time.Second) && s.lastAuthWarnNs.CompareAndSwap(prev, nowNs) {
+		s.logger.Warn(msg, slog.String("path", path), slog.Any("err", err))
+	}
+}
+
 func (s *Server) authenticateAdminOIDC(w http.ResponseWriter, r *http.Request) bool {
 	if s.cfg.OIDCVerifier == nil {
 		writeJSONError(w, http.StatusServiceUnavailable, "oidc_unavailable", "OIDC authentication is not configured")
@@ -595,11 +685,22 @@ func (s *Server) authenticateAdminOIDC(w http.ResponseWriter, r *http.Request) b
 	}
 	token, ok := extractBearerToken(r)
 	if !ok {
+		if tr := s.secTracker.Load(); tr != nil {
+			tr.RecordHTTPAuthFailure(r.URL.Path, "missing_bearer")
+		}
 		writeJSONError(w, http.StatusUnauthorized, "missing_bearer", "Authorization: Bearer token is required")
 		return false
 	}
 	if _, err := s.cfg.OIDCVerifier.Verify(r.Context(), token); err != nil {
-		s.logger.Warn("admin oidc auth rejected", slog.String("path", r.URL.Path), slog.Any("err", err))
+		if isOIDCJWKSFetchError(err) {
+			s.logAuthWarnRateLimited("admin oidc jwks unavailable", r.URL.Path, err)
+			writeJSONError(w, http.StatusServiceUnavailable, "jwks_unavailable", "OIDC verification temporarily unavailable")
+			return false
+		}
+		if tr := s.secTracker.Load(); tr != nil {
+			tr.RecordHTTPAuthFailure(r.URL.Path, "invalid_token")
+		}
+		s.logAuthWarnRateLimited("admin oidc auth rejected", r.URL.Path, err)
 		writeJSONError(w, http.StatusUnauthorized, "invalid_token", "OIDC authorization failed")
 		return false
 	}
@@ -615,6 +716,9 @@ func (s *Server) authenticateTelemetry(w http.ResponseWriter, r *http.Request) b
 	}
 	token, ok := extractBearerToken(r)
 	if !ok {
+		if tr := s.secTracker.Load(); tr != nil {
+			tr.RecordHTTPAuthFailure(r.URL.Path, "missing_bearer")
+		}
 		writeJSONError(w, http.StatusUnauthorized, "missing_bearer", "Authorization: Bearer token is required")
 		return false
 	}
@@ -622,11 +726,22 @@ func (s *Server) authenticateTelemetry(w http.ResponseWriter, r *http.Request) b
 		if _, err := s.cfg.OIDCVerifier.Verify(r.Context(), token); err == nil {
 			return true
 		} else if !allowStatic {
-			s.logger.Warn("telemetry oidc auth rejected", slog.Any("err", err))
+			if isOIDCJWKSFetchError(err) {
+				s.logAuthWarnRateLimited("telemetry oidc jwks unavailable", r.URL.Path, err)
+				writeJSONError(w, http.StatusServiceUnavailable, "jwks_unavailable", "OIDC verification temporarily unavailable")
+				return false
+			}
+			s.logAuthWarnRateLimited("telemetry oidc auth rejected", r.URL.Path, err)
 		}
 	}
 	if allowStatic && subtle.ConstantTimeCompare([]byte(token), []byte(bearerToken)) == 1 {
+		if tr := s.secTracker.Load(); tr != nil {
+			tr.RecordHTTPStaticBearerUse(r.URL.Path)
+		}
 		return true
+	}
+	if tr := s.secTracker.Load(); tr != nil {
+		tr.RecordHTTPAuthFailure(r.URL.Path, "invalid_token")
 	}
 	writeJSONError(w, http.StatusUnauthorized, "invalid_token", "telemetry authorization failed")
 	return false
@@ -753,10 +868,15 @@ func writeJSON(w http.ResponseWriter, status int, v any) {
 	writeJSONForRequest(w, nil, status, v, false)
 }
 
+type jsonErrorPayload struct {
+	Error   string `json:"error"`
+	Message string `json:"message"`
+}
+
 func writeJSONError(w http.ResponseWriter, status int, code, message string) {
-	raw, _ := json.Marshal(map[string]string{
-		"error":   code,
-		"message": message,
+	raw, _ := json.Marshal(jsonErrorPayload{
+		Error:   code,
+		Message: message,
 	})
 	raw = append(raw, '\n')
 	w.Header().Set("Content-Type", "application/json; charset=utf-8")

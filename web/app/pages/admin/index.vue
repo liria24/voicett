@@ -4,6 +4,7 @@ import type { ChartSeries } from "~/components/LineChart.vue";
 import { adminClientCache, useAutoRefreshState } from "~/utils/admin-cache";
 import type { OverviewEnvelope } from "~~/shared/types/dashboard";
 import type { RailwayCostSnapshot } from "~~/shared/types/railway";
+import type { AdminSecuritySnapshot } from "~~/shared/types/security";
 import type {
     AdminTimeSeriesResponse,
     AdminUptimeResponse,
@@ -32,12 +33,14 @@ useHead({
 const POLL_INTERVAL_MS = 30_000;
 const OVERVIEW_CACHE_TTL_MS = 30_000;
 const RAILWAY_POLL_THROTTLE_MS = 120_000;
+const SECURITY_POLL_THROTTLE_MS = 60_000;
 const UPTIME_CACHE_TTL_MS = 30_000;
 
 interface OverviewInitialPayload {
     overview: OverviewEnvelope | null;
     series: AdminTimeSeriesResponse | null;
     uptime: AdminUptimeResponse | null;
+    security: AdminSecuritySnapshot | null;
 }
 
 const selectedUptimeWindow = ref<UptimeWindow>(adminClientCache.getSelectedUptimeWindow());
@@ -47,7 +50,7 @@ const { data: initialData } = await useAsyncData<OverviewInitialPayload>(
     "admin-overview-initial",
     async () => {
         const activeWindow = selectedUptimeWindow.value;
-        const [ov, ts, up] = await Promise.all([
+        const [ov, ts, up, sec] = await Promise.all([
             adminClientCache.isOverviewFresh(OVERVIEW_CACHE_TTL_MS)
                 ? Promise.resolve(adminClientCache.getOverview())
                 : adminClientCache.dedup("overview", () =>
@@ -67,8 +70,15 @@ const { data: initialData } = await useAsyncData<OverviewInitialPayload>(
                           query: { window: activeWindow },
                       }).catch(() => null),
                   ),
+            adminClientCache.isSecuritySummaryFresh(SECURITY_POLL_THROTTLE_MS)
+                ? Promise.resolve(adminClientCache.getSecuritySummary())
+                : adminClientCache.dedup("security:summary", () =>
+                      reqFetch<AdminSecuritySnapshot>("/api/admin/security", {
+                          query: { summary: "1", status: "active", limit: "5" },
+                      }).catch(() => null),
+                  ),
         ]);
-        return { overview: ov, series: ts, uptime: up };
+        return { overview: ov, series: ts, uptime: up, security: sec };
     },
 );
 
@@ -82,6 +92,9 @@ const uptime = ref<AdminUptimeResponse | null>(
     initialData.value?.uptime ?? adminClientCache.getUptime(selectedUptimeWindow.value),
 );
 const railway = ref<RailwayCostSnapshot | null>(adminClientCache.getRailwaySummary());
+const securitySummary = ref<AdminSecuritySnapshot | null>(
+    initialData.value?.security ?? adminClientCache.getSecuritySummary(),
+);
 
 if (import.meta.client) {
     if (initialData.value?.overview && !adminClientCache.isOverviewFresh(OVERVIEW_CACHE_TTL_MS)) {
@@ -95,6 +108,12 @@ if (import.meta.client) {
         !adminClientCache.isUptimeFresh(selectedUptimeWindow.value, UPTIME_CACHE_TTL_MS)
     ) {
         adminClientCache.setUptime(selectedUptimeWindow.value, initialData.value.uptime);
+    }
+    if (
+        initialData.value?.security &&
+        !adminClientCache.isSecuritySummaryFresh(SECURITY_POLL_THROTTLE_MS)
+    ) {
+        adminClientCache.setSecuritySummary(initialData.value.security);
     }
 }
 
@@ -163,8 +182,16 @@ async function refreshAll(manual = false): Promise<void> {
         manual || !adminClientCache.isUptimeFresh(activeWindow, UPTIME_CACHE_TTL_MS);
     const shouldFetchRailway =
         manual || !adminClientCache.isRailwaySummaryFresh(RAILWAY_POLL_THROTTLE_MS);
+    const shouldFetchSecurity =
+        manual || !adminClientCache.isSecuritySummaryFresh(SECURITY_POLL_THROTTLE_MS);
 
-    if (!shouldFetchOverview && !shouldFetchSeries && !shouldFetchUptime && !shouldFetchRailway) {
+    if (
+        !shouldFetchOverview &&
+        !shouldFetchSeries &&
+        !shouldFetchUptime &&
+        !shouldFetchRailway &&
+        !shouldFetchSecurity
+    ) {
         return;
     }
     const refreshParam = manual ? "&refresh=1" : "";
@@ -172,7 +199,7 @@ async function refreshAll(manual = false): Promise<void> {
     await refreshTask.run(async ({ signal, isCurrent }) => {
         refreshError.value = null;
         try {
-            const [ovRes, tsRes, upRes, rwRes] = await Promise.all([
+            const [ovRes, tsRes, upRes, rwRes, secRes] = await Promise.all([
                 shouldFetchOverview
                     ? fetch(`/api/admin/overview${manual ? "?refresh=1" : ""}`, { signal })
                     : Promise.resolve(null),
@@ -185,9 +212,15 @@ async function refreshAll(manual = false): Promise<void> {
                 shouldFetchRailway
                     ? fetch(`/api/admin/railway?range=24h&metrics=0${refreshParam}`, { signal })
                     : Promise.resolve(null),
+                shouldFetchSecurity
+                    ? fetch(
+                          `/api/admin/security?summary=1&status=active&limit=5${refreshParam}`,
+                          { signal },
+                      )
+                    : Promise.resolve(null),
             ]);
 
-            for (const res of [ovRes, tsRes, upRes, rwRes]) {
+            for (const res of [ovRes, tsRes, upRes, rwRes, secRes]) {
                 if (res && handleAuthFailure(res)) {
                     return;
                 }
@@ -242,6 +275,14 @@ async function refreshAll(manual = false): Promise<void> {
                     // Store only in the summary slot so `metrics=0` never overwrites
                     // `/admin/cost`'s `24h` chart freshness timestamp.
                     adminClientCache.setRailwaySummary(data);
+                }
+            }
+
+            if (secRes && secRes.ok) {
+                const data = (await secRes.json()) as AdminSecuritySnapshot;
+                if (isCurrent()) {
+                    securitySummary.value = data;
+                    adminClientCache.setSecuritySummary(data);
                 }
             }
 
@@ -474,6 +515,11 @@ const runtimeRows = computed<RuntimeRow[]>(() => {
     ];
 });
 
+const openSecurityHighPlus = computed(
+    () =>
+        (securitySummary.value?.counts.open_critical ?? 0) +
+        (securitySummary.value?.counts.open_high ?? 0),
+);
 const overviewPending = computed(() => refreshTask.loading.value && envelope.value === null);
 const seriesPending = computed(() => refreshTask.loading.value && series.value === null);
 const uptimePending = computed(
@@ -507,6 +553,29 @@ const uptimePending = computed(
             :description="refreshError"
             class="mb-6"
         />
+
+        <UAlert
+            v-if="openSecurityHighPlus > 0"
+            color="warning"
+            variant="subtle"
+            icon="i-ph-shield-warning"
+            :title="`${openSecurityHighPlus} open critical/high security incident${openSecurityHighPlus > 1 ? 's' : ''}`"
+            :description="
+                securitySummary?.incidents[0]?.title ??
+                'Review active security incidents and audit events.'
+            "
+            class="mb-6"
+        >
+            <template #actions>
+                <UButton
+                    to="/admin/security"
+                    color="neutral"
+                    variant="outline"
+                    size="xs"
+                    label="Review incidents"
+                />
+            </template>
+        </UAlert>
 
         <StatGrid :cols="4">
             <StatCard

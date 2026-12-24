@@ -1,6 +1,15 @@
+import type { H3Event } from "vite-hub/server";
 import type { FeedbackLinkedIssue } from "../../shared/types/source-control";
+import type { AdminFeedbackListResponse, FeedbackFilter } from "../../shared/types/voicett";
+import {
+    assessPromptInjection,
+    detectSensitiveSecretPatterns,
+} from "../../shared/utils/prompt-injection";
 import type { EnvRecord } from "./env";
+import { scheduleSecurityIncident } from "./security-store";
+import { resolveSourceControlConfig } from "./source-control-client";
 import { readD1Database } from "./uptime-monitor";
+import { fetchVoicettFeedback } from "./voicett-client";
 
 interface FeedbackIssueDbRow {
     feedback_id: number;
@@ -156,4 +165,103 @@ export async function saveFeedbackIssueLink(
     } catch {
         return false;
     }
+}
+
+/**
+ * Shared enriched feedback loader for Admin API and MCP `list_feedback`:
+ * loads feedback items, merges D1 GitHub issue links, and annotates each entry with
+ * indirect prompt injection risk scores.
+ */
+export async function listEnrichedFeedback(
+    env: EnvRecord,
+    status: FeedbackFilter,
+    limit: number,
+    options?: { refresh?: boolean },
+): Promise<AdminFeedbackListResponse & { flagged_count: number }> {
+    const scConfig = resolveSourceControlConfig(env);
+    const [response, recent] = await Promise.all([
+        fetchVoicettFeedback(env, status, limit, { refresh: options?.refresh }),
+        listRecentFeedbackIssueLinks(env, 500),
+    ]);
+    const links = recent.links;
+    if (recent.truncated) {
+        const missingIds = response.items
+            .map((item) => item.id)
+            .filter((id) => !links.has(id));
+        if (missingIds.length > 0) {
+            const extra = await listFeedbackIssueLinks(env, missingIds);
+            for (const [id, link] of extra) {
+                links.set(id, link);
+            }
+        }
+    }
+
+    let flaggedCount = 0;
+    const items = response.items.map((item) => {
+        const linked = links.get(item.id);
+        const securityRisk = assessPromptInjection(item.message, item.user_name, item.guild_name);
+        if (securityRisk.risk_level === "medium" || securityRisk.risk_level === "high") {
+            flaggedCount += 1;
+        }
+        return {
+            ...item,
+            ...(linked ? { linked_issue: linked } : {}),
+            security_risk: securityRisk,
+        };
+    });
+
+    return {
+        ...response,
+        issue_creation_enabled: scConfig.configured && !scConfig.readOnly,
+        issue_repo: scConfig.repoFullName,
+        items,
+        flagged_count: flaggedCount,
+    };
+}
+
+/**
+ * Shared DLP guard for outbound GitHub issue creation (Admin API and MCP).
+ * Returns matched rule IDs and asynchronously records a high-severity incident when blocked.
+ */
+export function checkFeedbackIssueDlp(params: {
+    event?: H3Event;
+    env: EnvRecord;
+    feedbackId: number;
+    title: string;
+    body: string;
+    source: "admin_api" | "mcp";
+    actorId?: string;
+    clientName?: string;
+}): string[] {
+    const hits = detectSensitiveSecretPatterns(params.title, params.body);
+    if (hits.length === 0) {
+        return hits;
+    }
+    scheduleSecurityIncident(
+        params.event,
+        params.env,
+        {
+            fingerprint: `dlp:${params.source}:feedback_issue:${params.feedbackId}`,
+            category: "prompt_injection",
+            severity: "high",
+            title: `Blocked ${params.source === "mcp" ? "MCP " : ""}GitHub issue containing sensitive pattern (feedback #${params.feedbackId})`,
+            description: `Outbound GitHub issue creation for feedback #${params.feedbackId} was blocked by DLP rules (${hits.join(", ")}).`,
+            evidence: {
+                feedback_id: params.feedbackId,
+                matched_rules: hits.join(", "),
+                source: params.source,
+                ...(params.clientName ? { client: params.clientName } : {}),
+                ...(params.actorId ? { actor: params.actorId } : {}),
+            },
+        },
+        {
+            source: params.source,
+            eventType: "dlp_issue_blocked",
+            actorId: params.actorId,
+            path: params.source === "mcp" ? "mcp:create_feedback_issue" : "/api/admin/feedback/issue",
+            summary: `Blocked issue creation for feedback #${params.feedbackId}: ${hits.join(", ")}`,
+            metadata: { feedback_id: params.feedbackId, rules: hits, client: params.clientName },
+        },
+    );
+    return hits;
 }

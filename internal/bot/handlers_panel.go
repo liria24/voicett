@@ -89,6 +89,7 @@ func componentCustomID(e *events.ComponentInteractionCreate) (string, bool) {
 
 func (b *Bot) handleComponent(e *events.ComponentInteractionCreate) {
 	if err := guildguard.RequireGuild(e.GuildID()); err != nil {
+		b.recordDMRejected(e.User().ID, "component")
 		_ = e.CreateMessage(discord.NewMessageCreate().WithContent(errMsgGuildOnly).WithEphemeral(true))
 		return
 	}
@@ -101,6 +102,7 @@ func (b *Bot) handleComponent(e *events.ComponentInteractionCreate) {
 
 func (b *Bot) handleModalSubmit(e *events.ModalSubmitInteractionCreate) {
 	if err := guildguard.RequireGuild(e.GuildID()); err != nil {
+		b.recordDMRejected(e.User().ID, "modal")
 		_ = e.CreateMessage(discord.NewMessageCreate().WithContent(errMsgGuildOnly).WithEphemeral(true))
 		return
 	}
@@ -110,6 +112,7 @@ func (b *Bot) handleModalSubmit(e *events.ModalSubmitInteractionCreate) {
 func (b *Bot) handleJoinSkip(e *events.ComponentInteractionCreate) {
 	guildID := *e.GuildID()
 	if _, _, connected := b.pipeline.MonitoredChannels(guildID); connected && !b.canControlActiveVC(guildID, e.User().ID, e.Member()) {
+		b.recordPermDenied(e.GuildID(), e.User().ID, "panel_skip")
 		b.replyComponentEphemeral(e, errMsgVCControlRequired)
 		return
 	}
@@ -123,6 +126,7 @@ func (b *Bot) handleJoinSkip(e *events.ComponentInteractionCreate) {
 func (b *Bot) handleJoinSkipAll(e *events.ComponentInteractionCreate) {
 	guildID := *e.GuildID()
 	if _, _, connected := b.pipeline.MonitoredChannels(guildID); connected && !b.canControlActiveVC(guildID, e.User().ID, e.Member()) {
+		b.recordPermDenied(e.GuildID(), e.User().ID, "panel_skip_all")
 		b.replyComponentEphemeral(e, errMsgVCControlRequired)
 		return
 	}
@@ -142,6 +146,7 @@ func (b *Bot) handleJoinLeave(e *events.ComponentInteractionCreate) {
 	_, _, connected := b.pipeline.MonitoredChannels(guildID)
 	if connected {
 		if !b.canControlActiveVC(guildID, e.User().ID, e.Member()) {
+			b.recordPermDenied(e.GuildID(), e.User().ID, "panel_leave")
 			b.replyComponentEphemeral(e, errMsgVCControlRequired)
 			return
 		}

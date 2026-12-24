@@ -15,13 +15,18 @@ import (
 	"time"
 
 	"github.com/liria24/voicett/internal/oidc"
+	"github.com/liria24/voicett/internal/security"
 )
 
 type stubVerifier struct {
 	validToken string
+	forceErr   error
 }
 
 func (s stubVerifier) Verify(_ context.Context, rawToken string) (oidc.VerifiedClaims, error) {
+	if s.forceErr != nil {
+		return oidc.VerifiedClaims{}, s.forceErr
+	}
 	if rawToken == s.validToken {
 		return oidc.VerifiedClaims{
 			Issuer:  "https://oidc.cloudflare.com/accounts/acc123",
@@ -382,5 +387,123 @@ func TestAdminGzipETagSingleflightAndFeedbackInvalidation(t *testing.T) {
 
 	if revAfterPatch := getFeedback(); revAfterPatch != 2 {
 		t.Fatalf("expected rev=2 after PATCH cache invalidation, got %d", revAfterPatch)
+	}
+}
+
+func TestAdminSecurityEndpointAndHTTPTracking(t *testing.T) {
+	tr := security.NewTracker(nil)
+	srv := NewServer(Config{
+		TelemetryBearerToken: "static-tel",
+		OIDCVerifier:         stubVerifier{validToken: "oidc-jwt"},
+		AllowStaticBearer:    true,
+	}, nil, nil)
+	tr.SetBootID(srv.BootID())
+	srv.SetSecurityTracker(tr)
+	srv.SetTelemetryProvider(func(_ context.Context) (any, error) {
+		return map[string]any{"ok": true}, nil
+	})
+	srv.SetAdminSecurityProvider(func(_ context.Context) (any, error) {
+		return tr.Snapshot(), nil
+	})
+	srv.SetAdminFeedbackUpdateProvider(func(_ context.Context, id int64, _ string) (any, error) {
+		if id == 404 {
+			return nil, ErrNotFound
+		}
+		return map[string]any{"id": id}, nil
+	})
+
+	// 1. Unauthenticated /v1/admin/security fails with 401 and increments auth failures.
+	recNoAuth := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(recNoAuth, httptest.NewRequest(http.MethodGet, "/v1/admin/security", nil))
+	if recNoAuth.Code != http.StatusUnauthorized {
+		t.Fatalf("expected 401, got %d", recNoAuth.Code)
+	}
+
+	// 2. Invalid bearer fails with 401.
+	reqBad := httptest.NewRequest(http.MethodGet, "/v1/admin/security", nil)
+	reqBad.Header.Set("Authorization", "Bearer bogus")
+	recBad := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(recBad, reqBad)
+	if recBad.Code != http.StatusUnauthorized {
+		t.Fatalf("expected 401, got %d", recBad.Code)
+	}
+
+	// 3. Static bearer on /v1/telemetry is recorded.
+	reqStatic := httptest.NewRequest(http.MethodGet, "/v1/telemetry", nil)
+	reqStatic.Header.Set("Authorization", "Bearer static-tel")
+	recStatic := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(recStatic, reqStatic)
+	if recStatic.Code != http.StatusOK {
+		t.Fatalf("expected 200, got %d", recStatic.Code)
+	}
+
+	// 4. Wrong method on existing route must return 405 and NOT increment 404 probes.
+	rec405 := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(rec405, httptest.NewRequest(http.MethodPost, "/health", nil))
+	if rec405.Code != http.StatusMethodNotAllowed {
+		t.Fatalf("expected 405 for POST /health, got %d", rec405.Code)
+	}
+
+	// 5. Resource 404 on valid route must NOT increment 404 probes.
+	reqRes404 := httptest.NewRequest(http.MethodPatch, "/v1/admin/feedback/404", strings.NewReader(`{"status":"resolved"}`))
+	reqRes404.Header.Set("Authorization", "Bearer oidc-jwt")
+	recRes404 := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(recRes404, reqRes404)
+	if recRes404.Code != http.StatusNotFound {
+		t.Fatalf("expected 404 for missing feedback, got %d", recRes404.Code)
+	}
+
+	// 6. Unknown path triggers 404 and records probe.
+	rec404 := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(rec404, httptest.NewRequest(http.MethodGet, "/.env?leak=1", nil))
+	if rec404.Code != http.StatusNotFound {
+		t.Fatalf("expected 404, got %d", rec404.Code)
+	}
+
+	// 5. Valid OIDC request returns snapshot with recorded counters.
+	reqOK := httptest.NewRequest(http.MethodGet, "/v1/admin/security", nil)
+	reqOK.Header.Set("Authorization", "Bearer oidc-jwt")
+	recOK := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(recOK, reqOK)
+	if recOK.Code != http.StatusOK {
+		t.Fatalf("expected 200, got %d: %s", recOK.Code, recOK.Body.String())
+	}
+	var snap security.Snapshot
+	if err := json.Unmarshal(recOK.Body.Bytes(), &snap); err != nil {
+		t.Fatalf("unmarshal snapshot: %v", err)
+	}
+	if snap.BootID != srv.BootID() {
+		t.Fatalf("boot_id = %q, want %q", snap.BootID, srv.BootID())
+	}
+	if snap.Counters.HTTPAuthFailures != 2 {
+		t.Fatalf("http_auth_failures = %d, want 2", snap.Counters.HTTPAuthFailures)
+	}
+	if snap.Counters.HTTPStaticBearerUses != 1 {
+		t.Fatalf("http_static_bearer_uses = %d, want 1", snap.Counters.HTTPStaticBearerUses)
+	}
+	if snap.Counters.HTTPNotFoundProbes != 1 {
+		t.Fatalf("http_not_found_probes = %d, want 1", snap.Counters.HTTPNotFoundProbes)
+	}
+}
+
+func TestAdminOIDCJWKSFetchErrorReturns503WithoutAuthFailureCount(t *testing.T) {
+	tr := security.NewTracker(nil)
+	srv := NewServer(Config{
+		OIDCVerifier: stubVerifier{forceErr: oidc.ErrJWKSFetch},
+	}, nil, nil)
+	srv.SetSecurityTracker(tr)
+	srv.SetAdminSecurityProvider(func(_ context.Context) (any, error) {
+		return tr.Snapshot(), nil
+	})
+
+	req := httptest.NewRequest(http.MethodGet, "/v1/admin/security", nil)
+	req.Header.Set("Authorization", "Bearer valid-looking-jwt")
+	rec := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(rec, req)
+	if rec.Code != http.StatusServiceUnavailable {
+		t.Fatalf("expected 503 on JWKS fetch error, got %d", rec.Code)
+	}
+	if got := tr.Snapshot().Counters.HTTPAuthFailures; got != 0 {
+		t.Fatalf("expected 0 http_auth_failures on JWKS fetch error, got %d", got)
 	}
 }
