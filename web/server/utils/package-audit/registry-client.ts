@@ -1,16 +1,15 @@
 import type { PackageEcosystem } from "../../../shared/types/source-control";
 import { isRecord } from "../env";
 import { fetchJsonWithTimeout, fetchTextWithTimeout } from "../http-client";
-import type { FetchLike } from "../voicett/transport";
 import { SOURCE_CONTROL_USER_AGENT } from "../source-control/config";
+import type { FetchLike } from "../voicett/transport";
 import {
     readRegistryItemCache,
     readRegistryItemMemory,
-    type RegistryLookupResult,
-    type SubrequestBudget,
     SWR_WRITE_SUBREQUEST_RESERVE,
     writeRegistryItemCache,
 } from "./budget-cache";
+import type { RegistryLookupResult, SubrequestBudget } from "./budget-cache";
 import { cratesIndexPath, escapeGoModulePath, parseCratesIndexLatest } from "./semver";
 
 export const REGISTRY_TIMEOUT_MS = 4_500;

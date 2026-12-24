@@ -239,7 +239,13 @@ jobs:
       - if: needs.changes.outputs.web == 'true'
         run: bun install --frozen-lockfile
       - if: needs.changes.outputs.web == 'true'
+        run: bun run format:check
+      - if: needs.changes.outputs.web == 'true'
         run: bun run lint
+      - if: needs.changes.outputs.web == 'true'
+        run: bun run lint:tailwind
+      - if: needs.changes.outputs.web == 'true'
+        run: bun run check:doctor
       - if: needs.changes.outputs.web == 'true'
         run: bun run typecheck
       - if: needs.changes.outputs.web == 'true'

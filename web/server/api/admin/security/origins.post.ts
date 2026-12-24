@@ -1,4 +1,5 @@
 import { HTTPError } from "vite-hub/server";
+
 import type { SecurityOriginKind } from "../../../../shared/types/security";
 import { defineAdminApiHandler, readJsonObjectBody } from "../../../utils/admin-api";
 import { scheduleWaitUntil } from "../../../utils/runtime-env";
@@ -27,7 +28,11 @@ export default defineAdminApiHandler(
         const value = typeof body.value === "string" ? body.value.trim() : "";
         const label = typeof body.label === "string" ? body.label.trim() : undefined;
 
-        if (!VALID_KINDS.has(kind as SecurityOriginKind) || value.length === 0 || value.length > 160) {
+        if (
+            !VALID_KINDS.has(kind as SecurityOriginKind) ||
+            value.length === 0 ||
+            value.length > 160
+        ) {
             throw new HTTPError({
                 status: 400,
                 message: "Invalid origin kind or value.",

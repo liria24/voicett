@@ -1,8 +1,10 @@
 import { definePlugin } from "nitro";
 import { deleteUnusedMcpClients } from "vite-hub/auth/mcp";
 import { runWithCloudflareEnv } from "vite-hub/env/server";
+
 import { resolveAppDatabase, resolveRawD1Binding } from "../utils/d1";
-import { type EnvRecord, isRecord } from "../utils/env";
+import { isRecord } from "../utils/env";
+import type { EnvRecord } from "../utils/env";
 import { fetchSourceControlPackagesSnapshot } from "../utils/package-audit";
 import { getRuntimeEnv } from "../utils/runtime-env";
 import { runSecurityCronChecks } from "../utils/security-cron";
@@ -38,7 +40,8 @@ export default definePlugin((nitro) => {
                 if (uptimeResult.crossedDayBoundary) {
                     const appDb = resolveAppDatabase();
                     const rawDb = resolveRawD1Binding();
-                    const maintenanceTasks: Array<{ label: string; promise: Promise<unknown> }> = [];
+                    const maintenanceTasks: Array<{ label: string; promise: Promise<unknown> }> =
+                        [];
                     if (rawDb) {
                         maintenanceTasks.push({
                             label: "pruneExpiredAuthRows",

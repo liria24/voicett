@@ -1,4 +1,5 @@
 import type { FetchLike as ForgeFetchLike } from "forges";
+
 import type {
     SecurityAlertSource,
     SecurityScannerStatus,
@@ -8,12 +9,9 @@ import type {
 } from "../../../shared/types/source-control";
 import { isRecord } from "../env";
 import { fetchJsonWithTimeout } from "../http-client";
-import { type RepoSlug, SOURCE_CONTROL_TIMEOUT_MS } from "./config";
-import {
-    collectAdvisoryIdsFromString,
-    mapWorkflowRunState,
-    normalizeSeverity,
-} from "./mappers";
+import { SOURCE_CONTROL_TIMEOUT_MS } from "./config";
+import type { RepoSlug } from "./config";
+import { collectAdvisoryIdsFromString, mapWorkflowRunState, normalizeSeverity } from "./mappers";
 import { isScannerCachedUnavailable, markScannerUnavailable } from "./repo-cache";
 
 export async function fetchRepoActionsRunsRest(
@@ -81,9 +79,7 @@ export async function fetchRepoActionsRunsRest(
                                   ? actorRaw.avatar_url
                                   : undefined,
                           url:
-                              typeof actorRaw.html_url === "string"
-                                  ? actorRaw.html_url
-                                  : undefined,
+                              typeof actorRaw.html_url === "string" ? actorRaw.html_url : undefined,
                       }
                     : undefined;
 

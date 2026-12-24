@@ -46,7 +46,9 @@ interface RetryDecision {
 }
 
 function defaultSleep(ms: number): Promise<void> {
-    return new Promise((resolve) => setTimeout(resolve, ms));
+    return new Promise((resolve) => {
+        setTimeout(resolve, ms);
+    });
 }
 
 function normalizeBootMode(raw: unknown): BootMode | null {
@@ -119,7 +121,8 @@ async function attemptHealthProbe(
                     };
                 }
 
-                const status = typeof raw.status === "string" ? raw.status.trim().toLowerCase() : "";
+                const status =
+                    typeof raw.status === "string" ? raw.status.trim().toLowerCase() : "";
                 if (status !== "ok") {
                     return {
                         ok: false,

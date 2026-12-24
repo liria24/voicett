@@ -34,7 +34,7 @@ defineProps<{
                 }"
             />
             <p
-                class="text-[22px] font-semibold leading-none tracking-[-0.025em] text-neutral-950 tabular-nums dark:text-white"
+                class="text-[22px] font-semibold leading-none tracking-tight text-neutral-950 tabular-nums dark:text-white"
             >
                 {{ value }}
             </p>

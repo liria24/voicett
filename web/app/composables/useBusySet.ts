@@ -1,5 +1,3 @@
-import { readonly, shallowRef } from "vue";
-
 /**
  * Tracks in-flight per-item mutations (e.g. incident updates, feedback toggles)
  * without deep-proxying the underlying Set.

@@ -1,5 +1,4 @@
 <script setup lang="ts">
-import type { ChartSeries, ChartVerticalMarker } from "~/components/LineChart.vue";
 import type { RailwayCostSnapshot } from "~~/shared/types/railway";
 import {
     formatDateTime,
@@ -8,6 +7,8 @@ import {
     formatPercent,
     formatUsd,
 } from "~~/shared/utils/format";
+
+import type { ChartSeries, ChartVerticalMarker } from "~/components/LineChart.vue";
 
 defineProps<{
     core: RailwayCostSnapshot | null;
@@ -121,7 +122,7 @@ function formatUsageValue(value: number): string {
                     <USkeleton v-if="pending" class="h-12 w-full rounded-lg" aria-hidden="true" />
                     <template v-else-if="core?.volume">
                         <p
-                            class="text-[22px] font-semibold leading-none tracking-[-0.025em] tabular-nums text-neutral-950 dark:text-white"
+                            class="text-[22px] font-semibold leading-none tracking-tight tabular-nums text-neutral-950 dark:text-white"
                         >
                             {{ formatNumber(core.volume.current_size_mb) }}
                             <span

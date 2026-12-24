@@ -1,5 +1,6 @@
 import { defineMcpTool, McpToolError } from "vite-hub/mcp";
 import { z } from "zod";
+
 import { createFeedbackIssueWorkflow } from "../../utils/feedback-issues";
 import { getRequestContext } from "../../utils/runtime-env";
 import { SourceControlError } from "../../utils/source-control-client";
@@ -14,17 +15,8 @@ export default defineMcpTool({
             .int()
             .positive()
             .describe("Numeric feedback ID from list_feedback."),
-        title: z
-            .string()
-            .trim()
-            .min(1)
-            .max(256)
-            .describe("Title for the GitHub issue."),
-        body: z
-            .string()
-            .max(16_000)
-            .default("")
-            .describe("Markdown body for the GitHub issue."),
+        title: z.string().trim().min(1).max(256).describe("Title for the GitHub issue."),
+        body: z.string().max(16_000).default("").describe("Markdown body for the GitHub issue."),
         labels: z
             .array(z.string().trim().min(1).max(50))
             .max(10)

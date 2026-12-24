@@ -1,6 +1,4 @@
-import { computed, onBeforeUnmount, onMounted, ref, shallowRef } from "vue";
-import type { SegmentedOption } from "~/components/SegmentedControl.vue";
-import { adminClientCache } from "~/utils/admin-cache";
+import type { SegmentedOption } from "~~/shared/types/dashboard";
 import type {
     PackageDependencyItem,
     PackageEcosystem,
@@ -14,6 +12,8 @@ import type {
 } from "~~/shared/types/source-control";
 import { formatNumber } from "~~/shared/utils/format";
 import { mergeAndDeduplicateSecurityAlerts } from "~~/shared/utils/security-alerts";
+
+import { adminClientCache } from "~/utils/admin-cache";
 
 export type WorkspaceTab = "pull_requests" | "issues" | "security" | "packages" | "ci";
 export type SecurityFilter = "all" | "high_plus" | "medium_low";

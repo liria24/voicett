@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
+
 import { adminClientCache } from "../app/utils/admin-cache";
 import type { OverviewEnvelope } from "../shared/types/dashboard";
 import type { RailwayCostSnapshot } from "../shared/types/railway";
@@ -36,12 +37,13 @@ describe("adminClientCache.clearAll and dedup (WB-M21)", () => {
         adminClientCache.setOverview({
             online: true,
             latency_ms: 10,
+            checked_at: "2026-12-24T00:00:00Z",
+            health: null,
             overview: null,
         } satisfies OverviewEnvelope);
         adminClientCache.setSeries("24h", {
             timestamp: "2026-12-24T00:00:00Z",
             range: "24h",
-            bucket_seconds: 3600,
             buckets: [],
         } satisfies AdminTimeSeriesResponse);
         adminClientCache.setGuilds("7d", {
@@ -70,12 +72,15 @@ describe("adminClientCache.clearAll and dedup (WB-M21)", () => {
         adminClientCache.setRailway("24h", {
             configured: false,
             available: false,
+            cached: false,
             range: "24h",
             fetched_at: "2026-12-24T00:00:00Z",
             current_cycle_usd: 0,
             estimated_monthly_usd: 0,
             breakdown: [],
             metrics: [],
+            volume: null,
+            latest_deployment: null,
         } satisfies RailwayCostSnapshot);
         adminClientCache.setFeedback("open", {
             timestamp: "2026-12-24T00:00:00Z",
@@ -135,7 +140,6 @@ describe("adminClientCache.clearAll and dedup (WB-M21)", () => {
                 acknowledged_total: 0,
                 resolved_total: 0,
                 false_positive_total: 0,
-                total: 0,
             },
             events_24h: 0,
             monitor: {
@@ -143,6 +147,7 @@ describe("adminClientCache.clearAll and dedup (WB-M21)", () => {
                 alert_min_severity: "high",
                 railway_monthly_usd_threshold: 15,
                 baseline_initialized: false,
+                allowed_countries: [],
             },
             incidents: [],
             recent_events: [],

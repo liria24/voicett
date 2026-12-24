@@ -1,4 +1,5 @@
 import type { Database } from "bun:sqlite";
+
 import type {
     D1AllResult,
     D1BatchResult,
@@ -27,7 +28,9 @@ function toSqlParams(values: unknown[]): SqlParam[] {
 
 function returnsRows(query: string): boolean {
     const trimmed = query.trimStart().toUpperCase();
-    return trimmed.startsWith("SELECT") || trimmed.startsWith("WITH") || /\bRETURNING\b/i.test(query);
+    return (
+        trimmed.startsWith("SELECT") || trimmed.startsWith("WITH") || /\bRETURNING\b/i.test(query)
+    );
 }
 
 export interface SqliteTestD1 extends D1DatabaseLike {
@@ -51,7 +54,10 @@ export function createSqliteD1(sqlite: Database): SqliteTestD1 {
                 return makeStmt(query, toSqlParams(values));
             },
             async first<T = Record<string, unknown>>(column?: string): Promise<T | null> {
-                const row = sqlite.query(query).get(...bound) as Record<string, unknown> | null | undefined;
+                const row = sqlite.query(query).get(...bound) as
+                    | Record<string, unknown>
+                    | null
+                    | undefined;
                 if (!row) {
                     return null;
                 }

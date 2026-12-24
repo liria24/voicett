@@ -1,10 +1,10 @@
 import { and, eq, inArray } from "drizzle-orm";
+
 import type { SecurityIncidentSeverity } from "../../../shared/types/security";
 import { mergeAndDeduplicateSecurityAlerts } from "../../../shared/utils/security-alerts";
 import { securityIncidents } from "../../databases/default";
 import type { VoicettDatabase } from "../d1";
 import type { EnvRecord } from "../env";
-import type { FetchLike } from "../voicett/transport";
 import {
     fetchSourceControlPackagesSnapshot,
     readCachedSourceControlPackagesSnapshot,
@@ -14,6 +14,7 @@ import {
     fetchSourceControlSnapshot,
     readCachedSourceControlSnapshot,
 } from "../source-control-client";
+import type { FetchLike } from "../voicett/transport";
 import type { TriggerFn } from "./types";
 
 export async function checkSupplyChainAlerts(params: {

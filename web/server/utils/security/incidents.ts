@@ -1,17 +1,14 @@
 import { and, desc, eq, inArray, ne, sql } from "drizzle-orm";
 import { alias } from "drizzle-orm/sqlite-core";
 import type { H3Event } from "vite-hub/server";
+
 import type {
     SecurityIncidentCounts,
     SecurityIncidentItem,
     SecurityIncidentStatus,
 } from "../../../shared/types/security";
 import { securityIncidents } from "../../databases/default";
-import {
-    executeDrizzleBatch,
-    isUniqueConstraintError,
-    resolveAppDatabase,
-} from "../d1";
+import { executeDrizzleBatch, isUniqueConstraintError, resolveAppDatabase } from "../d1";
 import type { EnvRecord } from "../env";
 import { scheduleWaitUntil } from "../runtime-env";
 import {
@@ -31,13 +28,12 @@ import {
     serializeBoundedJson,
     toIso,
 } from "./config-mappers";
-import {
-    invalidateSecuritySnapshotCache,
-    type ReportEventMeta,
-    type SecurityEventInput,
-    SecurityIncidentConflictError,
-    type SecurityIncidentDbRow,
-    type SecurityIncidentInput,
+import { invalidateSecuritySnapshotCache, SecurityIncidentConflictError } from "./types";
+import type {
+    ReportEventMeta,
+    SecurityEventInput,
+    SecurityIncidentDbRow,
+    SecurityIncidentInput,
 } from "./types";
 
 const ACTIVE_STATUSES = ["open", "acknowledged"] as const;
@@ -93,8 +89,7 @@ export async function upsertSecurityIncident(
 
         if (existing) {
             const prevSev = normalizeIncidentSeverity(existing.severity);
-            const nextSev =
-                compareSeverity(input.severity, prevSev) > 0 ? input.severity : prevSev;
+            const nextSev = compareSeverity(input.severity, prevSev) > 0 ? input.severity : prevSev;
             escalated = compareSeverity(nextSev, prevSev) > 0;
 
             const [updated] = await db

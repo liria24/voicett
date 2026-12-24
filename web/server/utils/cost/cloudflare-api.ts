@@ -15,12 +15,12 @@ import {
     touchLruMapEntry,
     writeEdgeJsonCache,
 } from "../edge-cache";
-import { type EnvRecord, isRecord, readEnvString } from "../env";
+import { isRecord, readEnvString } from "../env";
+import type { EnvRecord } from "../env";
 import { fetchJsonWithTimeout } from "../http-client";
 import type { FetchLike } from "../voicett/transport";
 import {
     calculateCloudflareCostBreakdown,
-    type CloudflareRangeSpec,
     cloudflareRangeSpec,
     DAY_MS,
     extractFirstAccount,
@@ -30,6 +30,7 @@ import {
     parseDeploymentsPayload,
     resolvePlan,
 } from "./cloudflare-calc";
+import type { CloudflareRangeSpec } from "./cloudflare-calc";
 
 const CLOUDFLARE_GRAPHQL_ENDPOINT = "https://api.cloudflare.com/client/v4/graphql";
 const CLOUDFLARE_API_BASE = "https://api.cloudflare.com/client/v4";

@@ -1,6 +1,4 @@
 <script setup lang="ts">
-import type { ChartSeries } from "~/components/LineChart.vue";
-import { adminClientCache, useAutoRefreshState } from "~/utils/admin-cache";
 import type { OverviewEnvelope } from "~~/shared/types/dashboard";
 import type { RailwayCostSnapshot } from "~~/shared/types/railway";
 import type { AdminSecuritySnapshot } from "~~/shared/types/security";
@@ -18,6 +16,9 @@ import {
     formatTierLabel,
     formatUsd,
 } from "~~/shared/utils/format";
+
+import type { ChartSeries } from "~/components/LineChart.vue";
+import { adminClientCache, useAutoRefreshState } from "~/utils/admin-cache";
 
 definePageMeta({
     layout: "admin",
@@ -174,7 +175,8 @@ async function refreshAll(manual = false): Promise<void> {
     }
     const activeWindow = selectedUptimeWindow.value;
     const shouldFetchOverview = manual || !adminClientCache.isOverviewFresh(OVERVIEW_CACHE_TTL_MS);
-    const shouldFetchSeries = manual || !adminClientCache.isSeriesFresh("24h", OVERVIEW_CACHE_TTL_MS);
+    const shouldFetchSeries =
+        manual || !adminClientCache.isSeriesFresh("24h", OVERVIEW_CACHE_TTL_MS);
     const shouldFetchUptime =
         manual || !adminClientCache.isUptimeFresh(activeWindow, UPTIME_CACHE_TTL_MS);
     const shouldFetchRailway =

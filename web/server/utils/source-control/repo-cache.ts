@@ -12,13 +12,11 @@ import {
     touchLruMapEntry,
     writeEdgeJsonCache,
 } from "../edge-cache";
-import { type EnvRecord, isRecord } from "../env";
+import { isRecord } from "../env";
+import type { EnvRecord } from "../env";
 import { invalidateSwrCache, invalidateSwrMemoryCache } from "../source-control-cache";
-import {
-    buildSnapshotCacheKey,
-    SOURCE_CONTROL_CACHE_PREFIX,
-    type SourceControlConfig,
-} from "./config";
+import { buildSnapshotCacheKey, SOURCE_CONTROL_CACHE_PREFIX } from "./config";
+import type { SourceControlConfig } from "./config";
 
 const UNAVAILABLE_SCANNER_CACHE_TTL_MS = 6 * 60 * 60 * 1000;
 const MAX_SC_CACHE_ENTRIES = 64;
@@ -69,7 +67,8 @@ export async function isScannerCachedUnavailable(
                 edgeCacheRequest(SOURCE_CONTROL_CACHE_PREFIX, "scanner-unavail", key),
             );
             if (res) {
-                const parsed = (await res.json()) as { expiresAt?: unknown };
+                const raw: unknown = await res.json();
+                const parsed = raw as { expiresAt?: unknown };
                 if (typeof parsed.expiresAt === "number" && parsed.expiresAt > nowMs) {
                     setBoundedMapEntry(
                         unavailableScannerCache,

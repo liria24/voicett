@@ -3,13 +3,11 @@ import {
     conditionalFetch,
     forgeErrorStatus,
     forgeMemoryCache,
-    type ForgeProvider,
     forgeProvider,
-    type ForgeResponseCache,
     githubAppCredentials,
-    type GitHubProvider,
-    type RepoRef,
 } from "vite-hub/forge";
+import type { ForgeProvider, ForgeResponseCache, GitHubProvider, RepoRef } from "vite-hub/forge";
+
 import {
     edgeCacheRequest,
     getEdgeCache,
@@ -18,13 +16,12 @@ import {
 } from "../edge-cache";
 import {
     createGitHubUserAgentFetch,
-    type RepoSlug,
     SOURCE_CONTROL_CACHE_PREFIX,
     SOURCE_CONTROL_TIMEOUT_MS,
     SOURCE_CONTROL_USER_AGENT,
-    type SourceControlConfig,
     SourceControlError,
 } from "./config";
+import type { RepoSlug, SourceControlConfig } from "./config";
 
 const INSTALLATION_ID_CACHE_TTL_MS = 6 * 60 * 60 * 1000;
 const MAX_AUTH_CACHE_ENTRIES = 64;
@@ -87,7 +84,7 @@ export function createConditionalGitHubRestFetch(
     return conditionalFetch(uaFetch as typeof fetch, {
         identity: `app:${appId}:${installationId}`,
         cache: restConditionalCache,
-    }) as unknown as ForgeFetchLike;
+    });
 }
 
 /**
@@ -128,17 +125,14 @@ export async function resolveInstallationIdForRepo(
 
     const customFetch = normalizeCustomFetch(options?.fetchImpl);
     const edgeCache =
-        options?.edgeCache !== undefined
-            ? options.edgeCache
-            : customFetch
-              ? null
-              : getEdgeCache();
+        options?.edgeCache !== undefined ? options.edgeCache : customFetch ? null : getEdgeCache();
     const edgeReq = edgeCacheRequest(SOURCE_CONTROL_CACHE_PREFIX, "install-id", cacheKey);
     if (edgeCache) {
         try {
             const cachedRes = await edgeCache.match(edgeReq);
             if (cachedRes) {
-                const parsed = (await cachedRes.json()) as { id?: unknown; expiresAt?: unknown };
+                const raw: unknown = await cachedRes.json();
+                const parsed = raw as { id?: unknown; expiresAt?: unknown };
                 if (
                     typeof parsed.id === "number" &&
                     parsed.id > 0 &&

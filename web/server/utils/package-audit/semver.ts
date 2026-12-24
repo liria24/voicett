@@ -9,7 +9,7 @@ export interface ParsedSemver {
 }
 
 export function escapeGoModulePath(modulePath: string): string {
-    return modulePath.replace(/[A-Z]/g, (ch) => `!${ch.toLowerCase()}`);
+    return modulePath.replaceAll(/[A-Z]/g, (ch) => `!${ch.toLowerCase()}`);
 }
 
 /**

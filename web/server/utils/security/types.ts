@@ -12,8 +12,8 @@ import type {
     securityKnownOrigins,
     securityMonitorState,
 } from "../../databases/default";
-import type { FetchLike } from "../voicett/transport";
 import type { RequestNetworkInfo } from "../security-request";
+import type { FetchLike } from "../voicett/transport";
 
 export class SecurityIncidentConflictError extends Error {
     readonly code = "active_incident_exists";

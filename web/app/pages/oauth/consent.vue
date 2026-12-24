@@ -44,7 +44,9 @@ const requestedScopes = computed(() => {
         .filter((s) => s.length > 0);
 });
 
-const hasSignedQuery = computed(() => typeof route.query.sig === "string" && route.query.sig.length > 0);
+const hasSignedQuery = computed(
+    () => typeof route.query.sig === "string" && route.query.sig.length > 0,
+);
 
 const { data: fetchedClientInfo, pending: loadingClient } = await useFetch<PublicClientInfo>(
     "/api/auth/oauth2/public-client",
@@ -122,21 +124,21 @@ async function submitConsent(accept: boolean): Promise<void> {
 
 <template>
     <main class="min-h-dvh flex items-center justify-center px-5 py-10">
-        <div class="w-full max-w-[400px]">
+        <div class="w-full max-w-100">
             <div class="mb-7 flex items-center gap-2.5">
                 <BrandIcon size="sm" />
-                <span class="text-sm font-semibold tracking-tight text-[var(--ui-text-highlighted)]">
+                <span class="text-sm font-semibold tracking-tight text-(--ui-text-highlighted)">
                     voicett
                 </span>
-                <span class="text-xs text-[var(--ui-text-dimmed)]">MCP</span>
+                <span class="text-xs text-(--ui-text-dimmed)">MCP</span>
             </div>
 
-            <div class="border border-[var(--ui-border)] rounded-lg bg-[var(--ui-bg-elevated)] p-6">
+            <div class="border border-(--ui-border) rounded-lg bg-(--ui-bg-elevated) p-6">
                 <template v-if="!hasSignedQuery">
-                    <h1 class="text-base font-semibold tracking-tight text-[var(--ui-text-highlighted)]">
+                    <h1 class="text-base font-semibold tracking-tight text-(--ui-text-highlighted)">
                         Invalid authorization request
                     </h1>
-                    <p class="mt-2 text-sm text-[var(--ui-text-muted)]">
+                    <p class="mt-2 text-sm text-(--ui-text-muted)">
                         Start the connection again from your MCP client.
                     </p>
                     <UButton
@@ -154,10 +156,12 @@ async function submitConsent(accept: boolean): Promise<void> {
                 <template v-else>
                     <div class="flex items-center justify-between gap-3">
                         <div class="min-w-0">
-                            <h1 class="text-base font-semibold tracking-tight text-[var(--ui-text-highlighted)] truncate">
+                            <h1
+                                class="text-base font-semibold tracking-tight text-(--ui-text-highlighted) truncate"
+                            >
                                 Authorize {{ loadingClient ? "client" : clientDisplayName }}
                             </h1>
-                            <p class="mt-1 text-sm text-[var(--ui-text-muted)]">
+                            <p class="mt-1 text-sm text-(--ui-text-muted)">
                                 Requesting owner access to voicett MCP tools.
                             </p>
                         </div>
@@ -171,7 +175,7 @@ async function submitConsent(accept: boolean): Promise<void> {
 
                     <div
                         v-if="clientInfo?.client_uri"
-                        class="mt-3 text-xs text-[var(--ui-text-dimmed)] truncate"
+                        class="mt-3 text-xs text-(--ui-text-dimmed) truncate"
                     >
                         {{ clientInfo.client_uri }}
                     </div>
@@ -180,22 +184,18 @@ async function submitConsent(accept: boolean): Promise<void> {
 
                     <div class="space-y-3 text-sm">
                         <div class="flex items-center justify-between gap-3">
-                            <span class="text-[var(--ui-text-muted)]">Account</span>
+                            <span class="text-(--ui-text-muted)">Account</span>
                             <div class="flex items-center gap-2 min-w-0">
-                                <UAvatar
-                                    :src="userImage"
-                                    :alt="userDisplayName"
-                                    size="2xs"
-                                />
-                                <span class="font-medium text-[var(--ui-text-highlighted)] truncate">
+                                <UAvatar :src="userImage" :alt="userDisplayName" size="2xs" />
+                                <span class="font-medium text-(--ui-text-highlighted) truncate">
                                     {{ userDisplayName }}
                                 </span>
                             </div>
                         </div>
 
                         <div class="flex items-start justify-between gap-3">
-                            <span class="text-[var(--ui-text-muted)] shrink-0">Access</span>
-                            <div class="text-right text-xs text-[var(--ui-text-toned)]">
+                            <span class="text-(--ui-text-muted) shrink-0">Access</span>
+                            <div class="text-right text-xs text-(--ui-text-toned)">
                                 Monitor overview, uptime, usage, Railway cost, and manage feedback.
                             </div>
                         </div>
@@ -204,12 +204,12 @@ async function submitConsent(accept: boolean): Promise<void> {
                             v-if="requestedScopes.length > 0"
                             class="flex items-start justify-between gap-3"
                         >
-                            <span class="text-[var(--ui-text-muted)] shrink-0">Scopes</span>
+                            <span class="text-(--ui-text-muted) shrink-0">Scopes</span>
                             <div class="flex flex-wrap justify-end gap-1">
                                 <span
                                     v-for="scope in requestedScopes"
                                     :key="scope"
-                                    class="px-1.5 py-0.5 text-xs font-mono rounded border border-[var(--ui-border)] text-[var(--ui-text-toned)]"
+                                    class="px-1.5 py-0.5 text-xs font-mono rounded border border-(--ui-border) text-(--ui-text-toned)"
                                 >
                                     {{ scope }}
                                 </span>

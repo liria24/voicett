@@ -1,10 +1,8 @@
 import { eq, like, lte, or, sql } from "drizzle-orm";
+
 import { sourceControlCache } from "../databases/default";
-import {
-    readAffectedRowsOrNull,
-    resolveAppDatabase,
-    type VoicettDatabase,
-} from "./d1";
+import { readAffectedRowsOrNull, resolveAppDatabase } from "./d1";
+import type { VoicettDatabase } from "./d1";
 import {
     edgeCacheRequest as buildScopedEdgeCacheRequest,
     getEdgeCache,
@@ -13,7 +11,8 @@ import {
     touchLruMapEntry,
     writeEdgeJsonCache,
 } from "./edge-cache";
-import { type EnvRecord, isRecord } from "./env";
+import { isRecord } from "./env";
+import type { EnvRecord } from "./env";
 
 const CACHE_NAMESPACE_PREFIX = "/__internal-cache/source-control-v3";
 const MAX_MEMORY_ENTRIES = 64;
@@ -262,7 +261,9 @@ export function scheduleSwrRevalidation(options: ScheduleSwrRevalidationOptions)
  * Returns fresh entries immediately, or stale entries within `staleGraceMs` so callers can
  * serve instant responses and trigger background revalidation via `waitUntil`.
  */
-export async function readSwrCache<T>(options: ReadSwrCacheOptions): Promise<SwrCacheHit<T> | null> {
+export async function readSwrCache<T>(
+    options: ReadSwrCacheOptions,
+): Promise<SwrCacheHit<T> | null> {
     const fullKey = compoundKey(options.namespace, options.key);
 
     const mem = memoryCache.get(fullKey);
@@ -284,7 +285,9 @@ export async function readSwrCache<T>(options: ReadSwrCacheOptions): Promise<Swr
     const edgeCache = options.useEdgeCache !== false ? getEdgeCache() : null;
     if (edgeCache) {
         try {
-            const cachedRes = await edgeCache.match(edgeCacheRequest(options.namespace, options.key));
+            const cachedRes = await edgeCache.match(
+                edgeCacheRequest(options.namespace, options.key),
+            );
             if (cachedRes) {
                 const raw: unknown = await cachedRes.json();
                 if (
@@ -425,9 +428,7 @@ export async function invalidateSwrCache(options: InvalidateSwrCacheOptions): Pr
     if (edgeCache && options.keys && options.keys.length > 0) {
         for (const key of options.keys) {
             tasks.push(
-                edgeCache
-                    .delete(edgeCacheRequest(options.namespace, key))
-                    .catch(() => false),
+                edgeCache.delete(edgeCacheRequest(options.namespace, key)).catch(() => false),
             );
         }
     }

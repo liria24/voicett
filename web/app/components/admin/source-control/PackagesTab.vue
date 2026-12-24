@@ -1,6 +1,4 @@
 <script setup lang="ts">
-import type { PackageViewFilter } from "~/composables/useSourceControlData";
-import { checkDotClass, checkStateLabel, updateTextClass } from "~/utils/source-control-styles";
 import type {
     PackageDependencyItem,
     SourceControlPackagesSnapshot,
@@ -13,6 +11,9 @@ import {
     formatRelativeTime,
     formatRepoShortName,
 } from "~~/shared/utils/format";
+
+import type { PackageViewFilter } from "~/composables/useSourceControlData";
+import { checkDotClass, checkStateLabel, updateTextClass } from "~/utils/source-control-styles";
 
 defineProps<{
     packageView: PackageViewFilter;
@@ -79,7 +80,9 @@ const emit = defineEmits<{
                     >
                         {{ pr.title }}
                     </a>
-                    <p class="mt-0.5 text-[13px] tabular-nums text-neutral-500 dark:text-neutral-400">
+                    <p
+                        class="mt-0.5 text-[13px] tabular-nums text-neutral-500 dark:text-neutral-400"
+                    >
                         <span class="font-mono text-neutral-700 dark:text-neutral-300">
                             {{
                                 isMultiRepoScope

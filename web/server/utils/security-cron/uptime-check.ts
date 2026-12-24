@@ -1,14 +1,14 @@
 import { and, eq, gte, sql } from "drizzle-orm";
+
 import { uptimeMinutes } from "../../databases/default";
 import type { VoicettDatabase } from "../d1";
 import type { EnvRecord } from "../env";
-import type { FetchLike } from "../voicett/transport";
-import {
-    resolveOpenIncidentsByFingerprint,
-    type SecurityMonitorStateRow,
-} from "../security-store";
+import { resolveOpenIncidentsByFingerprint } from "../security-store";
+import type { SecurityMonitorStateRow } from "../security-store";
 import type { RunUptimeCronResult } from "../uptime-monitor";
-import { RESTART_LOOP_THRESHOLD, RESTART_LOOP_WINDOW_SEC, type TriggerFn } from "./types";
+import type { FetchLike } from "../voicett/transport";
+import { RESTART_LOOP_THRESHOLD, RESTART_LOOP_WINDOW_SEC } from "./types";
+import type { TriggerFn } from "./types";
 
 const CONSECUTIVE_DOWN_THRESHOLD = 2;
 const CONSECUTIVE_DISCONNECTED_THRESHOLD = 3;
@@ -18,7 +18,9 @@ export async function countRecentRestarts(db: VoicettDatabase, sinceUnix: number
         const [row] = await db
             .select({ cnt: sql<number>`COUNT(*)`.as("cnt") })
             .from(uptimeMinutes)
-            .where(and(gte(uptimeMinutes.minuteUnix, sinceUnix), eq(uptimeMinutes.reason, "restart")));
+            .where(
+                and(gte(uptimeMinutes.minuteUnix, sinceUnix), eq(uptimeMinutes.reason, "restart")),
+            );
         return Number(row?.cnt ?? 0);
     } catch {
         return 0;

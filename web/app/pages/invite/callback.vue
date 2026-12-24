@@ -76,11 +76,11 @@ const quickCommands = [
     <main
         class="flex min-h-screen items-center justify-center bg-neutral-50 px-4 py-12 dark:bg-black"
     >
-        <div class="w-full max-w-[440px]">
+        <div class="w-full max-w-110">
             <div class="mb-6 flex items-center gap-2">
                 <BrandIcon size="sm" />
                 <span
-                    class="text-[15px] font-semibold tracking-[-0.025em] text-neutral-950 dark:text-white"
+                    class="text-[15px] font-semibold tracking-tight text-neutral-950 dark:text-white"
                 >
                     voicett
                 </span>
@@ -116,7 +116,7 @@ const quickCommands = [
                 </div>
 
                 <h1
-                    class="text-[22px] font-semibold leading-snug tracking-[-0.025em] text-neutral-950 dark:text-white"
+                    class="text-[22px] font-semibold leading-snug tracking-tight text-neutral-950 dark:text-white"
                 >
                     {{ result.heading }}
                 </h1>

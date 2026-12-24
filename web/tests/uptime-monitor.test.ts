@@ -1,7 +1,7 @@
 import { Database } from "bun:sqlite";
 import { beforeEach, describe, expect, test } from "bun:test";
+
 import type { EnvRecord } from "../server/utils/env";
-import type { BootMode } from "../shared/types/voicett";
 import {
     classifyD1Bucket,
     planScheduledCronWarmups,
@@ -12,7 +12,9 @@ import {
     runUptimeCronCheck,
 } from "../server/utils/uptime-monitor";
 import type { FetchLike } from "../server/utils/voicett-client";
-import { createSqliteD1, type SqliteTestD1 } from "./helpers/sqlite-d1";
+import type { BootMode } from "../shared/types/voicett";
+import { createSqliteD1 } from "./helpers/sqlite-d1";
+import type { SqliteTestD1 } from "./helpers/sqlite-d1";
 
 const SCHEMA_SQL = `
 CREATE TABLE uptime_minutes (
@@ -375,7 +377,8 @@ describe("Hybrid D1 uptime monitor (Cron + boot_id)", () => {
         await runUptimeCronCheck(env, {
             scheduledTimeMs: baseHourMs,
             nowFn: () => baseHourMs + 100,
-            fetchImpl: async () => healthResponse("boot-1", true, { bootMode: "cold", draining: false }),
+            fetchImpl: async () =>
+                healthResponse("boot-1", true, { bootMode: "cold", draining: false }),
             sleepImpl: noSleep,
         });
 
@@ -410,12 +413,21 @@ describe("Hybrid D1 uptime monitor (Cron + boot_id)", () => {
                     return new Response("swapping", { status: 502 });
                 }
                 if (cutoverCalls === 3) {
-                    return healthResponse("boot-2", false, { bootMode: "handoff_pending", draining: false });
+                    return healthResponse("boot-2", false, {
+                        bootMode: "handoff_pending",
+                        draining: false,
+                    });
                 }
                 if (cutoverCalls === 4) {
-                    return healthResponse("boot-2", true, { bootMode: "handoff_pending", draining: false });
+                    return healthResponse("boot-2", true, {
+                        bootMode: "handoff_pending",
+                        draining: false,
+                    });
                 }
-                return healthResponse("boot-2", true, { bootMode: "handoff_resumed", draining: false });
+                return healthResponse("boot-2", true, {
+                    bootMode: "handoff_resumed",
+                    draining: false,
+                });
             },
             sleepImpl: async (ms) => {
                 cutoverSleeps.push(ms);
@@ -642,7 +654,9 @@ describe("Hybrid D1 uptime monitor (Cron + boot_id)", () => {
         `);
 
         const nowMs = Date.UTC(2026, 11, 23, 0, 0, 0);
-        sqlite.query(`INSERT INTO session VALUES ('old', ?), ('fresh', ?)`).run(nowMs - 1_000, nowMs + 60_000);
+        sqlite
+            .query(`INSERT INTO session VALUES ('old', ?), ('fresh', ?)`)
+            .run(nowMs - 1_000, nowMs + 60_000);
         sqlite
             .query(`INSERT INTO verification VALUES ('old', ?), ('fresh', ?)`)
             .run(nowMs - 5_000, nowMs + 60_000);
@@ -661,12 +675,29 @@ describe("Hybrid D1 uptime monitor (Cron + boot_id)", () => {
 
         await pruneExpiredAuthRows(db, nowMs);
 
-        expect((sqlite.query(`SELECT COUNT(*) AS c FROM session`).get() as { c: number }).c).toBe(1);
-        expect((sqlite.query(`SELECT COUNT(*) AS c FROM verification`).get() as { c: number }).c).toBe(1);
-        expect((sqlite.query(`SELECT COUNT(*) AS c FROM oauth_access_token`).get() as { c: number }).c).toBe(2);
-        expect((sqlite.query(`SELECT COUNT(*) AS c FROM oauth_refresh_token`).get() as { c: number }).c).toBe(1);
-        expect((sqlite.query(`SELECT COUNT(*) AS c FROM oauth_client_assertion`).get() as { c: number }).c).toBe(1);
-        expect((sqlite.query(`SELECT COUNT(*) AS c FROM rate_limit`).get() as { c: number }).c).toBe(1);
+        expect((sqlite.query(`SELECT COUNT(*) AS c FROM session`).get() as { c: number }).c).toBe(
+            1,
+        );
+        expect(
+            (sqlite.query(`SELECT COUNT(*) AS c FROM verification`).get() as { c: number }).c,
+        ).toBe(1);
+        expect(
+            (sqlite.query(`SELECT COUNT(*) AS c FROM oauth_access_token`).get() as { c: number }).c,
+        ).toBe(2);
+        expect(
+            (sqlite.query(`SELECT COUNT(*) AS c FROM oauth_refresh_token`).get() as { c: number })
+                .c,
+        ).toBe(1);
+        expect(
+            (
+                sqlite.query(`SELECT COUNT(*) AS c FROM oauth_client_assertion`).get() as {
+                    c: number;
+                }
+            ).c,
+        ).toBe(1);
+        expect(
+            (sqlite.query(`SELECT COUNT(*) AS c FROM rate_limit`).get() as { c: number }).c,
+        ).toBe(1);
     });
 
     test("WP-H02: enforces total wall-clock elapsed budget (HTTP attempts + sleeps <= 20s) in probeBotHealth", async () => {

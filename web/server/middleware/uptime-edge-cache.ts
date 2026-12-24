@@ -1,10 +1,10 @@
 import { defineHandler } from "vite-hub/server";
+
 import { getEdgeCache, UPTIME_HTML_CACHE_URL } from "../utils/edge-cache";
 import { cancelResponseBody } from "../utils/http-client";
 import { isCacheableUptimeHtmlUrl } from "../utils/public-uptime";
 
-const DEFAULT_CLIENT_CACHE_CONTROL =
-    "public, max-age=30, s-maxage=60, stale-while-revalidate=300";
+const DEFAULT_CLIENT_CACHE_CONTROL = "public, max-age=30, s-maxage=60, stale-while-revalidate=300";
 
 interface UptimeRequestLike {
     method: string;
@@ -42,7 +42,8 @@ export default defineHandler(async (event) => {
         }
         const expiresAtMs = Number(cached.headers.get("x-uptime-expires-at") ?? "0");
         if (Number.isFinite(expiresAtMs) && expiresAtMs > Date.now()) {
-            const clientCc = cached.headers.get("x-uptime-client-cc") ?? DEFAULT_CLIENT_CACHE_CONTROL;
+            const clientCc =
+                cached.headers.get("x-uptime-client-cc") ?? DEFAULT_CLIENT_CACHE_CONTROL;
             const headers = new Headers(cached.headers);
             headers.delete("x-uptime-expires-at");
             headers.delete("x-uptime-client-cc");

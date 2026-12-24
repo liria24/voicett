@@ -1,4 +1,5 @@
 import { beforeEach, describe, expect, test } from "bun:test";
+
 import type { EnvRecord } from "../server/utils/env";
 import {
     VoicettApiError,
@@ -16,7 +17,7 @@ import type { FetchLike } from "../server/utils/voicett-client";
 
 function makeJwt(expUnixSec: number, sub = "worker"): string {
     const encode = (obj: object) =>
-        btoa(JSON.stringify(obj)).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/g, "");
+        btoa(JSON.stringify(obj)).replaceAll("+", "-").replaceAll("/", "_").replaceAll(/=+$/g, "");
     return `${encode({ alg: "ES256", typ: "JWT" })}.${encode({ sub, exp: expUnixSec })}.sig`;
 }
 
@@ -168,7 +169,11 @@ describe("voicett OIDC client", () => {
             }
             if (url.pathname === "/v1/admin/timeseries") {
                 return new Response(
-                    JSON.stringify({ timestamp: "2026-12-23T00:00:00Z", range: "24h", buckets: [] }),
+                    JSON.stringify({
+                        timestamp: "2026-12-23T00:00:00Z",
+                        range: "24h",
+                        buckets: [],
+                    }),
                     { status: 200 },
                 );
             }
@@ -265,7 +270,10 @@ describe("voicett OIDC client", () => {
             },
         };
 
-        const first = await fetchVoicettTimeSeries(env, "7d", { fetchImpl: mockFetch, token: "shared-jwt" });
+        const first = await fetchVoicettTimeSeries(env, "7d", {
+            fetchImpl: mockFetch,
+            token: "shared-jwt",
+        });
         const refreshed = await fetchVoicettTimeSeries(env, "7d", {
             fetchImpl: mockFetch,
             token: "shared-jwt",
@@ -291,8 +299,14 @@ describe("voicett OIDC client", () => {
             },
         };
 
-        const first = await fetchVoicettOverviewEnvelope(env, { fetchImpl: mockFetch, token: "shared-jwt" });
-        const second = await fetchVoicettOverviewEnvelope(env, { fetchImpl: mockFetch, token: "shared-jwt" });
+        const first = await fetchVoicettOverviewEnvelope(env, {
+            fetchImpl: mockFetch,
+            token: "shared-jwt",
+        });
+        const second = await fetchVoicettOverviewEnvelope(env, {
+            fetchImpl: mockFetch,
+            token: "shared-jwt",
+        });
         const forced = await fetchVoicettOverviewEnvelope(env, {
             fetchImpl: mockFetch,
             token: "shared-jwt",
@@ -349,7 +363,10 @@ describe("voicett OIDC client", () => {
             return new Response(errBody, { status: 500 });
         };
 
-        await fetchVoicettTimeSeries(env, "24h", { fetchImpl: cancelMockFetch, token: "shared-jwt" });
+        await fetchVoicettTimeSeries(env, "24h", {
+            fetchImpl: cancelMockFetch,
+            token: "shared-jwt",
+        });
         await fetchVoicettTimeSeries(env, "24h", {
             fetchImpl: cancelMockFetch,
             token: "shared-jwt",

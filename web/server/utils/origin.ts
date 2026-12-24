@@ -1,4 +1,5 @@
-import { type EnvRecord, readEnvString } from "./env";
+import { readEnvString } from "./env";
+import type { EnvRecord } from "./env";
 
 /**
  * Resolves the public origin for OAuth redirect URIs and trusted origins without hardcoding

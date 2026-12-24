@@ -1,19 +1,12 @@
 <script setup lang="ts">
-import {
-    type ChartCurve,
-    type ChartLinearGradient,
-    type ChartPoint,
-    areaY,
-    defineChart,
-    lineY,
-} from "@tanstack/charts";
+import { areaY, defineChart, lineY } from "@tanstack/charts";
+import type { ChartCurve, ChartLinearGradient, ChartPoint } from "@tanstack/charts";
 import { crosshair } from "@tanstack/charts/crosshair";
 import { dot } from "@tanstack/charts/dot";
 import { decorative } from "@tanstack/charts/mark/decorative";
 import { ruleX } from "@tanstack/charts/rule";
 import { scaleLinear } from "@tanstack/charts/scales/linear";
 import { scaleOrdinal } from "@tanstack/charts/scales/ordinal";
-import { computed, useId } from "vue";
 import {
     areaTopOpacity,
     computeNiceMax,
@@ -23,6 +16,7 @@ import {
     formatYAxisTick,
 } from "~~/shared/utils/chart-format";
 import { buildMonotonePath } from "~~/shared/utils/spline";
+
 import type { ChartSeries, ChartVerticalMarker } from "./LineChart.vue";
 
 interface PlotRow {
@@ -41,7 +35,7 @@ const props = defineProps<{
     aspectRatio: number;
 }>();
 
-const chartUid = useId().replace(/[^a-zA-Z0-9_-]/g, "");
+const chartUid = useId().replaceAll(/[^a-zA-Z0-9_-]/g, "");
 
 const monotoneCurve: ChartCurve = {
     line: (points) => buildMonotonePath(points.map(([x, y]) => ({ x, y }))),
@@ -51,7 +45,7 @@ const monotoneCurve: ChartCurve = {
         }
         const firstTop = top[0];
         const firstBottom = bottom[0];
-        const lastBottom = bottom[bottom.length - 1];
+        const lastBottom = bottom.at(-1);
         if (!firstTop || !firstBottom || !lastBottom) {
             return "";
         }
@@ -88,9 +82,7 @@ const seriesById = computed(() => {
 
 const validMarkers = computed<ChartVerticalMarker[]>(() => {
     const xMax = Math.max(0, props.labels.length - 1);
-    return (props.markers ?? []).filter(
-        (m) => Number.isFinite(m.x) && m.x >= 0 && m.x <= xMax,
-    );
+    return (props.markers ?? []).filter((m) => Number.isFinite(m.x) && m.x >= 0 && m.x <= xMax);
 });
 
 const chartDefinition = computed(() => {
@@ -109,7 +101,11 @@ const chartDefinition = computed(() => {
         x2: 0,
         y2: 1,
         stops: [
-            { offset: 0, color: s.color, opacity: areaTopOpacity(props.series.length, idx, s.dashed) },
+            {
+                offset: 0,
+                color: s.color,
+                opacity: areaTopOpacity(props.series.length, idx, s.dashed),
+            },
             { offset: 1, color: s.color, opacity: 0.01 },
         ],
     }));
@@ -314,7 +310,13 @@ const chartDefinition = computed(() => {
     const single = buildAxisMarks(props.series);
     return defineChart({
         ...commonConfig,
-        marks: [...single.areas, ...deployRuleMarks, ...single.lines, ...single.dots, crosshairMark],
+        marks: [
+            ...single.areas,
+            ...deployRuleMarks,
+            ...single.lines,
+            ...single.dots,
+            crosshairMark,
+        ],
         scales: {
             x: xScaleConfig,
             y: yScaleConfig,
@@ -439,7 +441,7 @@ function buildTooltipDisplay(points: readonly ChartPoint<unknown>[]): TooltipDis
         :ui="{
             root: 'select-none tabular-nums',
             tooltip:
-                'min-w-[164px] rounded-lg border border-neutral-200 bg-white/95 px-3 py-2 text-[13px] shadow-sm backdrop-blur-sm ring-0 dark:border-neutral-800 dark:bg-neutral-950/95',
+                'min-w-41 rounded-lg border border-neutral-200 bg-white/95 px-3 py-2 text-[13px] shadow-sm backdrop-blur-sm ring-0 dark:border-neutral-800 dark:bg-neutral-950/95',
         }"
     >
         <template #tooltip="{ points }">

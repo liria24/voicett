@@ -150,7 +150,7 @@ export function estimateMeanCpuMsFromQuantiles(worker: CloudflareWorkerSummary):
         const curr = points[i]!;
         integral += ((curr.p - prev.p) * (prev.value + curr.value)) / 2;
     }
-    const last = points[points.length - 1]!;
+    const last = points.at(-1)!;
     integral += (1 - last.p) * last.value;
 
     return Math.round(integral * 100) / 100;

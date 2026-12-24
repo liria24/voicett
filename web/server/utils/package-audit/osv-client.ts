@@ -6,17 +6,17 @@ import type {
 import { sortSecurityAlertsBySeverity } from "../../../shared/utils/security-alerts";
 import { isRecord } from "../env";
 import { fetchJsonWithTimeout } from "../http-client";
-import type { FetchLike } from "../voicett/transport";
 import { SOURCE_CONTROL_USER_AGENT } from "../source-control/config";
+import type { FetchLike } from "../voicett/transport";
 import {
     MAX_OSV_DETAIL_FETCHES,
     readOsvDetailCache,
     readOsvDetailMemory,
     runWithConcurrency,
-    type SubrequestBudget,
     SWR_WRITE_SUBREQUEST_RESERVE,
     writeOsvDetailCache,
 } from "./budget-cache";
+import type { SubrequestBudget } from "./budget-cache";
 import { mapOsvSeverity } from "./cvss";
 import type { ParsedManifestDependency } from "./manifest-parsers";
 import { REGISTRY_TIMEOUT_MS } from "./registry-client";
@@ -188,7 +188,7 @@ export async function queryOsvVulnerabilities(
     >();
 
     for (let i = 0; i < uniqueTargets.length; i++) {
-        const resultItem = batchRes.data.results[i];
+        const resultItem: unknown = batchRes.data.results[i];
         const target = uniqueTargets[i]!;
         if (!isRecord(resultItem) || !Array.isArray(resultItem.vulns)) {
             continue;

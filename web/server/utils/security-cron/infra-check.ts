@@ -1,15 +1,17 @@
 import { and, eq, inArray } from "drizzle-orm";
+
 import { securityIncidents } from "../../databases/default";
 import type { VoicettDatabase } from "../d1";
 import type { EnvRecord } from "../env";
-import type { FetchLike } from "../voicett/transport";
 import { fetchRailwayCostSnapshot } from "../railway-client";
 import {
     readRailwayMemoryPressureMiB,
     readRailwayMonthlyThreshold,
     resolveOpenIncidentsByFingerprint,
 } from "../security-store";
-import { RESTART_LOOP_WINDOW_SEC, type TriggerFn } from "./types";
+import type { FetchLike } from "../voicett/transport";
+import { RESTART_LOOP_WINDOW_SEC } from "./types";
+import type { TriggerFn } from "./types";
 import { countRecentRestarts } from "./uptime-check";
 
 async function listOpenInfraFingerprints(db: VoicettDatabase): Promise<Set<string>> {
@@ -103,11 +105,9 @@ export async function checkRailwayAnomalies(params: {
         if (memSeries && memSeries.points.length > 0) {
             const thresholdMiB = readRailwayMemoryPressureMiB(env);
             const thresholdGb = thresholdMiB / 1024;
-            const latestPoint = memSeries.points[memSeries.points.length - 1];
+            const latestPoint = memSeries.points.at(-1);
             const prevPoint =
-                memSeries.points.length >= 2
-                    ? (memSeries.points[memSeries.points.length - 2] ?? null)
-                    : null;
+                memSeries.points.length >= 2 ? (memSeries.points.at(-2) ?? null) : null;
             let peakVal = 0;
             for (const pt of memSeries.points) {
                 if (pt.value > peakVal) {

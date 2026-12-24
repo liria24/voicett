@@ -27,10 +27,7 @@ export const METRIC_MEASUREMENTS = ["CPU_USAGE", "MEMORY_USAGE_GB"] as const;
 // Railway published Hobby/Pro container metered rates (USD per usage unit returned by `usage`):
 // 30-day baseline = 43,200 minutes
 const MINUTES_PER_30D_MONTH = 30 * 24 * 60;
-const RAILWAY_UNIT_META: Record<
-    string,
-    { label: string; unit: string; usdPerUnit: number }
-> = {
+const RAILWAY_UNIT_META: Record<string, { label: string; unit: string; usdPerUnit: number }> = {
     CPU_USAGE: { label: "vCPU", unit: "vCPU·min", usdPerUnit: 20 / MINUTES_PER_30D_MONTH },
     MEMORY_USAGE_GB: { label: "Memory", unit: "GB·min", usdPerUnit: 10 / MINUTES_PER_30D_MONTH },
     DISK_USAGE_GB: { label: "Volume", unit: "GB·min", usdPerUnit: 0.15 / MINUTES_PER_30D_MONTH },
@@ -91,7 +88,8 @@ export function parseProjectBillingMeta(
         return null;
     }
     const createdAt =
-        typeof projectRaw.createdAt === "string" && Number.isFinite(Date.parse(projectRaw.createdAt))
+        typeof projectRaw.createdAt === "string" &&
+        Number.isFinite(Date.parse(projectRaw.createdAt))
             ? projectRaw.createdAt
             : null;
     const workspace = isRecord(projectRaw.workspace) ? projectRaw.workspace : null;
@@ -166,7 +164,9 @@ export function calculateRailwayRunRateBreakdown(params: {
     const projectCreatedMs = params.meta?.project_created_at
         ? Date.parse(params.meta.project_created_at)
         : Number.NaN;
-    const cycleStartMs = params.meta?.cycle_start ? Date.parse(params.meta.cycle_start) : Number.NaN;
+    const cycleStartMs = params.meta?.cycle_start
+        ? Date.parse(params.meta.cycle_start)
+        : Number.NaN;
     const cycleEndMs = params.meta?.cycle_end ? Date.parse(params.meta.cycle_end) : Number.NaN;
 
     let effectiveStartMs: number;

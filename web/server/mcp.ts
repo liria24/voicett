@@ -1,5 +1,6 @@
 import { defineMcpHooks } from "vite-hub/mcp";
 import { HTTPError } from "vite-hub/server";
+
 import { extractUserDiscordId, isBotOwner } from "./utils/owner";
 import { getRuntimeEnv, scheduleWaitUntil } from "./utils/runtime-env";
 import {

@@ -1,9 +1,6 @@
 <script setup lang="ts">
 import type { PublicUptimeResponse, UptimeWindow } from "~~/shared/types/voicett";
-import {
-    formatCalendarDayUtc,
-    formatDurationMinutes,
-} from "~~/shared/utils/format";
+import { formatCalendarDayUtc, formatDurationMinutes } from "~~/shared/utils/format";
 
 definePageMeta({
     auth: false,
@@ -172,7 +169,7 @@ const trackedSinceValue = computed(() => {
                 <div class="flex items-center gap-2.5">
                     <BrandIcon size="sm" />
                     <span
-                        class="text-[15px] font-semibold tracking-[-0.025em] text-neutral-950 dark:text-white"
+                        class="text-[15px] font-semibold tracking-tight text-neutral-950 dark:text-white"
                     >
                         voicett
                     </span>
@@ -203,7 +200,7 @@ const trackedSinceValue = computed(() => {
                             :class="statusMeta.dotClass"
                         />
                         <h1
-                            class="text-[19px] font-semibold tracking-[-0.025em] text-neutral-950 sm:text-[21px] dark:text-white"
+                            class="text-[19px] font-semibold tracking-tight text-neutral-950 sm:text-[21px] dark:text-white"
                         >
                             {{ statusMeta.heading }}
                         </h1>

@@ -13,11 +13,11 @@ import {
     setBoundedMapEntry,
     writeEdgeJsonCache,
 } from "../edge-cache";
-import { type EnvRecord, isRecord, readEnvString } from "../env";
+import { isRecord, readEnvString } from "../env";
+import type { EnvRecord } from "../env";
 import { fetchJsonWithTimeout } from "../http-client";
 import type { FetchLike } from "../voicett/transport";
 import {
-    type CachedProjectMeta,
     calculateRailwayRunRateBreakdown,
     DEFAULT_CYCLE_DAYS,
     METRIC_MEASUREMENTS,
@@ -30,6 +30,7 @@ import {
     USAGE_MEASUREMENTS,
     windowMsForRange,
 } from "./railway-calc";
+import type { CachedProjectMeta } from "./railway-calc";
 
 const RAILWAY_GRAPHQL_ENDPOINT = "https://backboard.railway.com/graphql/v2";
 const RAILWAY_CACHE_PREFIX = "/__internal-cache/railway-v5";
@@ -129,7 +130,8 @@ async function readCache<T extends { fetched_at: string }>(
         try {
             const cachedRes = await edgeCache.match(railwayEdgeRequest(namespace, cacheKey));
             if (cachedRes) {
-                const parsed = (await cachedRes.json()) as T;
+                const raw: unknown = await cachedRes.json();
+                const parsed = raw as T;
                 const expiresAt = computeExpiry(parsed);
                 if (expiresAt > nowMs) {
                     setBoundedRailwayCache(memMap, cacheKey, { value: parsed, expiresAt }, nowMs);
@@ -210,8 +212,7 @@ async function executeRailwayGraphQL(
         result.errors = raw.errors
             .filter((item): item is Record<string, unknown> => isRecord(item))
             .map((item) => ({
-                message:
-                    typeof item.message === "string" ? item.message : "unknown graphql error",
+                message: typeof item.message === "string" ? item.message : "unknown graphql error",
             }));
     }
     return result;
@@ -400,8 +401,13 @@ export async function fetchRailwayCostSnapshot(
 
     const loadMeta = async (): Promise<CachedProjectMeta | null> => {
         if (!options?.refresh) {
-            const hit = await readCache(metaMemoryCache, edgeCache, "meta", projectId, nowMs, (val) =>
-                computeMetaExpiry(val, nowMs),
+            const hit = await readCache(
+                metaMemoryCache,
+                edgeCache,
+                "meta",
+                projectId,
+                nowMs,
+                (val) => computeMetaExpiry(val, nowMs),
             );
             if (hit) {
                 return hit;

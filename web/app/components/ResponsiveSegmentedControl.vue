@@ -1,6 +1,5 @@
 <script setup lang="ts" generic="T extends string">
-import { computed } from "vue";
-import type { SegmentedOption } from "./SegmentedControl.vue";
+import type { SegmentedOption } from "~~/shared/types/dashboard";
 
 const props = withDefaults(
     defineProps<{

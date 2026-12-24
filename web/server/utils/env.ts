@@ -8,7 +8,7 @@ export type EnvRecord = Record<string, unknown>;
 
 export function readEnvString(env: EnvRecord, key: string): string | undefined {
     const raw = env[key];
-    const val = raw instanceof SecretEnv ? raw.unseal() : raw;
+    const val: unknown = raw instanceof SecretEnv ? raw.unseal() : raw;
     if (typeof val !== "string") {
         return undefined;
     }

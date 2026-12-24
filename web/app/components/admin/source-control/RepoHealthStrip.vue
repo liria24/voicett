@@ -1,10 +1,11 @@
 <script setup lang="ts">
-import { checkDotClass } from "~/utils/source-control-styles";
 import type {
     SourceControlRepoSummary,
     SourceControlSnapshot,
 } from "~~/shared/types/source-control";
 import { formatNumber } from "~~/shared/utils/format";
+
+import { checkDotClass } from "~/utils/source-control-styles";
 
 defineProps<{
     repos: SourceControlRepoSummary[];
@@ -31,7 +32,7 @@ const emit = defineEmits<{
         <div
             v-for="repo in repos"
             :key="repo.full_name"
-            class="group relative flex min-h-[82px] flex-col justify-between transition-colors duration-150"
+            class="group relative flex min-h-20.5 flex-col justify-between transition-colors duration-150"
             :class="
                 selectedRepo === repo.full_name
                     ? 'bg-neutral-100/90 dark:bg-neutral-900'
@@ -87,9 +88,7 @@ const emit = defineEmits<{
                     <template v-else>
                         {{ formatNumber(repo.pull_request_count) }} PRs ·
                         {{ formatNumber(repo.issue_count) }} issues ·
-                        {{
-                            formatNumber(alertCountByRepo.get(repo.full_name.toLowerCase()) ?? 0)
-                        }}
+                        {{ formatNumber(alertCountByRepo.get(repo.full_name.toLowerCase()) ?? 0) }}
                         alerts<template v-if="outdatedCountByRepo !== null">
                             ·
                             {{

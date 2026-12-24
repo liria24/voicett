@@ -1,5 +1,4 @@
 <script setup lang="ts">
-import type { ChartSeries, ChartVerticalMarker } from "~/components/LineChart.vue";
 import type { CloudflareCostSnapshot } from "~~/shared/types/cloudflare";
 import {
     formatBytes,
@@ -8,6 +7,8 @@ import {
     formatPercent,
     formatUsd,
 } from "~~/shared/utils/format";
+
+import type { ChartSeries, ChartVerticalMarker } from "~/components/LineChart.vue";
 
 defineProps<{
     web: CloudflareCostSnapshot | null;
@@ -197,7 +198,7 @@ function formatTriggerLabel(raw: string | undefined): string {
 
                         <template v-if="web.d1">
                             <p
-                                class="text-[22px] font-semibold leading-none tracking-[-0.025em] tabular-nums text-neutral-950 dark:text-white"
+                                class="text-[22px] font-semibold leading-none tracking-tight tabular-nums text-neutral-950 dark:text-white"
                             >
                                 {{ formatBytes(web.d1.database_size_bytes) }}
                                 <span

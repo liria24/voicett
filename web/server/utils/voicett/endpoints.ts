@@ -18,13 +18,12 @@ import type { EnvRecord } from "../env";
 import { VoicettApiError } from "./auth";
 import {
     cachedVoicettRead,
-    type FetchLike,
     invalidateVoicettReadPrefix,
     requestVoicettJson,
     VOICETT_NEGATIVE_CACHE_TTL_MS,
     VOICETT_READ_CACHE_TTL_MS,
-    type VoicettRequestOptions,
 } from "./transport";
+import type { FetchLike, VoicettRequestOptions } from "./transport";
 
 const FALLBACK_HEALTH_TIMEOUT_MS = 1500;
 

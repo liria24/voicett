@@ -1,5 +1,12 @@
 import { desc, sql } from "drizzle-orm";
-import { index, integer, primaryKey, sqliteTable, text, uniqueIndex } from "drizzle-orm/sqlite-core";
+import {
+    index,
+    integer,
+    primaryKey,
+    sqliteTable,
+    text,
+    uniqueIndex,
+} from "drizzle-orm/sqlite-core";
 import { defineDatabase } from "vite-hub/database";
 
 export const uptimeMinutes = sqliteTable("uptime_minutes", {
@@ -139,7 +146,9 @@ export const securityMonitorState = sqliteTable("security_monitor_state", {
     lastScCheckAt: integer("last_sc_check_at").notNull().default(0),
     lastFeedbackScanId: integer("last_feedback_scan_id").notNull().default(0),
     consecutiveDownMinutes: integer("consecutive_down_minutes").notNull().default(0),
-    consecutiveDisconnectedMinutes: integer("consecutive_disconnected_minutes").notNull().default(0),
+    consecutiveDisconnectedMinutes: integer("consecutive_disconnected_minutes")
+        .notNull()
+        .default(0),
 });
 
 export default defineDatabase({

@@ -1,9 +1,7 @@
-import type {
-    SecurityIncidentItem,
-    SecurityIncidentSeverity,
-} from "../../shared/types/security";
+import type { SecurityIncidentItem, SecurityIncidentSeverity } from "../../shared/types/security";
 import { DEFAULT_EDGE_CACHE_ORIGIN } from "./edge-cache";
-import { type EnvRecord, readEnvString } from "./env";
+import { readEnvString } from "./env";
+import type { EnvRecord } from "./env";
 import { cancelResponseBody, fetchWithTimeout } from "./http-client";
 import { resolvePublicOrigin } from "./origin";
 import { sanitizeBoundedText } from "./security-request";
@@ -109,7 +107,7 @@ function formatEvidenceFields(
         }
         fields.push({
             name: clampText(key, 64),
-            value: clampText(`\`${rendered.replace(/`/g, "'")}\``, 256),
+            value: clampText(`\`${rendered.replaceAll("`", "'")}\``, 256),
             inline: rendered.length <= 36,
         });
         if (fields.length >= 6) {

@@ -1,4 +1,5 @@
 import { beforeEach, describe, expect, test } from "bun:test";
+
 import type { EnvRecord } from "../server/utils/env";
 import {
     RAILWAY_DEGRADED_CACHE_TTL_MS,
@@ -10,8 +11,8 @@ import {
     parseProjectBillingMeta,
     resetRailwayCacheForTest,
 } from "../server/utils/railway-client";
-import { formatCycleRangeUtc } from "../shared/utils/format";
 import type { FetchLike } from "../server/utils/voicett-client";
+import { formatCycleRangeUtc } from "../shared/utils/format";
 
 const DAY_MS = 24 * 3600 * 1000;
 
@@ -336,7 +337,11 @@ describe("Railway GraphQL cost client", () => {
         };
 
         const a = await fetchRailwayCostSnapshot(env, { range: "24h", nowMs, fetchImpl });
-        const b = await fetchRailwayCostSnapshot(env, { range: "7d", nowMs: nowMs + 500, fetchImpl });
+        const b = await fetchRailwayCostSnapshot(env, {
+            range: "7d",
+            nowMs: nowMs + 500,
+            fetchImpl,
+        });
         expect(a.estimated_monthly_usd).toBe(3.15);
         expect(b.estimated_monthly_usd).toBe(3.15);
         // Sequential reuse hits resolved core + meta caches (1 meta + 1 core + 1 24h + 1 7d = 4 total)
@@ -499,7 +504,11 @@ describe("Railway GraphQL cost client", () => {
         };
         const nowMs = Date.parse("2026-12-20T00:00:00Z");
 
-        const snap1 = await fetchRailwayCostSnapshot(env, { range: "24h", nowMs, fetchImpl: mockFetch });
+        const snap1 = await fetchRailwayCostSnapshot(env, {
+            range: "24h",
+            nowMs,
+            fetchImpl: mockFetch,
+        });
         expect(snap1.available).toBe(true);
         expect(snap1.error).toBe("Railway API returned an error.");
         expect(snap1.error).not.toContain("pg://secret-host");

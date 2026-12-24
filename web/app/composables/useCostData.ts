@@ -1,19 +1,14 @@
-import { computed, onBeforeUnmount, onMounted, ref, shallowRef } from "vue";
-import type { ChartSeries, ChartVerticalMarker } from "~/components/LineChart.vue";
-import type { SegmentedOption } from "~/components/SegmentedControl.vue";
-import { adminClientCache } from "~/utils/admin-cache";
 import type { CloudflareCostSnapshot } from "~~/shared/types/cloudflare";
-import type { OverviewEnvelope } from "~~/shared/types/dashboard";
-import {
-    COST_RANGES,
-    type CostRange,
-    type RailwayCostSnapshot,
-} from "~~/shared/types/railway";
+import type {
+    ChartSeries,
+    ChartVerticalMarker,
+    OverviewEnvelope,
+    SegmentedOption,
+} from "~~/shared/types/dashboard";
+import { COST_RANGES } from "~~/shared/types/railway";
+import type { CostRange, RailwayCostSnapshot } from "~~/shared/types/railway";
 import type { AdminGuildsResponse } from "~~/shared/types/voicett";
-import {
-    mergeDualMetricSeries,
-    projectEventsToChartMarkers,
-} from "~~/shared/utils/chart-markers";
+import { mergeDualMetricSeries, projectEventsToChartMarkers } from "~~/shared/utils/chart-markers";
 import {
     formatCycleRangeUtc,
     formatDateTime,
@@ -22,6 +17,8 @@ import {
     formatShortTime,
     formatUsd,
 } from "~~/shared/utils/format";
+
+import { adminClientCache } from "~/utils/admin-cache";
 
 const COST_CACHE_TTL_MS = 120_000;
 const OVERVIEW_CACHE_TTL_MS = 30_000;

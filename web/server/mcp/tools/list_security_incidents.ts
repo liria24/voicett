@@ -1,5 +1,6 @@
 import { defineMcpTool } from "vite-hub/mcp";
 import { z } from "zod";
+
 import { UNTRUSTED_SECURITY_TELEMETRY_NOTICE } from "../../../shared/utils/prompt-injection";
 import { getRuntimeEnv } from "../../utils/runtime-env";
 import { querySecuritySnapshot } from "../../utils/security-store";
@@ -20,10 +21,7 @@ export default defineMcpTool({
             .max(100)
             .default(30)
             .describe("Maximum number of incidents to return."),
-        include_events: z
-            .boolean()
-            .default(true)
-            .describe("Include recent security audit events."),
+        include_events: z.boolean().default(true).describe("Include recent security audit events."),
         event_limit: z
             .number()
             .int()

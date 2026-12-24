@@ -1,4 +1,5 @@
 import { asc, gte } from "drizzle-orm";
+
 import type {
     AdminUptimeBucket,
     AdminUptimeResponse,
@@ -7,7 +8,8 @@ import type {
     UptimeWindow,
 } from "../../../shared/types/voicett";
 import { uptimeHourly } from "../../databases/default";
-import { toAppDatabase, type VoicettDatabaseInput } from "../d1";
+import { toAppDatabase } from "../d1";
+import type { VoicettDatabaseInput } from "../d1";
 import type { MinuteCheckStatus } from "./probe";
 
 interface NormalizedHourlyRow {

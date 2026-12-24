@@ -44,9 +44,7 @@ function computeCvss3BaseScore(metrics: Map<string, string>): number | null {
 
     const iss = 1 - (1 - c) * (1 - i) * (1 - a);
     const impact =
-        scope === "U"
-            ? 6.42 * iss
-            : 7.52 * (iss - 0.029) - 3.25 * Math.pow(iss - 0.02, 15);
+        scope === "U" ? 6.42 * iss : 7.52 * (iss - 0.029) - 3.25 * Math.pow(iss - 0.02, 15);
     if (impact <= 0) {
         return 0;
     }

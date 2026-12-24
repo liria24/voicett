@@ -2,12 +2,9 @@ import { SecretEnv, seal, unseal } from "vite-hub/env";
 import { runWithCloudflareEnv } from "vite-hub/env/server";
 import type { Duration, ViteHubContext } from "vite-hub/runtime";
 import { z } from "zod";
-import {
-    type EnvRecord,
-    isRecord,
-    readDiscordClientId,
-    readDiscordClientSecret,
-} from "./env";
+
+import { isRecord, readDiscordClientId, readDiscordClientSecret } from "./env";
+import type { EnvRecord } from "./env";
 import { fetchJsonWithTimeout } from "./http-client";
 import { resolvePublicOrigin } from "./origin";
 import type { FetchLike } from "./voicett-client";

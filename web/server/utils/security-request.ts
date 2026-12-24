@@ -1,4 +1,5 @@
 import type { H3Event } from "vite-hub/server";
+
 import { isRecord } from "./env";
 
 export interface RequestLike {
@@ -248,7 +249,7 @@ function decodePathnameSafely(pathname: string): string {
     try {
         return decodeURIComponent(pathname);
     } catch {
-        return pathname.replace(/%[0-9a-fA-F]{2}/g, (match) => {
+        return pathname.replaceAll(/%[0-9a-fA-F]{2}/g, (match) => {
             try {
                 return decodeURIComponent(match);
             } catch {
@@ -264,7 +265,7 @@ function normalizeProbePathname(pathname: string): string {
         current = decodePathnameSafely(current);
     }
     if (current.includes("//")) {
-        current = current.replace(/\/{2,}/g, "/");
+        current = current.replaceAll(/\/{2,}/g, "/");
     }
     return current;
 }
@@ -276,7 +277,9 @@ function matchesRoutePrefix(path: string, prefix: string): boolean {
 /**
  * Classifies well-known autonomous scanner probe paths with O(1) prefix rejection for normal routes.
  */
-export function classifyHighRiskProbePath(pathname: string): "secret_probe" | "scanner_probe" | null {
+export function classifyHighRiskProbePath(
+    pathname: string,
+): "secret_probe" | "scanner_probe" | null {
     const normalized = normalizeProbePathname(pathname);
     if (
         normalized.length <= 1 ||

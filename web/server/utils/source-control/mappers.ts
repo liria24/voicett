@@ -1,4 +1,5 @@
 import type { SecurityAlert, Thread } from "forges";
+
 import type {
     SecurityAlertKind,
     SecurityAlertSource,
@@ -75,10 +76,7 @@ export function mapAlertKindToSource(kind: SecurityAlertKind): SecurityAlertSour
     }
 }
 
-export function collectAdvisoryIdsFromString(
-    input: string | undefined,
-    target: Set<string>,
-): void {
+export function collectAdvisoryIdsFromString(input: string | undefined, target: Set<string>): void {
     if (!input) {
         return;
     }
@@ -246,8 +244,7 @@ export function filterSourceControlSnapshot(
     if (!repoFilter) {
         return snapshot;
     }
-    const matches = (itemRepo: string | undefined) =>
-        (itemRepo ?? "").toLowerCase() === repoFilter;
+    const matches = (itemRepo: string | undefined) => (itemRepo ?? "").toLowerCase() === repoFilter;
     const filteredRepos = snapshot.repos.filter((r) => matches(r.full_name));
     const filteredAlerts = snapshot.security_alerts.filter((a) => matches(a.repo));
 

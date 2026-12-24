@@ -1,5 +1,6 @@
 import { defineMcpTool } from "vite-hub/mcp";
 import { z } from "zod";
+
 import { UNTRUSTED_SECURITY_TELEMETRY_NOTICE } from "../../../shared/utils/prompt-injection";
 import { getRuntimeEnv } from "../../utils/runtime-env";
 import { fetchOptionalBotSecurity, querySecuritySummary } from "../../utils/security-store";
@@ -16,7 +17,9 @@ export default defineMcpTool({
         refresh: z
             .boolean()
             .default(false)
-            .describe("Bypass the 10-second edge read cache when querying Go bot security counters."),
+            .describe(
+                "Bypass the 10-second edge read cache when querying Go bot security counters.",
+            ),
     }),
     annotations: {
         readOnlyHint: true,

@@ -1,11 +1,12 @@
 <script setup lang="ts">
+import { formatNumber } from "~~/shared/utils/format";
+
 import {
     ECOSYSTEM_FILTER_OPTIONS,
     PACKAGE_VIEW_OPTIONS,
     SECURITY_FILTER_OPTIONS,
     THREAD_STATE_OPTIONS,
 } from "~/composables/useSourceControlData";
-import { formatNumber } from "~~/shared/utils/format";
 
 definePageMeta({
     layout: "admin",
@@ -156,7 +157,7 @@ const {
 
         <!-- Unified Tabbed Workspace (prevents cross-section cumulative layout shift) -->
         <section
-            class="mt-6 flex min-h-[420px] flex-col rounded-xl border border-neutral-200 bg-white dark:border-neutral-800 dark:bg-neutral-950"
+            class="mt-6 flex min-h-105 flex-col rounded-xl border border-neutral-200 bg-white dark:border-neutral-800 dark:bg-neutral-950"
         >
             <!-- Tab bar & active view filters -->
             <div
@@ -253,7 +254,9 @@ const {
                     :scanners="allScannerStatuses"
                     :alerts="filteredSecurityAlerts"
                     :open-snapshot="openSnapshot"
-                    :pending="(snapshotPending || packagesPending) && filteredSecurityAlerts.length === 0"
+                    :pending="
+                        (snapshotPending || packagesPending) && filteredSecurityAlerts.length === 0
+                    "
                     :loading="isLoading"
                     :error-message="errorMessage"
                     :is-multi-repo-scope="isMultiRepoScope"

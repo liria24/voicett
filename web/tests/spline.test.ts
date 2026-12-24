@@ -1,4 +1,5 @@
 import { describe, expect, test } from "bun:test";
+
 import { buildMonotonePath, buildMonotonePaths } from "../shared/utils/spline";
 
 describe("Monotone cubic spline path builder", () => {

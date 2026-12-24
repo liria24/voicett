@@ -1,4 +1,5 @@
 import { defineHandler } from "vite-hub/server";
+
 import type { InviteCallbackProps } from "../../../shared/types/dashboard";
 import {
     INVITE_STATE_COOKIE_NAME,

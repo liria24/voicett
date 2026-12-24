@@ -1,20 +1,15 @@
 import type { ForgeProvider } from "forges";
+
 import { isRecord } from "../env";
 import { escapeGraphqlString, fetchJsonWithTimeout } from "../http-client";
-import type { FetchLike } from "../voicett/transport";
-import {
-    type RepoSlug,
-    SOURCE_CONTROL_USER_AGENT,
-    type SourceControlConfig,
-} from "../source-control/config";
+import { SOURCE_CONTROL_USER_AGENT } from "../source-control/config";
+import type { RepoSlug, SourceControlConfig } from "../source-control/config";
 import { getCachedInstallationToken, makeRepoRef } from "../source-control/github-auth";
-import { type SubrequestBudget, SWR_WRITE_SUBREQUEST_RESERVE } from "./budget-cache";
-import {
-    parseCargoToml,
-    type ParsedManifestDependency,
-    parseGoMod,
-    parsePackageJson,
-} from "./manifest-parsers";
+import type { FetchLike } from "../voicett/transport";
+import { SWR_WRITE_SUBREQUEST_RESERVE } from "./budget-cache";
+import type { SubrequestBudget } from "./budget-cache";
+import { parseCargoToml, parseGoMod, parsePackageJson } from "./manifest-parsers";
+import type { ParsedManifestDependency } from "./manifest-parsers";
 
 const GITHUB_MANIFEST_TIMEOUT_MS = 10_000;
 const USER_AGENT_HEADERS = { "user-agent": SOURCE_CONTROL_USER_AGENT };
@@ -99,7 +94,11 @@ export async function fetchRepoManifestsViaGraphQL(
                 GITHUB_MANIFEST_TIMEOUT_MS,
                 { defaultHeaders: USER_AGENT_HEADERS },
             ).catch((err: unknown) => {
-                console.warn("[package-audit] manifest GraphQL request failed", firstRepo.owner, err);
+                console.warn(
+                    "[package-audit] manifest GraphQL request failed",
+                    firstRepo.owner,
+                    err,
+                );
                 return {
                     ok: false,
                     status: 0,

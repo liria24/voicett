@@ -1,6 +1,9 @@
-import { getHostBinding, getRuntimeContext, type ViteHubContext } from "vite-hub/runtime";
+import { getHostBinding, getRuntimeContext } from "vite-hub/runtime";
+import type { ViteHubContext } from "vite-hub/runtime";
 import type { H3Event } from "vite-hub/server";
-import { appEnv, type AppServerEnv } from "../env";
+
+import { appEnv } from "../env";
+import type { AppServerEnv } from "../env";
 import type { EnvRecord, OidcTokenBinding } from "./env";
 
 const envByCarrier = new WeakMap<object, EnvRecord>();

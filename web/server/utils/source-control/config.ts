@@ -1,6 +1,8 @@
 import type { FetchLike as ForgeFetchLike } from "forges";
+
 import type { SourceControlThreadState } from "../../../shared/types/source-control";
-import { type EnvRecord, readEnvCsv, readEnvString } from "../env";
+import { readEnvCsv, readEnvString } from "../env";
+import type { EnvRecord } from "../env";
 
 export const DEFAULT_SOURCE_CONTROL_REPO = "liria24/voicett";
 export const DEFAULT_SOURCE_CONTROL_REPOS = [
@@ -67,7 +69,10 @@ export function normalizePrivateKeyPem(raw: string): string {
     ) {
         trimmed = trimmed.slice(1, -1).trim();
     }
-    return trimmed.replace(/\\r\\n/g, "\n").replace(/\\n/g, "\n").replace(/\r\n/g, "\n");
+    return trimmed
+        .replaceAll(String.raw`\r\n`, "\n")
+        .replaceAll(String.raw`\n`, "\n")
+        .replaceAll("\r\n", "\n");
 }
 
 function parseRepoSlug(raw: string | undefined): {

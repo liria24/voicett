@@ -4,10 +4,11 @@ import type {
     SecurityIncidentSeverity,
 } from "../../../shared/types/security";
 import { assessPromptInjection } from "../../../shared/utils/prompt-injection";
-import { type EnvRecord, isRecord } from "../env";
-import type { FetchLike } from "../voicett/transport";
+import { isRecord } from "../env";
+import type { EnvRecord } from "../env";
 import type { SecurityIncidentInput, SecurityMonitorStateRow } from "../security-store";
 import { fetchVoicettFeedback, fetchVoicettSecurity } from "../voicett-client";
+import type { FetchLike } from "../voicett/transport";
 import type { TriggerFn } from "./types";
 
 function parseCountersJson(raw: string | null): GoSecurityCounters | null {
@@ -124,7 +125,8 @@ async function evaluateGoSecurityDelta(
             category: "bot_abuse",
             severity: "medium",
             title: `Guild-only DM interaction abuse spike (+${dDmRejected} in 5m)`,
-            description: "Repeated attempts to invoke guild-only slash commands or components in DM.",
+            description:
+                "Repeated attempts to invoke guild-only slash commands or components in DM.",
             eventType: "bot_dm_rejected_spike",
             delta: dDmRejected,
             total: c.dm_rejected,
@@ -135,7 +137,8 @@ async function evaluateGoSecurityDelta(
             category: "bot_abuse",
             severity: "medium",
             title: `Discord permission-denied spike (+${dPermDenied} in 5m)`,
-            description: "High volume of unauthorized settings, dictionary, or VC control attempts.",
+            description:
+                "High volume of unauthorized settings, dictionary, or VC control attempts.",
             eventType: "bot_perm_denied_spike",
             delta: dPermDenied,
             total: c.permission_denied,
@@ -146,7 +149,8 @@ async function evaluateGoSecurityDelta(
             category: "bot_abuse",
             severity: "medium",
             title: `/feedback spam attempts detected (+${dFbCooldown} cooldown hits)`,
-            description: "Repeated feedback submissions hit the per-user cooldown within 5 minutes.",
+            description:
+                "Repeated feedback submissions hit the per-user cooldown within 5 minutes.",
             eventType: "bot_feedback_spam",
             delta: dFbCooldown,
             total: c.feedback_cooldown_hits,
@@ -157,7 +161,8 @@ async function evaluateGoSecurityDelta(
             category: "bot_abuse",
             severity: "medium",
             title: `Repeated invalid dictionary regex attempts (+${dInvalidRegex} in 5m)`,
-            description: "Multiple malformed or empty-matching regex dictionary entries were rejected.",
+            description:
+                "Multiple malformed or empty-matching regex dictionary entries were rejected.",
             eventType: "bot_dict_regex_abuse",
             delta: dInvalidRegex,
             total: c.dict_invalid_regex,
@@ -168,7 +173,8 @@ async function evaluateGoSecurityDelta(
             category: "bot_abuse",
             severity: "medium",
             title: `Unusual bot guild join surge (+${dGuildJoins} in 5m)`,
-            description: "voicett was added to an unusually high number of Discord servers in 5 minutes.",
+            description:
+                "voicett was added to an unusually high number of Discord servers in 5 minutes.",
             eventType: "bot_guild_join_surge",
             delta: dGuildJoins,
             total: c.guild_joins,
@@ -179,7 +185,8 @@ async function evaluateGoSecurityDelta(
             category: "bot_abuse",
             severity: "medium",
             title: `TTS enqueue error spike (+${dTtsErrors} in 5m)`,
-            description: "Elevated TTS queue overflow or enqueue errors detected (possible chat flood).",
+            description:
+                "Elevated TTS queue overflow or enqueue errors detected (possible chat flood).",
             eventType: "bot_tts_enqueue_spike",
             delta: dTtsErrors,
             total: c.tts_enqueue_errors,

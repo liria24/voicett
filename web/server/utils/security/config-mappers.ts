@@ -14,7 +14,8 @@ import type {
 } from "../../../shared/types/security";
 import { securityEvents } from "../../databases/default";
 import type { VoicettDatabase } from "../d1";
-import { type EnvRecord, isRecord, readEnvCsv, readEnvString } from "../env";
+import { isRecord, readEnvCsv, readEnvString } from "../env";
+import type { EnvRecord } from "../env";
 import { readAlertMinSeverity, readSecurityWebhookUrl } from "../security-notifier";
 import { sanitizeBoundedText } from "../security-request";
 import type {
@@ -74,14 +75,25 @@ export function normalizeIncidentSeverity(raw: string): SecurityIncidentSeverity
 }
 
 function normalizeSeverity(raw: string): SecurityEventSeverity {
-    if (raw === "info" || raw === "low" || raw === "medium" || raw === "high" || raw === "critical") {
+    if (
+        raw === "info" ||
+        raw === "low" ||
+        raw === "medium" ||
+        raw === "high" ||
+        raw === "critical"
+    ) {
         return raw;
     }
     return "info";
 }
 
 function normalizeStatus(raw: string): SecurityIncidentStatus {
-    if (raw === "open" || raw === "acknowledged" || raw === "resolved" || raw === "false_positive") {
+    if (
+        raw === "open" ||
+        raw === "acknowledged" ||
+        raw === "resolved" ||
+        raw === "false_positive"
+    ) {
         return raw;
     }
     return "open";
@@ -195,10 +207,15 @@ export function aggregateCounts(rows: readonly CountRow[]): SecurityIncidentCoun
         const cnt = Number(row.cnt ?? 0);
         if (row.status === "open") {
             counts.open_total += cnt;
-            if (row.severity === "critical") counts.open_critical += cnt;
-            else if (row.severity === "high") counts.open_high += cnt;
-            else if (row.severity === "medium") counts.open_medium += cnt;
-            else if (row.severity === "low") counts.open_low += cnt;
+            if (row.severity === "critical") {
+                counts.open_critical += cnt;
+            } else if (row.severity === "high") {
+                counts.open_high += cnt;
+            } else if (row.severity === "medium") {
+                counts.open_medium += cnt;
+            } else if (row.severity === "low") {
+                counts.open_low += cnt;
+            }
         } else if (row.status === "acknowledged") {
             counts.acknowledged_total += cnt;
         } else if (row.status === "resolved") {

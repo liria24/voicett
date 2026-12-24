@@ -1,4 +1,5 @@
 import { describe, expect, test } from "bun:test";
+
 import {
     assessPromptInjection,
     detectSensitiveSecretPatterns,
@@ -74,12 +75,12 @@ describe("DLP sensitive secret pattern detection", () => {
     });
 
     test("blocks PEM keys, GitHub PATs, Discord webhooks, JWTs, and tracking images", () => {
-        expect(
-            detectSensitiveSecretPatterns("-----BEGIN RSA PRIVATE KEY-----\nMIIE..."),
-        ).toContain("private_key_pem");
-        expect(
-            detectSensitiveSecretPatterns("token=ghp_1234567890abcdef1234567890"),
-        ).toContain("github_token");
+        expect(detectSensitiveSecretPatterns("-----BEGIN RSA PRIVATE KEY-----\nMIIE...")).toContain(
+            "private_key_pem",
+        );
+        expect(detectSensitiveSecretPatterns("token=ghp_1234567890abcdef1234567890")).toContain(
+            "github_token",
+        );
         expect(
             detectSensitiveSecretPatterns(
                 "https://discord.com/api/webhooks/123456789012345678/abcdefghijklmnopqrstuvwxyz123456",

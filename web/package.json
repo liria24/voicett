@@ -3,11 +3,18 @@
     "private": true,
     "type": "module",
     "scripts": {
+        "postinstall": "nuxt prepare",
         "dev": "nuxt dev",
         "build": "nuxt build",
         "prepare": "nuxt prepare",
+        "deploy": "node scripts/d1-migrate.ts && wrangler deploy --config .output/server/wrangler.json --keep-vars",
         "typecheck": "nuxt typecheck",
-        "lint": "oxlint --deny typescript/no-explicit-any app server shared tests nuxt.config.ts",
+        "format": "vp fmt",
+        "format:check": "vp fmt --check",
+        "lint": "vp lint",
+        "lint:tailwind": "node scripts/check-tailwind-canonical.ts",
+        "lint:tailwind:fix": "node scripts/check-tailwind-canonical.ts --fix",
+        "check:doctor": "vite-doctor . --config doctor.config.ts --format text --rules nuxt/fetch/no-raw-fetch-in-setup,nuxt/routing/prefer-nuxt-useroute,vitehub/no-internal-imports,vitehub/no-server-imports-in-client,vitehub/destructure-result-tuples,vitehub/unseal-secret-env,vitehub/no-literal-credentials,vitehub/await-async-helpers,vitehub/valid-vitehub-options,vitehub/no-nuxthub-leftovers,vitehub/prefer-vite-hub-imports",
         "test": "bun test tests"
     },
     "dependencies": {
@@ -29,13 +36,22 @@
         "zod": "^4.6.6"
     },
     "devDependencies": {
+        "@cloudflare/oxlint-config": "0.4.0",
         "@cloudflare/workers-types": "^5",
-        "@types/bun": "latest",
+        "@tailwindcss/node": "^4.3.5",
+        "@types/bun": "1.5.0",
         "drizzle-kit": "1.0.0-rc.6",
         "forges": "^0.4.1",
-        "oxlint": "^1.99.0",
+        "oxc-parser": "^0.164.0",
         "typescript": "^6.0.3",
+        "vite-doctor": "0.9.6",
+        "vite-plus": "1.12.0",
         "vue-tsc": "^3.4.4",
         "wrangler": "^4"
+    },
+    "overrides": {
+        "@better-auth/drizzle-adapter": "$better-auth",
+        "@better-auth/oauth-provider": "$better-auth",
+        "better-auth": "$better-auth"
     }
 }

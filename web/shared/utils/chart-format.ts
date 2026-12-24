@@ -37,7 +37,7 @@ export function computeXTickValues(count: number): number[] {
     for (let i = 0; i < count; i += step) {
         out.push(i);
     }
-    if (out[out.length - 1] !== count - 1) {
+    if (out.at(-1) !== count - 1) {
         out.push(count - 1);
     }
     return out;

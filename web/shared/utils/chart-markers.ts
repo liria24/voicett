@@ -77,7 +77,7 @@ export function projectEventsToChartMarkers(
         return [];
     }
     const minTs = timestamps[0]!;
-    const maxTs = timestamps[timestamps.length - 1]!;
+    const maxTs = timestamps.at(-1)!;
     if (maxTs <= minTs) {
         return [];
     }

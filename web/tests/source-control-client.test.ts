@@ -2,8 +2,15 @@ import { Database } from "bun:sqlite";
 import { beforeEach, describe, expect, test } from "bun:test";
 import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
+
 import { fake } from "forges/fake";
+
 import type { EnvRecord } from "../server/utils/env";
+import {
+    readSwrCache,
+    scheduleSwrRevalidation,
+    writeSwrCache,
+} from "../server/utils/source-control-cache";
 import {
     createConditionalGitHubRestFetch,
     createGitHubUserAgentFetch,
@@ -23,12 +30,8 @@ import {
     SOURCE_CONTROL_USER_AGENT,
     SourceControlError,
 } from "../server/utils/source-control-client";
-import {
-    readSwrCache,
-    scheduleSwrRevalidation,
-    writeSwrCache,
-} from "../server/utils/source-control-cache";
-import { createSqliteD1, execDrizzleMigrationSql, type SqliteTestD1 } from "./helpers/sqlite-d1";
+import { createSqliteD1, execDrizzleMigrationSql } from "./helpers/sqlite-d1";
+import type { SqliteTestD1 } from "./helpers/sqlite-d1";
 
 const SOURCE_CONTROL_CACHE_MIGRATION_SQL = readFileSync(
     resolve(
@@ -41,8 +44,7 @@ const SOURCE_CONTROL_CACHE_MIGRATION_SQL = readFileSync(
 function createTestEnv(overrides?: EnvRecord): EnvRecord {
     return {
         FORGES_GITHUB_APP_ID: "123456",
-        FORGES_GITHUB_PRIVATE_KEY:
-            "-----BEGIN PRIVATE KEY-----\\nMIIBVQIBADANBgkqhkiG9w0BAQEFAASCAT8wggE7AgEAAkEA\\n-----END PRIVATE KEY-----",
+        FORGES_GITHUB_PRIVATE_KEY: String.raw`-----BEGIN PRIVATE KEY-----\nMIIBVQIBADANBgkqhkiG9w0BAQEFAASCAT8wggE7AgEAAkEA\n-----END PRIVATE KEY-----`,
         FORGES_GITHUB_INSTALLATION_ID: "987654",
         FORGES_GITHUB_REPOS: "liria24/voicett",
         ...overrides,
@@ -59,9 +61,9 @@ function createMockD1(): {
     const db = createSqliteD1(sqlite);
     const rows = {
         get size(): number {
-            const row = sqlite.query(`SELECT COUNT(*) AS cnt FROM source_control_cache`).get() as
-                | { cnt: number }
-                | null;
+            const row = sqlite.query(`SELECT COUNT(*) AS cnt FROM source_control_cache`).get() as {
+                cnt: number;
+            } | null;
             return Number(row?.cnt ?? 0);
         },
         has(key: string): boolean {
@@ -129,10 +131,10 @@ describe("Source Control config, multi-repo GraphQL, and 3-tier SWR cache", () =
         expect(cfg.installationId).toBe(987654);
         expect(cfg.readOnly).toBe(true);
         expect(cfg.privateKey?.includes("\n")).toBe(true);
-        expect(cfg.privateKey?.includes("\\n")).toBe(false);
+        expect(cfg.privateKey?.includes(String.raw`\n`)).toBe(false);
         expect(
             normalizePrivateKeyPem(
-                '"-----BEGIN RSA PRIVATE KEY-----\\nabc\\n-----END RSA PRIVATE KEY-----"',
+                String.raw`"-----BEGIN RSA PRIVATE KEY-----\nabc\n-----END RSA PRIVATE KEY-----"`,
             ),
         ).toBe("-----BEGIN RSA PRIVATE KEY-----\nabc\n-----END RSA PRIVATE KEY-----");
     });
@@ -271,8 +273,12 @@ describe("Source Control config, multi-repo GraphQL, and 3-tier SWR cache", () =
         let installLookupCalls = 0;
         let codeScanCalls = 0;
 
-        const mockFetch = async (input: string | URL | Request, init?: RequestInit): Promise<Response> => {
-            const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+        const mockFetch = async (
+            input: string | URL | Request,
+            init?: RequestInit,
+        ): Promise<Response> => {
+            const url =
+                typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
 
             if (url.includes("/repos/liry24/voicevox-go/installation")) {
                 installLookupCalls++;
@@ -297,7 +303,11 @@ describe("Source Control config, multi-repo GraphQL, and 3-tier SWR cache", () =
                     return new Response(
                         JSON.stringify({
                             data: {
-                                rateLimit: { remaining: 4950, limit: 5000, resetAt: "2026-12-23T13:00:00Z" },
+                                rateLimit: {
+                                    remaining: 4950,
+                                    limit: 5000,
+                                    resetAt: "2026-12-23T13:00:00Z",
+                                },
                                 r0: {
                                     nameWithOwner: "liria24/voicett",
                                     url: "https://github.com/liria24/voicett",
@@ -346,7 +356,11 @@ describe("Source Control config, multi-repo GraphQL, and 3-tier SWR cache", () =
                 return new Response(
                     JSON.stringify({
                         data: {
-                            rateLimit: { remaining: 4940, limit: 5000, resetAt: "2026-12-23T13:00:00Z" },
+                            rateLimit: {
+                                remaining: 4940,
+                                limit: 5000,
+                                resetAt: "2026-12-23T13:00:00Z",
+                            },
                             r0: {
                                 nameWithOwner: "liry24/voicevox-go",
                                 url: "https://github.com/liry24/voicevox-go",
@@ -375,7 +389,9 @@ describe("Source Control config, multi-repo GraphQL, and 3-tier SWR cache", () =
                                             updatedAt: "2026-12-23T09:00:00Z",
                                             author: { login: "liry24" },
                                             comments: { totalCount: 0 },
-                                            labels: { nodes: [{ name: "enhancement", color: "a2eeef" }] },
+                                            labels: {
+                                                nodes: [{ name: "enhancement", color: "a2eeef" }],
+                                            },
                                         },
                                     ],
                                 },
@@ -491,15 +507,15 @@ describe("Source Control config, multi-repo GraphQL, and 3-tier SWR cache", () =
     });
 
     test("injects User-Agent header for Cloudflare Workers GitHub API compatibility", async () => {
-        let seenUserAgent: string | null = null;
+        const seenUserAgents: Array<string | null> = [];
         const wrapped = createGitHubUserAgentFetch(async (_input, init) => {
-            seenUserAgent = new Headers(init?.headers).get("user-agent");
+            seenUserAgents.push(new Headers(init?.headers).get("user-agent"));
             return new Response("{}", { status: 200 });
         });
         await wrapped("https://api.github.com/repos/liria24/voicett", {
             headers: { Accept: "application/vnd.github+json" },
         });
-        expect(seenUserAgent).toBe(SOURCE_CONTROL_USER_AGENT);
+        expect(seenUserAgents[0]).toBe(SOURCE_CONTROL_USER_AGENT);
     });
 
     test("caches install-id as public in Edge Cache while keeping install-token strictly isolate-memory-only (WB-H04) and delegates RS256 JWT + User-Agent to @vite-hub/forge", async () => {
@@ -531,8 +547,7 @@ describe("Source Control config, multi-repo GraphQL, and 3-tier SWR cache", () =
             FORGES_GITHUB_REPOS: "liria24/voicett,liry24/voicevox-go",
         });
 
-        let capturedJwt: string | null = null;
-        let capturedUa: string | null = null;
+        const captured: { jwt: string | null; ua: string | null } = { jwt: null, ua: null };
         const installId = await resolveInstallationIdForRepo(
             config,
             { owner: "liry24", name: "voicevox-go", fullName: "liry24/voicevox-go" },
@@ -541,9 +556,9 @@ describe("Source Control config, multi-repo GraphQL, and 3-tier SWR cache", () =
                 edgeCache: mockCache,
                 fetchImpl: async (_input, init) => {
                     const headers = new Headers(init?.headers);
-                    capturedUa = headers.get("user-agent");
+                    captured.ua = headers.get("user-agent");
                     const auth = headers.get("authorization") ?? "";
-                    capturedJwt = auth.startsWith("Bearer ") ? auth.slice(7) : null;
+                    captured.jwt = auth.startsWith("Bearer ") ? auth.slice(7) : null;
                     return new Response(JSON.stringify({ id: 555555 }), {
                         status: 200,
                         headers: { "content-type": "application/json" },
@@ -552,12 +567,12 @@ describe("Source Control config, multi-repo GraphQL, and 3-tier SWR cache", () =
             },
         );
         expect(installId).toBe(555555);
-        expect(capturedUa).toBe(SOURCE_CONTROL_USER_AGENT);
-        expect(capturedJwt).not.toBeNull();
-        const payloadPart = capturedJwt!.split(".")[1]!;
+        expect(captured.ua).toBe(SOURCE_CONTROL_USER_AGENT);
+        expect(captured.jwt).not.toBeNull();
+        const payloadPart = captured.jwt!.split(".")[1]!;
         const padded = payloadPart
-            .replace(/-/g, "+")
-            .replace(/_/g, "/")
+            .replaceAll("-", "+")
+            .replaceAll("_", "/")
             .padEnd(Math.ceil(payloadPart.length / 4) * 4, "=");
         const payload = JSON.parse(atob(padded)) as { iat: number; exp: number; iss: string };
         expect(String(payload.iss)).toBe("123456");
@@ -594,7 +609,7 @@ describe("Source Control config, multi-repo GraphQL, and 3-tier SWR cache", () =
     });
 
     test("uses @vite-hub/forge conditionalFetch (If-None-Match -> 304 reuse across token rotation) and forgeProvider readOnly/User-Agent", async () => {
-        let seenIfNoneMatch: string | null = null;
+        const seenIfNoneMatch: Array<string | null> = [];
         let callCount = 0;
         const baseFetch = async (_input: string | URL | Request, init?: RequestInit) => {
             callCount += 1;
@@ -609,7 +624,7 @@ describe("Source Control config, multi-repo GraphQL, and 3-tier SWR cache", () =
                     },
                 });
             }
-            seenIfNoneMatch = headers.get("if-none-match");
+            seenIfNoneMatch.push(headers.get("if-none-match"));
             return new Response(null, { status: 304, headers: { etag: 'W/"runs-v1"' } });
         };
 
@@ -618,7 +633,10 @@ describe("Source Control config, multi-repo GraphQL, and 3-tier SWR cache", () =
             "https://api.github.com/repos/liria24/voicett/actions/runs?per_page=10",
             {
                 method: "GET",
-                headers: { Authorization: "Bearer ghs_token_1", Accept: "application/vnd.github+json" },
+                headers: {
+                    Authorization: "Bearer ghs_token_1",
+                    Accept: "application/vnd.github+json",
+                },
             },
         );
         expect(firstRes.status).toBe(200);
@@ -629,10 +647,13 @@ describe("Source Control config, multi-repo GraphQL, and 3-tier SWR cache", () =
             "https://api.github.com/repos/liria24/voicett/actions/runs?per_page=10",
             {
                 method: "GET",
-                headers: { Authorization: "Bearer ghs_token_2", Accept: "application/vnd.github+json" },
+                headers: {
+                    Authorization: "Bearer ghs_token_2",
+                    Accept: "application/vnd.github+json",
+                },
             },
         );
-        expect(seenIfNoneMatch).toBe('W/"runs-v1"');
+        expect(seenIfNoneMatch[0]).toBe('W/"runs-v1"');
         expect(secondRes.status).toBe(200);
         expect(await secondRes.json()).toEqual({ workflow_runs: [{ id: 77 }] });
 
@@ -679,7 +700,8 @@ describe("Source Control config, multi-repo GraphQL, and 3-tier SWR cache", () =
         let graphqlCalls = 0;
         let canceledBodies = 0;
         const mockFetch = async (input: string | URL | Request): Promise<Response> => {
-            const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+            const url =
+                typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
             if (url.includes("/access_tokens")) {
                 return new Response(
                     JSON.stringify({ token: "ghs_tok", expires_at: "2026-12-23T14:00:00Z" }),
@@ -707,9 +729,18 @@ describe("Source Control config, multi-repo GraphQL, and 3-tier SWR cache", () =
                                             labels: { nodes: [] },
                                             reviews: {
                                                 nodes: [
-                                                    { state: "CHANGES_REQUESTED", author: { login: "alice" } },
-                                                    { state: "COMMENTED", author: { login: "bob" } },
-                                                    { state: "APPROVED", author: { login: "alice" } },
+                                                    {
+                                                        state: "CHANGES_REQUESTED",
+                                                        author: { login: "alice" },
+                                                    },
+                                                    {
+                                                        state: "COMMENTED",
+                                                        author: { login: "bob" },
+                                                    },
+                                                    {
+                                                        state: "APPROVED",
+                                                        author: { login: "alice" },
+                                                    },
                                                 ],
                                             },
                                             commits: { nodes: [] },
@@ -769,7 +800,9 @@ describe("Source Control config, multi-repo GraphQL, and 3-tier SWR cache", () =
         // WB-M09: GraphQL RATE_LIMITED and REST 403 x-ratelimit-remaining: 0 are "error", NOT "unavailable".
         const depSource = snap1.security_sources.find((s) => s.source === "github_dependabot");
         const codeSource = snap1.security_sources.find((s) => s.source === "github_code_scanning");
-        const secretSource = snap1.security_sources.find((s) => s.source === "github_secret_scanning");
+        const secretSource = snap1.security_sources.find(
+            (s) => s.source === "github_secret_scanning",
+        );
         expect(depSource?.status).toBe("error");
         expect(codeSource?.status).toBe("error");
         expect(secretSource?.status).toBe("unavailable");
@@ -835,9 +868,9 @@ describe("Source Control config, multi-repo GraphQL, and 3-tier SWR cache", () =
         const filtered = filterSourceControlSnapshot(snap, "liria24/voicett");
         expect(filtered.repos.length).toBe(1);
         expect(filtered.security_alerts.length).toBe(1);
-        expect(
-            filtered.security_sources.find((s) => s.source === "github_dependabot")?.count,
-        ).toBe(1);
+        expect(filtered.security_sources.find((s) => s.source === "github_dependabot")?.count).toBe(
+            1,
+        );
         expect(
             filtered.security_sources.find((s) => s.source === "github_code_scanning")?.count,
         ).toBe(0);
@@ -854,7 +887,8 @@ describe("Source Control config, multi-repo GraphQL, and 3-tier SWR cache", () =
                 },
                 async put() {},
                 async delete(req: RequestInfo | URL) {
-                    const url = typeof req === "string" ? req : req instanceof URL ? req.href : req.url;
+                    const url =
+                        typeof req === "string" ? req : req instanceof URL ? req.href : req.url;
                     deletedEdgeUrls.push(url);
                     return true;
                 },
@@ -978,7 +1012,12 @@ describe("Source Control config, multi-repo GraphQL, and 3-tier SWR cache", () =
                     fetched_at: new Date(nowMs).toISOString(),
                     cached: false,
                     state: "open",
-                    repo: { owner: "liria24", name: "voicett", full_name: "liria24/voicett", url: "" },
+                    repo: {
+                        owner: "liria24",
+                        name: "voicett",
+                        full_name: "liria24/voicett",
+                        url: "",
+                    },
                     repos: [],
                     pull_requests: [],
                     issues: [],

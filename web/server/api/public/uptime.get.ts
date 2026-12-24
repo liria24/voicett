@@ -1,4 +1,5 @@
 import { defineHandler } from "vite-hub/server";
+
 import type { PublicUptimeResponse } from "../../../shared/types/voicett";
 import { fetchPublicUptime } from "../../utils/public-uptime";
 import { getRequestContext } from "../../utils/runtime-env";
@@ -18,10 +19,7 @@ export default defineHandler(async (event): Promise<PublicUptimeResponse> => {
             "Cache-Control",
             "public, max-age=15, s-maxage=15, stale-while-revalidate=60",
         );
-        event.res.headers.set(
-            "CDN-Cache-Control",
-            "public, max-age=15, stale-while-revalidate=60",
-        );
+        event.res.headers.set("CDN-Cache-Control", "public, max-age=15, stale-while-revalidate=60");
     } else {
         event.res.headers.set(
             "Cache-Control",

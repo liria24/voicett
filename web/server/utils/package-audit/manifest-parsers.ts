@@ -1,10 +1,6 @@
 import type { PackageEcosystem } from "../../../shared/types/source-control";
 import { isRecord } from "../env";
-import {
-    extractConcreteCargoVersion,
-    extractConcreteNpmVersion,
-    parseSemver,
-} from "./semver";
+import { extractConcreteCargoVersion, extractConcreteNpmVersion, parseSemver } from "./semver";
 
 export interface ParsedManifestDependency {
     repo: string;
@@ -30,7 +26,11 @@ function parseGoReplaceRule(code: string): GoReplaceRule | null {
         return null;
     }
     const leftTokens = code.slice(0, arrowIdx).trim().split(/\s+/).filter(Boolean);
-    const rightTokens = code.slice(arrowIdx + 2).trim().split(/\s+/).filter(Boolean);
+    const rightTokens = code
+        .slice(arrowIdx + 2)
+        .trim()
+        .split(/\s+/)
+        .filter(Boolean);
     if (leftTokens.length === 0 || rightTokens.length === 0) {
         return null;
     }
@@ -184,10 +184,11 @@ export function parsePackageJson(
     }
 
     const out: ParsedManifestDependency[] = [];
-    const sections: Array<{ key: "dependencies" | "devDependencies"; section: "direct" | "dev" }> = [
-        { key: "dependencies", section: "direct" },
-        { key: "devDependencies", section: "dev" },
-    ];
+    const sections: Array<{ key: "dependencies" | "devDependencies"; section: "direct" | "dev" }> =
+        [
+            { key: "dependencies", section: "direct" },
+            { key: "devDependencies", section: "dev" },
+        ];
 
     for (const { key, section } of sections) {
         const map = parsed[key];

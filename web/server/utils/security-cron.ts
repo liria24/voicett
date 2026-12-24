@@ -8,10 +8,12 @@ import {
     GO_POLL_INTERVAL_SEC,
     INFRA_CHECK_INTERVAL_SEC,
     MAX_NOTIFICATIONS_PER_TICK,
-    type RunSecurityCronOptions,
-    type RunSecurityCronResult,
     SC_CHECK_INTERVAL_SEC,
-    type TriggerFn,
+} from "./security-cron/types";
+import type {
+    RunSecurityCronOptions,
+    RunSecurityCronResult,
+    TriggerFn,
 } from "./security-cron/types";
 import { checkUptimeAnomalies } from "./security-cron/uptime-check";
 import {
