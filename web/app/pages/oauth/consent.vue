@@ -1,4 +1,6 @@
 <script setup lang="ts">
+import { isSafeOAuthRedirectUrl } from "~/utils/redirect";
+
 definePageMeta({
     auth: "user",
 });
@@ -102,6 +104,10 @@ async function submitConsent(accept: boolean): Promise<void> {
         }
         const targetUrl = res.data?.url;
         if (typeof targetUrl === "string" && targetUrl.length > 0) {
+            if (!isSafeOAuthRedirectUrl(targetUrl)) {
+                errorMessage.value = "Authorization returned an unsafe redirect URL.";
+                return;
+            }
             window.location.assign(targetUrl);
             return;
         }

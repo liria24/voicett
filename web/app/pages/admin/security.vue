@@ -4,6 +4,7 @@ import { adminClientCache } from "~/utils/admin-cache";
 import type {
     AdminSecurityIncidentUpdateResponse,
     AdminSecuritySnapshot,
+    GoAdminSecurityResponse,
     SecurityIncidentItem,
     SecurityIncidentSeverity,
     SecurityIncidentStatus,
@@ -40,6 +41,11 @@ const tabOptions: readonly SegmentedOption<ViewTab>[] = [
     { value: "bot", label: "Bot Signals" },
 ];
 
+const tabSelectItems = tabOptions.map((opt) => ({
+    value: opt.value,
+    label: opt.label,
+}));
+
 const filterOptions: readonly SegmentedOption<SecurityIncidentStatusFilter>[] = [
     { value: "active", label: "Active" },
     { value: "open", label: "Open" },
@@ -47,6 +53,11 @@ const filterOptions: readonly SegmentedOption<SecurityIncidentStatusFilter>[] = 
     { value: "false_positive", label: "False positive" },
     { value: "all", label: "All" },
 ];
+
+const filterSelectItems = filterOptions.map((opt) => ({
+    value: opt.value,
+    label: opt.label,
+}));
 
 const reqFetch = useRequestFetch();
 
@@ -67,9 +78,14 @@ const { data: initialSnapshot } = await useAsyncData<AdminSecuritySnapshot | nul
               ),
 );
 
-const snapshot = ref<AdminSecuritySnapshot | null>(
+const snapshot = shallowRef<AdminSecuritySnapshot | null>(
     initialSnapshot.value ?? adminClientCache.getSecurity("active"),
 );
+const botSecurityState = shallowRef<GoAdminSecurityResponse | null>(
+    snapshot.value?.bot_security ?? null,
+);
+const botSecurityError = ref<string | null>(snapshot.value?.bot_security_error ?? null);
+
 if (
     import.meta.client &&
     initialSnapshot.value &&
@@ -79,6 +95,7 @@ if (
 }
 
 const loadTask = useAbortableTask();
+const botTask = useAbortableTask();
 
 function handleAuthFailure(res: Response): boolean {
     if (res.status === 401 || res.status === 403) {
@@ -91,19 +108,12 @@ function handleAuthFailure(res: Response): boolean {
 async function loadSecurity(
     filter: SecurityIncidentStatusFilter,
     force = false,
-    includeBot = false,
 ): Promise<void> {
     selectedFilter.value = filter;
     errorMessage.value = null;
 
     const cached = adminClientCache.getSecurity(filter);
-    const hasBotIfNeeded = !includeBot || cached?.bot_security !== null;
-    if (
-        !force &&
-        cached &&
-        hasBotIfNeeded &&
-        adminClientCache.isSecurityFresh(filter, SECURITY_CACHE_TTL_MS)
-    ) {
+    if (!force && cached && adminClientCache.isSecurityFresh(filter, SECURITY_CACHE_TTL_MS)) {
         snapshot.value = cached;
         loadTask.abort();
         return;
@@ -115,9 +125,9 @@ async function loadSecurity(
                 status: filter,
                 limit: "100",
                 event_limit: "80",
+                include_bot: "0",
             });
             if (force) params.set("refresh", "1");
-            if (!includeBot) params.set("include_bot", "0");
             const res = await fetch(`/api/admin/security?${params.toString()}`, { signal });
             if (handleAuthFailure(res) || !isCurrent()) {
                 return;
@@ -130,22 +140,97 @@ async function loadSecurity(
             if (!isCurrent()) {
                 return;
             }
-            const merged: AdminSecuritySnapshot =
-                !includeBot && snapshot.value?.bot_security
-                    ? {
-                          ...next,
-                          bot_security: snapshot.value.bot_security,
-                          bot_security_error: snapshot.value.bot_security_error,
-                      }
-                    : next;
-            snapshot.value = merged;
-            adminClientCache.setSecurity(filter, merged);
+            if (force) {
+                const freshSnap: AdminSecuritySnapshot = {
+                    ...next,
+                    bot_security: botSecurityState.value,
+                    ...(botSecurityError.value
+                        ? { bot_security_error: botSecurityError.value }
+                        : {}),
+                };
+                snapshot.value = freshSnap;
+                adminClientCache.setSecurity(filter, freshSnap);
+                adminClientCache.clearSecurityExcept(filter);
+            } else {
+                const merged: AdminSecuritySnapshot =
+                    botSecurityState.value || botSecurityError.value
+                        ? {
+                              ...next,
+                              bot_security: botSecurityState.value,
+                              ...(botSecurityError.value
+                                  ? { bot_security_error: botSecurityError.value }
+                                  : {}),
+                          }
+                        : next;
+                snapshot.value = merged;
+                adminClientCache.setSecurity(filter, merged);
+            }
         } catch {
             if (isCurrent()) {
                 errorMessage.value = "Failed to load security snapshot.";
             }
         }
     });
+}
+
+async function loadBotSignals(force = false): Promise<void> {
+    botSecurityError.value = null;
+    await botTask.run(async ({ signal, isCurrent }) => {
+        try {
+            const params = new URLSearchParams({
+                status: selectedFilter.value,
+                limit: "1",
+                event_limit: "0",
+                include_origins: "0",
+                include_bot: "1",
+            });
+            if (force) params.set("refresh", "1");
+            const res = await fetch(`/api/admin/security?${params.toString()}`, { signal });
+            if (handleAuthFailure(res) || !isCurrent()) {
+                return;
+            }
+            if (!res.ok) {
+                botSecurityError.value = "Unable to load runtime bot signals. Try again shortly.";
+                return;
+            }
+            const next = (await res.json()) as AdminSecuritySnapshot;
+            if (!isCurrent()) {
+                return;
+            }
+            botSecurityState.value = next.bot_security ?? null;
+            botSecurityError.value = next.bot_security_error ?? null;
+            if (snapshot.value) {
+                const { bot_security_error: _prevErr, ...rest } = snapshot.value;
+                const updated: AdminSecuritySnapshot = {
+                    ...rest,
+                    bot_security: botSecurityState.value,
+                    ...(botSecurityError.value
+                        ? { bot_security_error: botSecurityError.value }
+                        : {}),
+                };
+                snapshot.value = updated;
+                adminClientCache.setSecurity(selectedFilter.value, updated);
+            }
+        } catch {
+            if (isCurrent()) {
+                botSecurityError.value =
+                    "Unable to load runtime bot signals. Check your connection.";
+            }
+        }
+    });
+}
+
+async function handleRefresh(): Promise<void> {
+    if (selectedTab.value === "bot") {
+        await Promise.all([loadSecurity(selectedFilter.value, true), loadBotSignals(true)]);
+        return;
+    }
+    // Invalidate cached bot telemetry when refreshing from another tab so stale
+    // signals/errors are never carried forward into the new cache entry.
+    botTask.abort();
+    botSecurityState.value = null;
+    botSecurityError.value = null;
+    await loadSecurity(selectedFilter.value, true);
 }
 
 async function updateIncident(
@@ -242,7 +327,7 @@ async function mutateOrigin(
             return;
         }
         adminClientCache.clearSecurityExcept();
-        await loadSecurity(selectedFilter.value, true, false);
+        await loadSecurity(selectedFilter.value, true);
     } catch {
         errorMessage.value = "Failed to update known origin.";
     } finally {
@@ -272,7 +357,7 @@ async function sendTestWebhook(): Promise<void> {
             return;
         }
         bannerNotice.value = "Test security alert delivered to Discord webhook.";
-        await loadSecurity(selectedFilter.value, true, false);
+        await loadSecurity(selectedFilter.value, true);
     } catch {
         errorMessage.value = "Failed to send test webhook.";
     } finally {
@@ -282,18 +367,16 @@ async function sendTestWebhook(): Promise<void> {
 
 onMounted(() => {
     if (!snapshot.value || !adminClientCache.isSecurityFresh(selectedFilter.value, SECURITY_CACHE_TTL_MS)) {
-        void loadSecurity(selectedFilter.value, false, selectedTab.value === "bot");
+        void loadSecurity(selectedFilter.value, false);
+    }
+    if (selectedTab.value === "bot" && botSecurityState.value === null) {
+        void loadBotSignals(false);
     }
 });
 
 watch(selectedTab, (tab) => {
-    if (
-        tab === "bot" &&
-        !loadTask.loading.value &&
-        snapshot.value?.bot_security === null &&
-        !snapshot.value?.bot_security_error
-    ) {
-        void loadSecurity(selectedFilter.value, false, true);
+    if (tab === "bot" && (botSecurityState.value === null || botSecurityError.value !== null)) {
+        void loadBotSignals(false);
     }
 });
 
@@ -302,7 +385,7 @@ const monitor = computed(() => snapshot.value?.monitor);
 const incidents = computed(() => snapshot.value?.incidents ?? []);
 const recentEvents = computed(() => snapshot.value?.recent_events ?? []);
 const knownOrigins = computed(() => snapshot.value?.known_origins ?? []);
-const botSecurity = computed(() => snapshot.value?.bot_security ?? null);
+const botSecurity = computed(() => botSecurityState.value);
 const pending = computed(() => snapshot.value === null && !errorMessage.value);
 const snapshotNowMs = computed(() => {
     const parsed = snapshot.value ? Date.parse(snapshot.value.timestamp) : Number.NaN;
@@ -346,27 +429,46 @@ const recentBotEvents = computed(() => (botSecurity.value?.recent_events ?? []).
     <AdminPanel
         id="security"
         title="Security"
-        :loading="loadTask.loading.value"
-        @refresh="loadSecurity(selectedFilter, true, selectedTab === 'bot')"
+        :loading="loadTask.loading.value || botTask.loading.value"
+        @refresh="handleRefresh"
     >
         <template #controls>
-            <UButton
-                v-if="monitor?.webhook_configured"
-                color="neutral"
-                variant="outline"
-                size="sm"
-                icon="i-ph-bell-ringing"
-                label="Test alert"
-                :loading="sendingTest"
-                class="bg-white dark:bg-neutral-950"
-                @click="sendTestWebhook"
-            />
-            <SegmentedControl
-                :model-value="selectedTab"
-                :options="tabOptions"
-                label="Security view"
-                @update:model-value="selectedTab = $event"
-            />
+            <UTooltip v-if="monitor?.webhook_configured" text="Send test alert">
+                <UButton
+                    color="neutral"
+                    variant="outline"
+                    size="sm"
+                    icon="i-ph-bell-ringing"
+                    aria-label="Test alert"
+                    :loading="sendingTest"
+                    class="bg-white dark:bg-neutral-950"
+                    @click="sendTestWebhook"
+                >
+                    <span class="hidden sm:inline">Test alert</span>
+                </UButton>
+            </UTooltip>
+            <div class="hidden sm:block">
+                <SegmentedControl
+                    :model-value="selectedTab"
+                    :options="tabOptions"
+                    label="Security view"
+                    @update:model-value="selectedTab = $event"
+                />
+            </div>
+            <div class="sm:hidden">
+                <USelect
+                    :model-value="selectedTab"
+                    :items="tabSelectItems"
+                    value-key="value"
+                    label-key="label"
+                    color="neutral"
+                    variant="outline"
+                    size="sm"
+                    aria-label="Security view"
+                    class="w-[126px] bg-white dark:bg-neutral-950"
+                    @update:model-value="selectedTab = $event as ViewTab"
+                />
+            </div>
         </template>
 
         <UAlert
@@ -437,12 +539,28 @@ const recentBotEvents = computed(() => (botSecurity.value?.recent_events ?? []).
                         {{ formatNumber(incidents.length) }}
                     </span>
                 </div>
-                <SegmentedControl
-                    :model-value="selectedFilter"
-                    :options="filterOptions"
-                    label="Filter incident status"
-                    @update:model-value="loadSecurity($event, false, false)"
-                />
+                <div class="hidden sm:block">
+                    <SegmentedControl
+                        :model-value="selectedFilter"
+                        :options="filterOptions"
+                        label="Filter incident status"
+                        @update:model-value="loadSecurity($event, false)"
+                    />
+                </div>
+                <div class="sm:hidden">
+                    <USelect
+                        :model-value="selectedFilter"
+                        :items="filterSelectItems"
+                        value-key="value"
+                        label-key="label"
+                        color="neutral"
+                        variant="outline"
+                        size="sm"
+                        aria-label="Filter incident status"
+                        class="w-[140px] bg-white dark:bg-neutral-950"
+                        @update:model-value="loadSecurity($event as SecurityIncidentStatusFilter, false)"
+                    />
+                </div>
             </div>
 
             <div v-if="pending" class="space-y-3" aria-hidden="true">
@@ -582,7 +700,7 @@ const recentBotEvents = computed(() => (botSecurity.value?.recent_events ?? []).
                 <table class="w-full text-left text-[13px]">
                     <thead>
                         <tr class="border-b border-neutral-200 text-[12px] text-neutral-500 dark:border-neutral-800 dark:text-neutral-400">
-                            <th class="pb-2 pr-3 font-medium">Time</th>
+                            <th class="pb-2 pr-3 font-medium">Time (UTC)</th>
                             <th class="pb-2 pr-3 font-medium">Severity</th>
                             <th class="pb-2 pr-3 font-medium">Source / Type</th>
                             <th class="pb-2 pr-3 font-medium">Origin</th>
@@ -590,11 +708,7 @@ const recentBotEvents = computed(() => (botSecurity.value?.recent_events ?? []).
                         </tr>
                     </thead>
                     <tbody class="divide-y divide-neutral-100 dark:divide-neutral-900">
-                        <tr
-                            v-for="ev in recentEvents"
-                            :key="ev.id"
-                            class="[content-visibility:auto] [contain-intrinsic-size:40px]"
-                        >
+                        <tr v-for="ev in recentEvents" :key="ev.id">
                             <td class="py-2.5 pr-3 whitespace-nowrap tabular-nums text-neutral-500 dark:text-neutral-400">
                                 {{ formatDateTime(ev.occurred_at) }}
                             </td>
@@ -700,19 +814,37 @@ const recentBotEvents = computed(() => (botSecurity.value?.recent_events ?? []).
                     Go Bot &amp; Railway HTTP Runtime Signals
                 </h2>
                 <span class="font-mono text-[12px] text-neutral-500 dark:text-neutral-400">
-                    {{ botSecurity?.boot_id ? `boot ${botSecurity.boot_id.slice(0, 8)}` : "unavailable" }}
+                    {{
+                        botSecurity?.boot_id
+                            ? `boot ${botSecurity.boot_id.slice(0, 8)}`
+                            : botTask.loading.value
+                              ? "loading..."
+                              : "unavailable"
+                    }}
                 </span>
             </div>
 
             <UAlert
-                v-if="snapshot?.bot_security_error"
+                v-if="botSecurityError"
                 color="warning"
                 variant="subtle"
-                :description="`Unable to fetch Go security counters: ${snapshot.bot_security_error}`"
+                :description="botSecurityError"
                 class="mb-4"
-            />
+            >
+                <template #actions>
+                    <UButton
+                        color="neutral"
+                        variant="outline"
+                        size="xs"
+                        icon="i-ph-arrows-clockwise"
+                        label="Retry"
+                        :loading="botTask.loading.value"
+                        @click="loadBotSignals(true)"
+                    />
+                </template>
+            </UAlert>
 
-            <div v-if="loadTask.loading.value && !botSecurity" class="space-y-3" aria-hidden="true">
+            <div v-if="botTask.loading.value && !botSecurity" class="space-y-3" aria-hidden="true">
                 <USkeleton class="h-10 w-full rounded-lg" />
                 <USkeleton class="h-44 w-full rounded-lg" />
             </div>
@@ -769,6 +901,27 @@ const recentBotEvents = computed(() => (botSecurity.value?.recent_events ?? []).
                         </li>
                     </ul>
                 </div>
+            </div>
+
+            <div v-else class="flex flex-col items-center justify-center gap-3 py-10">
+                <UEmpty
+                    variant="naked"
+                    description="Runtime bot signals are currently unavailable."
+                    :ui="{
+                        root: 'p-0',
+                        description: 'text-[13px] text-neutral-500 dark:text-neutral-400',
+                    }"
+                />
+                <UButton
+                    color="neutral"
+                    variant="outline"
+                    size="sm"
+                    icon="i-ph-arrows-clockwise"
+                    label="Retry"
+                    :loading="botTask.loading.value"
+                    class="bg-white dark:bg-neutral-950"
+                    @click="loadBotSignals(true)"
+                />
             </div>
         </section>
     </AdminPanel>

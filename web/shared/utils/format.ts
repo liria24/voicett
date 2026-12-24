@@ -6,17 +6,20 @@ const dateTimeFormatter = new Intl.DateTimeFormat("en-US", {
     hour: "2-digit",
     minute: "2-digit",
     hour12: false,
+    timeZone: "UTC",
 });
 
 const clockTimeFormatter = new Intl.DateTimeFormat("en-US", {
     hour: "2-digit",
     minute: "2-digit",
     hour12: false,
+    timeZone: "UTC",
 });
 
 const shortDateFormatter = new Intl.DateTimeFormat("en-US", {
     month: "short",
     day: "numeric",
+    timeZone: "UTC",
 });
 
 const shortDateHourFormatter = new Intl.DateTimeFormat("en-US", {
@@ -24,6 +27,7 @@ const shortDateHourFormatter = new Intl.DateTimeFormat("en-US", {
     day: "numeric",
     hour: "2-digit",
     hour12: false,
+    timeZone: "UTC",
 });
 
 const calendarDateUtcFormatter = new Intl.DateTimeFormat("en-US", {
@@ -117,7 +121,7 @@ export function formatDateTime(iso: string | undefined): string {
     if (Number.isNaN(d.getTime())) {
         return iso;
     }
-    return dateTimeFormatter.format(d);
+    return `${dateTimeFormatter.format(d)} UTC`;
 }
 
 export function formatClockTime(iso: string | undefined): string {
@@ -170,7 +174,7 @@ export function formatHourRange(startUnix: number, endUnix: number): string {
     if (Number.isNaN(start.getTime()) || Number.isNaN(end.getTime())) {
         return "";
     }
-    return `${shortDateFormatter.format(start)}, ${clockTimeFormatter.format(start)}-${clockTimeFormatter.format(end)}`;
+    return `${shortDateFormatter.format(start)}, ${clockTimeFormatter.format(start)}-${clockTimeFormatter.format(end)} UTC`;
 }
 
 export function formatProviderName(provider: string): string {

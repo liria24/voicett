@@ -8,6 +8,7 @@ import {
     lineY,
 } from "@tanstack/charts";
 import { crosshair } from "@tanstack/charts/crosshair";
+import { dot } from "@tanstack/charts/dot";
 import { decorative } from "@tanstack/charts/mark/decorative";
 import { ruleX } from "@tanstack/charts/rule";
 import { scaleLinear } from "@tanstack/charts/scales/linear";
@@ -40,12 +41,21 @@ const monotoneCurve: ChartCurve = {
         if (top.length === 0 || bottom.length === 0) {
             return "";
         }
-        const topPath = buildMonotonePath(top.map(([x, y]) => ({ x, y })));
+        const firstTop = top[0];
         const firstBottom = bottom[0];
         const lastBottom = bottom[bottom.length - 1];
-        if (!firstBottom || !lastBottom) {
+        if (!firstTop || !firstBottom || !lastBottom) {
             return "";
         }
+        if (top.length === 1) {
+            const half = 8;
+            const x0 = (firstTop[0] - half).toFixed(1);
+            const x1 = (firstTop[0] + half).toFixed(1);
+            const yTop = firstTop[1].toFixed(1);
+            const yBot = firstBottom[1].toFixed(1);
+            return `M${x0},${yTop} L${x1},${yTop} L${x1},${yBot} L${x0},${yBot} Z`;
+        }
+        const topPath = buildMonotonePath(top.map(([x, y]) => ({ x, y })));
         return `${topPath} L${lastBottom[0].toFixed(1)},${lastBottom[1].toFixed(1)} L${firstBottom[0].toFixed(1)},${firstBottom[1].toFixed(1)} Z`;
     },
 };
@@ -152,7 +162,7 @@ const seriesById = computed(() => {
 });
 
 const validMarkers = computed<ChartVerticalMarker[]>(() => {
-    const xMax = Math.max(1, props.labels.length - 1);
+    const xMax = Math.max(0, props.labels.length - 1);
     return (props.markers ?? []).filter(
         (m) => Number.isFinite(m.x) && m.x >= 0 && m.x <= xMax,
     );
@@ -160,7 +170,8 @@ const validMarkers = computed<ChartVerticalMarker[]>(() => {
 
 const chartDefinition = computed(() => {
     const count = props.labels.length;
-    const xMax = Math.max(1, count - 1);
+    const isSinglePoint = count === 1;
+    const xDomain: [number, number] = isSinglePoint ? [-0.5, 0.5] : [0, Math.max(1, count - 1)];
     const yMax = leftMaxValue.value;
     const y2Max = rightMaxValue.value;
     const seriesIds = props.series.map((s) => s.id);
@@ -178,19 +189,25 @@ const chartDefinition = computed(() => {
         ],
     }));
 
-    const buildRows = (s: ChartSeries): PlotRow[] =>
-        props.labels.map((_, i) => ({
-            idx: i,
-            seriesId: s.id,
-            value: Number.isFinite(s.values[i]) ? Math.max(0, s.values[i] ?? 0) : 0,
-        }));
+    const rowsBySeriesId = new Map<string, PlotRow[]>();
+    for (const s of props.series) {
+        rowsBySeriesId.set(
+            s.id,
+            props.labels.map((_, i) => ({
+                idx: i,
+                seriesId: s.id,
+                value: Number.isFinite(s.values[i]) ? Math.max(0, s.values[i] ?? 0) : 0,
+            })),
+        );
+    }
 
     const buildLeftMarks = (seriesList: readonly ChartSeries[]) => {
         const areas = seriesList.map((s) => {
             const idx = seriesById.value.get(s.id)?.order ?? 0;
             const gradId = gradients[idx]?.id ?? `area-${chartUid}-${idx}`;
+            const rows = rowsBySeriesId.get(s.id) ?? [];
             return decorative(
-                areaY(buildRows(s), {
+                areaY(rows, {
                     x: "idx",
                     y1: 0,
                     y2: "value",
@@ -202,8 +219,9 @@ const chartDefinition = computed(() => {
                 }),
             );
         });
-        const lines = seriesList.map((s) =>
-            lineY(buildRows(s), {
+        const lines = seriesList.map((s) => {
+            const rows = rowsBySeriesId.get(s.id) ?? [];
+            return lineY(rows, {
                 id: s.id,
                 x: "idx",
                 y: "value",
@@ -214,17 +232,35 @@ const chartDefinition = computed(() => {
                 strokeDasharray: s.dashed ? "4 3" : undefined,
                 lineCap: "round",
                 lineJoin: "round",
-            }),
-        );
-        return { areas, lines };
+            });
+        });
+        const dots = isSinglePoint
+            ? seriesList.map((s) => {
+                  const rows = rowsBySeriesId.get(s.id) ?? [];
+                  return decorative(
+                      dot(rows, {
+                          id: `${s.id}-dot`,
+                          x: "idx",
+                          y: "value",
+                          z: "seriesId",
+                          color: "seriesId",
+                          r: 4,
+                          stroke: "var(--chart-ring)",
+                          strokeWidth: 1.5,
+                      }),
+                  );
+              })
+            : [];
+        return { areas, lines, dots };
     };
 
     const buildRightMarks = (seriesList: readonly ChartSeries[]) => {
         const areas = seriesList.map((s) => {
             const idx = seriesById.value.get(s.id)?.order ?? 0;
             const gradId = gradients[idx]?.id ?? `area-${chartUid}-${idx}`;
+            const rows = rowsBySeriesId.get(s.id) ?? [];
             return decorative(
-                areaY(buildRows(s), {
+                areaY(rows, {
                     x: "idx",
                     y1: 0,
                     y2: "value",
@@ -237,8 +273,9 @@ const chartDefinition = computed(() => {
                 }),
             );
         });
-        const lines = seriesList.map((s) =>
-            lineY(buildRows(s), {
+        const lines = seriesList.map((s) => {
+            const rows = rowsBySeriesId.get(s.id) ?? [];
+            return lineY(rows, {
                 id: s.id,
                 x: "idx",
                 y: "value",
@@ -250,9 +287,27 @@ const chartDefinition = computed(() => {
                 strokeDasharray: s.dashed ? "4 3" : undefined,
                 lineCap: "round",
                 lineJoin: "round",
-            }),
-        );
-        return { areas, lines };
+            });
+        });
+        const dots = isSinglePoint
+            ? seriesList.map((s) => {
+                  const rows = rowsBySeriesId.get(s.id) ?? [];
+                  return decorative(
+                      dot(rows, {
+                          id: `${s.id}-dot`,
+                          x: "idx",
+                          y: "value",
+                          z: "seriesId",
+                          color: "seriesId",
+                          yScale: "y2",
+                          r: 4,
+                          stroke: "var(--chart-ring)",
+                          strokeWidth: 1.5,
+                      }),
+                  );
+              })
+            : [];
+        return { areas, lines, dots };
     };
 
     const deployRuleMarks =
@@ -285,7 +340,7 @@ const chartDefinition = computed(() => {
     });
 
     const xScaleConfig = {
-        scale: scaleLinear().domain([0, xMax]),
+        scale: scaleLinear().domain(xDomain),
         axis: {
             line: { stroke: "var(--ui-border)", strokeWidth: 1 },
             ticks: {
@@ -351,6 +406,8 @@ const chartDefinition = computed(() => {
                 ...deployRuleMarks,
                 ...left.lines,
                 ...right.lines,
+                ...left.dots,
+                ...right.dots,
                 crosshairMark,
             ],
             scales: {
@@ -382,7 +439,7 @@ const chartDefinition = computed(() => {
     const single = buildLeftMarks(props.series);
     return defineChart({
         ...commonConfig,
-        marks: [...single.areas, ...deployRuleMarks, ...single.lines, crosshairMark],
+        marks: [...single.areas, ...deployRuleMarks, ...single.lines, ...single.dots, crosshairMark],
         scales: {
             x: xScaleConfig,
             y: yScaleConfig,
@@ -398,42 +455,99 @@ interface TooltipRowDisplay {
     value: string;
 }
 
-function buildTooltipDisplay(
-    points: readonly ChartPoint<unknown>[],
-): { title: string; rows: TooltipRowDisplay[]; nearbyMarkers: ChartVerticalMarker[] } {
+interface TooltipDisplay {
+    title: string;
+    rows: TooltipRowDisplay[];
+    nearbyMarkers: readonly ChartVerticalMarker[];
+    pointCount: number;
+}
+
+const EMPTY_MARKERS: readonly ChartVerticalMarker[] = [];
+
+const resolvedSeriesMeta = computed(() =>
+    props.series.map((item) => ({
+        id: item.id,
+        label: item.label,
+        color: item.color,
+        unit: item.unit ?? (item.yAxis === "right" ? props.rightUnit : props.unit),
+    })),
+);
+
+const nearbyMarkersByIndex = computed<Map<number, ChartVerticalMarker[]>>(() => {
+    const map = new Map<number, ChartVerticalMarker[]>();
+    const maxIdx = props.labels.length - 1;
+    if (maxIdx < 0 || validMarkers.value.length === 0) {
+        return map;
+    }
+    for (const marker of validMarkers.value) {
+        const minI = Math.max(0, Math.ceil(marker.x - 0.65));
+        const maxI = Math.min(maxIdx, Math.floor(marker.x + 0.65));
+        for (let i = minI; i <= maxI; i++) {
+            const list = map.get(i);
+            if (!list) {
+                map.set(i, [marker]);
+            } else if (list.length < 2) {
+                list.push(marker);
+            }
+        }
+    }
+    return map;
+});
+
+// Cache computed tooltip payloads per xIdx; resets automatically when series/labels/markers change.
+const tooltipCache = computed<Map<number, TooltipDisplay>>(() => {
+    void props.labels;
+    void resolvedSeriesMeta.value;
+    void nearbyMarkersByIndex.value;
+    void props.series;
+    return new Map<number, TooltipDisplay>();
+});
+
+function buildTooltipDisplay(points: readonly ChartPoint<unknown>[]): TooltipDisplay {
     const first = points[0];
     const xIdx = typeof first?.xValue === "number" ? Math.round(first.xValue) : -1;
-    const title = xIdx >= 0 ? (props.labels[xIdx] ?? "") : "";
-
-    const bySeries = new Map<string, number>();
-    for (const pt of points) {
-        const datum = pt.datum as Partial<PlotRow> | null;
-        if (datum && typeof datum.seriesId === "string" && typeof datum.value === "number") {
-            bySeries.set(datum.seriesId, datum.value);
+    const cache = tooltipCache.value;
+    if (xIdx >= 0) {
+        const cached = cache.get(xIdx);
+        if (cached && cached.pointCount === points.length) {
+            return cached;
         }
     }
 
+    const title = xIdx >= 0 ? (props.labels[xIdx] ?? "") : "";
+    const metaList = resolvedSeriesMeta.value;
     const rows: TooltipRowDisplay[] = [];
-    for (const [id, entry] of seriesById.value) {
-        const value = bySeries.get(id);
+
+    for (let i = 0; i < metaList.length; i++) {
+        const meta = metaList[i]!;
+        let value: number | undefined;
+        for (let j = 0; j < points.length; j++) {
+            const datum = points[j]?.datum as Partial<PlotRow> | null;
+            if (datum && datum.seriesId === meta.id && typeof datum.value === "number") {
+                value = datum.value;
+                break;
+            }
+        }
         if (value !== undefined) {
-            const resolvedUnit =
-                entry.item.unit ?? (entry.item.yAxis === "right" ? props.rightUnit : props.unit);
             rows.push({
-                id,
-                label: entry.item.label,
-                color: entry.item.color,
-                value: formatPointValue(value, resolvedUnit),
+                id: meta.id,
+                label: meta.label,
+                color: meta.color,
+                value: formatPointValue(value, meta.unit),
             });
         }
     }
 
-    const nearbyMarkers =
-        xIdx >= 0
-            ? validMarkers.value.filter((m) => Math.abs(m.x - xIdx) <= 0.65).slice(0, 2)
-            : [];
-
-    return { title, rows, nearbyMarkers };
+    const display: TooltipDisplay = {
+        title,
+        rows,
+        nearbyMarkers: xIdx >= 0 ? (nearbyMarkersByIndex.value.get(xIdx) ?? EMPTY_MARKERS) : EMPTY_MARKERS,
+        pointCount: points.length,
+    };
+    if (xIdx >= 0) {
+        cache.set(xIdx, display);
+    }
+    return display;
 }
 </script>
 

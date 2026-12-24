@@ -20,9 +20,19 @@ const { data } = await useFetch<InviteCallbackProps>("/api/invite/callback", {
         if (!requestEvent) {
             return;
         }
-        const setCookie = response.headers.get("set-cookie");
-        if (setCookie) {
-            requestEvent.res.headers.append("Set-Cookie", setCookie);
+        const cookies =
+            typeof response.headers.getSetCookie === "function"
+                ? response.headers.getSetCookie()
+                : [];
+        if (cookies.length > 0) {
+            for (const cookie of cookies) {
+                requestEvent.res.headers.append("Set-Cookie", cookie);
+            }
+        } else {
+            const setCookie = response.headers.get("set-cookie");
+            if (setCookie) {
+                requestEvent.res.headers.append("Set-Cookie", setCookie);
+            }
         }
         requestEvent.res.headers.set("Cache-Control", "no-store");
         requestEvent.res.headers.set("Referrer-Policy", "no-referrer");

@@ -40,6 +40,13 @@ const issueLabelsText = ref("");
 const issueResolveAfter = ref(false);
 const issueSubmitting = ref(false);
 const issueModalError = ref<string | null>(null);
+let issueModalGeneration = 0;
+
+watch(issueModalOpen, (open) => {
+    if (!open) {
+        issueModalGeneration++;
+    }
+});
 
 const filterOptions: readonly SegmentedOption<FeedbackFilter>[] = [
     { value: "open", label: "Open" },
@@ -127,11 +134,13 @@ function buildIssueDefaults(item: AdminFeedbackItem): {
 
 function openCreateIssueModal(item: AdminFeedbackItem): void {
     const defaults = buildIssueDefaults(item);
+    issueModalGeneration++;
     issueTarget.value = item;
     issueTitle.value = defaults.title;
     issueBody.value = defaults.body;
     issueLabelsText.value = defaults.labels;
     issueResolveAfter.value = false;
+    issueSubmitting.value = false;
     issueModalError.value = null;
     issueModalOpen.value = true;
 }
@@ -200,6 +209,7 @@ async function submitCreateIssue(): Promise<void> {
         .map((label) => label.trim())
         .filter((label) => label.length > 0);
 
+    const myGen = issueModalGeneration;
     issueSubmitting.value = true;
     issueModalError.value = null;
     bannerNotice.value = null;
@@ -228,28 +238,37 @@ async function submitCreateIssue(): Promise<void> {
             const existingLink = conflict?.linked_issue ?? conflict?.data?.linked_issue;
             if (existingLink) {
                 attachLinkedIssue(target.id, existingLink);
-                issueModalOpen.value = false;
+                if (myGen === issueModalGeneration) {
+                    issueModalOpen.value = false;
+                }
                 bannerNotice.value = {
                     text: `Feedback #${target.id} is already linked to issue #${existingLink.issue_number}.`,
                     url: existingLink.issue_url,
                 };
                 return;
             }
-            issueModalError.value = conflict?.message ?? "An issue already exists for this feedback.";
+            if (myGen === issueModalGeneration) {
+                issueModalError.value =
+                    conflict?.message ?? "An issue already exists for this feedback.";
+            }
             return;
         }
         if (!res.ok) {
             const errPayload = (await res.json().catch(() => null)) as {
                 message?: string;
             } | null;
-            issueModalError.value = errPayload?.message ?? "Failed to create GitHub issue.";
+            if (myGen === issueModalGeneration) {
+                issueModalError.value = errPayload?.message ?? "Failed to create GitHub issue.";
+            }
             return;
         }
 
         const created = (await res.json()) as AdminFeedbackIssueCreateResponse;
         attachLinkedIssue(target.id, created.linked_issue, created.feedback_update);
         adminClientCache.clearSourceControl("open");
-        issueModalOpen.value = false;
+        if (myGen === issueModalGeneration) {
+            issueModalOpen.value = false;
+        }
         bannerNotice.value = {
             text: created.resolve_warning
                 ? `Created issue #${created.linked_issue.issue_number}. ${created.resolve_warning}`
@@ -257,9 +276,13 @@ async function submitCreateIssue(): Promise<void> {
             url: created.linked_issue.issue_url,
         };
     } catch {
-        issueModalError.value = "Failed to create GitHub issue. Check your connection.";
+        if (myGen === issueModalGeneration) {
+            issueModalError.value = "Failed to create GitHub issue. Check your connection.";
+        }
     } finally {
-        issueSubmitting.value = false;
+        if (myGen === issueModalGeneration) {
+            issueSubmitting.value = false;
+        }
     }
 }
 
@@ -610,6 +633,8 @@ const emptyMessage = computed(() => {
 
         <UModal
             v-model:open="issueModalOpen"
+            :dismissible="!issueSubmitting"
+            :close="{ disabled: issueSubmitting }"
             title="Create GitHub issue"
             :description="`Create an issue in ${issueRepo} linked to feedback #${issueTarget?.id ?? ''}.`"
         >
