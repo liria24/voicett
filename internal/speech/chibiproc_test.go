@@ -350,3 +350,55 @@ func TestChibiProviderWorkerLifecycleRetryPrewarmAndUnload(t *testing.T) {
 		}
 	}
 }
+
+func TestChibiWorkerBeforeLoadCoalescedOnConcurrentColdStart(t *testing.T) {
+	sup := newTestChibiSupervisor(t, nil, 2*time.Second)
+	var beforeLoadCalls atomic.Int32
+	p := NewChibiProvider(ChibiConfig{
+		MaxConcurrency: 4,
+		supervisor:     sup,
+		BeforeLoad: func(_ context.Context) {
+			beforeLoadCalls.Add(1)
+			time.Sleep(30 * time.Millisecond)
+		},
+	}, nil)
+	defer func() { _ = p.Close() }()
+
+	var wg sync.WaitGroup
+	errs := make(chan error, 4)
+	for range 4 {
+		wg.Go(func() {
+			_, err := p.SynthesizeRaw(context.Background(), SynthesisRequest{
+				Provider: ProviderChibi,
+				VoiceID:  "mio",
+				Text:     "同時コールド",
+			})
+			errs <- err
+		})
+	}
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		if err != nil {
+			t.Fatalf("concurrent cold chibi SynthesizeRaw failed: %v", err)
+		}
+	}
+	if got := beforeLoadCalls.Load(); got != 1 {
+		t.Fatalf("expected BeforeLoad called strictly once on concurrent cold start, got %d", got)
+	}
+
+	// Warm synthesis and warm prewarm must NOT re-invoke BeforeLoad.
+	if err := p.Prewarm(context.Background()); err != nil {
+		t.Fatalf("warm Prewarm failed: %v", err)
+	}
+	if _, err := p.SynthesizeRaw(context.Background(), SynthesisRequest{
+		Provider: ProviderChibi,
+		VoiceID:  "mio",
+		Text:     "ウォーム",
+	}); err != nil {
+		t.Fatalf("warm SynthesizeRaw failed: %v", err)
+	}
+	if got := beforeLoadCalls.Load(); got != 1 {
+		t.Fatalf("expected BeforeLoad skipped while chibi-worker is running, got %d", got)
+	}
+}

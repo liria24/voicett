@@ -538,7 +538,6 @@ func (e *nativeEngine) Close() error {
 		return nil
 	}
 	e.closed = true
-	dicDir := e.dicDir
 	voicePaths := make([]string, 0, len(e.loadedVoices))
 	for vp := range e.loadedVoices {
 		voicePaths = append(voicePaths, vp)
@@ -561,6 +560,8 @@ func (e *nativeEngine) Close() error {
 		e.frontend = nil
 	}
 	e.mu.Unlock()
-	evictOJTPageCache(dicDir, voicePaths)
+	// Only evict ojt-worker's private .htsvoice files; shared naist-jdic eviction is
+	// coordinated exclusively by the parent supervisor once voicevox-go is also stopped.
+	evictOJTPageCache(voicePaths)
 	return nil
 }

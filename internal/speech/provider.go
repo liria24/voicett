@@ -624,7 +624,15 @@ func (r *Router) Synthesize(ctx context.Context, req SynthesisRequest) ([]byte, 
 				slog.Any("err", rErr),
 			)
 		}
-		directBlob, dErr := provider.SynthesizeRaw(ctx, norm)
+		directStart := r.nowFn()
+		var sink *SynthesisMetrics
+		directCtx := ctx
+		if r.telemetry != nil {
+			sink = &SynthesisMetrics{}
+			directCtx = withMetricsSink(ctx, sink)
+		}
+		directBlob, dErr := provider.SynthesizeRaw(directCtx, norm)
+		r.telemetry.RecordForGuild(guildID, norm.Provider, false, dErr, r.nowFn().Sub(directStart).Milliseconds(), sink, directBlob)
 		if dErr != nil {
 			return nil, false, dErr
 		}

@@ -24,11 +24,14 @@ const (
 	// stays strictly bounded (~2.2 MiB) even when many tiny audio chunks are cached.
 	MaxAudioCacheEntries = 65536
 
-	audioCacheTouchThrottle   = 5 * time.Minute
-	evictScanBatchSize        = 64
-	evictDeleteBatchSize      = 500
-	evictHysteresisMinBytes   = 1 << 20 // enable 2% low-water target at >= 1 MiB
-	evictHysteresisMinEntries = 256     // enable 2% low-water target at >= 256 entries
+	audioCacheTouchThrottle    = 5 * time.Minute
+	pendingTouchFlushThreshold = 1024
+	maxPendingTouchEntries     = 2048
+	evictScanBatchSize         = 64
+	evictMainRefillBatches     = 4
+	evictDeleteBatchSize       = 500
+	evictHysteresisMinBytes    = 1 << 20 // enable 2% low-water target at >= 1 MiB
+	evictHysteresisMinEntries  = 256     // enable 2% low-water target at >= 256 entries
 )
 
 // AudioCacheEntry represents a cached TTS Opus utterance in audio_cache.db.
@@ -62,30 +65,40 @@ func cacheKeyPrefix(cacheKey string) [16]byte {
 }
 
 func (s *Store) loadKnownCacheKeys(ctx context.Context) error {
+	var capHint int
+	_ = s.cache.reader.QueryRowContext(ctx, `SELECT total_entries FROM cache_meta WHERE id = 1;`).Scan(&capHint)
+	if capHint < 0 {
+		capHint = 0
+	} else if capHint > MaxAudioCacheEntries {
+		capHint = MaxAudioCacheEntries
+	}
+
 	rows, err := s.cache.reader.QueryContext(ctx, `SELECT cache_key FROM audio_cache;`)
 	if err != nil {
 		return err
 	}
-	allKeys, err := collectRows(rows, func(r *sql.Rows) (string, error) {
-		var k string
-		err := r.Scan(&k)
-		return k, err
-	})
-	if err != nil {
-		return err
-	}
+	defer rows.Close()
 
-	keys := make(map[[16]byte]uint16, len(allKeys))
-	for _, k := range allKeys {
+	keys := make(map[[16]byte]uint16, capHint)
+	total := 0
+	var k string
+	for rows.Next() {
+		if err := rows.Scan(&k); err != nil {
+			return err
+		}
 		p := cacheKeyPrefix(k)
 		if keys[p] < math.MaxUint16 {
 			keys[p]++
 		}
+		total++
+	}
+	if err := rows.Err(); err != nil {
+		return err
 	}
 
 	s.cacheKeysMu.Lock()
 	s.knownCacheKeys = keys
-	s.knownCacheEntries = len(allKeys)
+	s.knownCacheEntries = total
 	s.cacheKeysMu.Unlock()
 	return nil
 }
@@ -229,9 +242,22 @@ func (s *Store) GetAudioCache(ctx context.Context, cacheKey string, now time.Tim
 	}
 	entry.ScoreUpdatedAt = time.Unix(scoreUpdatedAt, 0).UTC()
 
-	// Buffer hit in memory and trigger a non-blocking async flush at most once per 5-minute throttle window.
+	// Buffer hit in memory and trigger a non-blocking async flush at most once per 5-minute throttle window,
+	// or early once pendingTouch reaches pendingTouchFlushThreshold, with a hard cap at maxPendingTouchEntries.
 	keyPrefix := cacheKeyPrefix(cacheKey)
 	s.touchMu.Lock()
+	_, exists := s.pendingTouch[cacheKey]
+	if !exists && len(s.pendingTouch) >= maxPendingTouchEntries {
+		s.touchMu.Unlock()
+		if s.touchFlushCh != nil {
+			select {
+			case s.touchFlushCh <- struct{}{}:
+			default:
+			}
+		}
+		entry.LastAccessedAt = now
+		return &entry, nil
+	}
 	pt := s.pendingTouch[cacheKey]
 	pt.hits++
 	if now.After(pt.lastAccessed) {
@@ -239,7 +265,8 @@ func (s *Store) GetAudioCache(ctx context.Context, cacheKey string, now time.Tim
 	}
 	s.pendingTouch[cacheKey] = pt
 	lastSync := s.lastTouchSync[keyPrefix]
-	shouldFlush := (!lastSync.IsZero() && now.Sub(lastSync) >= audioCacheTouchThrottle) ||
+	shouldFlush := len(s.pendingTouch) >= pendingTouchFlushThreshold ||
+		(!lastSync.IsZero() && now.Sub(lastSync) >= audioCacheTouchThrottle) ||
 		(lastSync.IsZero() && now.Sub(entry.LastAccessedAt) >= audioCacheTouchThrottle)
 	s.touchMu.Unlock()
 
@@ -272,7 +299,10 @@ func (s *Store) restorePendingTouches(touches map[string]pendingCacheTouch) {
 	s.touchMu.Lock()
 	defer s.touchMu.Unlock()
 	for k, v := range touches {
-		cur := s.pendingTouch[k]
+		cur, exists := s.pendingTouch[k]
+		if !exists && len(s.pendingTouch) >= maxPendingTouchEntries {
+			continue
+		}
 		cur.hits += v.hits
 		if v.lastAccessed.After(cur.lastAccessed) {
 			cur.lastAccessed = v.lastAccessed
@@ -365,6 +395,18 @@ func (s *Store) queryWindowBatch(
 	cursorLast, cursorCreated int64,
 	cursorKey string,
 ) ([]cacheCandidate, error) {
+	return s.querySegmentLRUBatch(ctx, tx, AudioCacheSegmentWindow, excludeKey, hasCursor, cursorLast, cursorCreated, cursorKey)
+}
+
+func (s *Store) querySegmentLRUBatch(
+	ctx context.Context,
+	tx *sql.Tx,
+	segment string,
+	excludeKey string,
+	hasCursor bool,
+	cursorLast, cursorCreated int64,
+	cursorKey string,
+) ([]cacheCandidate, error) {
 	var (
 		rows *sql.Rows
 		err  error
@@ -376,7 +418,7 @@ func (s *Store) queryWindowBatch(
 			 WHERE segment = ? AND cache_key != ?
 			 ORDER BY last_accessed_at ASC, created_at ASC, cache_key ASC
 			 LIMIT ?;`,
-			AudioCacheSegmentWindow, excludeKey, evictScanBatchSize,
+			segment, excludeKey, evictScanBatchSize,
 		)
 	} else {
 		rows, err = tx.QueryContext(ctx,
@@ -388,7 +430,7 @@ func (s *Store) queryWindowBatch(
 			        OR (last_accessed_at = ? AND created_at = ? AND cache_key > ?))
 			 ORDER BY last_accessed_at ASC, created_at ASC, cache_key ASC
 			 LIMIT ?;`,
-			AudioCacheSegmentWindow, excludeKey,
+			segment, excludeKey,
 			cursorLast, cursorLast, cursorCreated, cursorLast, cursorCreated, cursorKey,
 			evictScanBatchSize,
 		)
@@ -461,12 +503,19 @@ type cacheEvictionState struct {
 	windowEntries int
 	mainEntries   int
 
-	mainHeap      mainCandidateHeap
-	mainHasCursor bool
-	mainCurScore  float64
-	mainCurLast   int64
-	mainCurKey    string
-	mainExhausted bool
+	mainHeap          mainCandidateHeap
+	mainHasCursor     bool
+	mainCurScore      float64
+	mainCurLast       int64
+	mainCurKey        string
+	mainExhausted     bool
+	mainOldestCursor  bool
+	mainOldestLast    int64
+	mainOldestCreate  int64
+	mainOldestKey     string
+	mainOldestExhaust bool
+	mainSeenKeys      map[string]struct{}
+	mainDBCandidates  int
 
 	winHasCursor bool
 	winCurLast   int64
@@ -514,6 +563,7 @@ func newCacheEvictionState(
 		totalEntries:      totalEntries,
 		windowEntries:     windowEntries,
 		mainEntries:       max(0, totalEntries-windowEntries),
+		mainSeenKeys:      make(map[string]struct{}),
 		promotedSizes:     make(map[string]int64),
 	}
 	heap.Init(&st.mainHeap)
@@ -544,6 +594,9 @@ func (st *cacheEvictionState) markDeletedMain(v cacheCandidate) {
 		st.totalEntries--
 		return
 	}
+	if st.mainDBCandidates > 0 {
+		st.mainDBCandidates--
+	}
 	st.evictedKeys = append(st.evictedKeys, v.key)
 	st.mainBytes -= v.byteSize
 	st.total -= v.byteSize
@@ -569,13 +622,28 @@ func (st *cacheEvictionState) promoteWindow(wc cacheCandidate) {
 	heap.Push(&st.mainHeap, wc)
 }
 
+func (st *cacheEvictionState) pushMainDBCandidate(mc cacheCandidate) bool {
+	if _, seen := st.mainSeenKeys[mc.key]; seen {
+		return false
+	}
+	if _, promoted := st.promotedSizes[mc.key]; promoted {
+		return false
+	}
+	st.mainSeenKeys[mc.key] = struct{}{}
+	mc.decayedScore = decayedLFUScore(mc.hitScore, mc.scoreUpdatedAt, st.evalNowUnix)
+	heap.Push(&st.mainHeap, mc)
+	st.mainDBCandidates++
+	return true
+}
+
 func (s *Store) ensureColdMainCandidate(ctx context.Context, tx *sql.Tx, st *cacheEvictionState) error {
-	for !st.mainExhausted {
-		if st.mainHasCursor && st.mainHeap.Len() > 0 {
-			if _, promoted := st.promotedSizes[st.mainHeap[0].key]; !promoted {
-				return nil
-			}
-		}
+	if st.mainDBCandidates > 0 {
+		return nil
+	}
+	// Load up to evictMainRefillBatches of lowest raw hit_score rows plus one batch of
+	// oldest last_accessed_at rows so strongly time-decayed entries are considered accurately
+	// while keeping mainHeap memory strictly bounded even when promoted rows have lower scores.
+	for batches := 0; batches < evictMainRefillBatches && !st.mainExhausted; batches++ {
 		batch, err := s.queryMainBatch(ctx, tx, st.excludeKey, st.mainHasCursor, st.mainCurScore, st.mainCurLast, st.mainCurKey)
 		if err != nil {
 			return fmt.Errorf("query main cache batch: %w", err)
@@ -588,8 +656,59 @@ func (s *Store) ensureColdMainCandidate(ctx context.Context, tx *sql.Tx, st *cac
 			st.mainCurScore = mc.hitScore
 			st.mainCurLast = mc.lastAccessedAt
 			st.mainCurKey = mc.key
-			mc.decayedScore = decayedLFUScore(mc.hitScore, mc.scoreUpdatedAt, st.evalNowUnix)
-			heap.Push(&st.mainHeap, mc)
+			st.pushMainDBCandidate(mc)
+		}
+	}
+	if !st.mainOldestExhaust {
+		batch, err := s.querySegmentLRUBatch(ctx, tx, AudioCacheSegmentMain, st.excludeKey, st.mainOldestCursor, st.mainOldestLast, st.mainOldestCreate, st.mainOldestKey)
+		if err != nil {
+			return fmt.Errorf("query oldest main cache batch: %w", err)
+		}
+		if len(batch) < evictScanBatchSize {
+			st.mainOldestExhaust = true
+		}
+		for _, mc := range batch {
+			st.mainOldestCursor = true
+			st.mainOldestLast = mc.lastAccessedAt
+			st.mainOldestCreate = mc.createdAt
+			st.mainOldestKey = mc.key
+			st.pushMainDBCandidate(mc)
+		}
+	}
+	// If every row in the refill window was already seen via the other cursor, advance until
+	// at least one unseen DB candidate is loaded or both cursors are exhausted.
+	for st.mainDBCandidates == 0 && (!st.mainExhausted || !st.mainOldestExhaust) {
+		if !st.mainExhausted {
+			batch, err := s.queryMainBatch(ctx, tx, st.excludeKey, st.mainHasCursor, st.mainCurScore, st.mainCurLast, st.mainCurKey)
+			if err != nil {
+				return fmt.Errorf("query main cache batch: %w", err)
+			}
+			if len(batch) < evictScanBatchSize {
+				st.mainExhausted = true
+			}
+			for _, mc := range batch {
+				st.mainHasCursor = true
+				st.mainCurScore = mc.hitScore
+				st.mainCurLast = mc.lastAccessedAt
+				st.mainCurKey = mc.key
+				st.pushMainDBCandidate(mc)
+			}
+		}
+		if st.mainDBCandidates == 0 && !st.mainOldestExhaust {
+			batch, err := s.querySegmentLRUBatch(ctx, tx, AudioCacheSegmentMain, st.excludeKey, st.mainOldestCursor, st.mainOldestLast, st.mainOldestCreate, st.mainOldestKey)
+			if err != nil {
+				return fmt.Errorf("query oldest main cache batch: %w", err)
+			}
+			if len(batch) < evictScanBatchSize {
+				st.mainOldestExhaust = true
+			}
+			for _, mc := range batch {
+				st.mainOldestCursor = true
+				st.mainOldestLast = mc.lastAccessedAt
+				st.mainOldestCreate = mc.createdAt
+				st.mainOldestKey = mc.key
+				st.pushMainDBCandidate(mc)
+			}
 		}
 	}
 	return nil

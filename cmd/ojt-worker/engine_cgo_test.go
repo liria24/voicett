@@ -7,6 +7,7 @@ import (
 	"encoding/binary"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 )
 
@@ -64,6 +65,21 @@ func TestNativeEngineSynthesizeStreamAndLRUEviction(t *testing.T) {
 	eng.UnloadVoices()
 	if eng.lru.Len() != 0 {
 		t.Fatalf("expected 0 cached voices after UnloadVoices, got %d", eng.lru.Len())
+	}
+
+	origEvict := evictFilePageCacheFn
+	defer func() { evictFilePageCacheFn = origEvict }()
+	var evicted []string
+	evictFilePageCacheFn = func(p string) {
+		evicted = append(evicted, p)
+	}
+	if err := eng.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	for _, p := range evicted {
+		if strings.HasPrefix(p, dicDir) {
+			t.Fatalf("ojt-worker Close must not evict shared dictionary path %q", p)
+		}
 	}
 }
 

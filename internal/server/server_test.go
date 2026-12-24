@@ -602,3 +602,166 @@ func TestAdminOIDCJWKSFetchErrorReturns503WithoutAuthFailureCount(t *testing.T) 
 		t.Fatalf("expected 0 http_auth_failures on JWKS fetch error, got %d", got)
 	}
 }
+
+func TestAcceptsGzipQualityParsing(t *testing.T) {
+	cases := []struct {
+		header string
+		want   bool
+	}{
+		{"", false},
+		{"identity", false},
+		{"gzip", true},
+		{"deflate, gzip, br", true},
+		{"gzip;q=1.0", true},
+		{"gzip;q=0.5", true},
+		{"gzip; q=0.01", true},
+		{"gzip;foo=0", true},
+		{"gzip;q=0", false},
+		{"gzip;q=0.0", false},
+		{"gzip;q=0.000", false},
+		{"gzip; q = 0.000", false},
+		{"gzip;q=0;ext=0.1", false},
+		{"gzip;foo=1;q=0.0", false},
+		{"gzip;q=-0.5", false},
+		{"gzip;q=invalid", false},
+		{"br, gzip;q=0.0", false},
+	}
+	for _, tc := range cases {
+		req := httptest.NewRequest(http.MethodGet, "/v1/admin/overview", nil)
+		if tc.header != "" {
+			req.Header.Set("Accept-Encoding", tc.header)
+		}
+		if got := acceptsGzip(req); got != tc.want {
+			t.Errorf("acceptsGzip(%q) = %v, want %v", tc.header, got, tc.want)
+		}
+	}
+}
+
+func TestAdminFeedbackInvalidationPreventsStaleWriteBack(t *testing.T) {
+	srv := NewServer(Config{
+		OIDCVerifier: stubVerifier{validToken: "oidc-jwt"},
+	}, nil, nil)
+
+	firstStarted := make(chan struct{})
+	releaseFirst := make(chan struct{})
+	var calls atomic.Int32
+
+	srv.SetAdminFeedbackListProvider(func(_ context.Context, status string, limit int) (any, error) {
+		n := calls.Add(1)
+		if n == 1 {
+			close(firstStarted)
+			<-releaseFirst
+			return map[string]any{"status": status, "limit": limit, "rev": 1}, nil
+		}
+		return map[string]any{"status": status, "limit": limit, "rev": 2}, nil
+	})
+	srv.SetAdminFeedbackUpdateProvider(func(_ context.Context, id int64, status string) (any, error) {
+		return map[string]any{"id": id, "status": status}, nil
+	})
+
+	// 1. Start GET #1 before PATCH; it blocks inside provider with stale rev=1.
+	get1Done := make(chan int, 1)
+	go func() {
+		req := httptest.NewRequest(http.MethodGet, "/v1/admin/feedback?status=open&limit=25", nil)
+		req.Header.Set("Authorization", "Bearer oidc-jwt")
+		rec := httptest.NewRecorder()
+		srv.Handler().ServeHTTP(rec, req)
+		var out struct {
+			Rev int `json:"rev"`
+		}
+		_ = json.Unmarshal(rec.Body.Bytes(), &out)
+		get1Done <- out.Rev
+	}()
+
+	<-firstStarted
+
+	// 2. PATCH invalidates "feedback:" while GET #1 is still in flight.
+	reqPatch := httptest.NewRequest(http.MethodPatch, "/v1/admin/feedback/1", strings.NewReader(`{"status":"resolved"}`))
+	reqPatch.Header.Set("Authorization", "Bearer oidc-jwt")
+	recPatch := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(recPatch, reqPatch)
+	if recPatch.Code != http.StatusOK {
+		t.Fatalf("PATCH feedback failed: code=%d", recPatch.Code)
+	}
+
+	// 3. Release stale GET #1; its completion MUST NOT write stale rev=1 back into cache.
+	close(releaseFirst)
+	if rev1 := <-get1Done; rev1 != 1 {
+		t.Fatalf("expected in-flight GET #1 to receive rev=1, got %d", rev1)
+	}
+
+	// 4. Subsequent GET MUST observe fresh rev=2 (cache was not poisoned by stale GET #1).
+	req2 := httptest.NewRequest(http.MethodGet, "/v1/admin/feedback?status=open&limit=25", nil)
+	req2.Header.Set("Authorization", "Bearer oidc-jwt")
+	rec2 := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(rec2, req2)
+	if rec2.Code != http.StatusOK {
+		t.Fatalf("GET #2 failed: code=%d", rec2.Code)
+	}
+	var out2 struct {
+		Rev int `json:"rev"`
+	}
+	if err := json.Unmarshal(rec2.Body.Bytes(), &out2); err != nil {
+		t.Fatalf("unmarshal GET #2: %v", err)
+	}
+	if out2.Rev != 2 {
+		t.Fatalf("expected rev=2 after PATCH invalidation (no stale write-back), got %d", out2.Rev)
+	}
+}
+
+func TestServeCachedAdminJSONRespectsClientCancel(t *testing.T) {
+	srv := NewServer(Config{
+		OIDCVerifier: stubVerifier{validToken: "oidc-jwt"},
+	}, nil, nil)
+
+	providerStarted := make(chan struct{})
+	releaseProvider := make(chan struct{})
+	srv.SetAdminOverviewProvider(func(_ context.Context) (any, error) {
+		close(providerStarted)
+		<-releaseProvider
+		return map[string]any{"status": "ok"}, nil
+	})
+
+	// Request 1 cancels its context while provider is blocked; handler must return promptly.
+	ctx1, cancel1 := context.WithCancel(context.Background())
+	req1 := httptest.NewRequest(http.MethodGet, "/v1/admin/overview", nil).WithContext(ctx1)
+	req1.Header.Set("Authorization", "Bearer oidc-jwt")
+	done1 := make(chan struct{})
+	go func() {
+		defer close(done1)
+		rec1 := httptest.NewRecorder()
+		srv.Handler().ServeHTTP(rec1, req1)
+	}()
+
+	<-providerStarted
+
+	// Start concurrent request 2 sharing the same singleflight call.
+	req2 := httptest.NewRequest(http.MethodGet, "/v1/admin/overview", nil)
+	req2.Header.Set("Authorization", "Bearer oidc-jwt")
+	rec2 := httptest.NewRecorder()
+	done2 := make(chan struct{})
+	go func() {
+		defer close(done2)
+		srv.Handler().ServeHTTP(rec2, req2)
+	}()
+
+	// Cancel request 1 and confirm its handler returns immediately without waiting for releaseProvider.
+	cancel1()
+	select {
+	case <-done1:
+	case <-time.After(300 * time.Millisecond):
+		close(releaseProvider)
+		t.Fatal("expected canceled client handler to return immediately via DoChan")
+	}
+
+	// Release provider and confirm request 2 completes cleanly with 200 OK.
+	close(releaseProvider)
+	select {
+	case <-done2:
+	case <-time.After(time.Second):
+		t.Fatal("expected non-canceled request 2 to finish after provider released")
+	}
+	if rec2.Code != http.StatusOK {
+		t.Fatalf("expected request 2 status 200, got %d", rec2.Code)
+	}
+}

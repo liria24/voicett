@@ -374,3 +374,216 @@ func TestVerifierWarmupETag304AndSingleflight(t *testing.T) {
 		t.Fatalf("expected Verify after Warmup to hit cache without refetching, got %d", fetches.Load())
 	}
 }
+
+func TestVerifierCooldownOnColdAndExpiredJWKSOutageAndETagClear(t *testing.T) {
+	ecKey1, _ := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	ecKey2, _ := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+
+	var (
+		mu          sync.Mutex
+		failJWKS    = true
+		emitETag    = true
+		activeKeys  = []jwkEntry{ecJWK("k1", &ecKey1.PublicKey)}
+		ifNoneMatch []string
+		fetches     atomic.Int32
+	)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		fetches.Add(1)
+		mu.Lock()
+		fail := failJWKS
+		sendETag := emitETag
+		keysCopy := append([]jwkEntry(nil), activeKeys...)
+		ifNoneMatch = append(ifNoneMatch, r.Header.Get("If-None-Match"))
+		mu.Unlock()
+		if fail {
+			w.WriteHeader(http.StatusServiceUnavailable)
+			return
+		}
+		if sendETag {
+			w.Header().Set("ETag", `"etag-v1"`)
+		}
+		_ = json.NewEncoder(w).Encode(jwksDocument{Keys: keysCopy})
+	}))
+	defer srv.Close()
+
+	now := time.Date(2026, 12, 23, 12, 0, 0, 0, time.UTC)
+	getNow := func() time.Time {
+		mu.Lock()
+		defer mu.Unlock()
+		return now
+	}
+	advanceNow := func(d time.Duration) {
+		mu.Lock()
+		now = now.Add(d)
+		mu.Unlock()
+	}
+	v, err := NewVerifier(Config{
+		Issuer:             "https://oidc.cloudflare.com/accounts/acc123",
+		Audience:           "https://voicett-api.internal",
+		JWKSURL:            srv.URL,
+		AllowedSubjects:    []string{"worker:voicett-web"},
+		CacheTTL:           5 * time.Minute,
+		MinRefreshInterval: 30 * time.Second,
+		Now:                getNow,
+	})
+	if err != nil {
+		t.Fatalf("NewVerifier: %v", err)
+	}
+
+	makeToken := func(priv *ecdsa.PrivateKey, kid string) string {
+		return signES256Token(t, priv, map[string]any{"alg": "ES256", "kid": kid}, map[string]any{
+			"iss": "https://oidc.cloudflare.com/accounts/acc123",
+			"sub": "worker:voicett-web",
+			"aud": "https://voicett-api.internal",
+			"exp": getNow().Add(time.Hour).Unix(),
+		})
+	}
+
+	// 1. Cold start outage: first Verify fails with ErrJWKSFetch; second within cooldown does NOT hammer JWKS.
+	tok1 := makeToken(ecKey1, "k1")
+	if _, err := v.Verify(context.Background(), tok1); !errors.Is(err, ErrJWKSFetch) {
+		t.Fatalf("expected ErrJWKSFetch on cold outage, got %v", err)
+	}
+	advanceNow(10 * time.Second)
+	if _, err := v.Verify(context.Background(), tok1); !errors.Is(err, ErrJWKSFetch) {
+		t.Fatalf("expected ErrJWKSFetch during cold cooldown, got %v", err)
+	}
+	if fetches.Load() != 1 {
+		t.Fatalf("expected 1 JWKS fetch during cold failure cooldown, got %d", fetches.Load())
+	}
+
+	// 2. After cooldown passes and upstream recovers with ETag, cache populates.
+	mu.Lock()
+	failJWKS = false
+	mu.Unlock()
+	advanceNow(25 * time.Second)
+	if _, err := v.Verify(context.Background(), tok1); err != nil {
+		t.Fatalf("Verify after recovery failed: %v", err)
+	}
+	if fetches.Load() != 2 {
+		t.Fatalf("expected 2 fetches after recovery, got %d", fetches.Load())
+	}
+
+	// 3. Cache expires while upstream fails again: first request attempts refresh and falls back to cached key;
+	// second request within cooldown also falls back WITHOUT hammering JWKS.
+	mu.Lock()
+	failJWKS = true
+	mu.Unlock()
+	advanceNow(6 * time.Minute)
+	if _, err := v.Verify(context.Background(), tok1); err != nil {
+		t.Fatalf("expected stale key fallback on expired refresh failure, got %v", err)
+	}
+	advanceNow(5 * time.Second)
+	if _, err := v.Verify(context.Background(), tok1); err != nil {
+		t.Fatalf("expected stale key fallback during expired cooldown, got %v", err)
+	}
+	if fetches.Load() != 3 {
+		t.Fatalf("expected 3 fetches total (cooldown honored when !cacheFresh), got %d", fetches.Load())
+	}
+
+	// 4. Upstream returns 200 OK WITHOUT ETag -> cached jwksETag must be cleared so subsequent refresh omits If-None-Match.
+	mu.Lock()
+	failJWKS = false
+	emitETag = false
+	activeKeys = []jwkEntry{ecJWK("k2", &ecKey2.PublicKey)}
+	mu.Unlock()
+	advanceNow(35 * time.Second)
+	tok2 := makeToken(ecKey2, "k2")
+	if _, err := v.Verify(context.Background(), tok2); err != nil {
+		t.Fatalf("Verify k2 after 200 without ETag failed: %v", err)
+	}
+
+	advanceNow(6 * time.Minute)
+	if _, err := v.Verify(context.Background(), tok2); err != nil {
+		t.Fatalf("Verify k2 on next expired refresh failed: %v", err)
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	if len(ifNoneMatch) != 5 {
+		t.Fatalf("expected 5 total fetches, got %d (%v)", len(ifNoneMatch), ifNoneMatch)
+	}
+	if ifNoneMatch[3] != `"etag-v1"` {
+		t.Fatalf("expected fetch #4 to send previous ETag, got %q", ifNoneMatch[3])
+	}
+	if ifNoneMatch[4] != "" {
+		t.Fatalf("expected fetch #5 to omit If-None-Match after 200 without ETag, got %q", ifNoneMatch[4])
+	}
+}
+
+func TestVerifierAnonymousKeyIsolationAndDuplicateKid(t *testing.T) {
+	anonKey, _ := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	dupKey1, _ := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	dupKey2, _ := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewEncoder(w).Encode(jwksDocument{
+			Keys: []jwkEntry{
+				ecJWK("", &anonKey.PublicKey),
+				ecJWK("dup-1", &dupKey1.PublicKey),
+				ecJWK("dup-1", &dupKey2.PublicKey),
+			},
+		})
+	}))
+	defer srv.Close()
+
+	now := time.Date(2026, 12, 23, 12, 0, 0, 0, time.UTC)
+	v, err := NewVerifier(Config{
+		Issuer:          "https://oidc.cloudflare.com/accounts/acc123",
+		Audience:        "https://voicett-api.internal",
+		JWKSURL:         srv.URL,
+		AllowedSubjects: []string{"worker:voicett-web"},
+		Now:             func() time.Time { return now },
+	})
+	if err != nil {
+		t.Fatalf("NewVerifier: %v", err)
+	}
+
+	claims := map[string]any{
+		"iss": "https://oidc.cloudflare.com/accounts/acc123",
+		"sub": "worker:voicett-web",
+		"aud": "https://voicett-api.internal",
+		"exp": now.Add(5 * time.Minute).Unix(),
+	}
+
+	// Synthetic kid="_anon_0" must NEVER match an anonymous JWK.
+	spoofAnonTok := signES256Token(t, anonKey, map[string]any{"alg": "ES256", "kid": "_anon_0"}, claims)
+	if _, err := v.Verify(context.Background(), spoofAnonTok); !errors.Is(err, ErrKeyNotFound) {
+		t.Fatalf("expected ErrKeyNotFound for synthetic kid=_anon_0, got %v", err)
+	}
+
+	// Duplicate kid "dup-1" deterministically keeps the first key (dupKey1) and rejects dupKey2.
+	tokDup1 := signES256Token(t, dupKey1, map[string]any{"alg": "ES256", "kid": "dup-1"}, claims)
+	if _, err := v.Verify(context.Background(), tokDup1); err != nil {
+		t.Fatalf("expected first duplicate kid key to verify, got %v", err)
+	}
+	tokDup2 := signES256Token(t, dupKey2, map[string]any{"alg": "ES256", "kid": "dup-1"}, claims)
+	if _, err := v.Verify(context.Background(), tokDup2); !errors.Is(err, ErrInvalidToken) {
+		t.Fatalf("expected second duplicate kid key rejected with ErrInvalidToken, got %v", err)
+	}
+
+	// Single anonymous JWK still verifies a JWT that legitimately omits kid.
+	anonSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewEncoder(w).Encode(jwksDocument{
+			Keys: []jwkEntry{ecJWK("", &anonKey.PublicKey)},
+		})
+	}))
+	defer anonSrv.Close()
+	vAnon, err := NewVerifier(Config{
+		Issuer:          "https://oidc.cloudflare.com/accounts/acc123",
+		Audience:        "https://voicett-api.internal",
+		JWKSURL:         anonSrv.URL,
+		AllowedSubjects: []string{"worker:voicett-web"},
+		Now:             func() time.Time { return now },
+	})
+	if err != nil {
+		t.Fatalf("NewVerifier anon: %v", err)
+	}
+	noKidTok := signES256Token(t, anonKey, map[string]any{"alg": "ES256"}, claims)
+	if _, err := vAnon.Verify(context.Background(), noKidTok); err != nil {
+		t.Fatalf("expected JWT without kid to match single anonymous key, got %v", err)
+	}
+	if _, err := vAnon.Verify(context.Background(), spoofAnonTok); !errors.Is(err, ErrKeyNotFound) {
+		t.Fatalf("expected kid=_anon_0 rejected against single anonymous JWK, got %v", err)
+	}
+}

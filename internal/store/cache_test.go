@@ -241,3 +241,266 @@ func TestAudioCacheJournalLimitAndHysteresis(t *testing.T) {
 		t.Fatalf("expected hysteresis trim to <=251 entries and exact meta sync, actual=%d meta=%d", actualCount, metaCount)
 	}
 }
+
+func TestAudioCacheCoveringIndexesForEvictionQueries(t *testing.T) {
+	s := openTestStore(t)
+	ctx := context.Background()
+
+	queries := []struct {
+		name      string
+		sql       string
+		wantIndex string
+	}{
+		{
+			name: "main_lfu_eviction",
+			sql: `EXPLAIN QUERY PLAN
+				  SELECT cache_key, byte_size, segment, hit_score, score_updated_at, last_accessed_at, created_at
+				  FROM audio_cache
+				  WHERE segment = 'main' AND cache_key != 'x'
+				  ORDER BY hit_score ASC, last_accessed_at ASC, cache_key ASC
+				  LIMIT 64;`,
+			wantIndex: "COVERING INDEX idx_audio_cache_seg_lfu",
+		},
+		{
+			name: "segment_lru_eviction",
+			sql: `EXPLAIN QUERY PLAN
+				  SELECT cache_key, byte_size, segment, hit_score, score_updated_at, last_accessed_at, created_at
+				  FROM audio_cache
+				  WHERE segment = 'main' AND cache_key != 'x'
+				  ORDER BY last_accessed_at ASC, created_at ASC, cache_key ASC
+				  LIMIT 64;`,
+			wantIndex: "COVERING INDEX idx_audio_cache_seg_lru",
+		},
+	}
+
+	for _, tc := range queries {
+		rows, err := s.CacheReader().QueryContext(ctx, tc.sql)
+		if err != nil {
+			t.Fatalf("%s explain: %v", tc.name, err)
+		}
+		var details []string
+		for rows.Next() {
+			var id, parent, notused int
+			var detail string
+			if err := rows.Scan(&id, &parent, &notused, &detail); err != nil {
+				_ = rows.Close()
+				t.Fatalf("%s scan plan: %v", tc.name, err)
+			}
+			details = append(details, detail)
+		}
+		_ = rows.Close()
+		found := false
+		for _, d := range details {
+			if len(d) >= len(tc.wantIndex) {
+				for i := 0; i+len(tc.wantIndex) <= len(d); i++ {
+					if d[i:i+len(tc.wantIndex)] == tc.wantIndex {
+						found = true
+						break
+					}
+				}
+			}
+		}
+		if !found {
+			t.Fatalf("%s expected %q in query plan, got %v", tc.name, tc.wantIndex, details)
+		}
+	}
+}
+
+func TestAudioCacheWSS07EvictsDecayedAncientMainAndBoundsScan(t *testing.T) {
+	s := openTestStore(t)
+	ctx := context.Background()
+	now := time.Unix(1750000000, 0).UTC()
+
+	insertMain := func(key string, size int, score float64, ts time.Time) {
+		blob := make([]byte, size)
+		u := ts.Unix()
+		if _, err := s.cache.writer.ExecContext(ctx,
+			`INSERT INTO audio_cache
+			 (cache_key, provider, voice_id, style_id, speed_scale, text_hash, opus_blob, byte_size, segment, hit_score, score_updated_at, last_accessed_at, created_at)
+			 VALUES (?, 'openjtalk', 'mei_normal', 3, 1.0, ?, ?, ?, 'main', ?, ?, ?, ?);`,
+			key, key, blob, size, score, u, u, u,
+		); err != nil {
+			t.Fatalf("insert main %s: %v", key, err)
+		}
+		if _, err := s.cache.writer.ExecContext(ctx,
+			`UPDATE cache_meta SET total_bytes = total_bytes + ?, total_entries = total_entries + 1 WHERE id = 1;`,
+			size,
+		); err != nil {
+			t.Fatalf("update meta %s: %v", key, err)
+		}
+		s.cacheKeysMu.Lock()
+		s.addKnownCacheKeyLocked(key)
+		s.cacheKeysMu.Unlock()
+	}
+
+	// Insert 150 fresh Main entries (more than 2 batches of 64) with low raw hit_score = 2.0,
+	// plus 1 ancient Main entry with high raw hit_score = 50.0 from 14 days ago (decayed ~= 0.003).
+	for i := range 150 {
+		insertMain(sha256HexKey(fmt.Sprintf("fresh-%03d", i)), 10, 2.0, now.Add(-time.Duration(i)*time.Second))
+	}
+	ancientKey := sha256HexKey("ancient-high-raw-score")
+	insertMain(ancientKey, 10, 50.0, now.Add(-14*24*time.Hour))
+
+	// Trigger Main eviction by inserting a 10-byte entry under cap = 1510 bytes (total becomes 1520 > 1510).
+	newKey := sha256HexKey("trigger-evict")
+	if err := s.PutAudioCache(ctx, AudioCacheEntry{
+		CacheKey:       newKey,
+		Provider:       "openjtalk",
+		VoiceID:        "mei_normal",
+		StyleID:        3,
+		SpeedScale:     1.0,
+		TextHash:       newKey,
+		OpusBlob:       make([]byte, 10),
+		LastAccessedAt: now,
+		CreatedAt:      now,
+	}, 1510); err != nil {
+		t.Fatalf("PutAudioCache: %v", err)
+	}
+
+	if got, err := s.GetAudioCache(ctx, ancientKey, now.Add(time.Second)); err != nil || got != nil {
+		t.Fatalf("expected ancient decayed Main entry evicted ahead of fresh low-score entries, got hit=%v err=%v", got != nil, err)
+	}
+
+	// Verify bounded scan when a promoted Window entry sits at top of mainHeap below all DB Main rows.
+	s2 := openTestStore(t)
+	totalMain := 400
+	for i := range totalMain {
+		k := sha256HexKey(fmt.Sprintf("high-%04d", i))
+		u := now.Add(time.Duration(i) * time.Second).Unix()
+		if _, err := s2.cache.writer.ExecContext(ctx,
+			`INSERT INTO audio_cache
+			 (cache_key, provider, voice_id, style_id, speed_scale, text_hash, opus_blob, byte_size, segment, hit_score, score_updated_at, last_accessed_at, created_at)
+			 VALUES (?, 'openjtalk', 'mei_normal', 3, 1.0, ?, ?, 10, 'main', 10.0, ?, ?, ?);`,
+			k, k, make([]byte, 10), u, u, u,
+		); err != nil {
+			t.Fatalf("insert high %d: %v", i, err)
+		}
+	}
+	tx, err := s2.cache.writer.BeginTx(ctx, nil)
+	if err != nil {
+		t.Fatalf("BeginTx: %v", err)
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	st := newCacheEvictionState("exclude", 1000, 100, int64(totalMain*10), 10, totalMain+1, 1, now.Unix())
+	// Promote a low-score window item (decayedScore=1.5 < 10.0) so it stays at mainHeap[0].
+	st.promoteWindow(cacheCandidate{
+		key:          "promoted-low",
+		byteSize:     10,
+		segment:      AudioCacheSegmentWindow,
+		hitScore:     1.5,
+		decayedScore: 1.5,
+	})
+
+	if err := s2.ensureColdMainCandidate(ctx, tx, st); err != nil {
+		t.Fatalf("ensureColdMainCandidate: %v", err)
+	}
+	maxExpectedHeap := (evictMainRefillBatches+1)*evictScanBatchSize + 1
+	if st.mainHeap.Len() > maxExpectedHeap {
+		t.Fatalf("expected bounded mainHeap <= %d entries, got %d (full table expansion!)", maxExpectedHeap, st.mainHeap.Len())
+	}
+	if st.mainExhausted {
+		t.Fatalf("expected scan stopped before exhausting all %d Main rows", totalMain)
+	}
+	// Repeat call while DB candidates remain in heap must not scan more rows.
+	heapBefore := st.mainHeap.Len()
+	if err := s2.ensureColdMainCandidate(ctx, tx, st); err != nil {
+		t.Fatalf("second ensureColdMainCandidate: %v", err)
+	}
+	if st.mainHeap.Len() != heapBefore {
+		t.Fatalf("expected second ensureColdMainCandidate to reuse loaded DB candidates (%d -> %d)", heapBefore, st.mainHeap.Len())
+	}
+}
+
+func TestAudioCachePendingTouchBoundAndEarlyFlush(t *testing.T) {
+	s := openTestStore(t)
+	ctx := context.Background()
+	t0 := time.Unix(1750000000, 0).UTC()
+
+	targetKey := sha256HexKey("bound-target")
+	if err := s.PutAudioCache(ctx, AudioCacheEntry{
+		CacheKey: targetKey, Provider: "openjtalk", VoiceID: "mei_normal", TextHash: targetKey,
+		OpusBlob: []byte{1, 2, 3}, LastAccessedAt: t0, CreatedAt: t0,
+	}, 1024*1024); err != nil {
+		t.Fatalf("PutAudioCache: %v", err)
+	}
+
+	// 1. Hold flushMu to pause the background touch flusher cleanly (race-free) while testing hard cap.
+	s.flushMu.Lock()
+	s.touchMu.Lock()
+	for i := range maxPendingTouchEntries {
+		s.pendingTouch[fmt.Sprintf("synthetic-%d", i)] = pendingCacheTouch{hits: 1, lastAccessed: t0}
+	}
+	s.touchMu.Unlock()
+
+	// Reading a new key at maxPendingTouchEntries must NOT grow pendingTouch past maxPendingTouchEntries.
+	if hit, err := s.GetAudioCache(ctx, targetKey, t0.Add(time.Second)); err != nil || hit == nil {
+		s.flushMu.Unlock()
+		t.Fatalf("GetAudioCache at cap: hit=%v err=%v", hit != nil, err)
+	}
+	s.touchMu.Lock()
+	gotLen := len(s.pendingTouch)
+	_, targetAdded := s.pendingTouch[targetKey]
+	s.touchMu.Unlock()
+	if gotLen != maxPendingTouchEntries || targetAdded {
+		s.flushMu.Unlock()
+		t.Fatalf("expected pendingTouch capped at %d without adding new key, len=%d targetAdded=%v", maxPendingTouchEntries, gotLen, targetAdded)
+	}
+
+	// Verify restorePendingTouches also enforces maxPendingTouchEntries.
+	s.restorePendingTouches(map[string]pendingCacheTouch{
+		"overflow-key": {hits: 3, lastAccessed: t0},
+	})
+	s.touchMu.Lock()
+	gotLenAfterRestore := len(s.pendingTouch)
+	s.touchMu.Unlock()
+	s.flushMu.Unlock()
+	if gotLenAfterRestore > maxPendingTouchEntries {
+		t.Fatalf("restorePendingTouches exceeded cap: %d > %d", gotLenAfterRestore, maxPendingTouchEntries)
+	}
+
+	// Because GetAudioCache signaled touchFlushCh at the cap, releasing flushMu must drain pendingTouch.
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		s.touchMu.Lock()
+		rem := len(s.pendingTouch)
+		s.touchMu.Unlock()
+		if rem == 0 {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	s.touchMu.Lock()
+	remAfterCap := len(s.pendingTouch)
+	s.touchMu.Unlock()
+	if remAfterCap != 0 {
+		t.Fatalf("expected background flusher to drain pendingTouch after cap signal, remaining=%d", remAfterCap)
+	}
+
+	// 2. Reaching pendingTouchFlushThreshold triggers early async flush even within the 5-minute throttle window.
+	s.touchMu.Lock()
+	for i := range pendingTouchFlushThreshold - 1 {
+		s.pendingTouch[fmt.Sprintf("early-%d", i)] = pendingCacheTouch{hits: 1, lastAccessed: t0}
+	}
+	s.touchMu.Unlock()
+
+	if hit, err := s.GetAudioCache(ctx, targetKey, t0.Add(2*time.Second)); err != nil || hit == nil {
+		t.Fatalf("GetAudioCache at early flush threshold: hit=%v err=%v", hit != nil, err)
+	}
+	deadline = time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		s.touchMu.Lock()
+		rem := len(s.pendingTouch)
+		s.touchMu.Unlock()
+		if rem == 0 {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	s.touchMu.Lock()
+	remAfterThreshold := len(s.pendingTouch)
+	s.touchMu.Unlock()
+	if remAfterThreshold != 0 {
+		t.Fatalf("expected early async flush at threshold %d to drain pendingTouch, remaining=%d", pendingTouchFlushThreshold, remAfterThreshold)
+	}
+}

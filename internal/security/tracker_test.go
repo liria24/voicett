@@ -166,3 +166,37 @@ func TestNilTrackerIsSafe(t *testing.T) {
 		t.Fatalf("unexpected nil snapshot: %+v", snap)
 	}
 }
+
+func TestTrackerThrottlingSurvivesBackwardClockJump(t *testing.T) {
+	now := time.Date(2026, 12, 24, 12, 0, 0, 0, time.UTC)
+	tr := NewTracker(func() time.Time { return now })
+	tr.SetHTTPPushCooldown(time.Second)
+
+	// First push succeeds; duplicate within cooldown is throttled.
+	tr.RecordHTTPAuthFailure("/v1/admin/overview", "invalid_token")
+	now = now.Add(200 * time.Millisecond)
+	tr.RecordHTTPAuthFailure("/v1/admin/overview", "invalid_token")
+	if got := len(tr.Snapshot().RecentEvents); got != 1 {
+		t.Fatalf("expected 1 event within cooldown, got %d", got)
+	}
+
+	// Simulate an NTP backward wall-clock jump of 10 minutes: throttling must NOT lock out events.
+	now = now.Add(-10 * time.Minute)
+	tr.RecordHTTPAuthFailure("/v1/admin/overview", "invalid_token")
+	if got := len(tr.Snapshot().RecentEvents); got != 2 {
+		t.Fatalf("expected event accepted after backward clock jump, got %d", got)
+	}
+
+	// Subsequent cooldown still applies after the jump.
+	now = now.Add(200 * time.Millisecond)
+	tr.RecordHTTPAuthFailure("/v1/admin/overview", "invalid_token")
+	if got := len(tr.Snapshot().RecentEvents); got != 2 {
+		t.Fatalf("expected throttling re-engaged after jump, got %d", got)
+	}
+
+	now = now.Add(time.Second)
+	tr.RecordHTTPAuthFailure("/v1/admin/overview", "invalid_token")
+	if got := len(tr.Snapshot().RecentEvents); got != 3 {
+		t.Fatalf("expected event accepted after cooldown elapsed, got %d", got)
+	}
+}

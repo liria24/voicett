@@ -13,6 +13,7 @@ import (
 	"hash/fnv"
 	"io"
 	"log/slog"
+	"math"
 	"net"
 	"net/http"
 	"slices"
@@ -115,9 +116,10 @@ type Server struct {
 	lastAuthWarnNs        atomic.Int64
 	logger                *slog.Logger
 
-	snapMu    sync.RWMutex
-	snapCache map[string]cachedJSONPayload
-	snapGroup singleflight.Group
+	snapMu         sync.RWMutex
+	snapCache      map[string]cachedJSONPayload
+	snapInvalidGen map[string]uint64
+	snapGroup      singleflight.Group
 
 	server  *http.Server
 	healthy atomic.Bool
@@ -233,11 +235,12 @@ func NewServer(cfg Config, healthFn HealthProvider, logger *slog.Logger) *Server
 		bootID = generateBootID()
 	}
 	s := &Server{
-		cfg:       cfg,
-		bootID:    bootID,
-		healthFn:  healthFn,
-		logger:    logger.With(slog.String("module", "http")),
-		snapCache: make(map[string]cachedJSONPayload),
+		cfg:            cfg,
+		bootID:         bootID,
+		healthFn:       healthFn,
+		logger:         logger.With(slog.String("module", "http")),
+		snapCache:      make(map[string]cachedJSONPayload),
+		snapInvalidGen: make(map[string]uint64),
 	}
 	s.server = &http.Server{
 		Addr:              cfg.Addr,
@@ -649,11 +652,25 @@ func (s *Server) handleAdminSecurity(w http.ResponseWriter, r *http.Request) {
 func (s *Server) invalidateSnapCachePrefix(prefix string) {
 	s.snapMu.Lock()
 	defer s.snapMu.Unlock()
+	if s.snapInvalidGen == nil {
+		s.snapInvalidGen = make(map[string]uint64)
+	}
+	s.snapInvalidGen[prefix]++
 	for k := range s.snapCache {
 		if strings.HasPrefix(k, prefix) {
 			delete(s.snapCache, k)
 		}
 	}
+}
+
+func (s *Server) snapGenerationLocked(cacheKey string) uint64 {
+	var gen uint64
+	for prefix, v := range s.snapInvalidGen {
+		if strings.HasPrefix(cacheKey, prefix) {
+			gen += v
+		}
+	}
+	return gen
 }
 
 func (s *Server) serveCachedAdminJSON(
@@ -667,6 +684,7 @@ func (s *Server) serveCachedAdminJSON(
 	now := time.Now()
 	s.snapMu.RLock()
 	cached, ok := s.snapCache[cacheKey]
+	startGen := s.snapGenerationLocked(cacheKey)
 	s.snapMu.RUnlock()
 
 	if ok && now.Before(cached.expiresAt) {
@@ -674,7 +692,8 @@ func (s *Server) serveCachedAdminJSON(
 		return
 	}
 
-	val, err, _ := s.snapGroup.Do(cacheKey, func() (any, error) {
+	sfKey := fmt.Sprintf("%s#%d", cacheKey, startGen)
+	ch := s.snapGroup.DoChan(sfKey, func() (any, error) {
 		callCtx, cancel := context.WithTimeout(context.Background(), 12*time.Second)
 		defer cancel()
 		data, pErr := provider(callCtx)
@@ -691,28 +710,37 @@ func (s *Server) serveCachedAdminJSON(
 			expiresAt: time.Now().Add(ttl),
 		}
 		s.snapMu.Lock()
-		if len(s.snapCache) > 0 {
-			nowClear := time.Now()
-			for k, v := range s.snapCache {
-				if !nowClear.Before(v.expiresAt) {
-					delete(s.snapCache, k)
+		// Skip writing back into cache if the prefix was invalidated while provider ran.
+		if s.snapGenerationLocked(cacheKey) == startGen {
+			if len(s.snapCache) > 0 {
+				nowClear := time.Now()
+				for k, v := range s.snapCache {
+					if !nowClear.Before(v.expiresAt) {
+						delete(s.snapCache, k)
+					}
+				}
+				if len(s.snapCache) >= maxSnapCacheEntries {
+					clear(s.snapCache)
 				}
 			}
-			if len(s.snapCache) >= maxSnapCacheEntries {
-				clear(s.snapCache)
-			}
+			s.snapCache[cacheKey] = entry
 		}
-		s.snapCache[cacheKey] = entry
 		s.snapMu.Unlock()
 		return entry, nil
 	})
-	if err != nil {
-		s.logger.Error("admin snapshot failed", slog.String("key", cacheKey), slog.Any("err", err))
-		writeJSONError(w, http.StatusInternalServerError, "admin_error", errMessage)
+
+	select {
+	case <-r.Context().Done():
 		return
+	case res := <-ch:
+		if res.Err != nil {
+			s.logger.Error("admin snapshot failed", slog.String("key", cacheKey), slog.Any("err", res.Err))
+			writeJSONError(w, http.StatusInternalServerError, "admin_error", errMessage)
+			return
+		}
+		entry := res.Val.(cachedJSONPayload)
+		writeEncodedJSON(w, r, http.StatusOK, entry.body, entry.etag, true)
 	}
-	entry := val.(cachedJSONPayload)
-	writeEncodedJSON(w, r, http.StatusOK, entry.body, entry.etag, true)
 }
 
 func normalizeFeedbackStatusFilter(raw string) string {
@@ -876,12 +904,26 @@ func acceptsGzip(r *http.Request) bool {
 	}
 	for _, part := range strings.Split(ae, ",") {
 		part = strings.TrimSpace(part)
-		enc, params, _ := strings.Cut(part, ";")
+		enc, params, hasParams := strings.Cut(part, ";")
 		if !strings.EqualFold(strings.TrimSpace(enc), "gzip") {
 			continue
 		}
-		if strings.Contains(strings.ToLower(params), "q=0") && !strings.Contains(strings.ToLower(params), "q=0.") {
-			return false
+		if !hasParams {
+			return true
+		}
+		for _, param := range strings.Split(params, ";") {
+			k, v, ok := strings.Cut(param, "=")
+			if !ok {
+				continue
+			}
+			if !strings.EqualFold(strings.TrimSpace(k), "q") {
+				continue
+			}
+			q, err := strconv.ParseFloat(strings.TrimSpace(v), 64)
+			if err != nil || math.IsNaN(q) || math.IsInf(q, 0) || q <= 0 {
+				return false
+			}
+			return true
 		}
 		return true
 	}

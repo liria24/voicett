@@ -12,6 +12,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"math/big"
 	"net"
 	"net/http"
@@ -79,14 +80,21 @@ type Verifier struct {
 	httpClient         *http.Client
 	nowFn              func() time.Time
 
-	mu            sync.RWMutex
-	keys          map[string]cachedKey
-	keysFetchedAt time.Time
-	lastRefreshAt time.Time
-	jwksETag      string
+	mu                sync.RWMutex
+	keys              map[string]cachedKey
+	anonKeys          []cachedKey
+	keysFetchedAt     time.Time
+	lastRefreshAt     time.Time
+	lastRefreshFailed bool
+	jwksETag          string
 
 	refreshGroup singleflight.Group
 	bgRefreshing atomic.Bool
+}
+
+type keySet struct {
+	byKid map[string]cachedKey
+	anon  []cachedKey
 }
 
 type cachedKey struct {
@@ -380,6 +388,17 @@ func (v *Verifier) triggerBackgroundRefresh() {
 	}()
 }
 
+func (v *Verifier) currentKeySetLocked() keySet {
+	return keySet{
+		byKid: v.keys,
+		anon:  v.anonKeys,
+	}
+}
+
+func (ks keySet) isEmpty() bool {
+	return len(ks.byKid) == 0 && len(ks.anon) == 0
+}
+
 func (v *Verifier) resolveKey(ctx context.Context, kid, alg string) (cachedKey, error) {
 	now := v.nowFn().UTC()
 
@@ -387,8 +406,10 @@ func (v *Verifier) resolveKey(ctx context.Context, kid, alg string) (cachedKey, 
 	cacheFresh := !v.keysFetchedAt.IsZero() && now.Sub(v.keysFetchedAt) < v.cacheTTL
 	softExpired := cacheFresh && now.Sub(v.keysFetchedAt) >= v.softTTL()
 	refreshOnCooldown := !v.lastRefreshAt.IsZero() && now.Sub(v.lastRefreshAt) < v.minRefreshInterval
+	cached := v.currentKeySetLocked()
+	lastFailed := v.lastRefreshFailed
 	if cacheFresh {
-		if k, ok := lookupCompatibleKey(v.keys, kid, alg); ok {
+		if k, ok := lookupCompatibleKey(cached, kid, alg); ok {
 			v.mu.RUnlock()
 			if softExpired && !refreshOnCooldown {
 				v.triggerBackgroundRefresh()
@@ -400,6 +421,18 @@ func (v *Verifier) resolveKey(ctx context.Context, kid, alg string) (cachedKey, 
 			v.mu.RUnlock()
 			return cachedKey{}, ErrKeyNotFound
 		}
+	} else if refreshOnCooldown {
+		// Honor refresh cooldown even when cache is empty/expired so an upstream JWKS
+		// outage does not cause every request to hammer JWKS serially.
+		if k, ok := lookupCompatibleKey(cached, kid, alg); ok {
+			v.mu.RUnlock()
+			return k, nil
+		}
+		v.mu.RUnlock()
+		if lastFailed || cached.isEmpty() {
+			return cachedKey{}, fmt.Errorf("%w: refresh on cooldown after recent failure", ErrJWKSFetch)
+		}
+		return cachedKey{}, ErrKeyNotFound
 	}
 	v.mu.RUnlock()
 
@@ -407,7 +440,7 @@ func (v *Verifier) resolveKey(ctx context.Context, kid, alg string) (cachedKey, 
 	if err != nil {
 		// Fall back to existing cached keys if transient network error occurs on refresh.
 		v.mu.RLock()
-		k, ok := lookupCompatibleKey(v.keys, kid, alg)
+		k, ok := lookupCompatibleKey(v.currentKeySetLocked(), kid, alg)
 		v.mu.RUnlock()
 		if ok {
 			return k, nil
@@ -421,13 +454,11 @@ func (v *Verifier) resolveKey(ctx context.Context, kid, alg string) (cachedKey, 
 	return cachedKey{}, ErrKeyNotFound
 }
 
-func (v *Verifier) refreshJWKS(ctx context.Context) (map[string]cachedKey, error) {
+func (v *Verifier) refreshJWKS(ctx context.Context) (keySet, error) {
 	ch := v.refreshGroup.DoChan("jwks", func() (any, error) {
-		now := v.nowFn().UTC()
-		v.mu.Lock()
-		v.lastRefreshAt = now
+		v.mu.RLock()
 		prevETag := v.jwksETag
-		v.mu.Unlock()
+		v.mu.RUnlock()
 
 		// Decouple outbound JWKS fetch from an individual caller's cancellation so one
 		// timed-out request cannot abort refresh for concurrent callers.
@@ -435,42 +466,50 @@ func (v *Verifier) refreshJWKS(ctx context.Context) (map[string]cachedKey, error
 		defer cancel()
 
 		fetched, newETag, notModified, err := v.fetchJWKS(fetchCtx, prevETag)
+		now := v.nowFn().UTC()
 		if err != nil {
+			v.mu.Lock()
+			v.lastRefreshAt = now
+			v.lastRefreshFailed = true
+			v.mu.Unlock()
 			return nil, err
 		}
 
 		v.mu.Lock()
 		defer v.mu.Unlock()
-		if notModified && len(v.keys) > 0 {
+		v.lastRefreshAt = now
+		if notModified && !v.currentKeySetLocked().isEmpty() {
 			v.keysFetchedAt = now
+			v.lastRefreshFailed = false
 			if newETag != "" {
 				v.jwksETag = newETag
 			}
-			return v.keys, nil
+			return v.currentKeySetLocked(), nil
 		}
-		v.keys = fetched
+		v.keys = fetched.byKid
+		v.anonKeys = fetched.anon
 		v.keysFetchedAt = now
-		if newETag != "" {
-			v.jwksETag = newETag
-		}
+		v.lastRefreshFailed = false
+		// Unconditionally replace jwksETag on 200 OK so omitting ETag clears any stale tag.
+		v.jwksETag = newETag
 		return fetched, nil
 	})
 
 	select {
 	case <-ctx.Done():
-		return nil, ctx.Err()
+		return keySet{}, ctx.Err()
 	case res := <-ch:
 		if res.Err != nil {
-			return nil, res.Err
+			return keySet{}, res.Err
 		}
-		keys, _ := res.Val.(map[string]cachedKey)
+		keys, _ := res.Val.(keySet)
 		return keys, nil
 	}
 }
 
-func lookupCompatibleKey(keys map[string]cachedKey, kid, alg string) (cachedKey, bool) {
+func lookupCompatibleKey(keys keySet, kid, alg string) (cachedKey, bool) {
 	if kid != "" {
-		k, ok := keys[kid]
+		k, ok := keys.byKid[kid]
 		if !ok {
 			return cachedKey{}, false
 		}
@@ -482,7 +521,13 @@ func lookupCompatibleKey(keys map[string]cachedKey, kid, alg string) (cachedKey,
 	// If the JWT omitted kid, accept only when there is a single unambiguous compatible key.
 	var match cachedKey
 	matches := 0
-	for _, k := range keys {
+	for _, k := range keys.byKid {
+		if (k.alg == "" || k.alg == alg) && isKeyTypeCompatible(k.pub, alg) {
+			match = k
+			matches++
+		}
+	}
+	for _, k := range keys.anon {
 		if (k.alg == "" || k.alg == alg) && isKeyTypeCompatible(k.pub, alg) {
 			match = k
 			matches++
@@ -507,10 +552,10 @@ func isKeyTypeCompatible(pub crypto.PublicKey, alg string) bool {
 	}
 }
 
-func (v *Verifier) fetchJWKS(ctx context.Context, ifNoneMatch string) (map[string]cachedKey, string, bool, error) {
+func (v *Verifier) fetchJWKS(ctx context.Context, ifNoneMatch string) (keySet, string, bool, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, v.jwksURL, nil)
 	if err != nil {
-		return nil, "", false, err
+		return keySet{}, "", false, err
 	}
 	req.Header.Set("Accept", "application/json")
 	if ifNoneMatch != "" {
@@ -519,7 +564,7 @@ func (v *Verifier) fetchJWKS(ctx context.Context, ifNoneMatch string) (map[strin
 
 	resp, err := v.httpClient.Do(req)
 	if err != nil {
-		return nil, "", false, err
+		return keySet{}, "", false, err
 	}
 	defer func() {
 		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
@@ -528,27 +573,29 @@ func (v *Verifier) fetchJWKS(ctx context.Context, ifNoneMatch string) (map[strin
 
 	etag := strings.TrimSpace(resp.Header.Get("ETag"))
 	if resp.StatusCode == http.StatusNotModified {
-		return nil, etag, true, nil
+		return keySet{}, etag, true, nil
 	}
 	if resp.StatusCode != http.StatusOK {
-		return nil, "", false, fmt.Errorf("unexpected jwks status %d", resp.StatusCode)
+		return keySet{}, "", false, fmt.Errorf("unexpected jwks status %d", resp.StatusCode)
 	}
 
 	body, err := io.ReadAll(io.LimitReader(resp.Body, maxJWKSResponseBytes+1))
 	if err != nil {
-		return nil, "", false, err
+		return keySet{}, "", false, err
 	}
 	if len(body) > maxJWKSResponseBytes {
-		return nil, "", false, errors.New("jwks payload exceeds size limit")
+		return keySet{}, "", false, errors.New("jwks payload exceeds size limit")
 	}
 
 	var doc jwksDocument
 	if err := json.Unmarshal(body, &doc); err != nil {
-		return nil, "", false, fmt.Errorf("decode jwks: %w", err)
+		return keySet{}, "", false, fmt.Errorf("decode jwks: %w", err)
 	}
 
-	parsed := make(map[string]cachedKey, len(doc.Keys))
-	for i, entry := range doc.Keys {
+	parsed := keySet{
+		byKid: make(map[string]cachedKey, len(doc.Keys)),
+	}
+	for _, entry := range doc.Keys {
 		if entry.Use != "" && entry.Use != "sig" {
 			continue
 		}
@@ -556,17 +603,22 @@ func (v *Verifier) fetchJWKS(ctx context.Context, ifNoneMatch string) (map[strin
 		if err != nil {
 			continue
 		}
-		id := entry.Kid
-		if id == "" {
-			id = fmt.Sprintf("_anon_%d", i)
-		}
-		parsed[id] = cachedKey{
+		ck := cachedKey{
 			alg: entry.Alg,
 			pub: pub,
 		}
+		if entry.Kid == "" {
+			parsed.anon = append(parsed.anon, ck)
+			continue
+		}
+		if _, dup := parsed.byKid[entry.Kid]; dup {
+			slog.Warn("oidc: ignoring duplicate jwk kid", slog.String("kid", entry.Kid))
+			continue
+		}
+		parsed.byKid[entry.Kid] = ck
 	}
-	if len(parsed) == 0 {
-		return nil, "", false, errors.New("jwks contained no supported signing keys")
+	if parsed.isEmpty() {
+		return keySet{}, "", false, errors.New("jwks contained no supported signing keys")
 	}
 	return parsed, etag, false, nil
 }

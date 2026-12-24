@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"cmp"
 	"context"
 	"encoding/json"
@@ -30,9 +31,15 @@ const (
 	defaultIdleTTL    = 45 * time.Second
 	defaultLRUVoices  = 3
 
-	maxRequestBodyBytes = 8 * 1024
-	maxTextRunes        = 100
-	maxTextBytes        = 1024
+	maxRequestBodyBytes  = 8 * 1024
+	maxTextRunes         = 100
+	maxTextBytes         = 1024
+	maxBufferedOpusBytes = 64 * 1024
+
+	serverReadHeaderTimeout = 5 * time.Second
+	serverReadTimeout       = 10 * time.Second
+	serverWriteTimeout      = 60 * time.Second
+	serverIdleTimeout       = 30 * time.Second
 
 	minSpeedScale = 0.50
 	maxSpeedScale = 2.00
@@ -296,7 +303,14 @@ func (s *workerServer) handleTTS(w http.ResponseWriter, r *http.Request) {
 	}()
 
 	flusher, _ := w.(http.Flusher)
-	started := false
+	var buffered bytes.Buffer
+	streamed := false
+	flushHeaders := func() {
+		streamed = true
+		w.Header().Set("Content-Type", "application/x-length-prefixed-opus")
+		w.Header().Set("Cache-Control", "no-store")
+		w.WriteHeader(http.StatusOK)
+	}
 	err = s.engine.SynthesizeStream(
 		voicePath,
 		text,
@@ -304,13 +318,24 @@ func (s *workerServer) handleTTS(w http.ResponseWriter, r *http.Request) {
 		pitch,
 		alpha,
 		gain,
-		func() {
-			started = true
-			w.Header().Set("Content-Type", "application/x-length-prefixed-opus")
-			w.Header().Set("Cache-Control", "no-store")
-			w.WriteHeader(http.StatusOK)
-		},
+		nil,
 		func(chunk []byte) error {
+			if len(chunk) == 0 {
+				return nil
+			}
+			if !streamed {
+				if buffered.Len()+len(chunk) <= maxBufferedOpusBytes {
+					_, _ = buffered.Write(chunk)
+					return nil
+				}
+				flushHeaders()
+				if buffered.Len() > 0 {
+					if _, wErr := w.Write(buffered.Bytes()); wErr != nil {
+						return wErr
+					}
+					buffered.Reset()
+				}
+			}
 			if _, wErr := w.Write(chunk); wErr != nil {
 				return wErr
 			}
@@ -321,11 +346,21 @@ func (s *workerServer) handleTTS(w http.ResponseWriter, r *http.Request) {
 		},
 	)
 	if err != nil {
-		if !started {
+		if !streamed {
 			s.logger.Error("ojt-worker synthesis failed", slog.Any("err", err))
 			writeJSONError(w, http.StatusInternalServerError, "synthesis_failed", "speech synthesis failed")
 		} else {
 			s.logger.Warn("ojt-worker streaming interrupted", slog.Any("err", err))
+		}
+		return
+	}
+	if !streamed {
+		w.Header().Set("Content-Type", "application/x-length-prefixed-opus")
+		w.Header().Set("Cache-Control", "no-store")
+		w.Header().Set("Content-Length", strconv.Itoa(buffered.Len()))
+		w.WriteHeader(http.StatusOK)
+		if buffered.Len() > 0 {
+			_, _ = w.Write(buffered.Bytes())
 		}
 	}
 }
@@ -355,6 +390,7 @@ func (s *workerServer) handleUnload(w http.ResponseWriter, r *http.Request) {
 	if req.ExitWhenIdle {
 		s.inFlightMu.Lock()
 		s.draining.Store(true)
+		s.stopIdleTimerLocked()
 		s.inFlightMu.Unlock()
 		w.Header().Set("Content-Type", "application/json")
 		w.Header().Set("Connection", "close")
@@ -379,22 +415,7 @@ func (s *workerServer) armIdleTimerLocked() {
 	s.stopIdleTimerLocked()
 	gen := s.idleTimerGen
 	s.idleTimer = time.AfterFunc(s.idleTTL, func() {
-		s.inFlightMu.Lock()
-		if s.idleTimerGen != gen || s.draining.Load() || s.inFlight > 0 {
-			s.inFlightMu.Unlock()
-			return
-		}
-		if rem := s.idleTTL - s.nowFn().Sub(s.lastActivity); rem > 0 {
-			s.idleTimer = time.AfterFunc(rem, func() {
-				s.onIdleTimerFired(gen)
-			})
-			s.inFlightMu.Unlock()
-			return
-		}
-		s.draining.Store(true)
-		s.idleTimer = nil
-		s.inFlightMu.Unlock()
-		s.triggerExit()
+		s.onIdleTimerFired(gen)
 	})
 }
 
@@ -517,6 +538,29 @@ func writeJSONError(w http.ResponseWriter, status int, code, detail string) {
 	})
 }
 
+var evictFilePageCacheFn = evictFilePageCache
+
+// evictOJTPageCache drops page cache exclusively for ojt-worker's private .htsvoice files.
+// Shared naist-jdic files are intentionally excluded here so the parent supervisor can
+// coordinate eviction with voicevox-go via evictOpenJTalkDictIfPeerStopped.
+func evictOJTPageCache(voicePaths []string) {
+	for _, vp := range voicePaths {
+		if vp != "" {
+			evictFilePageCacheFn(vp)
+		}
+	}
+}
+
+func newWorkerHTTPServer(handler http.Handler) *http.Server {
+	return &http.Server{
+		Handler:           handler,
+		ReadHeaderTimeout: serverReadHeaderTimeout,
+		ReadTimeout:       serverReadTimeout,
+		WriteTimeout:      serverWriteTimeout,
+		IdleTimeout:       serverIdleTimeout,
+	}
+}
+
 func main() {
 	cfg, err := loadWorkerConfig()
 	if err != nil {
@@ -586,10 +630,7 @@ func main() {
 	ws.startIdleTimer()
 	defer ws.stopIdleTimer()
 
-	srv := &http.Server{
-		Handler:           ws.handler(),
-		ReadHeaderTimeout: 5 * time.Second,
-	}
+	srv := newWorkerHTTPServer(ws.handler())
 	go func() {
 		if err := srv.Serve(ln); err != nil && !errors.Is(err, http.ErrServerClosed) {
 			logger.Error("unix socket server error", slog.Any("err", err))

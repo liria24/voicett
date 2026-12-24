@@ -150,6 +150,10 @@ func NewChibiProvider(cfg ChibiConfig, logger *slog.Logger) *ChibiProvider {
 		}
 	}
 
+	if sup != nil && cfg.BeforeLoad != nil {
+		sup.SetBeforeStart(cfg.BeforeLoad)
+	}
+
 	return &ChibiProvider{
 		ttsPath:     filepath.Join(modelsDir, ttsFile),
 		yomiPath:    filepath.Join(modelsDir, yomiFile),
@@ -236,9 +240,6 @@ func (p *ChibiProvider) prewarmWorker(ctx context.Context) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	if !p.supervisor.IsRunning() && p.beforeLoad != nil {
-		p.beforeLoad(ctx)
-	}
 	endActivity := p.beginWorkerActivity()
 	defer endActivity()
 
@@ -259,6 +260,7 @@ func (p *ChibiProvider) prewarmWorker(ctx context.Context) error {
 		}
 		return err
 	}
+	p.supervisor.MarkWorkSucceeded()
 	return nil
 }
 
@@ -292,9 +294,6 @@ type chibiWorkerTTSRequest struct {
 }
 
 func (p *ChibiProvider) synthesizeViaWorker(ctx context.Context, text string, norm SynthesisRequest) ([]byte, error) {
-	if !p.supervisor.IsRunning() && p.beforeLoad != nil {
-		p.beforeLoad(ctx)
-	}
 	endActivity := p.beginWorkerActivity()
 	defer endActivity()
 
@@ -314,6 +313,7 @@ func (p *ChibiProvider) synthesizeViaWorker(ctx context.Context, text string, no
 	if err != nil {
 		return nil, err
 	}
+	p.supervisor.MarkWorkSucceeded()
 	if sink := metricsSinkFromContext(ctx); sink != nil {
 		sink.SynthMs = p.nowFn().Sub(synthStart).Milliseconds()
 	}
@@ -355,14 +355,7 @@ func (p *ChibiProvider) postWorkerTTS(ctx context.Context, text string, norm Syn
 		}
 	}
 
-	raw, err := readBoundedOpusBody(resp.Body, resp.ContentLength, maxSynthesisOpusBytes)
-	if err != nil {
-		if !errors.Is(err, errOpusBodyTooLarge) {
-			return nil, &voicevoxTransportError{op: "chibi /v1/tts", err: err}
-		}
-		return nil, err
-	}
-	return normalizeOpusResponse(resp.Header.Get("Content-Type"), raw)
+	return readAndNormalizeOpusBody(resp.Body, resp.ContentLength, resp.Header.Get("Content-Type"), maxSynthesisOpusBytes, "chibi /v1/tts")
 }
 
 // SynthesizeRaw synthesizes a single normalized text chunk into 4-byte LE length-prefixed 48 kHz Opus frames.
