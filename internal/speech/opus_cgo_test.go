@@ -244,3 +244,56 @@ func TestCGOOpusRescale24kMono(t *testing.T) {
 		t.Fatalf("expected pools drained after Close, got dec=%d enc=%d", len(enc.dec24kPool), len(enc.mono24kPool))
 	}
 }
+
+func TestCGOOpusRescale48kMonoAndDrainIdle(t *testing.T) {
+	enc := NewOpusEncoder().(*cgoOpusEncoder)
+	defer func() { _ = enc.Close() }()
+
+	if _, ok := any(enc).(OpusRescaler48k); !ok {
+		t.Fatal("expected *cgoOpusEncoder to implement OpusRescaler48k")
+	}
+	if _, ok := any(enc).(IdleDrainable); !ok {
+		t.Fatal("expected *cgoOpusEncoder to implement IdleDrainable")
+	}
+
+	// Build a 6-frame (120ms) 48kHz mono 440Hz sine wave PCM16LE.
+	totalSamples := 6 * opusFrameSamplesPerChannel
+	pcm := make([]byte, totalSamples*2)
+	for i := 0; i < totalSamples; i++ {
+		s := int16(12000 * math.Sin(2*math.Pi*440*float64(i)/float64(ExpectedSampleRate)))
+		binary.LittleEndian.PutUint16(pcm[i*2:i*2+2], uint16(s))
+	}
+	baseBlob, err := enc.EncodePCM48kMono(pcm)
+	if err != nil {
+		t.Fatalf("EncodePCM48kMono: %v", err)
+	}
+	if got := countLE32OpusFrames(t, baseBlob); got != 6 {
+		t.Fatalf("expected 6 frames, got %d", got)
+	}
+
+	halfBlob, err := enc.RescaleOpus48kMono(baseBlob, 0.5)
+	if err != nil {
+		t.Fatalf("RescaleOpus48kMono(0.5): %v", err)
+	}
+	if got := countLE32OpusFrames(t, halfBlob); got != 6 {
+		t.Fatalf("expected 6 rescaled 48k frames, got %d", got)
+	}
+	if bytes.Equal(halfBlob, baseBlob) {
+		t.Fatal("expected 0.5x rescaled 48k stream to differ from base")
+	}
+	if len(enc.dec48kPool) != 1 || len(enc.monoPool) != 1 {
+		t.Fatalf("expected pooled 48k decoder & mono encoder, got dec48=%d mono=%d", len(enc.dec48kPool), len(enc.monoPool))
+	}
+
+	// DrainIdle destroys idle pooled instances WITHOUT closing the pool for future reuse.
+	enc.DrainIdle()
+	if len(enc.monoPool) != 0 || len(enc.stereoPool) != 0 || len(enc.mono24kPool) != 0 || len(enc.dec24kPool) != 0 || len(enc.dec48kPool) != 0 {
+		t.Fatalf("expected all pools empty after DrainIdle")
+	}
+	if _, err := enc.RescaleOpus48kMono(baseBlob, 0.75); err != nil {
+		t.Fatalf("RescaleOpus48kMono after DrainIdle must repopulate pool cleanly: %v", err)
+	}
+	if len(enc.dec48kPool) != 1 || len(enc.monoPool) != 1 {
+		t.Fatalf("expected pools repopulated after DrainIdle, got dec48=%d mono=%d", len(enc.dec48kPool), len(enc.monoPool))
+	}
+}

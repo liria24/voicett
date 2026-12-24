@@ -537,13 +537,13 @@ func TestVoiceResolutionPriorityAndPrewarmRollbackAndDBErrorGuard(t *testing.T) 
 	}
 	<-ready
 
-	// M-1: First /join prewarm fails (400) -> cooldown rolls back -> immediate retry succeeds with unclaimed=false (1 VC).
+	// M-1: First /join prewarm fails (400) -> cooldown rolls back -> immediate retry succeeds with unclaimed=true.
 	b.runJoinPrewarm(guildID, 14)
 	b.runJoinPrewarm(guildID, 14)
 	mu.Lock()
-	if len(calls) != 1 || calls[0].Unclaimed || calls[0].StyleIDs[0] != 14 {
+	if len(calls) != 1 || !calls[0].Unclaimed || calls[0].StyleIDs[0] != 14 {
 		mu.Unlock()
-		t.Fatalf("M-1: expected retry after failed prewarm rollback to succeed with unclaimed=false, got %+v", calls)
+		t.Fatalf("M-1: expected retry after failed prewarm rollback to succeed with unclaimed=true, got %+v", calls)
 	}
 	mu.Unlock()
 
@@ -833,7 +833,7 @@ func TestDelayedPrewarmSkippedWhenDisconnectedAndRollsBackLease(t *testing.T) {
 	}
 	b.prewarm.Rollback(probeLease)
 
-	// 2. Single active VC: runJoinPrewarm sends unclaimed=false.
+	// 2. Single active VC: runJoinPrewarm always sends unclaimed=true so VV_UNCLAIMED_PREWARM_TTL applies.
 	ready := make(chan error, 1)
 	if err := b.pipeline.Join(ctx, guildID, vcID, tcID, map[snowflake.ID]struct{}{userVV: {}}, func(err error) { ready <- err }); err != nil {
 		t.Fatalf("Join: %v", err)
@@ -841,7 +841,7 @@ func TestDelayedPrewarmSkippedWhenDisconnectedAndRollsBackLease(t *testing.T) {
 	<-ready
 	b.runJoinPrewarm(guildID, 14)
 
-	// 3. Multi-VC (activeVCs > 1): runJoinPrewarm sends unclaimed=true so joining never evicts MinDwell slots.
+	// 3. Multi-VC (activeVCs > 1): runJoinPrewarm also sends unclaimed=true so joining never evicts MinDwell slots.
 	ready2 := make(chan error, 1)
 	if err := b.pipeline.Join(ctx, guildID2, vcID+1, tcID+1, map[snowflake.ID]struct{}{userVV: {}}, func(err error) { ready2 <- err }); err != nil {
 		t.Fatalf("Join guild 2: %v", err)
@@ -850,15 +850,45 @@ func TestDelayedPrewarmSkippedWhenDisconnectedAndRollsBackLease(t *testing.T) {
 	b.runJoinPrewarm(guildID2, 22)
 
 	prewarmMu.Lock()
-	defer prewarmMu.Unlock()
 	if len(prewarmCalls) != 2 {
+		prewarmMu.Unlock()
 		t.Fatalf("expected 2 /v1/prewarm calls, got %+v", prewarmCalls)
 	}
-	if prewarmCalls[0].Unclaimed || prewarmCalls[0].StyleIDs[0] != 14 {
-		t.Fatalf("expected single-VC join prewarm unclaimed=false style=14, got %+v", prewarmCalls[0])
+	if !prewarmCalls[0].Unclaimed || prewarmCalls[0].StyleIDs[0] != 14 {
+		prewarmMu.Unlock()
+		t.Fatalf("expected single-VC join prewarm unclaimed=true style=14, got %+v", prewarmCalls[0])
 	}
 	if !prewarmCalls[1].Unclaimed || prewarmCalls[1].StyleIDs[0] != 22 {
+		prewarmMu.Unlock()
 		t.Fatalf("expected multi-VC join prewarm unclaimed=true style=22, got %+v", prewarmCalls[1])
+	}
+	prewarmMu.Unlock()
+
+	// 4. DisableJoinPrewarm=true skips /join prewarm completely even when connected.
+	// Use an isolated server so async residency policy updates from bot `b` cannot race with this check.
+	var noPrewarmHits atomic.Int32
+	noPrewarmSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		noPrewarmHits.Add(1)
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(`{}`))
+	}))
+	defer noPrewarmSrv.Close()
+
+	bNoPrewarm := NewBot(Config{
+		DisableJoinPrewarm: true,
+		Voicevox:           VoicevoxConfig{Mode: speech.VoicevoxModeRemote, URL: noPrewarmSrv.URL},
+	}, st, nil, nil)
+	defer func() { _ = bNoPrewarm.Shutdown(context.Background()) }()
+	bNoPrewarm.pipeline.SetVoiceManager(fakeVoiceMgr{}, snowflake.ID(999))
+	readyNoPrewarm := make(chan error, 1)
+	if err := bNoPrewarm.pipeline.Join(ctx, guildID, vcID, tcID, map[snowflake.ID]struct{}{userVV: {}}, func(err error) { readyNoPrewarm <- err }); err != nil {
+		t.Fatalf("Join bNoPrewarm: %v", err)
+	}
+	<-readyNoPrewarm
+	bNoPrewarm.handleJoinPrewarm(guildID, userVV)
+	time.Sleep(50 * time.Millisecond)
+	if got := noPrewarmHits.Load(); got != 0 {
+		t.Fatalf("expected DisableJoinPrewarm=true to send 0 HTTP calls, got %d", got)
 	}
 }
 

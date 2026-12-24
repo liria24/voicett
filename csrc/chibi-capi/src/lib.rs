@@ -57,6 +57,7 @@ impl ChibiEngine {
         let mut words = chibi_yomi::words::Words::default();
         if let Some(wp) = words_path {
             let tsv = fs::read_to_string(wp).map_err(|e| format!("read words.tsv {}: {e}", wp.display()))?;
+            mmap::evict_path(wp);
             words.load(&tsv)?;
         }
 

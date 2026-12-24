@@ -197,9 +197,10 @@ func TestOpenJTalkSupervisorEnvAllowlistAndPrivilegeConfig(t *testing.T) {
 		"OJT_UNIX_SOCKET=/run/openjtalk/openjtalk.sock",
 		"OJT_UNIX_SOCKET_MODE=0660",
 		"OJT_WATCH_STDIN=true",
-		"OJT_IDLE_EXIT_TTL=20s",
+		"OJT_IDLE_EXIT_TTL=15s",
 		"OJT_LRU_VOICES=2",
-		"GOMEMLIMIT=32MiB",
+		"GOMEMLIMIT=16MiB",
+		"GOGC=50",
 	} {
 		if !strings.Contains(envJoined, want) {
 			t.Fatalf("ojt-worker env missing %q\nenv:\n%s", want, envJoined)

@@ -43,6 +43,10 @@ func TestMain(m *testing.M) {
 		runOpenJTalkHelperProcess()
 		return
 	}
+	if os.Getenv("TEST_CHIBI_HELPER") == "1" {
+		runChibiHelperProcess()
+		return
+	}
 	os.Exit(m.Run())
 }
 
@@ -276,7 +280,7 @@ func TestVoicevoxV1TTS1RTTAndStreamingTalkCatalog(t *testing.T) {
 	if err := json.Unmarshal([]byte(lastReqBody.Load().(string)), &parsed); err != nil {
 		t.Fatalf("unmarshal /v1/tts body: %v", err)
 	}
-	if parsed.StyleID != 14 || parsed.OutputFormat != "length_prefixed_opus" || math.Abs(parsed.PitchScale-0.15) > 1e-9 || math.Abs(parsed.VolumeScale-0.60) > 1e-9 {
+	if parsed.StyleID != 14 || parsed.OutputFormat != "length_prefixed_opus" || !parsed.Stream || math.Abs(parsed.PitchScale-0.15) > 1e-9 || math.Abs(parsed.VolumeScale-0.60) > 1e-9 {
 		t.Fatalf("unexpected /v1/tts payload: %+v", parsed)
 	}
 
@@ -3135,5 +3139,139 @@ func TestVoicevoxPrewarmModelIDExtractionAndConcurrencyBound(t *testing.T) {
 	}
 	if ttsHits.Load() != 3 {
 		t.Fatalf("expected 3 /v1/tts hits (canceled waiter skipped), got %d", ttsHits.Load())
+	}
+}
+
+type mockDualOpusRescaler struct {
+	mockOpusRescaler
+	calls48k atomic.Int32
+}
+
+func (m *mockDualOpusRescaler) RescaleOpus48kMono(blob []byte, gainRatio float64) ([]byte, error) {
+	m.calls48k.Add(1)
+	return m.RescaleOpus24kMono(blob, gainRatio)
+}
+
+func TestCacheKeyV3NormalizationQuantizationAndProsodyPreservation(t *testing.T) {
+	base := SynthesisRequest{Provider: ProviderVoicevox, StyleID: 3, SpeedScale: 1.0, PitchScale: 0.0, VolumePercent: 100}
+	keyFor := func(text string) string {
+		r := base
+		r.Text = text
+		k, _ := CacheKeyV3(r)
+		return k
+	}
+
+	// Surface equivalents share the same cache key.
+	samePairs := [][2]string{
+		{"こんにちは。", "こんにちは"},
+		{"こんにちは。。", "こんにちは"},
+		{"ﾊﾝｶｸ", "ハンカク"},
+		{"１２３", "123"},
+		{"OK", "ｏｋ"},
+		{"草wwwwww", "草ｗｗｗ"},
+		{"草wwww", "草www"},
+		{"すごい!", "すごい！！！"},
+		{"すごい！", "すごい!"},
+		{"マジ?", "マジ？？？"},
+		{"マジ？", "マジ?"},
+	}
+	for _, pair := range samePairs {
+		if keyFor(pair[0]) != keyFor(pair[1]) {
+			t.Fatalf("expected identical CacheKeyV3 for %q and %q", pair[0], pair[1])
+		}
+	}
+
+	// Sentence-final prosody markers ('！', '？', '！？') MUST remain strictly distinct!
+	distinct := []string{"こんにちは", "こんにちは！", "こんにちは？", "こんにちは！？"}
+	for i := range distinct {
+		for j := i + 1; j < len(distinct); j++ {
+			if keyFor(distinct[i]) == keyFor(distinct[j]) {
+				t.Fatalf("prosody collision: %q and %q must have distinct CacheKeyV3 keys", distinct[i], distinct[j])
+			}
+		}
+	}
+	// Short laughter counts ('w', 'ww', 'www') stay distinct from each other.
+	if keyFor("草w") == keyFor("草www") || keyFor("草ww") == keyFor("草www") {
+		t.Fatal("expected single/double 'w' to stay distinct from 'www'")
+	}
+
+	// Speed quantization (0.05 step) and pitch quantization (0.5 normalized step).
+	rSpd1 := base
+	rSpd1.Text = "速度テスト"
+	rSpd1.SpeedScale = 1.00
+	rSpd2 := rSpd1
+	rSpd2.SpeedScale = 1.02
+	rSpd3 := rSpd1
+	rSpd3.SpeedScale = 1.05
+	k1, _ := CacheKeyV3(rSpd1)
+	k2, _ := CacheKeyV3(rSpd2)
+	k3, _ := CacheKeyV3(rSpd3)
+	if k1 != k2 {
+		t.Fatal("expected speed 1.00 and 1.02 to share 0.05-quantized cache key")
+	}
+	if k1 == k3 {
+		t.Fatal("expected speed 1.00 and 1.05 to remain distinct")
+	}
+
+	rPit1 := base
+	rPit1.Text = "ピッチテスト"
+	rPit1.PitchScale = 0.0
+	rPit2 := rPit1
+	rPit2.PitchScale = 0.005 // norm ~0.17 -> rounds to 0.0
+	rPit3 := rPit1
+	rPit3.PitchScale = 0.015 // norm 0.50 -> rounds to 0.5
+	kp1, _ := CacheKeyV3(rPit1)
+	kp2, _ := CacheKeyV3(rPit2)
+	kp3, _ := CacheKeyV3(rPit3)
+	if kp1 != kp2 {
+		t.Fatal("expected tiny pitch diff within 0.5 normalized bucket to share cache key")
+	}
+	if kp1 == kp3 {
+		t.Fatal("expected distinct 0.5 normalized pitch buckets to remain distinct")
+	}
+}
+
+func TestRouterCanonicalVol100RescaleAllProviders(t *testing.T) {
+	ctx := context.Background()
+	st, err := store.Open(ctx, t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close(ctx)
+
+	rescaler := &mockDualOpusRescaler{}
+	vvProv := &blockingRawProvider{name: ProviderVoicevox}
+	chibiProv := &blockingRawProvider{name: ProviderChibi}
+	ojtProv := &blockingRawProvider{name: ProviderOpenJTalk}
+	router := NewRouter(st, nil, []RouterOption{WithRouterOpusRescaler(rescaler), WithSyncCacheWrites()}, vvProv, chibiProv, ojtProv)
+	defer router.Shutdown(ctx)
+
+	cases := []struct {
+		name string
+		req  SynthesisRequest
+		prov *blockingRawProvider
+	}{
+		{"voicevox", SynthesisRequest{Provider: ProviderVoicevox, StyleID: 3, Text: "テスト", SpeedScale: 1.0, VolumePercent: 100}, vvProv},
+		{"chibi", SynthesisRequest{Provider: ProviderChibi, VoiceID: "mio", Text: "テスト", SpeedScale: 1.0, VolumePercent: 100}, chibiProv},
+		{"openjtalk", SynthesisRequest{Provider: ProviderOpenJTalk, VoiceID: "mei_normal", Text: "テスト", SpeedScale: 1.0, VolumePercent: 100}, ojtProv},
+	}
+
+	for _, tc := range cases {
+		b100, hit1, err := router.Synthesize(ctx, tc.req)
+		if err != nil || hit1 || len(b100) == 0 {
+			t.Fatalf("%s initial miss failed: hit=%v err=%v", tc.name, hit1, err)
+		}
+		req75 := tc.req
+		req75.VolumePercent = 75
+		b75, hit2, err := router.Synthesize(ctx, req75)
+		if err != nil || !hit2 || len(b75) == 0 || bytes.Equal(b100, b75) {
+			t.Fatalf("%s vol75 canonical cache rescale failed: hit=%v same=%v err=%v", tc.name, hit2, bytes.Equal(b100, b75), err)
+		}
+		if tc.prov.calls.Load() != 1 {
+			t.Fatalf("%s expected 1 backend call across vol100 and vol75, got %d", tc.name, tc.prov.calls.Load())
+		}
+	}
+	if rescaler.calls48k.Load() != 1 {
+		t.Fatalf("expected Open JTalk to invoke 48kHz rescaler once, got %d", rescaler.calls48k.Load())
 	}
 }

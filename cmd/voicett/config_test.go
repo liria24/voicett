@@ -19,7 +19,10 @@ func TestLoadConfigVoicevoxModeAndDefaults(t *testing.T) {
 	t.Setenv("VOICEVOX_THREADS", "")
 	t.Setenv("VOICEVOX_MAX_CONCURRENCY", "")
 	t.Setenv("CHIBI_IDLE_TTL", "")
+	t.Setenv("CHIBI_STOP_GRACE", "")
+	t.Setenv("CHIBI_WORKER_BIN", "")
 	t.Setenv("SINGLE_ENGINE_MODE", "")
+	t.Setenv("PREWARM_ON_JOIN", "")
 	t.Setenv("OPEN_JTALK_WORKER_BIN", "")
 	t.Setenv("OPEN_JTALK_IDLE_TTL", "")
 	t.Setenv("OPEN_JTALK_STOP_GRACE", "")
@@ -43,8 +46,8 @@ func TestLoadConfigVoicevoxModeAndDefaults(t *testing.T) {
 	if cfg.VoicevoxIdleTTL != speech.DefaultVoicevoxIdleTTL {
 		t.Fatalf("expected %s idle TTL, got %s", speech.DefaultVoicevoxIdleTTL, cfg.VoicevoxIdleTTL)
 	}
-	if cfg.VoicevoxStopGrace != 15*time.Second {
-		t.Fatalf("expected 15s stop grace, got %s", cfg.VoicevoxStopGrace)
+	if cfg.VoicevoxStopGrace != speech.DefaultVoicevoxStopGrace {
+		t.Fatalf("expected %s stop grace, got %s", speech.DefaultVoicevoxStopGrace, cfg.VoicevoxStopGrace)
 	}
 	if cfg.VoicevoxMaxRSSMB != speech.DefaultVoicevoxMaxRSSMB {
 		t.Fatalf("expected %d MB max RSS, got %d", speech.DefaultVoicevoxMaxRSSMB, cfg.VoicevoxMaxRSSMB)
@@ -55,16 +58,23 @@ func TestLoadConfigVoicevoxModeAndDefaults(t *testing.T) {
 	if cfg.VoicevoxMaxConcurrency != speech.DefaultVoicevoxMaxConcurrency {
 		t.Fatalf("expected %d voicevox max concurrency, got %d", speech.DefaultVoicevoxMaxConcurrency, cfg.VoicevoxMaxConcurrency)
 	}
-	if cfg.ChibiIdleTTL != speech.DefaultChibiIdleTTL {
-		t.Fatalf("expected %s chibi idle TTL, got %s", speech.DefaultChibiIdleTTL, cfg.ChibiIdleTTL)
+	if cfg.ChibiIdleTTL != speech.DefaultChibiIdleTTL || cfg.ChibiStopGrace != speech.DefaultChibiStopGrace {
+		t.Fatalf("expected chibi idle=%s grace=%s, got idle=%s grace=%s",
+			speech.DefaultChibiIdleTTL, speech.DefaultChibiStopGrace, cfg.ChibiIdleTTL, cfg.ChibiStopGrace)
+	}
+	if cfg.ChibiWorkerBin != speech.DefaultChibiWorkerBin {
+		t.Fatalf("unexpected ChibiWorkerBin: %q", cfg.ChibiWorkerBin)
 	}
 	if !cfg.SingleEngineMode {
 		t.Fatal("expected SINGLE_ENGINE_MODE default true")
 	}
+	if !cfg.PrewarmOnJoin {
+		t.Fatal("expected PREWARM_ON_JOIN default true")
+	}
 	if cfg.OpenJTalkWorkerBin != speech.DefaultOpenJTalkWorkerBin {
 		t.Fatalf("unexpected OpenJTalkWorkerBin: %q", cfg.OpenJTalkWorkerBin)
 	}
-	if cfg.OpenJTalkIdleTTL != speech.DefaultOpenJTalkIdleTTL || cfg.OpenJTalkStopGrace != 15*time.Second {
+	if cfg.OpenJTalkIdleTTL != speech.DefaultOpenJTalkIdleTTL || cfg.OpenJTalkStopGrace != speech.DefaultOpenJTalkStopGrace {
 		t.Fatalf("unexpected OpenJTalk TTLs: idle=%s grace=%s", cfg.OpenJTalkIdleTTL, cfg.OpenJTalkStopGrace)
 	}
 
@@ -86,6 +96,7 @@ func TestLoadConfigVoicevoxModeAndDefaults(t *testing.T) {
 	t.Setenv("VOICEVOX_THREADS", "2")
 	t.Setenv("VOICEVOX_MAX_CONCURRENCY", "3")
 	t.Setenv("SINGLE_ENGINE_MODE", "false")
+	t.Setenv("PREWARM_ON_JOIN", "false")
 	cfg, err = LoadConfig()
 	if err != nil {
 		t.Fatalf("LoadConfig explicit override: %v", err)
@@ -104,8 +115,8 @@ func TestLoadConfigVoicevoxModeAndDefaults(t *testing.T) {
 			cfg.VoicevoxMaxRSSMB, cfg.SingleEngineMode, cfg.VoicevoxThreads, cfg.VoicevoxMaxConcurrency)
 	}
 	botCfg := cfg.BotConfig()
-	if botCfg.Token != "bot-tok" || botCfg.Voicevox.Threads != 2 || botCfg.Voicevox.MaxConcurrency != 3 {
-		t.Fatalf("expected BotConfig to propagate token/threads/concurrency, got %+v", botCfg)
+	if botCfg.Token != "bot-tok" || botCfg.Voicevox.Threads != 2 || botCfg.Voicevox.MaxConcurrency != 3 || !botCfg.DisableJoinPrewarm {
+		t.Fatalf("expected BotConfig to propagate token/threads/concurrency/DisableJoinPrewarm, got %+v", botCfg)
 	}
 }
 

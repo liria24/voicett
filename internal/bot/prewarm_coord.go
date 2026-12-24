@@ -134,9 +134,9 @@ func (c *prewarmCoordinator) runJoinPrewarm(guildID snowflake.ID, styleID int) {
 		return
 	}
 	defer cleanup()
-	// Under multi-VC operation, mark /join prewarm as unclaimed so joining a VC never evicts
-	// MinDwell-protected active slots belonging to other VCs.
-	unclaimed := c.pipeline.ActiveSessionCount() > 1
+	// Always mark /join prewarm as unclaimed so voicevox-go applies VV_UNCLAIMED_PREWARM_TTL
+	// if nobody speaks after /join and never evicts MinDwell-protected active slots of other VCs.
+	const unclaimed = true
 	if err := c.voicevox.Prewarm(pCtx, []int{styleID}, unclaimed); err != nil {
 		c.prewarm.Rollback(lease)
 		c.logger.Debug("caller /join prewarm failed",

@@ -175,6 +175,8 @@ type workerServer struct {
 	inFlightMu   sync.Mutex
 	inFlight     int
 	lastActivity time.Time
+	idleTimer    *time.Timer
+	idleTimerGen uint64
 }
 
 func newWorkerServer(voiceDir string, engine synthEngine, idleTTL time.Duration, logger *slog.Logger, triggerExit func()) (*workerServer, error) {
@@ -279,6 +281,7 @@ func (s *workerServer) handleTTS(w http.ResponseWriter, r *http.Request) {
 	}
 	s.inFlight++
 	s.lastActivity = s.nowFn()
+	s.stopIdleTimerLocked()
 	s.inFlightMu.Unlock()
 	defer func() {
 		s.inFlightMu.Lock()
@@ -286,6 +289,9 @@ func (s *workerServer) handleTTS(w http.ResponseWriter, r *http.Request) {
 			s.inFlight--
 		}
 		s.lastActivity = s.nowFn()
+		if s.inFlight == 0 && !s.draining.Load() {
+			s.armIdleTimerLocked()
+		}
 		s.inFlightMu.Unlock()
 	}()
 
@@ -364,6 +370,73 @@ func (s *workerServer) handleUnload(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(http.StatusOK)
 	_, _ = w.Write([]byte(`{"exiting":false}`))
+}
+
+func (s *workerServer) armIdleTimerLocked() {
+	if s.idleTTL <= 0 || s.draining.Load() {
+		return
+	}
+	s.stopIdleTimerLocked()
+	gen := s.idleTimerGen
+	s.idleTimer = time.AfterFunc(s.idleTTL, func() {
+		s.inFlightMu.Lock()
+		if s.idleTimerGen != gen || s.draining.Load() || s.inFlight > 0 {
+			s.inFlightMu.Unlock()
+			return
+		}
+		if rem := s.idleTTL - s.nowFn().Sub(s.lastActivity); rem > 0 {
+			s.idleTimer = time.AfterFunc(rem, func() {
+				s.onIdleTimerFired(gen)
+			})
+			s.inFlightMu.Unlock()
+			return
+		}
+		s.draining.Store(true)
+		s.idleTimer = nil
+		s.inFlightMu.Unlock()
+		s.triggerExit()
+	})
+}
+
+func (s *workerServer) onIdleTimerFired(gen uint64) {
+	s.inFlightMu.Lock()
+	if s.idleTimerGen != gen || s.draining.Load() || s.inFlight > 0 {
+		s.inFlightMu.Unlock()
+		return
+	}
+	if rem := s.idleTTL - s.nowFn().Sub(s.lastActivity); rem > 0 {
+		s.idleTimer = time.AfterFunc(rem, func() {
+			s.onIdleTimerFired(gen)
+		})
+		s.inFlightMu.Unlock()
+		return
+	}
+	s.draining.Store(true)
+	s.idleTimer = nil
+	s.inFlightMu.Unlock()
+	s.triggerExit()
+}
+
+func (s *workerServer) stopIdleTimerLocked() {
+	s.idleTimerGen++
+	if s.idleTimer != nil {
+		s.idleTimer.Stop()
+		s.idleTimer = nil
+	}
+}
+
+func (s *workerServer) startIdleTimer() {
+	s.inFlightMu.Lock()
+	if s.inFlight == 0 && !s.draining.Load() {
+		s.armIdleTimerLocked()
+	}
+	s.inFlightMu.Unlock()
+}
+
+func (s *workerServer) stopIdleTimer() {
+	s.inFlightMu.Lock()
+	s.stopIdleTimerLocked()
+	s.inFlightMu.Unlock()
 }
 
 func (s *workerServer) shouldIdleExit() bool {
@@ -510,31 +583,8 @@ func main() {
 		}()
 	}
 
-	go func() {
-		poll := min(cfg.IdleTTL/4, time.Second)
-		if poll < 50*time.Millisecond {
-			poll = 50 * time.Millisecond
-		}
-		ticker := time.NewTicker(poll)
-		defer ticker.Stop()
-		for {
-			select {
-			case <-stopCh:
-				return
-			case <-ticker.C:
-				if ws.shouldIdleExit() {
-					ws.inFlightMu.Lock()
-					if ws.inFlight == 0 && ws.nowFn().Sub(ws.lastActivity) >= ws.idleTTL {
-						ws.draining.Store(true)
-						ws.inFlightMu.Unlock()
-						triggerStop()
-						return
-					}
-					ws.inFlightMu.Unlock()
-				}
-			}
-		}
-	}()
+	ws.startIdleTimer()
+	defer ws.stopIdleTimer()
 
 	srv := &http.Server{
 		Handler:           ws.handler(),

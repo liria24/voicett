@@ -4,6 +4,9 @@ import (
 	"context"
 	"fmt"
 	"log/slog"
+	"os"
+	"runtime"
+	"runtime/debug"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -66,6 +69,8 @@ type OpenJTalkConfig struct {
 // ChibiConfig configures lazy-loaded Chibi-TTS integration.
 type ChibiConfig struct {
 	ModelsDir      string
+	WorkerBin      string
+	UnixSocket     string
 	IdleTTL        time.Duration
 	StopGrace      time.Duration
 	MaxConcurrency int
@@ -79,13 +84,15 @@ type ResidencyConfig struct {
 
 // Config configures the private TTS bot module (`tts`).
 type Config struct {
-	Token        string
-	OwnerGuildID snowflake.ID
-	Voicevox     VoicevoxConfig
-	OpenJTalk    OpenJTalkConfig
-	Chibi        ChibiConfig
-	Residency    ResidencyConfig
-	LogLevel     slog.Level
+	Token              string
+	DataDir            string
+	OwnerGuildID       snowflake.ID
+	DisableJoinPrewarm bool
+	Voicevox           VoicevoxConfig
+	OpenJTalk          OpenJTalkConfig
+	Chibi              ChibiConfig
+	Residency          ResidencyConfig
+	LogLevel           slog.Level
 }
 
 // Bot implements the private owner VC reader module (`tts`) supporting built-in Open JTalk,
@@ -105,6 +112,7 @@ type Bot struct {
 	residency     *speech.ResidencyController
 	telemetry     *speech.TelemetryCollector
 	router        *speech.Router
+	sharedEnc     speech.OpusEncoder
 	dictCache     *speech.DictCache
 	settingsCache *ttsSettingsCache
 	guildMeta     *guildMetaCache
@@ -118,8 +126,12 @@ type Bot struct {
 	clientReady       atomic.Bool
 	appID             atomic.Uint64
 	appSynced         atomic.Bool
+	shuttingDown      atomic.Bool
 	telCancel         context.CancelFunc
 	telDone           chan struct{}
+	idleMaintMu       sync.Mutex
+	idleMaintTimer    *time.Timer
+	idleMaintGen      uint64
 	feedbackCooldowns map[snowflake.ID]time.Time
 	healthy           atomic.Bool
 	prewarmCoord      *prewarmCoordinator
@@ -233,9 +245,12 @@ func NewBot(cfg Config, st *store.Store, az *authz.Authorizer, logger *slog.Logg
 	}, l)
 	chibiCfg := speech.ChibiConfig{
 		ModelsDir:      cfg.Chibi.ModelsDir,
+		WorkerBin:      cfg.Chibi.WorkerBin,
+		SocketPath:     cfg.Chibi.UnixSocket,
 		IdleTTL:        cfg.Chibi.IdleTTL,
 		StopGrace:      cfg.Chibi.StopGrace,
 		MaxConcurrency: cfg.Chibi.MaxConcurrency,
+		LogLevel:       cfg.LogLevel,
 		OpusEncoder:    sharedEnc,
 	}
 	if cfg.Residency.SingleEngineMode {
@@ -246,18 +261,26 @@ func NewBot(cfg Config, st *store.Store, az *authz.Authorizer, logger *slog.Logg
 	chibi = speech.NewChibiProvider(chibiCfg, l)
 	// Register Open JTalk as a passive eviction victim (ojt never evicts voicevox-go).
 	arbiter.Register(chibi, vv, ojt)
-	var vvMetrics, ojtMetrics speech.ProcessMetricsSource
+	var vvMetrics, ojtMetrics, chibiMetrics speech.ProcessMetricsSource
 	if vvSup != nil {
 		vvMetrics = vvSup
 	}
 	if ojtSup := ojt.Supervisor(); ojtSup != nil {
 		ojtMetrics = ojtSup
+		if vvSup != nil {
+			vvSup.SetPeerStateFunc(ojtSup.State)
+			ojtSup.SetPeerStateFunc(vvSup.State)
+		}
+	}
+	if chibiSup := chibi.Supervisor(); chibiSup != nil {
+		chibiMetrics = chibiSup
 	}
 	telemetry := speech.NewTelemetryCollector(speech.TelemetryCollectorConfig{
 		Store:            telStore,
 		Residency:        residency,
 		VoicevoxMetrics:  vvMetrics,
 		OpenJTalkMetrics: ojtMetrics,
+		ChibiMetrics:     chibiMetrics,
 		Logger:           l,
 	})
 	routerOpts := []speech.RouterOption{speech.WithRouterTelemetry(telemetry)}
@@ -283,6 +306,7 @@ func NewBot(cfg Config, st *store.Store, az *authz.Authorizer, logger *slog.Logg
 		residency:         residency,
 		telemetry:         telemetry,
 		router:            router,
+		sharedEnc:         sharedEnc,
 		dictCache:         dictCache,
 		settingsCache:     newTTSSettingsCache(),
 		guildMeta:         newGuildMetaCache(),
@@ -297,6 +321,7 @@ func NewBot(cfg Config, st *store.Store, az *authz.Authorizer, logger *slog.Logg
 
 	idleManaged := []speech.IdleManagedProvider{ojt, chibi, vv}
 	pipeline.SetOnSessionJoined(func(guildID snowflake.ID) {
+		b.cancelIdleMaintenance()
 		for _, p := range idleManaged {
 			p.CancelIdleStop()
 		}
@@ -312,6 +337,7 @@ func NewBot(cfg Config, st *store.Store, az *authz.Authorizer, logger *slog.Logg
 		for _, p := range idleManaged {
 			p.ScheduleIdleStop(ctx)
 		}
+		b.scheduleIdleMaintenance()
 	})
 	pipeline.SetOnSessionLeft(func(guildID snowflake.ID) {
 		b.cancelGuildPrewarms(guildID)
@@ -429,6 +455,8 @@ func (b *Bot) Healthy() bool { return b.healthy.Load() }
 
 // Start connects the tts Discord client with DAVE E2EE support (`golibdave.NewSession` when built with CGO).
 func (b *Bot) Start(ctx context.Context) error {
+	speech.LogMountTypes(b.logger, "/", "/var/cache", os.TempDir(), b.cfg.DataDir)
+	speech.LogCgroupMemoryDiagnostic(b.logger, "startup")
 	if b.vvSupervisor != nil {
 		syncCtx, syncCancel := context.WithTimeout(ctx, 15*time.Second)
 		if err := b.SyncEmbeddedCatalogOnStartup(syncCtx); err != nil {
@@ -569,7 +597,9 @@ func (b *Bot) Start(ctx context.Context) error {
 // onAllSessionsClosed or deleting saved sessions), stops the embedded voicevox-go subprocess,
 // and closes the Discord gateway client in strict serial order.
 func (b *Bot) Shutdown(ctx context.Context) error {
+	b.shuttingDown.Store(true)
 	b.healthy.Store(false)
+	b.cancelIdleMaintenance()
 
 	if b.store != nil {
 		snaps := b.pipeline.ActiveSessions()
@@ -641,6 +671,9 @@ func (b *Bot) onReady(e *events.Ready) {
 	b.logger.Info("tts logged in", slog.String("user", e.User.Tag()))
 	b.pipeline.SetVoiceManager(e.Client().VoiceManager, e.User.ID)
 
+	if b.appSynced.Load() {
+		return
+	}
 	client := e.Client()
 	go func() {
 		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
@@ -651,6 +684,66 @@ func (b *Bot) onReady(e *events.Ready) {
 			b.appSynced.Store(true)
 		}
 	}()
+}
+
+func (b *Bot) idleMaintenanceDelay() time.Duration {
+	d := max(b.cfg.Voicevox.StopGrace, b.cfg.OpenJTalk.StopGrace, b.cfg.Chibi.StopGrace)
+	if d <= 0 {
+		d = speech.DefaultVoicevoxStopGrace
+	}
+	return d + 2*time.Second
+}
+
+func (b *Bot) scheduleIdleMaintenance() {
+	if b.shuttingDown.Load() {
+		return
+	}
+	delay := b.idleMaintenanceDelay()
+	b.idleMaintMu.Lock()
+	if b.idleMaintTimer != nil {
+		b.idleMaintTimer.Stop()
+	}
+	b.idleMaintGen++
+	gen := b.idleMaintGen
+	b.idleMaintTimer = time.AfterFunc(delay, func() {
+		b.runIdleMaintenance(gen)
+	})
+	b.idleMaintMu.Unlock()
+}
+
+func (b *Bot) cancelIdleMaintenance() {
+	b.idleMaintMu.Lock()
+	b.idleMaintGen++
+	if b.idleMaintTimer != nil {
+		b.idleMaintTimer.Stop()
+		b.idleMaintTimer = nil
+	}
+	b.idleMaintMu.Unlock()
+}
+
+func (b *Bot) runIdleMaintenance(gen uint64) {
+	b.idleMaintMu.Lock()
+	if b.idleMaintGen != gen {
+		b.idleMaintMu.Unlock()
+		return
+	}
+	b.idleMaintTimer = nil
+	b.idleMaintMu.Unlock()
+
+	if b.shuttingDown.Load() || b.pipeline.ActiveSessionCount() > 0 {
+		return
+	}
+	if b.store != nil {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		b.store.IdleMaintenance(ctx)
+		cancel()
+	}
+	if drainable, ok := b.sharedEnc.(speech.IdleDrainable); ok {
+		drainable.DrainIdle()
+	}
+	runtime.GC()
+	debug.FreeOSMemory()
+	speech.LogCgroupMemoryDiagnostic(b.logger, "idle_maintenance")
 }
 
 func (b *Bot) onGuildReady(e *events.GuildReady) {
@@ -886,6 +979,9 @@ func (b *Bot) runChibiPrewarm(guildID snowflake.ID) bool {
 // Cooldown is stamped ONLY after /v1/prewarm succeeds (inside VoicevoxClient.Prewarm).
 // When the caller uses openjtalk or chibi, zero requests are sent so voicevox-go stays asleep.
 func (b *Bot) handleJoinPrewarm(guildID, callerID snowflake.ID) {
+	if b.cfg.DisableJoinPrewarm {
+		return
+	}
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	req, _, _, err := b.resolveUserSynthesisRequest(ctx, guildID.String(), callerID.String())
 	cancel()

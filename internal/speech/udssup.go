@@ -121,6 +121,7 @@ type udsProcessSpec struct {
 	euidFn              func() int
 	testArgs            []string
 	buildEnv            func() []string
+	beforeStopped       func()
 	onReadyFn           func() func(ctx context.Context)
 	onExitFn            func() func()
 }
@@ -842,11 +843,30 @@ func (s *udsProcessSupervisor) waitLoop(mp *managedProcess) {
 	mp.closePipe()
 	mp.waitErr = err
 
+	var (
+		wasCurrent         bool
+		wasUnexpectedCrash bool
+	)
+	s.mu.Lock()
+	wasCurrent = s.proc == mp
+	wasUnexpectedCrash = wasCurrent && s.state == StateRunning && !mp.expectedStop.Load() && err != nil
+	if wasCurrent {
+		// Transition to StateStopping while running beforeStopped (e.g. page-cache eviction)
+		// so concurrent EnsureRunning() callers block on mp.waitDone and cannot race a fresh
+		// child spawn against POSIX_FADV_DONTNEED.
+		s.state = StateStopping
+		s.stoppingDone = mp.waitDone
+	}
+	s.mu.Unlock()
+
+	s.CloseIdleConnections()
+	if wasCurrent && s.spec.beforeStopped != nil {
+		s.spec.beforeStopped()
+	}
+
 	var fireExit bool
 	s.mu.Lock()
-	wasCurrent := s.proc == mp
-	wasUnexpectedCrash := wasCurrent && s.state == StateRunning && !mp.expectedStop.Load() && err != nil
-	if wasCurrent {
+	if s.proc == mp {
 		s.proc = nil
 		s.state = StateStopped
 		s.stoppingDone = nil
@@ -857,7 +877,6 @@ func (s *udsProcessSupervisor) waitLoop(mp *managedProcess) {
 	}
 	s.mu.Unlock()
 
-	s.CloseIdleConnections()
 	close(mp.waitDone)
 
 	if wasUnexpectedCrash {

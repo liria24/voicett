@@ -121,6 +121,7 @@ jobs:
           docker run --rm --entrypoint sh voicett:ci -c "! ldd /usr/local/bin/voicett | grep -q libHTSEngine"
           docker run --rm --entrypoint sh voicett:ci -c "ldd /usr/local/bin/ojt-worker | tee /dev/stderr | grep -q libHTSEngine"
           docker run --rm --entrypoint sh voicett:ci -c "ldd /usr/local/bin/ojt-worker | grep -q libopus"
+          docker run --rm --entrypoint sh voicett:ci -c "ldd /usr/local/bin/chibi-worker | grep -q libopus"
           docker run --rm --entrypoint sh voicett:ci -c "
             set -eu
             test -z \"\${LD_PRELOAD:-}\"
@@ -159,8 +160,8 @@ jobs:
             test \"\$HEAD\" = \"RIFF\"
             echo \"Open JTalk WAV smoke test OK: \${SIZE} bytes\"
           "
-          docker run --rm -e DATA_DIR=/tmp/smoke-root -e VOICEVOX_STOP_GRACE=1s -e OPEN_JTALK_STOP_GRACE=1s -e DISCORD_TOKEN=smoke-secret-token -e TELEMETRY_BEARER_TOKEN=smoke-tel-token voicett:ci smoke
-          docker run --rm --user 1000:1000 -e DATA_DIR=/tmp/smoke-nonroot -e VOICEVOX_STOP_GRACE=1s -e OPEN_JTALK_STOP_GRACE=1s -e DISCORD_TOKEN=smoke-secret-token -e TELEMETRY_BEARER_TOKEN=smoke-tel-token voicett:ci smoke
+          docker run --rm -e DATA_DIR=/tmp/smoke-root -e VOICEVOX_STOP_GRACE=1s -e OPEN_JTALK_STOP_GRACE=1s -e CHIBI_STOP_GRACE=1s -e DISCORD_TOKEN=smoke-secret-token -e TELEMETRY_BEARER_TOKEN=smoke-tel-token voicett:ci smoke
+          docker run --rm --user 1000:1000 -e DATA_DIR=/tmp/smoke-nonroot -e VOICEVOX_STOP_GRACE=1s -e OPEN_JTALK_STOP_GRACE=1s -e CHIBI_STOP_GRACE=1s -e DISCORD_TOKEN=smoke-secret-token -e TELEMETRY_BEARER_TOKEN=smoke-tel-token voicett:ci smoke
 
   railway-iac:
     needs: changes
@@ -196,7 +197,8 @@ jobs:
             assert.ok(svc, "missing service:voicett");
             assert.equal("TTS_DISCORD_TOKEN" in svc.variables, false, "legacy TTS_DISCORD_TOKEN must not be used");
             assert.equal("DISCORD_TOKEN" in svc.variables, true, "DISCORD_TOKEN must be declared");
-            assert.deepEqual(svc.variables.GOMEMLIMIT, { type: "literal", value: "384MiB" }, "GOMEMLIMIT must be 384MiB");
+            assert.deepEqual(svc.variables.GOMEMLIMIT, { type: "literal", value: "64MiB" }, "GOMEMLIMIT must be 64MiB");
+            assert.deepEqual(svc.variables.MALLOC_ARENA_MAX, { type: "literal", value: "2" }, "MALLOC_ARENA_MAX must be 2");
             assert.deepEqual(svc.variables.VOICEVOX_VVM_TIER, { type: "literal", value: "commercial" }, "VOICEVOX_VVM_TIER must be commercial");
             assert.deepEqual(svc.variables.OIDC_AUDIENCE, { type: "literal", value: "https://voicett-api.internal" }, "OIDC_AUDIENCE must be declared");
             assert.equal("OIDC_ISSUER" in svc.variables, true, "OIDC_ISSUER must be declared");

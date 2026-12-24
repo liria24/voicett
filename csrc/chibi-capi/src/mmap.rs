@@ -11,15 +11,21 @@ mod imp {
     const PROT_READ: c_int = 1;
     const MAP_PRIVATE: c_int = 2;
     const MAP_FAILED: *mut c_void = !0usize as *mut c_void;
+    #[cfg(target_os = "linux")]
+    const POSIX_FADV_DONTNEED: c_int = 4;
 
     unsafe extern "C" {
         fn mmap(addr: *mut c_void, len: usize, prot: c_int, flags: c_int, fd: c_int, offset: i64) -> *mut c_void;
         fn munmap(addr: *mut c_void, len: usize) -> c_int;
+        #[cfg(target_os = "linux")]
+        fn posix_fadvise(fd: c_int, offset: i64, len: i64, advice: c_int) -> c_int;
     }
 
     pub struct MappedFile {
         ptr: *mut c_void,
         len: usize,
+        #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+        file: File,
     }
 
     // Read-only MAP_PRIVATE mapping is safe to share and drop across threads.
@@ -42,7 +48,7 @@ mod imp {
             if ptr == MAP_FAILED || ptr.is_null() {
                 return Err(format!("mmap failed for {}: {}", path.display(), std::io::Error::last_os_error()));
             }
-            Ok(Self { ptr, len })
+            Ok(Self { ptr, len, file })
         }
 
         pub fn as_slice(&self) -> &[u8] {
@@ -55,12 +61,28 @@ mod imp {
             if !self.ptr.is_null() && self.len > 0 {
                 unsafe {
                     let _ = munmap(self.ptr, self.len);
+                    #[cfg(target_os = "linux")]
+                    {
+                        let _ = posix_fadvise(self.file.as_raw_fd(), 0, 0, POSIX_FADV_DONTNEED);
+                    }
                 }
                 self.ptr = ptr::null_mut();
                 self.len = 0;
             }
         }
     }
+
+    #[cfg(target_os = "linux")]
+    pub fn evict_path(path: &Path) {
+        if let Ok(file) = File::open(path) {
+            unsafe {
+                let _ = posix_fadvise(file.as_raw_fd(), 0, 0, POSIX_FADV_DONTNEED);
+            }
+        }
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    pub fn evict_path(_path: &Path) {}
 }
 
 #[cfg(not(unix))]
@@ -90,6 +112,8 @@ mod imp {
             unsafe { std::slice::from_raw_parts(self.words.as_ptr() as *const u8, self.len) }
         }
     }
+
+    pub fn evict_path(_path: &Path) {}
 }
 
 pub use imp::MappedFile;
@@ -97,6 +121,11 @@ pub use imp::MappedFile;
 #[inline]
 pub fn open(path: &Path) -> Result<MappedFile, String> {
     MappedFile::open(path)
+}
+
+#[inline]
+pub fn evict_path(path: &Path) {
+    imp::evict_path(path);
 }
 
 #[cfg(all(target_os = "linux", target_env = "gnu"))]

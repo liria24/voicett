@@ -15,7 +15,7 @@ const (
 	// DefaultRecentVVMWindow bounds the sliding window of distinct VOICEVOX models counted for MaxSlots.
 	DefaultRecentVVMWindow = 2 * time.Minute
 	// DefaultDemoteDelay delays tier/slot demotions to avoid thrashing across brief VC reconnects.
-	DefaultDemoteDelay = 45 * time.Second
+	DefaultDemoteDelay = 20 * time.Second
 	// DefaultParentReserveMB is reserved for the parent Go process when GOMEMLIMIT is unset.
 	DefaultParentReserveMB = 512
 
@@ -230,13 +230,17 @@ func (c *ResidencyController) computePolicyLocked(activeVCs int, recentVVMs int)
 		}
 	case activeVCs <= 2:
 		tier = TierEco
+		maxSlots := 2
+		if activeVCs == 1 {
+			maxSlots = clampInt(recentVVMs, 1, 2)
+		}
 		policy = VoicevoxPoolPolicy{
 			BaseSlots:           1,
-			MaxSlots:            clampInt(recentVVMs, 2, 3),
+			MaxSlots:            maxSlots,
 			BaseIdleTTLSeconds:  DefaultVoicevoxBaseIdleTTL.Seconds(),
 			BurstIdleTTLSeconds: DefaultVoicevoxBurstIdleTTL.Seconds(),
 			MinDwellTTLSeconds:  DefaultVoicevoxMinDwellTTL.Seconds(),
-			MaxRSSMB:            max(c.baseMaxRSSMB, 340),
+			MaxRSSMB:            c.baseMaxRSSMB,
 			PurgeOnEvict:        true,
 			FreeOSMemOnIdle:     true,
 		}

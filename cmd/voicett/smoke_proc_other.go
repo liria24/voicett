@@ -23,3 +23,7 @@ func findVoicevoxProcesses() ([]procInfo, error) {
 func findOpenJTalkWorkerProcesses() ([]procInfo, error) {
 	return nil, errors.New("smoke-tts is only supported on Linux containers")
 }
+
+func findChibiWorkerProcesses() ([]procInfo, error) {
+	return nil, errors.New("smoke-tts is only supported on Linux containers")
+}

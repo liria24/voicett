@@ -137,9 +137,22 @@ func runSmoke() error {
 	if voiceBot.Chibi().IsLoaded() {
 		return errors.New("expected Chibi-TTS unloaded after startup and Open JTalk synthesis")
 	}
-	fmt.Printf("smoke: openjtalk OK (%d opus bytes, pid=%d, uid=%d, 0 running voicevox-go, chibi unloaded)\n", len(ojtBlob), ojtChild.PID, ojtChild.UID)
+	if ojtBlob75, ojtHit75, err := voiceBot.Router().Synthesize(ctx, speech.SynthesisRequest{
+		Provider:      speech.ProviderOpenJTalk,
+		VoiceID:       speech.DefaultOpenJTalkVoiceID,
+		Text:          "テストです",
+		SpeedScale:    1.0,
+		VolumePercent: 75,
+	}); err != nil || !ojtHit75 || len(ojtBlob75) == 0 {
+		return fmt.Errorf("openjtalk vol75 canonical cache rescale failed: hit=%v len=%d err=%w", ojtHit75, len(ojtBlob75), err)
+	}
+	fmt.Printf("smoke: openjtalk OK (%d opus bytes, pid=%d, uid=%d, vol75 rescale hit, 0 running voicevox-go, chibi unloaded)\n", len(ojtBlob), ojtChild.PID, ojtChild.UID)
 
-	// 2.5. Chibi-TTS lazy mmap load, real int8 synthesis (with fraction preprocessing), cache hit, and unload.
+	// 2.5. Chibi-TTS out-of-process chibi-worker load, real int8 synthesis (with fraction preprocessing),
+	// canonical vol75 cache hit, UID/env isolation, and clean exit on UnloadNow.
+	if !voiceBot.Chibi().UsingWorker() {
+		return errors.New("expected ChibiProvider to use out-of-process chibi-worker")
+	}
 	chibiReq := speech.SynthesisRequest{
 		Provider:      speech.ProviderChibi,
 		VoiceID:       speech.DefaultChibiVoiceID,
@@ -154,6 +167,29 @@ func runSmoke() error {
 	if !voiceBot.Chibi().IsLoaded() {
 		return errors.New("expected Chibi-TTS loaded after first synthesis")
 	}
+	chibiProcs, err := findChibiWorkerProcesses()
+	if err != nil {
+		return fmt.Errorf("scan /proc for chibi-worker: %w", err)
+	}
+	if len(chibiProcs) != 1 {
+		return fmt.Errorf("expected exactly 1 chibi-worker process, found %+v", chibiProcs)
+	}
+	chibiChild := chibiProcs[0]
+	if chibiChild.State == "Z" {
+		return fmt.Errorf("chibi-worker process %d is a zombie", chibiChild.PID)
+	}
+	if chibiChild.UID != wantUID {
+		return fmt.Errorf("expected chibi-worker UID %d (parent euid=%d), got %d", wantUID, euid, chibiChild.UID)
+	}
+	if chibiChild.EnvironReadable {
+		for _, kv := range chibiChild.Environ {
+			for _, forbidden := range []string{"DISCORD_TOKEN=", "TELEMETRY_BEARER_TOKEN=", "VOICEVOX_API_KEY="} {
+				if strings.HasPrefix(kv, forbidden) {
+					return fmt.Errorf("secret leaked to chibi-worker environ: %s", forbidden)
+				}
+			}
+		}
+	}
 	if procs, err := findVoicevoxProcesses(); err != nil {
 		return fmt.Errorf("scan /proc after chibi: %w", err)
 	} else if len(procs) != 0 {
@@ -162,11 +198,22 @@ func runSmoke() error {
 	if _, hit2, err := voiceBot.Router().Synthesize(ctx, chibiReq); err != nil || !hit2 {
 		return fmt.Errorf("expected chibi cache hit on repeat: hit=%v err=%w", hit2, err)
 	}
+	chibiReq75 := chibiReq
+	chibiReq75.VolumePercent = 75
+	if chibiBlob75, hit75, err := voiceBot.Router().Synthesize(ctx, chibiReq75); err != nil || !hit75 || len(chibiBlob75) == 0 {
+		return fmt.Errorf("chibi vol75 canonical cache rescale failed: hit=%v len=%d err=%w", hit75, len(chibiBlob75), err)
+	}
 	voiceBot.Chibi().UnloadNow()
 	if voiceBot.Chibi().IsLoaded() {
 		return errors.New("expected Chibi-TTS unloaded after UnloadNow")
 	}
-	fmt.Printf("smoke: chibi OK (%d opus bytes, cache hit verified, unmapped, 0 running voicevox-go)\n", len(chibiBlob))
+	if remChibi, err := findChibiWorkerProcesses(); err != nil {
+		return fmt.Errorf("scan /proc after chibi unload: %w", err)
+	} else if len(remChibi) != 0 {
+		return fmt.Errorf("expected 0 chibi-worker processes after UnloadNow, found %+v", remChibi)
+	}
+	fmt.Printf("smoke: chibi OK (%d opus bytes, pid=%d, uid=%d, vol75 rescale hit, worker exited, 0 running voicevox-go)\n",
+		len(chibiBlob), chibiChild.PID, chibiChild.UID)
 
 	// 3. Join stub VC + VOICEVOX synthesis spawns voicevox-go on demand.
 	voiceBot.Pipeline().SetVoiceManager(smokeVoiceMgr{}, snowflake.ID(999))

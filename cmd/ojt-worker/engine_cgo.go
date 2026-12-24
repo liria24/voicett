@@ -347,14 +347,16 @@ type voiceCacheEntry struct {
 }
 
 type nativeEngine struct {
-	mu        sync.Mutex
-	closed    bool
-	maxVoices int
-	frontend  *C.OjtFrontend
-	opusEnc   *C.OpusEncoder
-	lru       *list.List
-	voices    map[string]*list.Element
-	batchBuf  []byte
+	mu           sync.Mutex
+	closed       bool
+	dicDir       string
+	maxVoices    int
+	frontend     *C.OjtFrontend
+	opusEnc      *C.OpusEncoder
+	lru          *list.List
+	voices       map[string]*list.Element
+	loadedVoices map[string]struct{}
+	batchBuf     []byte
 }
 
 func openNativeEngine(dicDir string, maxVoices int) (synthEngine, error) {
@@ -381,12 +383,14 @@ func openNativeEngine(dicDir string, maxVoices int) (synthEngine, error) {
 	}
 
 	return &nativeEngine{
-		maxVoices: maxVoices,
-		frontend:  frontend,
-		opusEnc:   opusEnc,
-		lru:       list.New(),
-		voices:    make(map[string]*list.Element, maxVoices),
-		batchBuf:  make([]byte, ojtBatchBufBytes),
+		dicDir:       dicDir,
+		maxVoices:    maxVoices,
+		frontend:     frontend,
+		opusEnc:      opusEnc,
+		lru:          list.New(),
+		voices:       make(map[string]*list.Element, maxVoices),
+		loadedVoices: make(map[string]struct{}, maxVoices),
+		batchBuf:     make([]byte, ojtBatchBufBytes),
 	}, nil
 }
 
@@ -418,6 +422,7 @@ func (e *nativeEngine) getOrLoadVoiceLocked(voicePath string) (*C.OjtVoice, erro
 	entry := &voiceCacheEntry{path: voicePath, voice: voice}
 	elem := e.lru.PushFront(entry)
 	e.voices[voicePath] = elem
+	e.loadedVoices[voicePath] = struct{}{}
 	return voice, nil
 }
 
@@ -528,11 +533,17 @@ func (e *nativeEngine) UnloadVoices() {
 
 func (e *nativeEngine) Close() error {
 	e.mu.Lock()
-	defer e.mu.Unlock()
 	if e.closed {
+		e.mu.Unlock()
 		return nil
 	}
 	e.closed = true
+	dicDir := e.dicDir
+	voicePaths := make([]string, 0, len(e.loadedVoices))
+	for vp := range e.loadedVoices {
+		voicePaths = append(voicePaths, vp)
+	}
+	clear(e.loadedVoices)
 	for elem := e.lru.Front(); elem != nil; {
 		next := elem.Next()
 		entry := elem.Value.(*voiceCacheEntry)
@@ -549,5 +560,7 @@ func (e *nativeEngine) Close() error {
 		C.ojt_frontend_close(e.frontend)
 		e.frontend = nil
 	}
+	e.mu.Unlock()
+	evictOJTPageCache(dicDir, voicePaths)
 	return nil
 }
