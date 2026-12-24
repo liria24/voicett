@@ -80,6 +80,11 @@ func (b *Bot) switchUserProviderFromComponent(ctx context.Context, e *events.Com
 		target = ttsui.NextProvider(req.Provider)
 	}
 	newPref := applyUserProviderSwitch(prefGuildID, userStr, req, target)
+	if err := b.requireStore(); err != nil {
+		b.logger.Error("failed to switch user provider", slog.String("guild_id", guildStr), slog.String("user_id", userStr), slog.Any("err", err))
+		b.replyComponentEphemeral(e, errMsgGenericSave)
+		return
+	}
 	if err := b.store.UpsertUserPref(ctx, newPref); err != nil {
 		b.logger.Error("failed to switch user provider", slog.String("guild_id", guildStr), slog.String("user_id", userStr), slog.Any("err", err))
 		b.replyComponentEphemeral(e, errMsgGenericSave)
@@ -146,14 +151,11 @@ func (b *Bot) handleVoiceSelectVoice(e *events.ComponentInteractionCreate) {
 		return
 	}
 	prefGuildID, _, scopeLabel := resolveEditableUserScope(source, guildStr)
-	pitch := req.PitchScale
-	alpha := req.AlphaScale
-	if targetProvider != req.Provider {
-		normPitch := speech.NormalizePitchToScale(req.Provider, req.PitchScale)
-		pitch = speech.DenormalizePitchFromScale(targetProvider, normPitch)
-		if targetProvider != speech.ProviderOpenJTalk {
-			alpha = nil
-		}
+	pitch, alpha := adaptUserPitchAndAlpha(req, targetProvider)
+	if err := b.requireStore(); err != nil {
+		b.logger.Error("failed to save voice pref from select", slog.String("guild_id", guildStr), slog.String("user_id", userStr), slog.Any("err", err))
+		b.replyComponentEphemeral(e, errMsgGenericSave)
+		return
 	}
 	if err := b.store.UpsertUserPref(ctx, store.UserPref{
 		GuildID:    prefGuildID,
@@ -259,6 +261,11 @@ func (b *Bot) handleVoiceEditModalSubmit(e *events.ModalSubmitInteractionCreate)
 		scopeLabel = "このサーバー限定"
 	}
 
+	if err := b.requireStore(); err != nil {
+		b.logger.Error("failed to save voice pref from modal", slog.String("guild_id", guildStr), slog.String("user_id", userStr), slog.Any("err", err))
+		b.replyModalEphemeral(e, errMsgGenericSave)
+		return
+	}
 	if err := b.store.UpsertUserPref(ctx, store.UserPref{
 		GuildID:    prefGuildID,
 		UserID:     userStr,

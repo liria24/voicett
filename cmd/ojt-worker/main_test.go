@@ -87,8 +87,7 @@ func TestWorkerServerEndpointsValidationAndIdleExit(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	ws.nowFn = func() time.Time { return now }
-	ws.lastActivity = now
+	ws.lifecycle.SetClock(func() time.Time { return now }, now)
 
 	handler := ws.handler()
 
@@ -148,20 +147,20 @@ func TestWorkerServerEndpointsValidationAndIdleExit(t *testing.T) {
 	}
 
 	// 5. Idle exit check respects TTL.
-	if ws.shouldIdleExit() {
-		t.Fatal("shouldIdleExit must be false before TTL")
+	if ws.lifecycle.ShouldIdleExit() {
+		t.Fatal("ShouldIdleExit must be false before TTL")
 	}
 	now = now.Add(31 * time.Second)
-	if !ws.shouldIdleExit() {
-		t.Fatal("shouldIdleExit must be true after TTL")
+	if !ws.lifecycle.ShouldIdleExit() {
+		t.Fatal("ShouldIdleExit must be true after TTL")
 	}
 
 	// 6. /v1/unload {all:true, exit_when_idle:true} unloads voices, marks draining, and triggers exit.
 	unloadBody := []byte(`{"all":true,"exit_when_idle":true}`)
 	rec = httptest.NewRecorder()
 	handler.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/v1/unload", bytes.NewReader(unloadBody)))
-	if rec.Code != http.StatusOK || eng.unloads.Load() != 1 || !ws.draining.Load() {
-		t.Fatalf("POST /v1/unload unexpected: code=%d unloads=%d draining=%v", rec.Code, eng.unloads.Load(), ws.draining.Load())
+	if rec.Code != http.StatusOK || eng.unloads.Load() != 1 || !ws.lifecycle.IsDraining() {
+		t.Fatalf("POST /v1/unload unexpected: code=%d unloads=%d draining=%v", rec.Code, eng.unloads.Load(), ws.lifecycle.IsDraining())
 	}
 	select {
 	case <-exitCh:
@@ -223,15 +222,15 @@ func TestOJTWorkerEventDrivenIdleTimer(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	ws.startIdleTimer()
-	defer ws.stopIdleTimer()
+	ws.lifecycle.StartIdleTimer()
+	defer ws.lifecycle.StopIdleTimer()
 
 	select {
 	case <-exitCh:
 	case <-time.After(time.Second):
 		t.Fatal("expected event-driven idle timer to trigger exit")
 	}
-	if !ws.draining.Load() {
+	if !ws.lifecycle.IsDraining() {
 		t.Fatal("expected draining=true after idle timer exit")
 	}
 }
@@ -246,8 +245,8 @@ func TestOJTWorkerUnloadContractAndIdleTimerStop(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	ws.startIdleTimer()
-	defer ws.stopIdleTimer()
+	ws.lifecycle.StartIdleTimer()
+	defer ws.lifecycle.StopIdleTimer()
 	handler := ws.handler()
 
 	// all:true with exit_when_idle:false unloads voices without draining or exiting.
@@ -256,16 +255,13 @@ func TestOJTWorkerUnloadContractAndIdleTimerStop(t *testing.T) {
 	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"exiting":false`) {
 		t.Fatalf("unexpected unload(exit_when_idle=false) response: code=%d body=%s", rec.Code, rec.Body.String())
 	}
-	if eng.unloads.Load() != 1 || ws.draining.Load() || exitCalls.Load() != 0 {
+	if eng.unloads.Load() != 1 || ws.lifecycle.IsDraining() || exitCalls.Load() != 0 {
 		t.Fatalf("unexpected state after unload(exit_when_idle=false): unloads=%d draining=%v exits=%d",
-			eng.unloads.Load(), ws.draining.Load(), exitCalls.Load())
+			eng.unloads.Load(), ws.lifecycle.IsDraining(), exitCalls.Load())
 	}
 
-	ws.inFlightMu.Lock()
-	timerBefore := ws.idleTimer
-	genBefore := ws.idleTimerGen
-	ws.inFlightMu.Unlock()
-	if timerBefore == nil {
+	armedBefore, genBefore := ws.lifecycle.IdleTimerState()
+	if !armedBefore {
 		t.Fatal("expected idle timer still armed after exit_when_idle=false")
 	}
 
@@ -275,12 +271,9 @@ func TestOJTWorkerUnloadContractAndIdleTimerStop(t *testing.T) {
 	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"exiting":true`) {
 		t.Fatalf("unexpected unload(exit_when_idle=true) response: code=%d body=%s", rec.Code, rec.Body.String())
 	}
-	ws.inFlightMu.Lock()
-	timerAfter := ws.idleTimer
-	genAfter := ws.idleTimerGen
-	ws.inFlightMu.Unlock()
-	if timerAfter != nil || genAfter <= genBefore {
-		t.Fatalf("expected stopIdleTimerLocked called on exit_when_idle=true: timer=%v gen=%d->%d", timerAfter, genBefore, genAfter)
+	armedAfter, genAfter := ws.lifecycle.IdleTimerState()
+	if armedAfter || genAfter <= genBefore {
+		t.Fatalf("expected stopIdleTimerLocked called on exit_when_idle=true: armed=%v gen=%d->%d", armedAfter, genBefore, genAfter)
 	}
 	deadline := time.Now().Add(time.Second)
 	for time.Now().Before(deadline) && exitCalls.Load() == 0 {

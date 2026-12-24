@@ -95,36 +95,25 @@ func NewChibiSupervisor(cfg ChibiSupervisorConfig, logger *slog.Logger) *ChibiSu
 
 // BuildChildEnv constructs a strict allowlist environment slice from scratch (never inheriting os.Environ()).
 func (s *ChibiSupervisor) BuildChildEnv() []string {
-	env := make([]string, 0, 20)
-	env = append(env,
-		"PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
-		"HOME=/nonexistent",
-		"LANG=C.UTF-8",
-		"LC_ALL=C.UTF-8",
-	)
-	if !s.cfg.skipJemallocPreload {
-		env = append(env,
-			"LD_PRELOAD=libjemalloc.so.2",
-			"MALLOC_CONF=background_thread:true,dirty_decay_ms:500,muzzy_decay_ms:0,narenas:1",
-		)
-	}
-	env = append(env,
-		"CHIBI_UNIX_SOCKET="+s.ResolvedSocketPath(),
-		"CHIBI_UNIX_SOCKET_MODE="+s.ResolvedSocketMode(),
-		"CHIBI_WATCH_STDIN=true",
-		"CHIBI_IDLE_EXIT_TTL="+s.cfg.IdleTTL.String(),
-		"CHIBI_MODELS_DIR="+s.cfg.ModelsDir,
-		"CHIBI_TTS_MODEL_FILE="+s.cfg.TTSModelFile,
-		"CHIBI_YOMI_MODEL_FILE="+s.cfg.YomiModelFile,
-		"CHIBI_WORDS_FILE="+s.cfg.WordsFile,
-		"CHIBI_LOG_LEVEL="+slogLevelName(s.cfg.LogLevel),
-		"GOMEMLIMIT=16MiB",
-		"GOGC=50",
-	)
-	if len(s.cfg.testEnv) > 0 {
-		env = append(env, s.cfg.testEnv...)
-	}
-	return env
+	return buildBaseWorkerEnv(workerEnvOptions{
+		includeLCAll:   true,
+		skipJemalloc:   s.cfg.skipJemallocPreload,
+		jemallocArenas: 1,
+		goMemLimit:     "16MiB",
+		goGC:           "50",
+		extra: []string{
+			"CHIBI_UNIX_SOCKET=" + s.ResolvedSocketPath(),
+			"CHIBI_UNIX_SOCKET_MODE=" + s.ResolvedSocketMode(),
+			"CHIBI_WATCH_STDIN=true",
+			"CHIBI_IDLE_EXIT_TTL=" + s.cfg.IdleTTL.String(),
+			"CHIBI_MODELS_DIR=" + s.cfg.ModelsDir,
+			"CHIBI_TTS_MODEL_FILE=" + s.cfg.TTSModelFile,
+			"CHIBI_YOMI_MODEL_FILE=" + s.cfg.YomiModelFile,
+			"CHIBI_WORDS_FILE=" + s.cfg.WordsFile,
+			"CHIBI_LOG_LEVEL=" + slogLevelName(s.cfg.LogLevel),
+		},
+		testEnv: s.cfg.testEnv,
+	})
 }
 
 func (s *ChibiSupervisor) buildCommand(ctx context.Context, args []string) *exec.Cmd {

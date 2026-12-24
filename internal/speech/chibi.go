@@ -1,16 +1,13 @@
 package speech
 
 import (
-	"bytes"
 	"cmp"
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"log/slog"
 	"math"
-	"net/http"
 	"os"
 	"path/filepath"
 	"strings"
@@ -217,145 +214,6 @@ func (p *ChibiProvider) Prewarm(ctx context.Context) error {
 	}
 	release(eng, true)
 	return nil
-}
-
-func (p *ChibiProvider) beginWorkerActivity() func() {
-	now := p.nowFn()
-	p.mu.Lock()
-	p.inFlight++
-	p.lastActivity = now
-	p.mu.Unlock()
-	return func() {
-		doneAt := p.nowFn()
-		p.mu.Lock()
-		if p.inFlight > 0 {
-			p.inFlight--
-		}
-		p.lastActivity = doneAt
-		p.mu.Unlock()
-	}
-}
-
-func (p *ChibiProvider) prewarmWorker(ctx context.Context) error {
-	if err := ctx.Err(); err != nil {
-		return err
-	}
-	endActivity := p.beginWorkerActivity()
-	defer endActivity()
-
-	wasRunning := p.supervisor.IsRunning()
-	gen, err := p.supervisor.ensureRunningGen(ctx)
-	if err != nil {
-		return err
-	}
-	if !wasRunning {
-		return nil
-	}
-	if err := p.postWorkerPrewarm(ctx); err != nil {
-		if ctx.Err() == nil && isEmbeddedRetryable(err) {
-			if recErr := p.supervisor.RecoverFromError(ctx, gen); recErr != nil {
-				return recErr
-			}
-			return nil
-		}
-		return err
-	}
-	p.supervisor.MarkWorkSucceeded()
-	return nil
-}
-
-func (p *ChibiProvider) postWorkerPrewarm(ctx context.Context) error {
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, "http://unix/v1/prewarm", nil)
-	if err != nil {
-		return err
-	}
-	resp, err := p.supervisor.HTTPClient().Do(req)
-	if err != nil {
-		return &voicevoxTransportError{op: "chibi /v1/prewarm", err: err}
-	}
-	defer drainAndCloseBody(resp.Body)
-	if resp.StatusCode != http.StatusOK {
-		body, _ := io.ReadAll(io.LimitReader(resp.Body, 1024))
-		return &voicevoxHTTPError{
-			op:     "chibi /v1/prewarm",
-			status: resp.StatusCode,
-			body:   strings.TrimSpace(string(body)),
-		}
-	}
-	return nil
-}
-
-type chibiWorkerTTSRequest struct {
-	Text       string  `json:"text"`
-	VoiceID    string  `json:"voice_id"`
-	SpeedScale float64 `json:"speed_scale"`
-	PitchScale float64 `json:"pitch_scale"`
-	VolumeGain float64 `json:"volume_gain"`
-}
-
-func (p *ChibiProvider) synthesizeViaWorker(ctx context.Context, text string, norm SynthesisRequest) ([]byte, error) {
-	endActivity := p.beginWorkerActivity()
-	defer endActivity()
-
-	synthStart := p.nowFn()
-	gen, err := p.supervisor.ensureRunningGen(ctx)
-	if err != nil {
-		return nil, err
-	}
-
-	opusBlob, err := p.postWorkerTTS(ctx, text, norm)
-	if err != nil && ctx.Err() == nil && isEmbeddedRetryable(err) {
-		if recErr := p.supervisor.RecoverFromError(ctx, gen); recErr != nil {
-			return nil, recErr
-		}
-		opusBlob, err = p.postWorkerTTS(ctx, text, norm)
-	}
-	if err != nil {
-		return nil, err
-	}
-	p.supervisor.MarkWorkSucceeded()
-	if sink := metricsSinkFromContext(ctx); sink != nil {
-		sink.SynthMs = p.nowFn().Sub(synthStart).Milliseconds()
-	}
-	return opusBlob, nil
-}
-
-func (p *ChibiProvider) postWorkerTTS(ctx context.Context, text string, norm SynthesisRequest) ([]byte, error) {
-	payload := chibiWorkerTTSRequest{
-		Text:       text,
-		VoiceID:    norm.VoiceID,
-		SpeedScale: norm.SpeedScale,
-		PitchScale: norm.PitchScale,
-		VolumeGain: EffectiveVolumeGain(norm.VolumePercent),
-	}
-	bodyBytes, err := json.Marshal(payload)
-	if err != nil {
-		return nil, fmt.Errorf("chibi marshal /v1/tts: %w", err)
-	}
-
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, "http://unix/v1/tts", bytes.NewReader(bodyBytes))
-	if err != nil {
-		return nil, err
-	}
-	req.Header.Set("Content-Type", "application/json")
-	req.Header.Set("Accept", "application/x-length-prefixed-opus")
-
-	resp, err := p.supervisor.HTTPClient().Do(req)
-	if err != nil {
-		return nil, &voicevoxTransportError{op: "chibi /v1/tts", err: err}
-	}
-	defer drainAndCloseBody(resp.Body)
-
-	if resp.StatusCode != http.StatusOK {
-		body, _ := io.ReadAll(io.LimitReader(resp.Body, 1024))
-		return nil, &voicevoxHTTPError{
-			op:     "chibi /v1/tts",
-			status: resp.StatusCode,
-			body:   strings.TrimSpace(string(body)),
-		}
-	}
-
-	return readAndNormalizeOpusBody(resp.Body, resp.ContentLength, resp.Header.Get("Content-Type"), maxSynthesisOpusBytes, "chibi /v1/tts")
 }
 
 // SynthesizeRaw synthesizes a single normalized text chunk into 4-byte LE length-prefixed 48 kHz Opus frames.

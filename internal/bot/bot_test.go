@@ -1937,16 +1937,16 @@ func TestMessageIgnorePrefixAndVCMembersOnly(t *testing.T) {
 	}
 	<-ready
 
-	if b.handleIncomingGuildMessage(guildID, tcID, inVCUser, false, false, ";secret") {
+	if b.handleIncomingGuildMessageWithID(guildID, tcID, 0, inVCUser, false, false, ";secret") {
 		t.Fatal("expected semicolon-prefixed message ignored")
 	}
-	if b.handleIncomingGuildMessage(guildID, tcID, inVCUser, false, false, "；全角") {
+	if b.handleIncomingGuildMessageWithID(guildID, tcID, 0, inVCUser, false, false, "；全角") {
 		t.Fatal("expected fullwidth semicolon-prefixed message ignored")
 	}
-	if b.handleIncomingGuildMessage(guildID, tcID, outsideUser, false, false, "hello") {
+	if b.handleIncomingGuildMessageWithID(guildID, tcID, 0, outsideUser, false, false, "hello") {
 		t.Fatal("expected non-VC member message skipped when ReadVCMembersOnly is true")
 	}
-	if !b.handleIncomingGuildMessage(guildID, tcID, inVCUser, false, false, "hello") {
+	if !b.handleIncomingGuildMessageWithID(guildID, tcID, 0, inVCUser, false, false, "hello") {
 		t.Fatal("expected VC member message accepted")
 	}
 }

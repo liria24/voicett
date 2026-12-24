@@ -105,6 +105,11 @@ func (b *Bot) switchGuildProviderFromComponent(ctx context.Context, e *events.Co
 		target = ttsui.NextProvider(cfg.DefaultProvider)
 	}
 	applyGuildProviderSwitch(&cfg, target)
+	if err := b.requireStore(); err != nil {
+		b.logger.Error("failed to switch guild provider", slog.String("guild_id", guildStr), slog.Any("err", err))
+		b.replyComponentEphemeral(e, errMsgGenericSave)
+		return
+	}
 	if err := b.store.UpsertGuildSettings(ctx, cfg); err != nil {
 		b.logger.Error("failed to switch guild provider", slog.String("guild_id", guildStr), slog.Any("err", err))
 		b.replyComponentEphemeral(e, errMsgGenericSave)
@@ -148,6 +153,11 @@ func (b *Bot) handleSettingsSelectVoice(e *events.ComponentInteractionCreate) {
 		cfg.StyleID = styleID
 	} else {
 		cfg.DefaultVoiceID = voiceID
+	}
+	if err := b.requireStore(); err != nil {
+		b.logger.Error("failed to save guild settings from select", slog.String("guild_id", guildStr), slog.Any("err", err))
+		b.replyComponentEphemeral(e, errMsgGenericSave)
+		return
 	}
 	if err := b.store.UpsertGuildSettings(ctx, cfg); err != nil {
 		b.logger.Error("failed to save guild settings from select", slog.String("guild_id", guildStr), slog.Any("err", err))
@@ -217,6 +227,11 @@ func (b *Bot) handleSettingsEditModalSubmit(e *events.ModalSubmitInteractionCrea
 	cfg.ReadVCMembersOnly = slices.Contains(selectedOpts, "vc_members_only")
 	cfg.AllowMemberDict = slices.Contains(selectedOpts, "allow_member_dict")
 
+	if err := b.requireStore(); err != nil {
+		b.logger.Error("failed to save guild settings from modal", slog.String("guild_id", guildStr), slog.Any("err", err))
+		b.replyModalEphemeral(e, errMsgGenericSave)
+		return
+	}
 	if err := b.store.UpsertGuildSettings(ctx, cfg); err != nil {
 		b.logger.Error("failed to save guild settings from modal", slog.String("guild_id", guildStr), slog.Any("err", err))
 		b.replyModalEphemeral(e, errMsgGenericSave)

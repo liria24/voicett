@@ -180,13 +180,13 @@ func (b *Bot) handleJoinOpenDict(e *events.ComponentInteractionCreate) {
 	defer cancel()
 	guildStr := e.GuildID().String()
 	canManage := hasManageGuild(e.Member())
-	guildCfg, err := b.settingsCache.GetGuildSettings(ctx, b.store, guildStr)
+	guildCfg, err := b.loadGuildSettings(ctx, guildStr)
 	if err != nil {
 		b.logger.Error("failed to load guild settings for dict panel", slog.String("guild_id", guildStr), slog.Any("err", err))
 		b.replyComponentEphemeral(e, errMsgGenericLoad)
 		return
 	}
-	entries, err := b.store.ListDictEntries(ctx, guildStr)
+	entries, err := b.listDictEntries(ctx, guildStr)
 	if err != nil {
 		b.logger.Error("failed to list dict entries from panel", slog.String("guild_id", guildStr), slog.Any("err", err))
 		b.replyComponentEphemeral(e, errMsgGenericList)
@@ -241,28 +241,28 @@ func (b *Bot) buildVoiceSelectOptions(provider, currentVoiceID string, currentSt
 	return ttsui.BuildVoiceSelectOptions(provider, currentVoiceID)
 }
 
+func (b *Bot) resolveCardVoiceOptions(provider, voiceID string, styleID int) (voiceOpts, speakerOpts []discord.StringSelectMenuOption, totalSpeakers int) {
+	if provider == speech.ProviderVoicevox {
+		var speakerName string
+		speakerOpts, speakerName, totalSpeakers = b.buildVoicevoxSpeakerSelectOptions(styleID)
+		voiceOpts = b.buildVoicevoxStyleSelectOptions(speakerName, styleID)
+		return voiceOpts, speakerOpts, totalSpeakers
+	}
+	return b.buildVoiceSelectOptions(provider, voiceID, styleID), nil, 0
+}
+
 func (b *Bot) buildVoiceCardForRequest(req speech.SynthesisRequest, guildCfg store.GuildSettings, source, userAvatar, notice string) []discord.LayoutComponent {
 	label := b.formatVoiceLabel(req.Provider, req.VoiceID, req.StyleID)
 	cfgView := toGuildSettingsView(guildCfg)
-	if req.Provider == speech.ProviderVoicevox {
-		speakerOpts, speakerName, totalSpeakers := b.buildVoicevoxSpeakerSelectOptions(req.StyleID)
-		styleOpts := b.buildVoicevoxStyleSelectOptions(speakerName, req.StyleID)
-		return ttsui.BuildVoiceCard(req, cfgView, source, label, userAvatar, notice, styleOpts, speakerOpts, totalSpeakers, b.emojis)
-	}
-	opts := b.buildVoiceSelectOptions(req.Provider, req.VoiceID, req.StyleID)
-	return ttsui.BuildVoiceCard(req, cfgView, source, label, userAvatar, notice, opts, nil, 0, b.emojis)
+	voiceOpts, speakerOpts, totalSpeakers := b.resolveCardVoiceOptions(req.Provider, req.VoiceID, req.StyleID)
+	return ttsui.BuildVoiceCard(req, cfgView, source, label, userAvatar, notice, voiceOpts, speakerOpts, totalSpeakers, b.emojis)
 }
 
 func (b *Bot) buildSettingsCardForConfig(cfg store.GuildSettings, avatarURL string, canManage bool, notice string) []discord.LayoutComponent {
 	label := b.formatVoiceLabel(cfg.DefaultProvider, cfg.DefaultVoiceID, cfg.StyleID)
 	cfgView := toGuildSettingsView(cfg)
-	if cfg.DefaultProvider == speech.ProviderVoicevox {
-		speakerOpts, speakerName, totalSpeakers := b.buildVoicevoxSpeakerSelectOptions(cfg.StyleID)
-		styleOpts := b.buildVoicevoxStyleSelectOptions(speakerName, cfg.StyleID)
-		return ttsui.BuildSettingsCard(cfgView, label, avatarURL, canManage, notice, styleOpts, speakerOpts, totalSpeakers, b.emojis)
-	}
-	opts := b.buildVoiceSelectOptions(cfg.DefaultProvider, cfg.DefaultVoiceID, cfg.StyleID)
-	return ttsui.BuildSettingsCard(cfgView, label, avatarURL, canManage, notice, opts, nil, 0, b.emojis)
+	voiceOpts, speakerOpts, totalSpeakers := b.resolveCardVoiceOptions(cfg.DefaultProvider, cfg.DefaultVoiceID, cfg.StyleID)
+	return ttsui.BuildSettingsCard(cfgView, label, avatarURL, canManage, notice, voiceOpts, speakerOpts, totalSpeakers, b.emojis)
 }
 
 func (b *Bot) respondModalCardUpdate(e *events.ModalSubmitInteractionCreate, components []discord.LayoutComponent) {

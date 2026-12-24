@@ -215,27 +215,22 @@ func BuildVoiceCard(
 			),
 		),
 		discord.NewSmallSeparator(),
-		discord.NewActionRow(
-			discord.NewStringSelectMenu(CustomIDVoiceSelectProvider, "エンジンを選択...", BuildProviderSelectOptions(req.Provider, emojis)...),
-		),
 	)
-	if req.Provider == speech.ProviderVoicevox && len(speakerOptions) > 0 {
-		items = append(items, discord.NewActionRow(
-			discord.NewStringSelectMenu(CustomIDVoiceSelectSpeaker, "キャラクターを選択...", speakerOptions...),
-		))
-	}
-	if len(voiceOptions) > 0 {
-		placeholder := "声をクイック変更..."
-		if req.Provider == speech.ProviderVoicevox {
-			placeholder = "スタイルを選択..."
-		}
-		items = append(items, discord.NewActionRow(
-			discord.NewStringSelectMenu(CustomIDVoiceSelect, placeholder, voiceOptions...),
-		))
-	}
-	if req.Provider == speech.ProviderVoicevox && totalSpeakers > 25 {
-		items = append(items, discord.NewTextDisplay("-# 26 キャラクター以上は `/voice voice:` で検索できます。"))
-	}
+	items = appendVoiceSelectRows(items, voiceSelectRowConfig{
+		provider:            req.Provider,
+		providerCustomID:    CustomIDVoiceSelectProvider,
+		providerPlaceholder: "エンジンを選択...",
+		speakerCustomID:     CustomIDVoiceSelectSpeaker,
+		speakerPlaceholder:  "キャラクターを選択...",
+		voiceCustomID:       CustomIDVoiceSelect,
+		voicePlaceholder:    "声をクイック変更...",
+		stylePlaceholder:    "スタイルを選択...",
+		overflowHintCommand: "/voice voice:",
+		voiceOptions:        voiceOptions,
+		speakerOptions:      speakerOptions,
+		totalSpeakers:       totalSpeakers,
+		emojis:              emojis,
+	})
 	items = append(items, discord.NewActionRow(
 		discord.NewPrimaryButton("詳細設定を編集", CustomIDVoiceEdit).WithEmoji(discord.NewComponentEmoji("🎛️")),
 		discord.NewSecondaryButton("ランダムに引き直す", CustomIDVoiceReroll).WithEmoji(emojis.ComponentEmoji(appemoji.EmojiDice, "🎲")),
@@ -403,26 +398,21 @@ func BuildSettingsCard(
 	items = append(items, discord.NewSmallSeparator())
 
 	if canManage {
-		items = append(items, discord.NewActionRow(
-			discord.NewStringSelectMenu(CustomIDSettingsSelectProvider, "既定エンジンを選択...", BuildProviderSelectOptions(cfg.DefaultProvider, emojis)...),
-		))
-		if cfg.DefaultProvider == speech.ProviderVoicevox && len(speakerOptions) > 0 {
-			items = append(items, discord.NewActionRow(
-				discord.NewStringSelectMenu(CustomIDSettingsSelectSpeaker, "既定キャラクターを選択...", speakerOptions...),
-			))
-		}
-		if len(voiceOptions) > 0 {
-			placeholder := "既定の声をクイック変更..."
-			if cfg.DefaultProvider == speech.ProviderVoicevox {
-				placeholder = "既定スタイルを選択..."
-			}
-			items = append(items, discord.NewActionRow(
-				discord.NewStringSelectMenu(CustomIDSettingsSelectVoice, placeholder, voiceOptions...),
-			))
-		}
-		if cfg.DefaultProvider == speech.ProviderVoicevox && totalSpeakers > 25 {
-			items = append(items, discord.NewTextDisplay("-# 26 キャラクター以上は `/settings voice:` で検索できます。"))
-		}
+		items = appendVoiceSelectRows(items, voiceSelectRowConfig{
+			provider:            cfg.DefaultProvider,
+			providerCustomID:    CustomIDSettingsSelectProvider,
+			providerPlaceholder: "既定エンジンを選択...",
+			speakerCustomID:     CustomIDSettingsSelectSpeaker,
+			speakerPlaceholder:  "既定キャラクターを選択...",
+			voiceCustomID:       CustomIDSettingsSelectVoice,
+			voicePlaceholder:    "既定の声をクイック変更...",
+			stylePlaceholder:    "既定スタイルを選択...",
+			overflowHintCommand: "/settings voice:",
+			voiceOptions:        voiceOptions,
+			speakerOptions:      speakerOptions,
+			totalSpeakers:       totalSpeakers,
+			emojis:              emojis,
+		})
 		toggleLabel := FormatProviderName(NextProvider(cfg.DefaultProvider)) + " に切替"
 		items = append(items, discord.NewActionRow(
 			discord.NewPrimaryButton("設定を編集", CustomIDSettingsEdit).WithEmoji(discord.NewComponentEmoji("⚙️")),
@@ -442,4 +432,44 @@ func BuildSettingsCard(
 	return []discord.LayoutComponent{
 		discord.NewContainer(items...).WithAccentColor(AccentColor),
 	}
+}
+
+type voiceSelectRowConfig struct {
+	provider            string
+	providerCustomID    string
+	providerPlaceholder string
+	speakerCustomID     string
+	speakerPlaceholder  string
+	voiceCustomID       string
+	voicePlaceholder    string
+	stylePlaceholder    string
+	overflowHintCommand string
+	voiceOptions        []discord.StringSelectMenuOption
+	speakerOptions      []discord.StringSelectMenuOption
+	totalSpeakers       int
+	emojis              *appemoji.Registry
+}
+
+func appendVoiceSelectRows(items []discord.ContainerSubComponent, cfg voiceSelectRowConfig) []discord.ContainerSubComponent {
+	items = append(items, discord.NewActionRow(
+		discord.NewStringSelectMenu(cfg.providerCustomID, cfg.providerPlaceholder, BuildProviderSelectOptions(cfg.provider, cfg.emojis)...),
+	))
+	if cfg.provider == speech.ProviderVoicevox && len(cfg.speakerOptions) > 0 {
+		items = append(items, discord.NewActionRow(
+			discord.NewStringSelectMenu(cfg.speakerCustomID, cfg.speakerPlaceholder, cfg.speakerOptions...),
+		))
+	}
+	if len(cfg.voiceOptions) > 0 {
+		placeholder := cfg.voicePlaceholder
+		if cfg.provider == speech.ProviderVoicevox {
+			placeholder = cfg.stylePlaceholder
+		}
+		items = append(items, discord.NewActionRow(
+			discord.NewStringSelectMenu(cfg.voiceCustomID, placeholder, cfg.voiceOptions...),
+		))
+	}
+	if cfg.provider == speech.ProviderVoicevox && cfg.totalSpeakers > 25 {
+		items = append(items, discord.NewTextDisplay(fmt.Sprintf("-# 26 キャラクター以上は `%s` で検索できます。", cfg.overflowHintCommand)))
+	}
+	return items
 }

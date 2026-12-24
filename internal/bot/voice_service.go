@@ -2,6 +2,7 @@ package bot
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log/slog"
 
@@ -9,6 +10,8 @@ import (
 	"github.com/liria24/voicett/internal/speech"
 	"github.com/liria24/voicett/internal/store"
 )
+
+var errStoreUnavailable = errors.New("store unavailable")
 
 // VoicePrefStore is the minimal subset of Store needed for voice preference resolution.
 type VoicePrefStore interface {
@@ -77,11 +80,25 @@ func (b *Bot) defaultGuildSettings(guildID string) store.GuildSettings {
 	}
 }
 
+func (b *Bot) requireStore() error {
+	if b.store == nil {
+		return errStoreUnavailable
+	}
+	return nil
+}
+
 func (b *Bot) loadGuildSettings(ctx context.Context, guildID string) (store.GuildSettings, error) {
 	if b.store == nil {
 		return b.defaultGuildSettings(guildID), nil
 	}
 	return b.settingsCache.GetGuildSettings(ctx, b.store, guildID)
+}
+
+func (b *Bot) listDictEntries(ctx context.Context, guildID string) ([]store.DictEntry, error) {
+	if b.store == nil {
+		return nil, nil
+	}
+	return b.store.ListDictEntries(ctx, guildID)
 }
 
 // resolveEditableUserScope selects the target preference scope for user voice/engine edits.
@@ -94,10 +111,25 @@ func resolveEditableUserScope(source, guildID string) (prefGuildID, scopeKey, sc
 	return "", "global", "全サーバー共通"
 }
 
+// adaptUserPitchAndAlpha normalizes pitch onto targetProvider's native scale and clears
+// Open JTalk-only alpha when switching providers.
+func adaptUserPitchAndAlpha(current speech.SynthesisRequest, targetProvider string) (float64, *float64) {
+	pitch := current.PitchScale
+	alpha := current.AlphaScale
+	if targetProvider != current.Provider {
+		normPitch := speech.NormalizePitchToScale(current.Provider, current.PitchScale)
+		pitch = speech.DenormalizePitchFromScale(targetProvider, normPitch)
+		if targetProvider != speech.ProviderOpenJTalk {
+			alpha = nil
+		}
+	}
+	return pitch, alpha
+}
+
 func (b *Bot) resolveUserSynthesisRequest(ctx context.Context, guildID, userID string) (speech.SynthesisRequest, store.GuildSettings, string, error) {
 	guildCfg := b.defaultGuildSettings(guildID)
 	if b.store != nil {
-		loaded, err := b.settingsCache.GetGuildSettings(ctx, b.store, guildID)
+		loaded, err := b.loadGuildSettings(ctx, guildID)
 		if err != nil {
 			return b.resolveGuildDefaultRequest(guildCfg), guildCfg, "guild_default", err
 		}
@@ -220,6 +252,9 @@ func (b *Bot) assignRandomUserVoice(ctx context.Context, guildID, userID string,
 }
 
 func (b *Bot) rerollUserRandomVoice(ctx context.Context, guildID, userID string) (speech.SynthesisRequest, store.GuildSettings, string, string, error) {
+	if err := b.requireStore(); err != nil {
+		return speech.SynthesisRequest{}, store.GuildSettings{}, "", "", err
+	}
 	curReq, guildCfg, _, err := b.resolveUserSynthesisRequest(ctx, guildID, userID)
 	if err != nil {
 		return speech.SynthesisRequest{}, store.GuildSettings{}, "", "", err

@@ -125,6 +125,8 @@ import (
 	"strings"
 	"sync"
 	"unsafe"
+
+	"github.com/liria24/voicett/internal/pagecache"
 )
 
 const (
@@ -339,6 +341,6 @@ func (e *nativeChibiWorkerEngine) Close() error {
 		e.ptr = nil
 	}
 	e.mu.Unlock()
-	evictChibiPageCache(ttsPath, yomiPath, wordsPath)
+	pagecache.EvictFiles([]string{ttsPath, yomiPath, wordsPath}, false)
 	return nil
 }

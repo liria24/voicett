@@ -3,19 +3,15 @@ package bot
 import (
 	"context"
 	"log/slog"
-	"slices"
 	"time"
 
 	"github.com/disgoorg/disgo/bot"
 	"github.com/disgoorg/disgo/discord"
-	"github.com/disgoorg/disgo/events"
 	"github.com/disgoorg/disgo/rest"
 	"github.com/disgoorg/snowflake/v2"
 	"github.com/liria24/voicett/internal/appemoji"
 	"github.com/liria24/voicett/internal/speech"
 )
-
-const handoffFallbackCleanupDelay = 30 * time.Second
 
 // handoffStageChannel implements discord.GuildChannel without fmt.Sprintf + json.Unmarshal
 // reflection overhead when hydrating Stage channels into disgo's channel cache after RESUME.
@@ -27,10 +23,6 @@ type handoffStageChannel struct {
 
 func (c handoffStageChannel) ID() snowflake.ID      { return c.id }
 func (c handoffStageChannel) GuildID() snowflake.ID { return c.guildID }
-
-type channelMessagesFetcher interface {
-	GetMessages(channelID snowflake.ID, around snowflake.ID, before snowflake.ID, after snowflake.ID, limit int, opts ...rest.RequestOpt) ([]discord.Message, error)
-}
 
 func (b *Bot) prepareHandoffRestore(client *bot.Client, h *HandoffState) {
 	if client == nil || h == nil {
@@ -84,25 +76,13 @@ func (b *Bot) prepareHandoffRestore(client *bot.Client, h *HandoffState) {
 		stageRestored++
 	}
 
+	validSessions := make([]HandoffVoiceSession, 0, len(h.Sessions))
 	specs := make([]speech.HandoffSessionState, 0, len(h.Sessions))
-	b.handoffMu.Lock()
-	if b.handoffCleanTimer != nil {
-		b.handoffCleanTimer.Stop()
-		b.handoffCleanTimer = nil
-	}
-	b.handoffGen++
-	b.handoffReattachLeft = 0
-	b.handoffReattachDegraded = false
-	b.handoffPending = true
-	b.handoffFallback = false
-	b.handoffSavedAt = h.SavedAt
-	b.setBootMode(bootModeHandoffPending)
-	clear(b.handoffSessions)
 	for _, hs := range h.Sessions {
 		if hs.GuildID == 0 || hs.VoiceChannelID == 0 || hs.TextChannelID == 0 {
 			continue
 		}
-		b.handoffSessions[hs.GuildID] = hs
+		validSessions = append(validSessions, hs)
 		b.lastSeen.Seed(hs.GuildID, hs.LastSeenMessages)
 
 		// Ensure all persisted VC members + self voice state exist in disgo caches so
@@ -146,7 +126,7 @@ func (b *Bot) prepareHandoffRestore(client *bot.Client, h *HandoffState) {
 			JoinedAt:          hs.JoinedAt,
 		})
 	}
-	b.handoffMu.Unlock()
+	b.handoff.BeginPending(h.SavedAt, validSessions)
 
 	if botUserID != 0 {
 		b.pipeline.SetVoiceManager(client.VoiceManager, botUserID)
@@ -226,7 +206,7 @@ func (b *Bot) prewarmGuildDefaultForHandoff(ctx context.Context, guildID snowfla
 		return
 	}
 	lCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
-	cfg, err := b.settingsCache.GetGuildSettings(lCtx, b.store, guildID.String())
+	cfg, err := b.loadGuildSettings(lCtx, guildID.String())
 	cancel()
 	if err != nil {
 		return
@@ -274,393 +254,6 @@ func (b *Bot) syncAppAndCommands(ctx context.Context, client *bot.Client, strict
 		}
 	}
 	return nil
-}
-
-func (b *Bot) onResumed(_ *events.Resumed) {
-	b.handoffMu.Lock()
-	if !b.handoffPending {
-		b.handoffMu.Unlock()
-		b.logger.Info("tts gateway resumed")
-		return
-	}
-	b.handoffPending = false
-	b.handoffFallback = false
-	if b.handoffCleanTimer != nil {
-		b.handoffCleanTimer.Stop()
-		b.handoffCleanTimer = nil
-	}
-	guildIDs := make([]snowflake.ID, 0, len(b.handoffSessions))
-	for gid := range b.handoffSessions {
-		guildIDs = append(guildIDs, gid)
-	}
-	clear(b.handoffSessions)
-
-	if b.shuttingDown.Load() {
-		b.handoffMu.Unlock()
-		return
-	}
-	b.handoffGen++
-	gen := b.handoffGen
-	if len(guildIDs) == 0 {
-		b.handoffReattachLeft = 0
-		b.handoffReattachDegraded = false
-		b.setBootMode(bootModeHandoffResumed)
-	} else {
-		b.handoffReattachLeft = len(guildIDs)
-		b.handoffReattachDegraded = false
-	}
-	b.handoffMu.Unlock()
-
-	b.logger.Info("tts gateway resumed from deploy handoff", slog.Int("restored_sessions", len(guildIDs)))
-	for _, gid := range guildIDs {
-		guildID := gid
-		go func() {
-			rCtx, cancel := context.WithTimeout(context.Background(), 25*time.Second)
-			defer cancel()
-			seamless, err := b.pipeline.ReattachHandoffVoice(rCtx, guildID)
-			if err != nil {
-				b.logger.Warn("handoff voice reattach failed",
-					slog.String("guild_id", guildID.String()),
-					slog.Any("err", err),
-				)
-			}
-			b.finishHandoffReattach(gen, seamless && err == nil)
-		}()
-	}
-}
-
-func (b *Bot) finishHandoffReattach(gen uint64, seamless bool) {
-	b.handoffMu.Lock()
-	defer b.handoffMu.Unlock()
-	if b.handoffGen != gen || b.handoffReattachLeft <= 0 {
-		return
-	}
-	if !seamless {
-		b.handoffReattachDegraded = true
-	}
-	b.handoffReattachLeft--
-	if b.handoffReattachLeft == 0 {
-		if b.handoffReattachDegraded {
-			b.setBootMode(bootModeHandoffFallback)
-		} else {
-			b.setBootMode(bootModeHandoffResumed)
-		}
-	}
-}
-
-func (b *Bot) handleHandoffReadyFallback() {
-	b.handoffMu.Lock()
-	if !b.handoffPending {
-		b.handoffMu.Unlock()
-		return
-	}
-	b.handoffGen++
-	b.handoffReattachLeft = 0
-	b.handoffReattachDegraded = false
-	b.handoffPending = false
-	b.handoffFallback = true
-	b.setBootMode(bootModeHandoffFallback)
-	pendingCount := len(b.handoffSessions)
-	if b.handoffCleanTimer != nil {
-		b.handoffCleanTimer.Stop()
-	}
-	if pendingCount > 0 {
-		b.handoffCleanTimer = time.AfterFunc(handoffFallbackCleanupDelay, b.cleanupUnresolvedHandoffFallbacks)
-	}
-	b.handoffMu.Unlock()
-
-	b.logger.Warn("gateway RESUME fell back to fresh IDENTIFY (INVALID_SESSION); using fallback VC reconnect + REST message recovery",
-		slog.Int("pending_sessions", pendingCount),
-	)
-}
-
-func (b *Bot) cleanupUnresolvedHandoffFallbacks() {
-	if b.shuttingDown.Load() {
-		return
-	}
-	b.handoffMu.Lock()
-	if b.shuttingDown.Load() {
-		b.handoffCleanTimer = nil
-		b.handoffMu.Unlock()
-		return
-	}
-	stale := make([]snowflake.ID, 0, len(b.handoffSessions))
-	for gid := range b.handoffSessions {
-		stale = append(stale, gid)
-	}
-	clear(b.handoffSessions)
-	b.handoffFallback = false
-	b.handoffCleanTimer = nil
-	b.handoffMu.Unlock()
-
-	for _, gid := range stale {
-		b.logger.Info("cleaning up unresolved fallback handoff session (guild unavailable)",
-			slog.String("guild_id", gid.String()),
-		)
-		b.pipeline.DiscardHandoffSession(gid)
-	}
-}
-
-func (b *Bot) popHandoffFallbackSession(guildID snowflake.ID) (HandoffVoiceSession, bool) {
-	b.handoffMu.Lock()
-	defer b.handoffMu.Unlock()
-	if !b.handoffFallback {
-		return HandoffVoiceSession{}, false
-	}
-	hs, ok := b.handoffSessions[guildID]
-	if !ok {
-		return HandoffVoiceSession{}, false
-	}
-	delete(b.handoffSessions, guildID)
-	if len(b.handoffSessions) == 0 {
-		b.handoffFallback = false
-		if b.handoffCleanTimer != nil {
-			b.handoffCleanTimer.Stop()
-			b.handoffCleanTimer = nil
-		}
-	}
-	return hs, true
-}
-
-func (b *Bot) handleGuildReadyHandoffFallback(
-	ctx context.Context,
-	guildID snowflake.ID,
-	hs HandoffVoiceSession,
-	inspector speech.VoiceChannelInspector,
-	members map[snowflake.ID]struct{},
-	fetcher channelMessagesFetcher,
-) {
-	releaseRESTBuffer := func() {
-		if fetcher != nil {
-			b.dispatcher.FinishGuildRESTRecovery(guildID, func(live []*events.GuildMessageCreate) {
-				for _, ev := range live {
-					if ev != nil {
-						b.onGuildMessageCreate(ev)
-					}
-				}
-			})
-		}
-	}
-	if b.shuttingDown.Load() {
-		releaseRESTBuffer()
-		return
-	}
-	if b.store != nil {
-		// Consume any SQLite backup row under activeSessMu so Shutdown.SaveActiveSessions cannot race.
-		_, _ = b.popActiveSessionIfRunning(ctx, guildID.String())
-	}
-	if b.shuttingDown.Load() {
-		releaseRESTBuffer()
-		return
-	}
-	if (inspector != nil && inspector.IsStageChannel(hs.VoiceChannelID)) || len(members) == 0 {
-		b.logger.Info("skipping fallback handoff reconnect; VC is empty or stage",
-			slog.String("guild_id", guildID.String()),
-			slog.String("voice_channel_id", hs.VoiceChannelID.String()),
-		)
-		b.pipeline.DiscardHandoffSession(guildID)
-		releaseRESTBuffer()
-		return
-	}
-
-	if cfg, err := b.loadGuildSettings(ctx, guildID.String()); err == nil {
-		b.pipeline.SetAutoReadVCChat(guildID, cfg.AutoReadTextInVoice)
-	}
-
-	go func() {
-		if b.shuttingDown.Load() {
-			return
-		}
-		rCtx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
-		defer cancel()
-		if err := b.pipeline.ReconnectFallbackHandoffVoice(rCtx, guildID, members); err != nil {
-			b.logger.Warn("fallback handoff voice reconnect failed",
-				slog.String("guild_id", guildID.String()),
-				slog.Any("err", err),
-			)
-		}
-	}()
-
-	if fetcher != nil {
-		go func() {
-			mCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-			defer cancel()
-			recovered := b.recoverMissedMessagesREST(mCtx, fetcher, guildID, hs)
-			if recovered > 0 {
-				b.logger.Info("recovered missed messages via REST after INVALID_SESSION",
-					slog.String("guild_id", guildID.String()),
-					slog.Int("recovered", recovered),
-				)
-			}
-		}()
-	}
-}
-
-// recoverMissedMessagesREST performs a single bounded GET /channels/{id}/messages?after={last_seen}&limit=50
-// call per monitored channel when Gateway RESUME fell back to fresh IDENTIFY, buffers live MESSAGE_CREATE
-// events for guildID until the fetch finishes, and merges REST + live messages in ascending snowflake ID order
-// through b.msgDedup while skipping messages older than restRecoveryMaxAge (5 minutes).
-func (b *Bot) recoverMissedMessagesREST(
-	ctx context.Context,
-	fetcher channelMessagesFetcher,
-	guildID snowflake.ID,
-	hs HandoffVoiceSession,
-) int {
-	if fetcher == nil {
-		return 0
-	}
-
-	b.dispatcher.BeginGuildRESTRecovery(guildID)
-
-	autoReadTiV := hs.AutoReadVCChat
-	if b.store != nil {
-		if cfg, err := b.loadGuildSettings(ctx, guildID.String()); err == nil {
-			autoReadTiV = cfg.AutoReadTextInVoice
-		}
-	}
-
-	channels := make([]snowflake.ID, 0, 2)
-	if hs.TextChannelID != 0 {
-		channels = append(channels, hs.TextChannelID)
-	}
-	if autoReadTiV && hs.VoiceChannelID != 0 && hs.VoiceChannelID != hs.TextChannelID {
-		channels = append(channels, hs.VoiceChannelID)
-	}
-
-	now := b.nowFn().UTC()
-	cutoff := now.Add(-restRecoveryMaxAge)
-
-	b.handoffMu.Lock()
-	savedAt := b.handoffSavedAt
-	b.handoffMu.Unlock()
-
-	var fallbackAfterID snowflake.ID
-	refTime := savedAt.Add(-5 * time.Second)
-	if savedAt.IsZero() {
-		refTime = hs.JoinedAt
-	} else if !hs.JoinedAt.IsZero() && hs.JoinedAt.After(refTime) {
-		refTime = hs.JoinedAt
-	}
-	if !refTime.IsZero() {
-		if refTime.Before(cutoff) {
-			refTime = cutoff
-		}
-		fallbackAfterID = snowflake.New(refTime)
-	}
-
-	type mergedMsg struct {
-		channelID snowflake.ID
-		msgID     snowflake.ID
-		authorID  snowflake.ID
-		isBot     bool
-		isSystem  bool
-		content   string
-		fromREST  bool
-	}
-	var restItems []mergedMsg
-
-	for _, chID := range channels {
-		afterID := hs.LastSeenMessages[chID]
-		if afterID == 0 {
-			afterID = fallbackAfterID
-		}
-		if afterID == 0 {
-			continue
-		}
-		msgs, err := fetcher.GetMessages(chID, 0, 0, afterID, restRecoveryLimit, rest.WithCtx(ctx))
-		if err != nil {
-			b.logger.Warn("REST differential message recovery failed",
-				slog.String("guild_id", guildID.String()),
-				slog.String("channel_id", chID.String()),
-				slog.Any("err", err),
-			)
-			continue
-		}
-		if len(msgs) >= restRecoveryLimit {
-			b.logger.Warn("REST differential recovery reached limit; older missed messages may have been skipped",
-				slog.String("guild_id", guildID.String()),
-				slog.String("channel_id", chID.String()),
-				slog.Int("limit", restRecoveryLimit),
-			)
-		}
-		for _, msg := range msgs {
-			if msg.ID <= afterID {
-				continue
-			}
-			if !msg.CreatedAt.IsZero() && msg.CreatedAt.Before(cutoff) {
-				continue
-			}
-			restItems = append(restItems, mergedMsg{
-				channelID: chID,
-				msgID:     msg.ID,
-				authorID:  msg.Author.ID,
-				isBot:     msg.Author.Bot,
-				isSystem:  msg.Author.System,
-				content:   msg.Content,
-				fromREST:  true,
-			})
-		}
-	}
-
-	recovered := 0
-	b.dispatcher.FinishGuildRESTRecovery(guildID, func(bufferedLive []*events.GuildMessageCreate) {
-		combined := make([]mergedMsg, 0, len(restItems)+len(bufferedLive))
-		seenIDs := make(map[snowflake.ID]struct{}, len(restItems)+len(bufferedLive))
-		for _, item := range restItems {
-			if item.msgID != 0 {
-				if _, dup := seenIDs[item.msgID]; dup {
-					continue
-				}
-				seenIDs[item.msgID] = struct{}{}
-			}
-			combined = append(combined, item)
-		}
-		for _, ev := range bufferedLive {
-			if ev == nil {
-				continue
-			}
-			if ev.Message.ID != 0 {
-				if _, dup := seenIDs[ev.Message.ID]; dup {
-					continue
-				}
-				seenIDs[ev.Message.ID] = struct{}{}
-			}
-			combined = append(combined, mergedMsg{
-				channelID: ev.ChannelID,
-				msgID:     ev.Message.ID,
-				authorID:  ev.Message.Author.ID,
-				isBot:     ev.Message.Author.Bot,
-				isSystem:  ev.Message.Author.System,
-				content:   ev.Message.Content,
-				fromREST:  false,
-			})
-		}
-		// Sort ascending by Discord snowflake ID so REST-recovered and buffered live messages
-		// play in strict chronological order without inversion.
-		slices.SortFunc(combined, func(a, b mergedMsg) int {
-			if a.msgID < b.msgID {
-				return -1
-			}
-			if a.msgID > b.msgID {
-				return 1
-			}
-			return 0
-		})
-		for _, item := range combined {
-			if b.handleIncomingGuildMessageWithID(
-				guildID,
-				item.channelID,
-				item.msgID,
-				item.authorID,
-				item.isBot,
-				item.isSystem,
-				item.content,
-			) && item.fromREST {
-				recovered++
-			}
-		}
-	})
-	return recovered
 }
 
 func (b *Bot) buildHandoffState(client *bot.Client, lastAcceptedSeq int) (HandoffState, bool) {

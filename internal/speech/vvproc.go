@@ -195,23 +195,23 @@ func (s *VoicevoxSupervisor) ResolvedVVMTier() string {
 // BuildChildEnv constructs a strict allowlist environment slice from scratch (never inheriting os.Environ()).
 func (s *VoicevoxSupervisor) BuildChildEnv(forDumpSpeakers bool) []string {
 	cacheDir := s.ResolvedCacheDir()
-	env := make([]string, 0, 24)
-	env = append(env,
-		"PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
-		"HOME=/nonexistent",
-		"TMPDIR="+cacheDir,
-		"LANG=C.UTF-8",
+	extra := make([]string, 0, 28)
+	extra = append(extra,
 		"VV_MODELS_DIR="+s.cfg.ModelsDir,
 		"VV_LAZY_VVM_TIER="+s.ResolvedVVMTier(),
 		"VV_LOG_LEVEL="+slogLevelName(s.cfg.LogLevel),
 	)
+	opts := workerEnvOptions{
+		tmpDir:       cacheDir,
+		skipJemalloc: true,
+		testEnv:      s.cfg.testEnv,
+	}
 	if !forDumpSpeakers {
-		if !s.cfg.skipJemallocPreload {
-			env = append(env,
-				"LD_PRELOAD=libjemalloc.so.2",
-				"MALLOC_CONF=background_thread:true,dirty_decay_ms:500,muzzy_decay_ms:0,narenas:2",
-			)
-		}
+		opts.skipJemalloc = s.cfg.skipJemallocPreload
+		opts.jemallocArenas = 2
+		opts.goMemLimit = "32MiB"
+		opts.goGC = "50"
+
 		threads := s.cfg.Threads
 		if threads < 1 || threads > 4 {
 			threads = DefaultVoicevoxThreads
@@ -223,7 +223,7 @@ func (s *VoicevoxSupervisor) BuildChildEnv(forDumpSpeakers bool) []string {
 			// zero background thread-pool overhead.
 			globalThreads = 0
 		}
-		env = append(env,
+		extra = append(extra,
 			"VV_UNIX_SOCKET="+s.ResolvedSocketPath(),
 			"VV_UNIX_SOCKET_MODE="+s.ResolvedSocketMode(),
 			"VV_WATCH_STDIN=true",
@@ -250,17 +250,13 @@ func (s *VoicevoxSupervisor) BuildChildEnv(forDumpSpeakers bool) []string {
 			"VV_CORE_MMAP_VVM=true",
 			"VV_CORE_ORT_MEM_PATTERN=true",
 			"VV_CORE_ORT_FLUSH_TO_ZERO=true",
-			"GOMEMLIMIT=32MiB",
-			"GOGC=50",
 		)
 		if baseURL := strings.TrimRight(strings.TrimSpace(s.cfg.VVMBaseURL), "/"); baseURL != "" {
-			env = append(env, "VV_VVM_BASE_URL="+baseURL)
+			extra = append(extra, "VV_VVM_BASE_URL="+baseURL)
 		}
 	}
-	if len(s.cfg.testEnv) > 0 {
-		env = append(env, s.cfg.testEnv...)
-	}
-	return env
+	opts.extra = extra
+	return buildBaseWorkerEnv(opts)
 }
 
 // buildCommand prepares an *exec.Cmd with strict allowlist environment and privilege dropping.

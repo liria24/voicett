@@ -118,35 +118,24 @@ func NewOpenJTalkSupervisor(cfg OpenJTalkSupervisorConfig, logger *slog.Logger) 
 
 // BuildChildEnv constructs a strict allowlist environment slice from scratch (never inheriting os.Environ()).
 func (s *OpenJTalkSupervisor) BuildChildEnv() []string {
-	env := make([]string, 0, 18)
-	env = append(env,
-		"PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
-		"HOME=/nonexistent",
-		"LANG=C.UTF-8",
-		"LC_ALL=C.UTF-8",
-	)
-	if !s.cfg.skipJemallocPreload {
-		env = append(env,
-			"LD_PRELOAD=libjemalloc.so.2",
-			"MALLOC_CONF=background_thread:true,dirty_decay_ms:500,muzzy_decay_ms:0,narenas:1",
-		)
-	}
-	env = append(env,
-		"OJT_UNIX_SOCKET="+s.ResolvedSocketPath(),
-		"OJT_UNIX_SOCKET_MODE="+s.ResolvedSocketMode(),
-		"OJT_WATCH_STDIN=true",
-		"OJT_IDLE_EXIT_TTL="+s.cfg.IdleTTL.String(),
-		"OJT_DIC_DIR="+s.cfg.DicDir,
-		"OJT_VOICE_DIR="+s.cfg.VoiceDir,
-		"OJT_LRU_VOICES=2",
-		"OJT_LOG_LEVEL="+slogLevelName(s.cfg.LogLevel),
-		"GOMEMLIMIT=16MiB",
-		"GOGC=50",
-	)
-	if len(s.cfg.testEnv) > 0 {
-		env = append(env, s.cfg.testEnv...)
-	}
-	return env
+	return buildBaseWorkerEnv(workerEnvOptions{
+		includeLCAll:   true,
+		skipJemalloc:   s.cfg.skipJemallocPreload,
+		jemallocArenas: 1,
+		goMemLimit:     "16MiB",
+		goGC:           "50",
+		extra: []string{
+			"OJT_UNIX_SOCKET=" + s.ResolvedSocketPath(),
+			"OJT_UNIX_SOCKET_MODE=" + s.ResolvedSocketMode(),
+			"OJT_WATCH_STDIN=true",
+			"OJT_IDLE_EXIT_TTL=" + s.cfg.IdleTTL.String(),
+			"OJT_DIC_DIR=" + s.cfg.DicDir,
+			"OJT_VOICE_DIR=" + s.cfg.VoiceDir,
+			"OJT_LRU_VOICES=2",
+			"OJT_LOG_LEVEL=" + slogLevelName(s.cfg.LogLevel),
+		},
+		testEnv: s.cfg.testEnv,
+	})
 }
 
 func (s *OpenJTalkSupervisor) buildCommand(ctx context.Context, args []string) *exec.Cmd {

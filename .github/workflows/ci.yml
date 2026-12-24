@@ -93,7 +93,11 @@ jobs:
       - if: needs.changes.outputs.backend == 'true'
         run: go vet ./...
       - if: needs.changes.outputs.backend == 'true'
+        run: go vet -tags nochibi ./...
+      - if: needs.changes.outputs.backend == 'true'
         run: go test -count=1 -v ./...
+      - if: needs.changes.outputs.backend == 'true'
+        run: go test -tags nochibi -count=1 -v ./internal/speech ./cmd/voicett
 
   docker-cgo:
     needs: changes
@@ -111,7 +115,9 @@ jobs:
         run: |
           docker buildx build --target builder --load --cache-from type=gha,scope=builder --cache-to type=gha,mode=max,scope=builder -t voicett:builder .
           docker run --rm -e CGO_ENABLED=1 voicett:builder go vet ./...
+          docker run --rm -e CGO_ENABLED=1 voicett:builder go vet -tags nochibi ./...
           docker run --rm -e CGO_ENABLED=1 voicett:builder go test -race -count=1 ./...
+          docker run --rm -e CGO_ENABLED=1 voicett:builder go test -tags nochibi -race -count=1 ./internal/speech ./cmd/voicett
       - name: Build slim runtime image and verify linkage, Open JTalk, Chibi-TTS, and embedded voicevox-go
         if: needs.changes.outputs.backend == 'true'
         run: |

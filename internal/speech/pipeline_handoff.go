@@ -100,28 +100,13 @@ func (p *Pipeline) disconnectAwaitingHandoffAndNotify(guildID snowflake.ID, work
 func (p *Pipeline) DiscardHandoffSession(guildID snowflake.ID) bool {
 	p.mu.Lock()
 	sess, ok := p.sessions[guildID]
-	var becameEmpty bool
-	var seq uint64
-	var cb func(context.Context)
-	var leftCb func(snowflake.ID)
-	if ok {
-		sess.needsRemoteDisconnect = false
-		p.stopSessionLocked(guildID, sess)
-		becameEmpty = !p.shuttingDown && len(p.sessions) == 0
-		seq = p.sessionSeq
-		cb = p.onAllSessionsClosed
-		if !p.shuttingDown {
-			leftCb = p.onSessionLeft
-		}
-	}
-	p.mu.Unlock()
 	if !ok {
+		p.mu.Unlock()
 		return false
 	}
-	p.invokeSessionLeft(guildID, leftCb)
-	if becameEmpty && cb != nil {
-		go p.invokeAllSessionsClosedIfSeq(seq, cb)
-	}
+	d := p.detachSessionLocked(guildID, sess, false, true)
+	p.mu.Unlock()
+	p.finishDetachLocal(d)
 	return true
 }
 
@@ -472,20 +457,10 @@ func (p *Pipeline) ReattachHandoffVoice(ctx context.Context, guildID snowflake.I
 			)
 			p.mu.Lock()
 			cur, exists := p.sessions[guildID]
-			var becameEmpty bool
-			var seq uint64
-			var cb func(context.Context)
-			var leftCb func(snowflake.ID)
+			var detached detachedSession
 			removed := !p.shuttingDown && !p.draining.Load() && exists && cur == sess && cur.awaitingHandoff
 			if removed {
-				cur.needsRemoteDisconnect = false
-				p.stopSessionLocked(guildID, cur)
-				becameEmpty = !p.shuttingDown && len(p.sessions) == 0
-				seq = p.sessionSeq
-				cb = p.onAllSessionsClosed
-				if !p.shuttingDown {
-					leftCb = p.onSessionLeft
-				}
+				detached = p.detachSessionLocked(guildID, cur, false, true)
 			}
 			p.mu.Unlock()
 			if removed && !p.draining.Load() {
@@ -497,10 +472,7 @@ func (p *Pipeline) ReattachHandoffVoice(ctx context.Context, guildID snowflake.I
 			}
 			unlockGuild()
 			if removed {
-				p.invokeSessionLeft(guildID, leftCb)
-				if becameEmpty && cb != nil {
-					go p.invokeAllSessionsClosedIfSeq(seq, cb)
-				}
+				p.finishDetachLocal(detached)
 			}
 			return true, nil
 		}
