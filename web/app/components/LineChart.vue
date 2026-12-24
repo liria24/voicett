@@ -8,6 +8,15 @@ export interface ChartSeries {
     values: number[];
     fill?: boolean;
     dashed?: boolean;
+    yAxis?: "left" | "right";
+    unit?: string;
+}
+
+export interface ChartVerticalMarker {
+    id: string;
+    x: number;
+    label: string;
+    detail?: string;
 }
 
 const props = defineProps<{
@@ -15,12 +24,18 @@ const props = defineProps<{
     labels: string[];
     series: ChartSeries[];
     unit?: string;
+    rightUnit?: string;
+    markers?: ChartVerticalMarker[];
+    markerLegendLabel?: string;
     height?: number;
+    aspectWidth?: number;
     loading?: boolean;
 }>();
 
+const chartWidth = computed(() => props.aspectWidth ?? 640);
 const chartHeight = computed(() => props.height ?? 196);
-const aspectRatio = computed(() => 640 / chartHeight.value);
+const aspectRatio = computed(() => chartWidth.value / chartHeight.value);
+const markerCount = computed(() => props.markers?.length ?? 0);
 
 // Client-only dynamic import keeps @tanstack/charts (~318 KB raw) completely out of the
 // Cloudflare Worker SSR bundle while preserving UChart and zero-CLS skeleton placeholders.
@@ -65,12 +80,30 @@ const AsyncChartCanvas = import.meta.client
                     </svg>
                     <span>{{ s.label }}</span>
                 </span>
+
+                <span
+                    v-if="markerCount > 0"
+                    class="inline-flex items-center gap-1.5 tabular-nums text-neutral-500 dark:text-neutral-400"
+                >
+                    <svg width="10" height="12" viewBox="0 0 10 12" aria-hidden="true">
+                        <line
+                            x1="5"
+                            y1="1"
+                            x2="5"
+                            y2="11"
+                            stroke="var(--chart-deploy)"
+                            stroke-width="1.25"
+                            stroke-dasharray="2.5 2"
+                        />
+                    </svg>
+                    <span>{{ markerLegendLabel ?? "Deploy" }} ({{ markerCount }})</span>
+                </span>
             </div>
         </div>
 
         <div
             v-if="loading && labels.length === 0"
-            :style="{ aspectRatio: `640 / ${chartHeight}` }"
+            :style="{ aspectRatio: `${chartWidth} / ${chartHeight}` }"
             class="flex w-full items-end px-2 pb-4 pt-2"
             aria-hidden="true"
         >
@@ -79,7 +112,7 @@ const AsyncChartCanvas = import.meta.client
 
         <div
             v-else-if="labels.length === 0"
-            :style="{ aspectRatio: `640 / ${chartHeight}` }"
+            :style="{ aspectRatio: `${chartWidth} / ${chartHeight}` }"
             class="flex w-full items-center justify-center"
         >
             <UEmpty
@@ -100,11 +133,13 @@ const AsyncChartCanvas = import.meta.client
                 :labels="labels"
                 :series="series"
                 :unit="unit"
+                :right-unit="rightUnit"
+                :markers="markers"
                 :aspect-ratio="aspectRatio"
             />
             <template #fallback>
                 <div
-                    :style="{ aspectRatio: `640 / ${chartHeight}` }"
+                    :style="{ aspectRatio: `${chartWidth} / ${chartHeight}` }"
                     class="flex w-full items-end px-2 pb-4 pt-2"
                     aria-hidden="true"
                 >

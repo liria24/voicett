@@ -1,4 +1,5 @@
 import { onMounted, ref } from "vue";
+import type { CloudflareCostSnapshot } from "~~/shared/types/cloudflare";
 import type { OverviewEnvelope } from "~~/shared/types/dashboard";
 import type { RailwayCostSnapshot } from "~~/shared/types/railway";
 import type {
@@ -36,6 +37,7 @@ interface AdminClientCacheStore {
     dailyActivity: TimedCacheEntry<AdminDailyActivityResponse> | null;
     railwaySummary: TimedCacheEntry<RailwayCostSnapshot> | null;
     railwayByRange: Partial<Record<"24h" | "7d", TimedCacheEntry<RailwayCostSnapshot>>>;
+    cloudflareByRange: Partial<Record<"24h" | "7d", TimedCacheEntry<CloudflareCostSnapshot>>>;
     feedbackByFilter: Partial<Record<FeedbackFilter, TimedCacheEntry<AdminFeedbackListResponse>>>;
     sourceControlByState: Partial<
         Record<SourceControlThreadState, TimedCacheEntry<SourceControlSnapshot>>
@@ -52,6 +54,7 @@ const store: AdminClientCacheStore = {
     dailyActivity: null,
     railwaySummary: null,
     railwayByRange: {},
+    cloudflareByRange: {},
     feedbackByFilter: {},
     sourceControlByState: {},
     sourceControlPackages: null,
@@ -186,6 +189,26 @@ export const adminClientCache = {
         } else {
             store.railwayByRange = {};
             store.railwaySummary = null;
+        }
+    },
+
+    getCloudflare: (range: "24h" | "7d"): CloudflareCostSnapshot | null =>
+        readTimed(store.cloudflareByRange[range]),
+    isCloudflareFresh: (range: "24h" | "7d", maxAgeMs: number): boolean =>
+        isFresh(store.cloudflareByRange[range], maxAgeMs),
+    setCloudflare(range: "24h" | "7d", value: CloudflareCostSnapshot): void {
+        if (isBrowser()) {
+            store.cloudflareByRange[range] = wrapEntry(value);
+        }
+    },
+    clearCloudflare(range?: "24h" | "7d"): void {
+        if (!isBrowser()) {
+            return;
+        }
+        if (range) {
+            delete store.cloudflareByRange[range];
+        } else {
+            store.cloudflareByRange = {};
         }
     },
 

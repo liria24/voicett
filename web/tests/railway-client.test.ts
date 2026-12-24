@@ -89,6 +89,13 @@ function createRailwayMockFetch(
                                         createdAt: "2026-12-23T01:00:00Z",
                                     },
                                 },
+                                {
+                                    node: {
+                                        id: "dep-0",
+                                        status: "REMOVED",
+                                        createdAt: "2026-12-22T18:00:00Z",
+                                    },
+                                },
                             ],
                         },
                     },
@@ -168,6 +175,8 @@ describe("Railway GraphQL cost client", () => {
         expect(snap1.billing?.observed_hours).toBe(168);
         expect(snap1.volume?.usage_ratio).toBe(0.25);
         expect(snap1.latest_deployment?.status).toBe("SUCCESS");
+        expect(snap1.deployments?.length).toBe(2);
+        expect(snap1.deployments?.[1]?.id).toBe("dep-0");
         expect(snap1.metrics[0]?.points[0]?.ts).toBe(1700000000);
         expect(getRequests()).toBe(3);
         expect(getMetaRequests()).toBe(1);

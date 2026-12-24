@@ -39,6 +39,13 @@ export const feedbackIssues = sqliteTable("feedback_issues", {
     createdAt: integer("created_at").notNull(),
 });
 
+export const sourceControlCache = sqliteTable("source_control_cache", {
+    cacheKey: text("cache_key").primaryKey(),
+    payloadJson: text("payload_json").notNull(),
+    fetchedAt: integer("fetched_at").notNull(),
+    expiresAt: integer("expires_at").notNull(),
+});
+
 export default defineDatabase({
     cloudflare: {
         binding: "DB",
@@ -50,5 +57,6 @@ export default defineDatabase({
         uptimeHourly,
         uptimeMonitorState,
         feedbackIssues,
+        sourceControlCache,
     },
 });

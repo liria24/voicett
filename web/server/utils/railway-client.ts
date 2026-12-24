@@ -71,6 +71,7 @@ interface CachedCoreSnapshot {
     breakdown: RailwayCostBreakdownItem[];
     volume: RailwayVolumeStatus | null;
     latest_deployment: RailwayDeploymentInfo | null;
+    deployments: RailwayDeploymentInfo[];
 }
 
 interface CachedMetricsSnapshot {
@@ -104,7 +105,7 @@ const DEFAULT_EDGE_CACHE_ORIGIN = "https://voicett.liria.me";
 
 function edgeCacheRequest(namespace: string, cacheKey: string, _origin: string): Request {
     return new Request(
-        `${DEFAULT_EDGE_CACHE_ORIGIN}/__internal-cache/railway-v4/${namespace}/${encodeURIComponent(cacheKey)}`,
+        `${DEFAULT_EDGE_CACHE_ORIGIN}/__internal-cache/railway-v5/${namespace}/${encodeURIComponent(cacheKey)}`,
     );
 }
 
@@ -572,24 +573,27 @@ function parseVolumeInstance(raw: unknown): RailwayVolumeStatus | null {
     };
 }
 
-function parseLatestDeployment(raw: unknown): RailwayDeploymentInfo | null {
+function parseDeployments(raw: unknown): RailwayDeploymentInfo[] {
     if (!isRecord(raw) || !Array.isArray(raw.edges) || raw.edges.length === 0) {
-        return null;
+        return [];
     }
-    const first = raw.edges[0];
-    if (!isRecord(first) || !isRecord(first.node)) {
-        return null;
+    const out: RailwayDeploymentInfo[] = [];
+    for (const edge of raw.edges) {
+        if (!isRecord(edge) || !isRecord(edge.node)) {
+            continue;
+        }
+        const node = edge.node;
+        if (typeof node.id !== "string" || typeof node.status !== "string") {
+            continue;
+        }
+        out.push({
+            id: node.id,
+            status: node.status,
+            created_at: typeof node.createdAt === "string" ? node.createdAt : "",
+            region: typeof node.region === "string" ? node.region : undefined,
+        });
     }
-    const node = first.node;
-    if (typeof node.id !== "string" || typeof node.status !== "string") {
-        return null;
-    }
-    return {
-        id: node.id,
-        status: node.status,
-        created_at: typeof node.createdAt === "string" ? node.createdAt : "",
-        region: typeof node.region === "string" ? node.region : undefined,
-    };
+    return out;
 }
 
 const PROJECT_BILLING_META_QUERY = `
@@ -653,7 +657,7 @@ function buildConsolidatedCoreQuery(params: {
 
     if (params.environmentId && params.serviceId) {
         varDecls.push("$environmentId: String!", "$serviceId: String!");
-        fields.push(`  deployments(first: 1, input: { projectId: $projectId, environmentId: $environmentId, serviceId: $serviceId }) {
+        fields.push(`  deployments(first: 20, input: { projectId: $projectId, environmentId: $environmentId, serviceId: $serviceId }) {
     edges {
       node {
         id
@@ -727,6 +731,7 @@ export async function fetchRailwayCostSnapshot(
             metrics: [],
             volume: null,
             latest_deployment: null,
+            deployments: [],
         };
     }
 
@@ -762,6 +767,7 @@ export async function fetchRailwayCostSnapshot(
                 metrics: metricsList,
                 volume: cachedCore.volume,
                 latest_deployment: cachedCore.latest_deployment,
+                deployments: cachedCore.deployments ?? (cachedCore.latest_deployment ? [cachedCore.latest_deployment] : []),
             };
         }
     }
@@ -842,7 +848,8 @@ export async function fetchRailwayCostSnapshot(
             meta,
         });
         const volume = parseVolumeInstance(res?.data?.volumeInstance);
-        const latestDeployment = parseLatestDeployment(res?.data?.deployments);
+        const deployments = parseDeployments(res?.data?.deployments);
+        const latestDeployment = deployments[0] ?? null;
         const coreAvailable = Boolean(
             res?.data?.recentUsage || res?.data?.usage || volume || latestDeployment,
         );
@@ -866,6 +873,7 @@ export async function fetchRailwayCostSnapshot(
             breakdown: parsedCost.breakdown,
             volume,
             latest_deployment: latestDeployment,
+            deployments,
         };
         if (coreAvailable) {
             writeCache(
@@ -961,5 +969,6 @@ export async function fetchRailwayCostSnapshot(
         metrics: metricsSnap.metrics,
         volume: core.volume,
         latest_deployment: core.latest_deployment,
+        deployments: core.deployments,
     };
 }

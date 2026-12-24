@@ -11,32 +11,41 @@ import type {
 } from "../../shared/types/source-control";
 import { sortSecurityAlertsBySeverity } from "../../shared/utils/security-alerts";
 import { type EnvRecord, isRecord } from "./env";
+import { invalidateSwrMemoryCache, readSwrCache, writeSwrCache } from "./source-control-cache";
 import {
-    createSourceControlProvider,
+    getCachedInstallationToken,
     makeRepoRef,
+    type RepoSlug,
     resolveSourceControlConfig,
     SOURCE_CONTROL_USER_AGENT,
+    type SourceControlConfig,
 } from "./source-control-client";
 import type { FetchLike } from "./voicett-client";
 
 export const PACKAGE_AUDIT_CACHE_TTL_MS = 6 * 60 * 60 * 1000; // 6 hours
 export const PACKAGE_AUDIT_DEGRADED_CACHE_TTL_MS = 5 * 60 * 1000; // 5 minutes for partial failures
-export const MAX_REGISTRY_LOOKUPS = 34;
-const MAX_OSV_DETAIL_FETCHES = 8;
+export const PACKAGE_AUDIT_STALE_GRACE_MS = 48 * 60 * 60 * 1000; // 48 hours SWR grace
+export const MAX_REGISTRY_LOOKUPS = 160;
+const MAX_OSV_DETAIL_FETCHES = 10;
 const OSV_DETAIL_CACHE_TTL_MS = 24 * 60 * 60 * 1000; // 24 hours
-const REGISTRY_CONCURRENCY = 10;
-const REGISTRY_TIMEOUT_MS = 4_000;
+const REGISTRY_ITEM_CACHE_TTL_MS = 6 * 60 * 60 * 1000; // 6 hours per-package cache
+const REGISTRY_CONCURRENCY = 12;
+const REGISTRY_TIMEOUT_MS = 4_500;
 const OSV_TIMEOUT_MS = 6_000;
+const GITHUB_MANIFEST_TIMEOUT_MS = 10_000;
 const DEFAULT_EDGE_CACHE_ORIGIN = "https://voicett.liria.me";
 const MAX_OSV_DETAIL_CACHE_ENTRIES = 128;
+const MAX_REGISTRY_MEMORY_ENTRIES = 512;
 
 const MANIFEST_SPECS = [
-    { path: "go.mod", kind: "gomod" },
-    { path: "package.json", kind: "packagejson" },
-    { path: "web/package.json", kind: "packagejson" },
+    { path: "go.mod", alias: "goMod", kind: "gomod" },
+    { path: "package.json", alias: "rootPkg", kind: "packagejson" },
+    { path: "web/package.json", alias: "webPkg", kind: "packagejson" },
+    { path: "Cargo.toml", alias: "cargoToml", kind: "cargotoml" },
 ] as const;
 
 export interface ParsedManifestDependency {
+    repo: string;
     manifest: string;
     ecosystem: PackageEcosystem;
     name: string;
@@ -57,8 +66,13 @@ interface MemoryCacheEntry<T> {
     expiresAt: number;
 }
 
-const packageAuditMemoryCache = new Map<string, MemoryCacheEntry<SourceControlPackagesSnapshot>>();
+interface RegistryLookupResult {
+    latestVersion: string | null;
+    error?: string;
+}
+
 const osvDetailMemoryCache = new Map<string, MemoryCacheEntry<Record<string, unknown>>>();
+const registryItemMemoryCache = new Map<string, MemoryCacheEntry<RegistryLookupResult>>();
 
 interface WorkerCacheStorage {
     default?: Cache;
@@ -74,39 +88,19 @@ function getEdgeCache(): Cache | null {
 
 function edgeCacheRequest(namespace: string, cacheKey: string): Request {
     return new Request(
-        `${DEFAULT_EDGE_CACHE_ORIGIN}/__internal-cache/source-control-v2/${namespace}/${encodeURIComponent(cacheKey)}`,
+        `${DEFAULT_EDGE_CACHE_ORIGIN}/__internal-cache/source-control-v3/${namespace}/${encodeURIComponent(cacheKey)}`,
     );
 }
 
-async function readPackageCache(
-    cacheKey: string,
-    edgeCache: Cache | null,
-    nowMs: number,
-): Promise<SourceControlPackagesSnapshot | null> {
-    const hit = packageAuditMemoryCache.get(cacheKey);
-    if (hit && hit.expiresAt > nowMs) {
-        return hit.value;
+function scheduleWork(
+    work: Promise<unknown>,
+    waitUntilFn?: (promise: Promise<unknown>) => void,
+): void {
+    if (waitUntilFn) {
+        waitUntilFn(work);
+    } else {
+        void work;
     }
-    if (edgeCache) {
-        try {
-            const cachedRes = await edgeCache.match(edgeCacheRequest("packages", cacheKey));
-            if (cachedRes) {
-                const parsed = (await cachedRes.json()) as SourceControlPackagesSnapshot;
-                const ttlMs = isDegradedPackageSnapshot(parsed)
-                    ? PACKAGE_AUDIT_DEGRADED_CACHE_TTL_MS
-                    : PACKAGE_AUDIT_CACHE_TTL_MS;
-                const parsedTs = Date.parse(parsed.fetched_at);
-                const expiresAt = Number.isFinite(parsedTs) ? parsedTs + ttlMs : nowMs + ttlMs;
-                if (expiresAt > nowMs) {
-                    packageAuditMemoryCache.set(cacheKey, { value: parsed, expiresAt });
-                    return parsed;
-                }
-            }
-        } catch {
-            // Fall through to live audit on edge cache errors.
-        }
-    }
-    return null;
 }
 
 function isDegradedPackageSnapshot(snapshot: SourceControlPackagesSnapshot): boolean {
@@ -122,40 +116,7 @@ function isDegradedPackageSnapshot(snapshot: SourceControlPackagesSnapshot): boo
             lookupErrors++;
         }
     }
-    return lookupErrors / snapshot.dependencies.length > 0.2;
-}
-
-function writePackageCache(
-    cacheKey: string,
-    edgeCache: Cache | null,
-    value: SourceControlPackagesSnapshot,
-    nowMs: number,
-    waitUntilFn?: (promise: Promise<unknown>) => void,
-): void {
-    const ttlMs = isDegradedPackageSnapshot(value)
-        ? PACKAGE_AUDIT_DEGRADED_CACHE_TTL_MS
-        : PACKAGE_AUDIT_CACHE_TTL_MS;
-    const expiresAt = nowMs + ttlMs;
-    packageAuditMemoryCache.set(cacheKey, { value, expiresAt });
-    if (edgeCache) {
-        const maxAgeSeconds = Math.max(1, Math.floor(ttlMs / 1000));
-        const putWork = edgeCache
-            .put(
-                edgeCacheRequest("packages", cacheKey),
-                new Response(JSON.stringify(value), {
-                    headers: {
-                        "Content-Type": "application/json",
-                        "Cache-Control": `public, max-age=${maxAgeSeconds}`,
-                    },
-                }),
-            )
-            .catch(() => undefined);
-        if (waitUntilFn) {
-            waitUntilFn(putWork);
-        } else {
-            void putWork;
-        }
-    }
+    return lookupErrors / snapshot.dependencies.length > 0.25;
 }
 
 async function readOsvDetailCache(
@@ -205,32 +166,119 @@ function writeOsvDetailCache(
     }
     if (edgeCache) {
         const maxAgeSeconds = Math.floor(OSV_DETAIL_CACHE_TTL_MS / 1000);
-        const putWork = edgeCache
-            .put(
-                edgeCacheRequest("osv-vuln", vulnId),
-                new Response(JSON.stringify(value), {
-                    headers: {
-                        "Content-Type": "application/json",
-                        "Cache-Control": `public, max-age=${maxAgeSeconds}`,
-                    },
-                }),
-            )
-            .catch(() => undefined);
-        if (waitUntilFn) {
-            waitUntilFn(putWork);
-        } else {
-            void putWork;
+        scheduleWork(
+            edgeCache
+                .put(
+                    edgeCacheRequest("osv-vuln", vulnId),
+                    new Response(JSON.stringify(value), {
+                        headers: {
+                            "Content-Type": "application/json",
+                            "Cache-Control": `public, max-age=${maxAgeSeconds}`,
+                        },
+                    }),
+                )
+                .catch(() => undefined),
+            waitUntilFn,
+        );
+    }
+}
+
+async function readRegistryItemCache(
+    key: string,
+    edgeCache: Cache | null,
+    nowMs: number,
+): Promise<RegistryLookupResult | null> {
+    const mem = registryItemMemoryCache.get(key);
+    if (mem && mem.expiresAt > nowMs) {
+        return mem.value;
+    }
+    if (edgeCache) {
+        try {
+            const res = await edgeCache.match(edgeCacheRequest("registry-latest", key));
+            if (res) {
+                const raw: unknown = await res.json();
+                if (isRecord(raw) && (typeof raw.latestVersion === "string" || raw.latestVersion === null)) {
+                    const value: RegistryLookupResult = {
+                        latestVersion: raw.latestVersion,
+                        error: typeof raw.error === "string" ? raw.error : undefined,
+                    };
+                    registryItemMemoryCache.set(key, {
+                        value,
+                        expiresAt: nowMs + REGISTRY_ITEM_CACHE_TTL_MS,
+                    });
+                    return value;
+                }
+            }
+        } catch {
+            // Fall through to live lookup.
         }
+    }
+    return null;
+}
+
+function writeRegistryItemCache(
+    key: string,
+    edgeCache: Cache | null,
+    value: RegistryLookupResult,
+    nowMs: number,
+    waitUntilFn?: (promise: Promise<unknown>) => void,
+): void {
+    if (!value.latestVersion) {
+        return;
+    }
+    registryItemMemoryCache.delete(key);
+    registryItemMemoryCache.set(key, { value, expiresAt: nowMs + REGISTRY_ITEM_CACHE_TTL_MS });
+    while (registryItemMemoryCache.size > MAX_REGISTRY_MEMORY_ENTRIES) {
+        const oldest = registryItemMemoryCache.keys().next().value;
+        if (oldest === undefined) {
+            break;
+        }
+        registryItemMemoryCache.delete(oldest);
+    }
+    if (edgeCache) {
+        const maxAgeSeconds = Math.floor(REGISTRY_ITEM_CACHE_TTL_MS / 1000);
+        scheduleWork(
+            edgeCache
+                .put(
+                    edgeCacheRequest("registry-latest", key),
+                    new Response(JSON.stringify(value), {
+                        headers: {
+                            "Content-Type": "application/json",
+                            "Cache-Control": `public, max-age=${maxAgeSeconds}`,
+                        },
+                    }),
+                )
+                .catch(() => undefined),
+            waitUntilFn,
+        );
     }
 }
 
 export function resetPackageAuditCacheForTest(): void {
-    packageAuditMemoryCache.clear();
     osvDetailMemoryCache.clear();
+    registryItemMemoryCache.clear();
+    invalidateSwrMemoryCache("packages:");
 }
 
 export function escapeGoModulePath(modulePath: string): string {
     return modulePath.replace(/[A-Z]/g, (ch) => `!${ch.toLowerCase()}`);
+}
+
+/**
+ * Computes the crates.io sparse index path per Cargo RFC 2789.
+ */
+export function cratesIndexPath(crateName: string): string {
+    const lower = crateName.trim().toLowerCase();
+    if (lower.length === 1) {
+        return `1/${lower}`;
+    }
+    if (lower.length === 2) {
+        return `2/${lower}`;
+    }
+    if (lower.length === 3) {
+        return `3/${lower.charAt(0)}/${lower}`;
+    }
+    return `${lower.slice(0, 2)}/${lower.slice(2, 4)}/${lower}`;
 }
 
 export function parseSemver(raw: string | null | undefined): ParsedSemver | null {
@@ -325,6 +373,26 @@ export function extractConcreteNpmVersion(spec: string): string | null {
     return parseSemver(stripped) ? stripped.replace(/^v/i, "") : null;
 }
 
+/**
+ * Extracts a concrete semver string from a Cargo version requirement such as
+ * `"1.0.99"`, `"=0.0.16"`, `"^0.13.1"`, `"3.0.0-beta.2"`, or `"1.40"` (-> `"1.40.0"`).
+ */
+export function extractConcreteCargoVersion(spec: string): string | null {
+    const trimmed = spec.trim();
+    if (!trimmed || trimmed === "*" || trimmed.includes(",")) {
+        return null;
+    }
+    const stripped = trimmed.replace(/^(?:\^|~|>=|<=|>|<|=)\s*/, "");
+    if (parseSemver(stripped)) {
+        return stripped.replace(/^v/i, "");
+    }
+    const twoPart = /^(\d+)\.(\d+)$/.exec(stripped);
+    if (twoPart) {
+        return `${twoPart[1]}.${twoPart[2]}.0`;
+    }
+    return null;
+}
+
 export function classifyPackageUpdate(
     currentSpec: string,
     currentVersion: string | null,
@@ -337,8 +405,8 @@ export function classifyPackageUpdate(
 
     const current = parseSemver(currentVersion);
     if (!current) {
-        // Support major-only npm specs such as "^4" cleanly without flagging false updates.
-        const majorOnlyMatch = /^(?:\^|~)?(\d+)$/.exec(currentSpec.trim());
+        // Support major-only specs such as "^4" or "1" cleanly without flagging false updates.
+        const majorOnlyMatch = /^(?:\^|~|=)?(\d+)$/.exec(currentSpec.trim());
         if (majorOnlyMatch) {
             const pinnedMajor = Number.parseInt(majorOnlyMatch[1]!, 10);
             if (latest.major > pinnedMajor) {
@@ -367,7 +435,7 @@ export function classifyPackageUpdate(
     return "patch";
 }
 
-export function parseGoMod(content: string): ParsedManifestDependency[] {
+export function parseGoMod(content: string, repo = ""): ParsedManifestDependency[] {
     const out: ParsedManifestDependency[] = [];
     const lines = content.split(/\r?\n/);
     let inRequireBlock = false;
@@ -382,7 +450,7 @@ export function parseGoMod(content: string): ParsedManifestDependency[] {
                 inRequireBlock = false;
                 continue;
             }
-            const parsed = parseGoRequireEntry(trimmed);
+            const parsed = parseGoRequireEntry(trimmed, repo);
             if (parsed) {
                 out.push(parsed);
             }
@@ -394,7 +462,7 @@ export function parseGoMod(content: string): ParsedManifestDependency[] {
         }
         if (trimmed.startsWith("require ")) {
             const rest = trimmed.slice("require ".length).trim();
-            const parsed = parseGoRequireEntry(rest);
+            const parsed = parseGoRequireEntry(rest, repo);
             if (parsed) {
                 out.push(parsed);
             }
@@ -404,7 +472,7 @@ export function parseGoMod(content: string): ParsedManifestDependency[] {
     return out;
 }
 
-function parseGoRequireEntry(line: string): ParsedManifestDependency | null {
+function parseGoRequireEntry(line: string, repo: string): ParsedManifestDependency | null {
     const commentIdx = line.indexOf("//");
     const comment = commentIdx >= 0 ? line.slice(commentIdx + 2) : "";
     const codePart = (commentIdx >= 0 ? line.slice(0, commentIdx) : line).trim();
@@ -419,6 +487,7 @@ function parseGoRequireEntry(line: string): ParsedManifestDependency | null {
     }
     const isIndirect = /\bindirect\b/i.test(comment);
     return {
+        repo,
         manifest: "go.mod",
         ecosystem: "go",
         name,
@@ -431,6 +500,7 @@ function parseGoRequireEntry(line: string): ParsedManifestDependency | null {
 export function parsePackageJson(
     content: string,
     manifestPath: string,
+    repo = "",
 ): ParsedManifestDependency[] {
     let parsed: unknown;
     try {
@@ -458,6 +528,7 @@ export function parsePackageJson(
                 continue;
             }
             out.push({
+                repo,
                 manifest: manifestPath,
                 ecosystem: "npm",
                 name,
@@ -471,11 +542,303 @@ export function parsePackageJson(
     return out;
 }
 
+function stripTomlComment(line: string): string {
+    let inDouble = false;
+    let inSingle = false;
+    let escaped = false;
+    for (let i = 0; i < line.length; i++) {
+        const ch = line.charAt(i);
+        if (escaped) {
+            escaped = false;
+            continue;
+        }
+        if (inDouble) {
+            if (ch === "\\") {
+                escaped = true;
+            } else if (ch === '"') {
+                inDouble = false;
+            }
+            continue;
+        }
+        if (inSingle) {
+            if (ch === "'") {
+                inSingle = false;
+            }
+            continue;
+        }
+        if (ch === '"') {
+            inDouble = true;
+        } else if (ch === "'") {
+            inSingle = true;
+        } else if (ch === "#") {
+            return line.slice(0, i);
+        }
+    }
+    return line;
+}
+
+function extractInlineTomlStringField(body: string, field: string): string | null {
+    const pattern = new RegExp(`\\b${field}\\s*=\\s*(?:"([^"]+)"|'([^']+)')`);
+    const match = pattern.exec(body);
+    return match ? (match[1] ?? match[2] ?? null) : null;
+}
+
+/**
+ * Parses Cargo.toml `[dependencies]`, `[dev-dependencies]`, `[build-dependencies]`,
+ * `[workspace.dependencies]`, target-scoped dependency tables, and sub-table entries
+ * (such as `[workspace.dependencies.foo]`). Handles `package = "..."` crate renames and
+ * skips local `path` / `git` dependencies without a crates.io version.
+ */
+export function parseCargoToml(
+    content: string,
+    manifestPath = "Cargo.toml",
+    repo = "",
+): ParsedManifestDependency[] {
+    const out: ParsedManifestDependency[] = [];
+    const lines = content.split(/\r?\n/);
+
+    type TableMode =
+        | { kind: "none" }
+        | { kind: "deps"; section: "direct" | "dev" }
+        | {
+              kind: "subdep";
+              section: "direct" | "dev";
+              keyName: string;
+              packageName?: string;
+              version?: string;
+              isLocalOrGit: boolean;
+          };
+
+    let mode: TableMode = { kind: "none" };
+
+    const flushSubdep = (): void => {
+        if (mode.kind !== "subdep") {
+            return;
+        }
+        if (mode.version && !mode.isLocalOrGit) {
+            const crateName = mode.packageName ?? mode.keyName;
+            out.push({
+                repo,
+                manifest: manifestPath,
+                ecosystem: "cargo",
+                name: crateName,
+                section: mode.section,
+                currentSpec: mode.version,
+                currentVersion: extractConcreteCargoVersion(mode.version),
+            });
+        }
+    };
+
+    const classifyHeader = (header: string): TableMode => {
+        const cleaned = header.trim();
+        if (
+            cleaned === "dependencies" ||
+            cleaned === "workspace.dependencies" ||
+            cleaned === "build-dependencies" ||
+            cleaned.endsWith(".dependencies") ||
+            cleaned.endsWith(".build-dependencies")
+        ) {
+            return { kind: "deps", section: "direct" };
+        }
+        if (cleaned === "dev-dependencies" || cleaned.endsWith(".dev-dependencies")) {
+            return { kind: "deps", section: "dev" };
+        }
+        const subMatch =
+            /^(?:workspace\.)?(dependencies|dev-dependencies|build-dependencies)\.([A-Za-z0-9_-]+)$/.exec(
+                cleaned,
+            );
+        if (subMatch) {
+            const sec = subMatch[1] === "dev-dependencies" ? "dev" : "direct";
+            return {
+                kind: "subdep",
+                section: sec,
+                keyName: subMatch[2]!,
+                isLocalOrGit: false,
+            };
+        }
+        return { kind: "none" };
+    };
+
+    let pendingLine = "";
+    const logicalLines: string[] = [];
+    for (const raw of lines) {
+        const stripped = stripTomlComment(raw).trim();
+        if (!stripped) {
+            continue;
+        }
+        if (pendingLine) {
+            pendingLine += ` ${stripped}`;
+            const opens = (pendingLine.match(/\{/g) ?? []).length;
+            const closes = (pendingLine.match(/\}/g) ?? []).length;
+            if (closes >= opens) {
+                logicalLines.push(pendingLine);
+                pendingLine = "";
+            }
+            continue;
+        }
+        if (stripped.includes("{") && !stripped.includes("}")) {
+            pendingLine = stripped;
+            continue;
+        }
+        logicalLines.push(stripped);
+    }
+    if (pendingLine) {
+        logicalLines.push(pendingLine);
+    }
+
+    for (const line of logicalLines) {
+        if (line.startsWith("[[")) {
+            flushSubdep();
+            mode = { kind: "none" };
+            continue;
+        }
+        if (line.startsWith("[") && line.endsWith("]")) {
+            flushSubdep();
+            mode = classifyHeader(line.slice(1, -1));
+            continue;
+        }
+
+        const eqIdx = line.indexOf("=");
+        if (eqIdx <= 0) {
+            continue;
+        }
+        const key = line.slice(0, eqIdx).trim().replace(/^["']|["']$/g, "");
+        const value = line.slice(eqIdx + 1).trim();
+
+        if (mode.kind === "subdep") {
+            if (key === "version") {
+                const m = /^["']([^"']+)["']$/.exec(value);
+                if (m?.[1]) {
+                    mode.version = m[1];
+                }
+            } else if (key === "package") {
+                const m = /^["']([^"']+)["']$/.exec(value);
+                if (m?.[1]) {
+                    mode.packageName = m[1];
+                }
+            } else if (key === "git" || key === "path") {
+                mode.isLocalOrGit = true;
+            }
+            continue;
+        }
+
+        if (mode.kind !== "deps") {
+            continue;
+        }
+
+        const stringMatch = /^["']([^"']+)["']$/.exec(value);
+        if (stringMatch?.[1]) {
+            const spec = stringMatch[1];
+            out.push({
+                repo,
+                manifest: manifestPath,
+                ecosystem: "cargo",
+                name: key,
+                section: mode.section,
+                currentSpec: spec,
+                currentVersion: extractConcreteCargoVersion(spec),
+            });
+            continue;
+        }
+
+        if (value.startsWith("{") && value.endsWith("}")) {
+            const inner = value.slice(1, -1);
+            const version = extractInlineTomlStringField(inner, "version");
+            const hasGitOrPath = /\b(?:git|path)\s*=/.test(inner);
+            if (!version || hasGitOrPath) {
+                continue;
+            }
+            const renamed = extractInlineTomlStringField(inner, "package");
+            out.push({
+                repo,
+                manifest: manifestPath,
+                ecosystem: "cargo",
+                name: renamed ?? key,
+                section: mode.section,
+                currentSpec: version,
+                currentVersion: extractConcreteCargoVersion(version),
+            });
+        }
+    }
+
+    flushSubdep();
+    return out;
+}
+
+/**
+ * Parses NDJSON content returned by `https://index.crates.io/...` and selects the
+ * highest non-yanked stable semver (falling back to highest non-yanked prerelease).
+ */
+export function parseCratesIndexLatest(ndjson: string): string | null {
+    let bestStable: { raw: string; parsed: ParsedSemver } | null = null;
+    let bestPre: { raw: string; parsed: ParsedSemver } | null = null;
+
+    for (const rawLine of ndjson.split(/\r?\n/)) {
+        const trimmed = rawLine.trim();
+        if (!trimmed) {
+            continue;
+        }
+        let entry: unknown;
+        try {
+            entry = JSON.parse(trimmed);
+        } catch {
+            continue;
+        }
+        if (!isRecord(entry) || entry.yanked === true || typeof entry.vers !== "string") {
+            continue;
+        }
+        const parsed = parseSemver(entry.vers);
+        if (!parsed) {
+            continue;
+        }
+        if (parsed.prerelease === null) {
+            if (!bestStable || compareSemver(parsed, bestStable.parsed) > 0) {
+                bestStable = { raw: entry.vers, parsed };
+            }
+        } else if (!bestPre || compareSemver(parsed, bestPre.parsed) > 0) {
+            bestPre = { raw: entry.vers, parsed };
+        }
+    }
+
+    return bestStable?.raw ?? bestPre?.raw ?? null;
+}
+
 function registryPageUrl(ecosystem: PackageEcosystem, name: string): string {
     if (ecosystem === "go") {
         return `https://pkg.go.dev/${name}`;
     }
+    if (ecosystem === "cargo") {
+        return `https://crates.io/crates/${encodeURIComponent(name)}`;
+    }
     return `https://www.npmjs.com/package/${name}`;
+}
+
+async function fetchTextWithTimeout(
+    url: string,
+    init: RequestInit,
+    timeoutMs: number,
+    fetchImpl: FetchLike,
+): Promise<{ ok: boolean; status: number; text: string }> {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), timeoutMs);
+    try {
+        const headers = new Headers(init.headers);
+        if (!headers.has("user-agent")) {
+            headers.set("user-agent", SOURCE_CONTROL_USER_AGENT);
+        }
+        const res = await fetchImpl(url, {
+            ...init,
+            headers,
+            signal: controller.signal,
+        });
+        if (!res.ok) {
+            return { ok: false, status: res.status, text: "" };
+        }
+        const text = await res.text();
+        return { ok: true, status: res.status, text };
+    } finally {
+        clearTimeout(timer);
+    }
 }
 
 async function fetchJsonWithTimeout(
@@ -507,12 +870,27 @@ async function fetchJsonWithTimeout(
 }
 
 async function lookupLatestVersion(
-    dep: ParsedManifestDependency,
+    ecosystem: PackageEcosystem,
+    name: string,
     fetchImpl: FetchLike,
-): Promise<{ latestVersion: string | null; error?: string }> {
+    options?: {
+        edgeCache?: Cache | null;
+        nowMs?: number;
+        waitUntil?: (promise: Promise<unknown>) => void;
+    },
+): Promise<RegistryLookupResult> {
+    const nowMs = options?.nowMs ?? Date.now();
+    const edgeCache = options?.edgeCache ?? null;
+    const itemKey = `${ecosystem}:${name}`;
+    const cached = await readRegistryItemCache(itemKey, edgeCache, nowMs);
+    if (cached) {
+        return cached;
+    }
+
+    let result: RegistryLookupResult;
     try {
-        if (dep.ecosystem === "go") {
-            const escaped = escapeGoModulePath(dep.name);
+        if (ecosystem === "go") {
+            const escaped = escapeGoModulePath(name);
             const url = `https://proxy.golang.org/${escaped}/@latest`;
             const res = await fetchJsonWithTimeout(
                 url,
@@ -521,32 +899,55 @@ async function lookupLatestVersion(
                 fetchImpl,
             );
             if (!res.ok || !isRecord(res.data) || typeof res.data.Version !== "string") {
-                return { latestVersion: null, error: `HTTP ${res.status}` };
+                result = { latestVersion: null, error: `HTTP ${res.status}` };
+            } else {
+                result = { latestVersion: res.data.Version };
             }
-            return { latestVersion: res.data.Version };
+        } else if (ecosystem === "cargo") {
+            const url = `https://index.crates.io/${cratesIndexPath(name)}`;
+            const res = await fetchTextWithTimeout(
+                url,
+                { method: "GET", headers: { Accept: "text/plain" } },
+                REGISTRY_TIMEOUT_MS,
+                fetchImpl,
+            );
+            if (!res.ok) {
+                result = { latestVersion: null, error: `HTTP ${res.status}` };
+            } else {
+                const latest = parseCratesIndexLatest(res.text);
+                result = latest
+                    ? { latestVersion: latest }
+                    : { latestVersion: null, error: "no release found" };
+            }
+        } else {
+            const encoded = name
+                .split("/")
+                .map((segment) => encodeURIComponent(segment))
+                .join("/");
+            const url = `https://registry.npmjs.org/${encoded}/latest`;
+            const res = await fetchJsonWithTimeout(
+                url,
+                { method: "GET", headers: { Accept: "application/json" } },
+                REGISTRY_TIMEOUT_MS,
+                fetchImpl,
+            );
+            if (!res.ok || !isRecord(res.data) || typeof res.data.version !== "string") {
+                result = { latestVersion: null, error: `HTTP ${res.status}` };
+            } else {
+                result = { latestVersion: res.data.version };
+            }
         }
-
-        const encoded = dep.name
-            .split("/")
-            .map((segment) => encodeURIComponent(segment))
-            .join("/");
-        const url = `https://registry.npmjs.org/${encoded}/latest`;
-        const res = await fetchJsonWithTimeout(
-            url,
-            { method: "GET", headers: { Accept: "application/json" } },
-            REGISTRY_TIMEOUT_MS,
-            fetchImpl,
-        );
-        if (!res.ok || !isRecord(res.data) || typeof res.data.version !== "string") {
-            return { latestVersion: null, error: `HTTP ${res.status}` };
-        }
-        return { latestVersion: res.data.version };
     } catch (err) {
-        return {
+        result = {
             latestVersion: null,
             error: err instanceof Error ? err.message : "lookup failed",
         };
     }
+
+    if (result.latestVersion) {
+        writeRegistryItemCache(itemKey, edgeCache, result, nowMs, options?.waitUntil);
+    }
+    return result;
 }
 
 async function runWithConcurrency<T, R>(
@@ -638,6 +1039,16 @@ function extractOsvFixedVersion(
     return undefined;
 }
 
+function mapOsvEcosystem(ecosystem: PackageEcosystem): "Go" | "npm" | "crates.io" {
+    if (ecosystem === "go") {
+        return "Go";
+    }
+    if (ecosystem === "cargo") {
+        return "crates.io";
+    }
+    return "npm";
+}
+
 export async function queryOsvVulnerabilities(
     deps: readonly ParsedManifestDependency[],
     fetchImpl: FetchLike,
@@ -647,34 +1058,39 @@ export async function queryOsvVulnerabilities(
         waitUntil?: (promise: Promise<unknown>) => void;
     },
 ): Promise<{ alerts: SourceControlSecurityAlert[]; status: SecurityScannerStatus }> {
-    // Deduplicate (ecosystem, name, version) before sending batch query.
+    // Deduplicate (ecosystem, name, version) for the OSV batch query while retaining all owning repos.
     const uniqueTargets: Array<{
-        ecosystem: "Go" | "npm";
+        ecosystem: "Go" | "npm" | "crates.io";
         name: string;
         version: string;
-        dep: ParsedManifestDependency;
+        deps: ParsedManifestDependency[];
     }> = [];
-    const seen = new Set<string>();
+    const byKey = new Map<string, (typeof uniqueTargets)[number]>();
 
     for (const dep of deps) {
         if (!dep.currentVersion) {
             continue;
         }
-        const eco = dep.ecosystem === "go" ? "Go" : "npm";
+        const eco = mapOsvEcosystem(dep.ecosystem);
         // OSV expects Go versions without leading "v".
         const osvVersion =
             dep.ecosystem === "go" ? dep.currentVersion.replace(/^v/i, "") : dep.currentVersion;
         const key = `${eco}:${dep.name}:${osvVersion}`;
-        if (seen.has(key)) {
+        const existing = byKey.get(key);
+        if (existing) {
+            if (!existing.deps.some((d) => d.repo === dep.repo)) {
+                existing.deps.push(dep);
+            }
             continue;
         }
-        seen.add(key);
-        uniqueTargets.push({
+        const entry = {
             ecosystem: eco,
             name: dep.name,
             version: osvVersion,
-            dep,
-        });
+            deps: [dep],
+        };
+        byKey.set(key, entry);
+        uniqueTargets.push(entry);
     }
 
     if (uniqueTargets.length === 0) {
@@ -731,12 +1147,12 @@ export async function queryOsvVulnerabilities(
         };
     }
 
-    const matchesByVulnId = new Map<
+    const matchesByRepoVuln = new Map<
         string,
         {
             id: string;
             modified?: string;
-            target: (typeof uniqueTargets)[number];
+            dep: ParsedManifestDependency;
         }
     >();
 
@@ -750,18 +1166,20 @@ export async function queryOsvVulnerabilities(
             if (!isRecord(v) || typeof v.id !== "string") {
                 continue;
             }
-            const dedupKey = `${v.id}:${target.name}`;
-            if (!matchesByVulnId.has(dedupKey)) {
-                matchesByVulnId.set(dedupKey, {
-                    id: v.id,
-                    modified: typeof v.modified === "string" ? v.modified : undefined,
-                    target,
-                });
+            for (const dep of target.deps) {
+                const dedupKey = `${dep.repo}|${v.id}:${dep.name}`;
+                if (!matchesByRepoVuln.has(dedupKey)) {
+                    matchesByRepoVuln.set(dedupKey, {
+                        id: v.id,
+                        modified: typeof v.modified === "string" ? v.modified : undefined,
+                        dep,
+                    });
+                }
             }
         }
     }
 
-    if (matchesByVulnId.size === 0) {
+    if (matchesByRepoVuln.size === 0) {
         return {
             alerts: [],
             status: { source: "osv", status: "ok", count: 0 },
@@ -769,7 +1187,7 @@ export async function queryOsvVulnerabilities(
     }
 
     const uniqueVulnIds = Array.from(
-        new Set(Array.from(matchesByVulnId.values()).map((entry) => entry.id)),
+        new Set(Array.from(matchesByRepoVuln.values()).map((entry) => entry.id)),
     ).slice(0, MAX_OSV_DETAIL_FETCHES);
 
     const detailMap = new Map<string, Record<string, unknown>>();
@@ -798,7 +1216,7 @@ export async function queryOsvVulnerabilities(
     });
 
     const alerts: SourceControlSecurityAlert[] = [];
-    for (const match of matchesByVulnId.values()) {
+    for (const match of matchesByRepoVuln.values()) {
         const detail = detailMap.get(match.id);
         const advisoryIds = new Set<string>([match.id.toUpperCase()]);
         if (detail && Array.isArray(detail.aliases)) {
@@ -811,25 +1229,28 @@ export async function queryOsvVulnerabilities(
         const summary =
             detail && typeof detail.summary === "string" && detail.summary.trim().length > 0
                 ? detail.summary.trim()
-                : `${match.id} in ${match.target.name}`;
+                : `${match.id} in ${match.dep.name}`;
         const severity = detail ? mapOsvSeverity(detail) : "medium";
         const fixedVersion = detail
-            ? extractOsvFixedVersion(detail, match.target.name)
+            ? extractOsvFixedVersion(detail, match.dep.name)
             : undefined;
         const published =
             detail && typeof detail.published === "string" ? detail.published : match.modified;
 
         alerts.push({
-            id: `osv:${match.id}:${match.target.name}`,
+            repo: match.dep.repo || undefined,
+            id: match.dep.repo
+                ? `${match.dep.repo}:osv:${match.id}:${match.dep.name}`
+                : `osv:${match.id}:${match.dep.name}`,
             advisory_ids: Array.from(advisoryIds),
             source: "osv",
             kind: "dependency",
             severity,
             state: "open",
             title: summary,
-            package_name: match.target.name,
-            ecosystem: match.target.dep.ecosystem,
-            installed_version: match.target.dep.currentVersion ?? undefined,
+            package_name: match.dep.name,
+            ecosystem: match.dep.ecosystem,
+            installed_version: match.dep.currentVersion ?? undefined,
             fixed_version: fixedVersion,
             url: `https://osv.dev/vulnerability/${encodeURIComponent(match.id)}`,
             created_at: published,
@@ -899,6 +1320,166 @@ const UPDATE_KIND_SORT_ORDER: Record<PackageUpdateKind, number> = {
     unknown: 5,
 };
 
+function escapeGraphqlString(value: string): string {
+    return value.replace(/\\/g, "\\\\").replace(/"/g, '\\"');
+}
+
+async function fetchRepoManifestsViaGraphQL(
+    config: SourceControlConfig,
+    nowMs: number,
+    fetchImpl: FetchLike,
+    waitUntil?: (promise: Promise<unknown>) => void,
+): Promise<{
+    manifestsRead: string[];
+    parsed: ParsedManifestDependency[];
+    errors: string[];
+}> {
+    const manifestsRead: string[] = [];
+    const parsed: ParsedManifestDependency[] = [];
+    const errors: string[] = [];
+
+    const reposByOwner = new Map<string, RepoSlug[]>();
+    for (const repo of config.repos) {
+        const key = repo.owner.toLowerCase();
+        const list = reposByOwner.get(key) ?? [];
+        list.push(repo);
+        reposByOwner.set(key, list);
+    }
+
+    await Promise.all(
+        Array.from(reposByOwner.values()).map(async (ownerRepos) => {
+            const firstRepo = ownerRepos[0]!;
+            let token: string;
+            try {
+                token = await getCachedInstallationToken(config, {
+                    fetchImpl,
+                    waitUntil,
+                    nowMs,
+                    repo: firstRepo,
+                });
+            } catch (err) {
+                errors.push(
+                    `${firstRepo.owner}: ${err instanceof Error ? err.message : "auth failed"}`,
+                );
+                return;
+            }
+
+            const repoBlocks = ownerRepos
+                .map((repo, idx) => {
+                    const objFields = MANIFEST_SPECS.map(
+                        (spec) =>
+                            `    ${spec.alias}: object(expression: "HEAD:${spec.path}") { ... on Blob { text } }`,
+                    ).join("\n");
+                    return `  r${idx}: repository(owner: "${escapeGraphqlString(repo.owner)}", name: "${escapeGraphqlString(repo.name)}") {\n${objFields}\n  }`;
+                })
+                .join("\n");
+
+            const query = `query PackageManifestsBatch {\n${repoBlocks}\n}`;
+            const res = await fetchJsonWithTimeout(
+                "https://api.github.com/graphql",
+                {
+                    method: "POST",
+                    headers: {
+                        Accept: "application/vnd.github+json",
+                        Authorization: `Bearer ${token}`,
+                        "Content-Type": "application/json",
+                    },
+                    body: JSON.stringify({ query }),
+                },
+                GITHUB_MANIFEST_TIMEOUT_MS,
+                fetchImpl,
+            ).catch((err: unknown) => ({
+                ok: false,
+                status: 0,
+                data: err instanceof Error ? err.message : "manifest query failed",
+            }));
+
+            if (!res.ok || !isRecord(res.data)) {
+                errors.push(`${firstRepo.owner}: manifest fetch HTTP ${res.status}`);
+                return;
+            }
+            const data = isRecord(res.data.data) ? res.data.data : null;
+            if (!data) {
+                return;
+            }
+
+            for (let i = 0; i < ownerRepos.length; i++) {
+                const repo = ownerRepos[i]!;
+                const rawRepoNode = data[`r${i}`];
+                if (!isRecord(rawRepoNode)) {
+                    continue;
+                }
+                for (const spec of MANIFEST_SPECS) {
+                    const rawBlob = rawRepoNode[spec.alias];
+                    if (!isRecord(rawBlob) || typeof rawBlob.text !== "string") {
+                        continue;
+                    }
+                    manifestsRead.push(`${repo.name}/${spec.path}`);
+                    if (spec.kind === "gomod") {
+                        parsed.push(...parseGoMod(rawBlob.text, repo.fullName));
+                    } else if (spec.kind === "cargotoml") {
+                        parsed.push(...parseCargoToml(rawBlob.text, spec.path, repo.fullName));
+                    } else {
+                        parsed.push(...parsePackageJson(rawBlob.text, spec.path, repo.fullName));
+                    }
+                }
+            }
+        }),
+    );
+
+    return { manifestsRead, parsed, errors };
+}
+
+async function fetchRepoManifestsViaProvider(
+    config: SourceControlConfig,
+    provider: ForgeProvider,
+): Promise<{
+    manifestsRead: string[];
+    parsed: ParsedManifestDependency[];
+    errors: string[];
+}> {
+    const manifestsRead: string[] = [];
+    const parsed: ParsedManifestDependency[] = [];
+    const errors: string[] = [];
+
+    const tasks = config.repos.flatMap((repo) => {
+        const repoRef = makeRepoRef(provider, repo.owner, repo.name);
+        return MANIFEST_SPECS.map(async (spec) => {
+            try {
+                const file = await provider.contents.getFile(repoRef, spec.path, {
+                    as: "text",
+                    metadata: false,
+                });
+                if (file.encoding === "utf-8") {
+                    return { repo, spec, content: file.content };
+                }
+                return null;
+            } catch {
+                return null;
+            }
+        });
+    });
+
+    const settled = await Promise.all(tasks);
+    for (const hit of settled) {
+        if (!hit) {
+            continue;
+        }
+        manifestsRead.push(
+            config.repos.length === 1 ? hit.spec.path : `${hit.repo.name}/${hit.spec.path}`,
+        );
+        if (hit.spec.kind === "gomod") {
+            parsed.push(...parseGoMod(hit.content, hit.repo.fullName));
+        } else if (hit.spec.kind === "cargotoml") {
+            parsed.push(...parseCargoToml(hit.content, hit.spec.path, hit.repo.fullName));
+        } else {
+            parsed.push(...parsePackageJson(hit.content, hit.spec.path, hit.repo.fullName));
+        }
+    }
+
+    return { manifestsRead, parsed, errors };
+}
+
 export interface FetchSourceControlPackagesOptions {
     refresh?: boolean;
     nowMs?: number;
@@ -907,6 +1488,223 @@ export interface FetchSourceControlPackagesOptions {
     provider?: ForgeProvider;
     fetchImpl?: FetchLike;
     maxRegistryLookups?: number;
+}
+
+function buildPackagesCacheKey(config: SourceControlConfig): string {
+    return config.repos.map((r) => r.fullName.toLowerCase()).join(",");
+}
+
+export async function readCachedSourceControlPackagesSnapshot(
+    env: EnvRecord,
+    options?: {
+        nowMs?: number;
+        waitUntil?: (promise: Promise<unknown>) => void;
+    },
+): Promise<SourceControlPackagesSnapshot | null> {
+    const nowMs = options?.nowMs ?? Date.now();
+    const config = resolveSourceControlConfig(env);
+    if (!config.configured) {
+        return null;
+    }
+    const cacheKey = buildPackagesCacheKey(config);
+    const hit = await readSwrCache<SourceControlPackagesSnapshot>({
+        namespace: "packages",
+        key: cacheKey,
+        nowMs,
+        staleGraceMs: PACKAGE_AUDIT_STALE_GRACE_MS,
+        env,
+        useEdgeCache: true,
+    });
+    if (!hit) {
+        return null;
+    }
+    if (hit.stale && options?.waitUntil) {
+        options.waitUntil(
+            fetchSourceControlPackagesSnapshot(env, {
+                refresh: true,
+                nowMs,
+                waitUntil: options.waitUntil,
+            }).catch(() => undefined),
+        );
+    }
+    return {
+        ...hit.value,
+        cached: true,
+        stale: hit.stale,
+    };
+}
+
+async function fetchLiveSourceControlPackagesSnapshot(
+    env: EnvRecord,
+    config: SourceControlConfig,
+    nowMs: number,
+    options?: FetchSourceControlPackagesOptions,
+): Promise<SourceControlPackagesSnapshot> {
+    const fetchedAt = new Date(nowMs).toISOString();
+    const emptySummary: PackageAuditSummary = {
+        total_direct: 0,
+        outdated: 0,
+        major: 0,
+        minor: 0,
+        patch: 0,
+        prerelease: 0,
+        up_to_date: 0,
+        unknown: 0,
+        osv_vulnerabilities: 0,
+    };
+
+    const fetchImpl = options?.fetchImpl ?? fetch;
+    const edgeCache = options?.provider || options?.fetchImpl ? null : getEdgeCache();
+
+    const manifestData = options?.provider
+        ? await fetchRepoManifestsViaProvider(config, options.provider)
+        : await fetchRepoManifestsViaGraphQL(config, nowMs, fetchImpl, options?.waitUntil);
+
+    if (manifestData.manifestsRead.length === 0) {
+        return {
+            configured: true,
+            available: false,
+            fetched_at: fetchedAt,
+            cached: false,
+            error:
+                manifestData.errors.join(" · ") ||
+                "Failed to read package manifests from repositories.",
+            repo: config.repoFullName,
+            repos: config.repos.map((r) => r.fullName),
+            manifests_read: [],
+            summary: emptySummary,
+            dependencies: [],
+            osv_alerts: [],
+            osv_status: { source: "osv", status: "unavailable", count: 0 },
+            truncated_lookups: false,
+        };
+    }
+
+    // Direct dependencies (Go direct + npm deps/devDeps + Cargo workspace/crate deps)
+    // are deduplicated by (ecosystem, name) before querying registries; ALL dependencies
+    // (including Go indirect) are scanned via 1 OSV.dev batch request.
+    const directDeps = manifestData.parsed.filter(
+        (dep): dep is ParsedManifestDependency & { section: "direct" | "dev" } =>
+            dep.section === "direct" || dep.section === "dev",
+    );
+
+    const uniqueRegistryKeys: Array<{ key: string; ecosystem: PackageEcosystem; name: string }> = [];
+    const seenRegistryKeys = new Set<string>();
+    for (const dep of directDeps) {
+        const key = `${dep.ecosystem}:${dep.name}`;
+        if (!seenRegistryKeys.has(key)) {
+            seenRegistryKeys.add(key);
+            uniqueRegistryKeys.push({ key, ecosystem: dep.ecosystem, name: dep.name });
+        }
+    }
+
+    const lookupCap = options?.maxRegistryLookups ?? MAX_REGISTRY_LOOKUPS;
+    const toLookup = uniqueRegistryKeys.slice(0, lookupCap);
+    const truncated = uniqueRegistryKeys.length > lookupCap;
+
+    const [osvResult, lookupEntries] = await Promise.all([
+        queryOsvVulnerabilities(manifestData.parsed, fetchImpl, {
+            edgeCache,
+            nowMs,
+            waitUntil: options?.waitUntil,
+        }),
+        runWithConcurrency(toLookup, REGISTRY_CONCURRENCY, async (target) => {
+            const lookup = await lookupLatestVersion(target.ecosystem, target.name, fetchImpl, {
+                edgeCache,
+                nowMs,
+                waitUntil: options?.waitUntil,
+            });
+            return { key: target.key, lookup };
+        }),
+    ]);
+
+    const lookupByKey = new Map(lookupEntries.map((entry) => [entry.key, entry.lookup]));
+
+    const dependencies: PackageDependencyItem[] = directDeps.map((dep) => {
+        const key = `${dep.ecosystem}:${dep.name}`;
+        const lookup = lookupByKey.get(key);
+        if (!lookup) {
+            return {
+                repo: dep.repo,
+                manifest: dep.manifest,
+                ecosystem: dep.ecosystem,
+                name: dep.name,
+                section: dep.section,
+                current_spec: dep.currentSpec,
+                current_version: dep.currentVersion,
+                latest_version: null,
+                update_kind: "unknown",
+                registry_url: registryPageUrl(dep.ecosystem, dep.name),
+                error: "Skipped to stay within subrequest budget",
+            };
+        }
+        const updateKind = classifyPackageUpdate(
+            dep.currentSpec,
+            dep.currentVersion,
+            lookup.latestVersion,
+        );
+        return {
+            repo: dep.repo,
+            manifest: dep.manifest,
+            ecosystem: dep.ecosystem,
+            name: dep.name,
+            section: dep.section,
+            current_spec: dep.currentSpec,
+            current_version: dep.currentVersion,
+            latest_version: lookup.latestVersion,
+            update_kind: updateKind,
+            registry_url: registryPageUrl(dep.ecosystem, dep.name),
+            error: lookup.error,
+        };
+    });
+
+    dependencies.sort((a, b) => {
+        const kindDiff =
+            UPDATE_KIND_SORT_ORDER[a.update_kind] - UPDATE_KIND_SORT_ORDER[b.update_kind];
+        if (kindDiff !== 0) {
+            return kindDiff;
+        }
+        const repoDiff = a.repo.localeCompare(b.repo);
+        if (repoDiff !== 0) {
+            return repoDiff;
+        }
+        return a.name.localeCompare(b.name);
+    });
+
+    const snapshot: SourceControlPackagesSnapshot = {
+        configured: true,
+        available: true,
+        fetched_at: fetchedAt,
+        cached: false,
+        stale: false,
+        error: manifestData.errors.length > 0 ? manifestData.errors.join(" · ") : undefined,
+        repo: config.repoFullName,
+        repos: config.repos.map((r) => r.fullName),
+        manifests_read: manifestData.manifestsRead,
+        summary: summarizeDependencies(dependencies, osvResult.alerts.length),
+        dependencies,
+        osv_alerts: osvResult.alerts,
+        osv_status: osvResult.status,
+        truncated_lookups: truncated,
+    };
+
+    const ttlMs = isDegradedPackageSnapshot(snapshot)
+        ? PACKAGE_AUDIT_DEGRADED_CACHE_TTL_MS
+        : PACKAGE_AUDIT_CACHE_TTL_MS;
+
+    writeSwrCache({
+        namespace: "packages",
+        key: buildPackagesCacheKey(config),
+        value: snapshot,
+        nowMs,
+        ttlMs,
+        staleGraceMs: PACKAGE_AUDIT_STALE_GRACE_MS,
+        env,
+        useEdgeCache: !options?.provider && !options?.fetchImpl,
+        waitUntil: options?.waitUntil,
+    });
+
+    return snapshot;
 }
 
 export async function fetchSourceControlPackagesSnapshot(
@@ -938,6 +1736,7 @@ export async function fetchSourceControlPackagesSnapshot(
             error: config.error,
             missing_env: config.missingEnv,
             repo: config.repoFullName,
+            repos: config.repos.map((r) => r.fullName),
             manifests_read: [],
             summary: emptySummary,
             dependencies: [],
@@ -947,154 +1746,37 @@ export async function fetchSourceControlPackagesSnapshot(
         };
     }
 
-    const cacheKey = config.repoFullName;
-    const edgeCache = options?.provider || options?.fetchImpl ? null : getEdgeCache();
-
+    const cacheKey = buildPackagesCacheKey(config);
     if (!options?.refresh) {
-        const hit = await readPackageCache(cacheKey, edgeCache, nowMs);
-        if (hit) {
-            return { ...hit, cached: true };
-        }
-    }
-
-    const provider =
-        options?.provider ??
-        createSourceControlProvider(config, {
-            readOnly: true,
-            waitUntil: options?.waitUntil,
+        const hit = await readSwrCache<SourceControlPackagesSnapshot>({
+            namespace: "packages",
+            key: cacheKey,
+            nowMs,
+            staleGraceMs: PACKAGE_AUDIT_STALE_GRACE_MS,
+            env,
+            useEdgeCache: !options?.provider && !options?.fetchImpl,
         });
-    const repoRef = makeRepoRef(provider, config.repoOwner, config.repoName);
-    const fetchImpl = options?.fetchImpl ?? fetch;
-
-    const fileResults = await Promise.allSettled(
-        MANIFEST_SPECS.map((spec) =>
-            provider.contents.getFile(repoRef, spec.path, { as: "text", metadata: false }),
-        ),
-    );
-
-    const manifestsRead: string[] = [];
-    const allParsed: ParsedManifestDependency[] = [];
-    const errors: string[] = [];
-
-    for (let i = 0; i < MANIFEST_SPECS.length; i++) {
-        const spec = MANIFEST_SPECS[i]!;
-        const settled = fileResults[i];
-        if (!settled) {
-            continue;
-        }
-        if (settled.status === "fulfilled") {
-            const file = settled.value;
-            if (file.encoding === "utf-8") {
-                manifestsRead.push(spec.path);
-                if (spec.kind === "gomod") {
-                    allParsed.push(...parseGoMod(file.content));
+        if (hit) {
+            if (hit.stale) {
+                const revalidate = fetchLiveSourceControlPackagesSnapshot(
+                    env,
+                    config,
+                    nowMs,
+                    { ...options, refresh: true },
+                ).catch(() => undefined);
+                if (options?.waitUntil) {
+                    options.waitUntil(revalidate);
                 } else {
-                    allParsed.push(...parsePackageJson(file.content, spec.path));
+                    void revalidate;
                 }
             }
-        } else {
-            const msg =
-                settled.reason instanceof Error
-                    ? settled.reason.message
-                    : `unable to read ${spec.path}`;
-            errors.push(`${spec.path}: ${msg}`);
-        }
-    }
-
-    if (manifestsRead.length === 0) {
-        return {
-            configured: true,
-            available: false,
-            fetched_at: fetchedAt,
-            cached: false,
-            error: errors.join(" · ") || "Failed to read package manifests from repository.",
-            repo: config.repoFullName,
-            manifests_read: [],
-            summary: emptySummary,
-            dependencies: [],
-            osv_alerts: [],
-            osv_status: { source: "osv", status: "unavailable", count: 0 },
-            truncated_lookups: false,
-        };
-    }
-
-    // Direct dependencies (Go direct + npm deps/devDeps) are checked against registries;
-    // ALL dependencies (including Go indirect) are scanned via 1 OSV.dev batch request.
-    const directDeps = allParsed.filter(
-        (dep): dep is ParsedManifestDependency & { section: "direct" | "dev" } =>
-            dep.section === "direct" || dep.section === "dev",
-    );
-
-    const lookupCap = options?.maxRegistryLookups ?? MAX_REGISTRY_LOOKUPS;
-    const toLookup = directDeps.slice(0, lookupCap);
-    const overflow = directDeps.slice(lookupCap);
-
-    const [osvResult, lookupResults] = await Promise.all([
-        queryOsvVulnerabilities(allParsed, fetchImpl, {
-            edgeCache,
-            nowMs,
-            waitUntil: options?.waitUntil,
-        }),
-        runWithConcurrency(toLookup, REGISTRY_CONCURRENCY, async (dep) => {
-            const lookup = await lookupLatestVersion(dep, fetchImpl);
-            const updateKind = classifyPackageUpdate(
-                dep.currentSpec,
-                dep.currentVersion,
-                lookup.latestVersion,
-            );
-            const item: PackageDependencyItem = {
-                manifest: dep.manifest,
-                ecosystem: dep.ecosystem,
-                name: dep.name,
-                section: dep.section,
-                current_spec: dep.currentSpec,
-                current_version: dep.currentVersion,
-                latest_version: lookup.latestVersion,
-                update_kind: updateKind,
-                registry_url: registryPageUrl(dep.ecosystem, dep.name),
-                error: lookup.error,
+            return {
+                ...hit.value,
+                cached: true,
+                stale: hit.stale,
             };
-            return item;
-        }),
-    ]);
-
-    const overflowItems: PackageDependencyItem[] = overflow.map((dep) => ({
-        manifest: dep.manifest,
-        ecosystem: dep.ecosystem,
-        name: dep.name,
-        section: dep.section,
-        current_spec: dep.currentSpec,
-        current_version: dep.currentVersion,
-        latest_version: null,
-        update_kind: "unknown",
-        registry_url: registryPageUrl(dep.ecosystem, dep.name),
-        error: "Skipped to stay within subrequest budget",
-    }));
-
-    const dependencies = [...lookupResults, ...overflowItems].sort((a, b) => {
-        const kindDiff =
-            UPDATE_KIND_SORT_ORDER[a.update_kind] - UPDATE_KIND_SORT_ORDER[b.update_kind];
-        if (kindDiff !== 0) {
-            return kindDiff;
         }
-        return a.name.localeCompare(b.name);
-    });
+    }
 
-    const snapshot: SourceControlPackagesSnapshot = {
-        configured: true,
-        available: true,
-        fetched_at: fetchedAt,
-        cached: false,
-        error: errors.length > 0 ? errors.join(" · ") : undefined,
-        repo: config.repoFullName,
-        manifests_read: manifestsRead,
-        summary: summarizeDependencies(dependencies, osvResult.alerts.length),
-        dependencies,
-        osv_alerts: osvResult.alerts,
-        osv_status: osvResult.status,
-        truncated_lookups: overflow.length > 0,
-    };
-
-    writePackageCache(cacheKey, edgeCache, snapshot, nowMs, options?.waitUntil);
-    return snapshot;
+    return fetchLiveSourceControlPackagesSnapshot(env, config, nowMs, options);
 }

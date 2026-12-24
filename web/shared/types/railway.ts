@@ -62,4 +62,5 @@ export interface RailwayCostSnapshot {
     metrics: RailwayMetricSeries[];
     volume: RailwayVolumeStatus | null;
     latest_deployment: RailwayDeploymentInfo | null;
+    deployments?: RailwayDeploymentInfo[];
 }

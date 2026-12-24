@@ -360,3 +360,39 @@ export function formatPackageUpdateKind(kind: string): string {
             return "Unknown";
     }
 }
+
+export function formatPackageEcosystem(ecosystem: string): string {
+    switch (ecosystem.toLowerCase()) {
+        case "go":
+            return "Go";
+        case "npm":
+            return "npm";
+        case "cargo":
+        case "crates.io":
+            return "Cargo";
+        default:
+            return ecosystem;
+    }
+}
+
+export function formatRepoShortName(fullName: string): string {
+    const slash = fullName.indexOf("/");
+    return slash >= 0 ? fullName.slice(slash + 1) : fullName;
+}
+
+export function formatCompactNumber(n: number): string {
+    if (!Number.isFinite(n)) {
+        return "0";
+    }
+    const abs = Math.abs(n);
+    if (abs >= 1_000_000_000) {
+        return `${(n / 1_000_000_000).toFixed(abs >= 10_000_000_000 ? 1 : 2)}B`;
+    }
+    if (abs >= 1_000_000) {
+        return `${(n / 1_000_000).toFixed(abs >= 10_000_000 ? 1 : 2)}M`;
+    }
+    if (abs >= 10_000) {
+        return `${(n / 1_000).toFixed(1)}K`;
+    }
+    return formatNumber(n);
+}
