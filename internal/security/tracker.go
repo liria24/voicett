@@ -44,11 +44,12 @@ type Event struct {
 
 // Snapshot is returned by OIDC-protected GET /v1/admin/security.
 type Snapshot struct {
-	Timestamp    string   `json:"timestamp"`
-	BootID       string   `json:"boot_id,omitempty"`
-	StartedAt    string   `json:"started_at"`
-	Counters     Counters `json:"counters"`
-	RecentEvents []Event  `json:"recent_events"`
+	Timestamp        string   `json:"timestamp"`
+	BootID           string   `json:"boot_id,omitempty"`
+	StartedAt        string   `json:"started_at"`
+	LatestFeedbackID int64    `json:"latest_feedback_id,omitempty"`
+	Counters         Counters `json:"counters"`
+	RecentEvents     []Event  `json:"recent_events"`
 }
 
 type ringEvent struct {
@@ -79,9 +80,14 @@ type Tracker struct {
 	httpAuthFailures     atomic.Int64
 	httpStaticBearerUses atomic.Int64
 	httpNotFoundProbes   atomic.Int64
+	latestFeedbackID     atomic.Int64
 
-	lastAuthPushNs  atomic.Int64
-	lastProbePushNs atomic.Int64
+	lastAuthPushNs         atomic.Int64
+	lastProbePushNs        atomic.Int64
+	lastStaticBearerPushNs atomic.Int64
+	lastTTSErrPushNs       atomic.Int64
+	lastDMPushNs           atomic.Int64
+	lastPermPushNs         atomic.Int64
 
 	mu         sync.RWMutex
 	bootID     string
@@ -130,12 +136,34 @@ func (t *Tracker) SetBootID(bootID string) {
 	t.mu.Unlock()
 }
 
+// RecordFeedbackSubmitted updates the highest feedback ID recorded since boot
+// in pure process memory so external pollers can skip SQLite /v1/admin/feedback
+// queries during idle periods when no new feedback has arrived.
+func (t *Tracker) RecordFeedbackSubmitted(id int64) {
+	if t == nil || id <= 0 {
+		return
+	}
+	for {
+		cur := t.latestFeedbackID.Load()
+		if id <= cur {
+			return
+		}
+		if t.latestFeedbackID.CompareAndSwap(cur, id) {
+			return
+		}
+	}
+}
+
 func (t *Tracker) RecordDMRejected(actor, detail string) {
 	if t == nil {
 		return
 	}
 	t.dmRejected.Add(1)
-	t.pushSignal("dm_rejected", "", actor, detail, false)
+	now := t.nowFn().UTC()
+	if !t.allowThrottledPush(&t.lastDMPushNs, now) {
+		return
+	}
+	t.pushSignalAt(now, "dm_rejected", "", actor, detail, false)
 }
 
 func (t *Tracker) RecordPermissionDenied(guildID, actor, detail string) {
@@ -143,7 +171,11 @@ func (t *Tracker) RecordPermissionDenied(guildID, actor, detail string) {
 		return
 	}
 	t.permissionDenied.Add(1)
-	t.pushSignal("permission_denied", guildID, actor, detail, false)
+	now := t.nowFn().UTC()
+	if !t.allowThrottledPush(&t.lastPermPushNs, now) {
+		return
+	}
+	t.pushSignalAt(now, "permission_denied", guildID, actor, detail, false)
 }
 
 func (t *Tracker) RecordFeedbackCooldownHit(guildID, actor string) {
@@ -191,7 +223,11 @@ func (t *Tracker) RecordTTSEnqueueError(guildID, detail string) {
 		return
 	}
 	t.ttsEnqueueErrors.Add(1)
-	t.pushSignal("tts_enqueue_error", guildID, "", detail, false)
+	now := t.nowFn().UTC()
+	if !t.allowThrottledPush(&t.lastTTSErrPushNs, now) {
+		return
+	}
+	t.pushSignalAt(now, "tts_enqueue_error", guildID, "", detail, false)
 }
 
 func (t *Tracker) RecordHTTPAuthFailure(path, code string) {
@@ -211,7 +247,11 @@ func (t *Tracker) RecordHTTPStaticBearerUse(path string) {
 		return
 	}
 	t.httpStaticBearerUses.Add(1)
-	t.pushSignal("http_static_bearer", sanitizePath(path), "", "static_bearer_accepted", true)
+	now := t.nowFn().UTC()
+	if !t.allowThrottledPush(&t.lastStaticBearerPushNs, now) {
+		return
+	}
+	t.pushSignalAt(now, "http_static_bearer", sanitizePath(path), "", "static_bearer_accepted", true)
 }
 
 func (t *Tracker) RecordHTTPNotFoundProbe(path string) {
@@ -294,9 +334,10 @@ func (t *Tracker) Snapshot() Snapshot {
 	}
 
 	return Snapshot{
-		Timestamp: now.Format(time.RFC3339),
-		BootID:    bootID,
-		StartedAt: t.startedAtStr,
+		Timestamp:        now.Format(time.RFC3339),
+		BootID:           bootID,
+		StartedAt:        t.startedAtStr,
+		LatestFeedbackID: t.latestFeedbackID.Load(),
 		Counters: Counters{
 			DMRejected:           t.dmRejected.Load(),
 			PermissionDenied:     t.permissionDenied.Load(),

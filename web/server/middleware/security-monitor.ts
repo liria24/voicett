@@ -5,6 +5,7 @@ import {
     extractPathnameFast,
     extractRequestNetworkInfo,
     securityBurstTracker,
+    shouldSampleBurstIncident,
 } from "../utils/security-request";
 import { scheduleSecurityIncident } from "../utils/security-store";
 
@@ -27,7 +28,8 @@ export default defineHandler((event) => {
     const ipKey = net.ipAddress ?? "unknown";
     const count = securityBurstTracker.record(`edge_probe:${ipKey}`, PROBE_WINDOW_MS);
 
-    if (kind === "secret_probe" || count >= SCANNER_BURST_THRESHOLD) {
+    const sampleThreshold = kind === "secret_probe" ? 1 : SCANNER_BURST_THRESHOLD;
+    if (shouldSampleBurstIncident(count, sampleThreshold)) {
         const env = getRuntimeEnv(event);
         const severity = count >= SCANNER_BURST_THRESHOLD ? "high" : "medium";
         scheduleSecurityIncident(

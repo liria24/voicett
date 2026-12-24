@@ -57,7 +57,12 @@ const { data: initialSnapshot } = await useAsyncData<AdminSecuritySnapshot | nul
             ? Promise.resolve(adminClientCache.getSecurity("active"))
             : adminClientCache.dedup("security:active", () =>
                   reqFetch<AdminSecuritySnapshot>("/api/admin/security", {
-                      query: { status: "active", limit: 100, event_limit: 80 },
+                      query: {
+                          status: "active",
+                          limit: 100,
+                          event_limit: 80,
+                          include_bot: "0",
+                      },
                   }).catch(() => null),
               ),
 );
@@ -86,13 +91,19 @@ function handleAuthFailure(res: Response): boolean {
 async function loadSecurity(
     filter: SecurityIncidentStatusFilter,
     force = false,
-    includeBot = true,
+    includeBot = false,
 ): Promise<void> {
     selectedFilter.value = filter;
     errorMessage.value = null;
 
     const cached = adminClientCache.getSecurity(filter);
-    if (!force && cached && adminClientCache.isSecurityFresh(filter, SECURITY_CACHE_TTL_MS)) {
+    const hasBotIfNeeded = !includeBot || cached?.bot_security !== null;
+    if (
+        !force &&
+        cached &&
+        hasBotIfNeeded &&
+        adminClientCache.isSecurityFresh(filter, SECURITY_CACHE_TTL_MS)
+    ) {
         snapshot.value = cached;
         loadTask.abort();
         return;
@@ -271,7 +282,18 @@ async function sendTestWebhook(): Promise<void> {
 
 onMounted(() => {
     if (!snapshot.value || !adminClientCache.isSecurityFresh(selectedFilter.value, SECURITY_CACHE_TTL_MS)) {
-        void loadSecurity(selectedFilter.value, false);
+        void loadSecurity(selectedFilter.value, false, selectedTab.value === "bot");
+    }
+});
+
+watch(selectedTab, (tab) => {
+    if (
+        tab === "bot" &&
+        !loadTask.loading.value &&
+        snapshot.value?.bot_security === null &&
+        !snapshot.value?.bot_security_error
+    ) {
+        void loadSecurity(selectedFilter.value, false, true);
     }
 });
 
@@ -281,7 +303,11 @@ const incidents = computed(() => snapshot.value?.incidents ?? []);
 const recentEvents = computed(() => snapshot.value?.recent_events ?? []);
 const knownOrigins = computed(() => snapshot.value?.known_origins ?? []);
 const botSecurity = computed(() => snapshot.value?.bot_security ?? null);
-const pending = computed(() => loadTask.loading.value && snapshot.value === null);
+const pending = computed(() => snapshot.value === null && !errorMessage.value);
+const snapshotNowMs = computed(() => {
+    const parsed = snapshot.value ? Date.parse(snapshot.value.timestamp) : Number.NaN;
+    return Number.isFinite(parsed) ? parsed : undefined;
+});
 
 const openHighPlus = computed(
     () => (counts.value?.open_critical ?? 0) + (counts.value?.open_high ?? 0),
@@ -321,7 +347,7 @@ const recentBotEvents = computed(() => (botSecurity.value?.recent_events ?? []).
         id="security"
         title="Security"
         :loading="loadTask.loading.value"
-        @refresh="loadSecurity(selectedFilter, true)"
+        @refresh="loadSecurity(selectedFilter, true, selectedTab === 'bot')"
     >
         <template #controls>
             <UButton
@@ -415,7 +441,7 @@ const recentBotEvents = computed(() => (botSecurity.value?.recent_events ?? []).
                     :model-value="selectedFilter"
                     :options="filterOptions"
                     label="Filter incident status"
-                    @update:model-value="loadSecurity($event)"
+                    @update:model-value="loadSecurity($event, false, false)"
                 />
             </div>
 
@@ -435,7 +461,7 @@ const recentBotEvents = computed(() => (botSecurity.value?.recent_events ?? []).
                 <li
                     v-for="item in incidents"
                     :key="item.id"
-                    class="flex flex-col justify-between gap-4 py-4 first:pt-1 last:pb-1 lg:flex-row lg:items-start"
+                    class="flex flex-col justify-between gap-4 py-4 first:pt-1 last:pb-1 lg:flex-row lg:items-start [content-visibility:auto] [contain-intrinsic-size:120px]"
                 >
                     <div class="min-w-0 flex-1">
                         <div class="flex flex-wrap items-center gap-2 text-[12px]">
@@ -455,7 +481,7 @@ const recentBotEvents = computed(() => (botSecurity.value?.recent_events ?? []).
                             </UBadge>
                             <span class="text-neutral-500 tabular-nums dark:text-neutral-400">
                                 #{{ item.id }} · {{ item.occurrence_count }}x ·
-                                {{ formatRelativeTime(item.last_seen_at) }}
+                                {{ formatRelativeTime(item.last_seen_at, snapshotNowMs) }}
                             </span>
                         </div>
 
@@ -564,7 +590,11 @@ const recentBotEvents = computed(() => (botSecurity.value?.recent_events ?? []).
                         </tr>
                     </thead>
                     <tbody class="divide-y divide-neutral-100 dark:divide-neutral-900">
-                        <tr v-for="ev in recentEvents" :key="ev.id">
+                        <tr
+                            v-for="ev in recentEvents"
+                            :key="ev.id"
+                            class="[content-visibility:auto] [contain-intrinsic-size:40px]"
+                        >
                             <td class="py-2.5 pr-3 whitespace-nowrap tabular-nums text-neutral-500 dark:text-neutral-400">
                                 {{ formatDateTime(ev.occurred_at) }}
                             </td>
@@ -629,7 +659,7 @@ const recentBotEvents = computed(() => (botSecurity.value?.recent_events ?? []).
                                 {{ origin.value }}
                             </td>
                             <td class="py-2.5 pr-3 whitespace-nowrap tabular-nums text-neutral-500 dark:text-neutral-400">
-                                {{ origin.seen_count }}x · {{ formatRelativeTime(origin.last_seen_at) }}
+                                {{ origin.seen_count }}x · {{ formatRelativeTime(origin.last_seen_at, snapshotNowMs) }}
                             </td>
                             <td class="py-2.5 pr-3">
                                 <UBadge :color="origin.trusted ? 'success' : 'neutral'" variant="subtle" size="xs">
@@ -682,7 +712,12 @@ const recentBotEvents = computed(() => (botSecurity.value?.recent_events ?? []).
                 class="mb-4"
             />
 
-            <div v-if="botSecurity" class="grid grid-cols-1 gap-6 lg:grid-cols-2">
+            <div v-if="loadTask.loading.value && !botSecurity" class="space-y-3" aria-hidden="true">
+                <USkeleton class="h-10 w-full rounded-lg" />
+                <USkeleton class="h-44 w-full rounded-lg" />
+            </div>
+
+            <div v-else-if="botSecurity" class="grid grid-cols-1 gap-6 lg:grid-cols-2">
                 <div class="overflow-x-auto">
                     <table class="w-full text-left text-[13px]">
                         <thead>
@@ -725,7 +760,7 @@ const recentBotEvents = computed(() => (botSecurity.value?.recent_events ?? []).
                                     {{ ev.kind }}
                                 </span>
                                 <span class="tabular-nums text-neutral-500 dark:text-neutral-400">
-                                    {{ formatRelativeTime(ev.timestamp) }}
+                                    {{ formatRelativeTime(ev.timestamp, snapshotNowMs) }}
                                 </span>
                             </div>
                             <p class="mt-0.5 truncate font-mono text-neutral-500 dark:text-neutral-400">

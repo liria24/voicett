@@ -1005,8 +1005,11 @@ func (b *Bot) onGuildJoin(e *events.GuildJoin) {
 	if e.Guild.ID == 0 {
 		return
 	}
+	_, existed := b.guildMeta.Get(e.Guild.ID)
 	b.guildMeta.UpsertCacheGuild(e.Guild)
-	b.security.RecordGuildJoin(e.Guild.ID.String())
+	if !existed {
+		b.security.RecordGuildJoin(e.Guild.ID.String())
+	}
 }
 
 func (b *Bot) onGuildUpdate(e *events.GuildUpdate) {

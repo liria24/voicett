@@ -8,6 +8,7 @@ import {
     extractPathnameFast,
     extractRequestNetworkInfo,
     securityBurstTracker,
+    shouldSampleBurstIncident,
 } from "./security-request";
 import { recordSecurityEvent, scheduleSecurityIncident } from "./security-store";
 import { VoicettApiError } from "./voicett-client";
@@ -107,7 +108,7 @@ export function defineAdminApiHandler<T>(
             const net = extractRequestNetworkInfo(event);
             const ipKey = net.ipAddress ?? "unknown";
             const hits = securityBurstTracker.record(`admin_401:${ipKey}`, ADMIN_401_WINDOW_MS);
-            if (hits >= ADMIN_401_BURST_THRESHOLD) {
+            if (shouldSampleBurstIncident(hits, ADMIN_401_BURST_THRESHOLD)) {
                 scheduleSecurityIncident(
                     event,
                     env,

@@ -44,6 +44,10 @@ export default definePlugin((nitro) => {
             console.error("[uptime-cron] failed to record scheduled health check", err);
         }
 
+        if (uptimeResult?.skipped === "duplicate_minute") {
+            return;
+        }
+
         // Proactively keep the D1 + Edge Source Control cache warm so SSR loads instantaneously
         // and security cron supply-chain checks hit cache with zero extra GitHub/OSV requests.
         const scConfig = resolveSourceControlConfig(envRecord);

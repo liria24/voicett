@@ -2,7 +2,11 @@ import { defineMcpHooks } from "vite-hub/mcp";
 import { HTTPError } from "vite-hub/server";
 import { extractUserDiscordId, isBotOwner } from "./utils/owner";
 import { getRuntimeEnv, scheduleWaitUntil } from "./utils/runtime-env";
-import { extractRequestNetworkInfo, securityBurstTracker } from "./utils/security-request";
+import {
+    extractRequestNetworkInfo,
+    securityBurstTracker,
+    shouldSampleBurstIncident,
+} from "./utils/security-request";
 import { recordSecurityEvent, scheduleSecurityIncident } from "./utils/security-store";
 
 const MCP_AUTH_WINDOW_MS = 5 * 60_000;
@@ -28,7 +32,7 @@ export default defineMcpHooks({
             const net = extractRequestNetworkInfo(event);
             const ipKey = net.ipAddress ?? "unknown";
             const hits = securityBurstTracker.record(`mcp_401:${ipKey}`, MCP_AUTH_WINDOW_MS);
-            if (hits >= 5) {
+            if (shouldSampleBurstIncident(hits, 5)) {
                 scheduleSecurityIncident(
                     event,
                     env,
@@ -127,9 +131,9 @@ export default defineMcpHooks({
             ? securityBurstTracker.record(`mcp_errors:${actor}`, MCP_ABUSE_WINDOW_MS)
             : 0;
 
-        const writeAnomaly = writeCalls >= 10;
-        const volumeAnomaly = totalCalls >= 60;
-        const errorAnomaly = errorCalls >= 15;
+        const writeAnomaly = shouldSampleBurstIncident(writeCalls, 10);
+        const volumeAnomaly = shouldSampleBurstIncident(totalCalls, 60);
+        const errorAnomaly = shouldSampleBurstIncident(errorCalls, 15);
 
         if (!isWrite && !writeAnomaly && !volumeAnomaly && !errorAnomaly) {
             return;

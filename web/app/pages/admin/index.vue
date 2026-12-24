@@ -40,6 +40,7 @@ interface OverviewInitialPayload {
     overview: OverviewEnvelope | null;
     series: AdminTimeSeriesResponse | null;
     uptime: AdminUptimeResponse | null;
+    security: AdminSecuritySnapshot | null;
 }
 
 const selectedUptimeWindow = ref<UptimeWindow>(adminClientCache.getSelectedUptimeWindow());
@@ -49,7 +50,7 @@ const { data: initialData } = await useAsyncData<OverviewInitialPayload>(
     "admin-overview-initial",
     async () => {
         const activeWindow = selectedUptimeWindow.value;
-        const [ov, ts, up] = await Promise.all([
+        const [ov, ts, up, sec] = await Promise.all([
             adminClientCache.isOverviewFresh(OVERVIEW_CACHE_TTL_MS)
                 ? Promise.resolve(adminClientCache.getOverview())
                 : adminClientCache.dedup("overview", () =>
@@ -69,8 +70,15 @@ const { data: initialData } = await useAsyncData<OverviewInitialPayload>(
                           query: { window: activeWindow },
                       }).catch(() => null),
                   ),
+            adminClientCache.isSecuritySummaryFresh(SECURITY_POLL_THROTTLE_MS)
+                ? Promise.resolve(adminClientCache.getSecuritySummary())
+                : adminClientCache.dedup("security:summary", () =>
+                      reqFetch<AdminSecuritySnapshot>("/api/admin/security", {
+                          query: { summary: "1", status: "active", limit: "5" },
+                      }).catch(() => null),
+                  ),
         ]);
-        return { overview: ov, series: ts, uptime: up };
+        return { overview: ov, series: ts, uptime: up, security: sec };
     },
 );
 
@@ -84,7 +92,9 @@ const uptime = ref<AdminUptimeResponse | null>(
     initialData.value?.uptime ?? adminClientCache.getUptime(selectedUptimeWindow.value),
 );
 const railway = ref<RailwayCostSnapshot | null>(adminClientCache.getRailwaySummary());
-const securitySummary = ref<AdminSecuritySnapshot | null>(adminClientCache.getSecuritySummary());
+const securitySummary = ref<AdminSecuritySnapshot | null>(
+    initialData.value?.security ?? adminClientCache.getSecuritySummary(),
+);
 
 if (import.meta.client) {
     if (initialData.value?.overview && !adminClientCache.isOverviewFresh(OVERVIEW_CACHE_TTL_MS)) {
@@ -98,6 +108,12 @@ if (import.meta.client) {
         !adminClientCache.isUptimeFresh(selectedUptimeWindow.value, UPTIME_CACHE_TTL_MS)
     ) {
         adminClientCache.setUptime(selectedUptimeWindow.value, initialData.value.uptime);
+    }
+    if (
+        initialData.value?.security &&
+        !adminClientCache.isSecuritySummaryFresh(SECURITY_POLL_THROTTLE_MS)
+    ) {
+        adminClientCache.setSecuritySummary(initialData.value.security);
     }
 }
 

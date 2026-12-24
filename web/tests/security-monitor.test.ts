@@ -8,12 +8,16 @@ import { runSecurityCronChecks } from "../server/utils/security-cron";
 import {
     classifyHighRiskProbePath,
     SecurityBurstTracker,
+    shouldSampleBurstIncident,
 } from "../server/utils/security-request";
+import { getRuntimeEnv } from "../server/utils/runtime-env";
 import {
     pruneExpiredSecurityRows,
     querySecuritySnapshot,
     querySecuritySummary,
+    readRailwayMemoryPressureMiB,
     recordSecurityEvent,
+    resetSecuritySnapshotCacheForTest,
     updateSecurityIncidentStatus,
     upsertSecurityIncident,
 } from "../server/utils/security-store";
@@ -154,10 +158,62 @@ describe("security-request edge classification and burst tracking", () => {
         expect(tracker.record("ip:1", 60_000, 2000)).toBe(2);
         expect(tracker.record("ip:1", 60_000, 62_000)).toBe(1);
     });
+
+    test("samples burst incidents logarithmically to bound D1 writes under scanner floods", () => {
+        const sampled5: number[] = [];
+        for (let i = 1; i <= 250; i++) {
+            if (shouldSampleBurstIncident(i, 5)) {
+                sampled5.push(i);
+            }
+        }
+        expect(sampled5).toEqual([5, 10, 25, 50, 100, 200]);
+
+        const sampled1: number[] = [];
+        for (let i = 1; i <= 120; i++) {
+            if (shouldSampleBurstIncident(i, 1)) {
+                sampled1.push(i);
+            }
+        }
+        expect(sampled1).toEqual([1, 3, 10, 25, 50, 100]);
+    });
+
+    test("retains Stack #25 Cloudflare Web Cost and multi-repo env keys in getRuntimeEnv", () => {
+        const prev: Record<string, string | undefined> = {};
+        const keys = [
+            "CLOUDFLARE_API_TOKEN",
+            "CLOUDFLARE_ACCOUNT_ID",
+            "CLOUDFLARE_WORKERS_SCRIPT_NAME",
+            "CLOUDFLARE_D1_DATABASE_ID",
+            "CLOUDFLARE_WORKERS_PLAN",
+            "FORGES_GITHUB_REPOS",
+            "SECURITY_RAILWAY_MEMORY_PRESSURE_MIB",
+        ] as const;
+        for (const k of keys) {
+            prev[k] = process.env[k];
+            process.env[k] = `val-${k}`;
+        }
+        try {
+            const env = getRuntimeEnv();
+            for (const k of keys) {
+                expect(env[k]).toBe(`val-${k}`);
+            }
+            expect(readRailwayMemoryPressureMiB({ SECURITY_RAILWAY_MEMORY_PRESSURE_MIB: "896" })).toBe(896);
+            expect(readRailwayMemoryPressureMiB({})).toBe(768);
+        } finally {
+            for (const k of keys) {
+                if (prev[k] === undefined) {
+                    delete process.env[k];
+                } else {
+                    process.env[k] = prev[k];
+                }
+            }
+        }
+    });
 });
 
 describe("security-store deduplication, escalation, and pruning", () => {
     test("deduplicates by fingerprint, escalates severity, notifies once within cooldown, and updates status", async () => {
+        resetSecuritySnapshotCacheForTest();
         const { db } = createTestD1();
         let webhookCalls = 0;
         const env: EnvRecord = {
@@ -243,6 +299,7 @@ describe("security-store deduplication, escalation, and pruning", () => {
 
 describe("security-cron layered detection", () => {
     test("bootstraps existing sessions silently then detects unrecognized IP, OAuth DCR, outage, Go counter spikes, and feedback injection", async () => {
+        resetSecuritySnapshotCacheForTest();
         const { sqlite, db } = createTestD1();
         const t0Ms = Date.UTC(2026, 11, 24, 0, 0, 0);
 
@@ -287,9 +344,11 @@ describe("security-cron layered detection", () => {
             DEV_LOCAL_BEARER_TOKEN: "dev-token",
         };
 
+        let feedbackFetches = 0;
         const mockFeedbackFetch = async (input: RequestInfo | URL) => {
             const url = String(input);
             if (url.includes("/v1/admin/feedback")) {
+                feedbackFetches++;
                 return new Response(
                     JSON.stringify({
                         timestamp: new Date(t0Ms).toISOString(),
@@ -392,10 +451,26 @@ describe("security-cron layered detection", () => {
             fetchImpl: mockFeedbackFetch,
         });
         expect(r3.incidentsResolved).toBeGreaterThanOrEqual(1);
+        // Idle optimization (#26): Tick 4 had same boot_id and no new latest_feedback_id,
+        // so /v1/admin/feedback (SQLite) was NOT re-queried.
+        expect(feedbackFetches).toBe(1);
 
         const snap3 = await querySecuritySnapshot(env, { status: "active" });
         expect(snap3.incidents.some((i) => i.fingerprint === "uptime:outage")).toBe(false);
         expect(snap3.incidents.some((i) => i.fingerprint === "go:http_auth_failures")).toBe(true);
         expect(snap3.incidents.some((i) => i.fingerprint === "bot:dm_rejected_spike")).toBe(true);
+
+        // Tick 5 (+12 min): Go reports a new latest_feedback_id (56 > 55) -> triggers feedback scan.
+        const t4Ms = t0Ms + 12 * 60_000;
+        await runSecurityCronChecks(env, {
+            scheduledTimeMs: t4Ms,
+            uptimeResult: { recorded: true, status: "operational", reason: null, bootId: "boot-a" },
+            botSecurityLoader: async () => ({
+                ...spikedCounters,
+                latest_feedback_id: 56,
+            }),
+            fetchImpl: mockFeedbackFetch,
+        });
+        expect(feedbackFetches).toBe(2);
     });
 });

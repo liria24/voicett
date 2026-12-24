@@ -60,6 +60,7 @@ export interface GoAdminSecurityResponse {
     timestamp: string;
     boot_id?: string;
     started_at: string;
+    latest_feedback_id?: number;
     counters: GoSecurityCounters;
     recent_events: GoSecurityRecentEvent[];
 }

@@ -151,7 +151,9 @@ async function recordOwnerSignInAnomaly(
 
 async function mapDiscordProfileToUser(profile: DiscordProfileInput, request?: RequestLike) {
     const env = getRuntimeEnv(request);
-    const allowed = await isBotOwner(env, profile.id);
+    const allowed = await isBotOwner(env, profile.id, {
+        waitUntil: (promise) => scheduleRequestBackground(request, promise),
+    });
     if (!allowed) {
         const net = extractRequestNetworkInfo(request);
         const hits = securityBurstTracker.record(
@@ -217,7 +219,9 @@ async function allowBotOwnerAccess(
         return false;
     }
     const env = getRuntimeEnv(request);
-    const allowed = await isBotOwner(env, discordId);
+    const allowed = await isBotOwner(env, discordId, {
+        waitUntil: (promise) => scheduleRequestBackground(request, promise),
+    });
     if (!allowed) {
         const net = extractRequestNetworkInfo(request);
         scheduleRequestBackground(

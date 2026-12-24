@@ -1482,6 +1482,7 @@ async function fetchRepoManifestsViaProvider(
 
 export interface FetchSourceControlPackagesOptions {
     refresh?: boolean;
+    revalidate?: boolean;
     nowMs?: number;
     cacheOrigin?: string;
     waitUntil?: (promise: Promise<unknown>) => void;
@@ -1692,17 +1693,19 @@ async function fetchLiveSourceControlPackagesSnapshot(
         ? PACKAGE_AUDIT_DEGRADED_CACHE_TTL_MS
         : PACKAGE_AUDIT_CACHE_TTL_MS;
 
-    writeSwrCache({
-        namespace: "packages",
-        key: buildPackagesCacheKey(config),
-        value: snapshot,
-        nowMs,
-        ttlMs,
-        staleGraceMs: PACKAGE_AUDIT_STALE_GRACE_MS,
-        env,
-        useEdgeCache: !options?.provider && !options?.fetchImpl,
-        waitUntil: options?.waitUntil,
-    });
+    if (options?.maxRegistryLookups !== 0) {
+        writeSwrCache({
+            namespace: "packages",
+            key: buildPackagesCacheKey(config),
+            value: snapshot,
+            nowMs,
+            ttlMs,
+            staleGraceMs: PACKAGE_AUDIT_STALE_GRACE_MS,
+            env,
+            useEdgeCache: !options?.provider && !options?.fetchImpl,
+            waitUntil: options?.waitUntil,
+        });
+    }
 
     return snapshot;
 }
@@ -1757,7 +1760,7 @@ export async function fetchSourceControlPackagesSnapshot(
             useEdgeCache: !options?.provider && !options?.fetchImpl,
         });
         if (hit) {
-            if (hit.stale) {
+            if (hit.stale && options?.revalidate !== false) {
                 const revalidate = fetchLiveSourceControlPackagesSnapshot(
                     env,
                     config,

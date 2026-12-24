@@ -41,6 +41,25 @@ const EVENT_RETENTION_SECONDS = 30 * 86400;
 const RESOLVED_INCIDENT_RETENTION_SECONDS = 180 * 86400;
 const MAX_JSON_BYTES = 2048;
 const DEFAULT_RAILWAY_MONTHLY_USD_THRESHOLD = 15;
+const DEFAULT_RAILWAY_MEMORY_PRESSURE_MIB = 768;
+const SNAPSHOT_CACHE_TTL_MS = 15_000;
+const SUMMARY_SNAPSHOT_CACHE_TTL_MS = 30_000;
+const MAX_SNAPSHOT_CACHE_ENTRIES = 16;
+
+interface CachedSecuritySnapshotEntry {
+    snapshot: AdminSecuritySnapshot;
+    expiresAtMs: number;
+}
+
+const securitySnapshotCache = new Map<string, CachedSecuritySnapshotEntry>();
+
+export function invalidateSecuritySnapshotCache(): void {
+    securitySnapshotCache.clear();
+}
+
+export function resetSecuritySnapshotCacheForTest(): void {
+    securitySnapshotCache.clear();
+}
 
 export interface SecurityEventInput {
     occurredAtSec?: number;
@@ -231,6 +250,17 @@ export function readRailwayMonthlyThreshold(env: EnvRecord): number {
     return DEFAULT_RAILWAY_MONTHLY_USD_THRESHOLD;
 }
 
+export function readRailwayMemoryPressureMiB(env: EnvRecord): number {
+    const raw = readEnvString(env, "SECURITY_RAILWAY_MEMORY_PRESSURE_MIB");
+    if (raw) {
+        const parsed = Number(raw);
+        if (Number.isFinite(parsed) && parsed >= 128 && parsed <= 8192) {
+            return Math.round(parsed);
+        }
+    }
+    return DEFAULT_RAILWAY_MEMORY_PRESSURE_MIB;
+}
+
 export function readAllowedCountries(env: EnvRecord): string[] {
     return Array.from(
         new Set(
@@ -382,6 +412,7 @@ export async function recordSecurityEvent(
     }
     try {
         await buildInsertEventStmt(db, input).run();
+        invalidateSecuritySnapshotCache();
         return true;
     } catch (err) {
         console.warn("[security-store] failed to record event", err);
@@ -480,6 +511,7 @@ export async function upsertSecurityIncident(
         if (!row) {
             return { incident: null, created, notified: false };
         }
+        invalidateSecuritySnapshotCache();
 
         const item = mapIncidentRow(row);
         let notified = false;
@@ -582,6 +614,7 @@ export async function resolveOpenIncidentsByFingerprint(
         if (resolvedRows.length === 0) {
             return 0;
         }
+        invalidateSecuritySnapshotCache();
         const firstNotified = resolvedRows.find((r) => Boolean(r.last_notified_at));
         if (options?.notify !== false && firstNotified) {
             await sendDiscordSecurityAlert(env, mapIncidentRow(firstNotified), {
@@ -745,6 +778,7 @@ export async function setKnownOriginTrust(
         )
         .bind(kind, cleanValue, cleanLabel, nowSec, nowSec, trusted ? 1 : 0)
         .run();
+    invalidateSecuritySnapshotCache();
     return true;
 }
 
@@ -762,7 +796,11 @@ export async function deleteKnownOrigin(
         .prepare(`DELETE FROM security_known_origins WHERE kind = ? AND value = ?`)
         .bind(kind, cleanValue)
         .run();
-    return Number(res.meta?.changes ?? 0) > 0;
+    const deleted = Number(res.meta?.changes ?? 0) > 0;
+    if (deleted) {
+        invalidateSecuritySnapshotCache();
+    }
+    return deleted;
 }
 
 export async function updateSecurityIncidentStatus(
@@ -797,6 +835,7 @@ export async function updateSecurityIncidentStatus(
     if (!updated) {
         return { incident: null, counts: emptyIncidentCounts() };
     }
+    invalidateSecuritySnapshotCache();
 
     const eventStmt = buildInsertEventStmt(db, {
         occurredAtSec: nowSec,
@@ -935,11 +974,13 @@ export async function querySecuritySnapshot(
         eventLimit?: number;
         includeEvents?: boolean;
         includeOrigins?: boolean;
+        refresh?: boolean;
         botSecurity?: GoAdminSecurityResponse | null;
         botSecurityError?: string;
     },
 ): Promise<AdminSecuritySnapshot> {
-    const nowSec = Math.floor(Date.now() / 1000);
+    const nowMs = Date.now();
+    const nowSec = Math.floor(nowMs / 1000);
     const statusFilter = options?.status ?? "active";
     const incidentLimit = Math.max(1, Math.min(200, Math.trunc(options?.incidentLimit ?? 100)));
     const includeEvents = options?.includeEvents !== false;
@@ -955,6 +996,20 @@ export async function querySecuritySnapshot(
             options?.botSecurity ?? null,
             options?.botSecurityError,
         );
+    }
+
+    const cacheKey = `${statusFilter}:${incidentLimit}:${includeEvents ? eventLimit : 0}:${includeOrigins ? 1 : 0}`;
+    if (!options?.refresh) {
+        const cached = securitySnapshotCache.get(cacheKey);
+        if (cached && cached.expiresAtMs > nowMs) {
+            return {
+                ...cached.snapshot,
+                bot_security: options?.botSecurity ?? null,
+                ...(options?.botSecurityError
+                    ? { bot_security_error: options.botSecurityError }
+                    : {}),
+            };
+        }
     }
 
     const since24h = nowSec - 86400;
@@ -1004,7 +1059,7 @@ export async function querySecuritySnapshot(
         const originRows =
             originsIdx >= 0 ? ((resultSets[originsIdx] as KnownOriginDbRow[] | undefined) ?? []) : [];
 
-        return {
+        const baseSnapshot: AdminSecuritySnapshot = {
             timestamp: toIso(nowSec),
             status_filter: statusFilter,
             counts: aggregateCounts(countRows),
@@ -1013,6 +1068,28 @@ export async function querySecuritySnapshot(
             incidents: incidentRows.map(mapIncidentRow),
             recent_events: eventRows.map(mapEventRow),
             known_origins: originRows.map(mapOriginRow),
+            bot_security: null,
+        };
+
+        const ttlMs =
+            !includeEvents && !includeOrigins
+                ? SUMMARY_SNAPSHOT_CACHE_TTL_MS
+                : SNAPSHOT_CACHE_TTL_MS;
+        securitySnapshotCache.delete(cacheKey);
+        securitySnapshotCache.set(cacheKey, {
+            snapshot: baseSnapshot,
+            expiresAtMs: nowMs + ttlMs,
+        });
+        while (securitySnapshotCache.size > MAX_SNAPSHOT_CACHE_ENTRIES) {
+            const oldest = securitySnapshotCache.keys().next().value;
+            if (oldest === undefined) {
+                break;
+            }
+            securitySnapshotCache.delete(oldest);
+        }
+
+        return {
+            ...baseSnapshot,
             bot_security: options?.botSecurity ?? null,
             ...(options?.botSecurityError ? { bot_security_error: options.botSecurityError } : {}),
         };
@@ -1079,6 +1156,7 @@ export async function pruneExpiredSecurityRows(
                 await stmt.run();
             }
         }
+        invalidateSecuritySnapshotCache();
     } catch {
         // Degrade gracefully when security tables are not yet migrated.
     }

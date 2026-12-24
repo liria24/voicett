@@ -214,6 +214,24 @@ export class SecurityBurstTracker {
 
 export const securityBurstTracker = new SecurityBurstTracker();
 
+/**
+ * Logarithmic burst sampler that prevents unauthenticated probe/401 floods from amplifying
+ * into 3 D1 queries per request while still recording initial detection, severity escalation,
+ * and periodic flood milestones.
+ */
+export function shouldSampleBurstIncident(count: number, threshold: number): boolean {
+    if (count < threshold) {
+        return false;
+    }
+    if (count === threshold) {
+        return true;
+    }
+    if (threshold === 1 && count === 3) {
+        return true;
+    }
+    return count === 10 || count === 25 || count === 50 || count % 100 === 0;
+}
+
 const IMMEDIATE_SECRET_PROBES = /^\/(?:\.env(?:\.|$)|\.git(?:\/|$)|\.aws(?:\/|$)|\.ssh(?:\/|$))/i;
 
 const SCANNER_PROBE_PATTERNS: readonly RegExp[] = [

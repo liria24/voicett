@@ -6,10 +6,14 @@ import type {
 import { assessPromptInjection } from "../../shared/utils/prompt-injection";
 import { mergeAndDeduplicateSecurityAlerts } from "../../shared/utils/security-alerts";
 import { type EnvRecord, isRecord } from "./env";
-import { fetchSourceControlPackagesSnapshot } from "./package-audit";
+import {
+    fetchSourceControlPackagesSnapshot,
+    readCachedSourceControlPackagesSnapshot,
+} from "./package-audit";
 import { fetchRailwayCostSnapshot } from "./railway-client";
 import {
     observeKnownOrigin,
+    readRailwayMemoryPressureMiB,
     readRailwayMonthlyThreshold,
     readSecurityMonitorState,
     type ReportEventMeta,
@@ -19,7 +23,10 @@ import {
     type SecurityMonitorStateRow,
     writeSecurityMonitorState,
 } from "./security-store";
-import { fetchSourceControlSnapshot } from "./source-control-client";
+import {
+    fetchSourceControlSnapshot,
+    readCachedSourceControlSnapshot,
+} from "./source-control-client";
 import {
     type D1DatabaseLike,
     readD1Database,
@@ -41,7 +48,6 @@ const CONSECUTIVE_DISCONNECTED_THRESHOLD = 3;
 const RATE_LIMIT_SPIKE_THRESHOLD = 20;
 const RATE_LIMIT_SCAN_WINDOW_MS = 65_000;
 const AUTH_SCAN_BATCH_LIMIT = 50;
-const RAILWAY_MEMORY_PRESSURE_GB = 340 / 1024; // ~340 MiB total container RSS pressure threshold
 const MAX_NOTIFICATIONS_PER_TICK = 5;
 
 interface SessionRow {
@@ -152,9 +158,9 @@ function counterDelta(current: number, previous: number | undefined, sameBoot: b
 /**
  * Executes layered periodic security detection inside Cloudflare Workers' scheduled cron:
  * - Every minute: uptime outage/restart-loop tracking + D1 Better Auth session/OAuth/rate_limit checks
- * - Every 5 minutes: parallel Go /v1/admin/security counter deltas + new /feedback prompt-injection scan
+ * - Every 5 minutes: in-memory Go /v1/admin/security counter deltas (+ conditional /feedback scan only when new feedback arrived or boot_id changed, preserving idle SQLite page-cache eviction)
  * - Every 15 minutes: Railway spend/memory/deploy anomaly checks
- * - Every 30 minutes: alert-only GitHub Security Alerts + OSV-only package scan (0 registry lookups)
+ * - Every 30 minutes: cache-first multi-repo GitHub Security Alerts + OSV.dev check (0 registry lookups)
  */
 export async function runSecurityCronChecks(
     env: EnvRecord,
@@ -295,91 +301,129 @@ export async function runSecurityCronChecks(
         stateChanged = true;
     }
 
-    // 3. Go backend security counters + /feedback prompt-injection scan (every 5 minutes)
+    // 3. Go backend security counters + conditional /feedback prompt-injection scan (every 5 minutes)
     const botKnownDown = options?.uptimeResult?.status === "down";
     if (!botKnownDown && nowSec - state.last_go_poll_at >= GO_POLL_INTERVAL_SEC) {
         state.last_go_poll_at = nowSec;
         stateChanged = true;
 
-        const [botSecRes, feedbackRes] = await Promise.allSettled([
+        const botSec = await (
             options?.botSecurityLoader
                 ? options.botSecurityLoader(env)
                 : fetchVoicettSecurity(env, {
                       fetchImpl: options?.fetchImpl,
                       refresh: true,
-                  }),
-            fetchVoicettFeedback(env, "open", 50, {
-                fetchImpl: options?.fetchImpl,
-                refresh: true,
-            }),
-        ]);
+                  })
+        ).catch(() => null);
 
-        if (botSecRes.status === "fulfilled") {
-            const botSec = botSecRes.value;
+        if (botSec) {
+            const isInitialGoPoll = state.last_go_counters_json === null;
+            const bootChanged = Boolean(
+                state.last_go_boot_id &&
+                    botSec.boot_id &&
+                    state.last_go_boot_id !== botSec.boot_id,
+            );
+
             await evaluateGoSecurityDelta(botSec, state, trigger);
             state.last_go_boot_id = botSec.boot_id ?? null;
             state.last_go_counters_json = JSON.stringify(botSec.counters);
-        }
 
-        if (feedbackRes.status === "fulfilled") {
-            let maxId = state.last_feedback_scan_id;
-            for (const item of feedbackRes.value.items) {
-                if (item.id <= state.last_feedback_scan_id) {
-                    continue;
+            // Preserve #26 idle SQLite / page-cache optimizations: /v1/admin/security is pure
+            // in-memory, whereas /v1/admin/feedback opens voicett.db and faults pages back into
+            // cgroup file cache. Only fetch /v1/admin/feedback on initial poll, after a boot_id
+            // transition, or when Tracker.LatestFeedbackID advances past last_feedback_scan_id.
+            const latestFeedbackId = Number(botSec.latest_feedback_id ?? 0);
+            const shouldScanFeedback =
+                isInitialGoPoll ||
+                bootChanged ||
+                latestFeedbackId > state.last_feedback_scan_id;
+
+            if (shouldScanFeedback) {
+                const feedbackRes = await fetchVoicettFeedback(env, "open", 50, {
+                    fetchImpl: options?.fetchImpl,
+                    refresh: true,
+                }).catch(() => null);
+
+                if (feedbackRes) {
+                    let maxId = state.last_feedback_scan_id;
+                    for (const item of feedbackRes.items) {
+                        if (item.id <= state.last_feedback_scan_id) {
+                            continue;
+                        }
+                        if (item.id > maxId) {
+                            maxId = item.id;
+                        }
+                        const assessment = assessPromptInjection(
+                            item.message,
+                            item.user_name,
+                            item.guild_name,
+                        );
+                        if (assessment.risk_level === "medium" || assessment.risk_level === "high") {
+                            const sev: SecurityIncidentSeverity =
+                                assessment.risk_level === "high" ? "high" : "medium";
+                            await trigger(
+                                {
+                                    fingerprint: `feedback:prompt_injection:${item.id}`,
+                                    category: "prompt_injection",
+                                    severity: sev,
+                                    title: `Suspicious prompt injection in feedback #${item.id}`,
+                                    description: `User feedback #${item.id} triggered indirect prompt injection heuristics (${assessment.signals.join(", ")}). Review carefully before allowing MCP tools to process it.`,
+                                    evidence: {
+                                        feedback_id: item.id,
+                                        guild_id: item.guild_id,
+                                        user_id: item.user_id,
+                                        risk_level: assessment.risk_level,
+                                        score: assessment.score,
+                                        signals: assessment.signals,
+                                    },
+                                },
+                                {
+                                    source: "bot",
+                                    eventType: "feedback_prompt_injection",
+                                    actorId: item.user_id,
+                                    summary: `Feedback #${item.id} flagged for prompt injection (${assessment.risk_level})`,
+                                },
+                            );
+                        }
+                    }
+                    if (maxId > state.last_feedback_scan_id) {
+                        state.last_feedback_scan_id = maxId;
+                    }
                 }
-                if (item.id > maxId) {
-                    maxId = item.id;
-                }
-                const assessment = assessPromptInjection(
-                    item.message,
-                    item.user_name,
-                    item.guild_name,
-                );
-                if (assessment.risk_level === "medium" || assessment.risk_level === "high") {
-                    const sev: SecurityIncidentSeverity =
-                        assessment.risk_level === "high" ? "high" : "medium";
-                    await trigger(
-                        {
-                            fingerprint: `feedback:prompt_injection:${item.id}`,
-                            category: "prompt_injection",
-                            severity: sev,
-                            title: `Suspicious prompt injection in feedback #${item.id}`,
-                            description: `User feedback #${item.id} triggered indirect prompt injection heuristics (${assessment.signals.join(", ")}). Review carefully before allowing MCP tools to process it.`,
-                            evidence: {
-                                feedback_id: item.id,
-                                guild_id: item.guild_id,
-                                user_id: item.user_id,
-                                risk_level: assessment.risk_level,
-                                score: assessment.score,
-                                signals: assessment.signals,
-                            },
-                        },
-                        {
-                            source: "bot",
-                            eventType: "feedback_prompt_injection",
-                            actorId: item.user_id,
-                            summary: `Feedback #${item.id} flagged for prompt injection (${assessment.risk_level})`,
-                        },
-                    );
-                }
-            }
-            if (maxId > state.last_feedback_scan_id) {
-                state.last_feedback_scan_id = maxId;
             }
         }
     }
 
-    // 4. Railway spend / memory / deployment anomaly check (every 15 minutes)
+    // 4. Railway spend / memory / deployment anomaly check + restart_loop auto-resolve (every 15 minutes)
     if (nowSec - state.last_infra_check_at >= INFRA_CHECK_INTERVAL_SEC) {
         state.last_infra_check_at = nowSec;
         stateChanged = true;
         try {
-            const railway = await fetchRailwayCostSnapshot(env, {
-                range: "24h",
-                includeMetrics: true,
-                fetchImpl: options?.fetchImpl,
-                waitUntil: options?.waitUntil,
-            });
+            const [railway, openInfraFps] = await Promise.all([
+                fetchRailwayCostSnapshot(env, {
+                    range: "24h",
+                    includeMetrics: true,
+                    fetchImpl: options?.fetchImpl,
+                    waitUntil: options?.waitUntil,
+                }),
+                listOpenInfraFingerprints(db),
+            ]);
+
+            if (openInfraFps.has("uptime:restart_loop")) {
+                const recentRestarts = await countRecentRestarts(
+                    db,
+                    nowSec - RESTART_LOOP_WINDOW_SEC,
+                );
+                if (recentRestarts === 0) {
+                    incidentsResolved += await resolveOpenIncidentsByFingerprint(
+                        env,
+                        "uptime:restart_loop",
+                        "No additional restarts observed over the past 30 minutes.",
+                        { nowSec, fetchImpl: options?.fetchImpl },
+                    );
+                }
+            }
+
             if (railway.available) {
                 const configuredThreshold = readRailwayMonthlyThreshold(env);
                 const includedCredit = railway.billing?.included_credit_usd ?? null;
@@ -404,7 +448,7 @@ export async function runSecurityCronChecks(
                         },
                         { source: "infra", eventType: "railway_cost_spike" },
                     );
-                } else {
+                } else if (openInfraFps.has("railway:cost_threshold")) {
                     incidentsResolved += await resolveOpenIncidentsByFingerprint(
                         env,
                         "railway:cost_threshold",
@@ -415,14 +459,24 @@ export async function runSecurityCronChecks(
 
                 const memSeries = railway.metrics.find((m) => m.measurement === "MEMORY_USAGE_GB");
                 if (memSeries && memSeries.points.length > 0) {
+                    const thresholdMiB = readRailwayMemoryPressureMiB(env);
+                    const thresholdGb = thresholdMiB / 1024;
                     const latestPoint = memSeries.points[memSeries.points.length - 1];
+                    const prevPoint =
+                        memSeries.points.length >= 2
+                            ? (memSeries.points[memSeries.points.length - 2] ?? null)
+                            : null;
                     let peakVal = 0;
                     for (const pt of memSeries.points) {
                         if (pt.value > peakVal) {
                             peakVal = pt.value;
                         }
                     }
-                    if (latestPoint && latestPoint.value >= RAILWAY_MEMORY_PRESSURE_GB) {
+                    const sustainedPressure =
+                        latestPoint !== undefined &&
+                        latestPoint.value >= thresholdGb &&
+                        (prevPoint === null || prevPoint.value >= thresholdGb);
+                    if (sustainedPressure && latestPoint) {
                         const latestMiB = Math.round(latestPoint.value * 1024);
                         await trigger(
                             {
@@ -430,15 +484,20 @@ export async function runSecurityCronChecks(
                                 category: "infra_anomaly",
                                 severity: "high",
                                 title: `Railway container memory pressure (${latestMiB} MiB)`,
-                                description: `Latest observed container memory usage (${latestMiB} MiB) exceeded the 340 MiB pressure threshold.`,
+                                description: `Sustained container cgroup memory usage (${latestMiB} MiB, including active TTS workers and page cache) exceeded the ${thresholdMiB} MiB threshold.`,
                                 evidence: {
                                     latest_mib: latestMiB,
                                     peak_mib: Math.round(peakVal * 1024),
+                                    threshold_mib: thresholdMiB,
                                 },
                             },
                             { source: "infra", eventType: "railway_memory_pressure" },
                         );
-                    } else if (latestPoint) {
+                    } else if (
+                        latestPoint &&
+                        latestPoint.value < thresholdGb &&
+                        openInfraFps.has("railway:memory_pressure")
+                    ) {
                         incidentsResolved += await resolveOpenIncidentsByFingerprint(
                             env,
                             "railway:memory_pressure",
@@ -453,22 +512,25 @@ export async function runSecurityCronChecks(
                     latestDeploy &&
                     (latestDeploy.status === "FAILED" || latestDeploy.status === "CRASHED")
                 ) {
-                    await trigger(
-                        {
-                            fingerprint: `railway:deploy:${latestDeploy.id}`,
-                            category: "infra_anomaly",
-                            severity: "high",
-                            title: `Railway deployment ${latestDeploy.status.toLowerCase()}`,
-                            description: `Latest Railway deployment (${latestDeploy.id}) ended with status ${latestDeploy.status}.`,
-                            evidence: {
-                                deployment_id: latestDeploy.id,
-                                status: latestDeploy.status,
-                                created_at: latestDeploy.created_at,
-                                region: latestDeploy.region,
+                    const deployFp = `railway:deploy:${latestDeploy.id}`;
+                    if (!openInfraFps.has(deployFp)) {
+                        await trigger(
+                            {
+                                fingerprint: deployFp,
+                                category: "infra_anomaly",
+                                severity: "high",
+                                title: `Railway deployment ${latestDeploy.status.toLowerCase()}`,
+                                description: `Latest Railway deployment (${latestDeploy.id}) ended with status ${latestDeploy.status}.`,
+                                evidence: {
+                                    deployment_id: latestDeploy.id,
+                                    status: latestDeploy.status,
+                                    created_at: latestDeploy.created_at,
+                                    region: latestDeploy.region,
+                                },
                             },
-                        },
-                        { source: "infra", eventType: "railway_deploy_failed" },
-                    );
+                            { source: "infra", eventType: "railway_deploy_failed" },
+                        );
+                    }
                 }
             }
         } catch {
@@ -476,22 +538,35 @@ export async function runSecurityCronChecks(
         }
     }
 
-    // 5. Supply-chain: reuse D1+Edge warmed multi-repo GitHub Security Alerts & OSV.dev snapshots (every 30 minutes)
+    // 5. Supply-chain: cache-first multi-repo GitHub Security Alerts & OSV.dev check (every 30 minutes)
     if (nowSec - state.last_sc_check_at >= SC_CHECK_INTERVAL_SEC) {
         state.last_sc_check_at = nowSec;
         stateChanged = true;
         try {
+            // Prefer D1+Edge+Memory cache warmed by uptime-cron with ZERO background SWR
+            // revalidation or registry lookups; fall back to live fetch only on cold cache miss.
+            const [cachedSc, cachedPkg] = await Promise.all([
+                readCachedSourceControlSnapshot(env, { state: "open", nowMs }).catch(() => null),
+                readCachedSourceControlPackagesSnapshot(env, { nowMs }).catch(() => null),
+            ]);
+
             const [scSnap, pkgSnap] = await Promise.all([
-                fetchSourceControlSnapshot(env, {
-                    state: "open",
-                    nowMs,
-                    waitUntil: options?.waitUntil,
-                }).catch(() => null),
-                fetchSourceControlPackagesSnapshot(env, {
-                    nowMs,
-                    fetchImpl: options?.fetchImpl,
-                    waitUntil: options?.waitUntil,
-                }).catch(() => null),
+                cachedSc
+                    ? Promise.resolve(cachedSc)
+                    : fetchSourceControlSnapshot(env, {
+                          state: "open",
+                          nowMs,
+                          revalidate: false,
+                          fetchImpl: options?.fetchImpl,
+                      }).catch(() => null),
+                cachedPkg
+                    ? Promise.resolve(cachedPkg)
+                    : fetchSourceControlPackagesSnapshot(env, {
+                          nowMs,
+                          revalidate: false,
+                          maxRegistryLookups: 0,
+                          fetchImpl: options?.fetchImpl,
+                      }).catch(() => null),
             ]);
 
             if (scSnap?.configured || pkgSnap?.configured) {
@@ -509,23 +584,32 @@ export async function runSecurityCronChecks(
                         continue;
                     }
                     const primaryId = alert.advisory_ids[0] ?? alert.id;
-                    const fp = isSecret ? `secret:${primaryId}` : `cve:${primaryId}`;
+                    const repoSlug = alert.repo?.trim().toLowerCase() ?? "";
+                    const fp = isSecret
+                        ? repoSlug
+                            ? `secret:${repoSlug}:${primaryId}`
+                            : `secret:${primaryId}`
+                        : repoSlug
+                          ? `cve:${repoSlug}:${primaryId}`
+                          : `cve:${primaryId}`;
                     activeFingerprints.add(fp);
 
                     const sev: SecurityIncidentSeverity =
                         isSecret || alert.severity === "critical" ? "critical" : "high";
+                    const repoLabel = alert.repo ? ` (${alert.repo})` : "";
                     await trigger(
                         {
                             fingerprint: fp,
                             category: "supply_chain",
                             severity: sev,
                             title: isSecret
-                                ? `GitHub Secret Scanning alert: ${alert.title}`
-                                : `[${alert.severity.toUpperCase()}] ${alert.package_name ?? alert.source}: ${alert.title}`,
+                                ? `GitHub Secret Scanning alert${repoLabel}: ${alert.title}`
+                                : `[${alert.severity.toUpperCase()}] ${alert.package_name ?? alert.source}${repoLabel}: ${alert.title}`,
                             description: isSecret
-                                ? "Potential credential leak detected by GitHub Secret Scanning. Rotate exposed credentials immediately."
-                                : `Vulnerability detected via ${alert.source}${alert.package_name ? ` in ${alert.package_name}` : ""}${alert.fixed_version ? ` (fixed in ${alert.fixed_version})` : ""}.`,
+                                ? `Potential credential leak detected by GitHub Secret Scanning${repoLabel}. Rotate exposed credentials immediately.`
+                                : `Vulnerability detected via ${alert.source}${repoLabel}${alert.package_name ? ` in ${alert.package_name}` : ""}${alert.fixed_version ? ` (fixed in ${alert.fixed_version})` : ""}.`,
                             evidence: {
+                                repo: alert.repo,
                                 source: alert.source,
                                 advisory_ids: alert.advisory_ids.join(", "),
                                 package: alert.package_name,
@@ -540,20 +624,28 @@ export async function runSecurityCronChecks(
                     );
                 }
 
-                // Auto-resolve ONLY when the responsible scanner(s) succeeded cleanly so partial
-                // scanner/network failures never falsely resolve open critical alerts.
-                const secretScannerOk =
+                // Auto-resolve ONLY when every monitored repo and responsible scanner succeeded
+                // cleanly so partial multi-repo/network failures never falsely resolve open alerts.
+                const allScReposHealthy =
                     scSnap?.available === true &&
+                    !scSnap.error &&
+                    scSnap.repos.length > 0 &&
+                    scSnap.repos.every((r) => r.available && !r.error);
+                const secretScannerOk =
+                    allScReposHealthy &&
                     scSnap.security_sources.some(
                         (s) => s.source === "github_secret_scanning" && s.status === "ok",
                     );
                 const githubVulnScannersHealthy =
-                    scSnap?.available === true &&
+                    allScReposHealthy &&
                     !scSnap.security_sources.some(
                         (s) => s.source !== "github_secret_scanning" && s.status === "error",
                     );
                 const osvScannerOk =
-                    pkgSnap?.available === true && pkgSnap.osv_status.status === "ok";
+                    pkgSnap?.available === true &&
+                    !pkgSnap.error &&
+                    pkgSnap.repos.length > 0 &&
+                    pkgSnap.osv_status.status === "ok";
                 const canAutoResolveCve = githubVulnScannersHealthy && osvScannerOk;
 
                 if (secretScannerOk || canAutoResolveCve) {
@@ -597,6 +689,22 @@ export async function runSecurityCronChecks(
         incidentsTriggered,
         incidentsResolved,
     };
+}
+
+async function listOpenInfraFingerprints(db: D1DatabaseLike): Promise<Set<string>> {
+    try {
+        const res = await db
+            .prepare(
+                `SELECT fingerprint
+                 FROM security_incidents
+                 WHERE category = 'infra_anomaly'
+                   AND status IN ('open', 'acknowledged')`,
+            )
+            .all<{ fingerprint: string }>();
+        return new Set((res.results ?? []).map((r) => r.fingerprint));
+    } catch {
+        return new Set();
+    }
 }
 
 async function countRecentRestarts(db: D1DatabaseLike, sinceUnix: number): Promise<number> {

@@ -27,10 +27,15 @@ func TestTrackerCountersAndRingBufferOrder(t *testing.T) {
 	tr.RecordHTTPAuthFailure("/v1/admin/overview?secret=1", "invalid_token")
 	tr.RecordHTTPStaticBearerUse("/v1/telemetry")
 	tr.RecordHTTPNotFoundProbe("/.env?foo=bar")
+	tr.RecordFeedbackSubmitted(42)
+	tr.RecordFeedbackSubmitted(17) // monotonic max
 
 	snap := tr.Snapshot()
 	if snap.BootID != "boot-123" {
 		t.Fatalf("boot_id = %q, want boot-123", snap.BootID)
+	}
+	if snap.LatestFeedbackID != 42 {
+		t.Fatalf("latest_feedback_id = %d, want 42", snap.LatestFeedbackID)
 	}
 	if snap.Counters.DMRejected != 1 ||
 		snap.Counters.PermissionDenied != 1 ||
@@ -100,13 +105,18 @@ func TestTrackerHTTPPushThrottlingPreservesExactCounters(t *testing.T) {
 	for i := 0; i < 25; i++ {
 		tr.RecordHTTPAuthFailure("/v1/admin/overview", "invalid_token")
 		tr.RecordHTTPNotFoundProbe("/.env")
+		tr.RecordTTSEnqueueError("g1", "queue_full")
+		tr.RecordDMRejected("u1", "slash")
 	}
 	snap := tr.Snapshot()
-	if snap.Counters.HTTPAuthFailures != 25 || snap.Counters.HTTPNotFoundProbes != 25 {
+	if snap.Counters.HTTPAuthFailures != 25 ||
+		snap.Counters.HTTPNotFoundProbes != 25 ||
+		snap.Counters.TTSEnqueueErrors != 25 ||
+		snap.Counters.DMRejected != 25 {
 		t.Fatalf("counters must stay exact under throttling: %+v", snap.Counters)
 	}
-	if len(snap.RecentEvents) != 2 {
-		t.Fatalf("expected 2 throttled ring entries within cooldown, got %d", len(snap.RecentEvents))
+	if len(snap.RecentEvents) != 4 {
+		t.Fatalf("expected 4 throttled ring entries within cooldown, got %d", len(snap.RecentEvents))
 	}
 }
 

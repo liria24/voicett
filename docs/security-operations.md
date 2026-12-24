@@ -13,6 +13,7 @@
 | `SECURITY_WEBHOOK_URL` | Secret | 未設定 | 管理者用プライベート Discord チャンネルの Webhook URL（`https://discord.com/api/webhooks/...` のみ受理）。未設定でも D1 記録・管理画面・MCP はすべて動作します。 |
 | `SECURITY_ALERT_MIN_SEVERITY` | Var | `medium` | Discord 通知を送る最小重要度（`low` / `medium` / `high` / `critical`）。 |
 | `SECURITY_RAILWAY_MONTHLY_USD_THRESHOLD` | Var | `15` | Railway 推計月額コストがこの閾値（USD）またはプラン付属クレジットの 90% を超えた際に `infra_anomaly` インシデントを起票します。 |
+| `SECURITY_RAILWAY_MEMORY_PRESSURE_MIB` | Var | `768` | Railway コンテナ全体の cgroup メモリ使用量（親 Go プロセス + 稼働中 TTS ワーカー + ページキャッシュ）が 2 バケット連続でこの閾値（MiB）を超過した際に `infra_anomaly` インシデントを起票します。 |
 | `SECURITY_ALLOWED_COUNTRIES` | Var | 未設定 | 管理者ログインを許可する ISO 3166-1 alpha-2 国コードのカンマ区切り（例: `JP`）。設定時、それ以外の国からのログインを即 `high` インシデント化します。 |
 
 設定後は管理画面 `/admin/security` 右上の **Test alert** ボタンで Webhook 疎通を確認できます。

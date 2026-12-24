@@ -266,7 +266,14 @@ func (s *Server) Handler() http.Handler {
 		if r.RequestURI != "*" {
 			h, pattern := mux.Handler(r)
 			if pattern != "" {
-				mux.ServeHTTP(w, r)
+				// Avoid a second ServeMux lookup for static routes (e.g. GET /health,
+				// GET /v1/admin/security); only wildcard routes need mux.ServeHTTP to
+				// populate PathValue parameters.
+				if strings.Contains(pattern, "{") {
+					mux.ServeHTTP(w, r)
+					return
+				}
+				h.ServeHTTP(w, r)
 				return
 			}
 			sw := &statusCaptureWriter{ResponseWriter: w, status: http.StatusOK}
@@ -603,7 +610,7 @@ func (s *Server) serveCachedAdminJSON(
 			expiresAt: time.Now().Add(ttl),
 		}
 		s.snapMu.Lock()
-		if len(s.snapCache) >= maxSnapCacheEntries {
+		if len(s.snapCache) > 0 {
 			nowClear := time.Now()
 			for k, v := range s.snapCache {
 				if !nowClear.Before(v.expiresAt) {
@@ -660,6 +667,17 @@ func extractBearerToken(r *http.Request) (string, bool) {
 	return token, token != ""
 }
 
+func isOIDCJWKSFetchError(err error) bool {
+	return errors.Is(err, oidc.ErrJWKSFetch)
+}
+
+func (s *Server) logAuthWarnRateLimited(msg string, path string, err error) {
+	nowNs := time.Now().UnixNano()
+	if prev := s.lastAuthWarnNs.Load(); nowNs-prev >= int64(time.Second) && s.lastAuthWarnNs.CompareAndSwap(prev, nowNs) {
+		s.logger.Warn(msg, slog.String("path", path), slog.Any("err", err))
+	}
+}
+
 func (s *Server) authenticateAdminOIDC(w http.ResponseWriter, r *http.Request) bool {
 	if s.cfg.OIDCVerifier == nil {
 		writeJSONError(w, http.StatusServiceUnavailable, "oidc_unavailable", "OIDC authentication is not configured")
@@ -674,13 +692,15 @@ func (s *Server) authenticateAdminOIDC(w http.ResponseWriter, r *http.Request) b
 		return false
 	}
 	if _, err := s.cfg.OIDCVerifier.Verify(r.Context(), token); err != nil {
+		if isOIDCJWKSFetchError(err) {
+			s.logAuthWarnRateLimited("admin oidc jwks unavailable", r.URL.Path, err)
+			writeJSONError(w, http.StatusServiceUnavailable, "jwks_unavailable", "OIDC verification temporarily unavailable")
+			return false
+		}
 		if tr := s.secTracker.Load(); tr != nil {
 			tr.RecordHTTPAuthFailure(r.URL.Path, "invalid_token")
 		}
-		nowNs := time.Now().UnixNano()
-		if prev := s.lastAuthWarnNs.Load(); nowNs-prev >= int64(time.Second) && s.lastAuthWarnNs.CompareAndSwap(prev, nowNs) {
-			s.logger.Warn("admin oidc auth rejected", slog.String("path", r.URL.Path), slog.Any("err", err))
-		}
+		s.logAuthWarnRateLimited("admin oidc auth rejected", r.URL.Path, err)
 		writeJSONError(w, http.StatusUnauthorized, "invalid_token", "OIDC authorization failed")
 		return false
 	}
@@ -706,7 +726,12 @@ func (s *Server) authenticateTelemetry(w http.ResponseWriter, r *http.Request) b
 		if _, err := s.cfg.OIDCVerifier.Verify(r.Context(), token); err == nil {
 			return true
 		} else if !allowStatic {
-			s.logger.Warn("telemetry oidc auth rejected", slog.Any("err", err))
+			if isOIDCJWKSFetchError(err) {
+				s.logAuthWarnRateLimited("telemetry oidc jwks unavailable", r.URL.Path, err)
+				writeJSONError(w, http.StatusServiceUnavailable, "jwks_unavailable", "OIDC verification temporarily unavailable")
+				return false
+			}
+			s.logAuthWarnRateLimited("telemetry oidc auth rejected", r.URL.Path, err)
 		}
 	}
 	if allowStatic && subtle.ConstantTimeCompare([]byte(token), []byte(bearerToken)) == 1 {

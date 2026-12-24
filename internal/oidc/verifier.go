@@ -41,6 +41,8 @@ var (
 	ErrInvalidClaims = errors.New("oidc: invalid claims")
 	// ErrKeyNotFound indicates the JWT kid was not present in the JWKS.
 	ErrKeyNotFound = errors.New("oidc: signing key not found")
+	// ErrJWKSFetch indicates an upstream network/HTTP failure fetching JWKS keys.
+	ErrJWKSFetch = errors.New("oidc: fetch jwks")
 )
 
 // Config configures the lightweight OIDC JWT/JWKS verifier.
@@ -410,7 +412,7 @@ func (v *Verifier) resolveKey(ctx context.Context, kid, alg string) (cachedKey, 
 		if ok {
 			return k, nil
 		}
-		return cachedKey{}, fmt.Errorf("oidc: fetch jwks: %w", err)
+		return cachedKey{}, fmt.Errorf("%w: %w", ErrJWKSFetch, err)
 	}
 
 	if k, ok := lookupCompatibleKey(keys, kid, alg); ok {

@@ -100,6 +100,7 @@ func (b *Bot) submitFeedback(
 	}
 
 	b.recordFeedbackCooldown(userID)
+	b.security.RecordFeedbackSubmitted(saved.ID)
 	b.logger.Info("received user feedback",
 		slog.Int64("feedback_id", saved.ID),
 		slog.String("category", saved.Category),

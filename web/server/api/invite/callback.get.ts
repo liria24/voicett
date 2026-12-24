@@ -9,7 +9,11 @@ import {
     verifySignedInviteState,
 } from "../../utils/invite-oauth";
 import { getRuntimeEnv } from "../../utils/runtime-env";
-import { extractRequestNetworkInfo, securityBurstTracker } from "../../utils/security-request";
+import {
+    extractRequestNetworkInfo,
+    securityBurstTracker,
+    shouldSampleBurstIncident,
+} from "../../utils/security-request";
 import { scheduleSecurityIncident } from "../../utils/security-store";
 
 const INVITE_STATE_FAIL_WINDOW_MS = 5 * 60_000;
@@ -52,7 +56,7 @@ export default defineHandler(async (event): Promise<InviteCallbackProps> => {
             `invite_state_fail:${ipKey}`,
             INVITE_STATE_FAIL_WINDOW_MS,
         );
-        if (hits >= INVITE_STATE_FAIL_THRESHOLD) {
+        if (shouldSampleBurstIncident(hits, INVITE_STATE_FAIL_THRESHOLD)) {
             scheduleSecurityIncident(
                 event,
                 env,

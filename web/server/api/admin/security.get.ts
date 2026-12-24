@@ -28,6 +28,7 @@ export default defineAdminApiHandler(
                 eventLimit,
                 includeEvents,
                 includeOrigins,
+                refresh,
             }),
             fetchOptionalBotSecurity(env, { includeBot, refresh }),
         ]);

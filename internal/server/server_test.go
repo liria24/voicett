@@ -20,9 +20,13 @@ import (
 
 type stubVerifier struct {
 	validToken string
+	forceErr   error
 }
 
 func (s stubVerifier) Verify(_ context.Context, rawToken string) (oidc.VerifiedClaims, error) {
+	if s.forceErr != nil {
+		return oidc.VerifiedClaims{}, s.forceErr
+	}
 	if rawToken == s.validToken {
 		return oidc.VerifiedClaims{
 			Issuer:  "https://oidc.cloudflare.com/accounts/acc123",
@@ -479,5 +483,27 @@ func TestAdminSecurityEndpointAndHTTPTracking(t *testing.T) {
 	}
 	if snap.Counters.HTTPNotFoundProbes != 1 {
 		t.Fatalf("http_not_found_probes = %d, want 1", snap.Counters.HTTPNotFoundProbes)
+	}
+}
+
+func TestAdminOIDCJWKSFetchErrorReturns503WithoutAuthFailureCount(t *testing.T) {
+	tr := security.NewTracker(nil)
+	srv := NewServer(Config{
+		OIDCVerifier: stubVerifier{forceErr: oidc.ErrJWKSFetch},
+	}, nil, nil)
+	srv.SetSecurityTracker(tr)
+	srv.SetAdminSecurityProvider(func(_ context.Context) (any, error) {
+		return tr.Snapshot(), nil
+	})
+
+	req := httptest.NewRequest(http.MethodGet, "/v1/admin/security", nil)
+	req.Header.Set("Authorization", "Bearer valid-looking-jwt")
+	rec := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(rec, req)
+	if rec.Code != http.StatusServiceUnavailable {
+		t.Fatalf("expected 503 on JWKS fetch error, got %d", rec.Code)
+	}
+	if got := tr.Snapshot().Counters.HTTPAuthFailures; got != 0 {
+		t.Fatalf("expected 0 http_auth_failures on JWKS fetch error, got %d", got)
 	}
 }

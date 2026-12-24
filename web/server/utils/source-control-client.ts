@@ -1183,12 +1183,12 @@ function aggregateScannerStatuses(
             continue;
         }
         existing.count += st.count;
-        if (st.status === "ok") {
-            existing.status = "ok";
-            existing.detail = undefined;
-        } else if (st.status === "error" && existing.status !== "ok") {
+        if (st.status === "error") {
             existing.status = "error";
             existing.detail = st.detail ?? existing.detail;
+        } else if (st.status === "ok" && existing.status !== "error") {
+            existing.status = "ok";
+            existing.detail = undefined;
         }
     }
     return Array.from(bySource.values());
@@ -2208,6 +2208,7 @@ async function fetchSingleRepoViaProvider(
 export interface FetchSourceControlOptions {
     state?: SourceControlThreadState;
     refresh?: boolean;
+    revalidate?: boolean;
     nowMs?: number;
     cacheOrigin?: string;
     waitUntil?: (promise: Promise<unknown>) => void;
@@ -2644,7 +2645,7 @@ export async function fetchSourceControlSnapshot(
             useEdgeCache: !options?.provider && !options?.fetchImpl,
         });
         if (hit) {
-            if (hit.stale) {
+            if (hit.stale && options?.revalidate !== false) {
                 const revalidate = fetchLiveSourceControlSnapshot(
                     env,
                     config,
