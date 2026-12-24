@@ -1,11 +1,14 @@
 package speech
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"net"
 	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -90,7 +93,7 @@ func runVoicevoxHelperProcess() {
 			}()
 		}
 	}
-	if strings.EqualFold(os.Getenv("VV_WATCH_STDIN"), "true") {
+	if strings.EqualFold(os.Getenv("VV_WATCH_STDIN"), "true") && os.Getenv("TEST_VV_IGNORE_STDIN") != "1" {
 		go func() {
 			_, _ = io.ReadAll(os.Stdin)
 			draining.Store(true)
@@ -115,6 +118,8 @@ func runVoicevoxHelperProcess() {
 			raw, _ := os.ReadFile(behFile)
 			mode := strings.TrimSpace(string(raw))
 			switch mode {
+			case "crash_on_tts":
+				os.Exit(2)
 			case "503_once":
 				_ = os.Remove(behFile)
 				w.Header().Set("Connection", "close")
@@ -1021,5 +1026,373 @@ func TestSupervisorBeforeStoppedSerializesBeforeRespawn(t *testing.T) {
 	}
 	if pids := readLines(pidLog); len(pids) != 2 {
 		t.Fatalf("expected 2 PIDs after serialized respawn, got %v", pids)
+	}
+}
+
+func TestWSS02HealthReadyDoesNotResetCrashCountAndTTSCrashAppliesBackoff(t *testing.T) {
+	pidDir, err := os.MkdirTemp("", "vvwss02-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(pidDir) })
+	pidLog := filepath.Join(pidDir, "pids.log")
+	behFile := filepath.Join(pidDir, "beh.txt")
+
+	if err := os.WriteFile(behFile, []byte("crash_on_tts"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	sup, _ := newTestHelperSupervisor(t, []string{
+		"TEST_VV_PID_LOG=" + pidLog,
+		"TEST_VV_TTS_BEHAVIOR=" + behFile,
+	}, 2*time.Second)
+	sup.spec.initialCrashBackoff = 120 * time.Millisecond
+	sup.spec.maxCrashBackoff = 480 * time.Millisecond
+	defer func() {
+		sCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		defer cancel()
+		_ = sup.Shutdown(sCtx)
+	}()
+
+	vv := NewVoicevoxClient("", nil, nil, nil, WithVoicevoxSupervisor(sup))
+
+	// Call #1: child #1 passes /health then crashes (exit 2) on /v1/tts -> RecoverFromError records failure,
+	// waits initial backoff (~120ms), spawns child #2 (which passes /health WITHOUT resetting crashCount!),
+	// and child #2 also crashes (exit 2) on /v1/tts -> crashCount escalates to 2 (next backoff ~240ms).
+	start1 := time.Now()
+	_, err1 := vv.SynthesizeRaw(context.Background(), SynthesisRequest{Text: "クラッシュ", StyleID: 3})
+	elapsed1 := time.Since(start1)
+	if err1 == nil {
+		t.Fatal("expected SynthesizeRaw to fail when child crashes on /v1/tts")
+	}
+	if elapsed1 < 80*time.Millisecond {
+		t.Fatalf("expected crash backoff during recovery after non-zero /v1/tts exit, elapsed=%s", elapsed1)
+	}
+
+	waitForSupervisorStopped(t, sup, 2*time.Second)
+	sup.mu.Lock()
+	ccAfterCrashes := sup.crashCount
+	sup.mu.Unlock()
+	if ccAfterCrashes < 2 {
+		t.Fatalf("expected crashCount >= 2 (not reset on /health), got %d", ccAfterCrashes)
+	}
+
+	// Remove crash trigger -> next SynthesizeRaw must wait exponential backoff (~240ms), then succeed
+	// and call MarkWorkSucceeded() to reset crashCount back to 0.
+	_ = os.Remove(behFile)
+	start2 := time.Now()
+	blob, err2 := vv.SynthesizeRaw(context.Background(), SynthesisRequest{Text: "復旧", StyleID: 3})
+	elapsed2 := time.Since(start2)
+	if err2 != nil || len(blob) == 0 {
+		t.Fatalf("expected SynthesizeRaw recovery after crash fixed, len=%d err=%v", len(blob), err2)
+	}
+	if elapsed2 < 150*time.Millisecond {
+		t.Fatalf("expected exponential backoff >= 150ms before respawn after 2 crashes, got %s", elapsed2)
+	}
+
+	sup.mu.Lock()
+	ccAfterSuccess := sup.crashCount
+	nextAllowed := sup.nextStartAllowed
+	sup.mu.Unlock()
+	if ccAfterSuccess != 0 || !nextAllowed.IsZero() {
+		t.Fatalf("expected MarkWorkSucceeded to reset crashCount=0 and backoff, got count=%d next=%v", ccAfterSuccess, nextAllowed)
+	}
+
+	// Clean 503 worker_draining exit (exit 0) must NOT increment crashCount.
+	if err := os.WriteFile(behFile, []byte("503_once"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if blob3, err3 := vv.SynthesizeRaw(context.Background(), SynthesisRequest{Text: "正常ドレイン", StyleID: 3}); err3 != nil || len(blob3) == 0 {
+		t.Fatalf("expected clean 503 recovery, len=%d err=%v", len(blob3), err3)
+	}
+	sup.mu.Lock()
+	ccAfterClean := sup.crashCount
+	sup.mu.Unlock()
+	if ccAfterClean != 0 {
+		t.Fatalf("clean 503 draining exit must not increment crashCount, got %d", ccAfterClean)
+	}
+}
+
+func TestWSS08RecoverFromErrorRespectsCallerContext(t *testing.T) {
+	sup, _ := newTestHelperSupervisor(t, []string{
+		"TEST_VV_IGNORE_STDIN=1",
+	}, 2*time.Second)
+	sup.spec.killGrace = 3 * time.Second
+	defer func() {
+		sCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		defer cancel()
+		_ = sup.Shutdown(sCtx)
+	}()
+
+	gen, err := sup.ensureRunningGen(context.Background())
+	if err != nil {
+		t.Fatalf("ensureRunningGen: %v", err)
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 80*time.Millisecond)
+	defer cancel()
+	start := time.Now()
+	recErr := sup.RecoverFromError(ctx, gen)
+	elapsed := time.Since(start)
+	if !errors.Is(recErr, context.DeadlineExceeded) {
+		t.Fatalf("expected context.DeadlineExceeded from RecoverFromError, got %v", recErr)
+	}
+	if elapsed > 600*time.Millisecond {
+		t.Fatalf("RecoverFromError ignored caller ctx deadline (elapsed=%s, killGrace=3s)", elapsed)
+	}
+}
+
+type failingOpusRescaler struct {
+	err error
+}
+
+func (f failingOpusRescaler) RescaleOpus24kMono([]byte, float64) ([]byte, error) {
+	return nil, f.err
+}
+
+func TestWSS12RouterRescaleFailureFallbackRecordsTelemetry(t *testing.T) {
+	tel := NewTelemetryCollector(TelemetryCollectorConfig{})
+	var calls atomic.Int32
+	prov := &callbackProvider{
+		name: ProviderChibi,
+		fn: func(_ context.Context, req SynthesisRequest) ([]byte, error) {
+			if calls.Add(1) == 2 && req.Text == "失敗テスト" {
+				return nil, errors.New("direct fallback failed")
+			}
+			return makeDummyOpusLE32(2), nil
+		},
+	}
+	router := NewRouter(nil, nil, []RouterOption{
+		WithRouterTelemetry(tel),
+		WithRouterOpusRescaler(failingOpusRescaler{err: errors.New("corrupt frame")}),
+	}, prov)
+
+	// 1. Rescale fails -> falls back to direct SynthesizeRaw -> telemetry records BOTH attempts.
+	blob, hit, err := router.Synthesize(context.Background(), SynthesisRequest{
+		Provider:      ProviderChibi,
+		VoiceID:       "mio",
+		Text:          "リスケール失敗",
+		VolumePercent: 150,
+	})
+	if err != nil || hit || len(blob) == 0 {
+		t.Fatalf("expected direct fallback success, hit=%v len=%d err=%v", hit, len(blob), err)
+	}
+	snap, err := tel.Snapshot(context.Background())
+	if err != nil {
+		t.Fatalf("Snapshot: %v", err)
+	}
+	chibiStats := snap.CurrentWindow.Providers[ProviderChibi]
+	if chibiStats.Requests != 2 || chibiStats.Errors != 0 {
+		t.Fatalf("expected telemetry to record both canonical and fallback synthesis (req=2, err=0), got %+v", chibiStats)
+	}
+
+	// 2. When direct fallback errors, telemetry records the error.
+	calls.Store(0)
+	_, _, err = router.Synthesize(context.Background(), SynthesisRequest{
+		Provider:      ProviderChibi,
+		VoiceID:       "mio",
+		Text:          "失敗テスト",
+		VolumePercent: 150,
+	})
+	if err == nil {
+		t.Fatal("expected direct fallback error")
+	}
+	snap2, err := tel.Snapshot(context.Background())
+	if err != nil {
+		t.Fatalf("Snapshot 2: %v", err)
+	}
+	chibiStats2 := snap2.CurrentWindow.Providers[ProviderChibi]
+	if chibiStats2.Requests != 4 || chibiStats2.Errors != 1 {
+		t.Fatalf("expected telemetry to record fallback error (req=4, err=1), got %+v", chibiStats2)
+	}
+}
+
+type callbackProvider struct {
+	name string
+	fn   func(ctx context.Context, req SynthesisRequest) ([]byte, error)
+}
+
+func (c *callbackProvider) Name() string { return c.name }
+func (c *callbackProvider) SynthesizeRaw(ctx context.Context, req SynthesisRequest) ([]byte, error) {
+	return c.fn(ctx, req)
+}
+
+func TestWSSP05SyncCatalogIfNeededAppliesFailureBackoff(t *testing.T) {
+	var failMode atomic.Bool
+	failMode.Store(true)
+	var speakerHits atomic.Int32
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/speakers" {
+			speakerHits.Add(1)
+			if failMode.Load() {
+				w.WriteHeader(http.StatusInternalServerError)
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`[{"name":"ずんだもん","speaker_uuid":"z","styles":[{"id":3,"name":"ノーマル","type":"talk"}]}]`))
+			return
+		}
+		w.WriteHeader(http.StatusNotFound)
+	}))
+	defer srv.Close()
+
+	var clockMu sync.Mutex
+	now := time.Date(2026, 12, 24, 0, 0, 0, 0, time.UTC)
+	clock := func() time.Time {
+		clockMu.Lock()
+		defer clockMu.Unlock()
+		return now
+	}
+	advance := func(d time.Duration) {
+		clockMu.Lock()
+		now = now.Add(d)
+		clockMu.Unlock()
+	}
+
+	cat := NewSpeakerCatalog(nil, nil)
+	vv := NewVoicevoxClient(srv.URL, nil, nil, nil,
+		WithSpeakerCatalog(cat),
+		WithVoicevoxClock(clock),
+	)
+	vv.catalogSyncInitialBackoff = 30 * time.Second
+	vv.catalogSyncMaxBackoff = 2 * time.Minute
+
+	waitSyncIdle := func() {
+		t.Helper()
+		deadline := time.Now().Add(2 * time.Second)
+		for time.Now().Before(deadline) && vv.catalogSyncInFlight.Load() {
+			time.Sleep(5 * time.Millisecond)
+		}
+	}
+
+	// 1. First failure schedules 30s backoff.
+	vv.SyncCatalogIfNeeded()
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) && speakerHits.Load() < 1 {
+		time.Sleep(5 * time.Millisecond)
+	}
+	waitSyncIdle()
+	if speakerHits.Load() != 1 {
+		t.Fatalf("expected 1 speaker hit, got %d", speakerHits.Load())
+	}
+
+	// Repeated calls inside 30s backoff must NOT hit /speakers.
+	advance(10 * time.Second)
+	for range 5 {
+		vv.SyncCatalogIfNeeded()
+	}
+	time.Sleep(30 * time.Millisecond)
+	if speakerHits.Load() != 1 {
+		t.Fatalf("expected backoff to suppress retries within 30s, got %d hits", speakerHits.Load())
+	}
+
+	// 2. Past 30s -> 2nd failure doubles backoff to 60s.
+	advance(21 * time.Second)
+	vv.SyncCatalogIfNeeded()
+	deadline = time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) && speakerHits.Load() < 2 {
+		time.Sleep(5 * time.Millisecond)
+	}
+	waitSyncIdle()
+
+	// Within 60s doubled backoff -> suppressed.
+	advance(45 * time.Second)
+	vv.SyncCatalogIfNeeded()
+	time.Sleep(30 * time.Millisecond)
+	if speakerHits.Load() != 2 {
+		t.Fatalf("expected doubled 60s backoff to suppress retry at 45s, got %d hits", speakerHits.Load())
+	}
+
+	// 3. Past 60s with server healthy -> succeeds and resets backoff.
+	failMode.Store(false)
+	advance(20 * time.Second)
+	vv.SyncCatalogIfNeeded()
+	deadline = time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) && !cat.IsSynced() {
+		time.Sleep(10 * time.Millisecond)
+	}
+	waitSyncIdle()
+	if !cat.IsSynced() || speakerHits.Load() != 3 {
+		t.Fatalf("expected catalog synced on 3rd attempt: synced=%v hits=%d", cat.IsSynced(), speakerHits.Load())
+	}
+	vv.catalogSyncMu.Lock()
+	failures := vv.catalogSyncFailures
+	vv.catalogSyncMu.Unlock()
+	if failures != 0 {
+		t.Fatalf("expected failure counter reset after success, got %d", failures)
+	}
+}
+
+func TestWSSP07VoicevoxBeforeLoadCoalescedAndSkippedWhenRunning(t *testing.T) {
+	sup, _ := newTestHelperSupervisor(t, nil, 2*time.Second)
+	defer func() {
+		sCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		defer cancel()
+		_ = sup.Shutdown(sCtx)
+	}()
+
+	var beforeLoadCalls atomic.Int32
+	vv := NewVoicevoxClient("", nil, nil, nil,
+		WithVoicevoxSupervisor(sup),
+		WithVoicevoxMaxConcurrency(4),
+		WithVoicevoxBeforeLoad(func(_ context.Context) {
+			beforeLoadCalls.Add(1)
+			time.Sleep(30 * time.Millisecond)
+		}),
+	)
+
+	// 4 concurrent cold SynthesizeRaw calls must coalesce BeforeLoad to strictly 1 invocation.
+	var wg sync.WaitGroup
+	errs := make(chan error, 4)
+	for range 4 {
+		wg.Go(func() {
+			_, err := vv.SynthesizeRaw(context.Background(), SynthesisRequest{Text: "同時コールド起動", StyleID: 3})
+			errs <- err
+		})
+	}
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		if err != nil {
+			t.Fatalf("concurrent cold SynthesizeRaw failed: %v", err)
+		}
+	}
+	if got := beforeLoadCalls.Load(); got != 1 {
+		t.Fatalf("expected BeforeLoad called strictly once on concurrent cold start, got %d", got)
+	}
+
+	// Subsequent warm SynthesizeRaw calls while running must NOT re-invoke BeforeLoad.
+	for range 3 {
+		if _, err := vv.SynthesizeRaw(context.Background(), SynthesisRequest{Text: "ウォーム合成", StyleID: 3}); err != nil {
+			t.Fatalf("warm SynthesizeRaw failed: %v", err)
+		}
+	}
+	if got := beforeLoadCalls.Load(); got != 1 {
+		t.Fatalf("expected BeforeLoad skipped while voicevox-go is already running, got %d", got)
+	}
+}
+
+func TestWSSP08ReadAndNormalizeOpusBodyChunkedAndBE16(t *testing.T) {
+	le32 := makeDummyOpusLE32(3)
+	be16 := makeDummyOpusBE16(3)
+
+	// 1. Known Content-Length LE32.
+	got, err := readAndNormalizeOpusBody(bytes.NewReader(le32), int64(len(le32)), "application/x-length-prefixed-opus", maxSynthesisOpusBytes, "/v1/tts")
+	if err != nil || !bytes.Equal(got, le32) {
+		t.Fatalf("Content-Length LE32 mismatch: err=%v len=%d", err, len(got))
+	}
+
+	// 2. Chunked BE16 transcodes directly without extra copy.
+	gotBE, err := readAndNormalizeOpusBody(bytes.NewReader(be16), -1, "application/x-opus-framed", maxSynthesisOpusBytes, "/v1/tts")
+	if err != nil || !bytes.Equal(gotBE, le32) {
+		t.Fatalf("chunked BE16 mismatch: err=%v len=%d", err, len(gotBE))
+	}
+
+	// 3. Oversized (> opusBodyMaxPoolCap) chunked LE32 transfers buffer ownership cleanly.
+	bigLE32 := makeDummyOpusLE32(45000) // 45000 * 7 = 315,000 bytes > 256 KiB pool cap
+	gotBig, err := readAndNormalizeOpusBody(bytes.NewReader(bigLE32), -1, "application/x-length-prefixed-opus", maxSynthesisOpusBytes, "/v1/tts")
+	if err != nil || !bytes.Equal(gotBig, bigLE32) {
+		t.Fatalf("oversized chunked LE32 mismatch: err=%v len=%d want=%d", err, len(gotBig), len(bigLE32))
 	}
 }

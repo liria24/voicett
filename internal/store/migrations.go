@@ -189,6 +189,17 @@ var audioCacheMigrations = []migration{
 			 VALUES (1, 0, 0, 0, 0);`,
 		},
 	},
+	{
+		version: 2,
+		stmts: []string{
+			// Upgrade eviction indexes to covering indexes so cold-eviction batch scans
+			// never touch the opus_blob table B-tree pages.
+			`DROP INDEX IF EXISTS idx_audio_cache_seg_lfu;`,
+			`CREATE INDEX IF NOT EXISTS idx_audio_cache_seg_lfu ON audio_cache (segment, hit_score ASC, last_accessed_at ASC, cache_key ASC, byte_size, score_updated_at, created_at);`,
+			`DROP INDEX IF EXISTS idx_audio_cache_seg_lru;`,
+			`CREATE INDEX IF NOT EXISTS idx_audio_cache_seg_lru ON audio_cache (segment, last_accessed_at ASC, created_at ASC, cache_key ASC, byte_size, hit_score, score_updated_at);`,
+		},
+	},
 }
 
 func migrateMainDB(ctx context.Context, writer *sql.DB) error {

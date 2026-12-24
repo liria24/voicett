@@ -79,6 +79,13 @@ impl ChibiEngine {
         })
     }
 
+    /// Splits `sentence` into speakable `(phoneme_ids, stress)` utterances.
+    ///
+    /// Invariant: individual fragments that `yomi.read`, `layer1`, or `from_layer1` cannot
+    /// pronounce (such as isolated symbols, punctuation, or emoji) are intentionally skipped
+    /// by returning `Ok(())` after `shorter()` splitting so surrounding Japanese text in the
+    /// same message is still spoken cleanly. Callers rely on `synthesize()` checking
+    /// `if utts.is_empty()` to return `Err(...)` whenever no speakable phonemes remain overall.
     fn utterances(&self, sentence: &str, depth: usize, out: &mut Vec<(Vec<usize>, Vec<usize>)>) -> Result<(), String> {
         let trimmed = sentence.trim();
         if trimmed.is_empty() {
@@ -141,9 +148,14 @@ impl ChibiEngine {
             return Err("no speakable Japanese phonemes found in text".to_owned());
         }
 
+        let utt_count = utts.len();
         let mut audio: Vec<f32> = Vec::new();
-        for (ids, stress) in utts {
+        for (idx, (ids, stress)) in utts.into_iter().enumerate() {
             let chunk = self.tts.synthesize(&ids, &stress, &opts, None, None)?;
+            if audio.is_empty() {
+                let remaining = utt_count.saturating_sub(idx);
+                audio.reserve(chunk.audio.len().saturating_mul(remaining));
+            }
             audio.extend_from_slice(&chunk.audio);
         }
         if audio.is_empty() {

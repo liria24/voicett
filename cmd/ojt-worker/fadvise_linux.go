@@ -4,32 +4,24 @@ package main
 
 import (
 	"os"
-	"path/filepath"
+	"strings"
 
 	"golang.org/x/sys/unix"
 )
 
-var openJTalkDictFiles = []string{"sys.dic", "matrix.bin", "char.bin", "unk.dic"}
-
 func evictFilePageCache(path string) {
-	if path == "" {
+	p := strings.TrimSpace(path)
+	if p == "" {
 		return
 	}
-	f, err := os.Open(path)
+	f, err := os.Open(p)
 	if err != nil {
 		return
 	}
 	defer func() { _ = f.Close() }()
+	fi, err := f.Stat()
+	if err != nil || !fi.Mode().IsRegular() || fi.Size() <= 0 {
+		return
+	}
 	_ = unix.Fadvise(int(f.Fd()), 0, 0, unix.FADV_DONTNEED)
-}
-
-func evictOJTPageCache(dicDir string, voicePaths []string) {
-	for _, vp := range voicePaths {
-		evictFilePageCache(vp)
-	}
-	if dicDir != "" {
-		for _, name := range openJTalkDictFiles {
-			evictFilePageCache(filepath.Join(dicDir, name))
-		}
-	}
 }

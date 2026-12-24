@@ -87,8 +87,8 @@ func TestGuildSettingsDefaultAndPersistence(t *testing.T) {
 	if err := s.CacheReader().QueryRowContext(ctx, `SELECT COALESCE(MAX(version), 0) FROM schema_migrations;`).Scan(&cacheVersion); err != nil {
 		t.Fatalf("query audio_cache.db schema_migrations: %v", err)
 	}
-	if cacheVersion != 1 {
-		t.Fatalf("expected audio_cache.db schema_migrations version 1, got %d", cacheVersion)
+	if cacheVersion != 2 {
+		t.Fatalf("expected audio_cache.db schema_migrations version 2, got %d", cacheVersion)
 	}
 	if got := s.MainReader().Stats().MaxOpenConnections; got != 2 {
 		t.Fatalf("expected MainReader MaxOpenConnections=2, got %d", got)

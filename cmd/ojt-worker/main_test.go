@@ -140,6 +140,9 @@ func TestWorkerServerEndpointsValidationAndIdleExit(t *testing.T) {
 	if rec.Body.Len() != 14 {
 		t.Fatalf("expected 2x (4+3)=14 bytes streamed, got %d", rec.Body.Len())
 	}
+	if cl := rec.Header().Get("Content-Length"); cl != "14" {
+		t.Fatalf("expected Content-Length=14 for buffered TTS response, got %q", cl)
+	}
 	if eng.lastReq.text != "おはよう テスト" || eng.lastReq.speed != maxSpeedScale || eng.lastReq.pitch != minPitchScale || eng.lastReq.alpha == nil || *eng.lastReq.alpha != maxAlphaScale {
 		t.Fatalf("unexpected clamped req: %+v", eng.lastReq)
 	}
@@ -230,5 +233,89 @@ func TestOJTWorkerEventDrivenIdleTimer(t *testing.T) {
 	}
 	if !ws.draining.Load() {
 		t.Fatal("expected draining=true after idle timer exit")
+	}
+}
+
+func TestOJTWorkerUnloadContractAndIdleTimerStop(t *testing.T) {
+	voiceDir := t.TempDir()
+	eng := &fakeEngine{}
+	var exitCalls atomic.Int32
+	ws, err := newWorkerServer(voiceDir, eng, time.Minute, nil, func() {
+		exitCalls.Add(1)
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ws.startIdleTimer()
+	defer ws.stopIdleTimer()
+	handler := ws.handler()
+
+	// all:true with exit_when_idle:false unloads voices without draining or exiting.
+	rec := httptest.NewRecorder()
+	handler.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/v1/unload", bytes.NewReader([]byte(`{"all":true,"exit_when_idle":false}`))))
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"exiting":false`) {
+		t.Fatalf("unexpected unload(exit_when_idle=false) response: code=%d body=%s", rec.Code, rec.Body.String())
+	}
+	if eng.unloads.Load() != 1 || ws.draining.Load() || exitCalls.Load() != 0 {
+		t.Fatalf("unexpected state after unload(exit_when_idle=false): unloads=%d draining=%v exits=%d",
+			eng.unloads.Load(), ws.draining.Load(), exitCalls.Load())
+	}
+
+	ws.inFlightMu.Lock()
+	timerBefore := ws.idleTimer
+	genBefore := ws.idleTimerGen
+	ws.inFlightMu.Unlock()
+	if timerBefore == nil {
+		t.Fatal("expected idle timer still armed after exit_when_idle=false")
+	}
+
+	// exit_when_idle:true stops the idle timer, marks draining, and triggers exit.
+	rec = httptest.NewRecorder()
+	handler.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/v1/unload", bytes.NewReader([]byte(`{"all":true,"exit_when_idle":true}`))))
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"exiting":true`) {
+		t.Fatalf("unexpected unload(exit_when_idle=true) response: code=%d body=%s", rec.Code, rec.Body.String())
+	}
+	ws.inFlightMu.Lock()
+	timerAfter := ws.idleTimer
+	genAfter := ws.idleTimerGen
+	ws.inFlightMu.Unlock()
+	if timerAfter != nil || genAfter <= genBefore {
+		t.Fatalf("expected stopIdleTimerLocked called on exit_when_idle=true: timer=%v gen=%d->%d", timerAfter, genBefore, genAfter)
+	}
+	deadline := time.Now().Add(time.Second)
+	for time.Now().Before(deadline) && exitCalls.Load() == 0 {
+		time.Sleep(5 * time.Millisecond)
+	}
+	if exitCalls.Load() != 1 {
+		t.Fatalf("expected triggerExit called once, got %d", exitCalls.Load())
+	}
+}
+
+func TestEvictOJTPageCacheExcludesSharedDictFiles(t *testing.T) {
+	orig := evictFilePageCacheFn
+	defer func() { evictFilePageCacheFn = orig }()
+
+	var evicted []string
+	evictFilePageCacheFn = func(path string) {
+		evicted = append(evicted, path)
+	}
+
+	evictOJTPageCache([]string{"/usr/share/hts-voice/mei/mei_normal.htsvoice", ""})
+	if len(evicted) != 1 || evicted[0] != "/usr/share/hts-voice/mei/mei_normal.htsvoice" {
+		t.Fatalf("expected only private .htsvoice path evicted, got %v", evicted)
+	}
+	for _, p := range evicted {
+		for _, dictFile := range []string{"sys.dic", "matrix.bin", "char.bin", "unk.dic"} {
+			if strings.Contains(p, dictFile) {
+				t.Fatalf("ojt-worker must not evict shared naist-jdic file %q (got %v)", dictFile, evicted)
+			}
+		}
+	}
+}
+
+func TestOJTWorkerHTTPServerTimeouts(t *testing.T) {
+	srv := newWorkerHTTPServer(http.NewServeMux())
+	if srv.ReadHeaderTimeout <= 0 || srv.ReadTimeout <= 0 || srv.WriteTimeout <= 0 || srv.IdleTimeout <= 0 {
+		t.Fatalf("expected all worker HTTP timeouts configured, got %+v", srv)
 	}
 }

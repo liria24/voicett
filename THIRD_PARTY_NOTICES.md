@@ -94,4 +94,4 @@ This repository and its container image bundle or integrate the following third-
     - `/var/lib/chibi/chibi-yomi-int8.gguf` (`11,232,544` bytes, SHA-256: `340682bf27f951d72f36e963c93589c1267a05eaee698f82f9c539dc345feebc`)
     - `/var/lib/chibi/words.tsv` (`193,974` bytes, SHA-256: `81fe65501b38d1428b8b23b721163d4cd80a2add9789f30fa1b66f799c0e5c3e`)
 - License text in container image: `/usr/share/licenses/voicett/chibi/LICENSE` (SHA-256: `36dbd4235ba07efde1f88e70f553403b04a0d964892d21afbcdb28f41bcd3bd8`).
-- Bundled as a static C ABI bridge (`libchibi_tts_c.a`) linked into `voicett`; GGUF weights are memory-mapped on demand and unmapped when idle or when no voice channels are active.
+- Bundled as a static C ABI bridge (`libchibi_tts_c.a`) linked into the isolated `/usr/local/bin/chibi-worker` subprocess (`voicett` itself is built with `-tags nochibi`); GGUF weights are memory-mapped on demand inside `chibi-worker` and released when the worker exits on idle or when no voice channels are active.

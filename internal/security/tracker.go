@@ -1,6 +1,7 @@
 package security
 
 import (
+	"math"
 	"slices"
 	"strings"
 	"sync"
@@ -14,6 +15,7 @@ const (
 	maxProbeEvents          = 16
 	maxFieldRunes           = 128
 	defaultHTTPPushCooldown = time.Second
+	throttleUnset           = math.MinInt64
 )
 
 // Counters holds cumulative process-lifetime security counters.
@@ -65,6 +67,7 @@ type ringEvent struct {
 // floods cannot evict Discord or authenticated audit signals, and noisy HTTP ring pushes are
 // rate-limited while keeping atomic counters exact.
 type Tracker struct {
+	startedAt        time.Time
 	startedAtStr     string
 	nowFn            func() time.Time
 	httpPushCooldown atomic.Int64
@@ -104,11 +107,19 @@ func NewTracker(nowFn func() time.Time) *Tracker {
 	if nowFn == nil {
 		nowFn = time.Now
 	}
+	startedAt := nowFn()
 	tr := &Tracker{
-		startedAtStr: nowFn().UTC().Format(time.RFC3339),
+		startedAt:    startedAt,
+		startedAtStr: startedAt.UTC().Format(time.RFC3339),
 		nowFn:        nowFn,
 	}
 	tr.httpPushCooldown.Store(int64(defaultHTTPPushCooldown))
+	tr.lastAuthPushNs.Store(throttleUnset)
+	tr.lastProbePushNs.Store(throttleUnset)
+	tr.lastStaticBearerPushNs.Store(throttleUnset)
+	tr.lastTTSErrPushNs.Store(throttleUnset)
+	tr.lastDMPushNs.Store(throttleUnset)
+	tr.lastPermPushNs.Store(throttleUnset)
 	return tr
 }
 
@@ -159,11 +170,11 @@ func (t *Tracker) RecordDMRejected(actor, detail string) {
 		return
 	}
 	t.dmRejected.Add(1)
-	now := t.nowFn().UTC()
+	now := t.nowFn()
 	if !t.allowThrottledPush(&t.lastDMPushNs, now) {
 		return
 	}
-	t.pushSignalAt(now, "dm_rejected", "", actor, detail, false)
+	t.pushSignalAt(now.UTC(), "dm_rejected", "", actor, detail, false)
 }
 
 func (t *Tracker) RecordPermissionDenied(guildID, actor, detail string) {
@@ -171,11 +182,11 @@ func (t *Tracker) RecordPermissionDenied(guildID, actor, detail string) {
 		return
 	}
 	t.permissionDenied.Add(1)
-	now := t.nowFn().UTC()
+	now := t.nowFn()
 	if !t.allowThrottledPush(&t.lastPermPushNs, now) {
 		return
 	}
-	t.pushSignalAt(now, "permission_denied", guildID, actor, detail, false)
+	t.pushSignalAt(now.UTC(), "permission_denied", guildID, actor, detail, false)
 }
 
 func (t *Tracker) RecordFeedbackCooldownHit(guildID, actor string) {
@@ -223,11 +234,11 @@ func (t *Tracker) RecordTTSEnqueueError(guildID, detail string) {
 		return
 	}
 	t.ttsEnqueueErrors.Add(1)
-	now := t.nowFn().UTC()
+	now := t.nowFn()
 	if !t.allowThrottledPush(&t.lastTTSErrPushNs, now) {
 		return
 	}
-	t.pushSignalAt(now, "tts_enqueue_error", guildID, "", detail, false)
+	t.pushSignalAt(now.UTC(), "tts_enqueue_error", guildID, "", detail, false)
 }
 
 func (t *Tracker) RecordHTTPAuthFailure(path, code string) {
@@ -235,11 +246,11 @@ func (t *Tracker) RecordHTTPAuthFailure(path, code string) {
 		return
 	}
 	t.httpAuthFailures.Add(1)
-	now := t.nowFn().UTC()
+	now := t.nowFn()
 	if !t.allowThrottledPush(&t.lastAuthPushNs, now) {
 		return
 	}
-	t.pushSignalAt(now, "http_auth_failure", sanitizePath(path), "", code, true)
+	t.pushSignalAt(now.UTC(), "http_auth_failure", sanitizePath(path), "", code, true)
 }
 
 func (t *Tracker) RecordHTTPStaticBearerUse(path string) {
@@ -247,11 +258,11 @@ func (t *Tracker) RecordHTTPStaticBearerUse(path string) {
 		return
 	}
 	t.httpStaticBearerUses.Add(1)
-	now := t.nowFn().UTC()
+	now := t.nowFn()
 	if !t.allowThrottledPush(&t.lastStaticBearerPushNs, now) {
 		return
 	}
-	t.pushSignalAt(now, "http_static_bearer", sanitizePath(path), "", "static_bearer_accepted", true)
+	t.pushSignalAt(now.UTC(), "http_static_bearer", sanitizePath(path), "", "static_bearer_accepted", true)
 }
 
 func (t *Tracker) RecordHTTPNotFoundProbe(path string) {
@@ -259,12 +270,12 @@ func (t *Tracker) RecordHTTPNotFoundProbe(path string) {
 		return
 	}
 	t.httpNotFoundProbes.Add(1)
-	now := t.nowFn().UTC()
+	now := t.nowFn()
 	if !t.allowThrottledPush(&t.lastProbePushNs, now) {
 		return
 	}
 	ev := ringEvent{
-		ts:     now,
+		ts:     now.UTC(),
 		kind:   "http_not_found",
 		target: clampField(sanitizePath(path), maxFieldRunes, true),
 		detail: "not_found",
@@ -360,12 +371,22 @@ func (t *Tracker) allowThrottledPush(lastNs *atomic.Int64, now time.Time) bool {
 	if cooldown <= 0 {
 		return true
 	}
-	nowNs := now.UnixNano()
-	prev := lastNs.Load()
-	if prev != 0 && nowNs-prev < cooldown {
-		return false
+	// Use elapsed duration relative to t.startedAt so Go's monotonic clock governs throttling
+	// in production (immune to NTP wall-clock jumps), while also handling non-monotonic clocks
+	// jumping backward without locking out throttling.
+	elapsed := int64(now.Sub(t.startedAt))
+	if elapsed == throttleUnset {
+		elapsed++
 	}
-	return lastNs.CompareAndSwap(prev, nowNs)
+	for {
+		prev := lastNs.Load()
+		if prev != throttleUnset && elapsed >= prev && elapsed-prev < cooldown {
+			return false
+		}
+		if lastNs.CompareAndSwap(prev, elapsed) {
+			return true
+		}
+	}
 }
 
 func (t *Tracker) pushSignal(kind, target, actor, detail string, detachTarget bool) {

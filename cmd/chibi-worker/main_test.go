@@ -112,6 +112,9 @@ func TestChibiWorkerServerEndpointsValidationAndIdleExit(t *testing.T) {
 	if rec.Body.Len() != 14 {
 		t.Fatalf("expected 2x (4+3)=14 bytes streamed, got %d", rec.Body.Len())
 	}
+	if cl := rec.Header().Get("Content-Length"); cl != "14" {
+		t.Fatalf("expected Content-Length=14 for buffered TTS response, got %q", cl)
+	}
 	if eng.lastReq.voiceID != "mio" || eng.lastReq.speed != maxSpeedScale || eng.lastReq.pitch != minPitchScale {
 		t.Fatalf("unexpected clamped req: %+v", eng.lastReq)
 	}
@@ -170,5 +173,58 @@ func TestChibiWorkerEventDrivenIdleTimer(t *testing.T) {
 	}
 	if !ws.draining.Load() {
 		t.Fatal("expected draining=true after idle timer exit")
+	}
+}
+
+func TestChibiWorkerUnloadExitsOnlyOnExitWhenIdle(t *testing.T) {
+	eng := &fakeChibiEngine{}
+	var exitCalls atomic.Int32
+	ws := newWorkerServer(eng, time.Minute, nil, func() {
+		exitCalls.Add(1)
+	})
+	ws.startIdleTimer()
+	defer ws.stopIdleTimer()
+	handler := ws.handler()
+
+	// all:true with exit_when_idle:false must NOT drain or exit chibi-worker.
+	rec := httptest.NewRecorder()
+	handler.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/v1/unload", bytes.NewReader([]byte(`{"all":true,"exit_when_idle":false}`))))
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"exiting":false`) {
+		t.Fatalf("expected exiting=false for all=true,exit_when_idle=false, got code=%d body=%s", rec.Code, rec.Body.String())
+	}
+	if ws.draining.Load() || exitCalls.Load() != 0 {
+		t.Fatalf("expected worker still healthy and non-exiting: draining=%v exits=%d", ws.draining.Load(), exitCalls.Load())
+	}
+	recHealth := httptest.NewRecorder()
+	handler.ServeHTTP(recHealth, httptest.NewRequest(http.MethodGet, "/health", nil))
+	if recHealth.Code != http.StatusOK {
+		t.Fatalf("expected /health 200 after all=true,exit_when_idle=false, got %d", recHealth.Code)
+	}
+
+	// exit_when_idle:true stops idle timer, marks draining, and triggers exit.
+	rec = httptest.NewRecorder()
+	handler.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/v1/unload", bytes.NewReader([]byte(`{"all":false,"exit_when_idle":true}`))))
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"exiting":true`) {
+		t.Fatalf("expected exiting=true for exit_when_idle=true, got code=%d body=%s", rec.Code, rec.Body.String())
+	}
+	ws.inFlightMu.Lock()
+	timerAfter := ws.idleTimer
+	ws.inFlightMu.Unlock()
+	if timerAfter != nil || !ws.draining.Load() {
+		t.Fatalf("expected idle timer stopped and draining=true, timer=%v draining=%v", timerAfter, ws.draining.Load())
+	}
+	deadline := time.Now().Add(time.Second)
+	for time.Now().Before(deadline) && exitCalls.Load() == 0 {
+		time.Sleep(5 * time.Millisecond)
+	}
+	if exitCalls.Load() != 1 {
+		t.Fatalf("expected triggerExit called once, got %d", exitCalls.Load())
+	}
+}
+
+func TestChibiWorkerHTTPServerTimeouts(t *testing.T) {
+	srv := newWorkerHTTPServer(http.NewServeMux())
+	if srv.ReadHeaderTimeout <= 0 || srv.ReadTimeout <= 0 || srv.WriteTimeout <= 0 || srv.IdleTimeout <= 0 {
+		t.Fatalf("expected all worker HTTP timeouts configured, got %+v", srv)
 	}
 }

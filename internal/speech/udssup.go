@@ -79,6 +79,7 @@ type managedProcess struct {
 	closePipeOnce sync.Once
 	stopStarted   atomic.Bool
 	expectedStop  atomic.Bool
+	recovering    atomic.Bool
 	stderr        *stderrRingBuffer
 	waitDone      chan struct{}
 	waitErr       error
@@ -144,6 +145,7 @@ type udsProcessSupervisor struct {
 	stopTimerGen     uint64
 	crashCount       int
 	nextStartAllowed time.Time
+	beforeStartFn    func(ctx context.Context)
 }
 
 func (s *udsProcessSupervisor) init(spec udsProcessSpec, logger *slog.Logger) {
@@ -436,6 +438,36 @@ func (s *udsProcessSupervisor) isClosed() bool {
 	return closed
 }
 
+// SetBeforeStart registers a hook invoked once inside coalesced cold startup right before
+// spawning the worker subprocess (never called when the worker is already running).
+func (s *udsProcessSupervisor) SetBeforeStart(fn func(ctx context.Context)) {
+	if s == nil {
+		return
+	}
+	s.mu.Lock()
+	s.beforeStartFn = fn
+	s.mu.Unlock()
+}
+
+func (s *udsProcessSupervisor) beforeStartHook() func(ctx context.Context) {
+	s.mu.Lock()
+	fn := s.beforeStartFn
+	s.mu.Unlock()
+	return fn
+}
+
+// MarkWorkSucceeded resets crash backoff once the worker has successfully served a real
+// synthesis or prewarm request (rather than immediately on /health readiness).
+func (s *udsProcessSupervisor) MarkWorkSucceeded() {
+	if s == nil {
+		return
+	}
+	s.mu.Lock()
+	s.crashCount = 0
+	s.nextStartAllowed = time.Time{}
+	s.mu.Unlock()
+}
+
 // RecoverFromError handles a retryable socket error or 503 worker_draining returned by failedGen,
 // waiting for the draining/dying child to fully exit before spawning a fresh generation.
 func (s *udsProcessSupervisor) RecoverFromError(ctx context.Context, failedGen uint64) error {
@@ -449,7 +481,7 @@ func (s *udsProcessSupervisor) RecoverFromError(ctx context.Context, failedGen u
 	}
 	if s.state == StateRunning && s.proc != nil && s.proc.gen == failedGen {
 		mp = s.proc
-		mp.expectedStop.Store(true)
+		mp.recovering.Store(true)
 		s.state = StateStopping
 		s.stoppingDone = mp.waitDone
 	}
@@ -457,7 +489,7 @@ func (s *udsProcessSupervisor) RecoverFromError(ctx context.Context, failedGen u
 
 	if mp != nil {
 		if mp.stopStarted.CompareAndSwap(false, true) {
-			s.stopProcess(mp, false)
+			s.stopProcessWithCtx(ctx, mp, false)
 		} else {
 			select {
 			case <-mp.waitDone:
@@ -466,6 +498,9 @@ func (s *udsProcessSupervisor) RecoverFromError(ctx context.Context, failedGen u
 			}
 		}
 		s.CloseIdleConnections()
+	}
+	if err := ctx.Err(); err != nil {
+		return err
 	}
 	return s.EnsureRunning(ctx)
 }
@@ -671,6 +706,27 @@ func (s *udsProcessSupervisor) runStartup(attempt *startAttempt, attemptCtx cont
 		return
 	}
 
+	if beforeStart := s.beforeStartHook(); beforeStart != nil {
+		beforeStart(attemptCtx)
+		if err := attemptCtx.Err(); err != nil {
+			s.mu.Lock()
+			if s.starting == attempt {
+				s.starting = nil
+			}
+			if s.state == StateStarting {
+				s.state = StateStopped
+			}
+			closed := s.closed
+			s.mu.Unlock()
+			if closed {
+				attempt.err = ErrSupervisorClosed
+			} else {
+				attempt.err = err
+			}
+			return
+		}
+	}
+
 	mp, err := s.spawnProcess(gen)
 	if err != nil {
 		s.mu.Lock()
@@ -775,8 +831,6 @@ func (s *udsProcessSupervisor) runStartup(attempt *startAttempt, attemptCtx cont
 	}
 	s.state = StateRunning
 	s.starting = nil
-	s.crashCount = 0
-	s.nextStartAllowed = time.Time{}
 	attempt.gen = mp.gen
 	s.mu.Unlock()
 
@@ -849,7 +903,7 @@ func (s *udsProcessSupervisor) waitLoop(mp *managedProcess) {
 	)
 	s.mu.Lock()
 	wasCurrent = s.proc == mp
-	wasUnexpectedCrash = wasCurrent && s.state == StateRunning && !mp.expectedStop.Load() && err != nil
+	wasUnexpectedCrash = wasCurrent && !mp.expectedStop.Load() && (s.state == StateRunning || mp.recovering.Load()) && err != nil
 	if wasCurrent {
 		// Transition to StateStopping while running beforeStopped (e.g. page-cache eviction)
 		// so concurrent EnsureRunning() callers block on mp.waitDone and cannot race a fresh

@@ -22,10 +22,12 @@ import (
 )
 
 const (
-	maxSynthesisWAVBytes   int64 = 16 * 1024 * 1024
-	maxSynthesisOpusBytes  int64 = 8 * 1024 * 1024
-	defaultVoicevoxBitrate       = 24000
-	defaultCatalogSyncTTL        = 6 * time.Hour
+	maxSynthesisWAVBytes             int64 = 16 * 1024 * 1024
+	maxSynthesisOpusBytes            int64 = 8 * 1024 * 1024
+	defaultVoicevoxBitrate                 = 24000
+	defaultCatalogSyncTTL                  = 6 * time.Hour
+	defaultCatalogSyncInitialBackoff       = 30 * time.Second
+	defaultCatalogSyncMaxBackoff           = 10 * time.Minute
 
 	// DefaultPrewarmCooldown suppresses duplicate prewarms for the same style_id.
 	DefaultPrewarmCooldown = 30 * time.Second
@@ -159,6 +161,13 @@ type VoicevoxClient struct {
 	syncSF       singleflight.Group
 	synthSem     chan struct{}
 
+	catalogSyncInFlight       atomic.Bool
+	catalogSyncMu             sync.Mutex
+	catalogSyncFailures       int
+	catalogSyncNextAllowed    time.Time
+	catalogSyncInitialBackoff time.Duration
+	catalogSyncMaxBackoff     time.Duration
+
 	activityMu   sync.Mutex
 	inFlight     int
 	lastActivity time.Time
@@ -268,20 +277,25 @@ func NewVoicevoxClient(
 		client = wakeup.httpClient
 	}
 	c := &VoicevoxClient{
-		baseURL:    strings.TrimRight(strings.TrimSpace(baseURL), "/"),
-		httpClient: client,
-		wakeup:     wakeup,
-		store:      st,
-		maxCache:   DefaultTTSCacheMaxBytes,
-		catalogTTL: defaultCatalogSyncTTL,
-		logger:     logger.With(slog.String("component", "speech-voicevox")),
-		nowFn:      time.Now,
-		synthSem:   make(chan struct{}, DefaultVoicevoxMaxConcurrency),
+		baseURL:                   strings.TrimRight(strings.TrimSpace(baseURL), "/"),
+		httpClient:                client,
+		wakeup:                    wakeup,
+		store:                     st,
+		maxCache:                  DefaultTTSCacheMaxBytes,
+		catalogTTL:                defaultCatalogSyncTTL,
+		catalogSyncInitialBackoff: defaultCatalogSyncInitialBackoff,
+		catalogSyncMaxBackoff:     defaultCatalogSyncMaxBackoff,
+		logger:                    logger.With(slog.String("component", "speech-voicevox")),
+		nowFn:                     time.Now,
+		synthSem:                  make(chan struct{}, DefaultVoicevoxMaxConcurrency),
 	}
 	for _, opt := range opts {
 		if opt != nil {
 			opt(c)
 		}
+	}
+	if c.supervisor != nil && c.beforeLoad != nil {
+		c.supervisor.SetBeforeStart(c.beforeLoad)
 	}
 	return c
 }
@@ -407,7 +421,7 @@ func (c *VoicevoxClient) SynthesizeRaw(ctx context.Context, req SynthesisRequest
 		return nil, errors.New("speech: VOICEVOX_URL is not configured")
 	}
 
-	if c.beforeLoad != nil {
+	if c.supervisor == nil && c.beforeLoad != nil && (c.wakeup == nil || !c.wakeup.IsRecentlyAwake()) {
 		c.beforeLoad(ctx)
 	}
 	endActivity := c.beginActivity()
@@ -456,7 +470,9 @@ func (c *VoicevoxClient) SynthesizeRaw(ctx context.Context, req SynthesisRequest
 		}
 	}
 
-	if c.supervisor == nil && c.wakeup != nil {
+	if c.supervisor != nil {
+		c.supervisor.MarkWorkSucceeded()
+	} else if c.wakeup != nil {
 		c.wakeup.MarkAwake()
 	}
 	if c.prewarm != nil {
@@ -523,11 +539,8 @@ func (c *VoicevoxClient) postV1TTS(ctx context.Context, norm SynthesisRequest) (
 		}
 	}
 
-	raw, err := readBoundedOpusBody(resp.Body, resp.ContentLength, maxSynthesisOpusBytes)
+	opusBlob, err := readAndNormalizeOpusBody(resp.Body, resp.ContentLength, resp.Header.Get("Content-Type"), maxSynthesisOpusBytes, "/v1/tts")
 	if err != nil {
-		if !errors.Is(err, errOpusBodyTooLarge) {
-			return nil, "", &voicevoxTransportError{op: "/v1/tts", err: err}
-		}
 		return nil, "", err
 	}
 	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
@@ -540,10 +553,6 @@ func (c *VoicevoxClient) postV1TTS(ctx context.Context, norm SynthesisRequest) (
 		populateVoicevoxMetrics(sink, resp.Header, resp.Trailer)
 	}
 
-	opusBlob, err := normalizeOpusResponse(resp.Header.Get("Content-Type"), raw)
-	if err != nil {
-		return nil, "", err
-	}
 	return opusBlob, modelID, nil
 }
 
@@ -646,11 +655,70 @@ func readBoundedOpusBody(body io.Reader, contentLength, maxBytes int64) ([]byte,
 		}
 		return nil, errOpusBodyTooLarge
 	}
-	out := bytes.Clone(buf.Bytes())
-	if buf.Cap() <= opusBodyMaxPoolCap {
-		buf.Reset()
-		opusBodyBufPool.Put(buf)
+	if buf.Cap() > opusBodyMaxPoolCap {
+		// Oversized buffer is not returned to opusBodyBufPool, so hand off ownership without copying.
+		raw := buf.Bytes()
+		return raw[:len(raw):len(raw)], nil
 	}
+	out := bytes.Clone(buf.Bytes())
+	buf.Reset()
+	opusBodyBufPool.Put(buf)
+	return out, nil
+}
+
+func readAndNormalizeOpusBody(body io.Reader, contentLength int64, contentType string, maxBytes int64, op string) ([]byte, error) {
+	if contentLength > maxBytes {
+		return nil, errOpusBodyTooLarge
+	}
+	if contentLength > 0 {
+		raw, err := readBoundedOpusBody(body, contentLength, maxBytes)
+		if err != nil {
+			if !errors.Is(err, errOpusBodyTooLarge) {
+				return nil, &voicevoxTransportError{op: op, err: err}
+			}
+			return nil, err
+		}
+		return normalizeOpusResponse(contentType, raw)
+	}
+
+	buf := opusBodyBufPool.Get().(*bytes.Buffer)
+	buf.Reset()
+	releaseBuf := func() {
+		if buf.Cap() <= opusBodyMaxPoolCap {
+			buf.Reset()
+			opusBodyBufPool.Put(buf)
+		}
+	}
+	_, err := buf.ReadFrom(io.LimitReader(body, maxBytes+1))
+	if err != nil {
+		releaseBuf()
+		return nil, &voicevoxTransportError{op: op, err: fmt.Errorf("voicevox read /v1/tts body: %w", err)}
+	}
+	if int64(buf.Len()) > maxBytes {
+		releaseBuf()
+		return nil, errOpusBodyTooLarge
+	}
+	raw := buf.Bytes()
+	if len(raw) == 0 {
+		releaseBuf()
+		return nil, errors.New("voicevox /v1/tts returned empty opus stream")
+	}
+	ct := strings.ToLower(contentType)
+	if strings.Contains(ct, "application/x-opus-framed") {
+		out, normErr := transcodeBE16OpusToLE32(raw)
+		releaseBuf()
+		return out, normErr
+	}
+	if normErr := validateLE32OpusStream(raw); normErr != nil {
+		releaseBuf()
+		return nil, normErr
+	}
+	if buf.Cap() > opusBodyMaxPoolCap {
+		return raw[:len(raw):len(raw)], nil
+	}
+	out := bytes.Clone(raw)
+	buf.Reset()
+	opusBodyBufPool.Put(buf)
 	return out, nil
 }
 
@@ -743,7 +811,7 @@ func (c *VoicevoxClient) Prewarm(ctx context.Context, styleIDs []int, unclaimed 
 		return errors.New("speech: VOICEVOX_URL is not configured")
 	}
 
-	if c.beforeLoad != nil {
+	if c.supervisor == nil && c.beforeLoad != nil && (c.wakeup == nil || !c.wakeup.IsRecentlyAwake()) {
 		c.beforeLoad(ctx)
 	}
 	endActivity := c.beginActivity()
@@ -783,7 +851,9 @@ func (c *VoicevoxClient) Prewarm(ctx context.Context, styleIDs []int, unclaimed 
 		}
 	}
 
-	if c.supervisor == nil && c.wakeup != nil {
+	if c.supervisor != nil {
+		c.supervisor.MarkWorkSucceeded()
+	} else if c.wakeup != nil {
 		c.wakeup.MarkAwake()
 	}
 	if c.prewarm != nil {
@@ -1038,26 +1108,73 @@ func (c *VoicevoxClient) SyncCatalog(ctx context.Context) error {
 }
 
 // SyncCatalogIfNeeded triggers a non-blocking singleflight background speaker catalog refresh
-// only when the catalog is missing/stale and voicevox-go is already known to be awake.
+// only when the catalog is missing/stale, voicevox-go is already known to be awake, and any
+// failure backoff window has elapsed.
 func (c *VoicevoxClient) SyncCatalogIfNeeded() {
-	if c.catalog == nil || !c.catalog.NeedsSync(c.nowFn(), c.catalogTTL) {
+	now := c.nowFn()
+	if c.catalog == nil || !c.catalog.NeedsSync(now, c.catalogTTL) {
 		return
 	}
 	if c.supervisor != nil && !c.supervisor.IsRunning() {
 		return
 	}
+	c.catalogSyncMu.Lock()
+	if !c.catalogSyncNextAllowed.IsZero() && now.Before(c.catalogSyncNextAllowed) {
+		c.catalogSyncMu.Unlock()
+		return
+	}
+	c.catalogSyncMu.Unlock()
+	if !c.catalogSyncInFlight.CompareAndSwap(false, true) {
+		return
+	}
 	go func() {
+		defer c.catalogSyncInFlight.Store(false)
 		_, _, _ = c.syncSF.Do("sync-speakers", func() (any, error) {
 			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 			defer cancel()
 			if err := c.SyncCatalog(ctx); err != nil {
+				c.recordCatalogSyncFailure()
 				c.logger.Debug("background speaker catalog sync failed", slog.Any("err", err))
 				return nil, err
 			}
+			c.resetCatalogSyncBackoff()
 			c.logger.Info("synced dynamic voicevox speaker catalog", slog.Int("styles", len(c.catalog.All())))
 			return nil, nil
 		})
 	}()
+}
+
+func (c *VoicevoxClient) recordCatalogSyncFailure() {
+	c.catalogSyncMu.Lock()
+	defer c.catalogSyncMu.Unlock()
+	c.catalogSyncFailures++
+	base := c.catalogSyncInitialBackoff
+	if base <= 0 {
+		base = defaultCatalogSyncInitialBackoff
+	}
+	maxBackoff := c.catalogSyncMaxBackoff
+	if maxBackoff <= 0 {
+		maxBackoff = defaultCatalogSyncMaxBackoff
+	}
+	delay := base
+	for i := 1; i < c.catalogSyncFailures; i++ {
+		delay *= 2
+		if delay >= maxBackoff {
+			delay = maxBackoff
+			break
+		}
+	}
+	if delay > maxBackoff {
+		delay = maxBackoff
+	}
+	c.catalogSyncNextAllowed = c.nowFn().Add(delay)
+}
+
+func (c *VoicevoxClient) resetCatalogSyncBackoff() {
+	c.catalogSyncMu.Lock()
+	c.catalogSyncFailures = 0
+	c.catalogSyncNextAllowed = time.Time{}
+	c.catalogSyncMu.Unlock()
 }
 
 func (c *VoicevoxClient) applyAuth(req *http.Request) {
