@@ -7,6 +7,7 @@ import (
 	"log/slog"
 	"sync"
 	"time"
+	"unicode/utf8"
 
 	"github.com/disgoorg/disgo/voice"
 )
@@ -34,8 +35,66 @@ func (p *Pipeline) runSessionWorker(ctx context.Context, sess *guildSession) {
 
 type prefetchedChunk struct {
 	opusBlob []byte
+	stream   OpusStream
 	cacheHit bool
 	err      error
+}
+
+func (c prefetchedChunk) closeStream() {
+	if c.stream != nil {
+		c.stream.Close()
+	}
+}
+
+func prefetchLeadForChunk(provider string, streamingSynth bool, nextChunkText string, speedScale float64) time.Duration {
+	if streamingSynth && provider == ProviderVoicevox {
+		return streamingChunkPrefetchLead
+	}
+	if provider == ProviderOpenJTalk {
+		return chunkPrefetchLead
+	}
+	effSpeed := ClampSpeedScale(speedScale)
+	nextRunes := utf8.RuneCountInString(nextChunkText)
+	est := 1500*time.Millisecond + time.Duration(float64(nextRunes)*60.0/effSpeed)*time.Millisecond
+	if est < chunkPrefetchLead {
+		return chunkPrefetchLead
+	}
+	if est > maxNonStreamingPrefetchLead {
+		return maxNonStreamingPrefetchLead
+	}
+	return est
+}
+
+func (p *Pipeline) effectivePrebufferFrames() int {
+	if p.prebufferFrames > 0 {
+		return p.prebufferFrames
+	}
+	return streamPrebufferFrames
+}
+
+func (p *Pipeline) effectiveConsumerStallTimeout() time.Duration {
+	if p.consumerStallTimeout > 0 {
+		return p.consumerStallTimeout
+	}
+	vrw := p.voiceReadyWait
+	if vrw <= 0 {
+		vrw = defaultVoiceReadyWait
+	}
+	return max(vrw+5*time.Second, defaultMinConsumerStallTimeout)
+}
+
+func (p *Pipeline) effectiveUpstreamStallTimeout() time.Duration {
+	if p.upstreamStallTimeout > 0 {
+		return p.upstreamStallTimeout
+	}
+	return defaultUpstreamStallTimeout
+}
+
+func (p *Pipeline) effectiveMaxPlaybackDuration() time.Duration {
+	if p.maxPlaybackDuration > 0 {
+		return p.maxPlaybackDuration
+	}
+	return defaultMaxChunkPlaybackDuration
 }
 
 func (p *Pipeline) playOne(ctx context.Context, sess *guildSession, task UtteranceTask) error {
@@ -58,7 +117,14 @@ func (p *Pipeline) playOne(ctx context.Context, sess *guildSession, task Utteran
 		preStartCancel()
 	}
 
-	var wg sync.WaitGroup
+	streamSynth, useStreaming := p.synth.(StreamingSynthesizer)
+	prebufFrames := p.effectivePrebufferFrames()
+
+	var (
+		wg         sync.WaitGroup
+		readyCh    chan prefetchedChunk
+		prefetchCh chan struct{}
+	)
 	defer func() {
 		sess.mu.Lock()
 		sess.synthCancel = nil
@@ -67,51 +133,34 @@ func (p *Pipeline) playOne(ctx context.Context, sess *guildSession, task Utteran
 		preStartCancel()
 		taskCancel()
 		wg.Wait()
+		if readyCh != nil {
+			for rem := range readyCh {
+				rem.closeStream()
+			}
+		}
 	}()
 
-	var (
-		ready      <-chan prefetchedChunk
-		prefetchCh chan struct{}
-	)
-	if len(chunks) >= 2 {
-		ch := make(chan prefetchedChunk, 1)
-		prefetchCh = make(chan struct{}, len(chunks))
-		ready = ch
-		wg.Go(func() {
-			defer close(ch)
-			for idx, chunkText := range chunks {
-				if idx > 0 {
-					select {
-					case <-prefetchCh:
-					case <-taskCtx.Done():
-						return
-					}
-				}
-				synthCtx := taskCtx
-				if idx == 0 {
-					synthCtx = preStartCtx
-				}
-				if synthCtx.Err() != nil || sess.skipGen.Load() != startSkipGen {
-					return
-				}
-				chunkReq := task.Request
-				chunkReq.Text = chunkText
-				opusBlob, cacheHit, err := p.synth.Synthesize(synthCtx, chunkReq)
-				res := prefetchedChunk{
-					opusBlob: opusBlob,
-					cacheHit: cacheHit,
-					err:      err,
-				}
-				select {
-				case ch <- res:
-				case <-synthCtx.Done():
-					return
-				}
-				if err != nil {
-					return
-				}
+	synthesizeOne := func(openCtx, prebufCtx context.Context, chunkReq SynthesisRequest) prefetchedChunk {
+		if useStreaming {
+			st, cacheHit, err := streamSynth.SynthesizeStream(openCtx, chunkReq)
+			if err != nil {
+				return prefetchedChunk{err: err}
 			}
-		})
+			if err := st.WaitPrebuffer(prebufCtx, prebufFrames); err != nil {
+				st.Close()
+				return prefetchedChunk{err: err}
+			}
+			return prefetchedChunk{
+				stream:   st,
+				cacheHit: cacheHit,
+			}
+		}
+		opusBlob, cacheHit, err := p.synth.Synthesize(prebufCtx, chunkReq)
+		return prefetchedChunk{
+			opusBlob: opusBlob,
+			cacheHit: cacheHit,
+			err:      err,
+		}
 	}
 
 	startedPlayback := false
@@ -124,6 +173,39 @@ func (p *Pipeline) playOne(ctx context.Context, sess *guildSession, task Utteran
 		}
 		sess.queue.PushFront(task)
 		return true
+	}
+
+	startPrefetchWorker := func() {
+		if len(chunks) < 2 || readyCh != nil {
+			return
+		}
+		readyCh = make(chan prefetchedChunk, 1)
+		prefetchCh = make(chan struct{}, len(chunks))
+		wg.Go(func() {
+			defer close(readyCh)
+			for idx := 1; idx < len(chunks); idx++ {
+				select {
+				case <-prefetchCh:
+				case <-taskCtx.Done():
+					return
+				}
+				if taskCtx.Err() != nil || sess.skipGen.Load() != startSkipGen {
+					return
+				}
+				chunkReq := task.Request
+				chunkReq.Text = chunks[idx]
+				res := synthesizeOne(taskCtx, taskCtx, chunkReq)
+				select {
+				case readyCh <- res:
+				case <-taskCtx.Done():
+					res.closeStream()
+					return
+				}
+				if res.err != nil {
+					return
+				}
+			}
+		})
 	}
 
 	for idx, chunkText := range chunks {
@@ -145,33 +227,32 @@ func (p *Pipeline) playOne(ctx context.Context, sess *guildSession, task Utteran
 		chunkReq.Text = chunkText
 
 		var res prefetchedChunk
-		if ready != nil {
+		if idx == 0 {
+			// Synthesize chunk 0 directly on the playOne goroutine: open upstream with taskCtx
+			// (so post-commit BeginDrain cannot abort in-flight slices) while gating prebuffer wait
+			// on preStartCtx (so pre-commit BeginDrain cancels and requeues cleanly).
+			res = synthesizeOne(taskCtx, preStartCtx, chunkReq)
+		} else {
 			select {
 			case <-activeCtx.Done():
-				if requeueIfDraining(activeCtx.Err()) {
-					return nil
-				}
 				return activeCtx.Err()
-			case got, ok := <-ready:
+			case got, ok := <-readyCh:
 				if !ok {
 					if sess.skipGen.Load() != startSkipGen {
-						return nil
-					}
-					if requeueIfDraining(activeCtx.Err()) {
 						return nil
 					}
 					return activeCtx.Err()
 				}
 				res = got
 			}
-		} else {
-			res.opusBlob, res.cacheHit, res.err = p.synth.Synthesize(activeCtx, chunkReq)
 		}
 
 		if sess.skipGen.Load() != startSkipGen {
+			res.closeStream()
 			return nil
 		}
 		if res.err != nil {
+			res.closeStream()
 			if requeueIfDraining(res.err) {
 				return nil
 			}
@@ -180,6 +261,7 @@ func (p *Pipeline) playOne(ctx context.Context, sess *guildSession, task Utteran
 
 		stream := p.waitForVoiceReady(activeCtx, sess)
 		if stream == nil {
+			res.closeStream()
 			if requeueIfDraining(activeCtx.Err()) {
 				return nil
 			}
@@ -196,76 +278,52 @@ func (p *Pipeline) playOne(ctx context.Context, sess *guildSession, task Utteran
 			sess.preStartCancel = nil
 			sess.mu.Unlock()
 			if requeueIfDraining(nil) {
+				res.closeStream()
 				return nil
 			}
 			startedPlayback = true
+			startPrefetchWorker()
 		}
 
+		var (
+			streamedLive   bool
+			bufferedFrames int
+		)
+		if res.stream != nil {
+			frames, finished := res.stream.TotalFrames()
+			streamedLive = !finished
+			bufferedFrames = frames
+		}
 		p.logger.Debug("playing tts utterance",
 			slog.String("guild_id", sess.guildID.String()),
 			slog.String("provider", chunkReq.Provider),
 			slog.Bool("cache_hit", res.cacheHit),
+			slog.Bool("streamed", streamedLive),
+			slog.Int("buffered_frames", bufferedFrames),
 			slog.Int("bytes", len(res.opusBlob)),
 		)
 
-		prov := newUtteranceOpusProvider(res.opusBlob)
+		var prov *utteranceOpusProvider
+		if res.stream != nil {
+			prov = newStreamingUtteranceOpusProvider(res.stream)
+		} else {
+			prov = newUtteranceOpusProvider(res.opusBlob)
+		}
+		prov.MarkPlaybackStarted(time.Now())
 		stream.SetUtterance(prov)
 
-		// Just-in-time prefetch for chunk idx+1: wait until ~chunkPrefetchLead before chunk idx
-		// finishes playing so early /skip avoids wasting CPU on unplayed chunks while preserving
-		// zero inter-chunk gaps.
-		var (
-			prefetchTimer *time.Timer
-			prefetchOnce  sync.Once
-		)
-		triggerNextPrefetch := func() {
-			if prefetchCh == nil || idx+1 >= len(chunks) {
-				return
+		hasNext := prefetchCh != nil && idx+1 < len(chunks)
+		var nextLead time.Duration
+		if hasNext {
+			effSpeed := chunkReq.SpeedScale
+			if chunkReq.SpeedBoostMultiplier > 1.0 && utf8.RuneCountInString(chunks[idx+1]) >= minBurstBoostRunes {
+				effSpeed = ClampSpeedScale(effSpeed * chunkReq.SpeedBoostMultiplier)
 			}
-			prefetchOnce.Do(func() {
-				select {
-				case prefetchCh <- struct{}{}:
-				default:
-				}
-			})
-		}
-		if prefetchCh != nil && idx+1 < len(chunks) {
-			estDur := time.Duration(CountLE32OpusFrames(res.opusBlob)) * voice.OpusFrameSizeMs * time.Millisecond
-			if estDur <= chunkPrefetchLead {
-				triggerNextPrefetch()
-			} else {
-				prefetchTimer = time.AfterFunc(estDur-chunkPrefetchLead, triggerNextPrefetch)
-			}
+			nextLead = prefetchLeadForChunk(chunkReq.Provider, useStreaming, chunks[idx+1], effSpeed)
 		}
 
-		pbTimeout := defaultPlaybackTimeout(res.opusBlob)
-		if p.playbackTimeoutFn != nil {
-			pbTimeout = p.playbackTimeoutFn(res.opusBlob)
-		}
-		pbTimer := time.NewTimer(pbTimeout)
-		select {
-		case <-taskCtx.Done():
-			pbTimer.Stop()
-			if prefetchTimer != nil {
-				prefetchTimer.Stop()
-			}
-			prov.Skip()
-			return taskCtx.Err()
-		case <-prov.Done():
-			pbTimer.Stop()
-			if prefetchTimer != nil {
-				prefetchTimer.Stop()
-			}
-			if sess.skipGen.Load() == startSkipGen {
-				triggerNextPrefetch()
-			}
-		case <-pbTimer.C:
-			if prefetchTimer != nil {
-				prefetchTimer.Stop()
-			}
-			prov.Skip()
-			prov.Close()
-			return fmt.Errorf("speech: playback timed out after %s (voice/DAVE may be stalled)", pbTimeout)
+		if err := p.waitChunkPlayback(taskCtx, sess, startSkipGen, chunkReq.Provider, chunkText, res, prov, hasNext, nextLead, prefetchCh); err != nil {
+			return err
 		}
 
 		if sess.skipGen.Load() != startSkipGen {
@@ -295,6 +353,173 @@ func (p *Pipeline) playOne(ctx context.Context, sess *guildSession, task Utteran
 		}
 	}
 	return nil
+}
+
+func (p *Pipeline) waitChunkPlayback(
+	taskCtx context.Context,
+	sess *guildSession,
+	startSkipGen uint64,
+	provider string,
+	chunkText string,
+	res prefetchedChunk,
+	prov *utteranceOpusProvider,
+	hasNext bool,
+	nextLead time.Duration,
+	prefetchCh chan struct{},
+) error {
+	var (
+		prefetchTimer   *time.Timer
+		prefetchTimerCh <-chan time.Time
+		prefetchSent    bool
+		prefetchArmed   bool
+	)
+	stopPrefetchTimer := func() {
+		if prefetchTimer != nil {
+			prefetchTimer.Stop()
+			prefetchTimer = nil
+			prefetchTimerCh = nil
+		}
+	}
+	defer stopPrefetchTimer()
+
+	sendPrefetch := func() {
+		if !hasNext || prefetchSent || sess.skipGen.Load() != startSkipGen {
+			return
+		}
+		prefetchSent = true
+		select {
+		case prefetchCh <- struct{}{}:
+		default:
+		}
+	}
+
+	armPrefetchFromRemaining := func(remDur time.Duration) {
+		if !hasNext || prefetchArmed || prefetchSent {
+			return
+		}
+		prefetchArmed = true
+		if remDur <= nextLead {
+			sendPrefetch()
+			return
+		}
+		prefetchTimer = time.NewTimer(remDur - nextLead)
+		prefetchTimerCh = prefetchTimer.C
+	}
+
+	var (
+		upstreamCh   <-chan struct{}
+		pbTimer      *time.Timer
+		pbTimerCh    <-chan time.Time
+		maxTimer     *time.Timer
+		maxTimerCh   <-chan time.Time
+		stallTicker  *time.Ticker
+		stallTickCh  <-chan time.Time
+		consumerCap  time.Duration
+		upstreamCap  time.Duration
+		bufferedWait time.Duration
+	)
+	playbackStartedAt := time.Now()
+	if res.stream != nil {
+		upstreamCh = res.stream.UpstreamDone()
+		consumerCap = p.effectiveConsumerStallTimeout()
+		upstreamCap = p.effectiveUpstreamStallTimeout()
+		maxCap := p.effectiveMaxPlaybackDuration()
+		maxTimer = time.NewTimer(maxCap)
+		maxTimerCh = maxTimer.C
+		defer maxTimer.Stop()
+
+		checkInterval := min(consumerCap, upstreamCap) / 4
+		if checkInterval < 20*time.Millisecond {
+			checkInterval = 20 * time.Millisecond
+		}
+		if checkInterval > 500*time.Millisecond {
+			checkInterval = 500 * time.Millisecond
+		}
+		stallTicker = time.NewTicker(checkInterval)
+		stallTickCh = stallTicker.C
+		defer stallTicker.Stop()
+	} else {
+		estDur := time.Duration(CountLE32OpusFrames(res.opusBlob)) * voice.OpusFrameSizeMs * time.Millisecond
+		armPrefetchFromRemaining(estDur)
+
+		bufferedWait = defaultPlaybackTimeout(res.opusBlob)
+		if p.playbackTimeoutFn != nil {
+			bufferedWait = p.playbackTimeoutFn(res.opusBlob)
+		}
+		pbTimer = time.NewTimer(bufferedWait)
+		pbTimerCh = pbTimer.C
+		defer pbTimer.Stop()
+	}
+
+	for {
+		select {
+		case <-taskCtx.Done():
+			prov.Skip()
+			prov.Close()
+			return taskCtx.Err()
+
+		case <-prov.Done():
+			if underruns := prov.UnderrunTicks(); underruns > 0 {
+				p.logger.Warn("tts stream playback underrun",
+					slog.String("guild_id", sess.guildID.String()),
+					slog.String("provider", provider),
+					slog.Int("chunk_runes", utf8.RuneCountInString(chunkText)),
+					slog.Int64("underrun_ticks", underruns),
+					slog.Int64("played_frames", prov.PlayedFrames()),
+				)
+			}
+			if streamErr := prov.StreamErr(); streamErr != nil && sess.skipGen.Load() == startSkipGen {
+				return fmt.Errorf("stream playback: %w", streamErr)
+			}
+			sendPrefetch()
+			return nil
+
+		case <-upstreamCh:
+			upstreamCh = nil
+			if hasNext && !prefetchArmed && res.stream.UpstreamErr() == nil {
+				totalFrames, _ := res.stream.TotalFrames()
+				remFrames := max(0, totalFrames-int(prov.PlayedFrames()))
+				remDur := time.Duration(remFrames) * voice.OpusFrameSizeMs * time.Millisecond
+				armPrefetchFromRemaining(remDur)
+			}
+
+		case <-prefetchTimerCh:
+			prefetchTimerCh = nil
+			sendPrefetch()
+
+		case <-stallTickCh:
+			now := time.Now()
+			lastConsumed := time.Unix(0, prov.LastConsumedUnixNano())
+			if now.Sub(lastConsumed) > consumerCap {
+				prov.Skip()
+				prov.Close()
+				return fmt.Errorf("speech: playback timed out after %s without audio consumption (voice/DAVE may be stalled)", consumerCap)
+			}
+			if upstreamCh != nil {
+				if _, upDone := res.stream.TotalFrames(); !upDone {
+					lastUp := time.Unix(0, res.stream.LastUpstreamProgressUnixNano())
+					if lastUp.Before(playbackStartedAt) {
+						lastUp = playbackStartedAt
+					}
+					if now.Sub(lastUp) > upstreamCap {
+						prov.Skip()
+						prov.Close()
+						return fmt.Errorf("speech: streaming synthesis stalled for %s without new frames", upstreamCap)
+					}
+				}
+			}
+
+		case <-maxTimerCh:
+			prov.Skip()
+			prov.Close()
+			return fmt.Errorf("speech: streaming playback timed out after %s max duration", p.effectiveMaxPlaybackDuration())
+
+		case <-pbTimerCh:
+			prov.Skip()
+			prov.Close()
+			return fmt.Errorf("speech: playback timed out after %s (voice/DAVE may be stalled)", bufferedWait)
+		}
+	}
 }
 
 func (p *Pipeline) waitDrainSilenceFlush(ctx context.Context, sess *guildSession, stream *sessionOpusProvider) error {

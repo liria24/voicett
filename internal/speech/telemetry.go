@@ -58,6 +58,11 @@ type SynthesisMetrics struct {
 	SynthMs      int64
 	OpusMs       int64
 	AudioMs      int64
+	SemWaitMs    int64
+	SpawnMs      int64
+	TTFBMs       int64
+	TTFBKnown    bool
+	Streamed     bool
 	SlotHit      bool
 	SlotHitKnown bool
 	ModelID      string
@@ -586,7 +591,11 @@ func (c *TelemetryCollector) RecordForGuild(guildID, provider string, cacheHit b
 		if loadMs > 0 {
 			pc.loadMsSum.Add(loadMs)
 		}
-		pc.hist[latencyBucketIndex(max(wallMs, 0))].Add(1)
+		histMs := wallMs
+		if sink != nil && sink.Streamed && sink.TTFBKnown {
+			histMs = sink.TTFBMs
+		}
+		pc.hist[latencyBucketIndex(max(histMs, 0))].Add(1)
 	}
 	c.recordGuildDelta(guildID, 1, boolToInt64(cacheHit), 0, audioMs)
 }

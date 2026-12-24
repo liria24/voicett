@@ -48,7 +48,10 @@ func (c *VoicevoxClient) FetchSpeakers(ctx context.Context) ([]Style, error) {
 }
 
 func (c *VoicevoxClient) fetchSpeakersPath(ctx context.Context, path string) ([]Style, int, error) {
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, c.baseURL+path, nil)
+	reqCtx, cancel := withDefaultTimeout(ctx, defaultVoicevoxControlRPCTimeout)
+	defer cancel()
+
+	req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, c.baseURL+path, nil)
 	if err != nil {
 		return nil, 0, err
 	}

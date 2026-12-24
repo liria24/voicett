@@ -27,13 +27,13 @@ const (
 	DefaultVoicevoxModelsDir           = "/var/lib/voicevox/models"
 	DefaultVoicevoxVVMTier             = "commercial"
 	DefaultVoicevoxIdleTTL             = 15 * time.Second
-	DefaultVoicevoxBaseIdleTTL         = 45 * time.Second
+	DefaultVoicevoxBaseIdleTTL         = 90 * time.Second
 	DefaultVoicevoxBurstIdleTTL        = 20 * time.Second
 	DefaultVoicevoxMinDwellTTL         = 15 * time.Second
 	DefaultVoicevoxUnclaimedPrewarmTTL = 15 * time.Second
 	DefaultVoicevoxStopGrace           = 3 * time.Second
 	DefaultVoicevoxLazyCacheMaxMB      = 512
-	DefaultVoicevoxMaxRSSMB            = 340
+	DefaultVoicevoxMaxRSSMB            = 368
 	DefaultVoicevoxThreads             = 2
 	DefaultVoicevoxMaxConcurrency      = 1
 	DefaultEmbeddedHTTPTimeout         = 70 * time.Second
@@ -240,7 +240,7 @@ func (s *VoicevoxSupervisor) BuildChildEnv(forDumpSpeakers bool) []string {
 			"VV_MIN_DWELL_TTL="+DefaultVoicevoxMinDwellTTL.String(),
 			"VV_UNCLAIMED_PREWARM_TTL="+DefaultVoicevoxUnclaimedPrewarmTTL.String(),
 			"VV_MAX_RSS_MB="+strconv.Itoa(s.cfg.MaxRSSMB),
-			"VV_CORE_ORT_ARENA=disabled",
+			"VV_CORE_ORT_ARENA=shared",
 			"VV_CORE_GLOBAL_THREADS="+strconv.Itoa(globalThreads),
 			"VV_CORE_TALK_ONLY=true",
 			"VV_CORE_LAZY_JTALK=true",

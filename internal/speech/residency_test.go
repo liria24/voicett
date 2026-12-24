@@ -65,24 +65,24 @@ func TestResidencyControllerTiersHysteresisAndRecentModels(t *testing.T) {
 		t.Fatalf("initial snapshot unexpected: %+v", s)
 	}
 
-	// 1 VC -> immediate promotion to TierEco (Base=1, Max=1 for single model, BaseIdle=45s, BurstIdle=20s, MinDwell=15s, MaxRSS=340).
+	// 1 VC -> immediate promotion to TierEco (Base=1, Max=2 from start to prevent 2-speaker eviction thrashing,
+	// BaseIdle=90s, BurstIdle=20s, MinDwell=15s, MaxRSS=368).
 	rc.OnSessionsChanged(1)
 	p := waitPolicy(t, "eco")
-	if p.BaseSlots != 1 || p.MaxSlots != 1 || p.BaseIdleTTLSeconds != 45 || p.BurstIdleTTLSeconds != 20 ||
-		p.MinDwellTTLSeconds != 15 || !p.PurgeOnEvict || !p.FreeOSMemOnIdle || p.MaxRSSMB != 340 {
+	if p.BaseSlots != 1 || p.MaxSlots != 2 || p.BaseIdleTTLSeconds != 90 || p.BurstIdleTTLSeconds != 20 ||
+		p.MinDwellTTLSeconds != 15 || !p.PurgeOnEvict || !p.FreeOSMemOnIdle || p.MaxRSSMB != 368 {
 		t.Fatalf("unexpected eco policy: %+v", p)
 	}
 	if !rc.ShouldEnforceSingleEngine() {
 		t.Fatal("expected single-engine enforced at 1 VC")
 	}
 
-	// 2+ recent VVMs in 1-VC Eco expand MaxSlots to 2 (capped at 2, never 3).
+	// Recording 3 recent VVMs in 1-VC Eco keeps MaxSlots capped at 2 (never 3).
 	rc.RecordVoicevoxModel("m1")
 	rc.RecordVoicevoxModel("m2")
 	rc.RecordVoicevoxModel("m3")
-	p = waitPolicy(t, "eco-multi-vvms")
-	if p.MaxSlots != 2 {
-		t.Fatalf("expected MaxSlots=2 after multiple models in 1-VC eco, got %+v", p)
+	if got := rc.CurrentPolicy().MaxSlots; got != 2 {
+		t.Fatalf("expected MaxSlots capped at 2 in 1-VC eco, got %d", got)
 	}
 
 	// 2 VCs -> stays Eco but disables single-engine mutual exclusion.
@@ -91,18 +91,18 @@ func TestResidencyControllerTiersHysteresisAndRecentModels(t *testing.T) {
 		t.Fatal("expected single-engine disabled at 2 VCs")
 	}
 
-	// 3 VCs -> immediate promotion to TierWarm (Base=2, Max=3 with 3 recent VVMs, MaxRSS=480, PurgeOnEvict=true).
+	// 3 VCs -> immediate promotion to TierWarm (Base=2, Max=3 with 3 recent VVMs, BaseIdle=120s, MaxRSS=480, PurgeOnEvict=true).
 	rc.OnSessionsChanged(3)
 	p = waitPolicy(t, "warm")
-	if p.BaseSlots != 2 || p.MaxSlots != 3 || p.BaseIdleTTLSeconds != 75 || p.BurstIdleTTLSeconds != 45 ||
+	if p.BaseSlots != 2 || p.MaxSlots != 3 || p.BaseIdleTTLSeconds != 120 || p.BurstIdleTTLSeconds != 45 ||
 		p.MinDwellTTLSeconds != 20 || !p.PurgeOnEvict || !p.FreeOSMemOnIdle || p.MaxRSSMB != 480 {
 		t.Fatalf("unexpected warm policy: %+v", p)
 	}
 
-	// 8 VCs -> immediate promotion to TierScale (Base=2, Max=3..6, MaxRSS=640, PurgeOnEvict=true, FreeOSMemOnIdle=false).
+	// 8 VCs -> immediate promotion to TierScale (Base=2, Max=3..6, BaseIdle=150s, MaxRSS=640, PurgeOnEvict=true, FreeOSMemOnIdle=false).
 	rc.OnSessionsChanged(8)
 	p = waitPolicy(t, "scale")
-	if p.BaseSlots != 2 || p.MaxSlots != 3 || p.BaseIdleTTLSeconds != 90 || p.BurstIdleTTLSeconds != 50 ||
+	if p.BaseSlots != 2 || p.MaxSlots != 3 || p.BaseIdleTTLSeconds != 150 || p.BurstIdleTTLSeconds != 50 ||
 		p.MinDwellTTLSeconds != 20 || !p.PurgeOnEvict || p.FreeOSMemOnIdle || p.MaxRSSMB != 640 {
 		t.Fatalf("unexpected scale policy: %+v", p)
 	}
@@ -128,18 +128,18 @@ func TestResidencyControllerTiersHysteresisAndRecentModels(t *testing.T) {
 		t.Fatalf("expected re-promotion to cancel pending demote, got %+v", rc.Snapshot())
 	}
 
-	// Advance past 2-minute window so old models expire, then demote 8 -> 1 and wait for debounce.
-	advance(3 * time.Minute)
+	// Advance past recent window so old models expire, then demote 8 -> 1 and wait for debounce.
+	advance(4 * time.Minute)
 	rc.OnSessionsChanged(1)
 	p = waitPolicy(t, "debounced-eco")
-	if p.BaseSlots != 1 || p.MaxSlots != 1 || !p.PurgeOnEvict || p.MaxRSSMB != 340 {
+	if p.BaseSlots != 1 || p.MaxSlots != 2 || p.BaseIdleTTLSeconds != 90 || !p.PurgeOnEvict || p.MaxRSSMB != 368 {
 		t.Fatalf("unexpected demoted eco policy: %+v", p)
 	}
 	if s := rc.Snapshot(); s.Tier != "eco" || s.RecentVVMs != 0 || !s.SingleEngineActive {
 		t.Fatalf("unexpected snapshot after demote: %+v", s)
 	}
 
-	// Verify TierEco respects a lower configured BaseMaxRSSMB without clamping up to 340.
+	// Verify TierEco respects a lower configured BaseMaxRSSMB without clamping up to 368.
 	rcLow := NewResidencyController(ResidencyControllerConfig{
 		BaseMaxRSSMB:     256,
 		CgroupLimitBytes: 4 << 30,
@@ -328,38 +328,21 @@ func TestResidencyControllerPrunesRecentModelsWithoutVCChurn(t *testing.T) {
 	})
 	defer rc.Close()
 
-	// 1 VC + 2 models -> TierEco MaxSlots=2.
+	// 1 VC starts in TierEco with MaxSlots=2 to prevent 2-speaker first-switch eviction thrashing,
+	// while still pruning expired recent models cleanly.
 	rc.OnSessionsChanged(1)
 	rc.RecordVoicevoxModel("0.vvm")
 	rc.RecordVoicevoxModel("1.vvm")
-
-	waitUntil(t, time.Second, "MaxSlots expanded to 2", func() bool {
-		return rc.CurrentPolicy().MaxSlots == 2
-	})
-
-	// Without any further VC churn or RecordVoicevoxModel calls, pruneTimer -> demoteTimer shrinks MaxSlots back to 1.
-	waitUntil(t, 2*time.Second, "MaxSlots shrunk back to 1 after recentWindow + demoteDelay", func() bool {
+	if got := rc.CurrentPolicy().MaxSlots; got != 2 {
+		t.Fatalf("expected TierEco MaxSlots=2, got %d", got)
+	}
+	waitUntil(t, 2*time.Second, "TierEco recent models pruned to 0", func() bool {
 		snap := rc.Snapshot()
-		return snap.Policy.MaxSlots == 1 && snap.RecentVVMs == 0
+		return snap.RecentVVMs == 0 && snap.Policy.MaxSlots == 2
 	})
 
-	// Verify the shrunk policy was pushed to ApplyPolicy.
-	var sawShrunk bool
-	deadline := time.Now().Add(time.Second)
-	for time.Now().Before(deadline) && !sawShrunk {
-		select {
-		case p := <-appliedCh:
-			if p.MaxSlots == 1 && rc.Snapshot().RecentVVMs == 0 {
-				sawShrunk = true
-			}
-		case <-time.After(10 * time.Millisecond):
-		}
-	}
-	if !sawShrunk {
-		t.Fatal("expected shrunk MaxSlots=1 policy applied after recent model expiration")
-	}
-
-	// Changing VC count within the same tier (3 -> 4 in TierWarm) must NOT cancel pruneTimer.
+	// 3 VCs (TierWarm) + 4 models -> MaxSlots=4, then without any further VC churn or RecordVoicevoxModel calls,
+	// pruneTimer -> demoteTimer shrinks MaxSlots back to 2 and pushes the shrunk policy to ApplyPolicy.
 	rc.OnSessionsChanged(3)
 	rc.RecordVoicevoxModel("0.vvm")
 	rc.RecordVoicevoxModel("1.vvm")
@@ -368,11 +351,27 @@ func TestResidencyControllerPrunesRecentModelsWithoutVCChurn(t *testing.T) {
 	waitUntil(t, time.Second, "TierWarm MaxSlots expanded to 4", func() bool {
 		return rc.CurrentPolicy().MaxSlots == 4
 	})
+	// Changing VC count within the same tier (3 -> 4 in TierWarm) must NOT cancel pruneTimer.
 	rc.OnSessionsChanged(4)
 	waitUntil(t, 2*time.Second, "TierWarm MaxSlots shrunk back to 2 after recentWindow + demoteDelay", func() bool {
 		snap := rc.Snapshot()
 		return snap.Policy.MaxSlots == 2 && snap.RecentVVMs == 0
 	})
+
+	var sawShrunk bool
+	deadline := time.Now().Add(time.Second)
+	for time.Now().Before(deadline) && !sawShrunk {
+		select {
+		case p := <-appliedCh:
+			if p.MaxSlots == 2 && p.BaseSlots == 2 && rc.Snapshot().RecentVVMs == 0 {
+				sawShrunk = true
+			}
+		case <-time.After(10 * time.Millisecond):
+		}
+	}
+	if !sawShrunk {
+		t.Fatal("expected shrunk TierWarm MaxSlots=2 policy applied after recent model expiration")
+	}
 }
 
 func TestResidencyControllerRetriesFailedPolicyAndReusesPruneTimer(t *testing.T) {

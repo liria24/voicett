@@ -39,13 +39,13 @@ func NewVoicevoxHTTPClient() *http.Client {
 		KeepAlive: 15 * time.Second,
 	}
 	tr := &http.Transport{
-		DialContext:         dialer.DialContext,
-		MaxIdleConns:        4,
-		MaxIdleConnsPerHost: 2,
-		IdleConnTimeout:     defaultIdleConnTimeout,
+		DialContext:           dialer.DialContext,
+		MaxIdleConns:          4,
+		MaxIdleConnsPerHost:   2,
+		IdleConnTimeout:       defaultIdleConnTimeout,
+		ResponseHeaderTimeout: 25 * time.Second,
 	}
 	return &http.Client{
-		Timeout:   25 * time.Second,
 		Transport: tr,
 	}
 }

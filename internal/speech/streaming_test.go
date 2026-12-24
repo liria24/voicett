@@ -1,0 +1,1702 @@
+package speech
+
+import (
+	"bytes"
+	"context"
+	"encoding/binary"
+	"encoding/json"
+	"errors"
+	"io"
+	"log/slog"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/disgoorg/disgo/gateway"
+	"github.com/disgoorg/disgo/voice"
+	"github.com/disgoorg/snowflake/v2"
+	"github.com/liria24/voicett/internal/store"
+)
+
+func makeDistinctLE32OpusFrames(count int) [][]byte {
+	frames := make([][]byte, count)
+	for i := range count {
+		frames[i] = []byte{0x10, byte(i >> 8), byte(i & 0xff), 0xAA}
+	}
+	return frames
+}
+
+func encodeLE32Frames(frames [][]byte) []byte {
+	var buf bytes.Buffer
+	var hdr [4]byte
+	for _, f := range frames {
+		binary.LittleEndian.PutUint32(hdr[:], uint32(len(f)))
+		buf.Write(hdr[:])
+		buf.Write(f)
+	}
+	return buf.Bytes()
+}
+
+// controlledStreamProvider implements StreamingSpeechProvider for deterministic streaming tests.
+type controlledStreamProvider struct {
+	name     string
+	calls    atomic.Int32
+	onStream func(ctx context.Context, req SynthesisRequest, onFrame func([]byte) error) error
+}
+
+func (p *controlledStreamProvider) Name() string { return p.name }
+
+func (p *controlledStreamProvider) SynthesizeRaw(ctx context.Context, req SynthesisRequest) ([]byte, error) {
+	var out bytes.Buffer
+	var hdr [4]byte
+	err := p.SynthesizeStream(ctx, req, func(frame []byte) error {
+		binary.LittleEndian.PutUint32(hdr[:], uint32(len(frame)))
+		out.Write(hdr[:])
+		out.Write(frame)
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	return out.Bytes(), nil
+}
+
+func (p *controlledStreamProvider) SynthesizeStream(ctx context.Context, req SynthesisRequest, onFrame func([]byte) error) error {
+	p.calls.Add(1)
+	if p.onStream != nil {
+		return p.onStream(ctx, req, onFrame)
+	}
+	for _, f := range makeDistinctLE32OpusFrames(3) {
+		if err := onFrame(f); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// 1. P0-1: Skipping while prefetched chunk 1 sits queued in readyCh cancels chunk 1's upstream HTTP ctx promptly.
+func TestPipelineStreamingPrefetchSkipCancelsQueuedChunkUpstream(t *testing.T) {
+	chunk1Started := make(chan struct{}, 1)
+	chunk1Prebuffered := make(chan struct{}, 1)
+	chunk1Canceled := make(chan struct{}, 1)
+	var chunk0Emitted atomic.Int32
+
+	prov := &controlledStreamProvider{
+		name: ProviderVoicevox,
+		onStream: func(ctx context.Context, req SynthesisRequest, onFrame func([]byte) error) error {
+			if req.Text == "chunk0" {
+				// Emit 80 frames (1.6s audio) quickly so chunk 0 finishes upstream right away
+				// and schedules chunk 1 prefetch immediately (1.6s <= 3s lead).
+				for _, f := range makeDistinctLE32OpusFrames(80) {
+					if err := onFrame(f); err != nil {
+						return err
+					}
+					chunk0Emitted.Add(1)
+				}
+				return nil
+			}
+			select {
+			case chunk1Started <- struct{}{}:
+			default:
+			}
+			// Emit enough frames to satisfy prebuffer (4) so chunk 1 enters readyCh, then keep streaming until canceled.
+			for _, f := range makeDistinctLE32OpusFrames(4) {
+				if err := onFrame(f); err != nil {
+					return err
+				}
+			}
+			select {
+			case chunk1Prebuffered <- struct{}{}:
+			default:
+			}
+			<-ctx.Done()
+			select {
+			case chunk1Canceled <- struct{}{}:
+			default:
+			}
+			return ctx.Err()
+		},
+	}
+
+	router := NewRouter(nil, nil, nil, prov)
+	defer router.Shutdown(context.Background())
+
+	p := NewPipeline(router, nil)
+	p.silenceFn = func() time.Duration { return 0 }
+	p.prebufferFrames = 4
+
+	gw := &handoffRecordingGateway{}
+	gw.daveProto.Store(1)
+	udp := &handoffRecordingUDP{}
+	dave := &handoffRecordingDave{}
+	dave.ready.Store(true)
+	conn := &handoffFakeVoiceConn{gw: gw, udp: udp, dave: dave}
+	mgr := &handoffVoiceMgr{factory: func(snowflake.ID) voice.Conn { return conn }}
+	p.SetVoiceManager(mgr, snowflake.ID(999))
+	defer p.Shutdown(context.Background())
+
+	guildID := snowflake.ID(701)
+	ready := make(chan error, 1)
+	if err := p.Join(context.Background(), guildID, 702, 703, map[snowflake.ID]struct{}{42: {}}, func(err error) { ready <- err }); err != nil {
+		t.Fatalf("Join: %v", err)
+	}
+	<-ready
+
+	p.mu.RLock()
+	sess := p.sessions[guildID]
+	p.mu.RUnlock()
+	_ = sess.queue.Push(UtteranceTask{
+		Request: SynthesisRequest{Provider: ProviderVoicevox, StyleID: 3, VolumePercent: 100},
+		Chunks:  []string{"chunk0", "chunk1"},
+	})
+
+	select {
+	case <-chunk1Started:
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for chunk1 prefetch to start")
+	}
+	select {
+	case <-chunk1Prebuffered:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for chunk1 to finish prebuffer and enter readyCh")
+	}
+	// Give prefetch worker a moment to enqueue chunk1 into readyCh while chunk0 is still playing (~1.6s).
+	time.Sleep(40 * time.Millisecond)
+
+	skipAt := time.Now()
+	p.SkipCurrent(guildID)
+
+	select {
+	case <-chunk1Canceled:
+		if elapsed := time.Since(skipAt); elapsed > 500*time.Millisecond {
+			t.Fatalf("expected queued chunk1 upstream canceled promptly after SkipCurrent, took %s", elapsed)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("P0-1 regression: queued prefetched chunk1 upstream was NOT canceled after SkipCurrent")
+	}
+}
+
+// 2a & 2b. Gateway Session Handoff x Streaming: pre-commit drain requeues with 0 errors; post-commit drain finishes all slices.
+func TestPipelineStreamingHandoffPreAndPostCommitDrain(t *testing.T) {
+	t.Run("pre_commit_drain_cancels_upstream_requeues_and_zero_errors", func(t *testing.T) {
+		ctx := context.Background()
+		st, err := store.Open(ctx, t.TempDir())
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer st.Close(ctx)
+
+		tel := NewTelemetryCollector(TelemetryCollectorConfig{Store: st})
+		slice0Sent := make(chan struct{})
+		upstreamCanceled := make(chan struct{})
+
+		prov := &controlledStreamProvider{
+			name: ProviderVoicevox,
+			onStream: func(sCtx context.Context, _ SynthesisRequest, onFrame func([]byte) error) error {
+				// Emit fewer frames than prebufferFrames (10) so playOne blocks in WaitPrebuffer.
+				for _, f := range makeDistinctLE32OpusFrames(3) {
+					if err := onFrame(f); err != nil {
+						return err
+					}
+				}
+				close(slice0Sent)
+				<-sCtx.Done()
+				close(upstreamCanceled)
+				return sCtx.Err()
+			},
+		}
+
+		router := NewRouter(st, nil, []RouterOption{WithRouterTelemetry(tel)}, prov)
+		defer router.Shutdown(ctx)
+
+		p := NewPipeline(router, nil)
+		p.silenceFn = func() time.Duration { return 0 }
+		p.drainTailFn = func() time.Duration { return 0 }
+		p.prebufferFrames = 10
+
+		conn := &handoffFakeVoiceConn{}
+		mgr := &handoffVoiceMgr{factory: func(snowflake.ID) voice.Conn { return conn }}
+		p.SetVoiceManager(mgr, snowflake.ID(999))
+
+		guildID := snowflake.ID(710)
+		ready := make(chan error, 1)
+		_ = p.Join(ctx, guildID, 711, 712, map[snowflake.ID]struct{}{42: {}}, func(err error) { ready <- err })
+		<-ready
+
+		_, _ = p.EnqueueTextWithMessageID(guildID, 712, 8001, "コミット前ドレインテスト", SynthesisRequest{Provider: ProviderVoicevox, StyleID: 3, VolumePercent: 100}, nil, 90, true)
+		<-slice0Sent
+
+		p.BeginDrain()
+		select {
+		case <-upstreamCanceled:
+		case <-time.After(time.Second):
+			t.Fatal("expected pre-commit BeginDrain to cancel streaming upstream immediately")
+		}
+
+		wCtx, wCancel := context.WithTimeout(ctx, 2*time.Second)
+		defer wCancel()
+		if err := p.WaitDrain(wCtx); err != nil {
+			t.Fatalf("WaitDrain: %v", err)
+		}
+
+		snaps := p.SnapshotForHandoff()
+		if len(snaps) != 1 || len(snaps[0].PendingUtterances) != 1 || snaps[0].PendingUtterances[0].MessageID != 8001 {
+			t.Fatalf("expected unstarted streaming task returned to front of handoff queue, got %+v", snaps)
+		}
+
+		telSnap, err := tel.Snapshot(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if telSnap.CurrentWindow.Errors != 0 {
+			t.Fatalf("P1-3 regression: pre-commit drain must NOT increment telemetry errors, got %+v", telSnap.CurrentWindow)
+		}
+		p.ShutdownForHandoff(ctx)
+	})
+
+	t.Run("post_commit_drain_finishes_remaining_slices_and_chunks", func(t *testing.T) {
+		ctx := context.Background()
+		chunk0Committed := make(chan struct{})
+		releaseChunk0Tail := make(chan struct{})
+		var (
+			mu       sync.Mutex
+			finished []string
+		)
+
+		prov := &controlledStreamProvider{
+			name: ProviderVoicevox,
+			onStream: func(sCtx context.Context, req SynthesisRequest, onFrame func([]byte) error) error {
+				if req.Text == "前半。" {
+					for _, f := range makeDistinctLE32OpusFrames(4) {
+						if err := onFrame(f); err != nil {
+							return err
+						}
+					}
+					close(chunk0Committed)
+					select {
+					case <-releaseChunk0Tail:
+					case <-sCtx.Done():
+						return sCtx.Err()
+					}
+					for _, f := range makeDistinctLE32OpusFrames(4) {
+						if err := onFrame(f); err != nil {
+							return err
+						}
+					}
+					mu.Lock()
+					finished = append(finished, req.Text)
+					mu.Unlock()
+					return nil
+				}
+				for _, f := range makeDistinctLE32OpusFrames(3) {
+					if err := onFrame(f); err != nil {
+						return err
+					}
+				}
+				mu.Lock()
+				finished = append(finished, req.Text)
+				mu.Unlock()
+				return nil
+			},
+		}
+
+		router := NewRouter(nil, nil, nil, prov)
+		defer router.Shutdown(ctx)
+
+		p := NewPipeline(router, nil)
+		p.silenceFn = func() time.Duration { return 10 * time.Millisecond }
+		p.drainTailFn = func() time.Duration { return 10 * time.Millisecond }
+		p.prebufferFrames = 4
+
+		gw := &handoffRecordingGateway{}
+		gw.daveProto.Store(1)
+		udp := &handoffRecordingUDP{}
+		dave := &handoffRecordingDave{}
+		dave.ready.Store(true)
+		conn := &handoffFakeVoiceConn{gw: gw, udp: udp, dave: dave}
+		mgr := &handoffVoiceMgr{factory: func(snowflake.ID) voice.Conn { return conn }}
+		p.SetVoiceManager(mgr, snowflake.ID(999))
+
+		guildID := snowflake.ID(720)
+		ready := make(chan error, 1)
+		_ = p.Join(ctx, guildID, 721, 722, map[snowflake.ID]struct{}{42: {}}, func(err error) { ready <- err })
+		<-ready
+
+		p.mu.RLock()
+		sess := p.sessions[guildID]
+		p.mu.RUnlock()
+		_ = sess.queue.Push(UtteranceTask{
+			MessageID: 8101,
+			ChannelID: 722,
+			Request:   SynthesisRequest{Provider: ProviderVoicevox, StyleID: 3, VolumePercent: 100},
+			Chunks:    []string{"前半。", "後半。"},
+		})
+		_ = sess.queue.Push(UtteranceTask{
+			MessageID: 8102,
+			ChannelID: 722,
+			Request:   SynthesisRequest{Provider: ProviderVoicevox, StyleID: 3, VolumePercent: 100},
+			Chunks:    []string{"次メッセージ"},
+		})
+
+		<-chunk0Committed
+		// Wait until at least one audio frame from chunk 0 has actually been transmitted over UDP.
+		waitUntil(t, 2*time.Second, "chunk 0 audio transmitted on UDP", func() bool {
+			udp.mu.Lock()
+			defer udp.mu.Unlock()
+			return len(udp.writes) > 5
+		})
+
+		// Trigger BeginDrain while chunk 0's tail slices are STILL streaming!
+		p.BeginDrain()
+		time.Sleep(30 * time.Millisecond)
+		close(releaseChunk0Tail)
+
+		wCtx, wCancel := context.WithTimeout(ctx, 3*time.Second)
+		defer wCancel()
+		if err := p.WaitDrain(wCtx); err != nil {
+			t.Fatalf("WaitDrain: %v", err)
+		}
+
+		mu.Lock()
+		got := append([]string(nil), finished...)
+		mu.Unlock()
+		if len(got) != 2 || got[0] != "前半。" || got[1] != "後半。" {
+			t.Fatalf("expected post-commit drain to complete ALL slices of chunk 0 and chunk 1, got %v", got)
+		}
+		snaps := p.SnapshotForHandoff()
+		if len(snaps) != 1 || len(snaps[0].PendingUtterances) != 1 || snaps[0].PendingUtterances[0].MessageID != 8102 {
+			t.Fatalf("expected queued message 8102 preserved for handoff, got %+v", snaps)
+		}
+		p.ShutdownForHandoff(ctx)
+	})
+}
+
+// 2c. Lane B streaming pre-synthesis waits for Voice/DAVE barrier without premature consumer/upstream stall timeouts.
+func TestPipelineStreamingRestoreHandoffLaneBNoPrematureTimeout(t *testing.T) {
+	ctx := context.Background()
+	synthDone := make(chan struct{})
+	prov := &controlledStreamProvider{
+		name: ProviderVoicevox,
+		onStream: func(_ context.Context, _ SynthesisRequest, onFrame func([]byte) error) error {
+			for _, f := range makeDistinctLE32OpusFrames(4) {
+				if err := onFrame(f); err != nil {
+					return err
+				}
+			}
+			close(synthDone)
+			return nil
+		},
+	}
+
+	router := NewRouter(nil, nil, nil, prov)
+	defer router.Shutdown(ctx)
+
+	p := NewPipeline(router, nil)
+	p.silenceFn = func() time.Duration { return 5 * time.Millisecond }
+	p.prebufferFrames = 4
+	p.voiceReadyWait = 3 * time.Second
+	// Deliberately tight stall timeouts (120ms): waitForVoiceReady will take ~220ms (> 120ms),
+	// proving stall timers start strictly at SetUtterance rather than OpenStream.
+	p.consumerStallTimeout = 120 * time.Millisecond
+	p.upstreamStallTimeout = 120 * time.Millisecond
+
+	gw := &handoffRecordingGateway{}
+	gw.daveProto.Store(1)
+	udp := &handoffRecordingUDP{}
+	dave := &handoffRecordingDave{}
+	dave.ready.Store(false)
+
+	var conn *handoffFakeVoiceConn
+	conn = &handoffFakeVoiceConn{
+		gw:   gw,
+		udp:  udp,
+		dave: dave,
+		onServerUpd: func(gateway.EventVoiceServerUpdate) {
+			go func() {
+				p.notifyHandoffProbe(conn, nil)
+			}()
+		},
+	}
+	mgr := &handoffVoiceMgr{factory: func(snowflake.ID) voice.Conn { return conn }}
+	p.SetVoiceManager(mgr, snowflake.ID(999))
+	defer p.Shutdown(ctx)
+
+	guildID := snowflake.ID(730)
+	if n := p.RestoreHandoffSessions([]HandoffSessionState{{
+		GuildID:        guildID,
+		VoiceChannelID: 731,
+		TextChannelID:  732,
+		AutoReadVCChat: true,
+		SelfDeaf:       true,
+		VoiceSessionID: "vs-stream",
+		VoiceEndpoint:  "voice.example:443",
+		VoiceToken:     "tok-stream",
+		VCMemberIDs:    []snowflake.ID{42},
+		PendingUtterances: []UtteranceTask{{
+			MessageID: 8201,
+			ChannelID: 732,
+			Request:   SynthesisRequest{Provider: ProviderVoicevox, StyleID: 3, VolumePercent: 100},
+			Chunks:    []string{"先行ストリーミング"},
+		}},
+	}}); n != 1 {
+		t.Fatalf("expected 1 restored session, got %d", n)
+	}
+
+	<-synthDone
+	// Delay voice/DAVE readiness beyond the 120ms stall thresholds.
+	time.Sleep(220 * time.Millisecond)
+
+	if _, err := p.ReattachHandoffVoice(ctx, guildID); err != nil {
+		t.Fatalf("ReattachHandoffVoice: %v", err)
+	}
+	dave.ready.Store(true)
+
+	waitUntil(t, 2*time.Second, "all 4 streamed frames played after handoff DAVE ready", func() bool {
+		udp.mu.Lock()
+		defer udp.mu.Unlock()
+		return len(udp.writes) >= 9 // 4 speech + 5 silence (plus any initial silence)
+	})
+}
+
+// 4. P0-3: Mid-stream HTTP abort, missing X-VV-Audio-Ms trailer, empty EOF, and pre-200 vs post-200 retry semantics.
+func TestVoicevoxStreamingMidStreamAbortTrailerAndRetrySemantics(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("chunked_mid_stream_abort_never_caches_and_never_retries_after_frame0", func(t *testing.T) {
+		st, err := store.Open(ctx, t.TempDir())
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer st.Close(ctx)
+
+		var calls atomic.Int32
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path == "/version" {
+				w.WriteHeader(http.StatusOK)
+				_, _ = w.Write([]byte(`"0.17.1"`))
+				return
+			}
+			calls.Add(1)
+			w.Header().Set("Content-Type", "application/x-opus-le32")
+			w.Header().Add("Trailer", "X-VV-Query-Ms, X-VV-Synth-Ms, X-VV-Opus-Ms, X-VV-Audio-Ms")
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write(encodeLE32Frames(makeDistinctLE32OpusFrames(3)))
+			if f, ok := w.(http.Flusher); ok {
+				f.Flush()
+			}
+			// Simulate voicevox-go post-commit mid-stream failure.
+			panic(http.ErrAbortHandler)
+		}))
+		defer srv.Close()
+
+		gate := NewWakeupGate(srv.URL, nil)
+		vv := NewVoicevoxClient(srv.URL, gate, st, nil)
+		router := NewRouter(st, nil, []RouterOption{WithSyncCacheWrites()}, vv)
+		defer router.Shutdown(ctx)
+
+		req := SynthesisRequest{Provider: ProviderVoicevox, StyleID: 3, Text: "途中切断テスト", VolumePercent: 100}
+		stream, _, err := router.SynthesizeStream(ctx, req)
+		if err != nil {
+			t.Fatalf("SynthesizeStream: %v", err)
+		}
+		defer stream.Close()
+
+		// Even if prebuffer succeeds on 2 frames, draining to end MUST observe an error.
+		preErr := stream.WaitPrebuffer(ctx, 2)
+		var drainedFrames int
+		var drainErr error
+		if preErr == nil {
+			for {
+				_, ok, fErr := stream.TryNextFrame()
+				if ok {
+					drainedFrames++
+					continue
+				}
+				if fErr != nil {
+					drainErr = fErr
+					break
+				}
+				time.Sleep(2 * time.Millisecond)
+			}
+		} else {
+			drainErr = preErr
+		}
+		if drainErr == nil || errors.Is(drainErr, io.EOF) {
+			t.Fatalf("expected non-EOF error on mid-stream abort, got preErr=%v drainErr=%v (drained=%d)", preErr, drainErr, drainedFrames)
+		}
+		// Must NOT retry after frame 0 was emitted!
+		if got := calls.Load(); got != 1 {
+			t.Fatalf("expected exactly 1 /v1/tts call (no retry after frame 0), got %d", got)
+		}
+		// Wait for flight goroutine to finalize, then verify audio_cache.db was NOT polluted.
+		<-stream.UpstreamDone()
+		key, _ := CacheKeyV3(req)
+		if cached, cErr := st.GetAudioCache(ctx, key, time.Now()); cErr != nil || cached != nil {
+			t.Fatalf("P0-3 regression: truncated stream MUST NOT be cached, got entry=%+v err=%v", cached, cErr)
+		}
+	})
+
+	t.Run("missing_declared_audio_ms_trailer_rejected_and_not_cached", func(t *testing.T) {
+		st, err := store.Open(ctx, t.TempDir())
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer st.Close(ctx)
+
+		// Custom RoundTripper simulating a proxy that stripped chunked framing and turned a
+		// mid-stream abort into clean EOF while leaving declared Trailer keys empty.
+		rt := roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			if r.URL.Path == "/version" {
+				return &http.Response{
+					StatusCode: http.StatusOK,
+					Header:     make(http.Header),
+					Body:       io.NopCloser(strings.NewReader(`"0.17.1"`)),
+					Request:    r,
+				}, nil
+			}
+			body := encodeLE32Frames(makeDistinctLE32OpusFrames(2))
+			return &http.Response{
+				StatusCode: http.StatusOK,
+				Header: http.Header{
+					"Content-Type": {"application/x-opus-le32"},
+					"Trailer":      {"X-VV-Query-Ms, X-VV-Synth-Ms, X-VV-Audio-Ms"},
+				},
+				Trailer: http.Header{
+					"X-Vv-Audio-Ms": nil, // declared, never populated!
+				},
+				Body:    io.NopCloser(bytes.NewReader(body)),
+				Request: r,
+			}, nil
+		})
+		hc := &http.Client{Transport: rt}
+		gate := NewWakeupGate("http://127.0.0.1:1", nil, WithWakeupHTTPClient(hc))
+		vv := NewVoicevoxClient("http://127.0.0.1:1", gate, st, nil, WithVoicevoxHTTPClient(hc))
+		router := NewRouter(st, nil, []RouterOption{WithSyncCacheWrites()}, vv)
+		defer router.Shutdown(ctx)
+
+		req := SynthesisRequest{Provider: ProviderVoicevox, StyleID: 3, Text: "トレーラー欠落", VolumePercent: 100}
+		if _, _, err := router.Synthesize(ctx, req); !errors.Is(err, io.ErrUnexpectedEOF) {
+			t.Fatalf("expected io.ErrUnexpectedEOF when declared X-VV-Audio-Ms trailer missing, got %v", err)
+		}
+		key, _ := CacheKeyV3(req)
+		if cached, cErr := st.GetAudioCache(ctx, key, time.Now()); cErr != nil || cached != nil {
+			t.Fatalf("expected missing-trailer response NOT cached, got entry=%+v err=%v", cached, cErr)
+		}
+	})
+
+	t.Run("pre_200_503_retries_once_and_empty_200_errors", func(t *testing.T) {
+		var calls atomic.Int32
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path == "/version" {
+				w.WriteHeader(http.StatusOK)
+				_, _ = w.Write([]byte(`"0.17.1"`))
+				return
+			}
+			n := calls.Add(1)
+			if n == 1 {
+				w.WriteHeader(http.StatusServiceUnavailable)
+				_, _ = w.Write([]byte(`{"code":"worker_draining"}`))
+				return
+			}
+			if n == 2 {
+				w.Header().Set("Content-Type", "application/x-opus-le32")
+				w.Header().Set("X-VV-Audio-Ms", "60")
+				w.WriteHeader(http.StatusOK)
+				_, _ = w.Write(encodeLE32Frames(makeDistinctLE32OpusFrames(3)))
+				return
+			}
+			// 3rd call returns HTTP 200 with 0 frames.
+			w.Header().Set("Content-Type", "application/x-opus-le32")
+			w.WriteHeader(http.StatusOK)
+		}))
+		defer srv.Close()
+
+		gate := NewWakeupGate(srv.URL, nil, WithWakeupBackoff(5*time.Millisecond, 10*time.Millisecond, time.Second))
+		vv := NewVoicevoxClient(srv.URL, gate, nil, nil)
+
+		var gotFrames int
+		if err := vv.SynthesizeStream(ctx, SynthesisRequest{StyleID: 3, Text: "リトライ成功"}, func([]byte) error {
+			gotFrames++
+			return nil
+		}); err != nil || gotFrames != 3 {
+			t.Fatalf("expected pre-200 503 retry success with 3 frames, got frames=%d err=%v", gotFrames, err)
+		}
+
+		if err := vv.SynthesizeStream(ctx, SynthesisRequest{StyleID: 3, Text: "空ストリーム"}, func([]byte) error {
+			return nil
+		}); err == nil {
+			t.Fatal("expected error for HTTP 200 with 0 frames")
+		}
+	})
+}
+
+type roundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
+// 5. P1-1 / P2-4 / P0-2: Mid-stream underrun survives without detaching, resets silentFrames, drops speaking after >500ms, and upstream stall times out cleanly.
+func TestStreamingUnderrunResilienceAndStallWatchdog(t *testing.T) {
+	t.Run("brief_underrun_keeps_utterance_attached_and_preserves_trailing_silence", func(t *testing.T) {
+		ctx := context.Background()
+		releaseSlice2 := make(chan struct{})
+		frames1 := makeDistinctLE32OpusFrames(3)
+		frames2 := makeDistinctLE32OpusFrames(2)
+
+		prov := &controlledStreamProvider{
+			name: ProviderVoicevox,
+			onStream: func(sCtx context.Context, _ SynthesisRequest, onFrame func([]byte) error) error {
+				for _, f := range frames1 {
+					if err := onFrame(f); err != nil {
+						return err
+					}
+				}
+				select {
+				case <-releaseSlice2:
+				case <-sCtx.Done():
+					return sCtx.Err()
+				}
+				for _, f := range frames2 {
+					if err := onFrame(f); err != nil {
+						return err
+					}
+				}
+				return nil
+			},
+		}
+
+		router := NewRouter(nil, nil, nil, prov)
+		defer router.Shutdown(ctx)
+
+		stream, _, err := router.SynthesizeStream(ctx, SynthesisRequest{Provider: ProviderVoicevox, StyleID: 3, Text: "アンダーラン検証"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := stream.WaitPrebuffer(ctx, 3); err != nil {
+			t.Fatal(err)
+		}
+
+		sessStream := newSessionOpusProvider()
+		utt := newStreamingUtteranceOpusProvider(stream)
+		sessStream.SetUtterance(utt)
+
+		udp := &recordingUDP{}
+		conn := &stubSenderConn{dave: stubDaveReady{}, udp: udp}
+		sender := NewVoiceAudioSender(nil, sessStream, conn)
+		sender.Open()
+		defer sender.Close()
+
+		// Wait until slice 1 is consumed and >=2 underrun silence ticks have been emitted (~100ms).
+		waitUntil(t, 2*time.Second, "underrun ticks emitted while waiting for slice 2", func() bool {
+			return utt.PlayedFrames() == 3 && utt.UnderrunTicks() >= 2
+		})
+		// Release slice 2: utterance must still be attached and play remaining 2 frames + 5 trailing silence frames!
+		close(releaseSlice2)
+
+		select {
+		case <-utt.Done():
+		case <-time.After(2 * time.Second):
+			t.Fatal("timed out waiting for streaming utterance to finish after slice 2")
+		}
+		waitUntil(t, 2*time.Second, "speaking stop after trailing silence", func() bool {
+			conn.mu.Lock()
+			defer conn.mu.Unlock()
+			return len(conn.speakingLog) >= 2 && conn.speakingLog[len(conn.speakingLog)-1] == voice.SpeakingFlagNone
+		})
+
+		if got := utt.PlayedFrames(); got != 5 {
+			t.Fatalf("expected 5 real speech frames played (excluding underrun silence), got %d", got)
+		}
+		udp.mu.Lock()
+		defer udp.mu.Unlock()
+		if len(udp.writes) < 5+5 {
+			t.Fatalf("expected at least 5 speech + 5 trailing silence UDP packets, got %d", len(udp.writes))
+		}
+		// Last 5 packets MUST be trailing Opus silence frames.
+		for i := len(udp.writes) - 5; i < len(udp.writes); i++ {
+			if !bytes.Equal(udp.writes[i], voice.SilenceAudioFrame) {
+				t.Fatalf("expected trailing silence frame at idx %d, got %x", i, udp.writes[i])
+			}
+		}
+	})
+
+	t.Run("long_underrun_over_500ms_yields_nil_nil_and_upstream_stall_aborts", func(t *testing.T) {
+		ctx := context.Background()
+		f := newStreamFlight(ctx, func() {}, 20, time.Now(), time.Now)
+		_ = f.appendFrame([]byte{0x01, 0x02})
+		r := NewRouter(nil, nil, nil)
+		rd := newFlightStreamReader(r, ctx, "k", f, false, "", ProviderVoicevox, time.Now())
+		utt := newStreamingUtteranceOpusProvider(rd)
+
+		// Frame 0 returns real audio.
+		frame, err := utt.ProvideOpusFrame()
+		if err != nil || !bytes.Equal(frame, []byte{0x01, 0x02}) {
+			t.Fatalf("frame 0 unexpected: frame=%x err=%v", frame, err)
+		}
+		// Next 25 underrun ticks emit SilenceAudioFrame.
+		for i := range maxStreamingUnderrunSilenceTicks {
+			sf, sErr := utt.ProvideOpusFrame()
+			if sErr != nil || !bytes.Equal(sf, voice.SilenceAudioFrame) {
+				t.Fatalf("underrun tick %d expected SilenceAudioFrame, got %x err=%v", i, sf, sErr)
+			}
+		}
+		// 26th underrun tick (> 500ms) yields (nil, nil) so AudioSender can drop SpeakingFlagNone without detaching.
+		nf, nErr := utt.ProvideOpusFrame()
+		if nErr != nil || nf != nil {
+			t.Fatalf("expected (nil, nil) after %d underrun ticks, got %x err=%v", maxStreamingUnderrunSilenceTicks, nf, nErr)
+		}
+		utt.Close()
+
+		// Verify Pipeline upstream stall watchdog aborts a hung upstream cleanly.
+		provStall := &controlledStreamProvider{
+			name: ProviderVoicevox,
+			onStream: func(sCtx context.Context, _ SynthesisRequest, onFrame func([]byte) error) error {
+				for _, fr := range makeDistinctLE32OpusFrames(3) {
+					if err := onFrame(fr); err != nil {
+						return err
+					}
+				}
+				<-sCtx.Done()
+				return sCtx.Err()
+			},
+		}
+		routerStall := NewRouter(nil, nil, nil, provStall)
+		defer routerStall.Shutdown(ctx)
+
+		p := NewPipeline(routerStall, nil)
+		p.silenceFn = func() time.Duration { return 0 }
+		p.prebufferFrames = 3
+		p.upstreamStallTimeout = 100 * time.Millisecond
+		p.consumerStallTimeout = 5 * time.Second
+
+		sCtx, sCancel := context.WithCancel(ctx)
+		defer sCancel()
+		sessStream := newSessionOpusProvider()
+		go func() {
+			for sCtx.Err() == nil {
+				_, _ = sessStream.ProvideOpusFrame()
+				time.Sleep(10 * time.Millisecond)
+			}
+		}()
+		sess := &guildSession{
+			guildID: 740,
+			queue:   NewGuildQueue(MaxGuildQueueSize),
+			ctx:     sCtx,
+			cancel:  sCancel,
+			stream:  sessStream,
+		}
+		err = p.playOne(sCtx, sess, UtteranceTask{
+			Request: SynthesisRequest{Provider: ProviderVoicevox, StyleID: 3, VolumePercent: 100},
+			Chunks:  []string{"ストール検証"},
+		})
+		if err == nil || !strings.Contains(err.Error(), "stalled") {
+			t.Fatalf("expected upstream stall timeout error, got %v", err)
+		}
+	})
+}
+
+// 6. Multi-guild singleflight streaming coalescing & independent /skip (-race safe).
+func TestRouterStreamingMultiGuildCoalescingAndIndependentSkip(t *testing.T) {
+	ctx := context.Background()
+	st, err := store.Open(ctx, t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close(ctx)
+
+	tel := NewTelemetryCollector(TelemetryCollectorConfig{Store: st})
+	slice1Sent := make(chan struct{})
+	releaseSlice2 := make(chan struct{})
+	allFrames := makeDistinctLE32OpusFrames(10)
+
+	prov := &controlledStreamProvider{
+		name: ProviderVoicevox,
+		onStream: func(sCtx context.Context, _ SynthesisRequest, onFrame func([]byte) error) error {
+			for _, f := range allFrames[:5] {
+				if err := onFrame(f); err != nil {
+					return err
+				}
+			}
+			close(slice1Sent)
+			select {
+			case <-releaseSlice2:
+			case <-sCtx.Done():
+				return sCtx.Err()
+			}
+			for _, f := range allFrames[5:] {
+				if err := onFrame(f); err != nil {
+					return err
+				}
+			}
+			return nil
+		},
+	}
+
+	router := NewRouter(st, nil, []RouterOption{WithRouterTelemetry(tel), WithSyncCacheWrites()}, prov)
+	defer router.Shutdown(ctx)
+
+	req := SynthesisRequest{Provider: ProviderVoicevox, StyleID: 3, Text: "マルチギルド合流ストリーミング", VolumePercent: 100}
+
+	ctxA, cancelA := context.WithCancel(WithTelemetryGuildID(ctx, "g-a"))
+	streamA, hitA, err := router.SynthesizeStream(ctxA, req)
+	if err != nil || hitA {
+		t.Fatalf("guild A SynthesizeStream: hit=%v err=%v", hitA, err)
+	}
+	<-slice1Sent
+	if err := streamA.WaitPrebuffer(ctxA, 5); err != nil {
+		t.Fatalf("guild A WaitPrebuffer: %v", err)
+	}
+
+	// Guild B joins the SAME live flight mid-stream and immediately sees frames 0..4!
+	ctxB := WithTelemetryGuildID(ctx, "g-b")
+	streamB, hitB, err := router.SynthesizeStream(ctxB, req)
+	if err != nil || !hitB {
+		t.Fatalf("guild B SynthesizeStream expected coalesced hit=true, got hit=%v err=%v", hitB, err)
+	}
+	if err := streamB.WaitPrebuffer(ctxB, 5); err != nil {
+		t.Fatalf("guild B WaitPrebuffer: %v", err)
+	}
+
+	// Guild A skips mid-stream! Upstream must stay alive for Guild B.
+	cancelA()
+	streamA.Close()
+	time.Sleep(25 * time.Millisecond)
+
+	close(releaseSlice2)
+	var gotB [][]byte
+	for {
+		fr, ok, fErr := streamB.TryNextFrame()
+		if ok {
+			gotB = append(gotB, append([]byte(nil), fr...))
+			continue
+		}
+		if errors.Is(fErr, io.EOF) {
+			break
+		}
+		if fErr != nil {
+			t.Fatalf("guild B unexpected stream error after guild A skip: %v", fErr)
+		}
+		time.Sleep(2 * time.Millisecond)
+	}
+	streamB.Close()
+
+	if prov.calls.Load() != 1 {
+		t.Fatalf("expected exactly 1 backend streaming call across guilds A & B, got %d", prov.calls.Load())
+	}
+	if len(gotB) != len(allFrames) {
+		t.Fatalf("guild B got %d frames, want %d", len(gotB), len(allFrames))
+	}
+	for i := range allFrames {
+		if !bytes.Equal(gotB[i], allFrames[i]) {
+			t.Fatalf("guild B frame %d mismatch: got %x want %x", i, gotB[i], allFrames[i])
+		}
+	}
+
+	snap, err := tel.Snapshot(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if snap.CurrentWindow.Errors != 0 {
+		t.Fatalf("expected 0 telemetry errors, got %+v", snap.CurrentWindow)
+	}
+	if vv := snap.CurrentWindow.Providers[ProviderVoicevox]; vv.Requests != 2 || vv.CacheHits != 1 {
+		t.Fatalf("expected Requests=2 CacheHits=1 across coalesced streaming guilds, got %+v", vv)
+	}
+}
+
+// 7. P2-1 & P2-5: Hybrid VolumePercent != 100 (<=24 runes canonical cache+rescale, >24 runes direct stream) + privacy-safe slow log.
+func TestRouterStreamingHybridVolumeAndPrivacySafeSlowLog(t *testing.T) {
+	ctx := context.Background()
+	st, err := store.Open(ctx, t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close(ctx)
+
+	var (
+		mu       sync.Mutex
+		seenReqs []SynthesisRequest
+		logBuf   bytes.Buffer
+	)
+	logger := slog.New(slog.NewJSONHandler(&logBuf, &slog.HandlerOptions{Level: slog.LevelWarn}))
+	rescaler := &mockOpusRescaler{}
+
+	prov := &controlledStreamProvider{
+		name: ProviderVoicevox,
+		onStream: func(sCtx context.Context, req SynthesisRequest, onFrame func([]byte) error) error {
+			mu.Lock()
+			seenReqs = append(seenReqs, req)
+			mu.Unlock()
+			if sink := metricsSinkFromContext(sCtx); sink != nil {
+				sink.LoadMs = 15
+				sink.QueryMs = 10
+				sink.SynthMs = 200
+				sink.OpusMs = 5
+				sink.AudioMs = 2000
+				sink.SlotHitKnown = true
+				sink.SlotHit = true
+			}
+			for _, f := range makeDistinctLE32OpusFrames(4) {
+				if err := onFrame(f); err != nil {
+					return err
+				}
+			}
+			return nil
+		},
+	}
+
+	var clockNow atomic.Int64
+	clockNow.Store(time.Date(2026, 12, 25, 0, 0, 0, 0, time.UTC).UnixNano())
+	clock := func() time.Time { return time.Unix(0, clockNow.Load()) }
+
+	router := NewRouter(st, logger, []RouterOption{
+		WithRouterOpusRescaler(rescaler),
+		WithSyncCacheWrites(),
+		WithRouterClock(clock),
+	}, prov)
+	defer router.Shutdown(ctx)
+
+	// Short phrase (<= 24 runes) with VolumePercent=80 -> canonical vol100 + rescale + cached!
+	shortReq := SynthesisRequest{Provider: ProviderVoicevox, StyleID: 3, Text: "おはよう", VolumePercent: 80}
+	s1, hit1, err := router.SynthesizeStream(ctx, shortReq)
+	if err != nil || hit1 {
+		t.Fatalf("short vol80 stream: hit=%v err=%v", hit1, err)
+	}
+	if err := s1.WaitPrebuffer(ctx, 1); err != nil {
+		t.Fatalf("short WaitPrebuffer: %v", err)
+	}
+	s1.Close()
+
+	mu.Lock()
+	if len(seenReqs) != 1 || seenReqs[0].VolumePercent != DefaultVolumePercent {
+		mu.Unlock()
+		t.Fatalf("expected short <=24-rune vol80 to synthesize canonical vol100, got %+v", seenReqs)
+	}
+	mu.Unlock()
+	rescaler.mu.Lock()
+	rescaleCalls1 := len(rescaler.ratios)
+	rescaler.mu.Unlock()
+	if rescaleCalls1 != 1 {
+		t.Fatalf("expected 1 rescaler call for short vol80, got %d", rescaleCalls1)
+	}
+
+	// Long sentence (> 24 runes) with VolumePercent=80 -> direct vol80 streaming, 0 rescaler calls, not cached!
+	secretText := "これは秘密の長い発話本文なのでログに絶対出してはいけない二十五文字以上の文章です"
+	longReq := SynthesisRequest{Provider: ProviderVoicevox, StyleID: 3, Text: secretText, VolumePercent: 80}
+	s2, hit2, err := router.SynthesizeStream(ctx, longReq)
+	if err != nil || hit2 {
+		t.Fatalf("long vol80 stream: hit=%v err=%v", hit2, err)
+	}
+	if err := s2.WaitPrebuffer(ctx, 1); err != nil {
+		t.Fatalf("long WaitPrebuffer: %v", err)
+	}
+	<-s2.UpstreamDone()
+	s2.Close()
+
+	mu.Lock()
+	if len(seenReqs) != 2 || seenReqs[1].VolumePercent != 80 {
+		mu.Unlock()
+		t.Fatalf("expected >24-rune vol80 to stream directly at vol80, got %+v", seenReqs)
+	}
+	mu.Unlock()
+	rescaler.mu.Lock()
+	rescaleCalls2 := len(rescaler.ratios)
+	rescaler.mu.Unlock()
+	if rescaleCalls2 != 1 {
+		t.Fatalf("expected NO rescaler call for >24-rune direct stream, got %d", rescaleCalls2)
+	}
+	longKey, _ := CacheKeyV3(longReq)
+	if cached, cErr := st.GetAudioCache(ctx, longKey, clock()); cErr != nil || cached != nil {
+		t.Fatalf("expected >24-rune direct vol80 stream NOT cached, got entry=%+v err=%v", cached, cErr)
+	}
+
+	// Verify slow synthesis log emits on high TTFB without leaking utterance text!
+	provSlow := &controlledStreamProvider{
+		name: ProviderVoicevox,
+		onStream: func(sCtx context.Context, _ SynthesisRequest, onFrame func([]byte) error) error {
+			// Simulate 3s TTFB before first frames arrive.
+			clockNow.Add(int64(3 * time.Second))
+			if sink := metricsSinkFromContext(sCtx); sink != nil {
+				sink.LoadMs = 1200
+				sink.QueryMs = 300
+				sink.SynthMs = 1500
+				sink.AudioMs = 4000
+				sink.SlotHitKnown = true
+				sink.SlotHit = false
+			}
+			for _, f := range makeDistinctLE32OpusFrames(4) {
+				if err := onFrame(f); err != nil {
+					return err
+				}
+			}
+			return nil
+		},
+	}
+	routerSlow := NewRouter(nil, logger, []RouterOption{WithRouterClock(clock)}, provSlow)
+	defer routerSlow.Shutdown(ctx)
+
+	s3, _, err := routerSlow.SynthesizeStream(ctx, SynthesisRequest{Provider: ProviderVoicevox, StyleID: 3, Text: secretText, VolumePercent: 100})
+	if err != nil {
+		t.Fatalf("slow stream: %v", err)
+	}
+	if err := s3.WaitPrebuffer(ctx, 1); err != nil {
+		t.Fatalf("slow WaitPrebuffer: %v", err)
+	}
+	<-s3.UpstreamDone()
+	s3.Close()
+
+	logged := logBuf.String()
+	if !strings.Contains(logged, "slow tts synthesis") {
+		t.Fatalf("expected slow tts synthesis warning log, got: %q", logged)
+	}
+	if strings.Contains(logged, secretText) || strings.Contains(logged, "秘密") {
+		t.Fatalf("PRIVACY VIOLATION: utterance text leaked into slow synthesis log: %s", logged)
+	}
+	var entry map[string]any
+	if err := json.Unmarshal([]byte(strings.TrimSpace(logged)), &entry); err != nil {
+		t.Fatalf("expected valid JSON slow log: %v (%q)", err, logged)
+	}
+	if _, ok := entry["ttfb_ms"]; !ok {
+		t.Fatalf("expected ttfb_ms attribute in slow log: %+v", entry)
+	}
+}
+
+// 3. P0-2 & P1-3: Long active streaming never false-timeouts past consumerStallTimeout, mid-stream voice recovery detaches cleanly, and post-commit /skip logs 0 telemetry errors.
+func TestStreamingLongPlaybackNoFalseTimeoutVoiceRecoveryAndPostCommitSkipTelemetry(t *testing.T) {
+	t.Run("active_playback_exceeding_consumerStallTimeout_completes_without_timeout", func(t *testing.T) {
+		ctx := context.Background()
+		prov := &controlledStreamProvider{
+			name: ProviderVoicevox,
+			onStream: func(_ context.Context, _ SynthesisRequest, onFrame func([]byte) error) error {
+				// 15 frames at 20ms = 300ms (> consumerStallTimeout=120ms): must complete cleanly while actively consumed.
+				for _, f := range makeDistinctLE32OpusFrames(15) {
+					if err := onFrame(f); err != nil {
+						return err
+					}
+				}
+				return nil
+			},
+		}
+		router := NewRouter(nil, nil, nil, prov)
+		defer router.Shutdown(ctx)
+
+		p := NewPipeline(router, nil)
+		p.silenceFn = func() time.Duration { return 0 }
+		p.prebufferFrames = 3
+		p.consumerStallTimeout = 120 * time.Millisecond
+		p.upstreamStallTimeout = 2 * time.Second
+
+		sCtx, sCancel := context.WithCancel(ctx)
+		defer sCancel()
+		sessStream := newSessionOpusProvider()
+		go func() {
+			ticker := time.NewTicker(20 * time.Millisecond)
+			defer ticker.Stop()
+			for {
+				select {
+				case <-sCtx.Done():
+					return
+				case <-ticker.C:
+					_, _ = sessStream.ProvideOpusFrame()
+				}
+			}
+		}()
+		sess := &guildSession{
+			guildID: 750,
+			queue:   NewGuildQueue(MaxGuildQueueSize),
+			ctx:     sCtx,
+			cancel:  sCancel,
+			stream:  sessStream,
+		}
+		if err := p.playOne(sCtx, sess, UtteranceTask{
+			Request: SynthesisRequest{Provider: ProviderVoicevox, StyleID: 3, VolumePercent: 100},
+			Chunks:  []string{"長時間連続再生テスト"},
+		}); err != nil {
+			t.Fatalf("expected active streaming playback exceeding consumerStallTimeout to succeed, got %v", err)
+		}
+	})
+
+	t.Run("mid_stream_voice_recovery_detaches_reader_cleanly_and_post_commit_skip_zero_errors", func(t *testing.T) {
+		ctx := context.Background()
+		st, err := store.Open(ctx, t.TempDir())
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer st.Close(ctx)
+
+		tel := NewTelemetryCollector(TelemetryCollectorConfig{Store: st})
+		prebufSent := make(chan struct{})
+		upstreamCanceled := make(chan struct{})
+		prov := &controlledStreamProvider{
+			name: ProviderVoicevox,
+			onStream: func(sCtx context.Context, _ SynthesisRequest, onFrame func([]byte) error) error {
+				// Emit >= streamPrebufferFrames so flight.prebufferReached becomes true.
+				for _, f := range makeDistinctLE32OpusFrames(streamPrebufferFrames) {
+					if err := onFrame(f); err != nil {
+						return err
+					}
+				}
+				close(prebufSent)
+				<-sCtx.Done()
+				close(upstreamCanceled)
+				return sCtx.Err()
+			},
+		}
+		router := NewRouter(st, nil, []RouterOption{WithRouterTelemetry(tel)}, prov)
+		defer router.Shutdown(ctx)
+
+		p := NewPipeline(router, nil)
+		p.silenceFn = func() time.Duration { return 0 }
+
+		sCtx, sCancel := context.WithCancel(ctx)
+		defer sCancel()
+		sessStream := newSessionOpusProvider()
+		sess := &guildSession{
+			guildID: 751,
+			queue:   NewGuildQueue(MaxGuildQueueSize),
+			ctx:     sCtx,
+			cancel:  sCancel,
+			stream:  sessStream,
+		}
+		playDone := make(chan error, 1)
+		go func() {
+			playDone <- p.playOne(sCtx, sess, UtteranceTask{
+				Request: SynthesisRequest{Provider: ProviderVoicevox, StyleID: 3, VolumePercent: 100},
+				Chunks:  []string{"途中リカバリ・スキップ検証"},
+			})
+		}()
+
+		<-prebufSent
+		waitUntil(t, 2*time.Second, "utterance attached to sessionOpusProvider", func() bool {
+			return sessStream.HasUtterance()
+		})
+
+		// Simulate RecoverVoiceConn closing the old session stream mid-utterance (setStream(nil) -> old.Close()).
+		sess.setStream(nil)
+
+		select {
+		case <-upstreamCanceled:
+		case <-time.After(2 * time.Second):
+			t.Fatal("expected mid-stream stream close to cancel upstream synthesis promptly")
+		}
+		select {
+		case err := <-playDone:
+			if err != nil && !errors.Is(err, context.Canceled) {
+				t.Fatalf("unexpected playOne error after mid-stream close: %v", err)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("timed out waiting for playOne to exit after mid-stream close")
+		}
+
+		// Wait briefly for runStreamFlight to record partial non-error telemetry.
+		waitUntil(t, 2*time.Second, "post-commit cancel recorded as non-error request", func() bool {
+			snap, sErr := tel.Snapshot(ctx)
+			return sErr == nil && snap.CurrentWindow.Providers[ProviderVoicevox].Requests == 1
+		})
+		snap, err := tel.Snapshot(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if snap.CurrentWindow.Errors != 0 {
+			t.Fatalf("P1-3 regression: post-commit streaming cancel must NOT count as error, got %+v", snap.CurrentWindow)
+		}
+	})
+}
+
+// 8. P1-4: Verify monotonic BaseIdleTTL across all residency tiers and RecentVVMWindow > BaseIdleTTL + IdleExitTTL.
+func TestResidencyMonotonicTTLsAndWindowInvariant(t *testing.T) {
+	rc := NewResidencyController(ResidencyControllerConfig{
+		BaseMaxRSSMB:     DefaultVoicevoxMaxRSSMB,
+		CgroupLimitBytes: 4 << 30,
+		ParentReserveMB:  512,
+	})
+	defer rc.Close()
+
+	sleepPolicy := rc.CurrentPolicy()
+	rc.OnSessionsChanged(1)
+	ecoPolicy := rc.CurrentPolicy()
+	rc.OnSessionsChanged(3)
+	warmPolicy := rc.CurrentPolicy()
+	rc.OnSessionsChanged(8)
+	scalePolicy := rc.CurrentPolicy()
+
+	if !(sleepPolicy.BaseIdleTTLSeconds <= ecoPolicy.BaseIdleTTLSeconds &&
+		ecoPolicy.BaseIdleTTLSeconds <= warmPolicy.BaseIdleTTLSeconds &&
+		warmPolicy.BaseIdleTTLSeconds <= scalePolicy.BaseIdleTTLSeconds) {
+		t.Fatalf("BaseIdleTTL must be monotonically non-decreasing across tiers: sleep=%.0f eco=%.0f warm=%.0f scale=%.0f",
+			sleepPolicy.BaseIdleTTLSeconds, ecoPolicy.BaseIdleTTLSeconds, warmPolicy.BaseIdleTTLSeconds, scalePolicy.BaseIdleTTLSeconds)
+	}
+	if ecoPolicy.MaxSlots != 2 {
+		t.Fatalf("expected TierEco initial MaxSlots=2 for 1 VC to prevent 2-speaker eviction thrashing, got %d", ecoPolicy.MaxSlots)
+	}
+	minWindow := DefaultVoicevoxBaseIdleTTL + DefaultVoicevoxIdleTTL
+	if DefaultRecentVVMWindow <= minWindow {
+		t.Fatalf("DefaultRecentVVMWindow (%s) must exceed BaseIdleTTL+IdleExitTTL (%s)", DefaultRecentVVMWindow, minWindow)
+	}
+}
+
+// 9. Neon XHigh audit regressions: C1 (AfterFunc race), H1 (non-100% volume pre-commit drain),
+// H2 (default RPC timeout), H3 (follower guild audio_ms & mid-stream error), M1 (3-index slice cap),
+// M3 (no Chunk 1 prefetch on Chunk 0 upstream error), M4 (partial SynthMs subtracts SemWait/Spawn),
+// L1 (Open JTalk 2s prefetch lead), L2 (0ms TTFB), L4 (buffered missing trailer).
+func TestStreamingAuditRegressions(t *testing.T) {
+	t.Run("C1_afterfunc_concurrent_cancel_and_close_race_free", func(t *testing.T) {
+		r := NewRouter(nil, nil, nil)
+		defer r.Shutdown(context.Background())
+
+		for i := range 64 {
+			ctx, cancel := context.WithCancel(context.Background())
+			f := newStreamFlight(context.Background(), func() {}, 10, time.Now(), time.Now)
+			var wg sync.WaitGroup
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				cancel()
+			}()
+			var st OpusStream
+			if i%2 == 0 {
+				st = newFlightStreamReader(r, ctx, "k", f, false, "", ProviderVoicevox, time.Now())
+			} else {
+				st = newRescaledFlightStream(r, ctx, resolvedRoute{flightKey: "k", start: time.Now()}, f, false)
+			}
+			st.Close()
+			wg.Wait()
+		}
+	})
+
+	t.Run("H1_non100_volume_pre_commit_drain_cancels_and_requeues", func(t *testing.T) {
+		ctx := context.Background()
+		st, err := store.Open(ctx, t.TempDir())
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer st.Close(ctx)
+
+		tel := NewTelemetryCollector(TelemetryCollectorConfig{Store: st})
+		synthStarted := make(chan struct{})
+		synthCanceled := make(chan struct{})
+
+		prov := &controlledStreamProvider{
+			name: ProviderVoicevox,
+			onStream: func(sCtx context.Context, _ SynthesisRequest, onFrame func([]byte) error) error {
+				close(synthStarted)
+				<-sCtx.Done()
+				close(synthCanceled)
+				return sCtx.Err()
+			},
+		}
+
+		rescaler := &mockOpusRescaler{}
+		router := NewRouter(st, nil, []RouterOption{
+			WithRouterTelemetry(tel),
+			WithRouterOpusRescaler(rescaler),
+		}, prov)
+		defer router.Shutdown(ctx)
+
+		p := NewPipeline(router, nil)
+		p.silenceFn = func() time.Duration { return 0 }
+		p.drainTailFn = func() time.Duration { return 0 }
+
+		conn := &handoffFakeVoiceConn{}
+		mgr := &handoffVoiceMgr{factory: func(snowflake.ID) voice.Conn { return conn }}
+		p.SetVoiceManager(mgr, snowflake.ID(999))
+
+		guildID := snowflake.ID(760)
+		ready := make(chan error, 1)
+		_ = p.Join(ctx, guildID, 761, 762, map[snowflake.ID]struct{}{42: {}}, func(err error) { ready <- err })
+		<-ready
+
+		// <= 24 runes with VolumePercent=80 -> hits route.rescaleAfter=true path!
+		_, _ = p.EnqueueTextWithMessageID(guildID, 762, 8601, "おはよう", SynthesisRequest{
+			Provider:      ProviderVoicevox,
+			StyleID:       3,
+			VolumePercent: 80,
+		}, nil, 90, true)
+		<-synthStarted
+
+		p.BeginDrain()
+		select {
+		case <-synthCanceled:
+		case <-time.After(time.Second):
+			t.Fatal("H1 regression: BeginDrain did not cancel route.rescaleAfter synthesis")
+		}
+
+		wCtx, wCancel := context.WithTimeout(ctx, 2*time.Second)
+		defer wCancel()
+		if err := p.WaitDrain(wCtx); err != nil {
+			t.Fatalf("WaitDrain: %v", err)
+		}
+
+		snaps := p.SnapshotForHandoff()
+		if len(snaps) != 1 || len(snaps[0].PendingUtterances) != 1 || snaps[0].PendingUtterances[0].MessageID != 8601 {
+			t.Fatalf("expected unstarted vol80 task requeued for handoff, got %+v", snaps)
+		}
+		telSnap, err := tel.Snapshot(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if telSnap.CurrentWindow.Errors != 0 {
+			t.Fatalf("expected 0 telemetry errors on pre-commit vol80 drain, got %+v", telSnap.CurrentWindow)
+		}
+		p.ShutdownForHandoff(ctx)
+	})
+
+	t.Run("H2_default_timeout_and_fallback_direct_deadline", func(t *testing.T) {
+		ctx, cancel := withDefaultTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		if _, ok := ctx.Deadline(); !ok {
+			t.Fatal("expected withDefaultTimeout to attach deadline to deadline-less ctx")
+		}
+		shortParent, shortCancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
+		defer shortCancel()
+		pDeadline, _ := shortParent.Deadline()
+		derived, dCancel := withDefaultTimeout(shortParent, 5*time.Second)
+		defer dCancel()
+		dDeadline, _ := derived.Deadline()
+		if !dDeadline.Equal(pDeadline) {
+			t.Fatalf("expected shorter caller deadline preserved: got %v want %v", dDeadline, pDeadline)
+		}
+
+		// Verify rescaleOrFallbackDirect passes a deadlined context to SynthesizeRaw.
+		var sawDeadline atomic.Bool
+		prov := &controlledStreamProvider{
+			name: ProviderVoicevox,
+			onStream: func(sCtx context.Context, _ SynthesisRequest, onFrame func([]byte) error) error {
+				if _, ok := sCtx.Deadline(); ok {
+					sawDeadline.Store(true)
+				}
+				return onFrame([]byte{0x01, 0x02})
+			},
+		}
+		failingRescaler := &mockOpusRescaler{err: errors.New("decode failure")}
+		router := NewRouter(nil, nil, []RouterOption{WithRouterOpusRescaler(failingRescaler)}, prov)
+		defer router.Shutdown(context.Background())
+
+		route := resolvedRoute{
+			norm:     SynthesisRequest{Provider: ProviderVoicevox, StyleID: 3, Text: "テスト", VolumePercent: 80},
+			provider: prov,
+		}
+		blob := encodeLE32Frames(makeDistinctLE32OpusFrames(2))
+		if _, _, err := router.rescaleOrFallbackDirect(context.Background(), route, blob, false); err != nil {
+			t.Fatalf("rescaleOrFallbackDirect: %v", err)
+		}
+		if !sawDeadline.Load() {
+			t.Fatal("H2 regression: rescaleOrFallbackDirect called SynthesizeRaw without a deadline")
+		}
+	})
+
+	t.Run("H3_follower_guild_audio_ms_and_midstream_error_accuracy", func(t *testing.T) {
+		ctx := context.Background()
+		st, err := store.Open(ctx, t.TempDir())
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer st.Close(ctx)
+
+		now := time.Date(2026, 12, 25, 0, 0, 0, 0, time.UTC)
+		clock := func() time.Time { return now }
+		tel := NewTelemetryCollector(TelemetryCollectorConfig{Store: st, Now: clock})
+
+		// Sub-case A: Clean completion records follower GuildUsageDaily.AudioMsSum > 0.
+		slice1 := make(chan struct{})
+		release2 := make(chan struct{})
+		provOK := &controlledStreamProvider{
+			name: ProviderVoicevox,
+			onStream: func(sCtx context.Context, _ SynthesisRequest, onFrame func([]byte) error) error {
+				for _, f := range makeDistinctLE32OpusFrames(4) {
+					if err := onFrame(f); err != nil {
+						return err
+					}
+				}
+				close(slice1)
+				<-release2
+				for _, f := range makeDistinctLE32OpusFrames(6) {
+					if err := onFrame(f); err != nil {
+						return err
+					}
+				}
+				return nil
+			},
+		}
+		routerOK := NewRouter(st, nil, []RouterOption{WithRouterTelemetry(tel), WithRouterClock(clock)}, provOK)
+		defer routerOK.Shutdown(ctx)
+
+		reqOK := SynthesisRequest{Provider: ProviderVoicevox, StyleID: 3, Text: "フォロワー成功計測", VolumePercent: 100}
+		sA, _, err := routerOK.SynthesizeStream(WithTelemetryGuildID(ctx, "g-lead"), reqOK)
+		if err != nil {
+			t.Fatal(err)
+		}
+		<-slice1
+		sB, hitB, err := routerOK.SynthesizeStream(WithTelemetryGuildID(ctx, "g-follow"), reqOK)
+		if err != nil || !hitB {
+			t.Fatalf("expected follower join hitB=true, got hit=%v err=%v", hitB, err)
+		}
+		if err := sB.WaitPrebuffer(ctx, 4); err != nil {
+			t.Fatalf("follower WaitPrebuffer: %v", err)
+		}
+		close(release2)
+		for {
+			_, ok, fErr := sB.TryNextFrame()
+			if ok {
+				continue
+			}
+			if errors.Is(fErr, io.EOF) {
+				break
+			}
+			if fErr != nil {
+				t.Fatalf("follower unexpected err: %v", fErr)
+			}
+			time.Sleep(2 * time.Millisecond)
+		}
+		sA.Close()
+		sB.Close()
+
+		if err := tel.FlushWindow(ctx); err != nil {
+			t.Fatal(err)
+		}
+		rows, err := st.QueryGuildUsageSince(ctx, "2026-12-25")
+		if err != nil {
+			t.Fatal(err)
+		}
+		var followAudioMs int64
+		for _, row := range rows {
+			if row.GuildID == "g-follow" {
+				followAudioMs = row.AudioMsSum
+			}
+		}
+		if followAudioMs != 10*opusFrameDurationMs {
+			t.Fatalf("H3 regression: follower GuildUsageDaily.AudioMsSum=%d, want %d", followAudioMs, 10*opusFrameDurationMs)
+		}
+
+		// Sub-case B: Mid-stream error after follower WaitPrebuffer must record Errors=1, CacheHits=0 (NOT CacheHits=1).
+		telErr := NewTelemetryCollector(TelemetryCollectorConfig{Store: st, Now: clock})
+		failSlice1 := make(chan struct{})
+		triggerFail := make(chan struct{})
+		provFail := &controlledStreamProvider{
+			name: ProviderVoicevox,
+			onStream: func(_ context.Context, _ SynthesisRequest, onFrame func([]byte) error) error {
+				for _, f := range makeDistinctLE32OpusFrames(4) {
+					if err := onFrame(f); err != nil {
+						return err
+					}
+				}
+				close(failSlice1)
+				<-triggerFail
+				return io.ErrUnexpectedEOF
+			},
+		}
+		routerFail := NewRouter(nil, nil, []RouterOption{WithRouterTelemetry(telErr), WithRouterClock(clock)}, provFail)
+		defer routerFail.Shutdown(ctx)
+
+		reqFail := SynthesisRequest{Provider: ProviderVoicevox, StyleID: 3, Text: "フォロワー途中失敗", VolumePercent: 100}
+		fA, _, err := routerFail.SynthesizeStream(WithTelemetryGuildID(ctx, "g-lead2"), reqFail)
+		if err != nil {
+			t.Fatal(err)
+		}
+		<-failSlice1
+		fB, hitB2, err := routerFail.SynthesizeStream(WithTelemetryGuildID(ctx, "g-follow2"), reqFail)
+		if err != nil || !hitB2 {
+			t.Fatalf("expected follower join, got hit=%v err=%v", hitB2, err)
+		}
+		if err := fB.WaitPrebuffer(ctx, 4); err != nil {
+			t.Fatalf("follower WaitPrebuffer: %v", err)
+		}
+		close(triggerFail)
+		var gotErr error
+		for {
+			_, ok, fErr := fB.TryNextFrame()
+			if ok {
+				continue
+			}
+			if fErr != nil {
+				gotErr = fErr
+				break
+			}
+			time.Sleep(2 * time.Millisecond)
+		}
+		fA.Close()
+		fB.Close()
+		if !errors.Is(gotErr, io.ErrUnexpectedEOF) {
+			t.Fatalf("expected io.ErrUnexpectedEOF on follower drain, got %v", gotErr)
+		}
+		snap, err := telErr.Snapshot(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		vv := snap.CurrentWindow.Providers[ProviderVoicevox]
+		if vv.Errors != 2 || vv.CacheHits != 0 {
+			t.Fatalf("H3 regression: expected leader+follower Errors=2 CacheHits=0 on mid-stream failure, got %+v", vv)
+		}
+	})
+
+	t.Run("M1_try_next_frame_returns_capacity_capped_slices", func(t *testing.T) {
+		frames := makeDistinctLE32OpusFrames(3)
+		blob := encodeLE32Frames(frames)
+
+		rs := newReadyOpusStream(blob, time.Now())
+		fr, ok, err := rs.TryNextFrame()
+		if err != nil || !ok || cap(fr) != len(fr) {
+			t.Fatalf("readyOpusStream cap=%d len=%d ok=%v err=%v", cap(fr), len(fr), ok, err)
+		}
+
+		f := newStreamFlight(context.Background(), func() {}, 20, time.Now(), time.Now)
+		_ = f.appendFrame(frames[0])
+		_ = f.appendFrame(frames[1])
+		r := NewRouter(nil, nil, nil)
+		rd := newFlightStreamReader(r, context.Background(), "cap", f, false, "", ProviderVoicevox, time.Now())
+		defer rd.Close()
+		ffr, ok, err := rd.TryNextFrame()
+		if err != nil || !ok || cap(ffr) != len(ffr) {
+			t.Fatalf("flightStreamReader cap=%d len=%d ok=%v err=%v", cap(ffr), len(ffr), ok, err)
+		}
+
+		utt := newUtteranceOpusProvider(blob)
+		ufr, err := utt.ProvideOpusFrame()
+		if err != nil || cap(ufr) != len(ufr) {
+			t.Fatalf("utteranceOpusProvider cap=%d len=%d err=%v", cap(ufr), len(ufr), err)
+		}
+	})
+
+	t.Run("M3_chunk0_midstream_error_skips_chunk1_prefetch", func(t *testing.T) {
+		ctx := context.Background()
+		var chunk1Calls atomic.Int32
+		chunk0Prebuffered := make(chan struct{})
+		triggerChunk0Err := make(chan struct{})
+		prov := &controlledStreamProvider{
+			name: ProviderVoicevox,
+			onStream: func(sCtx context.Context, req SynthesisRequest, onFrame func([]byte) error) error {
+				if req.Text == "chunk1" {
+					chunk1Calls.Add(1)
+					return onFrame([]byte{0x01, 0x02})
+				}
+				// Emit 8 frames (160ms playback) so chunk0 passes prebuffer (4) and enters waitChunkPlayback
+				// with remaining frames still queued while we trigger the mid-stream upstream error.
+				for _, fr := range makeDistinctLE32OpusFrames(8) {
+					if err := onFrame(fr); err != nil {
+						return err
+					}
+				}
+				close(chunk0Prebuffered)
+				select {
+				case <-triggerChunk0Err:
+				case <-sCtx.Done():
+					return sCtx.Err()
+				}
+				return io.ErrUnexpectedEOF
+			},
+		}
+		router := NewRouter(nil, nil, nil, prov)
+		defer router.Shutdown(ctx)
+
+		p := NewPipeline(router, nil)
+		p.silenceFn = func() time.Duration { return 0 }
+		p.prebufferFrames = 4
+
+		sCtx, sCancel := context.WithCancel(ctx)
+		defer sCancel()
+		sessStream := newSessionOpusProvider()
+		go func() {
+			ticker := time.NewTicker(20 * time.Millisecond)
+			defer ticker.Stop()
+			for {
+				select {
+				case <-sCtx.Done():
+					return
+				case <-ticker.C:
+					_, _ = sessStream.ProvideOpusFrame()
+				}
+			}
+		}()
+		sess := &guildSession{
+			guildID: 765,
+			queue:   NewGuildQueue(MaxGuildQueueSize),
+			ctx:     sCtx,
+			cancel:  sCancel,
+			stream:  sessStream,
+		}
+		go func() {
+			<-chunk0Prebuffered
+			for sCtx.Err() == nil && !sessStream.HasUtterance() {
+				time.Sleep(2 * time.Millisecond)
+			}
+			close(triggerChunk0Err)
+		}()
+		err := p.playOne(sCtx, sess, UtteranceTask{
+			Request: SynthesisRequest{Provider: ProviderVoicevox, StyleID: 3, VolumePercent: 100},
+			Chunks:  []string{"chunk0", "chunk1"},
+		})
+		if err == nil || !errors.Is(err, io.ErrUnexpectedEOF) || !strings.Contains(err.Error(), "stream playback") {
+			t.Fatalf("expected chunk0 stream playback mid-stream error, got %v", err)
+		}
+		if got := chunk1Calls.Load(); got != 0 {
+			t.Fatalf("M3 regression: chunk1 prefetch should NOT run after chunk0 upstream error, got %d calls", got)
+		}
+	})
+
+	t.Run("M4_partial_synth_ms_subtracts_sem_wait_and_spawn", func(t *testing.T) {
+		ctx := context.Background()
+		tel := NewTelemetryCollector(TelemetryCollectorConfig{})
+		router := NewRouter(nil, nil, []RouterOption{WithRouterTelemetry(tel)})
+		defer router.Shutdown(ctx)
+
+		fCtx, fCancel := context.WithCancel(ctx)
+		fCancel()
+		f := newStreamFlight(fCtx, fCancel, 20, time.Now(), time.Now)
+		f.canceledByWaiters.Store(true)
+		f.prebufferReached.Store(true)
+
+		sink := &SynthesisMetrics{
+			LoadMs:    500,
+			SemWaitMs: 300,
+			SpawnMs:   400,
+			Streamed:  true,
+			TTFBKnown: true,
+			TTFBMs:    0,
+		}
+		route := resolvedRoute{
+			guildID:  "g-m4",
+			synthReq: SynthesisRequest{Provider: ProviderVoicevox},
+		}
+		router.recordFlightTelemetry(route, f, sink, nil, 10, 1500, io.ErrUnexpectedEOF)
+		snap, err := tel.Snapshot(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		vv := snap.CurrentWindow.Providers[ProviderVoicevox]
+		// wallMs(1500) - load(500) - semWait(300) - spawn(400) = 300ms
+		if vv.Errors != 0 || vv.SynthMsSum != 300 || vv.P50Ms != 10 {
+			t.Fatalf("M4/L2 regression: expected Errors=0 SynthMsSum=300 P50Ms=10 (0ms TTFB bucket), got %+v", vv)
+		}
+	})
+
+	t.Run("L1_L4_openjtalk_prefetch_lead_and_buffered_missing_trailer", func(t *testing.T) {
+		if lead := prefetchLeadForChunk(ProviderOpenJTalk, true, strings.Repeat("あ", 90), 1.0); lead != chunkPrefetchLead {
+			t.Fatalf("L1 regression: Open JTalk prefetch lead=%s, want %s", lead, chunkPrefetchLead)
+		}
+		if lead := prefetchLeadForChunk(ProviderChibi, true, strings.Repeat("あ", 90), 1.0); lead <= chunkPrefetchLead {
+			t.Fatalf("expected Chibi dynamic prefetch lead > %s for 90 runes, got %s", chunkPrefetchLead, lead)
+		}
+
+		rt := roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			body := encodeLE32Frames(makeDistinctLE32OpusFrames(2))
+			return &http.Response{
+				StatusCode: http.StatusOK,
+				Header: http.Header{
+					"Content-Type": {"application/x-opus-le32"},
+					"Trailer":      {"X-VV-Audio-Ms"},
+				},
+				Trailer: http.Header{"X-Vv-Audio-Ms": nil},
+				Body:    io.NopCloser(bytes.NewReader(body)),
+				Request: r,
+			}, nil
+		})
+		hc := &http.Client{Transport: rt}
+		vv := NewVoicevoxClient("http://127.0.0.1:1", nil, nil, nil, WithVoicevoxHTTPClient(hc))
+		if _, err := vv.SynthesizeRaw(context.Background(), SynthesisRequest{StyleID: 3, Text: "テスト"}); !errors.Is(err, io.ErrUnexpectedEOF) {
+			t.Fatalf("L4 regression: expected io.ErrUnexpectedEOF from postUDSTTS on missing trailer, got %v", err)
+		}
+	})
+}

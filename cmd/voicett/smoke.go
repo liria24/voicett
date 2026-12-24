@@ -250,6 +250,48 @@ func runSmoke() error {
 		return fmt.Errorf("voicevox vol75 canonical cache rescale failed: hit=%v len=%d err=%w", vvHit75, len(vvBlob75), err)
 	}
 
+	// Verify progressive streaming synthesis directly against embedded voicevox-go.
+	vvStream, vvStreamHit, err := voiceBot.Router().SynthesizeStream(ctx, speech.SynthesisRequest{
+		Provider:      speech.ProviderVoicevox,
+		StyleID:       speech.DefaultStyleID,
+		Text:          "これはストリーミング再生の動作を確認するための少し長めのテスト文章です。",
+		SpeedScale:    1.0,
+		VolumePercent: 100,
+	})
+	if err != nil || vvStreamHit {
+		return fmt.Errorf("voicevox SynthesizeStream failed: hit=%v err=%w", vvStreamHit, err)
+	}
+	if err := vvStream.WaitPrebuffer(ctx, 1); err != nil {
+		vvStream.Close()
+		return fmt.Errorf("voicevox stream prebuffer failed: %w", err)
+	}
+	var streamedFrames int
+	for {
+		frame, ok, fErr := vvStream.TryNextFrame()
+		if ok && len(frame) > 0 {
+			streamedFrames++
+			continue
+		}
+		if errors.Is(fErr, io.EOF) {
+			break
+		}
+		if fErr != nil {
+			vvStream.Close()
+			return fmt.Errorf("voicevox stream frame error: %w", fErr)
+		}
+		select {
+		case <-vvStream.UpstreamDone():
+		case <-ctx.Done():
+			vvStream.Close()
+			return ctx.Err()
+		case <-time.After(5 * time.Millisecond):
+		}
+	}
+	vvStream.Close()
+	if streamedFrames == 0 {
+		return errors.New("voicevox SynthesizeStream produced 0 frames")
+	}
+
 	procs, err := findVoicevoxProcesses()
 	if err != nil {
 		return fmt.Errorf("scan /proc after voicevox: %w", err)

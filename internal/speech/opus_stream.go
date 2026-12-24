@@ -2,6 +2,7 @@ package speech
 
 import (
 	"encoding/binary"
+	"errors"
 	"io"
 	"sync"
 	"sync/atomic"
@@ -10,29 +11,107 @@ import (
 	"github.com/disgoorg/disgo/voice"
 )
 
+const (
+	// maxStreamingUnderrunSilenceTicks emits up to 500ms (25 * 20ms) of Opus silence frames
+	// during a brief mid-stream underrun to hold SpeakingFlagMicrophone steady before letting
+	// resilientAudioSender drop to SpeakingFlagNone while waiting for the next slice.
+	maxStreamingUnderrunSilenceTicks = 25
+)
+
 // utteranceOpusProvider reads 4-byte little-endian length-prefixed Opus frames directly
-// from opusBlob without allocating bytes.Reader or voice.OpusReader.
+// from opusBlob (or progressively from an OpusStream) without allocating bytes.Reader or voice.OpusReader.
 // Always returns plain io.EOF on normal completion or skip so disgo's defaultAudioSender
 // emits 5 Opus silence frames and SpeakingFlagNone cleanly without log spam.
 type utteranceOpusProvider struct {
-	data     []byte
-	offset   int
+	data   []byte
+	offset int
+
+	stream           OpusStream
+	consecUnderruns  int
+	playedFrames     atomic.Int64
+	underrunTicks    atomic.Int64
+	lastConsumedNano atomic.Int64
+	streamErr        atomic.Pointer[error]
+
 	done     chan struct{}
 	doneOnce sync.Once
 	skipped  atomic.Bool
 }
 
 func newUtteranceOpusProvider(opusBlob []byte) *utteranceOpusProvider {
-	return &utteranceOpusProvider{
+	p := &utteranceOpusProvider{
 		data: opusBlob,
 		done: make(chan struct{}),
 	}
+	p.lastConsumedNano.Store(time.Now().UnixNano())
+	return p
+}
+
+func newStreamingUtteranceOpusProvider(stream OpusStream) *utteranceOpusProvider {
+	p := &utteranceOpusProvider{
+		stream: stream,
+		done:   make(chan struct{}),
+	}
+	p.lastConsumedNano.Store(time.Now().UnixNano())
+	return p
+}
+
+func (p *utteranceOpusProvider) MarkPlaybackStarted(now time.Time) {
+	p.lastConsumedNano.Store(now.UnixNano())
+}
+
+func (p *utteranceOpusProvider) PlayedFrames() int64 {
+	return p.playedFrames.Load()
+}
+
+func (p *utteranceOpusProvider) UnderrunTicks() int64 {
+	return p.underrunTicks.Load()
+}
+
+func (p *utteranceOpusProvider) LastConsumedUnixNano() int64 {
+	return p.lastConsumedNano.Load()
+}
+
+func (p *utteranceOpusProvider) StreamErr() error {
+	if ep := p.streamErr.Load(); ep != nil {
+		return *ep
+	}
+	return nil
 }
 
 func (p *utteranceOpusProvider) ProvideOpusFrame() ([]byte, error) {
+	p.lastConsumedNano.Store(time.Now().UnixNano())
 	if p.skipped.Load() {
+		if p.stream != nil {
+			p.stream.Close()
+		}
 		p.markDone()
 		return nil, io.EOF
+	}
+	if p.stream != nil {
+		frame, ok, err := p.stream.TryNextFrame()
+		if ok {
+			p.consecUnderruns = 0
+			p.playedFrames.Add(1)
+			return frame, nil
+		}
+		if err != nil {
+			if !errors.Is(err, io.EOF) {
+				e := err
+				p.streamErr.CompareAndSwap(nil, &e)
+			}
+			p.stream.Close()
+			p.markDone()
+			return nil, io.EOF
+		}
+		// Temporary underrun while upstream is still producing: never return io.EOF
+		// (which would detach the utterance from sessionOpusProvider).
+		p.underrunTicks.Add(1)
+		p.consecUnderruns++
+		if p.consecUnderruns <= maxStreamingUnderrunSilenceTicks {
+			return voice.SilenceAudioFrame, nil
+		}
+		return nil, nil
 	}
 	if p.offset >= len(p.data) {
 		p.markDone()
@@ -48,18 +127,25 @@ func (p *utteranceOpusProvider) ProvideOpusFrame() ([]byte, error) {
 		p.markDone()
 		return nil, io.ErrUnexpectedEOF
 	}
-	frame := p.data[p.offset : p.offset+pktLen]
+	frame := p.data[p.offset : p.offset+pktLen : p.offset+pktLen]
 	p.offset += pktLen
+	p.playedFrames.Add(1)
 	return frame, nil
 }
 
 func (p *utteranceOpusProvider) Close() {
 	p.skipped.Store(true)
+	if p.stream != nil {
+		p.stream.Close()
+	}
 	p.markDone()
 }
 
 func (p *utteranceOpusProvider) Skip() {
 	p.skipped.Store(true)
+	if p.stream != nil {
+		p.stream.Close()
+	}
 }
 
 func (p *utteranceOpusProvider) Done() <-chan struct{} {

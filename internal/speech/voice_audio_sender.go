@@ -225,6 +225,7 @@ func (s *resilientAudioSender) send(wp wakeableOpusProvider) bool {
 		s.handleErr(err)
 		return false
 	}
+	s.silentFrames = 5
 	if fromPending {
 		s.pendingRetried = false
 	}
