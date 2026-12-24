@@ -71,12 +71,14 @@ const emit = defineEmits<{
 
     <AdminEmptyState
         v-else-if="alerts.length === 0"
+        figure="padlock"
+        figure-label="No security alerts"
         :description="
             openSnapshot !== null && !openSnapshot.configured
                 ? 'Connect a GitHub App to inspect security alerts.'
                 : 'No matching security alerts in this scope.'
         "
-        padding-class="py-16"
+        padding-class="py-12"
     />
 
     <ul v-else class="divide-y divide-neutral-100 dark:divide-neutral-900">

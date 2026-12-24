@@ -1,9 +1,66 @@
 import type {
     SecurityEventSeverity,
     SecurityIncidentCategory,
+    SecurityIncidentItem,
     SecurityIncidentSeverity,
     SecurityIncidentStatus,
 } from "~~/shared/types/security";
+import { formatRepoShortName, formatSecuritySource, formatUsd } from "~~/shared/utils/format";
+
+export interface IncidentEvidenceEntry {
+    key: string;
+    label: string;
+    value: string;
+    mono: boolean;
+    href?: string;
+    linkLabel?: string;
+}
+
+const EVIDENCE_LABELS: Readonly<Record<string, string>> = {
+    repo: "Repository",
+    package: "Package",
+    fixed_version: "Fixed in",
+    source: "Scanner",
+    advisory_ids: "Advisories",
+    url: "Reference",
+    ip: "IP address",
+    country: "Country",
+    asn: "ASN",
+    path: "Path",
+    user_agent: "User agent",
+    hits_5m: "Hits (5m)",
+    user_id: "User ID",
+    discord_id: "Discord ID",
+    client_id: "OAuth client",
+    metered_monthly_usd: "Metered / mo",
+    estimated_monthly_usd: "Billed / mo",
+    metered_cycle_usd: "Cycle metered",
+    threshold_usd: "Threshold",
+    consecutive_minutes: "Consecutive minutes",
+    status: "Status",
+    reason: "Reason",
+};
+
+const MONO_EVIDENCE_KEYS = new Set([
+    "repo",
+    "package",
+    "fixed_version",
+    "advisory_ids",
+    "ip",
+    "asn",
+    "path",
+    "user_id",
+    "discord_id",
+    "client_id",
+    "hits_5m",
+    "metered_monthly_usd",
+    "estimated_monthly_usd",
+    "metered_cycle_usd",
+    "threshold_usd",
+    "consecutive_minutes",
+]);
+
+const SEVERITY_PREFIX_RE = /^\[(?:CRITICAL|HIGH|MEDIUM|LOW)\]\s*/i;
 
 export function severityBadgeColor(
     sev: SecurityIncidentSeverity | SecurityEventSeverity,
@@ -87,8 +144,12 @@ export function formatSecurityCategory(category: SecurityIncidentCategory | stri
             return "Bot abuse";
         case "infra_anomaly":
             return "Infra anomaly";
-        default:
-            return category.replaceAll("_", " ");
+        case "supply_chain":
+            return "Supply chain";
+        default: {
+            const clean = category.replaceAll("_", " ").trim();
+            return clean ? clean.charAt(0).toUpperCase() + clean.slice(1) : category;
+        }
     }
 }
 
@@ -105,4 +166,189 @@ export function formatIncidentStatus(status: SecurityIncidentStatus | string): s
         default:
             return status.replaceAll("_", " ");
     }
+}
+
+function readEvidenceString(
+    evidence: Record<string, unknown> | undefined,
+    key: string,
+): string | null {
+    const val = evidence?.[key];
+    if (typeof val === "string") {
+        const trimmed = val.trim();
+        return trimmed.length > 0 ? trimmed : null;
+    }
+    if (typeof val === "number" && Number.isFinite(val)) {
+        return String(val);
+    }
+    return null;
+}
+
+function readEvidenceNumber(
+    evidence: Record<string, unknown> | undefined,
+    key: string,
+): number | null {
+    const val = evidence?.[key];
+    return typeof val === "number" && Number.isFinite(val) ? val : null;
+}
+
+/**
+ * Removes redundant severity tags, parenthesized repo labels, and duplicated package prefixes
+ * so legacy and newly generated incident titles scan cleanly in lists and slideovers.
+ */
+export function normalizeIncidentTitle(
+    item: Pick<SecurityIncidentItem, "title" | "evidence">,
+): string {
+    let text = item.title.trim().replace(SEVERITY_PREFIX_RE, "");
+
+    const repo = readEvidenceString(item.evidence, "repo");
+    const pkg = readEvidenceString(item.evidence, "package");
+
+    if (repo) {
+        const repoParen = ` (${repo})`;
+        if (text.includes(repoParen)) {
+            text = text.replace(repoParen, "");
+        }
+    }
+
+    if (pkg) {
+        const escaped = pkg.replaceAll(/[.*+?^${}()|[\]\\]/g, String.raw`\$&`);
+        const duplicatePrefixRe = new RegExp(`^(${escaped}):\\s*${escaped}:\\s*`, "i");
+        text = text.replace(duplicatePrefixRe, "$1: ");
+    }
+
+    const ip = readEvidenceString(item.evidence, "ip");
+    if (ip) {
+        const trailingIp = ` (${ip})`;
+        if (text.endsWith(trailingIp)) {
+            text = text.slice(0, -trailingIp.length);
+        }
+    }
+
+    return text.trim() || item.title;
+}
+
+/**
+ * Extracts up to 2 concise contextual facts for an incident list row so the operator can
+ * identify scope and impact at a glance without reading raw JSON evidence.
+ */
+export function extractIncidentHighlights(
+    item: Pick<SecurityIncidentItem, "category" | "evidence">,
+): string[] {
+    const ev = item.evidence;
+    if (!ev) {
+        return [];
+    }
+    const out: string[] = [];
+
+    if (item.category === "supply_chain") {
+        const repo = readEvidenceString(ev, "repo");
+        const pkg = readEvidenceString(ev, "package");
+        const fixed = readEvidenceString(ev, "fixed_version");
+        const source = readEvidenceString(ev, "source");
+        if (repo) {
+            out.push(formatRepoShortName(repo));
+        }
+        if (pkg && fixed) {
+            out.push(`${pkg} -> ${fixed}`);
+        } else if (pkg) {
+            out.push(pkg);
+        } else if (source) {
+            out.push(formatSecuritySource(source));
+        }
+        return out.slice(0, 2);
+    }
+
+    const ip = readEvidenceString(ev, "ip");
+    const country = readEvidenceString(ev, "country");
+    if (ip) {
+        out.push(country ? `${ip} (${country})` : ip);
+    } else if (country) {
+        out.push(country);
+    }
+
+    const hits5m = readEvidenceNumber(ev, "hits_5m");
+    if (hits5m !== null && hits5m > 0) {
+        out.push(`${hits5m} hits / 5m`);
+    }
+
+    const meteredUsd = readEvidenceNumber(ev, "metered_monthly_usd");
+    const thresholdUsd = readEvidenceNumber(ev, "threshold_usd");
+    if (meteredUsd !== null && thresholdUsd !== null && out.length < 2) {
+        out.push(`${formatUsd(meteredUsd)} / ${formatUsd(thresholdUsd)}`);
+    }
+
+    const path = readEvidenceString(ev, "path");
+    if (path && out.length < 2) {
+        out.push(path);
+    }
+
+    return out.slice(0, 2);
+}
+
+const LINKABLE_EVIDENCE_KEYS = new Set(["url"]);
+
+function formatSafeExternalHref(raw: string): { href: string; label: string } | null {
+    try {
+        const parsed = new URL(raw);
+        if (parsed.protocol !== "https:" || parsed.username || parsed.password) {
+            return null;
+        }
+        const shortPath = parsed.pathname.replace(/^\/+/, "");
+        const trimmedPath = shortPath.length > 36 ? `${shortPath.slice(0, 33)}...` : shortPath;
+        const label = trimmedPath ? `${parsed.hostname}/${trimmedPath}` : parsed.hostname;
+        return { href: parsed.toString(), label };
+    } catch {
+        return null;
+    }
+}
+
+function humanizeEvidenceKey(key: string): string {
+    const known = EVIDENCE_LABELS[key];
+    if (known) {
+        return known;
+    }
+    const cleaned = key.replaceAll("_", " ").trim();
+    return cleaned ? cleaned.charAt(0).toUpperCase() + cleaned.slice(1) : key;
+}
+
+export function formatIncidentEvidenceEntries(
+    evidence: Record<string, unknown> | undefined,
+): IncidentEvidenceEntry[] {
+    if (!evidence) {
+        return [];
+    }
+    const entries: IncidentEvidenceEntry[] = [];
+    for (const [key, raw] of Object.entries(evidence)) {
+        if (raw === undefined || raw === null || raw === "") {
+            continue;
+        }
+
+        let value: string;
+        if (typeof raw === "number" && Number.isFinite(raw) && key.endsWith("_usd")) {
+            value = formatUsd(raw);
+        } else if (typeof raw === "string") {
+            value = key === "source" ? formatSecuritySource(raw) : raw.trim();
+        } else if (typeof raw === "number" || typeof raw === "boolean") {
+            value = String(raw);
+        } else {
+            value = JSON.stringify(raw);
+        }
+
+        if (!value) {
+            continue;
+        }
+
+        const link =
+            typeof raw === "string" && LINKABLE_EVIDENCE_KEYS.has(key)
+                ? formatSafeExternalHref(value)
+                : null;
+        entries.push({
+            key,
+            label: humanizeEvidenceKey(key),
+            value,
+            mono: MONO_EVIDENCE_KEYS.has(key),
+            ...(link ? { href: link.href, linkLabel: link.label } : {}),
+        });
+    }
+    return entries;
 }

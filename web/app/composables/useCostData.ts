@@ -1,14 +1,14 @@
 import type { CloudflareCostSnapshot } from "~~/shared/types/cloudflare";
-import type {
-    ChartSeries,
-    ChartVerticalMarker,
-    OverviewEnvelope,
-    SegmentedOption,
-} from "~~/shared/types/dashboard";
+import type { ChartSeries, ChartVerticalMarker, SegmentedOption } from "~~/shared/types/dashboard";
 import { COST_RANGES } from "~~/shared/types/railway";
 import type { CostRange, RailwayCostSnapshot } from "~~/shared/types/railway";
-import type { AdminGuildsResponse } from "~~/shared/types/voicett";
 import { mergeDualMetricSeries, projectEventsToChartMarkers } from "~~/shared/utils/chart-markers";
+import {
+    computeBurnPaceSummary,
+    computeQuotaPeakSummary,
+    formatQuotaPercent,
+} from "~~/shared/utils/cost-summary";
+import type { MetricStatusDot } from "~~/shared/utils/cost-summary";
 import {
     formatCycleRange,
     formatDateTime,
@@ -18,11 +18,9 @@ import {
     formatUsd,
 } from "~~/shared/utils/format";
 
-import type { CostBillingMode } from "~/composables/useCostBillingMode";
 import { adminClientCache } from "~/utils/admin-cache";
 
 const COST_CACHE_TTL_MS = 120_000;
-const OVERVIEW_CACHE_TTL_MS = 30_000;
 const NON_LIVE_RAILWAY_DEPLOY_STATUSES = new Set([
     "FAILED",
     "CRASHED",
@@ -40,11 +38,6 @@ export const COST_RANGE_OPTIONS: readonly SegmentedOption<CostRange>[] = [
     { value: "30d", label: "30d" },
 ];
 
-export const COST_BILLING_MODE_OPTIONS: readonly SegmentedOption<CostBillingMode>[] = [
-    { value: "billed", label: "Billed" },
-    { value: "usage", label: "Usage only" },
-];
-
 interface PrefetchResult {
     core: RailwayCostSnapshot | null;
     web: CloudflareCostSnapshot | null;
@@ -55,10 +48,6 @@ interface InFlightPrefetch {
     range: CostRange;
     controller: AbortController;
     promise: Promise<PrefetchResult>;
-}
-
-function formatWholeOrUsd(usd: number): string {
-    return Number.isInteger(usd) ? `$${usd}` : formatUsd(usd);
 }
 
 function buildInitialRangeMap<T>(
@@ -74,26 +63,13 @@ function buildInitialRangeMap<T>(
     return out;
 }
 
-export async function useCostData() {
+export function useCostData() {
     const selectedRange = ref<CostRange>("24h");
     const errorMessage = ref<string | null>(null);
-    const reqFetch = useRequestFetch();
-    const { handleAuthFailure } = useAdminAuth();
-    const { billingMode, setBillingMode } = useCostBillingMode();
+    const { handleAuthFailure, handleFetchError } = useAdminAuth();
     const { timeZone, timeZoneLabel } = useAdminTimeZone();
     const fetchTask = useAbortableTask();
 
-    // SSR-embed the lightweight overview snapshot (includes `usage_30d` scalar totals),
-    // keeping external billing APIs off the SSR critical path.
-    const initialOverviewAsync = useAsyncData<OverviewEnvelope | null>("admin-cost-overview", () =>
-        adminClientCache.isOverviewFresh(OVERVIEW_CACHE_TTL_MS)
-            ? Promise.resolve(adminClientCache.getOverview())
-            : adminClientCache.dedup("overview", () =>
-                  reqFetch<OverviewEnvelope>("/api/admin/overview").catch(() => null),
-              ),
-    );
-
-    const overview = shallowRef<OverviewEnvelope | null>(adminClientCache.getOverview());
     const railwayByRange = shallowRef<Partial<Record<CostRange, RailwayCostSnapshot>>>(
         buildInitialRangeMap((r) => adminClientCache.getRailway(r)),
     );
@@ -106,7 +82,8 @@ export async function useCostData() {
     const cloudflareSummary = shallowRef<CloudflareCostSnapshot | null>(
         adminClientCache.getCloudflareSummary(),
     );
-    const guilds30d = shallowRef<AdminGuildsResponse | null>(adminClientCache.getGuilds("30d"));
+    const coreAttempted = ref<boolean>(railwaySummary.value !== null);
+    const webAttempted = ref<boolean>(cloudflareSummary.value !== null);
 
     let prefetchController: AbortController | null = null;
     let inFlightPrefetch: InFlightPrefetch | null = null;
@@ -301,68 +278,91 @@ export async function useCostData() {
         const webFresh =
             Boolean(cloudflareByRange.value[range]) &&
             adminClientCache.isCloudflareFresh(range, COST_CACHE_TTL_MS);
-        const hasUsage30d = Boolean(overview.value?.overview?.usage_30d);
-        const needOverview =
-            !overview.value && !adminClientCache.isOverviewFresh(OVERVIEW_CACHE_TTL_MS);
-        const needFallbackGuilds =
-            !hasUsage30d &&
-            Boolean(overview.value?.overview) &&
-            (!guilds30d.value || !adminClientCache.isGuildsFresh("30d", COST_CACHE_TTL_MS));
 
-        if (coreFresh && webFresh && !needOverview && !needFallbackGuilds) {
+        if (coreFresh && webFresh) {
+            coreAttempted.value = true;
+            webAttempted.value = true;
             return;
         }
 
-        await fetchTask.run(async ({ signal, isCurrent }) => {
+        await fetchTask.run(async ({ isCurrent }) => {
             try {
-                const [rwRes, cfRes, ovRes, guildsRes] = await Promise.all([
+                let authRedirected = false;
+                let failedCore = false;
+                const [rwData, cfData] = await Promise.all([
                     coreFresh
                         ? Promise.resolve(null)
-                        : fetch(`/api/admin/railway?range=${range}&refresh=0`, { signal }),
+                        : adminClientCache
+                              .dedup(`railway:${range}`, async () => {
+                                  const res = await fetch(
+                                      `/api/admin/railway?range=${range}&refresh=0`,
+                                  );
+                                  if (handleAuthFailure(res)) {
+                                      authRedirected = true;
+                                      return null;
+                                  }
+                                  if (!res.ok) {
+                                      throw new Error(`HTTP ${res.status}`);
+                                  }
+                                  const data = (await res.json()) as RailwayCostSnapshot;
+                                  if (data.range === range) {
+                                      adminClientCache.setRailway(range, data);
+                                  }
+                                  return data;
+                              })
+                              .catch((err: unknown) => {
+                                  if (handleFetchError(err)) {
+                                      authRedirected = true;
+                                  } else {
+                                      failedCore = true;
+                                  }
+                                  return null;
+                              }),
                     webFresh
                         ? Promise.resolve(null)
-                        : fetch(`/api/admin/cloudflare?range=${range}&refresh=0`, { signal }),
-                    needOverview ? fetch("/api/admin/overview", { signal }) : Promise.resolve(null),
-                    needFallbackGuilds
-                        ? fetch("/api/admin/guilds?range=30d&limit=200", { signal })
-                        : Promise.resolve(null),
+                        : adminClientCache
+                              .dedup(`cloudflare:${range}`, async () => {
+                                  const res = await fetch(
+                                      `/api/admin/cloudflare?range=${range}&refresh=0`,
+                                  );
+                                  if (handleAuthFailure(res)) {
+                                      authRedirected = true;
+                                      return null;
+                                  }
+                                  if (!res.ok) {
+                                      throw new Error(`HTTP ${res.status}`);
+                                  }
+                                  const data = (await res.json()) as CloudflareCostSnapshot;
+                                  if (data.range === range) {
+                                      adminClientCache.setCloudflare(range, data);
+                                  }
+                                  return data;
+                              })
+                              .catch((err: unknown) => {
+                                  if (handleFetchError(err)) {
+                                      authRedirected = true;
+                                  }
+                                  return null;
+                              }),
                 ]);
-                for (const res of [rwRes, cfRes, ovRes, guildsRes]) {
-                    if (res && handleAuthFailure(res)) {
-                        return;
-                    }
-                }
-                if (!isCurrent()) {
+                if (!isCurrent() || authRedirected) {
                     return;
                 }
-                if (rwRes && rwRes.ok) {
-                    const data = (await rwRes.json()) as RailwayCostSnapshot;
-                    if (isCurrent() && data.range === range) {
-                        storeCoreSnapshot(data);
-                    }
+                if (rwData && rwData.range === range) {
+                    storeCoreSnapshot(rwData);
+                } else if (failedCore && !core.value) {
+                    errorMessage.value = "Failed to load Core billing and metrics.";
                 }
-                if (cfRes && cfRes.ok) {
-                    const data = (await cfRes.json()) as CloudflareCostSnapshot;
-                    if (isCurrent() && data.range === range) {
-                        storeWebSnapshot(data);
-                    }
-                }
-                if (ovRes && ovRes.ok) {
-                    const ovData = (await ovRes.json()) as OverviewEnvelope;
-                    if (isCurrent()) {
-                        overview.value = ovData;
-                        adminClientCache.setOverview(ovData);
-                    }
-                }
-                if (guildsRes && guildsRes.ok) {
-                    const gData = (await guildsRes.json()) as AdminGuildsResponse;
-                    if (isCurrent()) {
-                        guilds30d.value = gData;
-                        adminClientCache.setGuilds("30d", gData);
-                    }
+                if (cfData && cfData.range === range) {
+                    storeWebSnapshot(cfData);
                 }
             } catch {
                 // Handled cleanly on manual refresh.
+            } finally {
+                if (isCurrent()) {
+                    coreAttempted.value = true;
+                    webAttempted.value = true;
+                }
             }
         });
     }
@@ -375,12 +375,11 @@ export async function useCostData() {
 
         await fetchTask.run(async ({ signal, isCurrent }) => {
             try {
-                const [rwRes, cfRes, ovRes] = await Promise.all([
+                const [rwRes, cfRes] = await Promise.all([
                     fetch(`/api/admin/railway?range=${range}&refresh=1`, { signal }),
                     fetch(`/api/admin/cloudflare?range=${range}&refresh=1`, { signal }),
-                    fetch("/api/admin/overview?refresh=1", { signal }),
                 ]);
-                for (const res of [rwRes, cfRes, ovRes]) {
+                for (const res of [rwRes, cfRes]) {
                     if (handleAuthFailure(res)) {
                         return;
                     }
@@ -406,13 +405,6 @@ export async function useCostData() {
                         storeWebSnapshot(data);
                     }
                 }
-                if (ovRes.ok) {
-                    const ovData = (await ovRes.json()) as OverviewEnvelope;
-                    if (isCurrent()) {
-                        overview.value = ovData;
-                        adminClientCache.setOverview(ovData);
-                    }
-                }
             } catch {
                 if (isCurrent()) {
                     errorMessage.value = "Failed to refresh billing and metrics.";
@@ -421,7 +413,6 @@ export async function useCostData() {
         });
     }
 
-    // Register lifecycle hooks synchronously BEFORE awaiting `initialOverviewAsync`.
     onMounted(() => {
         void loadInitial();
     });
@@ -431,16 +422,6 @@ export async function useCostData() {
         prefetchController = null;
         inFlightPrefetch = null;
     });
-
-    const { data: initialOverview } = await initialOverviewAsync;
-    if (initialOverview.value) {
-        overview.value = initialOverview.value;
-        seedClientCache(
-            initialOverview.value,
-            () => adminClientCache.isOverviewFresh(OVERVIEW_CACHE_TTL_MS),
-            (v) => adminClientCache.setOverview(v),
-        );
-    }
 
     const activeCoreRange = computed<RailwayCostSnapshot | null>(
         () => railwayByRange.value[selectedRange.value] ?? null,
@@ -465,92 +446,38 @@ export async function useCostData() {
             cloudflareSummary.value,
     );
 
-    const total30dStats = computed(() => {
-        const direct = overview.value?.overview?.usage_30d;
-        if (direct) {
-            return {
-                requests: direct.requests,
-                vcHours: direct.active_vc_seconds / 3600,
-            };
-        }
-        const list = guilds30d.value?.guilds ?? [];
-        let reqs = 0;
-        let vcSeconds = 0;
-        for (const g of list) {
-            reqs += g.requests;
-            vcSeconds += g.active_vc_seconds;
-        }
-        return {
-            requests: reqs,
-            vcHours: vcSeconds / 3600,
-        };
-    });
-
     const corePlanLabel = computed(() => formatRailwayPlan(core.value?.billing?.plan));
 
-    const totalBasePlansUsd = computed(() => {
-        const coreBase = core.value?.available ? core.value.base_plan_usd : 0;
-        const webBase = web.value?.configured && web.value.available ? web.value.base_plan_usd : 0;
-        return coreBase + webBase;
-    });
-
-    const billingBasisDescription = computed(() => {
-        const baseParts: string[] = [];
-        if (core.value?.available && core.value.base_plan_usd > 0) {
-            baseParts.push(
-                `Railway ${corePlanLabel.value ?? "plan"} ($${core.value.base_plan_usd})`,
-            );
-        }
-        if (web.value?.configured && web.value.available && web.value.base_plan_usd > 0) {
-            baseParts.push(`Cloudflare Paid ($${web.value.base_plan_usd})`);
-        }
-        if (billingMode.value === "billed") {
-            if (baseParts.length > 0) {
-                return `Includes ${baseParts.join(" + ")} base plans and overages`;
-            }
-            return "Actual monthly bill estimate across Core and Web";
-        }
-        if (totalBasePlansUsd.value > 0) {
-            return `Excludes ${formatUsd(totalBasePlansUsd.value)}/mo account base plans; shows voicett usage only`;
-        }
-        return "Shows voicett metered resource usage and overages";
-    });
-
-    const coreSelectedMonthlyUsd = computed<number | null>(() => {
-        if (!core.value?.available) {
-            return null;
-        }
-        return billingMode.value === "billed"
-            ? core.value.estimated_monthly_usd
-            : core.value.metered_monthly_usd;
-    });
-
-    const webSelectedMonthlyUsd = computed<number | null>(() => {
-        if (!web.value?.configured || !web.value.available) {
-            return null;
-        }
-        return billingMode.value === "billed"
-            ? web.value.estimated_monthly_usd
-            : web.value.overage_monthly_usd;
-    });
-
-    const combinedMonthlyUsd = computed<number | null>(() => {
-        if (coreSelectedMonthlyUsd.value === null && webSelectedMonthlyUsd.value === null) {
-            return null;
-        }
-        return (coreSelectedMonthlyUsd.value ?? 0) + (webSelectedMonthlyUsd.value ?? 0);
-    });
-
-    const combinedMonthlyLabel = computed(() =>
-        billingMode.value === "billed" ? "Monthly bill" : "Monthly usage",
+    const coreBilledMonthlyUsd = computed<number | null>(() =>
+        core.value?.available ? core.value.estimated_monthly_usd : null,
     );
 
-    const combinedMonthlyMeta = computed(() => {
-        if (billingMode.value === "usage") {
-            return totalBasePlansUsd.value > 0
-                ? `Excl. ${formatWholeOrUsd(totalBasePlansUsd.value)} base`
-                : "Usage only";
+    const webBilledMonthlyUsd = computed<number | null>(() =>
+        web.value?.configured && web.value.available ? web.value.estimated_monthly_usd : null,
+    );
+
+    const combinedMonthlyUsd = computed<number | null>(() => {
+        if (coreBilledMonthlyUsd.value === null && webBilledMonthlyUsd.value === null) {
+            return null;
         }
+        return (coreBilledMonthlyUsd.value ?? 0) + (webBilledMonthlyUsd.value ?? 0);
+    });
+
+    const totalOverageMonthlyUsd = computed(() => {
+        const coreOverage = core.value?.available ? core.value.overage_monthly_usd : 0;
+        const webOverage =
+            web.value?.configured && web.value.available ? web.value.overage_monthly_usd : 0;
+        return coreOverage + webOverage;
+    });
+
+    const monthlyBillStatusDot = computed<MetricStatusDot | undefined>(() => {
+        if (combinedMonthlyUsd.value === null) {
+            return undefined;
+        }
+        return totalOverageMonthlyUsd.value > 0 ? "error" : "online";
+    });
+
+    const combinedMonthlyMeta = computed(() => {
         const coreAvail = Boolean(core.value?.available);
         const webAvail = Boolean(web.value?.configured && web.value.available);
         if (coreAvail && webAvail) {
@@ -563,19 +490,21 @@ export async function useCostData() {
     });
 
     const combinedMonthlyDetail = computed(() => {
-        const coreUsd = coreSelectedMonthlyUsd.value;
-        const webUsd = webSelectedMonthlyUsd.value;
+        const coreUsd = coreBilledMonthlyUsd.value;
+        const webUsd = webBilledMonthlyUsd.value;
+        const overageSuffix =
+            totalOverageMonthlyUsd.value > 0
+                ? ` · +${formatUsd(totalOverageMonthlyUsd.value)} overage`
+                : "";
         if (coreUsd !== null && webUsd !== null) {
-            return billingMode.value === "usage"
-                ? `Core ${formatUsd(coreUsd)} · Web ${formatUsd(webUsd)} overage`
-                : `Core ${formatUsd(coreUsd)} · Web ${formatUsd(webUsd)}`;
+            return `Core ${formatUsd(coreUsd)} · Web ${formatUsd(webUsd)}${overageSuffix}`;
         }
         if (coreUsd !== null) {
             const base = formatRunRateWindow(core.value?.billing?.observed_hours);
-            return `Core ${base}`;
+            return `Core ${base}${overageSuffix}`;
         }
         if (webUsd !== null) {
-            return `Web ${web.value!.plan === "paid" ? "Paid" : "Free"}`;
+            return `Web ${web.value!.plan === "paid" ? "Paid" : "Free"}${overageSuffix}`;
         }
         return "Monthly run-rate";
     });
@@ -588,19 +517,11 @@ export async function useCostData() {
         );
     });
 
-    const coreUsageCardLabel = computed(() =>
-        billingMode.value === "billed" ? "Core usage" : "Core cycle",
-    );
-
     const coreUsageCardValue = computed(() => {
         if (!core.value?.available) {
             return "-";
         }
-        return formatUsd(
-            billingMode.value === "billed"
-                ? core.value.metered_monthly_usd
-                : core.value.metered_cycle_usd,
-        );
+        return `${formatUsd(core.value.metered_monthly_usd)}/mo`;
     });
 
     const coreUsageCardMeta = computed(() => {
@@ -609,12 +530,7 @@ export async function useCostData() {
         }
         const credit = core.value.billing?.included_credit_usd ?? null;
         if (typeof credit === "number" && credit > 0) {
-            const numerator =
-                billingMode.value === "billed"
-                    ? core.value.metered_monthly_usd
-                    : core.value.metered_cycle_usd;
-            const pct = Math.round((numerator / credit) * 100);
-            return `${pct}% of $${credit} credit`;
+            return `${formatQuotaPercent(core.value.metered_monthly_usd / credit)} of $${credit} credit`;
         }
         if (core.value.billing?.cycle_end) {
             return `Est. ${formatUsd(core.value.billing.metered_cycle_forecast_usd)}`;
@@ -622,40 +538,38 @@ export async function useCostData() {
         return undefined;
     });
 
+    const coreUsageStatusDot = computed<MetricStatusDot | undefined>(() => {
+        if (!core.value?.available) {
+            return undefined;
+        }
+        const credit = core.value.billing?.included_credit_usd ?? null;
+        if (typeof credit !== "number" || credit <= 0) {
+            return "online";
+        }
+        const ratio = core.value.metered_monthly_usd / credit;
+        if (ratio >= 1) {
+            return "error";
+        }
+        if (ratio >= 0.85) {
+            return "warn";
+        }
+        return "online";
+    });
+
     const coreUsageCardDetail = computed(() => {
         if (!core.value?.available) {
             return cycleRangeDetail.value;
         }
         const hasCreditPlan = (core.value.billing?.included_credit_usd ?? 0) > 0;
-        if (billingMode.value === "billed") {
-            const cyclePart = `${formatUsd(core.value.metered_cycle_usd)} cycle`;
-            if (hasCreditPlan && core.value.overage_monthly_usd > 0) {
-                return `${cycleRangeDetail.value} · +${formatUsd(core.value.overage_monthly_usd)} overage`;
-            }
-            return `${cycleRangeDetail.value} · ${cyclePart}`;
+        const cyclePart = `${formatUsd(core.value.metered_cycle_usd)} cycle`;
+        if (hasCreditPlan && core.value.overage_monthly_usd > 0) {
+            return `${cycleRangeDetail.value} · +${formatUsd(core.value.overage_monthly_usd)} overage`;
         }
-        return `${cycleRangeDetail.value} · Est. ${formatUsd(core.value.metered_monthly_usd)}/mo`;
+        return `${cycleRangeDetail.value} · ${cyclePart}`;
     });
 
-    const unitCostBasisLabel = computed(() =>
-        billingMode.value === "billed" ? "Billed" : "Usage",
-    );
-
-    const costPer1kRequests = computed(() => {
-        const reqs = total30dStats.value.requests;
-        if (combinedMonthlyUsd.value === null || reqs <= 0) {
-            return null;
-        }
-        return (combinedMonthlyUsd.value / reqs) * 1000;
-    });
-
-    const costPerVcHour = computed(() => {
-        const hrs = total30dStats.value.vcHours;
-        if (combinedMonthlyUsd.value === null || hrs <= 0.05) {
-            return null;
-        }
-        return combinedMonthlyUsd.value / hrs;
-    });
+    const burnPaceSummary = computed(() => computeBurnPaceSummary(core.value));
+    const quotaPeakSummary = computed(() => computeQuotaPeakSummary(core.value, web.value));
 
     function seriesByMeasurement(measurement: string) {
         return (
@@ -766,21 +680,13 @@ export async function useCostData() {
     const coreSectionMeta = computed(() => {
         const parts: string[] = [];
         if (core.value?.available) {
-            if (billingMode.value === "billed") {
-                parts.push(
-                    `${formatUsd(core.value.estimated_monthly_usd)}/mo billed`,
-                    `${formatUsd(core.value.metered_monthly_usd)} metered`,
-                );
-            } else {
-                parts.push(`${formatUsd(core.value.metered_monthly_usd)}/mo metered`);
-            }
+            parts.push(
+                `${formatUsd(core.value.estimated_monthly_usd)}/mo billed`,
+                `${formatUsd(core.value.metered_monthly_usd)} metered`,
+            );
         }
         if (corePlanLabel.value) {
-            parts.push(
-                billingMode.value === "usage" && (core.value?.base_plan_usd ?? 0) > 0
-                    ? `${corePlanLabel.value} ($${core.value!.base_plan_usd} base excl.)`
-                    : corePlanLabel.value,
-            );
+            parts.push(corePlanLabel.value);
         }
         if (core.value?.billing) {
             parts.push(formatRunRateWindow(core.value.billing.observed_hours));
@@ -795,37 +701,40 @@ export async function useCostData() {
         if (!web.value.available) {
             return web.value.plan === "paid" ? "Paid" : "Free tier";
         }
-        if (billingMode.value === "billed") {
-            const planInfo =
-                web.value.plan === "paid"
-                    ? `Paid · ${formatUsd(web.value.base_plan_usd)}/mo base`
-                    : "Free tier";
-            return `${formatUsd(web.value.estimated_monthly_usd)}/mo billed · ${planInfo}`;
-        }
-        return web.value.plan === "paid"
-            ? `${formatUsd(web.value.overage_monthly_usd)}/mo overage · Paid ($${web.value.base_plan_usd} base excl.)`
-            : `${formatUsd(web.value.overage_monthly_usd)}/mo overage · Free tier`;
+        const planInfo =
+            web.value.plan === "paid"
+                ? `Paid · ${formatUsd(web.value.base_plan_usd)}/mo base`
+                : "Free tier";
+        return `${formatUsd(web.value.estimated_monthly_usd)}/mo billed · ${planInfo}`;
     });
 
     const lastUpdated = computed(() => core.value?.fetched_at ?? web.value?.fetched_at);
-    const corePending = computed(() => fetchTask.loading.value && core.value === null);
+    const corePending = computed(
+        () =>
+            core.value === null &&
+            !errorMessage.value &&
+            (import.meta.server || fetchTask.loading.value || !coreAttempted.value),
+    );
     const coreChartPending = computed(
         () =>
-            fetchTask.loading.value &&
+            (import.meta.server || fetchTask.loading.value || !coreAttempted.value) &&
             (activeCoreRange.value === null || activeCoreRange.value.metrics.length === 0),
     );
-    const webPending = computed(() => fetchTask.loading.value && web.value === null);
+    const webPending = computed(
+        () =>
+            web.value === null &&
+            !errorMessage.value &&
+            (import.meta.server || fetchTask.loading.value || !webAttempted.value),
+    );
     const webChartPending = computed(
         () =>
-            fetchTask.loading.value &&
+            (import.meta.server || fetchTask.loading.value || !webAttempted.value) &&
             (activeWebRange.value === null ||
                 (activeWebRange.value.configured && activeWebRange.value.metrics.length === 0)),
     );
 
     return {
         selectedRange,
-        billingMode,
-        setBillingMode,
         timeZone,
         timeZoneLabel,
         errorMessage,
@@ -833,19 +742,16 @@ export async function useCostData() {
         lastUpdated,
         core,
         web,
-        total30dStats,
-        billingBasisDescription,
         combinedMonthlyUsd,
-        combinedMonthlyLabel,
+        monthlyBillStatusDot,
         combinedMonthlyMeta,
         combinedMonthlyDetail,
-        coreUsageCardLabel,
         coreUsageCardValue,
         coreUsageCardMeta,
+        coreUsageStatusDot,
         coreUsageCardDetail,
-        unitCostBasisLabel,
-        costPer1kRequests,
-        costPerVcHour,
+        burnPaceSummary,
+        quotaPeakSummary,
         coreSectionMeta,
         webSectionMeta,
         coreDeploymentHealthy,

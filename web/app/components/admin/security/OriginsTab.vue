@@ -16,8 +16,10 @@ const emit = defineEmits<{
 <template>
     <AdminEmptyState
         v-if="origins.length === 0"
+        figure="dish"
+        figure-label="No learned origins"
         description="No learned origins yet."
-        padding-class="py-16"
+        padding-class="py-12"
     />
 
     <div v-else class="overflow-x-auto">

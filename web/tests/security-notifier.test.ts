@@ -77,10 +77,11 @@ describe("security-notifier", () => {
         ).toBe(true);
     });
 
-    test("sends Discord embed with allowed_mentions disabled, redirect error guard, and dashboard deep-link", async () => {
+    test("sends Discord embed with allowed_mentions disabled, User-Agent, redirect error guard, and dashboard deep-link", async () => {
         let capturedUrl = "";
         let capturedBody = "";
         let capturedRedirect: RequestRedirect | undefined;
+        let capturedUserAgent: string | null = null;
         const env: EnvRecord = {
             SECURITY_WEBHOOK_URL: VALID_WEBHOOK,
             PUBLIC_BASE_URL: "https://voicett.liria.me",
@@ -91,6 +92,7 @@ describe("security-notifier", () => {
                 capturedUrl = String(input);
                 capturedBody = String(init?.body ?? "");
                 capturedRedirect = init?.redirect;
+                capturedUserAgent = new Headers(init?.headers).get("user-agent");
                 return new Response(null, { status: 204 });
             },
         });
@@ -98,6 +100,7 @@ describe("security-notifier", () => {
         expect(res.sent).toBe(true);
         expect(capturedUrl).toBe(VALID_WEBHOOK);
         expect(capturedRedirect).toBe("error");
+        expect(capturedUserAgent).toBe("voicett-web-security/1.0");
         const payload = JSON.parse(capturedBody) as {
             allowed_mentions: { parse: string[] };
             embeds: Array<{ title: string; url: string; color: number }>;
@@ -105,6 +108,65 @@ describe("security-notifier", () => {
         expect(payload.allowed_mentions).toEqual({ parse: [] });
         expect(payload.embeds[0]?.url).toBe("https://voicett.liria.me/admin/security?incident=7");
         expect(payload.embeds[0]?.title).toContain("[HIGH]");
+    });
+
+    test("skips empty sanitized evidence fields and returns non-ok HTTP status cleanly", async () => {
+        let capturedBody = "";
+        const env: EnvRecord = {
+            SECURITY_WEBHOOK_URL: VALID_WEBHOOK,
+        };
+        const incidentWithControlOnly: SecurityIncidentItem = {
+            ...SAMPLE_INCIDENT,
+            evidence: {
+                "\u0000\u0007": "value",
+                control_val: "\u0000\u0007",
+                valid_key: "ok",
+            },
+        };
+
+        const res = await sendDiscordSecurityAlert(env, incidentWithControlOnly, {
+            fetchImpl: async (_input, init) => {
+                capturedBody = String(init?.body ?? "");
+                return new Response(JSON.stringify({ message: "Invalid Form Body" }), {
+                    status: 400,
+                });
+            },
+        });
+
+        expect(res).toEqual({ sent: false, status: 400, error: "discord_http_400" });
+        const payload = JSON.parse(capturedBody) as {
+            embeds: Array<{ fields: Array<{ name: string; value: string }> }>;
+        };
+        expect(
+            payload.embeds[0]?.fields.every((f) => f.name.length > 0 && f.value.length > 0),
+        ).toBe(true);
+        expect(payload.embeds[0]?.fields.some((f) => f.name === "control_val")).toBe(false);
+        expect(payload.embeds[0]?.fields.some((f) => f.name === "valid_key")).toBe(true);
+    });
+
+    test("redacts webhook secrets from diagnostic warning logs on delivery errors", async () => {
+        const logged: unknown[][] = [];
+        const origWarn = console.warn;
+        console.warn = (...args: unknown[]) => {
+            logged.push(args);
+        };
+        try {
+            const res = await sendDiscordSecurityAlert(
+                { SECURITY_WEBHOOK_URL: VALID_WEBHOOK },
+                SAMPLE_INCIDENT,
+                {
+                    fetchImpl: async () => {
+                        throw new Error(`Fetch failed for ${VALID_WEBHOOK}`);
+                    },
+                },
+            );
+            expect(res).toEqual({ sent: false, error: "webhook_network_error" });
+        } finally {
+            console.warn = origWarn;
+        }
+        const serialized = JSON.stringify(logged);
+        expect(serialized).toContain("/api/webhooks/[redacted]");
+        expect(serialized).not.toContain("abcdefghijklmnopqrstuvwxyz1234567890");
     });
 
     test("falls back to safe default origin when PUBLIC_BASE_URL has invalid scheme and sanitizes network errors", async () => {

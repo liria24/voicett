@@ -74,10 +74,12 @@ export async function useSourceControlData() {
     const packagesError = ref<string | null>(null);
 
     const reqFetch = useRequestFetch();
-    const { handleAuthFailure } = useAdminAuth();
+    const { handleAuthFailure, handleFetchError } = useAdminAuth();
     const snapshotTask = useAbortableTask();
     const packagesTask = useAbortableTask();
     let closedPrefetchController: AbortController | null = null;
+    let snapshotRevision = 0;
+    let packagesRevision = 0;
 
     // Hydrate directly from 3-tier SWR cache (Memory -> Edge -> D1) during SSR when warm,
     // eliminating initial waterfall and layout shift while never blocking SSR on cold cache misses.
@@ -87,24 +89,35 @@ export async function useSourceControlData() {
             const [snap, pkgs] = await Promise.all([
                 adminClientCache.isSourceControlFresh("open", SNAPSHOT_CACHE_TTL_MS)
                     ? Promise.resolve(adminClientCache.getSourceControl("open"))
-                    : adminClientCache.dedup("source-control:open:cache-only", () =>
-                          reqFetch<SourceControlSnapshot | null>("/api/admin/source-control", {
-                              query: { state: "open", cache_only: "1" },
-                          }).catch(() => null),
-                      ),
+                    : adminClientCache
+                          .dedup("source-control:open:cache-only", () =>
+                              reqFetch<SourceControlSnapshot | null>("/api/admin/source-control", {
+                                  query: { state: "open", cache_only: "1" },
+                              }),
+                          )
+                          .catch((err: unknown) => {
+                              handleFetchError(err);
+                              return null;
+                          }),
                 adminClientCache.isSourceControlPackagesFresh(PACKAGES_CACHE_TTL_MS)
                     ? Promise.resolve(adminClientCache.getSourceControlPackages())
-                    : adminClientCache.dedup("source-control:packages:cache-only", () =>
-                          reqFetch<SourceControlPackagesSnapshot | null>(
-                              "/api/admin/source-control/packages",
-                              {
-                                  query: { cache_only: "1" },
-                              },
-                          ).catch(() => null),
-                      ),
+                    : adminClientCache
+                          .dedup("source-control:packages:cache-only", () =>
+                              reqFetch<SourceControlPackagesSnapshot | null>(
+                                  "/api/admin/source-control/packages",
+                                  {
+                                      query: { cache_only: "1" },
+                                  },
+                              ),
+                          )
+                          .catch((err: unknown) => {
+                              handleFetchError(err);
+                              return null;
+                          }),
             ]);
             return { snapshot: snap, packages: pkgs };
         },
+        { lazy: true },
     );
 
     const snapshotsByState = shallowRef<
@@ -154,6 +167,7 @@ export async function useSourceControlData() {
     }
 
     async function loadSnapshot(state: SourceControlThreadState, force = false): Promise<void> {
+        snapshotRevision++;
         selectedThreadState.value = state;
         errorMessage.value = null;
         const cached = snapshotsByState.value[state] ?? adminClientCache.getSourceControl(state);
@@ -195,6 +209,7 @@ export async function useSourceControlData() {
     }
 
     async function loadPackages(force = false): Promise<void> {
+        packagesRevision++;
         packagesError.value = null;
         const cached = packagesSnapshot.value ?? adminClientCache.getSourceControlPackages();
         if (
@@ -252,12 +267,45 @@ export async function useSourceControlData() {
         await Promise.all([loadSnapshot(selectedThreadState.value, force), loadPackages(force)]);
     }
 
-    // Register lifecycle hooks synchronously BEFORE awaiting `initialDataAsync`.
-    onMounted(() => {
+    let mounted = false;
+
+    function applyInitialSourceControl(
+        payload: SourceControlInitialPayload | null | undefined,
+    ): void {
+        if (!payload) {
+            return;
+        }
+        if (payload.snapshot && snapshotRevision === 0) {
+            snapshotsByState.value = {
+                ...snapshotsByState.value,
+                open: payload.snapshot,
+            };
+            seedClientCache(
+                payload.snapshot,
+                () => adminClientCache.isSourceControlFresh("open", SNAPSHOT_CACHE_TTL_MS),
+                (v) => adminClientCache.setSourceControl("open", v),
+            );
+        }
+        if (payload.packages && packagesRevision === 0) {
+            packagesSnapshot.value = payload.packages;
+            packagesAttempted.value = true;
+            seedClientCache(
+                payload.packages,
+                () => adminClientCache.isSourceControlPackagesFresh(PACKAGES_CACHE_TTL_MS),
+                (v) => adminClientCache.setSourceControlPackages(v),
+            );
+        }
+    }
+
+    function triggerStaleOrColdLoad(): void {
+        if (!mounted || initialDataAsync.pending.value) {
+            return;
+        }
         const needsSnap =
-            !snapshotsByState.value.open ||
-            snapshotsByState.value.open.stale ||
-            !adminClientCache.isSourceControlFresh("open", SNAPSHOT_CACHE_TTL_MS);
+            selectedThreadState.value === "open" &&
+            (!snapshotsByState.value.open ||
+                snapshotsByState.value.open.stale ||
+                !adminClientCache.isSourceControlFresh("open", SNAPSHOT_CACHE_TTL_MS));
         const needsPkgs =
             !packagesSnapshot.value ||
             packagesSnapshot.value.stale ||
@@ -265,37 +313,35 @@ export async function useSourceControlData() {
 
         if (needsSnap || needsPkgs) {
             void Promise.all([
-                needsSnap ? loadSnapshot(selectedThreadState.value, false) : Promise.resolve(),
+                needsSnap ? loadSnapshot("open", false) : Promise.resolve(),
                 needsPkgs ? loadPackages(false) : Promise.resolve(),
             ]);
         }
+    }
+
+    // Register lifecycle hooks and watchers synchronously BEFORE awaiting `initialDataAsync`
+    // so every reactive effect belongs to the active component effectScope and disposes on unmount.
+    watch(initialDataAsync.data, (payload) => {
+        applyInitialSourceControl(payload);
+    });
+    watch(initialDataAsync.pending, (isPending) => {
+        if (!isPending) {
+            triggerStaleOrColdLoad();
+        }
+    });
+
+    onMounted(() => {
+        mounted = true;
+        triggerStaleOrColdLoad();
     });
 
     onBeforeUnmount(() => {
+        mounted = false;
         closedPrefetchController?.abort();
     });
 
-    const { data: initialData } = await initialDataAsync;
-    if (initialData.value?.snapshot) {
-        snapshotsByState.value = {
-            ...snapshotsByState.value,
-            open: initialData.value.snapshot,
-        };
-        seedClientCache(
-            initialData.value.snapshot,
-            () => adminClientCache.isSourceControlFresh("open", SNAPSHOT_CACHE_TTL_MS),
-            (v) => adminClientCache.setSourceControl("open", v),
-        );
-    }
-    if (initialData.value?.packages) {
-        packagesSnapshot.value = initialData.value.packages;
-        packagesAttempted.value = true;
-        seedClientCache(
-            initialData.value.packages,
-            () => adminClientCache.isSourceControlPackagesFresh(PACKAGES_CACHE_TTL_MS),
-            (v) => adminClientCache.setSourceControlPackages(v),
-        );
-    }
+    const { data: initialData, pending: initialPending } = await initialDataAsync;
+    applyInitialSourceControl(initialData.value);
 
     const activeSnapshot = computed<SourceControlSnapshot | null>(
         () => snapshotsByState.value[selectedThreadState.value] ?? null,
@@ -305,13 +351,23 @@ export async function useSourceControlData() {
         () => snapshotsByState.value.open ?? activeSnapshot.value,
     );
 
-    const isLoading = computed(() => snapshotTask.loading.value || packagesTask.loading.value);
-    const snapshotPending = computed(() => activeSnapshot.value === null && !errorMessage.value);
+    const isLoading = computed(
+        () => initialPending.value || snapshotTask.loading.value || packagesTask.loading.value,
+    );
+    const snapshotPending = computed(
+        () =>
+            activeSnapshot.value === null &&
+            !errorMessage.value &&
+            (initialPending.value || snapshotTask.loading.value || import.meta.server),
+    );
     const packagesPending = computed(
         () =>
             packagesSnapshot.value === null &&
             !packagesError.value &&
-            (import.meta.server || packagesTask.loading.value || !packagesAttempted.value),
+            (import.meta.server ||
+                initialPending.value ||
+                packagesTask.loading.value ||
+                !packagesAttempted.value),
     );
 
     const lastUpdated = computed(

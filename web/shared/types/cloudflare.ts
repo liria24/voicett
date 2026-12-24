@@ -9,6 +9,7 @@ export interface CloudflareCostBreakdownItem {
     display_usage: string;
     included_quota: string;
     estimated_usd: number;
+    usage_ratio?: number;
 }
 
 export interface CloudflareMetricPoint {

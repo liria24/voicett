@@ -2,8 +2,15 @@ import { appEnv } from "./server/env.ts";
 import { PUBLIC_I18N_COOKIE, PUBLIC_I18N_LOCALES } from "./shared/constants/i18n.ts";
 
 export default defineNuxtConfig({
+    compatibilityDate: "2026-12-24",
     modules: ["@nuxt/ui", "vite-hub/nuxt"],
     css: ["~/assets/css/main.css"],
+
+    vite: {
+        optimizeDeps: {
+            include: ["@lucasmarkes/hairline"],
+        },
+    },
 
     app: {
         head: {
@@ -139,6 +146,7 @@ export default defineNuxtConfig({
             nodeCompat: true,
             wrangler: {
                 name: "voicett-web",
+                compatibility_date: "2026-12-24",
                 placement: {
                     mode: "smart",
                 },

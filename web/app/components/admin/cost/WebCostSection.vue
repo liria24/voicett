@@ -9,11 +9,9 @@ import {
 } from "~~/shared/utils/format";
 
 import type { ChartSeries, ChartVerticalMarker } from "~/components/LineChart.vue";
-import type { CostBillingMode } from "~/composables/useCostBillingMode";
 
 const props = defineProps<{
     web: CloudflareCostSnapshot | null;
-    billingMode: CostBillingMode;
     timeZone: string;
     timeZoneLabel: string;
     sectionMeta: string;
@@ -24,13 +22,7 @@ const props = defineProps<{
     deployMarkers: ChartVerticalMarker[];
 }>();
 
-const visibleBreakdown = computed(() => {
-    const rows = props.web?.breakdown ?? [];
-    if (props.billingMode === "usage") {
-        return rows.filter((row) => row.key !== "base_plan");
-    }
-    return rows;
-});
+const visibleBreakdown = computed(() => props.web?.breakdown ?? []);
 
 function formatTriggerLabel(raw: string | undefined): string {
     if (!raw) {
@@ -132,6 +124,7 @@ function formatTriggerLabel(raw: string | undefined): string {
 
                     <AdminEmptyState
                         v-if="visibleBreakdown.length === 0"
+                        figure="drawer"
                         description="No usage data for this billing month."
                         padding-class="py-8"
                     />

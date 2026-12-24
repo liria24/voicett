@@ -250,6 +250,9 @@ export function calculateCloudflareCostBreakdown(params: {
     const dailyRowsRead = rowsRead / observedDays;
     const dailyRowsWritten = rowsWritten / observedDays;
 
+    const roundRatio = (v: number): number =>
+        Number.isFinite(v) && v > 0 ? Math.round(v * 10_000) / 10_000 : 0;
+
     breakdown.push(
         {
             key: "workers_requests",
@@ -262,6 +265,9 @@ export function calculateCloudflareCostBreakdown(params: {
                     : `${formatCompactNumber(dailyRequests)} reqs / day`,
             included_quota: params.plan === "paid" ? "10M / mo" : "100K / day",
             estimated_usd: roundUsd(reqOverageEst),
+            usage_ratio: roundRatio(
+                params.plan === "paid" ? projRequests / 10_000_000 : dailyRequests / 100_000,
+            ),
         },
         {
             key: "workers_cpu",
@@ -270,6 +276,9 @@ export function calculateCloudflareCostBreakdown(params: {
             display_usage: `${params.worker.cpu_p50_ms.toFixed(1)} / ${params.worker.cpu_p99_ms.toFixed(1)} ms`,
             included_quota: params.plan === "paid" ? "30M CPU-ms / mo" : "10 ms / req",
             estimated_usd: roundUsd(cpuOverageEst),
+            usage_ratio: roundRatio(
+                params.plan === "paid" ? projCpuMs / 30_000_000 : params.worker.cpu_p99_ms / 10,
+            ),
         },
         {
             key: "d1_rows_read",
@@ -281,6 +290,9 @@ export function calculateCloudflareCostBreakdown(params: {
                     : `${formatCompactNumber(dailyRowsRead)} rows / day`,
             included_quota: params.plan === "paid" ? "25B / mo" : "5M / day",
             estimated_usd: roundUsd(d1ReadEst),
+            usage_ratio: roundRatio(
+                params.plan === "paid" ? projRowsRead / 25_000_000_000 : dailyRowsRead / 5_000_000,
+            ),
         },
         {
             key: "d1_rows_written",
@@ -292,6 +304,9 @@ export function calculateCloudflareCostBreakdown(params: {
                     : `${formatCompactNumber(dailyRowsWritten)} rows / day`,
             included_quota: params.plan === "paid" ? "50M / mo" : "100K / day",
             estimated_usd: roundUsd(d1WriteEst),
+            usage_ratio: roundRatio(
+                params.plan === "paid" ? projRowsWritten / 50_000_000 : dailyRowsWritten / 100_000,
+            ),
         },
         {
             key: "d1_storage",
@@ -300,6 +315,7 @@ export function calculateCloudflareCostBreakdown(params: {
             display_usage: formatBytes(storageBytes),
             included_quota: "5 GB",
             estimated_usd: roundUsd(d1StorageEst),
+            usage_ratio: roundRatio(storageBytes / D1_INCLUDED_STORAGE_BYTES),
         },
     );
 

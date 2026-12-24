@@ -39,12 +39,14 @@ const emit = defineEmits<{
 
     <AdminEmptyState
         v-else-if="(openSnapshot !== null && !openSnapshot.configured) || ciRuns.length === 0"
+        figure="terminal"
+        figure-label="No recent CI runs"
         :description="
             openSnapshot !== null && !openSnapshot.configured
                 ? 'Connect a GitHub App to view workflow runs.'
                 : 'No recent CI runs in this scope.'
         "
-        padding-class="py-16"
+        padding-class="py-12"
     />
 
     <div v-else class="overflow-x-auto">

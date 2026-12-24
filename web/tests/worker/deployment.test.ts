@@ -7,6 +7,7 @@ import { z } from "zod";
 
 const wranglerSchema = z.object({
     name: z.string(),
+    compatibility_date: z.string(),
     placement: z.object({ mode: z.string() }),
     triggers: z.object({ crons: z.array(z.string()) }),
     oidc_tokens: z.array(
@@ -40,6 +41,8 @@ test.runIf(process.env.VOICETT_TEST_BUILT_WORKER === "true")(
         const parsed = wranglerSchema.parse(JSON.parse(await readFile(configPath, "utf8")));
 
         expect(parsed.name).toBe("voicett-web");
+        // 2026-12-22+ enables Cloudflare Workers `fetch_redirect_error` for Discord webhook alerts.
+        expect(parsed.compatibility_date >= "2026-12-22").toBe(true);
         expect(parsed.placement.mode).toBe("smart");
         expect(parsed.triggers.crons).toEqual(["* * * * *"]);
         expect(parsed.oidc_tokens).toEqual([

@@ -21,6 +21,7 @@ import { buildContiguousTelemetryGrid } from "~~/shared/utils/timeseries-grid";
 import type { ChartSeries } from "~/components/LineChart.vue";
 import type { StackedBarSeries } from "~/components/StackedBarChart.vue";
 import { adminClientCache, useAutoRefreshState } from "~/utils/admin-cache";
+import { normalizeIncidentTitle } from "~/utils/security-styles";
 
 definePageMeta({
     auth: "user",
@@ -40,46 +41,83 @@ interface OverviewInitialPayload {
     overview: OverviewEnvelope | null;
     series: AdminTimeSeriesResponse | null;
     uptime: AdminUptimeResponse | null;
+    uptimeWindow: UptimeWindow;
     security: AdminSecuritySnapshot | null;
+    failedCount: number;
 }
 
 const selectedUptimeWindow = ref<UptimeWindow>(adminClientCache.getSelectedUptimeWindow());
 const reqFetch = useRequestFetch();
+const refreshError = ref<string | null>(null);
+let refreshTimer: ReturnType<typeof setInterval> | null = null;
+let overviewRevision = 0;
 
-const { data: initialData } = await useAsyncData<OverviewInitialPayload>(
+function clearRefreshTimer(): void {
+    if (refreshTimer !== null) {
+        clearInterval(refreshTimer);
+        refreshTimer = null;
+    }
+}
+
+const { handleAuthFailure, handleFetchError } = useAdminAuth({
+    onBeforeRedirect: clearRefreshTimer,
+});
+
+const { data: initialData, pending: initialPending } = await useAsyncData<OverviewInitialPayload>(
     "admin-overview-initial",
     async () => {
         const activeWindow = selectedUptimeWindow.value;
+        let failedCount = 0;
+        const onErr = (err: unknown): null => {
+            if (!handleFetchError(err)) {
+                failedCount++;
+            }
+            return null;
+        };
         const [ov, ts, up, sec] = await Promise.all([
             adminClientCache.isOverviewFresh(OVERVIEW_CACHE_TTL_MS)
                 ? Promise.resolve(adminClientCache.getOverview())
-                : adminClientCache.dedup("overview", () =>
-                      reqFetch<OverviewEnvelope>("/api/admin/overview").catch(() => null),
-                  ),
+                : adminClientCache
+                      .dedup("overview", () => reqFetch<OverviewEnvelope>("/api/admin/overview"))
+                      .catch(onErr),
             adminClientCache.isSeriesFresh("24h", OVERVIEW_CACHE_TTL_MS)
                 ? Promise.resolve(adminClientCache.getSeries("24h"))
-                : adminClientCache.dedup("timeseries:24h", () =>
-                      reqFetch<AdminTimeSeriesResponse>("/api/admin/timeseries", {
-                          query: { range: "24h" },
-                      }).catch(() => null),
-                  ),
+                : adminClientCache
+                      .dedup("timeseries:24h", () =>
+                          reqFetch<AdminTimeSeriesResponse>("/api/admin/timeseries", {
+                              query: { range: "24h" },
+                          }),
+                      )
+                      .catch(onErr),
             adminClientCache.isUptimeFresh(activeWindow, UPTIME_CACHE_TTL_MS)
                 ? Promise.resolve(adminClientCache.getUptime(activeWindow))
-                : adminClientCache.dedup(`uptime:${activeWindow}`, () =>
-                      reqFetch<AdminUptimeResponse>("/api/admin/uptime", {
-                          query: { window: activeWindow },
-                      }).catch(() => null),
-                  ),
+                : adminClientCache
+                      .dedup(`uptime:${activeWindow}`, () =>
+                          reqFetch<AdminUptimeResponse>("/api/admin/uptime", {
+                              query: { window: activeWindow },
+                          }),
+                      )
+                      .catch(onErr),
             adminClientCache.isSecuritySummaryFresh(SECURITY_POLL_THROTTLE_MS)
                 ? Promise.resolve(adminClientCache.getSecuritySummary())
-                : adminClientCache.dedup("security:summary", () =>
-                      reqFetch<AdminSecuritySnapshot>("/api/admin/security", {
-                          query: { summary: "1", status: "active", limit: "5" },
-                      }).catch(() => null),
-                  ),
+                : adminClientCache
+                      .dedup("security:summary", () =>
+                          reqFetch<AdminSecuritySnapshot>("/api/admin/security", {
+                              query: { summary: "1", status: "active", limit: "5" },
+                          }),
+                      )
+                      .catch(onErr),
         ]);
-        return { overview: ov, series: ts, uptime: up, security: sec };
+        return {
+            overview: ov,
+            series: ts,
+            uptime: up,
+            uptimeWindow: activeWindow,
+            security: sec,
+            failedCount,
+        };
     },
+    { lazy: true },
 );
 
 const envelope = shallowRef<OverviewEnvelope | null>(
@@ -99,47 +137,69 @@ const securitySummary = shallowRef<AdminSecuritySnapshot | null>(
     initialData.value?.security ?? adminClientCache.getSecuritySummary(),
 );
 const { timeZone, timeZoneLabel } = useAdminTimeZone();
-const { billingMode } = useCostBillingMode();
 
-seedClientCache(
-    initialData.value?.overview,
-    () => adminClientCache.isOverviewFresh(OVERVIEW_CACHE_TTL_MS),
-    (v) => adminClientCache.setOverview(v),
-);
-seedClientCache(
-    initialData.value?.series,
-    () => adminClientCache.isSeriesFresh("24h", OVERVIEW_CACHE_TTL_MS),
-    (v) => adminClientCache.setSeries("24h", v),
-);
-seedClientCache(
-    initialData.value?.uptime,
-    () => adminClientCache.isUptimeFresh(selectedUptimeWindow.value, UPTIME_CACHE_TTL_MS),
-    (v) => adminClientCache.setUptime(selectedUptimeWindow.value, v),
-);
-seedClientCache(
-    initialData.value?.security,
-    () => adminClientCache.isSecuritySummaryFresh(SECURITY_POLL_THROTTLE_MS),
-    (v) => adminClientCache.setSecuritySummary(v),
-);
-
-const refreshTask = useAbortableTask();
-const uptimeTask = useAbortableTask();
-const refreshError = ref<string | null>(null);
-const { autoRefresh, setAutoRefresh } = useAutoRefreshState();
-
-let refreshTimer: ReturnType<typeof setInterval> | null = null;
-let lastPollAt = initialData.value?.overview ? Date.now() : 0;
-
-function clearRefreshTimer(): void {
-    if (refreshTimer !== null) {
-        clearInterval(refreshTimer);
-        refreshTimer = null;
+function applyInitialOverviewPayload(payload: OverviewInitialPayload | null | undefined): void {
+    if (!payload) {
+        return;
+    }
+    if (overviewRevision === 0) {
+        if (payload.overview) {
+            envelope.value = payload.overview;
+        }
+        if (payload.series) {
+            series.value = payload.series;
+        }
+        if (payload.security) {
+            securitySummary.value = payload.security;
+        }
+        if (payload.failedCount > 0 && !payload.overview && !envelope.value && import.meta.client) {
+            refreshError.value = "Failed to load overview metrics. Try again shortly.";
+        }
+    }
+    if (payload.overview) {
+        seedClientCache(
+            payload.overview,
+            () => adminClientCache.isOverviewFresh(OVERVIEW_CACHE_TTL_MS),
+            (v) => adminClientCache.setOverview(v),
+        );
+    }
+    if (payload.series) {
+        seedClientCache(
+            payload.series,
+            () => adminClientCache.isSeriesFresh("24h", OVERVIEW_CACHE_TTL_MS),
+            (v) => adminClientCache.setSeries("24h", v),
+        );
+    }
+    if (payload.uptime) {
+        const targetWindow = payload.uptimeWindow;
+        if (selectedUptimeWindow.value === targetWindow) {
+            uptime.value = payload.uptime;
+        }
+        seedClientCache(
+            payload.uptime,
+            () => adminClientCache.isUptimeFresh(targetWindow, UPTIME_CACHE_TTL_MS),
+            (v) => adminClientCache.setUptime(targetWindow, v),
+        );
+    }
+    if (payload.security) {
+        seedClientCache(
+            payload.security,
+            () => adminClientCache.isSecuritySummaryFresh(SECURITY_POLL_THROTTLE_MS),
+            (v) => adminClientCache.setSecuritySummary(v),
+        );
     }
 }
 
-const { handleAuthFailure } = useAdminAuth({
-    onBeforeRedirect: clearRefreshTimer,
+applyInitialOverviewPayload(initialData.value);
+watch(initialData, (payload) => {
+    applyInitialOverviewPayload(payload);
 });
+
+const refreshTask = useAbortableTask();
+const uptimeTask = useAbortableTask();
+const { autoRefresh, setAutoRefresh } = useAutoRefreshState();
+
+let lastPollAt = initialData.value?.overview ? Date.now() : 0;
 
 async function selectUptimeWindow(nextWindow: UptimeWindow, force = false): Promise<void> {
     selectedUptimeWindow.value = nextWindow;
@@ -180,17 +240,23 @@ async function refreshAll(manual = false): Promise<void> {
         return;
     }
     const activeWindow = selectedUptimeWindow.value;
-    const shouldFetchOverview = manual || !adminClientCache.isOverviewFresh(OVERVIEW_CACHE_TTL_MS);
+    const deferCoreToInitial = !manual && initialPending.value;
+    const shouldFetchOverview =
+        manual || (!deferCoreToInitial && !adminClientCache.isOverviewFresh(OVERVIEW_CACHE_TTL_MS));
     const shouldFetchSeries =
-        manual || !adminClientCache.isSeriesFresh("24h", OVERVIEW_CACHE_TTL_MS);
+        manual ||
+        (!deferCoreToInitial && !adminClientCache.isSeriesFresh("24h", OVERVIEW_CACHE_TTL_MS));
     const shouldFetchUptime =
-        manual || !adminClientCache.isUptimeFresh(activeWindow, UPTIME_CACHE_TTL_MS);
+        manual ||
+        (!deferCoreToInitial && !adminClientCache.isUptimeFresh(activeWindow, UPTIME_CACHE_TTL_MS));
     const shouldFetchRailway =
         manual || !adminClientCache.isRailwaySummaryFresh(RAILWAY_POLL_THROTTLE_MS);
     const shouldFetchCloudflare =
         manual || !adminClientCache.isCloudflareSummaryFresh(RAILWAY_POLL_THROTTLE_MS);
     const shouldFetchSecurity =
-        manual || !adminClientCache.isSecuritySummaryFresh(SECURITY_POLL_THROTTLE_MS);
+        manual ||
+        (!deferCoreToInitial &&
+            !adminClientCache.isSecuritySummaryFresh(SECURITY_POLL_THROTTLE_MS));
 
     if (
         !shouldFetchOverview &&
@@ -205,6 +271,9 @@ async function refreshAll(manual = false): Promise<void> {
     const refreshParam = manual ? "&refresh=1" : "";
 
     await refreshTask.run(async ({ signal, isCurrent }) => {
+        if (manual) {
+            overviewRevision++;
+        }
         refreshError.value = null;
         try {
             const [ovRes, tsRes, upRes, rwRes, cfRes, secRes] = await Promise.all([
@@ -380,24 +449,11 @@ const requestsDetail = computed(() => {
 
 const railwayPlanLabel = computed(() => formatRailwayPlan(railway.value?.billing?.plan));
 
-const monthlyLabel = computed(() =>
-    billingMode.value === "billed" ? "Monthly bill" : "Monthly usage",
-);
-
 const monthlyUsd = computed<number | null>(() => {
     const rw = railway.value;
     const cf = cloudflare.value;
-    const coreUsd = rw?.available
-        ? billingMode.value === "billed"
-            ? rw.estimated_monthly_usd
-            : rw.metered_monthly_usd
-        : null;
-    const webUsd =
-        cf?.configured && cf.available
-            ? billingMode.value === "billed"
-                ? cf.estimated_monthly_usd
-                : cf.overage_monthly_usd
-            : null;
+    const coreUsd = rw?.available ? rw.estimated_monthly_usd : null;
+    const webUsd = cf?.configured && cf.available ? cf.estimated_monthly_usd : null;
     if (coreUsd === null && webUsd === null) {
         return null;
     }
@@ -405,9 +461,6 @@ const monthlyUsd = computed<number | null>(() => {
 });
 
 const monthlyMeta = computed(() => {
-    if (billingMode.value === "usage") {
-        return "Usage only";
-    }
     const coreAvail = Boolean(railway.value?.available);
     const webAvail = Boolean(cloudflare.value?.configured && cloudflare.value.available);
     if (coreAvail && webAvail) {
@@ -418,6 +471,10 @@ const monthlyMeta = computed(() => {
     }
     return railwayPlanLabel.value;
 });
+
+function formatCompactUsd(amount: number): string {
+    return Number.isInteger(amount) ? `$${amount}` : formatUsd(amount);
+}
 
 const monthlyDetail = computed(() => {
     const rw = railway.value;
@@ -431,14 +488,10 @@ const monthlyDetail = computed(() => {
         return rw?.configured || cf?.configured ? "Unavailable" : "Not configured";
     }
     if (coreAvail && webAvail) {
-        const coreUsd =
-            billingMode.value === "billed" ? rw!.estimated_monthly_usd : rw!.metered_monthly_usd;
-        const webUsd =
-            billingMode.value === "billed" ? cf!.estimated_monthly_usd : cf!.overage_monthly_usd;
-        return `Core ${formatUsd(coreUsd)} · Web ${formatUsd(webUsd)}`;
+        return `Core ${formatCompactUsd(rw!.estimated_monthly_usd)} (${formatUsd(rw!.metered_monthly_usd)} used) · Web ${formatCompactUsd(cf!.estimated_monthly_usd)}`;
     }
     if (coreAvail) {
-        const base = `${formatUsd(rw!.metered_cycle_usd)} cycle`;
+        const base = `${formatUsd(rw!.metered_monthly_usd)} used · ${formatUsd(rw!.metered_cycle_usd)} cycle`;
         if (rw!.volume) {
             return `${base} · ${Math.round(rw!.volume.current_size_mb)}/${Math.round(rw!.volume.size_mb)} MB`;
         }
@@ -498,10 +551,22 @@ const openSecurityHighPlus = computed(
         (securitySummary.value?.counts.open_critical ?? 0) +
         (securitySummary.value?.counts.open_high ?? 0),
 );
-const overviewPending = computed(() => refreshTask.loading.value && envelope.value === null);
-const seriesPending = computed(() => refreshTask.loading.value && series.value === null);
+const topOpenIncident = computed(() => securitySummary.value?.incidents[0] ?? null);
+const topIncidentLink = computed(() =>
+    topOpenIncident.value
+        ? `/admin/security?incident=${topOpenIncident.value.id}`
+        : "/admin/security",
+);
+const overviewPending = computed(
+    () => (initialPending.value || refreshTask.loading.value) && envelope.value === null,
+);
+const seriesPending = computed(
+    () => (initialPending.value || refreshTask.loading.value) && series.value === null,
+);
 const uptimePending = computed(
-    () => (refreshTask.loading.value || uptimeTask.loading.value) && uptime.value === null,
+    () =>
+        (initialPending.value || refreshTask.loading.value || uptimeTask.loading.value) &&
+        uptime.value === null,
 );
 </script>
 
@@ -509,7 +574,7 @@ const uptimePending = computed(
     <AdminPanel
         id="overview"
         title="Overview"
-        :loading="refreshTask.loading.value || overviewPending"
+        :loading="initialPending || refreshTask.loading.value"
         :last-updated="envelope?.checked_at"
         :show-auto-refresh="true"
         :auto-refresh="autoRefresh"
@@ -540,14 +605,15 @@ const uptimePending = computed(
             icon="i-ph-shield-warning"
             :title="`${openSecurityHighPlus} open critical/high security incident${openSecurityHighPlus > 1 ? 's' : ''}`"
             :description="
-                securitySummary?.incidents[0]?.title ??
-                'Review active security incidents and audit events.'
+                topOpenIncident
+                    ? normalizeIncidentTitle(topOpenIncident)
+                    : 'Review active security incidents and audit events.'
             "
             class="mb-6"
         >
             <template #actions>
                 <UButton
-                    to="/admin/security"
+                    :to="topIncidentLink"
                     color="neutral"
                     variant="outline"
                     size="xs"
@@ -587,7 +653,7 @@ const uptimePending = computed(
                 :detail="requestsDetail"
             />
             <StatCard
-                :label="monthlyLabel"
+                label="Monthly bill"
                 to="/admin/cost"
                 :value="monthlyUsd !== null ? formatUsd(monthlyUsd) : '-'"
                 :meta="monthlyMeta"

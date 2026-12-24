@@ -51,6 +51,10 @@ export interface RailwayBillingMeta {
     observed_hours: number;
     cycle_forecast_usd: number;
     metered_cycle_forecast_usd: number;
+    metered_24h_usd?: number;
+    daily_burn_24h_usd?: number;
+    daily_burn_7d_usd?: number;
+    observed_24h_hours?: number;
 }
 
 export interface RailwayCostSnapshot {

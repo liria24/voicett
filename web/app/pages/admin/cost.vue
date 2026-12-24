@@ -1,7 +1,7 @@
 <script setup lang="ts">
-import { formatNumber, formatUsd } from "~~/shared/utils/format";
+import { formatUsd } from "~~/shared/utils/format";
 
-import { COST_BILLING_MODE_OPTIONS, COST_RANGE_OPTIONS } from "~/composables/useCostData";
+import { COST_RANGE_OPTIONS } from "~/composables/useCostData";
 
 definePageMeta({
     auth: "user",
@@ -13,8 +13,6 @@ useHead({
 
 const {
     selectedRange,
-    billingMode,
-    setBillingMode,
     timeZone,
     timeZoneLabel,
     errorMessage,
@@ -22,19 +20,16 @@ const {
     lastUpdated,
     core,
     web,
-    total30dStats,
-    billingBasisDescription,
     combinedMonthlyUsd,
-    combinedMonthlyLabel,
+    monthlyBillStatusDot,
     combinedMonthlyMeta,
     combinedMonthlyDetail,
-    coreUsageCardLabel,
     coreUsageCardValue,
     coreUsageCardMeta,
+    coreUsageStatusDot,
     coreUsageCardDetail,
-    unitCostBasisLabel,
-    costPer1kRequests,
-    costPerVcHour,
+    burnPaceSummary,
+    quotaPeakSummary,
     coreSectionMeta,
     webSectionMeta,
     coreDeploymentHealthy,
@@ -51,7 +46,7 @@ const {
     handleRangeHover,
     selectRange,
     refreshAll,
-} = await useCostData();
+} = useCostData();
 </script>
 
 <template>
@@ -101,49 +96,39 @@ const {
             class="mb-6"
         />
 
-        <!-- Two-axis billing mode selector (Billed incl. base plans vs Usage only) -->
-        <div class="mb-4 flex flex-wrap items-center justify-between gap-3">
-            <p class="text-[13px] text-neutral-500 dark:text-neutral-400">
-                {{ billingBasisDescription }}
-            </p>
-            <SegmentedControl
-                :model-value="billingMode"
-                :options="COST_BILLING_MODE_OPTIONS"
-                label="Billing calculation basis"
-                @update:model-value="setBillingMode($event)"
-            />
-        </div>
-
         <StatGrid :cols="4">
             <StatCard
-                :label="combinedMonthlyLabel"
+                label="Monthly bill"
                 :value="combinedMonthlyUsd !== null ? formatUsd(combinedMonthlyUsd) : '-'"
+                :status-dot="monthlyBillStatusDot"
                 :meta="combinedMonthlyMeta"
                 :detail="combinedMonthlyDetail"
             />
             <StatCard
-                :label="coreUsageCardLabel"
+                label="Core usage"
                 :value="coreUsageCardValue"
+                :status-dot="coreUsageStatusDot"
                 :meta="coreUsageCardMeta"
                 :detail="coreUsageCardDetail"
             />
             <StatCard
-                label="Per 1k requests"
-                :value="costPer1kRequests !== null ? formatUsd(costPer1kRequests) : '-'"
-                :meta="unitCostBasisLabel"
-                :detail="`${formatNumber(total30dStats.requests)} reqs (30d)`"
+                label="Daily burn"
+                :value="burnPaceSummary ? burnPaceSummary.valueText : '-'"
+                :status-dot="burnPaceSummary?.statusDot"
+                :meta="burnPaceSummary?.meta"
+                :detail="burnPaceSummary ? burnPaceSummary.detail : 'Core metered pace'"
             />
             <StatCard
-                label="Per VC hour"
-                :value="costPerVcHour !== null ? formatUsd(costPerVcHour) : '-'"
-                :meta="unitCostBasisLabel"
-                :detail="`${total30dStats.vcHours.toFixed(1)} hrs (30d)`"
+                label="Quota peak"
+                :value="quotaPeakSummary ? quotaPeakSummary.valueText : '-'"
+                :status-dot="quotaPeakSummary?.statusDot"
+                :meta="quotaPeakSummary?.meta"
+                :detail="quotaPeakSummary ? quotaPeakSummary.detail : 'Credit & included quotas'"
             />
         </StatGrid>
 
         <AdminCostCoreCostSection
             :core="core"
-            :billing-mode="billingMode"
             :time-zone="timeZone"
             :time-zone-label="timeZoneLabel"
             :section-meta="coreSectionMeta"
@@ -157,7 +142,6 @@ const {
 
         <AdminCostWebCostSection
             :web="web"
-            :billing-mode="billingMode"
             :time-zone="timeZone"
             :time-zone-label="timeZoneLabel"
             :section-meta="webSectionMeta"

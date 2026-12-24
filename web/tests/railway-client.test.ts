@@ -414,7 +414,35 @@ describe("Railway GraphQL cost client", () => {
         });
         expect(parsed.estimatedMonthlyUsd).toBe(0);
         expect(parsed.currentCycleUsd).toBe(0);
+        expect(parsed.dailyBurn7dUsd).toBe(0);
+        expect(parsed.dailyBurn24hUsd).toBeUndefined();
         expect(parsed.breakdown.length).toBeGreaterThan(0);
+    });
+
+    test("calculateRailwayRunRateBreakdown computes 24h daily burn and clamps newly created projects", () => {
+        const nowMs = Date.parse("2026-12-20T12:00:00Z");
+        // Project created 6 hours ago -> 6h usage scaled by 4x to 24h daily burn.
+        const parsed = calculateRailwayRunRateBreakdown({
+            recentUsageRaw: [{ measurement: "MEMORY_USAGE_GB", value: 432 }],
+            recent24hUsageRaw: [{ measurement: "MEMORY_USAGE_GB", value: 432 }],
+            cycleUsageRaw: [{ measurement: "MEMORY_USAGE_GB", value: 432 }],
+            nowMs,
+            meta: {
+                fetched_at: "2026-12-20T12:00:00Z",
+                plan: "HOBBY",
+                base_plan_usd: 5,
+                included_credit_usd: 5,
+                cycle_start: "2026-12-01T00:00:00Z",
+                cycle_end: "2026-12-31T00:00:00Z",
+                cycle_days: 30,
+                project_created_at: "2026-12-20T06:00:00Z",
+            },
+        });
+        // 432 GB-min * ($10 / 43,200) = $0.10 over 6h -> $0.40/day
+        expect(parsed.metered24hUsd).toBeCloseTo(0.1, 4);
+        expect(parsed.dailyBurn24hUsd).toBeCloseTo(0.4, 4);
+        expect(parsed.observed24hHours).toBe(6);
+        expect(parsed.dailyBurn7dUsd).toBeCloseTo(0.4, 4);
     });
 
     test("supports 1h, 6h, 24h, 3d, 7d, and 30d ranges with appropriate sample rates", async () => {

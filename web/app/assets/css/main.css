@@ -87,6 +87,35 @@ body {
     -webkit-font-smoothing: antialiased;
 }
 
+/* @lucasmarkes/hairline monochrome tokens matched to Admin Console card & canvas surfaces. */
+.voicett-hairline {
+    --hairline-plate: #ffffff;
+    --hairline-hi: #0a0a0a;
+    --hairline-edge: #525252;
+    --hairline-mid: #a3a3a3;
+    --hairline-lo: #e5e5e5;
+    --hairline-stroke: 0.9;
+}
+
+.voicett-hairline.voicett-hairline-canvas {
+    --hairline-plate: #fafafa;
+}
+
+@media (prefers-color-scheme: dark) {
+    .voicett-hairline {
+        --hairline-plate: #0a0a0a;
+        --hairline-hi: #fafafa;
+        --hairline-edge: #a3a3a3;
+        --hairline-mid: #525252;
+        --hairline-lo: #262626;
+        --hairline-stroke: 0.9;
+    }
+
+    .voicett-hairline.voicett-hairline-canvas {
+        --hairline-plate: #000000;
+    }
+}
+
 /* End-user public page palette (distinct from monochrome /admin/** console). */
 .voicett-public {
     --pub-canvas: #f4f7fb;

@@ -1,0 +1,180 @@
+import { describe, expect, test } from "vitest";
+
+import type { CloudflareCostSnapshot } from "../shared/types/cloudflare";
+import type { RailwayCostSnapshot } from "../shared/types/railway";
+import { computeBurnPaceSummary, computeQuotaPeakSummary } from "../shared/utils/cost-summary";
+
+function makeCore(overrides: Partial<RailwayCostSnapshot> = {}): RailwayCostSnapshot {
+    return {
+        configured: true,
+        available: true,
+        fetched_at: "2026-12-25T00:00:00Z",
+        cached: false,
+        range: "24h",
+        base_plan_usd: 5,
+        metered_monthly_usd: 0.3,
+        metered_cycle_usd: 0.05,
+        overage_monthly_usd: 0,
+        overage_cycle_usd: 0,
+        estimated_monthly_usd: 5,
+        current_cycle_usd: 5,
+        billing: {
+            plan: "HOBBY",
+            base_plan_usd: 5,
+            included_credit_usd: 5,
+            cycle_start: "2026-11-30T00:00:00Z",
+            cycle_end: "2026-12-31T00:00:00Z",
+            cycle_days: 30,
+            project_created_at: "2026-10-01T00:00:00Z",
+            observed_hours: 168,
+            cycle_forecast_usd: 5,
+            metered_cycle_forecast_usd: 0.3,
+            metered_24h_usd: 0.01,
+            daily_burn_24h_usd: 0.01,
+            daily_burn_7d_usd: 0.01,
+            observed_24h_hours: 24,
+        },
+        breakdown: [],
+        metrics: [],
+        volume: null,
+        latest_deployment: null,
+        ...overrides,
+    };
+}
+
+function makeWeb(overrides: Partial<CloudflareCostSnapshot> = {}): CloudflareCostSnapshot {
+    return {
+        configured: true,
+        available: true,
+        fetched_at: "2026-12-25T00:00:00Z",
+        cached: false,
+        range: "24h",
+        plan: "paid",
+        script_name: "voicett-web",
+        estimated_monthly_usd: 5,
+        current_cycle_usd: 5,
+        base_plan_usd: 5,
+        overage_monthly_usd: 0,
+        overage_cycle_usd: 0,
+        breakdown: [
+            {
+                key: "base_plan",
+                label: "Base plan",
+                current_value: 1,
+                display_usage: "Active",
+                included_quota: "Monthly subscription",
+                estimated_usd: 5,
+            },
+            {
+                key: "workers_requests",
+                label: "Edge requests",
+                current_value: 50_000,
+                display_usage: "50K reqs",
+                included_quota: "10M / mo",
+                estimated_usd: 0,
+                usage_ratio: 0.005,
+            },
+            {
+                key: "d1_rows_written",
+                label: "Database writes",
+                current_value: 100_000,
+                display_usage: "100K rows",
+                included_quota: "50M / mo",
+                estimated_usd: 0,
+                usage_ratio: 0.002,
+            },
+        ],
+        worker_summary: null,
+        d1: null,
+        metrics: [],
+        deployments: [],
+        latest_deployment: null,
+        ...overrides,
+    };
+}
+
+describe("cost-summary", () => {
+    test("reports Baseline building when observed_hours < 48", () => {
+        const core = makeCore({
+            billing: {
+                ...makeCore().billing!,
+                observed_hours: 24,
+                daily_burn_24h_usd: 0.2,
+                daily_burn_7d_usd: 0.05,
+            },
+        });
+        const res = computeBurnPaceSummary(core);
+        expect(res?.meta).toBe("Baseline building");
+        expect(res?.statusDot).toBe("idle");
+    });
+
+    test("suppresses tiny low-spend variance as Steady below $1/mo absolute delta floor", () => {
+        const core = makeCore({
+            billing: {
+                ...makeCore().billing!,
+                observed_hours: 168,
+                daily_burn_24h_usd: 0.02,
+                daily_burn_7d_usd: 0.009,
+            },
+        });
+        const res = computeBurnPaceSummary(core);
+        expect(res?.meta).toBe("Steady");
+        expect(res?.statusDot).toBe("online");
+    });
+
+    test("flags warn (+50% & >= $1/mo) and error (+100% & >= $1/mo) burn spikes", () => {
+        const warnCore = makeCore({
+            billing: {
+                ...makeCore().billing!,
+                cycle_days: 30,
+                observed_hours: 168,
+                daily_burn_24h_usd: 0.16,
+                daily_burn_7d_usd: 0.1,
+            },
+        });
+        const warnRes = computeBurnPaceSummary(warnCore);
+        expect(warnRes?.statusDot).toBe("warn");
+        expect(warnRes?.meta).toBe("+60% vs 7d");
+
+        const errCore = makeCore({
+            billing: {
+                ...makeCore().billing!,
+                cycle_days: 30,
+                observed_hours: 168,
+                daily_burn_24h_usd: 0.25,
+                daily_burn_7d_usd: 0.1,
+            },
+        });
+        const errRes = computeBurnPaceSummary(errCore);
+        expect(errRes?.statusDot).toBe("error");
+        expect(errRes?.meta).toBe("+150% vs 7d");
+    });
+
+    test("computes Quota peak across Core credit and Cloudflare quotas with 85%/100% thresholds", () => {
+        const quiet = computeQuotaPeakSummary(makeCore(), makeWeb());
+        expect(quiet?.valueText).toBe("6%");
+        expect(quiet?.meta).toBe("Core credit");
+        expect(quiet?.detail).toBe("Core credit 6% · Web peak <1%");
+        expect(quiet?.statusDot).toBe("online");
+
+        const webBottleneck = computeQuotaPeakSummary(
+            makeCore(),
+            makeWeb({
+                breakdown: [
+                    {
+                        key: "d1_rows_written",
+                        label: "Database writes",
+                        current_value: 44_000_000,
+                        display_usage: "44M rows",
+                        included_quota: "50M / mo",
+                        estimated_usd: 0,
+                        usage_ratio: 0.88,
+                    },
+                ],
+            }),
+        );
+        expect(webBottleneck?.valueText).toBe("88%");
+        expect(webBottleneck?.meta).toBe("D1 writes");
+        expect(webBottleneck?.statusDot).toBe("warn");
+    });
+});

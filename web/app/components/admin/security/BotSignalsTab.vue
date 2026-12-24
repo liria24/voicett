@@ -96,6 +96,8 @@ const recentBotEvents = computed(() => (props.botSecurity?.recent_events ?? []).
             </h3>
             <AdminEmptyState
                 v-if="botSecurity.recent_events.length === 0"
+                figure="router"
+                figure-label="No runtime security signals"
                 description="No security signals recorded since boot."
                 padding-class="py-8"
             />
@@ -123,8 +125,10 @@ const recentBotEvents = computed(() => (props.botSecurity?.recent_events ?? []).
 
     <AdminEmptyState
         v-else
+        figure="router"
+        figure-label="Runtime bot signals unavailable"
         description="Runtime bot signals are currently unavailable."
-        padding-class="py-14"
+        padding-class="py-12"
         retry-label="Retry"
         :retrying="loading"
         @retry="emit('retry')"

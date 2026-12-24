@@ -203,6 +203,8 @@ describe("Cloudflare Web cost & metrics client", () => {
         expect(paidOverage.estimatedMonthlyUsd).toBe(8); // $5 base + $3 request overage
         expect(paidOverage.overageMonthlyUsd).toBe(3);
         expect(paidOverage.overageCycleUsd).toBe(0);
+        const reqRow = paidOverage.breakdown.find((b) => b.key === "workers_requests");
+        expect(reqRow?.usage_ratio).toBe(2); // 20M projected / 10M included
     });
 
     test("selects appropriate Cloudflare GraphQL time dimensions across 1h, 6h, 24h, 3d, 7d, and 30d", async () => {

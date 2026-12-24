@@ -81,12 +81,14 @@ const emit = defineEmits<{
             v-else-if="
                 (openSnapshot !== null && !openSnapshot.configured) || dependencyPrs.length === 0
             "
+            figure="rebuild"
+            figure-label="No dependency pull requests"
             :description="
                 openSnapshot !== null && !openSnapshot.configured
                     ? 'Connect a GitHub App to inspect dependency pull requests.'
                     : 'No open dependency update pull requests.'
             "
-            padding-class="py-16"
+            padding-class="py-12"
         />
 
         <ul v-else class="divide-y divide-neutral-100 dark:divide-neutral-900">
@@ -172,6 +174,8 @@ const emit = defineEmits<{
                 (packagesSnapshot !== null && !packagesSnapshot.configured) ||
                 dependencies.length === 0
             "
+            figure="rebuild"
+            figure-label="Dependencies up to date"
             :description="
                 packagesSnapshot !== null && !packagesSnapshot.configured
                     ? 'Connect a GitHub App to inspect package manifests.'
@@ -179,7 +183,7 @@ const emit = defineEmits<{
                       ? 'All checked direct dependencies are up to date.'
                       : 'No dependencies found in this scope.'
             "
-            padding-class="py-16"
+            padding-class="py-12"
         />
 
         <div v-else class="overflow-x-auto">

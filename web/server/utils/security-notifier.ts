@@ -33,6 +33,12 @@ const COOLDOWN_SECONDS_BY_SEVERITY: Record<SecurityIncidentSeverity, number> = {
 const DISCORD_WEBHOOK_RE =
     /^https:\/\/(?:(?:canary|ptb)\.)?discord(?:app)?\.com\/api\/webhooks\/\d{17,22}\/[A-Za-z0-9_-]{20,128}(?:\?thread_id=\d{17,22})?$/;
 
+const WEBHOOK_TOKEN_REDACT_RE = /\/api\/webhooks\/\d+\/[A-Za-z0-9_-]+/g;
+
+function redactWebhookSecrets(raw: string): string {
+    return raw.replaceAll(WEBHOOK_TOKEN_REDACT_RE, "/api/webhooks/[redacted]");
+}
+
 export function isValidDiscordWebhookUrl(raw: string | undefined): raw is string {
     if (!raw) {
         return false;
@@ -105,10 +111,15 @@ function formatEvidenceFields(
         if (!rendered) {
             continue;
         }
+        const fieldName = clampText(key, 64);
+        const cleanRendered = clampText(rendered.replaceAll("`", "'"), 254);
+        if (!fieldName || !cleanRendered) {
+            continue;
+        }
         fields.push({
-            name: clampText(key, 64),
-            value: clampText(`\`${rendered.replaceAll("`", "'")}\``, 256),
-            inline: rendered.length <= 36,
+            name: fieldName,
+            value: `\`${cleanRendered}\``,
+            inline: cleanRendered.length <= 36,
         });
         if (fields.length >= 6) {
             break;
@@ -180,21 +191,38 @@ export async function sendDiscordSecurityAlert(
                 method: "POST",
                 headers: {
                     "Content-Type": "application/json",
+                    "User-Agent": "voicett-web-security/1.0",
                 },
                 body: JSON.stringify(payload),
                 redirect: "error",
             },
             WEBHOOK_TIMEOUT_MS,
             async (res) => {
-                await cancelResponseBody(res);
                 if (!res.ok) {
+                    const bodySnippet = clampText(await res.text().catch(() => ""), 200);
+                    console.warn("[security-notifier] webhook non-ok response", {
+                        status: res.status,
+                        incidentId: incident.id,
+                        test: Boolean(options?.test),
+                        resolved: Boolean(options?.resolved),
+                        ...(bodySnippet ? { body: bodySnippet } : {}),
+                    });
                     return { sent: false, status: res.status, error: `discord_http_${res.status}` };
                 }
+                await cancelResponseBody(res);
                 return { sent: true, status: res.status };
             },
         );
     } catch (err) {
-        console.warn("[security-notifier] webhook delivery error", err);
+        const errDetail =
+            err instanceof Error
+                ? {
+                      name: err.name,
+                      message: redactWebhookSecrets(err.message),
+                      ...(err.stack ? { stack: redactWebhookSecrets(err.stack) } : {}),
+                  }
+                : { detail: redactWebhookSecrets(String(err)) };
+        console.warn("[security-notifier] webhook delivery error", errDetail);
         const isTimeout = err instanceof Error && err.name === "AbortError";
         return {
             sent: false,

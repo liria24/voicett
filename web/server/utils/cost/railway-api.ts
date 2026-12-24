@@ -18,6 +18,7 @@ import type { EnvRecord } from "../env";
 import { fetchJsonWithTimeout } from "../http-client";
 import type { FetchLike } from "../voicett/transport";
 import {
+    BURN_24H_WINDOW_MS,
     calculateRailwayRunRateBreakdown,
     DEFAULT_CYCLE_DAYS,
     METRIC_MEASUREMENTS,
@@ -33,7 +34,7 @@ import {
 import type { CachedProjectMeta } from "./railway-calc";
 
 const RAILWAY_GRAPHQL_ENDPOINT = "https://backboard.railway.com/graphql/v2";
-const RAILWAY_CACHE_PREFIX = "/__internal-cache/railway-v6";
+const RAILWAY_CACHE_PREFIX = "/__internal-cache/railway-v7";
 const RAILWAY_TIMEOUT_MS = 8000;
 const RAILWAY_CACHE_TTL_MS = 120_000;
 export const RAILWAY_DEGRADED_CACHE_TTL_MS = 20_000;
@@ -243,6 +244,7 @@ query RailwayProjectBillingMeta($projectId: String!) {
 function buildConsolidatedCoreQuery(params: {
     projectId: string;
     recentStartDate: string;
+    recent24hStartDate: string;
     environmentId?: string;
     serviceId?: string;
     volumeId?: string;
@@ -250,10 +252,15 @@ function buildConsolidatedCoreQuery(params: {
     const varDecls = [
         "$projectId: String!",
         "$recentStartDate: DateTime!",
+        "$recent24hStartDate: DateTime!",
         "$measurements: [MetricMeasurement!]!",
     ];
     const fields = [
         `  recentUsage: usage(projectId: $projectId, startDate: $recentStartDate, measurements: $measurements) {
+    measurement
+    value
+  }`,
+        `  recent24hUsage: usage(projectId: $projectId, startDate: $recent24hStartDate, measurements: $measurements) {
     measurement
     value
   }`,
@@ -265,6 +272,7 @@ function buildConsolidatedCoreQuery(params: {
     const variables: Record<string, unknown> = {
         projectId: params.projectId,
         recentStartDate: params.recentStartDate,
+        recent24hStartDate: params.recent24hStartDate,
         measurements: [...USAGE_MEASUREMENTS],
     };
 
@@ -457,9 +465,11 @@ export async function fetchRailwayCostSnapshot(
             return cachedCore;
         }
         const recentStartDate = new Date(nowMs - ROLLING_RUN_RATE_WINDOW_MS).toISOString();
+        const recent24hStartDate = new Date(nowMs - BURN_24H_WINDOW_MS).toISOString();
         const { query, variables } = buildConsolidatedCoreQuery({
             projectId,
             recentStartDate,
+            recent24hStartDate,
             environmentId,
             serviceId,
             volumeId,
@@ -490,6 +500,7 @@ export async function fetchRailwayCostSnapshot(
         }
         const parsedCost = calculateRailwayRunRateBreakdown({
             recentUsageRaw: res?.data?.recentUsage,
+            recent24hUsageRaw: res?.data?.recent24hUsage,
             cycleUsageRaw: res?.data?.usage,
             nowMs,
             meta,
@@ -511,6 +522,16 @@ export async function fetchRailwayCostSnapshot(
             observed_hours: parsedCost.observedHours,
             cycle_forecast_usd: parsedCost.cycleForecastUsd,
             metered_cycle_forecast_usd: parsedCost.meteredCycleForecastUsd,
+            ...(parsedCost.metered24hUsd !== undefined
+                ? { metered_24h_usd: parsedCost.metered24hUsd }
+                : {}),
+            ...(parsedCost.dailyBurn24hUsd !== undefined
+                ? { daily_burn_24h_usd: parsedCost.dailyBurn24hUsd }
+                : {}),
+            daily_burn_7d_usd: parsedCost.dailyBurn7dUsd,
+            ...(parsedCost.observed24hHours !== undefined
+                ? { observed_24h_hours: parsedCost.observed24hHours }
+                : {}),
         };
         const result: CachedCoreSnapshot = {
             fetched_at: fetchedAt,

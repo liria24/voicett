@@ -181,6 +181,8 @@ const sortableColumns: ReadonlyArray<{ key: GuildSortKey; label: string; isLast?
 
         <AdminEmptyState
             v-else-if="filteredGuilds.length === 0"
+            figure="sieve"
+            figure-label="No matching guilds"
             description="No matching guilds."
             padding-class="py-8"
         />
