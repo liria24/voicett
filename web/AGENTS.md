@@ -45,5 +45,5 @@
 ## ローカル開発・検証・Cloudflare 運用
 
 - **現行チェック**: `web/` で `bun run format:check`, `bun run lint`, `bun run lint:tailwind`, `bun run check:doctor`, `bun run typecheck`, `bun run test`（Vitest 統一、`bun test` は不使用。Nuxt auto-import 依存テストは `tests/nuxt/` へ配置）, `bun run build`, `bun run check:wrangler`, `bun run test:worker` がすべて通ることを確認してください（TypeScript の `any` は厳禁）。
-- **ローカル認証バイパス方針**: ローカル開発向けバイパスを導入する際は、他リポジトリ（Pocket ID 構成等）をそのまま移植せず、`voicett` の認証構成（Discord OAuth + Bot Owner 判定 + 開発用バックエンド連携）に最適化した `import.meta.dev` 限定の最小構成とします。
+- **ローカル認証バイパス方針**: ローカル開発向けバイパスは `voicett` の認証構成（Discord OAuth + Bot Owner 判定）に合わせ、`import.meta.dev`・ループバック限定・明示オプトイン（`VOICETT_DEV_LOCAL_AUTH=1`）で Better Auth 実セッションを発行する最小構成とし、本番ビルドでは常に 404 で無効化します。
 - **Cloudflare 運用**: Cloudflare の確認・操作は `cf` CLI を優先し、`wrangler` は `cf` で代替できない操作および生成済み設定の検証に限定します。本番 D1 や本番設定への破壊的変更は明示確認なしに行わないでください。

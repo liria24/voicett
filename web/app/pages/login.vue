@@ -9,6 +9,8 @@ const route = useRoute();
 const { signIn, loggedIn, ready, refresh } = useUserSession();
 
 const loading = ref(false);
+const devLoading = ref(false);
+const devAuthAvailable = ref(false);
 const clientError = ref<string | null>(null);
 
 const hasOAuthQuery = computed(
@@ -55,6 +57,48 @@ watch(
     },
     { immediate: true },
 );
+
+if (import.meta.dev && import.meta.client) {
+    onMounted(async () => {
+        try {
+            const res = await fetch("/api/dev/session", { credentials: "same-origin" });
+            if (!res.ok) {
+                return;
+            }
+            const data = (await res.json()) as { enabled?: boolean };
+            devAuthAvailable.value = data.enabled === true;
+        } catch {
+            // Keep local dev bypass hidden if probe fails.
+        }
+    });
+}
+
+async function signInWithDevOwner(): Promise<void> {
+    if (!import.meta.dev) {
+        return;
+    }
+    devLoading.value = true;
+    clientError.value = null;
+    try {
+        const res = await fetch("/api/dev/session", {
+            method: "POST",
+            credentials: "same-origin",
+        });
+        if (!res.ok) {
+            clientError.value = "Local dev sign-in is unavailable.";
+            devLoading.value = false;
+            return;
+        }
+        await refresh();
+        const target = hasOAuthQuery.value
+            ? `/oauth/consent${window.location.search}`
+            : safeRedirectTarget.value;
+        await navigateTo(target, { replace: true });
+    } catch {
+        clientError.value = "Local dev sign-in failed.";
+        devLoading.value = false;
+    }
+}
 
 async function signInWithDiscord(): Promise<void> {
     loading.value = true;
@@ -110,9 +154,23 @@ async function signInWithDiscord(): Promise<void> {
                     size="lg"
                     block
                     :loading="loading"
+                    :disabled="devLoading"
                     label="Continue with Discord"
                     class="mt-7 h-10 justify-center text-[14px]"
                     @click="signInWithDiscord"
+                />
+
+                <UButton
+                    v-if="devAuthAvailable"
+                    color="neutral"
+                    variant="outline"
+                    size="lg"
+                    block
+                    :loading="devLoading"
+                    :disabled="loading"
+                    label="Continue as local dev owner"
+                    class="mt-2.5 h-10 justify-center text-[14px]"
+                    @click="signInWithDevOwner"
                 />
             </div>
 
