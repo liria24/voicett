@@ -1,17 +1,16 @@
 import { defineHandler } from "vite-hub/server";
 import type { PublicUptimeResponse } from "../../../shared/types/voicett";
 import { fetchPublicUptime } from "../../utils/public-uptime";
-import { getRuntimeEnv, scheduleWaitUntil } from "../../utils/runtime-env";
+import { getRequestContext } from "../../utils/runtime-env";
 import { normalizeUptimeWindow } from "../../utils/voicett-client";
 
 export default defineHandler(async (event): Promise<PublicUptimeResponse> => {
-    const env = getRuntimeEnv(event);
+    const { env, waitUntil } = getRequestContext(event);
     const reqUrl = new URL(event.req.url);
     const window = normalizeUptimeWindow(reqUrl.searchParams.get("window") ?? undefined);
 
     const payload = await fetchPublicUptime(env, window, {
-        cacheOrigin: reqUrl.origin,
-        waitUntil: (promise) => scheduleWaitUntil(event, promise),
+        waitUntil,
     });
 
     if (payload.status === "outage") {

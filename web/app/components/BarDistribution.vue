@@ -49,14 +49,7 @@ function pct(value: number): number {
         </div>
 
         <div v-if="total <= 0" class="flex flex-1 items-center justify-center py-6">
-            <UEmpty
-                variant="naked"
-                description="No data."
-                :ui="{
-                    root: 'p-0',
-                    description: 'text-[13px] text-neutral-500 dark:text-neutral-400',
-                }"
-            />
+            <AdminEmptyState description="No data." padding-class="p-0" />
         </div>
 
         <template v-else>

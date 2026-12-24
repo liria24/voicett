@@ -1,7 +1,8 @@
 import { defineMcpTool, McpToolError } from "vite-hub/mcp";
 import { z } from "zod";
+import { readD1Database } from "../../utils/d1";
 import { getRuntimeEnv } from "../../utils/runtime-env";
-import { queryD1UptimeSnapshot, readD1Database } from "../../utils/uptime-monitor";
+import { queryD1UptimeSnapshot } from "../../utils/uptime-monitor";
 
 export default defineMcpTool({
     title: "Get Bot Uptime",

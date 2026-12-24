@@ -1,15 +1,19 @@
 import type { H3Event } from "vite-hub/server";
 import type { FeedbackLinkedIssue } from "../../shared/types/source-control";
-import type { AdminFeedbackListResponse, FeedbackFilter } from "../../shared/types/voicett";
+import type {
+    AdminFeedbackIssueCreateResponse,
+    AdminFeedbackListResponse,
+    FeedbackFilter,
+} from "../../shared/types/voicett";
 import {
     assessPromptInjection,
     detectSensitiveSecretPatterns,
 } from "../../shared/utils/prompt-injection";
+import { readD1Database } from "./d1";
 import type { EnvRecord } from "./env";
 import { scheduleSecurityIncident } from "./security-store";
-import { resolveSourceControlConfig } from "./source-control-client";
-import { readD1Database } from "./uptime-monitor";
-import { fetchVoicettFeedback } from "./voicett-client";
+import { createRepositoryIssue, resolveSourceControlConfig } from "./source-control-client";
+import { fetchVoicettFeedback, updateVoicettFeedbackStatus } from "./voicett-client";
 
 const PENDING_ISSUE_NUMBER = 0;
 const PENDING_ISSUE_TITLE = "__pending__";
@@ -423,4 +427,173 @@ export function checkFeedbackIssueDlp(params: {
         },
     );
     return hits;
+}
+
+export interface CreateFeedbackIssueWorkflowInput {
+    event?: H3Event;
+    env: EnvRecord;
+    feedbackId: number;
+    title: string;
+    body: string;
+    labels?: string[];
+    resolveFeedback: boolean;
+    source: "admin_api" | "mcp";
+    actorId?: string;
+    clientName?: string;
+    waitUntil?: (promise: Promise<unknown>) => void;
+}
+
+export type CreateFeedbackIssueWorkflowResult =
+    | { status: "dlp_blocked"; hits: string[] }
+    | { status: "already_linked"; linkedIssue: FeedbackLinkedIssue }
+    | { status: "in_progress" }
+    | { status: "created"; response: AdminFeedbackIssueCreateResponse };
+
+const LINK_SAVE_WARNING =
+    "GitHub issue was created, but persisting the feedback-to-issue link in D1 failed. Avoid retrying immediately to prevent duplicate issues.";
+
+/**
+ * Unified Feedback -> GitHub Issue orchestrator shared by the Admin REST API and MCP tool.
+ * Enforces DLP scanning, atomic D1 reservation (TOCTOU protection), rollback on upstream failure,
+ * commit via UPDATE with explicit error logging/warning, and optional feedback resolution.
+ */
+export async function createFeedbackIssueWorkflow(
+    input: CreateFeedbackIssueWorkflowInput,
+): Promise<CreateFeedbackIssueWorkflowResult> {
+    const {
+        event,
+        env,
+        feedbackId,
+        title,
+        body,
+        labels,
+        resolveFeedback,
+        source,
+        actorId,
+        clientName,
+        waitUntil,
+    } = input;
+
+    const dlpHits = checkFeedbackIssueDlp({
+        event,
+        env,
+        feedbackId,
+        title,
+        body,
+        source,
+        actorId,
+        clientName,
+    });
+    if (dlpHits.length > 0) {
+        return { status: "dlp_blocked", hits: dlpHits };
+    }
+
+    const reservation = await reserveFeedbackIssueCreation(env, feedbackId);
+    if (reservation.status === "already_linked") {
+        return { status: "already_linked", linkedIssue: reservation.linkedIssue };
+    }
+    if (reservation.status === "in_progress") {
+        return { status: "in_progress" };
+    }
+
+    let created;
+    try {
+        created = await createRepositoryIssue(
+            env,
+            { title, body, labels },
+            { waitUntil },
+        );
+    } catch (err) {
+        if (reservation.status === "reserved") {
+            await releaseFeedbackIssueReservation(env, feedbackId);
+        }
+        throw err;
+    }
+
+    const linkedIssue: FeedbackLinkedIssue = {
+        feedback_id: feedbackId,
+        repo: created.repo,
+        issue_number: created.number,
+        issue_url: created.url,
+        issue_title: created.title,
+        created_at: created.created_at,
+    };
+
+    const persistLink = () =>
+        reservation.status === "reserved"
+            ? commitFeedbackIssueReservation(env, linkedIssue)
+            : saveFeedbackIssueLink(env, linkedIssue);
+
+    const logPrefix = source === "mcp" ? "[mcp:create_feedback_issue]" : "[feedback-issue]";
+
+    if (!resolveFeedback) {
+        const linkSaved = await persistLink();
+        if (!linkSaved) {
+            console.error(`${logPrefix} failed to persist feedback-to-issue link`, {
+                feedbackId,
+                repo: linkedIssue.repo,
+                issueNumber: linkedIssue.issue_number,
+            });
+        }
+        return {
+            status: "created",
+            response: {
+                linked_issue: linkedIssue,
+                already_existed: false,
+                resolved_feedback: false,
+                link_saved: linkSaved,
+                ...(!linkSaved ? { link_save_warning: LINK_SAVE_WARNING } : {}),
+            },
+        };
+    }
+
+    const [saveRes, updateRes] = await Promise.allSettled([
+        persistLink(),
+        updateVoicettFeedbackStatus(env, feedbackId, "resolved"),
+    ]);
+    const linkSaved = saveRes.status === "fulfilled" && saveRes.value === true;
+    if (!linkSaved) {
+        console.error(`${logPrefix} failed to persist feedback-to-issue link`, {
+            feedbackId,
+            repo: linkedIssue.repo,
+            issueNumber: linkedIssue.issue_number,
+            error: saveRes.status === "rejected" ? saveRes.reason : "write_returned_false",
+        });
+    }
+
+    if (updateRes.status === "fulfilled") {
+        const feedbackUpdate = updateRes.value;
+        return {
+            status: "created",
+            response: {
+                linked_issue: linkedIssue,
+                already_existed: false,
+                resolved_feedback: true,
+                link_saved: linkSaved,
+                ...(!linkSaved ? { link_save_warning: LINK_SAVE_WARNING } : {}),
+                feedback_update: {
+                    ...feedbackUpdate,
+                    item: {
+                        ...feedbackUpdate.item,
+                        linked_issue: linkedIssue,
+                    },
+                },
+            },
+        };
+    }
+
+    return {
+        status: "created",
+        response: {
+            linked_issue: linkedIssue,
+            already_existed: false,
+            resolved_feedback: false,
+            link_saved: linkSaved,
+            ...(!linkSaved ? { link_save_warning: LINK_SAVE_WARNING } : {}),
+            resolve_warning:
+                source === "mcp"
+                    ? "GitHub issue was created, but resolving the feedback item failed."
+                    : "GitHub issue was created, but resolving the feedback item failed. You can resolve it manually.",
+        },
+    };
 }

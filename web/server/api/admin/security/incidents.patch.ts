@@ -5,8 +5,8 @@ import type {
 } from "../../../../shared/types/security";
 import {
     defineAdminApiHandler,
-    parsePositiveSafeInt,
     readJsonObjectBody,
+    requirePositiveSafeInt,
 } from "../../../utils/admin-api";
 import {
     SecurityIncidentConflictError,
@@ -26,14 +26,11 @@ export default defineAdminApiHandler(
     async ({ event, env, owner }): Promise<AdminSecurityIncidentUpdateResponse> => {
         const body = await readJsonObjectBody(event);
 
-        const id = parsePositiveSafeInt(body.id);
-        if (id === null) {
-            throw new HTTPError({
-                status: 400,
-                message: "Incident id must be a positive integer.",
-                data: { error: "invalid_id", message: "Incident id must be a positive integer." },
-            });
-        }
+        const id = requirePositiveSafeInt(
+            body.id,
+            "invalid_id",
+            "Incident id must be a positive integer.",
+        );
 
         const rawStatus = typeof body.status === "string" ? body.status.trim().toLowerCase() : "";
         if (!VALID_STATUSES.has(rawStatus as SecurityIncidentStatus)) {

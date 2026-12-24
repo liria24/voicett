@@ -29,50 +29,6 @@ export interface TimedCacheEntry<T> {
     storedAt: number;
 }
 
-/**
- * Browser-only SWR cache so revisited admin tabs render immediately while fresh
- * snapshots stream in. Guarded against SSR isolate cross-request leakage.
- */
-interface AdminClientCacheStore {
-    overview: TimedCacheEntry<OverviewEnvelope> | null;
-    seriesByRange: Partial<Record<TimeRange, TimedCacheEntry<AdminTimeSeriesResponse>>>;
-    guildsByRange: Partial<Record<TimeRange, TimedCacheEntry<AdminGuildsResponse>>>;
-    uptimeByWindow: Partial<Record<UptimeWindow, TimedCacheEntry<AdminUptimeResponse>>>;
-    dailyActivity: TimedCacheEntry<AdminDailyActivityResponse> | null;
-    railwaySummary: TimedCacheEntry<RailwayCostSnapshot> | null;
-    railwayByRange: Partial<Record<CostRange, TimedCacheEntry<RailwayCostSnapshot>>>;
-    cloudflareByRange: Partial<Record<CostRange, TimedCacheEntry<CloudflareCostSnapshot>>>;
-    feedbackByFilter: Partial<Record<FeedbackFilter, TimedCacheEntry<AdminFeedbackListResponse>>>;
-    sourceControlByState: Partial<
-        Record<SourceControlThreadState, TimedCacheEntry<SourceControlSnapshot>>
-    >;
-    sourceControlPackages: TimedCacheEntry<SourceControlPackagesSnapshot> | null;
-    securitySummary: TimedCacheEntry<AdminSecuritySnapshot> | null;
-    securityByFilter: Partial<
-        Record<SecurityIncidentStatusFilter, TimedCacheEntry<AdminSecuritySnapshot>>
-    >;
-    selectedUptimeWindow: UptimeWindow;
-}
-
-const store: AdminClientCacheStore = {
-    overview: null,
-    seriesByRange: {},
-    guildsByRange: {},
-    uptimeByWindow: {},
-    dailyActivity: null,
-    railwaySummary: null,
-    railwayByRange: {},
-    cloudflareByRange: {},
-    feedbackByFilter: {},
-    sourceControlByState: {},
-    sourceControlPackages: null,
-    securitySummary: null,
-    securityByFilter: {},
-    selectedUptimeWindow: "72h",
-};
-
-const inFlightRequests = new Map<string, Promise<unknown>>();
-
 const isBrowser = (): boolean => typeof window !== "undefined";
 
 export function readTimed<T>(entry: TimedCacheEntry<T> | null | undefined): T | null {
@@ -97,51 +53,157 @@ function wrapEntry<T>(value: T): TimedCacheEntry<T> {
     return { value, storedAt: Date.now() };
 }
 
+export interface CacheSlot<T> {
+    get: () => T | null;
+    isFresh: (maxAgeMs: number) => boolean;
+    set: (value: T) => TimedCacheEntry<T> | null;
+    setEntry: (entry: TimedCacheEntry<T> | null) => void;
+    clear: () => void;
+}
+
+export interface KeyedCacheSlot<K extends string, T> {
+    get: (key: K) => T | null;
+    isFresh: (key: K, maxAgeMs: number) => boolean;
+    set: (key: K, value: T) => TimedCacheEntry<T> | null;
+    clear: (key?: K) => void;
+    clearExcept: (keep?: K) => void;
+    values: () => Array<TimedCacheEntry<T> | undefined>;
+}
+
+const slotResetters: Array<() => void> = [];
+
+export function createCacheSlot<T>(registerReset = true): CacheSlot<T> {
+    let entry: TimedCacheEntry<T> | null = null;
+    const reset = (): void => {
+        entry = null;
+    };
+    if (registerReset) {
+        slotResetters.push(reset);
+    }
+
+    return {
+        get: () => readTimed(entry),
+        isFresh: (maxAgeMs) => isFresh(entry, maxAgeMs),
+        set(value: T): TimedCacheEntry<T> | null {
+            if (!isBrowser()) {
+                return null;
+            }
+            entry = wrapEntry(value);
+            return entry;
+        },
+        setEntry(next: TimedCacheEntry<T> | null): void {
+            if (isBrowser()) {
+                entry = next;
+            }
+        },
+        clear(): void {
+            if (isBrowser()) {
+                entry = null;
+            }
+        },
+    };
+}
+
+export function createKeyedCacheSlot<K extends string, T>(
+    registerReset = true,
+): KeyedCacheSlot<K, T> {
+    let entries: Partial<Record<K, TimedCacheEntry<T>>> = {};
+    const reset = (): void => {
+        entries = {};
+    };
+    if (registerReset) {
+        slotResetters.push(reset);
+    }
+
+    return {
+        get: (key) => readTimed(entries[key]),
+        isFresh: (key, maxAgeMs) => isFresh(entries[key], maxAgeMs),
+        set(key: K, value: T): TimedCacheEntry<T> | null {
+            if (!isBrowser()) {
+                return null;
+            }
+            const wrapped = wrapEntry(value);
+            entries[key] = wrapped;
+            return wrapped;
+        },
+        clear(key?: K): void {
+            if (!isBrowser()) {
+                return;
+            }
+            if (key !== undefined) {
+                delete entries[key];
+            } else {
+                entries = {};
+            }
+        },
+        clearExcept(keep?: K): void {
+            if (!isBrowser()) {
+                return;
+            }
+            for (const key of Object.keys(entries) as K[]) {
+                if (key !== keep) {
+                    delete entries[key];
+                }
+            }
+        },
+        values: () => Object.values(entries),
+    };
+}
+
+/**
+ * Browser-only SWR cache so revisited admin tabs render immediately while fresh
+ * snapshots stream in. Guarded against SSR isolate cross-request leakage.
+ */
+const overviewSlot = createCacheSlot<OverviewEnvelope>();
+const seriesSlot = createKeyedCacheSlot<TimeRange, AdminTimeSeriesResponse>();
+const guildsSlot = createKeyedCacheSlot<TimeRange, AdminGuildsResponse>();
+const uptimeSlot = createKeyedCacheSlot<UptimeWindow, AdminUptimeResponse>();
+const dailyActivitySlot = createCacheSlot<AdminDailyActivityResponse>();
+const railwaySummarySlot = createCacheSlot<RailwayCostSnapshot>();
+const railwaySlot = createKeyedCacheSlot<CostRange, RailwayCostSnapshot>();
+const cloudflareSlot = createKeyedCacheSlot<CostRange, CloudflareCostSnapshot>();
+const feedbackSlot = createKeyedCacheSlot<FeedbackFilter, AdminFeedbackListResponse>();
+const sourceControlSlot = createKeyedCacheSlot<SourceControlThreadState, SourceControlSnapshot>();
+const sourceControlPackagesSlot = createCacheSlot<SourceControlPackagesSnapshot>();
+const securitySummarySlot = createCacheSlot<AdminSecuritySnapshot>();
+const securitySlot = createKeyedCacheSlot<SecurityIncidentStatusFilter, AdminSecuritySnapshot>();
+
+let selectedUptimeWindow: UptimeWindow = "72h";
+slotResetters.push(() => {
+    selectedUptimeWindow = "72h";
+});
+
+const inFlightRequests = new Map<string, Promise<unknown>>();
+
 export const adminClientCache = {
-    getOverview: (): OverviewEnvelope | null => readTimed(store.overview),
-    isOverviewFresh: (maxAgeMs: number): boolean => isFresh(store.overview, maxAgeMs),
+    getOverview: overviewSlot.get,
+    isOverviewFresh: overviewSlot.isFresh,
     setOverview(value: OverviewEnvelope): void {
-        if (isBrowser()) {
-            store.overview = wrapEntry(value);
-        }
+        overviewSlot.set(value);
     },
 
-    getSeries: (range: TimeRange): AdminTimeSeriesResponse | null =>
-        readTimed(store.seriesByRange[range]),
-    isSeriesFresh: (range: TimeRange, maxAgeMs: number): boolean =>
-        isFresh(store.seriesByRange[range], maxAgeMs),
+    getSeries: seriesSlot.get,
+    isSeriesFresh: seriesSlot.isFresh,
     setSeries(range: TimeRange, value: AdminTimeSeriesResponse): void {
-        if (isBrowser()) {
-            store.seriesByRange[range] = wrapEntry(value);
-        }
+        seriesSlot.set(range, value);
     },
 
-    getGuilds: (range: TimeRange): AdminGuildsResponse | null =>
-        readTimed(store.guildsByRange[range]),
-    isGuildsFresh: (range: TimeRange, maxAgeMs: number): boolean =>
-        isFresh(store.guildsByRange[range], maxAgeMs),
+    getGuilds: guildsSlot.get,
+    isGuildsFresh: guildsSlot.isFresh,
     setGuilds(range: TimeRange, value: AdminGuildsResponse): void {
-        if (isBrowser()) {
-            store.guildsByRange[range] = wrapEntry(value);
-        }
+        guildsSlot.set(range, value);
     },
 
-    getUptime: (window: UptimeWindow): AdminUptimeResponse | null =>
-        readTimed(store.uptimeByWindow[window]),
-    isUptimeFresh: (window: UptimeWindow, maxAgeMs: number): boolean =>
-        isFresh(store.uptimeByWindow[window], maxAgeMs),
+    getUptime: uptimeSlot.get,
+    isUptimeFresh: uptimeSlot.isFresh,
     setUptime(window: UptimeWindow, value: AdminUptimeResponse): void {
-        if (isBrowser()) {
-            store.uptimeByWindow[window] = wrapEntry(value);
-        }
+        uptimeSlot.set(window, value);
     },
 
-    getDailyActivity: (): AdminDailyActivityResponse | null => readTimed(store.dailyActivity),
-    isDailyActivityFresh: (maxAgeMs: number): boolean => isFresh(store.dailyActivity, maxAgeMs),
+    getDailyActivity: dailyActivitySlot.get,
+    isDailyActivityFresh: dailyActivitySlot.isFresh,
     setDailyActivity(value: AdminDailyActivityResponse): void {
-        if (isBrowser()) {
-            store.dailyActivity = wrapEntry(value);
-        }
+        dailyActivitySlot.set(value);
     },
 
     /**
@@ -166,188 +228,100 @@ export const adminClientCache = {
     },
 
     getRailwaySummary: (): RailwayCostSnapshot | null =>
-        readTimed(store.railwaySummary) ??
-        readTimed(store.railwayByRange["24h"]) ??
-        readTimed(store.railwayByRange["7d"]) ??
-        readTimed(Object.values(store.railwayByRange)[0]),
+        railwaySummarySlot.get() ??
+        railwaySlot.get("24h") ??
+        railwaySlot.get("7d") ??
+        readTimed(railwaySlot.values()[0]),
     isRailwaySummaryFresh: (maxAgeMs: number): boolean =>
-        isFresh(store.railwaySummary, maxAgeMs) ||
-        Object.values(store.railwayByRange).some((entry) => isFresh(entry, maxAgeMs)),
+        railwaySummarySlot.isFresh(maxAgeMs) ||
+        railwaySlot.values().some((entry) => isFresh(entry, maxAgeMs)),
     setRailwaySummary(value: RailwayCostSnapshot): void {
-        if (isBrowser()) {
-            store.railwaySummary = wrapEntry(value);
-        }
+        railwaySummarySlot.set(value);
     },
 
-    getRailway: (range: CostRange): RailwayCostSnapshot | null =>
-        readTimed(store.railwayByRange[range]),
-    isRailwayFresh: (range: CostRange, maxAgeMs: number): boolean =>
-        isFresh(store.railwayByRange[range], maxAgeMs),
+    getRailway: railwaySlot.get,
+    isRailwayFresh: railwaySlot.isFresh,
     setRailway(range: CostRange, value: RailwayCostSnapshot): void {
-        if (isBrowser()) {
-            const wrapped = wrapEntry(value);
-            store.railwayByRange[range] = wrapped;
-            store.railwaySummary = wrapped;
+        const wrapped = railwaySlot.set(range, value);
+        if (wrapped) {
+            railwaySummarySlot.setEntry(wrapped);
         }
     },
     clearRailway(range?: CostRange): void {
-        if (!isBrowser()) {
-            return;
-        }
         if (range) {
-            delete store.railwayByRange[range];
+            railwaySlot.clear(range);
         } else {
-            store.railwayByRange = {};
-            store.railwaySummary = null;
+            railwaySlot.clear();
+            railwaySummarySlot.clear();
         }
     },
 
-    getCloudflare: (range: CostRange): CloudflareCostSnapshot | null =>
-        readTimed(store.cloudflareByRange[range]),
-    isCloudflareFresh: (range: CostRange, maxAgeMs: number): boolean =>
-        isFresh(store.cloudflareByRange[range], maxAgeMs),
+    getCloudflare: cloudflareSlot.get,
+    isCloudflareFresh: cloudflareSlot.isFresh,
     setCloudflare(range: CostRange, value: CloudflareCostSnapshot): void {
-        if (isBrowser()) {
-            store.cloudflareByRange[range] = wrapEntry(value);
-        }
+        cloudflareSlot.set(range, value);
     },
-    clearCloudflare(range?: CostRange): void {
-        if (!isBrowser()) {
-            return;
-        }
-        if (range) {
-            delete store.cloudflareByRange[range];
-        } else {
-            store.cloudflareByRange = {};
-        }
-    },
+    clearCloudflare: cloudflareSlot.clear,
 
-    getFeedback: (filter: FeedbackFilter): AdminFeedbackListResponse | null =>
-        readTimed(store.feedbackByFilter[filter]),
-    isFeedbackFresh: (filter: FeedbackFilter, maxAgeMs: number): boolean =>
-        isFresh(store.feedbackByFilter[filter], maxAgeMs),
+    getFeedback: feedbackSlot.get,
+    isFeedbackFresh: feedbackSlot.isFresh,
     setFeedback(filter: FeedbackFilter, value: AdminFeedbackListResponse): void {
-        if (isBrowser()) {
-            store.feedbackByFilter[filter] = wrapEntry(value);
-        }
+        feedbackSlot.set(filter, value);
     },
-    clearFeedbackExcept(keep?: FeedbackFilter): void {
-        if (!isBrowser()) {
-            return;
-        }
-        for (const f of ["open", "resolved", "all"] as FeedbackFilter[]) {
-            if (f !== keep) {
-                delete store.feedbackByFilter[f];
-            }
-        }
-    },
+    clearFeedbackExcept: feedbackSlot.clearExcept,
 
-    getSelectedUptimeWindow: (): UptimeWindow =>
-        isBrowser() ? store.selectedUptimeWindow : "72h",
+    getSelectedUptimeWindow: (): UptimeWindow => (isBrowser() ? selectedUptimeWindow : "72h"),
     setSelectedUptimeWindow(window: UptimeWindow): void {
         if (isBrowser()) {
-            store.selectedUptimeWindow = window;
+            selectedUptimeWindow = window;
         }
     },
 
-    getSourceControl: (state: SourceControlThreadState): SourceControlSnapshot | null =>
-        readTimed(store.sourceControlByState[state]),
-    isSourceControlFresh: (state: SourceControlThreadState, maxAgeMs: number): boolean =>
-        isFresh(store.sourceControlByState[state], maxAgeMs),
+    getSourceControl: sourceControlSlot.get,
+    isSourceControlFresh: sourceControlSlot.isFresh,
     setSourceControl(state: SourceControlThreadState, value: SourceControlSnapshot): void {
-        if (isBrowser()) {
-            store.sourceControlByState[state] = wrapEntry(value);
-        }
+        sourceControlSlot.set(state, value);
     },
-    clearSourceControl(state?: SourceControlThreadState): void {
-        if (!isBrowser()) {
-            return;
-        }
-        if (state) {
-            delete store.sourceControlByState[state];
-        } else {
-            store.sourceControlByState = {};
-        }
-    },
+    clearSourceControl: sourceControlSlot.clear,
 
-    getSourceControlPackages: (): SourceControlPackagesSnapshot | null =>
-        readTimed(store.sourceControlPackages),
-    isSourceControlPackagesFresh: (maxAgeMs: number): boolean =>
-        isFresh(store.sourceControlPackages, maxAgeMs),
+    getSourceControlPackages: sourceControlPackagesSlot.get,
+    isSourceControlPackagesFresh: sourceControlPackagesSlot.isFresh,
     setSourceControlPackages(value: SourceControlPackagesSnapshot): void {
-        if (isBrowser()) {
-            store.sourceControlPackages = wrapEntry(value);
-        }
+        sourceControlPackagesSlot.set(value);
     },
-    clearSourceControlPackages(): void {
-        if (isBrowser()) {
-            store.sourceControlPackages = null;
-        }
-    },
+    clearSourceControlPackages: sourceControlPackagesSlot.clear,
 
     getSecuritySummary: (): AdminSecuritySnapshot | null =>
-        readTimed(store.securitySummary) ?? readTimed(store.securityByFilter.active),
+        securitySummarySlot.get() ?? securitySlot.get("active"),
     isSecuritySummaryFresh: (maxAgeMs: number): boolean =>
-        isFresh(store.securitySummary, maxAgeMs) || isFresh(store.securityByFilter.active, maxAgeMs),
+        securitySummarySlot.isFresh(maxAgeMs) || securitySlot.isFresh("active", maxAgeMs),
     setSecuritySummary(value: AdminSecuritySnapshot): void {
-        if (isBrowser()) {
-            store.securitySummary = wrapEntry(value);
-        }
+        securitySummarySlot.set(value);
     },
 
-    getSecurity: (filter: SecurityIncidentStatusFilter): AdminSecuritySnapshot | null =>
-        readTimed(store.securityByFilter[filter]),
-    isSecurityFresh: (filter: SecurityIncidentStatusFilter, maxAgeMs: number): boolean =>
-        isFresh(store.securityByFilter[filter], maxAgeMs),
+    getSecurity: securitySlot.get,
+    isSecurityFresh: securitySlot.isFresh,
     setSecurity(filter: SecurityIncidentStatusFilter, value: AdminSecuritySnapshot): void {
-        if (isBrowser()) {
-            const wrapped = wrapEntry(value);
-            store.securityByFilter[filter] = wrapped;
-            if (filter === "active") {
-                store.securitySummary = wrapped;
-            }
+        const wrapped = securitySlot.set(filter, value);
+        if (wrapped && filter === "active") {
+            securitySummarySlot.setEntry(wrapped);
         }
     },
     clearSecurityExcept(keep?: SecurityIncidentStatusFilter): void {
-        if (!isBrowser()) {
-            return;
-        }
         if (keep !== "active") {
-            store.securitySummary = null;
+            securitySummarySlot.clear();
         }
-        for (const f of [
-            "active",
-            "open",
-            "acknowledged",
-            "resolved",
-            "false_positive",
-            "all",
-        ] as SecurityIncidentStatusFilter[]) {
-            if (f !== keep) {
-                delete store.securityByFilter[f];
-            }
-        }
+        securitySlot.clearExcept(keep);
     },
 
     /**
-     * Clears all cached admin snapshots and in-flight dedup entries (e.g. on sign-out)
+     * Clears all registered admin cache slots and in-flight dedup entries (e.g. on sign-out)
      * so no previous session telemetry lingers across SPA navigations.
      */
     clearAll(): void {
-        store.overview = null;
-        store.seriesByRange = {};
-        store.guildsByRange = {};
-        store.uptimeByWindow = {};
-        store.dailyActivity = null;
-        store.railwaySummary = null;
-        store.railwayByRange = {};
-        store.cloudflareByRange = {};
-        store.feedbackByFilter = {};
-        store.sourceControlByState = {};
-        store.sourceControlPackages = null;
-        store.securitySummary = null;
-        store.securityByFilter = {};
-        store.selectedUptimeWindow = "72h";
+        for (const resetSlot of slotResetters) {
+            resetSlot();
+        }
         inFlightRequests.clear();
     },
 };

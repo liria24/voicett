@@ -14,6 +14,14 @@ import { ruleX } from "@tanstack/charts/rule";
 import { scaleLinear } from "@tanstack/charts/scales/linear";
 import { scaleOrdinal } from "@tanstack/charts/scales/ordinal";
 import { computed, useId } from "vue";
+import {
+    areaTopOpacity,
+    computeNiceMax,
+    computeXTickValues,
+    computeYAxisTicks,
+    formatPointValue,
+    formatYAxisTick,
+} from "~~/shared/utils/chart-format";
 import { buildMonotonePath } from "~~/shared/utils/spline";
 import type { ChartSeries, ChartVerticalMarker } from "./LineChart.vue";
 
@@ -60,25 +68,6 @@ const monotoneCurve: ChartCurve = {
     },
 };
 
-function computeNiceMax(seriesList: readonly ChartSeries[]): number {
-    let max = 0;
-    for (const s of seriesList) {
-        for (const v of s.values) {
-            if (Number.isFinite(v) && v > max) {
-                max = v;
-            }
-        }
-    }
-    if (max <= 0) {
-        return 1;
-    }
-    const rawStep = (max * 1.1) / 4;
-    const mag = 10 ** Math.floor(Math.log10(rawStep));
-    const norm = rawStep / mag;
-    const niceNorm = norm <= 1 ? 1 : norm <= 2 ? 2 : norm <= 2.5 ? 2.5 : norm <= 5 ? 5 : 10;
-    return niceNorm * mag * 4;
-}
-
 const leftSeries = computed(() => props.series.filter((s) => s.yAxis !== "right"));
 const rightSeries = computed(() => props.series.filter((s) => s.yAxis === "right"));
 const hasRightAxis = computed(() => rightSeries.value.length > 0);
@@ -87,71 +76,7 @@ const leftMaxValue = computed(() =>
     computeNiceMax(leftSeries.value.length > 0 ? leftSeries.value : props.series),
 );
 const rightMaxValue = computed(() => computeNiceMax(rightSeries.value));
-
-const xTickValues = computed<number[]>(() => {
-    const count = props.labels.length;
-    if (count === 0) {
-        return [];
-    }
-    if (count <= 5) {
-        return Array.from({ length: count }, (_, i) => i);
-    }
-    const step = Math.ceil((count - 1) / 4);
-    const out: number[] = [];
-    for (let i = 0; i < count; i += step) {
-        out.push(i);
-    }
-    if (out[out.length - 1] !== count - 1) {
-        out.push(count - 1);
-    }
-    return out;
-});
-
-function formatYAxisTick(val: number, maxVal: number): string {
-    if (!Number.isFinite(val) || val === 0) {
-        return "0";
-    }
-    if (maxVal >= 10) {
-        return Math.round(val).toString();
-    }
-    if (maxVal >= 1) {
-        return val.toFixed(1);
-    }
-    if (maxVal >= 0.05) {
-        return val.toFixed(2);
-    }
-    if (maxVal >= 0.005) {
-        return val.toFixed(3);
-    }
-    return val.toFixed(4);
-}
-
-function formatPointValue(v: number, seriesUnit?: string): string {
-    if (!Number.isFinite(v)) {
-        return "0";
-    }
-    const formatted = Number.isInteger(v)
-        ? String(v)
-        : v >= 10
-          ? v.toFixed(1)
-          : v >= 0.05
-            ? v.toFixed(2)
-            : v >= 0.005
-              ? v.toFixed(3)
-              : v.toFixed(4);
-    const unit = seriesUnit ?? props.unit;
-    return unit ? `${formatted} ${unit}` : formatted;
-}
-
-function areaTopOpacity(series: ChartSeries, index: number): number {
-    if (props.series.length === 1) {
-        return 0.18;
-    }
-    if (series.dashed) {
-        return 0.06;
-    }
-    return index === 0 ? 0.14 : 0.08;
-}
+const xTickValues = computed<number[]>(() => computeXTickValues(props.labels.length));
 
 const seriesById = computed(() => {
     const map = new Map<string, { item: ChartSeries; order: number }>();
@@ -184,7 +109,7 @@ const chartDefinition = computed(() => {
         x2: 0,
         y2: 1,
         stops: [
-            { offset: 0, color: s.color, opacity: areaTopOpacity(s, idx) },
+            { offset: 0, color: s.color, opacity: areaTopOpacity(props.series.length, idx, s.dashed) },
             { offset: 1, color: s.color, opacity: 0.01 },
         ],
     }));
@@ -201,7 +126,10 @@ const chartDefinition = computed(() => {
         );
     }
 
-    const buildLeftMarks = (seriesList: readonly ChartSeries[]) => {
+    function buildAxisMarks<YScale extends "y2" | undefined = undefined>(
+        seriesList: readonly ChartSeries[],
+        yScale?: YScale,
+    ) {
         const areas = seriesList.map((s) => {
             const idx = seriesById.value.get(s.id)?.order ?? 0;
             const gradId = gradients[idx]?.id ?? `area-${chartUid}-${idx}`;
@@ -213,6 +141,7 @@ const chartDefinition = computed(() => {
                     y2: "value",
                     z: "seriesId",
                     color: "seriesId",
+                    yScale,
                     curve: monotoneCurve,
                     fill: `url(#${gradId})`,
                     fillOpacity: 1,
@@ -227,6 +156,7 @@ const chartDefinition = computed(() => {
                 y: "value",
                 z: "seriesId",
                 color: "seriesId",
+                yScale,
                 curve: monotoneCurve,
                 strokeWidth: 1.75,
                 strokeDasharray: s.dashed ? "4 3" : undefined,
@@ -244,6 +174,7 @@ const chartDefinition = computed(() => {
                           y: "value",
                           z: "seriesId",
                           color: "seriesId",
+                          yScale,
                           r: 4,
                           stroke: "var(--chart-ring)",
                           strokeWidth: 1.5,
@@ -252,63 +183,7 @@ const chartDefinition = computed(() => {
               })
             : [];
         return { areas, lines, dots };
-    };
-
-    const buildRightMarks = (seriesList: readonly ChartSeries[]) => {
-        const areas = seriesList.map((s) => {
-            const idx = seriesById.value.get(s.id)?.order ?? 0;
-            const gradId = gradients[idx]?.id ?? `area-${chartUid}-${idx}`;
-            const rows = rowsBySeriesId.get(s.id) ?? [];
-            return decorative(
-                areaY(rows, {
-                    x: "idx",
-                    y1: 0,
-                    y2: "value",
-                    z: "seriesId",
-                    color: "seriesId",
-                    yScale: "y2",
-                    curve: monotoneCurve,
-                    fill: `url(#${gradId})`,
-                    fillOpacity: 1,
-                }),
-            );
-        });
-        const lines = seriesList.map((s) => {
-            const rows = rowsBySeriesId.get(s.id) ?? [];
-            return lineY(rows, {
-                id: s.id,
-                x: "idx",
-                y: "value",
-                z: "seriesId",
-                color: "seriesId",
-                yScale: "y2",
-                curve: monotoneCurve,
-                strokeWidth: 1.75,
-                strokeDasharray: s.dashed ? "4 3" : undefined,
-                lineCap: "round",
-                lineJoin: "round",
-            });
-        });
-        const dots = isSinglePoint
-            ? seriesList.map((s) => {
-                  const rows = rowsBySeriesId.get(s.id) ?? [];
-                  return decorative(
-                      dot(rows, {
-                          id: `${s.id}-dot`,
-                          x: "idx",
-                          y: "value",
-                          z: "seriesId",
-                          color: "seriesId",
-                          yScale: "y2",
-                          r: 4,
-                          stroke: "var(--chart-ring)",
-                          strokeWidth: 1.5,
-                      }),
-                  );
-              })
-            : [];
-        return { areas, lines, dots };
-    };
+    }
 
     const deployRuleMarks =
         validMarkers.value.length > 0
@@ -366,7 +241,7 @@ const chartDefinition = computed(() => {
         axis: {
             line: false as const,
             ticks: {
-                values: [0, yMax * 0.25, yMax * 0.5, yMax * 0.75, yMax],
+                values: computeYAxisTicks(yMax),
                 line: false as const,
                 padding: 8,
                 format: (v: number) => formatYAxisTick(v, yMax),
@@ -396,8 +271,8 @@ const chartDefinition = computed(() => {
     };
 
     if (hasRightAxis.value) {
-        const left = buildLeftMarks(leftSeries.value);
-        const right = buildRightMarks(rightSeries.value);
+        const left = buildAxisMarks(leftSeries.value);
+        const right = buildAxisMarks(rightSeries.value, "y2");
         return defineChart({
             ...commonConfig,
             marks: [
@@ -421,7 +296,7 @@ const chartDefinition = computed(() => {
                     axis: {
                         line: false as const,
                         ticks: {
-                            values: [0, y2Max * 0.25, y2Max * 0.5, y2Max * 0.75, y2Max],
+                            values: computeYAxisTicks(y2Max),
                             line: false as const,
                             padding: 8,
                             format: (v: number) => formatYAxisTick(v, y2Max),
@@ -436,7 +311,7 @@ const chartDefinition = computed(() => {
         });
     }
 
-    const single = buildLeftMarks(props.series);
+    const single = buildAxisMarks(props.series);
     return defineChart({
         ...commonConfig,
         marks: [...single.areas, ...deployRuleMarks, ...single.lines, ...single.dots, crosshairMark],
@@ -533,7 +408,7 @@ function buildTooltipDisplay(points: readonly ChartPoint<unknown>[]): TooltipDis
                 id: meta.id,
                 label: meta.label,
                 color: meta.color,
-                value: formatPointValue(value, meta.unit),
+                value: formatPointValue(value, meta.unit ?? props.unit),
             });
         }
     }
@@ -541,7 +416,8 @@ function buildTooltipDisplay(points: readonly ChartPoint<unknown>[]): TooltipDis
     const display: TooltipDisplay = {
         title,
         rows,
-        nearbyMarkers: xIdx >= 0 ? (nearbyMarkersByIndex.value.get(xIdx) ?? EMPTY_MARKERS) : EMPTY_MARKERS,
+        nearbyMarkers:
+            xIdx >= 0 ? (nearbyMarkersByIndex.value.get(xIdx) ?? EMPTY_MARKERS) : EMPTY_MARKERS,
         pointCount: points.length,
     };
     if (xIdx >= 0) {
@@ -610,7 +486,10 @@ function buildTooltipDisplay(points: readonly ChartPoint<unknown>[]): TooltipDis
                             />
                             <span>{{ marker.label }}</span>
                         </span>
-                        <span v-if="marker.detail" class="tabular-nums text-neutral-500 dark:text-neutral-400">
+                        <span
+                            v-if="marker.detail"
+                            class="tabular-nums text-neutral-500 dark:text-neutral-400"
+                        >
                             {{ marker.detail }}
                         </span>
                     </div>

@@ -121,10 +121,3 @@ export function buildMonotonePaths(
         areaPath: `${linePath} L${last.x.toFixed(1)},${baselineY.toFixed(1)} L${first.x.toFixed(1)},${baselineY.toFixed(1)} Z`,
     };
 }
-
-/**
- * Closes a monotone spline path down to baselineY to form a smooth area fill.
- */
-export function buildMonotoneAreaPath(points: readonly Point2D[], baselineY: number): string {
-    return buildMonotonePaths(points, baselineY).areaPath;
-}

@@ -1,5 +1,6 @@
 import { definePlugin } from "nitro";
 import { deleteUnusedMcpClients } from "vite-hub/auth/mcp";
+import { readD1Database } from "../utils/d1";
 import { type EnvRecord, isRecord } from "../utils/env";
 import { fetchSourceControlPackagesSnapshot } from "../utils/package-audit";
 import { runSecurityCronChecks } from "../utils/security-cron";
@@ -11,7 +12,6 @@ import {
 import {
     planScheduledCronWarmups,
     pruneExpiredAuthRows,
-    readD1Database,
     runUptimeCronCheck,
 } from "../utils/uptime-monitor";
 

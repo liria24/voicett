@@ -2,9 +2,11 @@ import { Database } from "bun:sqlite";
 import { beforeEach, describe, expect, test } from "bun:test";
 import type { EnvRecord } from "../server/utils/env";
 import type { BootMode } from "../shared/types/voicett";
+import type {
+    D1DatabaseLike,
+    D1PreparedStatementLike,
+} from "../server/utils/d1";
 import {
-    type D1DatabaseLike,
-    type D1PreparedStatementLike,
     classifyD1Bucket,
     planScheduledCronWarmups,
     probeBotHealth,

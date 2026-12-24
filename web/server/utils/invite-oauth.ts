@@ -5,6 +5,7 @@ import {
     readDiscordClientSecret,
     readEnvString,
 } from "./env";
+import { fetchJsonWithTimeout } from "./http-client";
 import { resolvePublicOrigin } from "./origin";
 import type { FetchLike } from "./voicett-client";
 
@@ -242,31 +243,26 @@ export async function exchangeDiscordInviteCode(
         redirect_uri: redirectUri,
     });
 
-    const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), DISCORD_TOKEN_TIMEOUT_MS);
-    let res: Response;
-    try {
-        res = await fetchImpl("https://discord.com/api/v10/oauth2/token", {
-            method: "POST",
-            headers: {
-                "Content-Type": "application/x-www-form-urlencoded",
-                Accept: "application/json",
-            },
-            body: body.toString(),
-            signal: controller.signal,
-        });
-    } catch {
-        return null;
-    } finally {
-        clearTimeout(timer);
-    }
-    if (!res.ok) {
-        await res.body?.cancel().catch(() => undefined);
-        return null;
-    }
     let payload: unknown;
     try {
-        payload = await res.json();
+        const res = await fetchJsonWithTimeout(
+            fetchImpl,
+            "https://discord.com/api/v10/oauth2/token",
+            {
+                method: "POST",
+                headers: {
+                    "Content-Type": "application/x-www-form-urlencoded",
+                    Accept: "application/json",
+                },
+                body: body.toString(),
+            },
+            DISCORD_TOKEN_TIMEOUT_MS,
+            { swallowJsonError: true },
+        );
+        if (!res.ok) {
+            return null;
+        }
+        payload = res.data;
     } catch {
         return null;
     }

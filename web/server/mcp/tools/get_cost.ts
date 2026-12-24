@@ -2,7 +2,7 @@ import { defineMcpTool } from "vite-hub/mcp";
 import { z } from "zod";
 import { fetchCloudflareCostSnapshot } from "../../utils/cloudflare-client";
 import { fetchRailwayCostSnapshot } from "../../utils/railway-client";
-import { getRuntimeEnv, scheduleWaitUntil } from "../../utils/runtime-env";
+import { getRequestContext } from "../../utils/runtime-env";
 
 export default defineMcpTool({
     title: "Get Core and Web Cost & Resources",
@@ -28,8 +28,7 @@ export default defineMcpTool({
         openWorldHint: true,
     },
     async handler({ range, include_metrics, refresh }, { event }) {
-        const env = getRuntimeEnv(event);
-        const waitUntil = (promise: Promise<unknown>) => scheduleWaitUntil(event, promise);
+        const { env, waitUntil } = getRequestContext(event);
         const [core, web] = await Promise.all([
             fetchRailwayCostSnapshot(env, {
                 range,

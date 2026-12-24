@@ -100,3 +100,24 @@ export function scheduleWaitUntil(event: H3Event | undefined, promise: Promise<u
     }
     void safePromise;
 }
+
+/**
+ * Returns a reusable `waitUntil` callback bound to the given request event.
+ */
+export function createWaitUntil(event?: H3Event): (promise: Promise<unknown>) => void {
+    return (promise: Promise<unknown>) => scheduleWaitUntil(event, promise);
+}
+
+/**
+ * Resolves the memoized runtime environment alongside a request-bound `waitUntil` scheduler
+ * so API routes and MCP tools share one uniform request-context glue helper.
+ */
+export function getRequestContext(event?: H3Event): {
+    env: EnvRecord;
+    waitUntil: (promise: Promise<unknown>) => void;
+} {
+    return {
+        env: getRuntimeEnv(event),
+        waitUntil: createWaitUntil(event),
+    };
+}

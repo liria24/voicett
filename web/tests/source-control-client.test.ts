@@ -24,7 +24,7 @@ import {
     scheduleSwrRevalidation,
     writeSwrCache,
 } from "../server/utils/source-control-cache";
-import type { D1DatabaseLike, D1PreparedStatementLike } from "../server/utils/uptime-monitor";
+import type { D1DatabaseLike, D1PreparedStatementLike } from "../server/utils/d1";
 
 function createTestEnv(overrides?: EnvRecord): EnvRecord {
     return {

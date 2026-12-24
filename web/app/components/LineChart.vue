@@ -147,14 +147,7 @@ const AsyncChartCanvas = import.meta.client
             :style="{ aspectRatio: `${chartWidth} / ${chartHeight}` }"
             class="flex w-full items-center justify-center"
         >
-            <UEmpty
-                variant="naked"
-                description="No data for this range."
-                :ui="{
-                    root: 'p-0',
-                    description: 'text-[13px] text-neutral-500 dark:text-neutral-400',
-                }"
-            />
+            <AdminEmptyState description="No data for this range." padding-class="p-0" />
         </div>
 
         <div

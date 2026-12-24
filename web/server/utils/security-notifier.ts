@@ -2,13 +2,14 @@ import type {
     SecurityIncidentItem,
     SecurityIncidentSeverity,
 } from "../../shared/types/security";
+import { DEFAULT_EDGE_CACHE_ORIGIN } from "./edge-cache";
 import { type EnvRecord, readEnvString } from "./env";
+import { cancelResponseBody, fetchWithTimeout } from "./http-client";
 import { resolvePublicOrigin } from "./origin";
 import { sanitizeBoundedText } from "./security-request";
 import type { FetchLike } from "./voicett-client";
 
 const WEBHOOK_TIMEOUT_MS = 5_000;
-const DEFAULT_PUBLIC_URL = "https://voicett.liria.me";
 
 const SEVERITY_RANK: Record<SecurityIncidentSeverity, number> = {
     low: 1,
@@ -134,7 +135,7 @@ export async function sendDiscordSecurityAlert(
         return { sent: false, error: "webhook_unconfigured" };
     }
 
-    const baseUrl = resolvePublicOrigin(DEFAULT_PUBLIC_URL, env);
+    const baseUrl = resolvePublicOrigin(DEFAULT_EDGE_CACHE_ORIGIN, env);
     const dashboardUrl =
         incident.id > 0
             ? `${baseUrl}/admin/security?incident=${incident.id}`
@@ -173,23 +174,27 @@ export async function sendDiscordSecurityAlert(
     };
 
     const fetchImpl = options?.fetchImpl ?? fetch;
-    const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), WEBHOOK_TIMEOUT_MS);
     try {
-        const res = await fetchImpl(webhookUrl, {
-            method: "POST",
-            headers: {
-                "Content-Type": "application/json",
+        return await fetchWithTimeout(
+            fetchImpl,
+            webhookUrl,
+            {
+                method: "POST",
+                headers: {
+                    "Content-Type": "application/json",
+                },
+                body: JSON.stringify(payload),
+                redirect: "error",
             },
-            body: JSON.stringify(payload),
-            redirect: "error",
-            signal: controller.signal,
-        });
-        await res.body?.cancel().catch(() => undefined);
-        if (!res.ok) {
-            return { sent: false, status: res.status, error: `discord_http_${res.status}` };
-        }
-        return { sent: true, status: res.status };
+            WEBHOOK_TIMEOUT_MS,
+            async (res) => {
+                await cancelResponseBody(res);
+                if (!res.ok) {
+                    return { sent: false, status: res.status, error: `discord_http_${res.status}` };
+                }
+                return { sent: true, status: res.status };
+            },
+        );
     } catch (err) {
         console.warn("[security-notifier] webhook delivery error", err);
         const isTimeout = err instanceof Error && err.name === "AbortError";
@@ -197,7 +202,5 @@ export async function sendDiscordSecurityAlert(
             sent: false,
             error: isTimeout ? "webhook_timeout" : "webhook_network_error",
         };
-    } finally {
-        clearTimeout(timer);
     }
 }

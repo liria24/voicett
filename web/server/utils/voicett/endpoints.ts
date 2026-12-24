@@ -1,0 +1,320 @@
+import type { OverviewEnvelope } from "../../../shared/types/dashboard";
+import type { GoAdminSecurityResponse } from "../../../shared/types/security";
+import type {
+    AdminDailyActivityResponse,
+    AdminFeedbackListResponse,
+    AdminFeedbackUpdateResponse,
+    AdminGuildsResponse,
+    AdminOwnersResponse,
+    AdminOverviewResponse,
+    AdminTimeSeriesResponse,
+    FeedbackFilter,
+    FeedbackStatus,
+    HealthResponse,
+    TimeRange,
+    UptimeWindow,
+} from "../../../shared/types/voicett";
+import type { EnvRecord } from "../env";
+import { VoicettApiError } from "./auth";
+import {
+    cachedVoicettRead,
+    type FetchLike,
+    invalidateVoicettReadPrefix,
+    requestVoicettJson,
+    VOICETT_NEGATIVE_CACHE_TTL_MS,
+    VOICETT_READ_CACHE_TTL_MS,
+    type VoicettRequestOptions,
+} from "./transport";
+
+const FALLBACK_HEALTH_TIMEOUT_MS = 1500;
+
+export async function fetchVoicettHealth(
+    env: EnvRecord,
+    fetchImpl?: FetchLike,
+    timeoutMs = 4000,
+): Promise<{ health: HealthResponse; latencyMs: number }> {
+    const { data, latencyMs } = await requestVoicettJson<HealthResponse>(env, "/health", {
+        authenticated: false,
+        timeoutMs,
+        fetchImpl,
+    });
+    return { health: data, latencyMs };
+}
+
+export async function fetchVoicettOwners(
+    env: EnvRecord,
+    fetchImpl?: FetchLike,
+    token?: string,
+): Promise<AdminOwnersResponse> {
+    const { data } = await requestVoicettJson<AdminOwnersResponse>(env, "/v1/admin/owners", {
+        authenticated: true,
+        timeoutMs: 4000,
+        fetchImpl,
+        token,
+    });
+    return data;
+}
+
+export async function fetchVoicettOverviewEnvelope(
+    env: EnvRecord,
+    fetchImplOrOpts?: FetchLike | VoicettRequestOptions,
+): Promise<OverviewEnvelope> {
+    const opts: VoicettRequestOptions =
+        typeof fetchImplOrOpts === "function"
+            ? { fetchImpl: fetchImplOrOpts }
+            : (fetchImplOrOpts ?? {});
+
+    return cachedVoicettRead(
+        env,
+        "overview",
+        opts,
+        async (previous) => {
+            const checkedAt = new Date().toISOString();
+            const started = Date.now();
+            try {
+                const overviewRes = await requestVoicettJson<AdminOverviewResponse>(
+                    env,
+                    "/v1/admin/overview",
+                    {
+                        authenticated: true,
+                        fetchImpl: opts.fetchImpl,
+                        token: opts.token,
+                        ifNoneMatch: previous?.value.overview ? previous.etag : undefined,
+                        cachedValue: previous?.value.overview ?? undefined,
+                    },
+                );
+                return {
+                    value: {
+                        online: true,
+                        latency_ms: overviewRes.latencyMs,
+                        checked_at: checkedAt,
+                        health: {
+                            status: "ok",
+                            modules: {
+                                http: true,
+                                voicett: overviewRes.data.discord_connected,
+                            },
+                        },
+                        overview: overviewRes.data,
+                    },
+                    etag: overviewRes.etag,
+                };
+            } catch (err) {
+                console.warn("[voicett-client] overview request failed", err);
+                const isUnreachable =
+                    err instanceof VoicettApiError && err.code === "upstream_unreachable";
+                const healthProbe = isUnreachable
+                    ? null
+                    : await fetchVoicettHealth(
+                          env,
+                          opts.fetchImpl,
+                          FALLBACK_HEALTH_TIMEOUT_MS,
+                      ).catch(() => null);
+                let message = "Unable to fetch bot overview.";
+                if (err instanceof VoicettApiError) {
+                    if (err.code === "upstream_unreachable") {
+                        message = "Bot API is currently unreachable.";
+                    } else if (err.code === "upstream_http_error") {
+                        message = `Bot API returned HTTP ${err.status}.`;
+                    } else if (err.code === "upstream_invalid_response") {
+                        message = "Bot API returned an invalid response.";
+                    } else {
+                        message = `Bot API unavailable (HTTP ${err.status}).`;
+                    }
+                }
+                return {
+                    value: {
+                        online: healthProbe !== null,
+                        latency_ms: healthProbe?.latencyMs ?? Math.max(0, Date.now() - started),
+                        checked_at: checkedAt,
+                        error: message,
+                        health: healthProbe?.health ?? null,
+                        overview: null,
+                    },
+                };
+            }
+        },
+        (res) =>
+            res.online && res.overview !== null
+                ? VOICETT_READ_CACHE_TTL_MS
+                : VOICETT_NEGATIVE_CACHE_TTL_MS,
+    );
+}
+
+export async function fetchVoicettTimeSeries(
+    env: EnvRecord,
+    range: TimeRange,
+    fetchImplOrOpts?: FetchLike | VoicettRequestOptions,
+): Promise<AdminTimeSeriesResponse> {
+    const opts: VoicettRequestOptions =
+        typeof fetchImplOrOpts === "function"
+            ? { fetchImpl: fetchImplOrOpts }
+            : (fetchImplOrOpts ?? {});
+    return cachedVoicettRead(env, `timeseries:${range}`, opts, async (previous) => {
+        const { data, etag } = await requestVoicettJson<AdminTimeSeriesResponse>(
+            env,
+            `/v1/admin/timeseries?range=${encodeURIComponent(range)}`,
+            {
+                authenticated: true,
+                fetchImpl: opts.fetchImpl,
+                token: opts.token,
+                ifNoneMatch: previous?.etag,
+                cachedValue: previous?.value,
+            },
+        );
+        return { value: data, etag };
+    });
+}
+
+export async function fetchVoicettGuilds(
+    env: EnvRecord,
+    range: TimeRange,
+    limit = 50,
+    fetchImplOrOpts?: FetchLike | VoicettRequestOptions,
+): Promise<AdminGuildsResponse> {
+    const opts: VoicettRequestOptions =
+        typeof fetchImplOrOpts === "function"
+            ? { fetchImpl: fetchImplOrOpts }
+            : (fetchImplOrOpts ?? {});
+    const clamped = Math.max(1, Math.min(200, Math.trunc(limit)));
+    return cachedVoicettRead(env, `guilds:${range}:${clamped}`, opts, async (previous) => {
+        const { data, etag } = await requestVoicettJson<AdminGuildsResponse>(
+            env,
+            `/v1/admin/guilds?range=${encodeURIComponent(range)}&limit=${clamped}`,
+            {
+                authenticated: true,
+                fetchImpl: opts.fetchImpl,
+                token: opts.token,
+                ifNoneMatch: previous?.etag,
+                cachedValue: previous?.value,
+            },
+        );
+        return { value: data, etag };
+    });
+}
+
+export async function fetchVoicettDailyActivity(
+    env: EnvRecord,
+    days = 365,
+    opts?: VoicettRequestOptions,
+): Promise<AdminDailyActivityResponse> {
+    const resolved = opts ?? {};
+    const clamped = Math.max(30, Math.min(365, Math.trunc(days)));
+    return cachedVoicettRead(env, `activity:${clamped}`, resolved, async (previous) => {
+        const { data, etag } = await requestVoicettJson<AdminDailyActivityResponse>(
+            env,
+            `/v1/admin/activity?days=${clamped}`,
+            {
+                authenticated: true,
+                fetchImpl: resolved.fetchImpl,
+                token: resolved.token,
+                ifNoneMatch: previous?.etag,
+                cachedValue: previous?.value,
+            },
+        );
+        return { value: data, etag };
+    });
+}
+
+export async function fetchVoicettFeedback(
+    env: EnvRecord,
+    status: FeedbackFilter = "open",
+    limit = 100,
+    opts?: VoicettRequestOptions,
+): Promise<AdminFeedbackListResponse> {
+    const resolved = opts ?? {};
+    const clamped = Math.max(1, Math.min(200, Math.trunc(limit)));
+    return cachedVoicettRead(env, `feedback:${status}:${clamped}`, resolved, async (previous) => {
+        const { data, etag } = await requestVoicettJson<AdminFeedbackListResponse>(
+            env,
+            `/v1/admin/feedback?status=${encodeURIComponent(status)}&limit=${clamped}`,
+            {
+                authenticated: true,
+                fetchImpl: resolved.fetchImpl,
+                token: resolved.token,
+                ifNoneMatch: previous?.etag,
+                cachedValue: previous?.value,
+            },
+        );
+        return { value: data, etag };
+    });
+}
+
+export async function updateVoicettFeedbackStatus(
+    env: EnvRecord,
+    id: number,
+    status: FeedbackStatus,
+    opts?: VoicettRequestOptions,
+): Promise<AdminFeedbackUpdateResponse> {
+    const safeId = Math.trunc(id);
+    if (!Number.isSafeInteger(safeId) || safeId <= 0) {
+        throw new VoicettApiError(400, "invalid_id", "Feedback id must be a positive integer");
+    }
+    const { data } = await requestVoicettJson<AdminFeedbackUpdateResponse>(
+        env,
+        `/v1/admin/feedback/${safeId}`,
+        {
+            method: "PATCH",
+            body: { status },
+            authenticated: true,
+            fetchImpl: opts?.fetchImpl,
+            token: opts?.token,
+        },
+    );
+    invalidateVoicettReadPrefix(env, "feedback:");
+    return data;
+}
+
+export async function fetchVoicettSecurity(
+    env: EnvRecord,
+    opts?: VoicettRequestOptions,
+): Promise<GoAdminSecurityResponse> {
+    const resolved = opts ?? {};
+    return cachedVoicettRead(env, "security", resolved, async (previous) => {
+        const { data, etag } = await requestVoicettJson<GoAdminSecurityResponse>(
+            env,
+            "/v1/admin/security",
+            {
+                authenticated: true,
+                fetchImpl: resolved.fetchImpl,
+                token: resolved.token,
+                ifNoneMatch: previous?.etag,
+                cachedValue: previous?.value,
+            },
+        );
+        return { value: data, etag };
+    });
+}
+
+export function normalizeTimeRange(raw: string | undefined): TimeRange {
+    switch ((raw ?? "").trim().toLowerCase()) {
+        case "7d":
+            return "7d";
+        case "30d":
+            return "30d";
+        default:
+            return "24h";
+    }
+}
+
+export function normalizeUptimeWindow(raw: string | undefined): UptimeWindow {
+    switch ((raw ?? "").trim().toLowerCase()) {
+        case "30d":
+            return "30d";
+        case "90d":
+            return "90d";
+        default:
+            return "72h";
+    }
+}
+
+export function normalizeFeedbackFilter(raw: string | undefined): FeedbackFilter {
+    switch ((raw ?? "").trim().toLowerCase()) {
+        case "open":
+            return "open";
+        case "resolved":
+            return "resolved";
+        default:
+            return "all";
+    }
+}

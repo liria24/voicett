@@ -18,8 +18,8 @@
     --ui-text: #0a0a0a;
     --ui-text-highlighted: #0a0a0a;
     --ui-text-toned: #525252;
-    --ui-text-muted: #737373;
-    --ui-text-dimmed: #737373;
+    --ui-text-muted: #5c5c66;
+    --ui-text-dimmed: #5c5c66;
     --ui-text-inverted: #ffffff;
     --chart-1: #0a0a0a;
     --chart-2: #737373;
@@ -59,7 +59,7 @@
         --ui-text-highlighted: #ffffff;
         --ui-text-toned: #d4d4d4;
         --ui-text-muted: #a3a3a3;
-        --ui-text-dimmed: #737373;
+        --ui-text-dimmed: #8e8e93;
         --ui-text-inverted: #0a0a0a;
         --chart-1: #fafafa;
         --chart-2: #a3a3a3;

@@ -3,7 +3,7 @@ import { defineHandler, HTTPError, type H3Event } from "vite-hub/server";
 import type { OwnerProfile } from "../../shared/types/dashboard";
 import { type EnvRecord, isRecord } from "./env";
 import { extractUserDiscordId, isBotOwner } from "./owner";
-import { getRuntimeEnv, scheduleWaitUntil } from "./runtime-env";
+import { createWaitUntil, getRuntimeEnv, scheduleWaitUntil } from "./runtime-env";
 import {
     extractPathnameFast,
     extractRequestNetworkInfo,
@@ -36,12 +36,35 @@ export function parsePositiveSafeInt(raw: unknown): number | null {
     return null;
 }
 
+/**
+ * Parses a positive safe integer or throws a standardized HTTP 400 `HTTPError`.
+ */
+export function requirePositiveSafeInt(
+    raw: unknown,
+    errorCode: string,
+    message: string,
+): number {
+    const id = parsePositiveSafeInt(raw);
+    if (id === null) {
+        throw new HTTPError({
+            status: 400,
+            message,
+            data: {
+                error: errorCode,
+                message,
+            },
+        });
+    }
+    return id;
+}
+
 export interface AdminApiContext {
     event: H3Event;
     env: EnvRecord;
     owner: OwnerProfile;
     refresh: boolean;
     query: URLSearchParams;
+    waitUntil: (promise: Promise<unknown>) => void;
 }
 
 export interface AdminApiErrorFallback {
@@ -158,11 +181,12 @@ export function defineAdminApiHandler<T>(
             throw authErr;
         }
 
+        const waitUntil = createWaitUntil(event);
         const discordId = extractUserDiscordId(user as Record<string, unknown>);
         if (
             !discordId ||
             !(await isBotOwner(env, discordId, {
-                waitUntil: (promise) => scheduleWaitUntil(event, promise),
+                waitUntil,
             }))
         ) {
             const net = extractRequestNetworkInfo(event);
@@ -216,7 +240,7 @@ export function defineAdminApiHandler<T>(
         event.res.headers.set("Cache-Control", isGet ? "private, no-cache" : "private, no-store");
 
         try {
-            const payload = await fn({ event, env, owner, refresh, query });
+            const payload = await fn({ event, env, owner, refresh, query, waitUntil });
             if (!isGet) {
                 const pathname = extractPathnameFast(event.req.url);
                 if (pathname && !pathname.startsWith("/api/admin/security/")) {

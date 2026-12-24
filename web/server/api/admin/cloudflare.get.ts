@@ -3,13 +3,12 @@ import {
     fetchCloudflareCostSnapshot,
     normalizeCloudflareRange,
 } from "../../utils/cloudflare-client";
-import { scheduleWaitUntil } from "../../utils/runtime-env";
 
-export default defineAdminApiHandler(async ({ event, env, refresh, query }) => {
+export default defineAdminApiHandler(async ({ env, refresh, query, waitUntil }) => {
     const range = normalizeCloudflareRange(query.get("range") ?? undefined);
     return fetchCloudflareCostSnapshot(env, {
         range,
         refresh,
-        waitUntil: (promise) => scheduleWaitUntil(event, promise),
+        waitUntil,
     });
 });

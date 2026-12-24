@@ -10,11 +10,11 @@ import {
     isCacheableUptimeHtmlUrl,
     resetPublicUptimeCacheForTest,
 } from "../server/utils/public-uptime";
-import {
-    type D1DatabaseLike,
-    type D1PreparedStatementLike,
-    runUptimeCronCheck,
-} from "../server/utils/uptime-monitor";
+import type {
+    D1DatabaseLike,
+    D1PreparedStatementLike,
+} from "../server/utils/d1";
+import { runUptimeCronCheck } from "../server/utils/uptime-monitor";
 import { type FetchLike, resetVoicettCacheForTest } from "../server/utils/voicett-client";
 
 const SCHEMA_SQL = `
