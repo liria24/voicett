@@ -1,5 +1,4 @@
-import { Database } from "bun:sqlite";
-import { beforeEach, describe, expect, test } from "bun:test";
+import { beforeEach, describe, expect, test } from "vitest";
 
 import type { EnvRecord } from "../server/utils/env";
 import {
@@ -14,40 +13,10 @@ import {
 import { runUptimeCronCheck } from "../server/utils/uptime-monitor";
 import { resetVoicettCacheForTest } from "../server/utils/voicett-client";
 import type { FetchLike } from "../server/utils/voicett-client";
-import { createSqliteD1 } from "./helpers/sqlite-d1";
+import { openMigratedTestD1 } from "./helpers/sqlite-d1";
 import type { SqliteTestD1 } from "./helpers/sqlite-d1";
 
-const SCHEMA_SQL = `
-CREATE TABLE uptime_minutes (
-    minute_unix INTEGER PRIMARY KEY,
-    status TEXT NOT NULL,
-    reason TEXT,
-    boot_id TEXT,
-    latency_ms INTEGER,
-    checked_at INTEGER NOT NULL
-);
-CREATE TABLE uptime_hourly (
-    hour_unix INTEGER PRIMARY KEY,
-    total_minutes INTEGER NOT NULL,
-    operational_minutes INTEGER NOT NULL,
-    degraded_minutes INTEGER NOT NULL,
-    down_minutes INTEGER NOT NULL,
-    restart_count INTEGER DEFAULT 0 NOT NULL,
-    first_minute_unix INTEGER NOT NULL
-);
-CREATE TABLE uptime_monitor_state (
-    id INTEGER PRIMARY KEY,
-    last_minute_unix INTEGER NOT NULL,
-    last_status TEXT NOT NULL,
-    last_reason TEXT,
-    last_boot_id TEXT,
-    last_checked_at INTEGER NOT NULL,
-    last_latency_ms INTEGER
-);
-`;
-
 describe("Public uptime backed by D1 monitor", () => {
-    let sqlite: Database;
     let db: SqliteTestD1;
     let env: EnvRecord;
     const noSleep = async () => {};
@@ -55,9 +24,8 @@ describe("Public uptime backed by D1 monitor", () => {
     beforeEach(() => {
         resetPublicUptimeCacheForTest();
         resetVoicettCacheForTest();
-        sqlite = new Database(":memory:");
-        sqlite.exec(SCHEMA_SQL);
-        db = createSqliteD1(sqlite);
+        const opened = openMigratedTestD1();
+        db = opened.db;
         env = {
             DB: db,
             VOICETT_API_BASE_URL: "https://api.voicett.liria.me",

@@ -1,4 +1,4 @@
-import { beforeEach, describe, expect, test } from "bun:test";
+import { beforeEach, describe, expect, test } from "vitest";
 
 import type { EnvRecord } from "../server/utils/env";
 import {
@@ -350,7 +350,12 @@ describe("voicett OIDC client", () => {
                         canceled304++;
                     },
                 });
-                return new Response(body304, { status: 304, headers: { ETag: 'W/"v1"' } });
+                return {
+                    status: 304,
+                    ok: false,
+                    headers: new Headers({ ETag: 'W/"v1"' }),
+                    body: body304,
+                } as unknown as Response;
             }
             const errBody = new ReadableStream<Uint8Array>({
                 start(controller) {

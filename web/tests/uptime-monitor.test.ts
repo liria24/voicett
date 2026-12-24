@@ -1,5 +1,6 @@
-import { Database } from "bun:sqlite";
-import { beforeEach, describe, expect, test } from "bun:test";
+import type { DatabaseSync } from "node:sqlite";
+
+import { beforeEach, describe, expect, test } from "vitest";
 
 import type { EnvRecord } from "../server/utils/env";
 import {
@@ -13,37 +14,8 @@ import {
 } from "../server/utils/uptime-monitor";
 import type { FetchLike } from "../server/utils/voicett-client";
 import type { BootMode } from "../shared/types/voicett";
-import { createSqliteD1 } from "./helpers/sqlite-d1";
+import { openMigratedTestD1 } from "./helpers/sqlite-d1";
 import type { SqliteTestD1 } from "./helpers/sqlite-d1";
-
-const SCHEMA_SQL = `
-CREATE TABLE uptime_minutes (
-    minute_unix INTEGER PRIMARY KEY,
-    status TEXT NOT NULL,
-    reason TEXT,
-    boot_id TEXT,
-    latency_ms INTEGER,
-    checked_at INTEGER NOT NULL
-);
-CREATE TABLE uptime_hourly (
-    hour_unix INTEGER PRIMARY KEY,
-    total_minutes INTEGER NOT NULL,
-    operational_minutes INTEGER NOT NULL,
-    degraded_minutes INTEGER NOT NULL,
-    down_minutes INTEGER NOT NULL,
-    restart_count INTEGER DEFAULT 0 NOT NULL,
-    first_minute_unix INTEGER NOT NULL
-);
-CREATE TABLE uptime_monitor_state (
-    id INTEGER PRIMARY KEY,
-    last_minute_unix INTEGER NOT NULL,
-    last_status TEXT NOT NULL,
-    last_reason TEXT,
-    last_boot_id TEXT,
-    last_checked_at INTEGER NOT NULL,
-    last_latency_ms INTEGER
-);
-`;
 
 function healthResponse(
     bootId: string,
@@ -68,15 +40,15 @@ function healthResponse(
 }
 
 describe("Hybrid D1 uptime monitor (Cron + boot_id)", () => {
-    let sqlite: Database;
+    let sqlite: DatabaseSync;
     let db: SqliteTestD1;
     let env: EnvRecord;
     const noSleep = async () => {};
 
     beforeEach(() => {
-        sqlite = new Database(":memory:");
-        sqlite.exec(SCHEMA_SQL);
-        db = createSqliteD1(sqlite);
+        const opened = openMigratedTestD1();
+        sqlite = opened.sqlite;
+        db = opened.db;
         env = {
             DB: db,
             VOICETT_API_BASE_URL: "https://api.voicett.liria.me",
@@ -644,59 +616,76 @@ describe("Hybrid D1 uptime monitor (Cron + boot_id)", () => {
     });
 
     test("prunes expired millisecond-epoch Better Auth rows while keeping active rows", async () => {
-        sqlite.exec(`
-            CREATE TABLE session (id TEXT PRIMARY KEY, expires_at INTEGER NOT NULL);
-            CREATE TABLE verification (id TEXT PRIMARY KEY, expires_at INTEGER NOT NULL);
-            CREATE TABLE oauth_access_token (id TEXT PRIMARY KEY, expires_at INTEGER);
-            CREATE TABLE oauth_refresh_token (id TEXT PRIMARY KEY, expires_at INTEGER);
-            CREATE TABLE oauth_client_assertion (id TEXT PRIMARY KEY, expires_at INTEGER NOT NULL);
-            CREATE TABLE rate_limit (id TEXT PRIMARY KEY, last_request INTEGER NOT NULL);
-        `);
-
         const nowMs = Date.UTC(2026, 11, 23, 0, 0, 0);
         sqlite
-            .query(`INSERT INTO session VALUES ('old', ?), ('fresh', ?)`)
-            .run(nowMs - 1_000, nowMs + 60_000);
+            .prepare(
+                `INSERT INTO user (id, name, email, email_verified, created_at, updated_at) VALUES ('u1', 'Owner', 'u1@users.discord.invalid', 1, ?, ?)`,
+            )
+            .run(nowMs, nowMs);
         sqlite
-            .query(`INSERT INTO verification VALUES ('old', ?), ('fresh', ?)`)
-            .run(nowMs - 5_000, nowMs + 60_000);
+            .prepare(
+                `INSERT INTO oauth_client (id, client_id, redirect_uris) VALUES ('oc1', 'c1', '["https://example.invalid/cb"]')`,
+            )
+            .run();
         sqlite
-            .query(`INSERT INTO oauth_access_token VALUES ('old', ?), ('fresh', ?), ('null', NULL)`)
+            .prepare(
+                `INSERT INTO session (id, expires_at, token, created_at, updated_at, user_id) VALUES ('old', ?, 'tok-old', ?, ?, 'u1'), ('fresh', ?, 'tok-fresh', ?, ?, 'u1')`,
+            )
+            .run(nowMs - 1_000, nowMs, nowMs, nowMs + 60_000, nowMs, nowMs);
+        sqlite
+            .prepare(
+                `INSERT INTO verification (id, identifier, value, expires_at, created_at, updated_at) VALUES ('old', 'id1', 'v1', ?, ?, ?), ('fresh', 'id2', 'v2', ?, ?, ?)`,
+            )
+            .run(nowMs - 5_000, nowMs, nowMs, nowMs + 60_000, nowMs, nowMs);
+        sqlite
+            .prepare(
+                `INSERT INTO oauth_access_token (id, client_id, expires_at, scopes) VALUES ('old', 'c1', ?, '["read"]'), ('fresh', 'c1', ?, '["read"]'), ('null', 'c1', NULL, '["read"]')`,
+            )
             .run(nowMs - 1, nowMs + 60_000);
         sqlite
-            .query(`INSERT INTO oauth_refresh_token VALUES ('old', ?), ('fresh', ?)`)
+            .prepare(
+                `INSERT INTO oauth_refresh_token (id, token, client_id, user_id, expires_at, scopes) VALUES ('old', 'rt-old', 'c1', 'u1', ?, '["read"]'), ('fresh', 'rt-fresh', 'c1', 'u1', ?, '["read"]')`,
+            )
             .run(nowMs - 1, nowMs + 60_000);
         sqlite
-            .query(`INSERT INTO oauth_client_assertion VALUES ('old', ?), ('fresh', ?)`)
+            .prepare(
+                `INSERT INTO oauth_client_assertion (id, expires_at) VALUES ('old', ?), ('fresh', ?)`,
+            )
             .run(nowMs - 1, nowMs + 60_000);
         sqlite
-            .query(`INSERT INTO rate_limit VALUES ('old', ?), ('fresh', ?)`)
+            .prepare(
+                `INSERT INTO rate_limit (id, key, count, last_request) VALUES ('old', 'k-old', 1, ?), ('fresh', 'k-fresh', 1, ?)`,
+            )
             .run(nowMs - 8 * 86_400_000, nowMs - 60_000);
 
         await pruneExpiredAuthRows(db, nowMs);
 
-        expect((sqlite.query(`SELECT COUNT(*) AS c FROM session`).get() as { c: number }).c).toBe(
+        expect((sqlite.prepare(`SELECT COUNT(*) AS c FROM session`).get() as { c: number }).c).toBe(
             1,
         );
         expect(
-            (sqlite.query(`SELECT COUNT(*) AS c FROM verification`).get() as { c: number }).c,
+            (sqlite.prepare(`SELECT COUNT(*) AS c FROM verification`).get() as { c: number }).c,
         ).toBe(1);
         expect(
-            (sqlite.query(`SELECT COUNT(*) AS c FROM oauth_access_token`).get() as { c: number }).c,
+            (sqlite.prepare(`SELECT COUNT(*) AS c FROM oauth_access_token`).get() as { c: number })
+                .c,
         ).toBe(2);
         expect(
-            (sqlite.query(`SELECT COUNT(*) AS c FROM oauth_refresh_token`).get() as { c: number })
-                .c,
-        ).toBe(1);
-        expect(
             (
-                sqlite.query(`SELECT COUNT(*) AS c FROM oauth_client_assertion`).get() as {
+                sqlite.prepare(`SELECT COUNT(*) AS c FROM oauth_refresh_token`).get() as {
                     c: number;
                 }
             ).c,
         ).toBe(1);
         expect(
-            (sqlite.query(`SELECT COUNT(*) AS c FROM rate_limit`).get() as { c: number }).c,
+            (
+                sqlite.prepare(`SELECT COUNT(*) AS c FROM oauth_client_assertion`).get() as {
+                    c: number;
+                }
+            ).c,
+        ).toBe(1);
+        expect(
+            (sqlite.prepare(`SELECT COUNT(*) AS c FROM rate_limit`).get() as { c: number }).c,
         ).toBe(1);
     });
 
