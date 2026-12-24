@@ -1,0 +1,202 @@
+import type {
+    SecurityIncidentItem,
+    SecurityIncidentSeverity,
+} from "../../shared/types/security";
+import { type EnvRecord, readEnvString } from "./env";
+import { sanitizeBoundedText } from "./security-request";
+import type { FetchLike } from "./voicett-client";
+
+const WEBHOOK_TIMEOUT_MS = 5_000;
+const DEFAULT_PUBLIC_URL = "https://voicett.liria.me";
+
+const SEVERITY_RANK: Record<SecurityIncidentSeverity, number> = {
+    low: 1,
+    medium: 2,
+    high: 3,
+    critical: 4,
+};
+
+const SEVERITY_COLOR: Record<SecurityIncidentSeverity, number> = {
+    critical: 0xdc2626,
+    high: 0xea580c,
+    medium: 0xd97706,
+    low: 0x2563eb,
+};
+
+const COOLDOWN_SECONDS_BY_SEVERITY: Record<SecurityIncidentSeverity, number> = {
+    critical: 15 * 60,
+    high: 60 * 60,
+    medium: 6 * 60 * 60,
+    low: 24 * 60 * 60,
+};
+
+const DISCORD_WEBHOOK_RE =
+    /^https:\/\/(?:(?:canary|ptb)\.)?discord(?:app)?\.com\/api\/webhooks\/\d{17,22}\/[A-Za-z0-9_-]{20,128}(?:\?thread_id=\d{17,22})?$/;
+
+export function isValidDiscordWebhookUrl(raw: string | undefined): raw is string {
+    if (!raw) {
+        return false;
+    }
+    return DISCORD_WEBHOOK_RE.test(raw.trim());
+}
+
+export function readSecurityWebhookUrl(env: EnvRecord): string | null {
+    const raw = readEnvString(env, "SECURITY_WEBHOOK_URL");
+    return isValidDiscordWebhookUrl(raw) ? raw.trim() : null;
+}
+
+export function readAlertMinSeverity(env: EnvRecord): SecurityIncidentSeverity {
+    const raw = (readEnvString(env, "SECURITY_ALERT_MIN_SEVERITY") ?? "").toLowerCase();
+    if (raw === "low" || raw === "medium" || raw === "high" || raw === "critical") {
+        return raw;
+    }
+    return "medium";
+}
+
+export function compareSeverity(a: SecurityIncidentSeverity, b: SecurityIncidentSeverity): number {
+    return SEVERITY_RANK[a] - SEVERITY_RANK[b];
+}
+
+export function shouldNotifyIncident(params: {
+    severity: SecurityIncidentSeverity;
+    minSeverity: SecurityIncidentSeverity;
+    lastNotifiedAtSec: number | null;
+    nowSec: number;
+    escalated?: boolean;
+}): boolean {
+    if (SEVERITY_RANK[params.severity] < SEVERITY_RANK[params.minSeverity]) {
+        return false;
+    }
+    if (params.escalated) {
+        return true;
+    }
+    if (params.lastNotifiedAtSec === null || params.lastNotifiedAtSec <= 0) {
+        return true;
+    }
+    const cooldown = COOLDOWN_SECONDS_BY_SEVERITY[params.severity];
+    return params.nowSec - params.lastNotifiedAtSec >= cooldown;
+}
+
+function clampText(raw: string, maxLen: number): string {
+    const cleaned = sanitizeBoundedText(raw, maxLen + 4, true) ?? "";
+    if (cleaned.length <= maxLen) {
+        return cleaned;
+    }
+    return `${cleaned.slice(0, Math.max(0, maxLen - 3))}...`;
+}
+
+function formatEvidenceFields(
+    evidence: Record<string, unknown> | undefined,
+): Array<{ name: string; value: string; inline: boolean }> {
+    if (!evidence) {
+        return [];
+    }
+    const fields: Array<{ name: string; value: string; inline: boolean }> = [];
+    for (const [key, val] of Object.entries(evidence)) {
+        if (val === undefined || val === null || val === "") {
+            continue;
+        }
+        const rendered =
+            typeof val === "string"
+                ? val
+                : typeof val === "number" || typeof val === "boolean"
+                  ? String(val)
+                  : JSON.stringify(val);
+        if (!rendered) {
+            continue;
+        }
+        fields.push({
+            name: clampText(key, 64),
+            value: clampText(`\`${rendered.replace(/`/g, "'")}\``, 256),
+            inline: rendered.length <= 36,
+        });
+        if (fields.length >= 6) {
+            break;
+        }
+    }
+    return fields;
+}
+
+export interface SendAlertOptions {
+    fetchImpl?: FetchLike;
+    resolved?: boolean;
+    test?: boolean;
+}
+
+export async function sendDiscordSecurityAlert(
+    env: EnvRecord,
+    incident: SecurityIncidentItem,
+    options?: SendAlertOptions,
+): Promise<{ sent: boolean; status?: number; error?: string }> {
+    const webhookUrl = readSecurityWebhookUrl(env);
+    if (!webhookUrl) {
+        return { sent: false, error: "webhook_unconfigured" };
+    }
+
+    const baseUrl = (readEnvString(env, "PUBLIC_BASE_URL") ?? DEFAULT_PUBLIC_URL).replace(
+        /\/+$/,
+        "",
+    );
+    const dashboardUrl =
+        incident.id > 0
+            ? `${baseUrl}/admin/security?incident=${incident.id}`
+            : `${baseUrl}/admin/security`;
+
+    const prefix = options?.test
+        ? "[TEST]"
+        : options?.resolved
+          ? "[RESOLVED]"
+          : `[${incident.severity.toUpperCase()}]`;
+
+    const color = options?.resolved ? 0x16a34a : SEVERITY_COLOR[incident.severity];
+    const fields: Array<{ name: string; value: string; inline: boolean }> = [
+        { name: "Category", value: `\`${incident.category}\``, inline: true },
+        { name: "Severity", value: `\`${incident.severity}\``, inline: true },
+        { name: "Occurrences", value: String(incident.occurrence_count), inline: true },
+        ...formatEvidenceFields(incident.evidence),
+    ];
+
+    const payload = {
+        username: "voicett Security",
+        allowed_mentions: { parse: [] as string[] },
+        embeds: [
+            {
+                title: clampText(`${prefix} ${incident.title}`, 240),
+                description: clampText(incident.description, 1500),
+                url: dashboardUrl,
+                color,
+                fields,
+                footer: {
+                    text: clampText(`fingerprint: ${incident.fingerprint}`, 180),
+                },
+                timestamp: incident.last_seen_at,
+            },
+        ],
+    };
+
+    const fetchImpl = options?.fetchImpl ?? fetch;
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), WEBHOOK_TIMEOUT_MS);
+    try {
+        const res = await fetchImpl(webhookUrl, {
+            method: "POST",
+            headers: {
+                "Content-Type": "application/json",
+            },
+            body: JSON.stringify(payload),
+            signal: controller.signal,
+        });
+        await res.body?.cancel().catch(() => undefined);
+        if (!res.ok) {
+            return { sent: false, status: res.status, error: `discord_http_${res.status}` };
+        }
+        return { sent: true, status: res.status };
+    } catch (err) {
+        return {
+            sent: false,
+            error: err instanceof Error ? err.message : "webhook_network_error",
+        };
+    } finally {
+        clearTimeout(timer);
+    }
+}

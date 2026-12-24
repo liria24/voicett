@@ -1,9 +1,12 @@
 import { HTTPError } from "vite-hub/server";
 import type { FeedbackLinkedIssue } from "../../../../shared/types/source-control";
 import type { AdminFeedbackIssueCreateResponse } from "../../../../shared/types/voicett";
-import { defineAdminApiHandler } from "../../../utils/admin-api";
-import { isRecord } from "../../../utils/env";
-import { getFeedbackIssueLink, saveFeedbackIssueLink } from "../../../utils/feedback-issues";
+import { defineAdminApiHandler, readJsonObjectBody } from "../../../utils/admin-api";
+import {
+    checkFeedbackIssueDlp,
+    getFeedbackIssueLink,
+    saveFeedbackIssueLink,
+} from "../../../utils/feedback-issues";
 import { createRepositoryIssue, SourceControlError } from "../../../utils/source-control-client";
 import { updateVoicettFeedbackStatus } from "../../../utils/voicett-client";
 
@@ -12,30 +15,8 @@ const MAX_BODY_LENGTH = 16_000;
 const MAX_LABELS = 10;
 
 export default defineAdminApiHandler(
-    async ({ event, env }): Promise<AdminFeedbackIssueCreateResponse> => {
-        let body: unknown;
-        try {
-            body = await event.req.json();
-        } catch {
-            throw new HTTPError({
-                status: 400,
-                message: "Request body must be valid JSON.",
-                data: {
-                    error: "invalid_json",
-                    message: "Request body must be valid JSON.",
-                },
-            });
-        }
-        if (!isRecord(body)) {
-            throw new HTTPError({
-                status: 400,
-                message: "Expected JSON object.",
-                data: {
-                    error: "invalid_body",
-                    message: "Expected JSON object.",
-                },
-            });
-        }
+    async ({ event, env, owner }): Promise<AdminFeedbackIssueCreateResponse> => {
+        const body = await readJsonObjectBody(event);
 
         const feedbackId =
             typeof body.feedback_id === "number"
@@ -92,6 +73,26 @@ export default defineAdminApiHandler(
         }
 
         const resolveFeedback = body.resolve_feedback === true;
+
+        const dlpHits = checkFeedbackIssueDlp({
+            event,
+            env,
+            feedbackId,
+            title,
+            body: issueBody,
+            source: "admin_api",
+            actorId: owner.discordId,
+        });
+        if (dlpHits.length > 0) {
+            throw new HTTPError({
+                status: 422,
+                message: `Issue content matched sensitive DLP rules (${dlpHits.join(", ")}). Remove secrets or external tracking images before creating an issue.`,
+                data: {
+                    error: "dlp_blocked",
+                    message: `Issue content matched sensitive DLP rules (${dlpHits.join(", ")}).`,
+                },
+            });
+        }
 
         const existing = await getFeedbackIssueLink(env, feedbackId);
         if (existing) {

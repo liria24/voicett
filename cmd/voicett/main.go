@@ -141,6 +141,13 @@ func runServer() error {
 		}
 		return res, nil
 	})
+	if secTracker := voiceBot.SecurityTracker(); secTracker != nil {
+		secTracker.SetBootID(httpMod.BootID())
+		httpMod.SetSecurityTracker(secTracker)
+	}
+	httpMod.SetAdminSecurityProvider(func(ctx context.Context) (any, error) {
+		return voiceBot.AdminSecuritySnapshot(ctx)
+	})
 
 	sup = supervisor.NewSupervisor(
 		logger,

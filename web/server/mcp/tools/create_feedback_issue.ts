@@ -1,7 +1,11 @@
 import { defineMcpTool, McpToolError } from "vite-hub/mcp";
 import { z } from "zod";
 import type { FeedbackLinkedIssue } from "../../../shared/types/source-control";
-import { getFeedbackIssueLink, saveFeedbackIssueLink } from "../../utils/feedback-issues";
+import {
+    checkFeedbackIssueDlp,
+    getFeedbackIssueLink,
+    saveFeedbackIssueLink,
+} from "../../utils/feedback-issues";
 import { getRuntimeEnv } from "../../utils/runtime-env";
 import { createRepositoryIssue, SourceControlError } from "../../utils/source-control-client";
 import { updateVoicettFeedbackStatus } from "../../utils/voicett-client";
@@ -43,8 +47,24 @@ export default defineMcpTool({
         idempotentHint: true,
         openWorldHint: true,
     },
-    async handler({ feedback_id, title, body, labels, resolve_feedback }, { event }) {
+    async handler({ feedback_id, title, body, labels, resolve_feedback }, { event, caller }) {
         const env = getRuntimeEnv(event);
+
+        const dlpHits = checkFeedbackIssueDlp({
+            event,
+            env,
+            feedbackId: feedback_id,
+            title,
+            body,
+            source: "mcp",
+            actorId: caller?.discordId ?? "unknown",
+            clientName: caller?.clientName ?? "unknown",
+        });
+        if (dlpHits.length > 0) {
+            throw new McpToolError(
+                `Issue creation blocked by DLP rules (${dlpHits.join(", ")}). Remove sensitive credentials or external tracking images first.`,
+            );
+        }
 
         const existing = await getFeedbackIssueLink(env, feedback_id);
         if (existing) {

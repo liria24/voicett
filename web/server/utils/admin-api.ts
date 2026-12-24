@@ -1,10 +1,19 @@
 import { requireAuth } from "vite-hub/auth/server";
 import { defineHandler, HTTPError, type H3Event } from "vite-hub/server";
 import type { OwnerProfile } from "../../shared/types/dashboard";
-import type { EnvRecord } from "./env";
-import { isBotOwner } from "./owner";
+import { type EnvRecord, isRecord } from "./env";
+import { extractUserDiscordId, isBotOwner } from "./owner";
 import { getRuntimeEnv, scheduleWaitUntil } from "./runtime-env";
+import {
+    extractPathnameFast,
+    extractRequestNetworkInfo,
+    securityBurstTracker,
+} from "./security-request";
+import { recordSecurityEvent, scheduleSecurityIncident } from "./security-store";
 import { VoicettApiError } from "./voicett-client";
+
+const ADMIN_401_WINDOW_MS = 5 * 60_000;
+const ADMIN_401_BURST_THRESHOLD = 5;
 
 export interface AdminApiContext {
     event: H3Event;
@@ -19,15 +28,28 @@ export interface AdminApiErrorFallback {
     message: string;
 }
 
-function readUserDiscordId(user: Record<string, unknown>): string {
-    const raw = user.discordId;
-    if (typeof raw === "string" && raw.trim().length > 0) {
-        return raw.trim();
+/**
+ * Shared JSON object body parser for mutation admin API endpoints.
+ */
+export async function readJsonObjectBody(event: H3Event): Promise<Record<string, unknown>> {
+    let body: unknown;
+    try {
+        body = await event.req.json();
+    } catch {
+        throw new HTTPError({
+            status: 400,
+            message: "Request body must be valid JSON.",
+            data: { error: "invalid_json", message: "Request body must be valid JSON." },
+        });
     }
-    // Fallback: extract snowflake prefix from synthetic `<id>@users.discord.invalid` email.
-    const email = typeof user.email === "string" ? user.email : "";
-    const match = /^(\d{17,22})@users\.discord\.invalid$/i.exec(email);
-    return match?.[1] ?? "";
+    if (!isRecord(body)) {
+        throw new HTTPError({
+            status: 400,
+            message: "Expected JSON object.",
+            data: { error: "invalid_body", message: "Expected JSON object." },
+        });
+    }
+    return body;
 }
 
 /**
@@ -54,7 +76,11 @@ function etagMatchesHeader(ifNoneMatch: string | null, etag: string): boolean {
     const normalizedTarget = etag.replace(/^W\//, "");
     for (const part of ifNoneMatch.split(",")) {
         const candidate = part.trim();
-        if (candidate === "*" || candidate === etag || candidate.replace(/^W\//, "") === normalizedTarget) {
+        if (
+            candidate === "*" ||
+            candidate === etag ||
+            candidate.replace(/^W\//, "") === normalizedTarget
+        ) {
             return true;
         }
     }
@@ -63,23 +89,87 @@ function etagMatchesHeader(ifNoneMatch: string | null, etag: string): boolean {
 
 /**
  * Wraps admin API route handlers with uniform session + Discord bot owner verification,
- * `private, no-cache` + weak `ETag` (304 on GET) or `private, no-store` (mutations),
- * `?refresh=1` parsing, and consistent upstream error mapping.
+ * lazy security telemetry (zero extra work on valid GETs), `private, no-cache` + weak `ETag`
+ * (304 on GET) or `private, no-store` (mutations), `?refresh=1` parsing, and error mapping.
  */
 export function defineAdminApiHandler<T>(
     fn: (ctx: AdminApiContext) => Promise<T>,
     fallbackError?: AdminApiErrorFallback,
 ) {
     return defineHandler(async (event) => {
-        const { user } = await requireAuth(event);
         const env = getRuntimeEnv(event);
-        const discordId = readUserDiscordId(user as Record<string, unknown>);
+
+        let user: Awaited<ReturnType<typeof requireAuth>>["user"];
+        try {
+            const auth = await requireAuth(event);
+            user = auth.user;
+        } catch (authErr) {
+            const net = extractRequestNetworkInfo(event);
+            const ipKey = net.ipAddress ?? "unknown";
+            const hits = securityBurstTracker.record(`admin_401:${ipKey}`, ADMIN_401_WINDOW_MS);
+            if (hits >= ADMIN_401_BURST_THRESHOLD) {
+                scheduleSecurityIncident(
+                    event,
+                    env,
+                    {
+                        fingerprint: `admin_api:401_burst:${ipKey}`,
+                        category: "unauthorized_access",
+                        severity: "high",
+                        title: `Unauthenticated /api/admin scan burst (${ipKey})`,
+                        description: `Detected ${hits} unauthenticated requests to admin API endpoints from ${ipKey} within 5 minutes.`,
+                        evidence: {
+                            ip: net.ipAddress,
+                            country: net.country,
+                            asn: net.asn,
+                            path: net.path,
+                            user_agent: net.userAgent,
+                            hits_5m: hits,
+                        },
+                    },
+                    {
+                        source: "admin_api",
+                        eventType: "admin_unauthenticated_burst",
+                        net,
+                        summary: `Blocked ${hits} unauthenticated admin API requests from ${ipKey}`,
+                    },
+                );
+            }
+            throw authErr;
+        }
+
+        const discordId = extractUserDiscordId(user as Record<string, unknown>);
         if (
             !discordId ||
             !(await isBotOwner(env, discordId, {
                 waitUntil: (promise) => scheduleWaitUntil(event, promise),
             }))
         ) {
+            const net = extractRequestNetworkInfo(event);
+            scheduleSecurityIncident(
+                event,
+                env,
+                {
+                    fingerprint: `admin_api:forbidden:${discordId || user.id}`,
+                    category: "unauthorized_access",
+                    severity: "high",
+                    title: `Forbidden admin API access attempt (${discordId || user.id})`,
+                    description: `Authenticated non-owner user attempted to access ${net.path ?? "/api/admin/*"}.`,
+                    evidence: {
+                        user_id: user.id,
+                        discord_id: discordId || undefined,
+                        ip: net.ipAddress,
+                        country: net.country,
+                        path: net.path,
+                    },
+                },
+                {
+                    source: "admin_api",
+                    eventType: "admin_forbidden",
+                    actorId: discordId || user.id,
+                    net,
+                    summary: `Rejected non-owner access to ${net.path ?? "/api/admin/*"}`,
+                },
+            );
             throw new HTTPError({
                 status: 403,
                 message: "This account does not have bot owner access.",
@@ -106,6 +196,27 @@ export function defineAdminApiHandler<T>(
 
         try {
             const payload = await fn({ event, env, owner, refresh, query });
+            if (!isGet) {
+                const pathname = extractPathnameFast(event.req.url);
+                if (pathname && !pathname.startsWith("/api/admin/security/")) {
+                    const net = extractRequestNetworkInfo(event);
+                    scheduleWaitUntil(
+                        event,
+                        recordSecurityEvent(env, {
+                            source: "admin_api",
+                            eventType: "admin_mutation",
+                            severity: "info",
+                            actorId: owner.discordId,
+                            ipAddress: net.ipAddress,
+                            country: net.country,
+                            asn: net.asn,
+                            userAgent: net.userAgent,
+                            path: pathname,
+                            summary: `${event.req.method} ${pathname} by owner ${owner.discordId}`,
+                        }),
+                    );
+                }
+            }
             if (!isGet || payload instanceof Response || payload === undefined) {
                 return payload;
             }

@@ -2,6 +2,7 @@ package bot
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log/slog"
 	"math"
@@ -206,6 +207,7 @@ func buildSlashCommands() []discord.ApplicationCommandCreate {
 
 func (b *Bot) handleCommand(e *events.ApplicationCommandInteractionCreate) {
 	if err := guildguard.RequireGuild(e.GuildID()); err != nil {
+		b.recordDMRejected(e.User().ID, "slash")
 		_ = e.CreateMessage(discord.NewMessageCreate().WithContent(errMsgGuildOnly).WithEphemeral(true))
 		return
 	}
@@ -246,7 +248,11 @@ func (b *Bot) profileHandler() *guildprofile.Handler {
 }
 
 func (b *Bot) handleProfileCommand(e *events.ApplicationCommandInteractionCreate) {
-	b.profileHandler().HandleSlashCommand(e, hasManageGuild(e.Member()))
+	canManage := hasManageGuild(e.Member())
+	if !canManage {
+		b.recordPermDenied(e.GuildID(), e.User().ID, "profile")
+	}
+	b.profileHandler().HandleSlashCommand(e, canManage)
 }
 
 func (b *Bot) buildAutoBio() string {
@@ -352,6 +358,7 @@ func (b *Bot) handleSimpleCommand(e *events.ApplicationCommandInteractionCreate,
 	switch action {
 	case "leave":
 		if _, _, connected := b.pipeline.MonitoredChannels(guildID); connected && !b.canControlActiveVC(guildID, e.User().ID, e.Member()) {
+			b.recordPermDenied(e.GuildID(), e.User().ID, "leave")
 			b.editDeferred(e, errMsgVCControlRequired)
 			return
 		}
@@ -369,6 +376,7 @@ func (b *Bot) handleSimpleCommand(e *events.ApplicationCommandInteractionCreate,
 
 	case "skip":
 		if _, _, connected := b.pipeline.MonitoredChannels(guildID); connected && !b.canControlActiveVC(guildID, e.User().ID, e.Member()) {
+			b.recordPermDenied(e.GuildID(), e.User().ID, "skip")
 			b.editDeferred(e, errMsgVCControlRequired)
 			return
 		}
@@ -630,6 +638,7 @@ func (b *Bot) handleSettingsCommand(e *events.ApplicationCommandInteractionCreat
 	hasAnyUpdate := hasProv || hasVoice || hasSpeed || hasVol || hasAutoAssign || hasAutoRead || hasVCOnly || hasAllowMemberDict
 
 	if hasAnyUpdate && !canManage {
+		b.recordPermDenied(e.GuildID(), e.User().ID, "settings")
 		b.editDeferred(e, errMsgManageRequired)
 		return
 	}
@@ -735,22 +744,14 @@ func (b *Bot) handleDictCommand(e *events.ApplicationCommandInteractionCreate, d
 	switch sub {
 	case "add":
 		if !canEditDict {
+			b.recordPermDenied(e.GuildID(), e.User().ID, "dict_add")
 			b.editDeferred(e, errMsgDictPerm)
 			return
 		}
 		word := strings.TrimSpace(data.String("word"))
 		reading := data.String("reading")
-		priority := 100
-		if existing, err := b.store.ListDictEntries(ctx, guildID); err == nil {
-			for _, ent := range existing {
-				if !ent.IsRegex && ent.Pattern == word {
-					priority = ent.Priority
-					break
-				}
-			}
-		}
 
-		saved, err := b.saveDictEntry(ctx, guildID, userID, word, reading, false, priority)
+		saved, err := b.saveDictEntry(ctx, guildID, userID, word, reading, false, -1)
 		if err != nil {
 			b.editDeferred(e, err.Error())
 			return
@@ -762,6 +763,7 @@ func (b *Bot) handleDictCommand(e *events.ApplicationCommandInteractionCreate, d
 
 	case "remove":
 		if !canEditDict {
+			b.recordPermDenied(e.GuildID(), e.User().ID, "dict_remove")
 			b.editDeferred(e, errMsgDictPerm)
 			return
 		}
@@ -774,6 +776,9 @@ func (b *Bot) handleDictCommand(e *events.ApplicationCommandInteractionCreate, d
 		}
 		target, errMsg := b.resolveDictRemovalTarget(entries, rawTarget, canManage)
 		if errMsg != "" {
+			if errMsg == errMsgDictRegexPerm {
+				b.recordPermDenied(e.GuildID(), e.User().ID, "dict_remove_regex")
+			}
 			b.editDeferred(e, errMsg)
 			return
 		}
@@ -781,7 +786,7 @@ func (b *Bot) handleDictCommand(e *events.ApplicationCommandInteractionCreate, d
 			b.editDeferred(e, fmt.Sprintf("⚠️ 該当する辞書エントリが見つかりませんでした: `%s`", rawTarget))
 			return
 		}
-		removed, found, err := b.removeDictEntry(ctx, guildID, target.EntryID)
+		found, err := b.removeDictEntry(ctx, guildID, userID, target.EntryID)
 		if err != nil {
 			b.logger.Error("failed to delete dict entry", slog.String("guild_id", guildID), slog.Int64("entry_id", target.EntryID), slog.Any("err", err))
 			b.editDeferred(e, errMsgGenericDelete)
@@ -791,11 +796,7 @@ func (b *Bot) handleDictCommand(e *events.ApplicationCommandInteractionCreate, d
 			b.editDeferred(e, fmt.Sprintf("⚠️ 該当する辞書エントリが見つかりませんでした: `%s`", rawTarget))
 			return
 		}
-		if removed != nil {
-			b.editDeferred(e, fmt.Sprintf("🗑️ 辞書エントリ `#%d`（`%s` → `%s`）を削除しました。", removed.EntryID, removed.Pattern, removed.Replacement))
-			return
-		}
-		b.editDeferred(e, fmt.Sprintf("🗑️ 辞書エントリ `#%d` を削除しました。", target.EntryID))
+		b.editDeferred(e, fmt.Sprintf("🗑️ 辞書エントリ `#%d`（`%s` → `%s`）を削除しました。", target.EntryID, target.Pattern, target.Replacement))
 
 	case "list":
 		entries, err := b.store.ListDictEntries(ctx, guildID)
@@ -855,6 +856,10 @@ func (b *Bot) resolveDictRemovalTarget(entries []store.DictEntry, raw string, ca
 }
 
 func (b *Bot) saveDictEntry(ctx context.Context, guildID, userID, pattern, replacement string, isRegex bool, priority int) (store.DictEntry, error) {
+	preservePriority := priority < 0
+	if preservePriority {
+		priority = 100
+	}
 	draft := store.DictEntry{
 		GuildID:     guildID,
 		Pattern:     pattern,
@@ -864,6 +869,14 @@ func (b *Bot) saveDictEntry(ctx context.Context, guildID, userID, pattern, repla
 		CreatedBy:   userID,
 	}
 	if _, err := speech.ValidateAndCompileDictEntry(draft); err != nil {
+		if errors.Is(err, speech.ErrInvalidRegex) {
+			b.security.RecordDictInvalidRegex(guildID, userID)
+			b.logger.Debug("rejected invalid dict regex", slog.String("guild_id", guildID), slog.String("user_id", userID), slog.Any("err", err))
+			if strings.Contains(err.Error(), "空文字に一致") {
+				return store.DictEntry{}, errors.New("⚠️ 空文字に一致する正規表現は登録できません。")
+			}
+			return store.DictEntry{}, errors.New("⚠️ 正規表現の書き方が正しくありません。記号の対応などを確認してください。")
+		}
 		return store.DictEntry{}, fmt.Errorf("⚠️ %s", err.Error())
 	}
 
@@ -877,6 +890,9 @@ func (b *Bot) saveDictEntry(ctx context.Context, guildID, userID, pattern, repla
 	for _, ent := range existing {
 		if ent.Pattern == trimmedPattern && ent.IsRegex == isRegex {
 			alreadyExists = true
+			if preservePriority {
+				draft.Priority = ent.Priority
+			}
 			break
 		}
 	}
@@ -891,30 +907,21 @@ func (b *Bot) saveDictEntry(ctx context.Context, guildID, userID, pattern, repla
 		return store.DictEntry{}, fmt.Errorf("%s", errMsgGenericSave)
 	}
 	b.dictCache.Invalidate(guildID)
+	b.security.RecordDictMutation(guildID, userID, "add")
 	return saved, nil
 }
 
-func (b *Bot) removeDictEntry(ctx context.Context, guildID string, id int64) (*store.DictEntry, bool, error) {
-	var target *store.DictEntry
-	entries, err := b.store.ListDictEntries(ctx, guildID)
-	if err == nil {
-		for i := range entries {
-			if entries[i].EntryID == id {
-				copied := entries[i]
-				target = &copied
-				break
-			}
-		}
-	}
+func (b *Bot) removeDictEntry(ctx context.Context, guildID, userID string, id int64) (bool, error) {
 	deleted, err := b.store.DeleteDictEntry(ctx, guildID, id)
 	if err != nil {
-		return nil, false, err
+		return false, err
 	}
 	if !deleted {
-		return nil, false, nil
+		return false, nil
 	}
 	b.dictCache.Invalidate(guildID)
-	return target, true, nil
+	b.security.RecordDictMutation(guildID, userID, "remove")
+	return true, nil
 }
 
 func (b *Bot) resolveAutocompleteProvider(ctx context.Context, guildID, userID, cmdName, optProvider string) string {
@@ -1104,6 +1111,7 @@ func (b *Bot) parseCrossEngineVoiceSelection(raw string) (provider, voiceID stri
 
 func (b *Bot) onAutocomplete(e *events.AutocompleteInteractionCreate) {
 	if err := guildguard.RequireGuild(e.GuildID()); err != nil {
+		b.recordDMRejected(e.User().ID, "autocomplete")
 		return
 	}
 	data := e.Data

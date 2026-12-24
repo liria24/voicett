@@ -48,6 +48,12 @@ const primaryNavItems = computed<NavigationMenuItem[]>(() => [
         active: currentPath.value === "/admin/feedback",
     },
     {
+        label: "Security",
+        icon: "i-ph-shield-warning",
+        to: "/admin/security",
+        active: currentPath.value === "/admin/security",
+    },
+    {
         label: "Source Control",
         icon: "i-ph-git-branch",
         to: "/admin/source-control",

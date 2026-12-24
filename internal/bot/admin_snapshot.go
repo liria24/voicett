@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/disgoorg/snowflake/v2"
+	"github.com/liria24/voicett/internal/security"
 	"github.com/liria24/voicett/internal/speech"
 	"github.com/liria24/voicett/internal/store"
 )
@@ -555,4 +556,16 @@ func (b *Bot) AdminUpdateFeedbackStatus(ctx context.Context, id int64, status st
 		Item:      b.toAdminFeedbackItem(*updated),
 		Counts:    counts,
 	}, nil
+}
+
+// AdminSecuritySnapshot returns sleep-safe process-lifetime security counters and recent events.
+func (b *Bot) AdminSecuritySnapshot(_ context.Context) (security.Snapshot, error) {
+	if b.security == nil {
+		return security.Snapshot{
+			Timestamp:    b.nowFn().UTC().Format(time.RFC3339),
+			StartedAt:    b.startedAt.UTC().Format(time.RFC3339),
+			RecentEvents: make([]security.Event, 0),
+		}, nil
+	}
+	return b.security.Snapshot(), nil
 }

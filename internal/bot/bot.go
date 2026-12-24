@@ -24,6 +24,7 @@ import (
 	"github.com/liria24/voicett/internal/appemoji"
 	"github.com/liria24/voicett/internal/authz"
 	"github.com/liria24/voicett/internal/discordx"
+	"github.com/liria24/voicett/internal/security"
 	"github.com/liria24/voicett/internal/speech"
 	"github.com/liria24/voicett/internal/store"
 	"github.com/liria24/voicett/internal/supervisor"
@@ -117,6 +118,7 @@ type Bot struct {
 	settingsCache *ttsSettingsCache
 	guildMeta     *guildMetaCache
 	pipeline      *speech.Pipeline
+	security      *security.Tracker
 	logger        *slog.Logger
 	nowFn         func() time.Time
 	startedAt     time.Time
@@ -331,6 +333,7 @@ func NewBot(cfg Config, st *store.Store, az *authz.Authorizer, logger *slog.Logg
 		lastSeen:          newLastSeenTracker(),
 		handoffSessions:   make(map[snowflake.ID]HandoffVoiceSession),
 	}
+	b.security = security.NewTracker(func() time.Time { return b.nowFn() })
 	b.prewarmCoord = newPrewarmCoordinator(pipeline, prewarm, vv, chibi, l, func() time.Time { return b.nowFn() })
 	b.componentRouter = b.newComponentRouter()
 	b.dispatcher = newTrackedEventDispatcher(b, l)
@@ -395,6 +398,35 @@ func (b *Bot) OpenJTalk() *speech.OpenJTalkProvider { return b.openjtalk }
 
 // Residency returns the dynamic RAM ResidencyController managed by this Bot.
 func (b *Bot) Residency() *speech.ResidencyController { return b.residency }
+
+// SecurityTracker returns the lightweight in-memory security telemetry tracker.
+func (b *Bot) SecurityTracker() *security.Tracker { return b.security }
+
+func (b *Bot) recordDMRejected(userID snowflake.ID, kind string) {
+	if b.security == nil {
+		return
+	}
+	actor := ""
+	if userID != 0 {
+		actor = userID.String()
+	}
+	b.security.RecordDMRejected(actor, kind)
+}
+
+func (b *Bot) recordPermDenied(guildID *snowflake.ID, userID snowflake.ID, action string) {
+	if b.security == nil {
+		return
+	}
+	gid := ""
+	if guildID != nil && *guildID != 0 {
+		gid = guildID.String()
+	}
+	actor := ""
+	if userID != 0 {
+		actor = userID.String()
+	}
+	b.security.RecordPermissionDenied(gid, actor, action)
+}
 
 func (b *Bot) isOwner(userID snowflake.ID) bool {
 	return b.authz != nil && b.authz.IsOwner(userID)
@@ -974,6 +1006,7 @@ func (b *Bot) onGuildJoin(e *events.GuildJoin) {
 		return
 	}
 	b.guildMeta.UpsertCacheGuild(e.Guild)
+	b.security.RecordGuildJoin(e.Guild.ID.String())
 }
 
 func (b *Bot) onGuildUpdate(e *events.GuildUpdate) {
@@ -988,6 +1021,7 @@ func (b *Bot) onGuildLeave(e *events.GuildLeave) {
 		return
 	}
 	b.guildMeta.Delete(e.GuildID)
+	b.security.RecordGuildLeave(e.GuildID.String())
 }
 
 func (b *Bot) autoReconnectGuild(
@@ -1131,10 +1165,11 @@ func (b *Bot) handleIncomingGuildMessageWithID(guildID, channelID, messageID, au
 	}
 
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
-	req, guildCfg, _, err := b.resolveOrAssignUserSynthesisRequest(ctx, guildID.String(), authorID.String())
+	guildStr := guildID.String()
+	req, guildCfg, _, err := b.resolveOrAssignUserSynthesisRequest(ctx, guildStr, authorID.String())
 	if err != nil {
 		b.logger.Warn("tts settings lookup failed; disabling TiV fallback for this message",
-			slog.String("guild_id", guildID.String()),
+			slog.String("guild_id", guildStr),
 			slog.Any("err", err),
 		)
 		guildCfg.AutoReadTextInVoice = false
@@ -1147,7 +1182,7 @@ func (b *Bot) handleIncomingGuildMessageWithID(guildID, channelID, messageID, au
 		cancel()
 		return false
 	}
-	dictRules := b.dictCache.Get(ctx, guildID.String())
+	dictRules := b.dictCache.Get(ctx, guildStr)
 	cancel()
 
 	if _, err := b.pipeline.EnqueueTextWithMessageID(
@@ -1160,8 +1195,9 @@ func (b *Bot) handleIncomingGuildMessageWithID(guildID, channelID, messageID, au
 		guildCfg.MaxChars,
 		guildCfg.AutoReadTextInVoice,
 	); err != nil {
+		b.security.RecordTTSEnqueueError(guildStr, "enqueue_failed")
 		b.logger.Warn("failed to enqueue tts text",
-			slog.String("guild_id", guildID.String()),
+			slog.String("guild_id", guildStr),
 			slog.Any("err", err),
 		)
 		return false

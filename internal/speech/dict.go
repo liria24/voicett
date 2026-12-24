@@ -31,6 +31,9 @@ const (
 	MaxDictExpansionRunes = HardMaxChunkRunes * 10
 )
 
+// ErrInvalidRegex indicates a dictionary regex failed RE2 compilation or matched the empty string.
+var ErrInvalidRegex = errors.New("正規表現の構文が不正です")
+
 // DictRule is a validated, precompiled guild dictionary replacement rule.
 type DictRule struct {
 	EntryID     int64
@@ -52,10 +55,10 @@ func validateAndCompilePattern(pattern string, isRegex bool) (*regexp.Regexp, er
 	if isRegex {
 		re, err := regexp.Compile(pattern)
 		if err != nil {
-			return nil, fmt.Errorf("正規表現が不正です: %w", err)
+			return nil, fmt.Errorf("%w: %v", ErrInvalidRegex, err)
 		}
 		if re.MatchString("") {
-			return nil, errors.New("空文字に一致する正規表現は登録できません")
+			return nil, fmt.Errorf("%w: 空文字に一致する正規表現は登録できません", ErrInvalidRegex)
 		}
 		return re, nil
 	}

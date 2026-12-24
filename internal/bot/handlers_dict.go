@@ -13,24 +13,34 @@ import (
 	ttsui "github.com/liria24/voicett/internal/ui"
 )
 
+func (b *Bot) checkDictComponentPerm(ctx context.Context, e *events.ComponentInteractionCreate, action string) (bool, bool) {
+	canManage := hasManageGuild(e.Member())
+	if canManage {
+		return true, true
+	}
+	guildStr := e.GuildID().String()
+	cfg, err := b.settingsCache.GetGuildSettings(ctx, b.store, guildStr)
+	if err != nil {
+		b.logger.Error("failed to load guild settings for "+action, slog.String("guild_id", guildStr), slog.Any("err", err))
+		b.replyComponentEphemeral(e, errMsgGenericLoad)
+		return false, false
+	}
+	if !cfg.AllowMemberDict {
+		b.recordPermDenied(e.GuildID(), e.User().ID, action)
+		b.replyComponentEphemeral(e, errMsgDictPerm)
+		return false, false
+	}
+	return false, true
+}
+
 func (b *Bot) handleDictAddOpen(e *events.ComponentInteractionCreate) {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	customID, _ := componentCustomID(e)
 	page, _ := strconv.Atoi(strings.TrimPrefix(customID, ttsui.CustomIDDictAddPrefix))
-	canManage := hasManageGuild(e.Member())
-	if !canManage {
-		guildStr := e.GuildID().String()
-		cfg, err := b.settingsCache.GetGuildSettings(ctx, b.store, guildStr)
-		if err != nil {
-			b.logger.Error("failed to load guild settings for dict add", slog.String("guild_id", guildStr), slog.Any("err", err))
-			b.replyComponentEphemeral(e, errMsgGenericLoad)
-			return
-		}
-		if !cfg.AllowMemberDict {
-			b.replyComponentEphemeral(e, errMsgDictPerm)
-			return
-		}
+	canManage, ok := b.checkDictComponentPerm(ctx, e, "dict_add_open")
+	if !ok {
+		return
 	}
 	_ = e.Modal(ttsui.BuildDictAddModal(page, canManage))
 }
@@ -40,19 +50,8 @@ func (b *Bot) handleDictRemoveOpen(e *events.ComponentInteractionCreate) {
 	defer cancel()
 	customID, _ := componentCustomID(e)
 	page, _ := strconv.Atoi(strings.TrimPrefix(customID, ttsui.CustomIDDictRemovePrefix))
-	canManage := hasManageGuild(e.Member())
-	if !canManage {
-		guildStr := e.GuildID().String()
-		cfg, err := b.settingsCache.GetGuildSettings(ctx, b.store, guildStr)
-		if err != nil {
-			b.logger.Error("failed to load guild settings for dict remove", slog.String("guild_id", guildStr), slog.Any("err", err))
-			b.replyComponentEphemeral(e, errMsgGenericLoad)
-			return
-		}
-		if !cfg.AllowMemberDict {
-			b.replyComponentEphemeral(e, errMsgDictPerm)
-			return
-		}
+	if _, ok := b.checkDictComponentPerm(ctx, e, "dict_remove_open"); !ok {
+		return
 	}
 	_ = e.Modal(ttsui.BuildDictRemoveModal(page))
 }
@@ -109,6 +108,7 @@ func (b *Bot) handleDictAddModalSubmit(e *events.ModalSubmitInteractionCreate) {
 		return
 	}
 	if !canManage && !guildCfg.AllowMemberDict {
+		b.recordPermDenied(e.GuildID(), e.User().ID, "dict_add_modal")
 		b.replyModalEphemeral(e, errMsgDictPerm)
 		return
 	}
@@ -116,9 +116,10 @@ func (b *Bot) handleDictAddModalSubmit(e *events.ModalSubmitInteractionCreate) {
 	pattern := strings.TrimSpace(e.Data.Text("pattern"))
 	replacement := e.Data.Text("replacement")
 	isRegex := false
-	priority := 100
+	priority := -1
 	if canManage {
 		isRegex, _ = e.Data.OptBool("is_regex")
+		priority = 100
 		if pRaw := strings.TrimSpace(e.Data.Text("priority")); pRaw != "" {
 			p, err := strconv.Atoi(pRaw)
 			if err != nil || p < 0 || p > 1000 {
@@ -126,13 +127,6 @@ func (b *Bot) handleDictAddModalSubmit(e *events.ModalSubmitInteractionCreate) {
 				return
 			}
 			priority = p
-		}
-	} else if existing, err := b.store.ListDictEntries(ctx, guildStr); err == nil {
-		for _, ent := range existing {
-			if !ent.IsRegex && ent.Pattern == pattern {
-				priority = ent.Priority
-				break
-			}
 		}
 	}
 
@@ -167,6 +161,7 @@ func (b *Bot) handleDictRemoveModalSubmit(e *events.ModalSubmitInteractionCreate
 		return
 	}
 	if !canManage && !guildCfg.AllowMemberDict {
+		b.recordPermDenied(e.GuildID(), e.User().ID, "dict_remove_modal")
 		b.replyModalEphemeral(e, errMsgDictPerm)
 		return
 	}
@@ -180,6 +175,9 @@ func (b *Bot) handleDictRemoveModalSubmit(e *events.ModalSubmitInteractionCreate
 	}
 	target, errMsg := b.resolveDictRemovalTarget(entries, rawTarget, canManage)
 	if errMsg != "" {
+		if errMsg == errMsgDictRegexPerm {
+			b.recordPermDenied(e.GuildID(), e.User().ID, "dict_remove_regex")
+		}
 		b.replyModalEphemeral(e, errMsg)
 		return
 	}
@@ -187,7 +185,7 @@ func (b *Bot) handleDictRemoveModalSubmit(e *events.ModalSubmitInteractionCreate
 		b.replyModalEphemeral(e, fmt.Sprintf("⚠️ 該当する辞書エントリが見つかりませんでした: `%s`", rawTarget))
 		return
 	}
-	removed, found, err := b.removeDictEntry(ctx, guildStr, target.EntryID)
+	found, err := b.removeDictEntry(ctx, guildStr, e.User().ID.String(), target.EntryID)
 	if err != nil {
 		b.logger.Error("failed to remove dict entry from modal", slog.String("guild_id", guildStr), slog.Int64("entry_id", target.EntryID), slog.Any("err", err))
 		b.replyModalEphemeral(e, errMsgGenericDelete)
@@ -197,10 +195,7 @@ func (b *Bot) handleDictRemoveModalSubmit(e *events.ModalSubmitInteractionCreate
 		b.replyModalEphemeral(e, fmt.Sprintf("⚠️ 該当する辞書エントリが見つかりませんでした: `%s`", rawTarget))
 		return
 	}
-	notice := fmt.Sprintf("🗑️ 辞書エントリ `#%d` を削除しました。", target.EntryID)
-	if removed != nil {
-		notice = fmt.Sprintf("🗑️ 辞書エントリ `#%d`（`%s` → `%s`）を削除しました。", removed.EntryID, removed.Pattern, removed.Replacement)
-	}
+	notice := fmt.Sprintf("🗑️ 辞書エントリ `#%d`（`%s` → `%s`）を削除しました。", target.EntryID, target.Pattern, target.Replacement)
 	updatedEntries, err := b.store.ListDictEntries(ctx, guildStr)
 	if err != nil {
 		b.replyModalEphemeral(e, notice)

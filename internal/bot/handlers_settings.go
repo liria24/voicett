@@ -18,6 +18,7 @@ import (
 
 func (b *Bot) handleSettingsEditOpen(e *events.ComponentInteractionCreate) {
 	if !hasManageGuild(e.Member()) {
+		b.recordPermDenied(e.GuildID(), e.User().ID, "settings_edit")
 		b.replyComponentEphemeral(e, errMsgManageRequired)
 		return
 	}
@@ -36,6 +37,7 @@ func (b *Bot) handleSettingsEditOpen(e *events.ComponentInteractionCreate) {
 
 func (b *Bot) handleSettingsOpenProfile(e *events.ComponentInteractionCreate) {
 	if !hasManageGuild(e.Member()) {
+		b.recordPermDenied(e.GuildID(), e.User().ID, "settings_profile")
 		b.replyComponentEphemeral(e, errMsgManageRequired)
 		return
 	}
@@ -46,15 +48,24 @@ func (b *Bot) handleSettingsOpenProfile(e *events.ComponentInteractionCreate) {
 
 func (b *Bot) handleProfileComponent(e *events.ComponentInteractionCreate) {
 	customID, _ := componentCustomID(e)
-	b.profileHandler().HandleComponent(e, *e.GuildID(), customID, hasManageGuild(e.Member()))
+	canManage := hasManageGuild(e.Member())
+	if !canManage {
+		b.recordPermDenied(e.GuildID(), e.User().ID, "profile_component")
+	}
+	b.profileHandler().HandleComponent(e, *e.GuildID(), customID, canManage)
 }
 
 func (b *Bot) handleProfileModalSubmit(e *events.ModalSubmitInteractionCreate) {
-	b.profileHandler().HandleModalSubmit(e, *e.GuildID(), hasManageGuild(e.Member()))
+	canManage := hasManageGuild(e.Member())
+	if !canManage {
+		b.recordPermDenied(e.GuildID(), e.User().ID, "profile_modal")
+	}
+	b.profileHandler().HandleModalSubmit(e, *e.GuildID(), canManage)
 }
 
 func (b *Bot) handleSettingsToggleProvider(e *events.ComponentInteractionCreate) {
 	if !hasManageGuild(e.Member()) {
+		b.recordPermDenied(e.GuildID(), e.User().ID, "settings_provider")
 		b.replyComponentEphemeral(e, errMsgManageRequired)
 		return
 	}
@@ -65,6 +76,7 @@ func (b *Bot) handleSettingsToggleProvider(e *events.ComponentInteractionCreate)
 
 func (b *Bot) handleSettingsSelectProvider(e *events.ComponentInteractionCreate) {
 	if !hasManageGuild(e.Member()) {
+		b.recordPermDenied(e.GuildID(), e.User().ID, "settings_provider")
 		b.replyComponentEphemeral(e, errMsgManageRequired)
 		return
 	}
@@ -105,6 +117,7 @@ func (b *Bot) switchGuildProviderFromComponent(ctx context.Context, e *events.Co
 
 func (b *Bot) handleSettingsSelectVoice(e *events.ComponentInteractionCreate) {
 	if !hasManageGuild(e.Member()) {
+		b.recordPermDenied(e.GuildID(), e.User().ID, "settings_voice")
 		b.replyComponentEphemeral(e, errMsgManageRequired)
 		return
 	}
@@ -148,6 +161,7 @@ func (b *Bot) handleSettingsSelectVoice(e *events.ComponentInteractionCreate) {
 
 func (b *Bot) handleSettingsEditModalSubmit(e *events.ModalSubmitInteractionCreate) {
 	if !hasManageGuild(e.Member()) {
+		b.recordPermDenied(e.GuildID(), e.User().ID, "settings_modal")
 		b.replyModalEphemeral(e, errMsgManageRequired)
 		return
 	}

@@ -1,33 +1,10 @@
 import { HTTPError } from "vite-hub/server";
-import { defineAdminApiHandler } from "../../utils/admin-api";
-import { isRecord } from "../../utils/env";
+import { defineAdminApiHandler, readJsonObjectBody } from "../../utils/admin-api";
 import { VoicettApiError, updateVoicettFeedbackStatus } from "../../utils/voicett-client";
 
 export default defineAdminApiHandler(
     async ({ event, env }) => {
-        let body: unknown;
-        try {
-            body = await event.req.json();
-        } catch {
-            throw new HTTPError({
-                status: 400,
-                message: "Request body must be valid JSON.",
-                data: {
-                    error: "invalid_json",
-                    message: "Request body must be valid JSON.",
-                },
-            });
-        }
-        if (!isRecord(body)) {
-            throw new HTTPError({
-                status: 400,
-                message: "Expected JSON object.",
-                data: {
-                    error: "invalid_body",
-                    message: "Expected JSON object.",
-                },
-            });
-        }
+        const body = await readJsonObjectBody(event);
 
         const id = typeof body.id === "number" ? Math.trunc(body.id) : Number(body.id);
         const status = typeof body.status === "string" ? body.status.trim().toLowerCase() : "";

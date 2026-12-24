@@ -3,11 +3,14 @@ import createFeedbackIssue from "../server/mcp/tools/create_feedback_issue";
 import getCost from "../server/mcp/tools/get_cost";
 import getOverview from "../server/mcp/tools/get_overview";
 import getPackageUpdates from "../server/mcp/tools/get_package_updates";
+import getSecuritySummary from "../server/mcp/tools/get_security_summary";
 import getSourceControl from "../server/mcp/tools/get_source_control";
 import getUptime from "../server/mcp/tools/get_uptime";
 import getUsage from "../server/mcp/tools/get_usage";
 import listFeedback from "../server/mcp/tools/list_feedback";
+import listSecurityIncidents from "../server/mcp/tools/list_security_incidents";
 import updateFeedbackStatus from "../server/mcp/tools/update_feedback_status";
+import updateSecurityIncident from "../server/mcp/tools/update_security_incident";
 
 describe("ViteHub MCP tool definitions", () => {
     const readOnlyTools = [
@@ -18,6 +21,8 @@ describe("ViteHub MCP tool definitions", () => {
         ["list_feedback", listFeedback],
         ["get_source_control", getSourceControl],
         ["get_package_updates", getPackageUpdates],
+        ["get_security_summary", getSecuritySummary],
+        ["list_security_incidents", listSecurityIncidents],
     ] as const;
 
     test("all read-only monitoring tools declare readOnlyHint and descriptions", () => {
@@ -43,5 +48,13 @@ describe("ViteHub MCP tool definitions", () => {
         expect(createFeedbackIssue.annotations?.idempotentHint).toBe(true);
         expect(createFeedbackIssue.annotations?.openWorldHint).toBe(true);
         expect(typeof createFeedbackIssue.handler).toBe("function");
+    });
+
+    test("update_security_incident declares non-readonly idempotent mutation", () => {
+        expect(updateSecurityIncident.description.length).toBeGreaterThan(20);
+        expect(updateSecurityIncident.annotations?.readOnlyHint).toBe(false);
+        expect(updateSecurityIncident.annotations?.destructiveHint).toBe(false);
+        expect(updateSecurityIncident.annotations?.idempotentHint).toBe(true);
+        expect(typeof updateSecurityIncident.handler).toBe("function");
     });
 });

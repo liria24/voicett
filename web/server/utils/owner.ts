@@ -266,6 +266,16 @@ export async function isBotOwner(
     return ids.has(target);
 }
 
+export function extractUserDiscordId(user: Record<string, unknown>): string {
+    const direct = user.discordId;
+    if (typeof direct === "string" && direct.trim().length > 0) {
+        return direct.trim();
+    }
+    const email = typeof user.email === "string" ? user.email : "";
+    const match = /^(\d{17,22})@users\.discord\.invalid$/i.exec(email);
+    return match?.[1] ?? "";
+}
+
 export class OwnerForbiddenError extends Error {
     constructor(message = "Bot owner permissions could not be verified.") {
         super(message);

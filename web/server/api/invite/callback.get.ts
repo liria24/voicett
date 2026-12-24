@@ -9,6 +9,11 @@ import {
     verifySignedInviteState,
 } from "../../utils/invite-oauth";
 import { getRuntimeEnv } from "../../utils/runtime-env";
+import { extractRequestNetworkInfo, securityBurstTracker } from "../../utils/security-request";
+import { scheduleSecurityIncident } from "../../utils/security-store";
+
+const INVITE_STATE_FAIL_WINDOW_MS = 5 * 60_000;
+const INVITE_STATE_FAIL_THRESHOLD = 5;
 
 export default defineHandler(async (event): Promise<InviteCallbackProps> => {
     const env = getRuntimeEnv(event);
@@ -41,6 +46,37 @@ export default defineHandler(async (event): Promise<InviteCallbackProps> => {
     const cookieState = parseCookieValue(cookieHeader, INVITE_STATE_COOKIE_NAME);
     const stateValid = await verifySignedInviteState(env, queryState, cookieState);
     if (!stateValid) {
+        const net = extractRequestNetworkInfo(event);
+        const ipKey = net.ipAddress ?? "unknown";
+        const hits = securityBurstTracker.record(
+            `invite_state_fail:${ipKey}`,
+            INVITE_STATE_FAIL_WINDOW_MS,
+        );
+        if (hits >= INVITE_STATE_FAIL_THRESHOLD) {
+            scheduleSecurityIncident(
+                event,
+                env,
+                {
+                    fingerprint: `invite:invalid_state_burst:${ipKey}`,
+                    category: "unauthorized_access",
+                    severity: "medium",
+                    title: `Repeated invalid invite OAuth state (${ipKey})`,
+                    description: `Detected ${hits} invalid or forged invite callback state attempts from ${ipKey} within 5 minutes.`,
+                    evidence: {
+                        ip: net.ipAddress,
+                        country: net.country,
+                        asn: net.asn,
+                        hits_5m: hits,
+                    },
+                },
+                {
+                    source: "web_edge",
+                    eventType: "invite_state_invalid_burst",
+                    net,
+                    summary: `Rejected ${hits} invalid invite OAuth state callbacks from ${ipKey}`,
+                },
+            );
+        }
         return {
             status: "error",
             heading: "Session expired",

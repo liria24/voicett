@@ -1,17 +1,14 @@
 import { defineMcpTool, McpToolError } from "vite-hub/mcp";
 import { z } from "zod";
-import {
-    listFeedbackIssueLinks,
-    listRecentFeedbackIssueLinks,
-} from "../../utils/feedback-issues";
+import { UNTRUSTED_USER_CONTENT_NOTICE } from "../../../shared/utils/prompt-injection";
+import { listEnrichedFeedback } from "../../utils/feedback-issues";
 import { getRuntimeEnv } from "../../utils/runtime-env";
-import { resolveSourceControlConfig } from "../../utils/source-control-client";
-import { fetchVoicettFeedback, VoicettApiError } from "../../utils/voicett-client";
+import { VoicettApiError } from "../../utils/voicett-client";
 
 export default defineMcpTool({
     title: "List User Feedback",
     description:
-        "List Discord /feedback submissions (bug reports, feature requests, other) with open/resolved/total counts and linked GitHub issues.",
+        "List Discord /feedback submissions (bug reports, feature requests, other) with open/resolved/total counts, linked GitHub issues, and indirect prompt injection risk flags.",
     input: z.object({
         status: z
             .enum(["open", "resolved", "all"])
@@ -37,31 +34,13 @@ export default defineMcpTool({
     async handler({ status, limit, refresh }, { event }) {
         const env = getRuntimeEnv(event);
         try {
-            const scConfig = resolveSourceControlConfig(env);
-            const [response, recent] = await Promise.all([
-                fetchVoicettFeedback(env, status, limit, { refresh }),
-                listRecentFeedbackIssueLinks(env, 500),
-            ]);
-            const links = recent.links;
-            if (recent.truncated) {
-                const missingIds = response.items
-                    .map((item) => item.id)
-                    .filter((id) => !links.has(id));
-                if (missingIds.length > 0) {
-                    const extra = await listFeedbackIssueLinks(env, missingIds);
-                    for (const [id, link] of extra) {
-                        links.set(id, link);
-                    }
-                }
-            }
+            const { flagged_count, ...payload } = await listEnrichedFeedback(env, status, limit, {
+                refresh,
+            });
             return {
-                ...response,
-                issue_creation_enabled: scConfig.configured && !scConfig.readOnly,
-                issue_repo: scConfig.repoFullName,
-                items: response.items.map((item) => {
-                    const linked = links.get(item.id);
-                    return linked ? { ...item, linked_issue: linked } : item;
-                }),
+                untrusted_user_content_notice: UNTRUSTED_USER_CONTENT_NOTICE,
+                prompt_injection_flagged_count: flagged_count,
+                ...payload,
             };
         } catch (cause) {
             if (cause instanceof VoicettApiError) {

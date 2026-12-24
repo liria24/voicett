@@ -77,6 +77,7 @@ func (b *Bot) submitFeedback(
 	}
 
 	if waitSec := b.remainingFeedbackCooldownSeconds(userID); waitSec > 0 {
+		b.security.RecordFeedbackCooldownHit(guildID.String(), userID.String())
 		return store.FeedbackEntry{}, fmt.Sprintf("⏳ 連続送信はできません。あと %d 秒ほどお待ちください。", waitSec), nil
 	}
 
