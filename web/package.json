@@ -22,6 +22,7 @@
     "dependencies": {
         "@better-auth/oauth-provider": "1.7.32",
         "@iconify-json/ph": "^1.2.2",
+        "@lucasmarkes/hairline": "^0.5.1",
         "@nuxt/ui": "^4.13.3",
         "@tanstack/charts": "^1.6.1",
         "@vite-hub/auth": "0.17.0",

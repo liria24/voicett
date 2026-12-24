@@ -7,6 +7,7 @@
       "dependencies": {
         "@better-auth/oauth-provider": "1.7.32",
         "@iconify-json/ph": "^1.2.2",
+        "@lucasmarkes/hairline": "^0.5.1",
         "@nuxt/ui": "^4.13.3",
         "@tanstack/charts": "^1.6.1",
         "@vite-hub/auth": "0.17.0",
@@ -362,6 +363,8 @@
     "@lingui/native-tools-win32-x64-msvc": ["@lingui/native-tools-win32-x64-msvc@0.2.1", "", { "os": "win32", "cpu": "x64" }, "sha512-lScQYCXUDs269n8IF7aEorUbTQ3znnW6oLeJ2wghxd3gFDwn2iIIOocbl08QorbTswndgKYC1Nn5OuTRoK2F5Q=="],
 
     "@lingui/vue": ["@lingui/vue@6.12.0", "", { "dependencies": { "@babel/generator": "^7.28.5", "@babel/parser": "^7.29.2", "@babel/types": "^7.29.0", "@lingui/babel-plugin-lingui-macro": "6.12.0", "@lingui/conf": "6.12.0", "@lingui/core": "6.12.0", "@vue/compiler-core": "^3.4.0" }, "peerDependencies": { "@babel/core": "^7.20.12 || ^8.0.0", "babel-plugin-macros": "2 || 3", "vite": "^5.0.0 || ^6.0.0 || ^7.0.0 || ^8.0.0", "vue": "^3.4.0" }, "optionalPeers": ["@babel/core", "babel-plugin-macros", "vite"] }, "sha512-BoolZc1/Ov5QX3TYhSgaOWcyXUSr8OAtEEsyhY0Ume89wLWrT0qHAj7i5D8u7EeJxmKD1fDzdJ2cbfD/jNPKFQ=="],
+
+    "@lucasmarkes/hairline": ["@lucasmarkes/hairline@0.5.1", "", { "peerDependencies": { "react": ">=18" }, "optionalPeers": ["react"] }, "sha512-zjY3bdMC3As/+enKitZ1X+D1HjpesQiAKzG1sbCFsOrb5xIuJEoepkJTBIO4jmFh6JXOQlGGylhV71nr9ipNpQ=="],
 
     "@messageformat/date-skeleton": ["@messageformat/date-skeleton@1.1.0", "", {}, "sha512-rmGAfB1tIPER+gh3p/RgA+PVeRE/gxuQ2w4snFWPF5xtb5mbWR7Cbw7wCOftcUypbD6HVoxrVdyyghPm3WzP5A=="],
 

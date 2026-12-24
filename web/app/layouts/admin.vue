@@ -2,6 +2,7 @@
 import type { NavigationMenuItem } from "@nuxt/ui";
 
 import { adminClientCache } from "~/utils/admin-cache";
+import { cancelAdminRoutePrefetch, scheduleAdminRoutePrefetch } from "~/utils/admin-prefetch";
 
 // Nuxt 5 `useCookie` stores plain strings by default, but Nuxt UI persists `{ size, collapsed }`.
 const SIDEBAR_COOKIE_OPTIONS = { serializer: "json" };
@@ -95,8 +96,38 @@ const secondaryNavItems: NavigationMenuItem[] = [
     },
 ];
 
+function extractAnchorPath(target: EventTarget | null): string | null {
+    if (!(target instanceof Element)) {
+        return null;
+    }
+    const anchor = target.closest("a[href]");
+    if (!(anchor instanceof HTMLAnchorElement)) {
+        return null;
+    }
+    const href = anchor.getAttribute("href");
+    return href && href.startsWith("/admin") ? href : null;
+}
+
+function handleNavHoverOrFocus(event: Event): void {
+    if (event instanceof PointerEvent && event.pointerType === "touch") {
+        return;
+    }
+    const path = extractAnchorPath(event.target);
+    if (path) {
+        scheduleAdminRoutePrefetch(path, currentPath.value);
+    } else {
+        cancelAdminRoutePrefetch();
+    }
+}
+
+watch(currentPath, () => {
+    sidebarOpen.value = false;
+    cancelAdminRoutePrefetch();
+});
+
 async function handleSignOut(): Promise<void> {
     signingOut.value = true;
+    cancelAdminRoutePrefetch();
     adminClientCache.clearAll();
     try {
         await signOut({ redirectTo: "/login" });
@@ -128,6 +159,7 @@ onMounted(() => {
 });
 
 onBeforeUnmount(() => {
+    cancelAdminRoutePrefetch();
     if (
         idleHandle !== null &&
         typeof window !== "undefined" &&
@@ -184,18 +216,27 @@ onBeforeUnmount(() => {
             </template>
 
             <template #default="{ collapsed }">
-                <UNavigationMenu
-                    :collapsed="collapsed"
-                    :items="primaryNavItems"
-                    orientation="vertical"
-                    color="neutral"
-                    variant="pill"
-                    tooltip
-                    :ui="{
-                        link: collapsed ? 'justify-center py-2.5' : 'py-2 text-[14px] font-medium',
-                        linkLeadingIcon: 'size-4',
-                    }"
-                />
+                <div
+                    @pointerover="handleNavHoverOrFocus"
+                    @pointerleave="cancelAdminRoutePrefetch"
+                    @focusin="handleNavHoverOrFocus"
+                    @focusout="cancelAdminRoutePrefetch"
+                >
+                    <UNavigationMenu
+                        :collapsed="collapsed"
+                        :items="primaryNavItems"
+                        orientation="vertical"
+                        color="neutral"
+                        variant="pill"
+                        tooltip
+                        :ui="{
+                            link: collapsed
+                                ? 'justify-center py-2.5'
+                                : 'py-2 text-[14px] font-medium',
+                            linkLeadingIcon: 'size-4',
+                        }"
+                    />
+                </div>
 
                 <UNavigationMenu
                     :collapsed="collapsed"

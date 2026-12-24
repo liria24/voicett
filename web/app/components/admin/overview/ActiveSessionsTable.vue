@@ -27,6 +27,8 @@ defineProps<{
 
         <AdminEmptyState
             v-else-if="overview.active_sessions.length === 0"
+            figure="plug"
+            figure-label="No active voice sessions"
             description="No active voice sessions."
             padding-class="py-8"
         />

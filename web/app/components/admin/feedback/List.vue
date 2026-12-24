@@ -25,8 +25,10 @@ const emit = defineEmits<{
 
     <AdminEmptyState
         v-else-if="items.length === 0"
+        figure="drawer"
+        figure-label="No feedback submissions"
         :description="emptyMessage"
-        padding-class="py-16"
+        padding-class="py-12"
     />
 
     <ul v-else class="divide-y divide-neutral-100 dark:divide-neutral-900">

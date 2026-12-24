@@ -25,13 +25,28 @@ type ViewTab = "incidents" | "events" | "origins" | "bot";
 
 const SECURITY_CACHE_TTL_MS = 15_000;
 
+const route = useRoute();
+const router = useRouter();
+
 const selectedTab = ref<ViewTab>("incidents");
 const selectedFilter = ref<SecurityIncidentStatusFilter>("active");
+const selectedIncidentId = ref<number | null>(null);
+const expandedForQueryId = ref<number | null>(null);
 const errorMessage = ref<string | null>(null);
 const bannerNotice = ref<string | null>(null);
 const busyIncidents = useBusySet<number>();
 const busyOrigins = useBusySet<string>();
 const sendingTest = ref(false);
+let stateRevision = 0;
+
+function parseIncidentQueryId(raw: unknown): number | null {
+    const val = Array.isArray(raw) ? raw[0] : raw;
+    if (typeof val !== "string" || !/^[1-9]\d*$/.test(val)) {
+        return null;
+    }
+    const n = Number(val);
+    return Number.isSafeInteger(n) && n > 0 ? n : null;
+}
 
 const { timeZone, timeZoneLabel } = useAdminTimeZone();
 const tabElements = new Map<ViewTab, HTMLButtonElement>();
@@ -53,24 +68,33 @@ const filterOptions: readonly SegmentedOption<SecurityIncidentStatusFilter>[] = 
 ];
 
 const reqFetch = useRequestFetch();
-const { handleAuthFailure } = useAdminAuth();
+const { handleAuthFailure, handleFetchError } = useAdminAuth();
 
-const { data: initialSnapshot } = await useAsyncData<AdminSecuritySnapshot | null>(
-    "admin-security-active",
-    () =>
-        adminClientCache.isSecurityFresh("active", SECURITY_CACHE_TTL_MS)
-            ? Promise.resolve(adminClientCache.getSecurity("active"))
-            : adminClientCache.dedup("security:active", () =>
-                  reqFetch<AdminSecuritySnapshot>("/api/admin/security", {
-                      query: {
-                          status: "active",
-                          limit: 100,
-                          event_limit: 80,
-                          include_bot: "0",
-                      },
-                  }).catch(() => null),
-              ),
-);
+const { data: initialSnapshot, pending: initialPending } =
+    await useAsyncData<AdminSecuritySnapshot | null>(
+        "admin-security-active",
+        () =>
+            adminClientCache.isSecurityFresh("active", SECURITY_CACHE_TTL_MS)
+                ? Promise.resolve(adminClientCache.getSecurity("active"))
+                : adminClientCache
+                      .dedup("security:active", () =>
+                          reqFetch<AdminSecuritySnapshot>("/api/admin/security", {
+                              query: {
+                                  status: "active",
+                                  limit: 100,
+                                  event_limit: 80,
+                                  include_bot: "0",
+                              },
+                          }),
+                      )
+                      .catch((err: unknown) => {
+                          if (!handleFetchError(err) && import.meta.client) {
+                              errorMessage.value = "Failed to load security snapshot.";
+                          }
+                          return null;
+                      }),
+        { lazy: true },
+    );
 
 const snapshot = shallowRef<AdminSecuritySnapshot | null>(
     initialSnapshot.value ?? adminClientCache.getSecurity("active"),
@@ -80,16 +104,39 @@ const botSecurityState = shallowRef<GoAdminSecurityResponse | null>(
 );
 const botSecurityError = ref<string | null>(snapshot.value?.bot_security_error ?? null);
 
-seedClientCache(
-    initialSnapshot.value,
-    () => adminClientCache.isSecurityFresh("active", SECURITY_CACHE_TTL_MS),
-    (v) => adminClientCache.setSecurity("active", v),
-);
+function applyInitialSecuritySnapshot(next: AdminSecuritySnapshot | null | undefined): void {
+    if (!next || stateRevision > 0) {
+        return;
+    }
+    if (selectedFilter.value === "active") {
+        snapshot.value =
+            botSecurityState.value || botSecurityError.value
+                ? {
+                      ...next,
+                      bot_security: botSecurityState.value,
+                      ...(botSecurityError.value
+                          ? { bot_security_error: botSecurityError.value }
+                          : {}),
+                  }
+                : next;
+    }
+    seedClientCache(
+        next,
+        () => adminClientCache.isSecurityFresh("active", SECURITY_CACHE_TTL_MS),
+        (v) => adminClientCache.setSecurity("active", v),
+    );
+}
+
+applyInitialSecuritySnapshot(initialSnapshot.value);
+watch(initialSnapshot, (next) => {
+    applyInitialSecuritySnapshot(next);
+});
 
 const loadTask = useAbortableTask();
 const botTask = useAbortableTask();
 
 async function loadSecurity(filter: SecurityIncidentStatusFilter, force = false): Promise<void> {
+    stateRevision++;
     selectedFilter.value = filter;
     errorMessage.value = null;
 
@@ -243,6 +290,10 @@ async function updateIncident(
                 return;
             }
             const updated = (await res.json()) as AdminSecurityIncidentUpdateResponse;
+            stateRevision++;
+            if (activeSlideoverIncident.value?.id === updated.incident.id) {
+                activeSlideoverIncident.value = updated.incident;
+            }
             const cur = snapshot.value;
             const filter = selectedFilter.value;
             if (cur && cur.status_filter === filter) {
@@ -337,10 +388,35 @@ async function sendTestWebhook(): Promise<void> {
     }
 }
 
+const activeSlideoverIncident = shallowRef<SecurityIncidentItem | null>(null);
+
+function selectIncident(item: SecurityIncidentItem): void {
+    selectedIncidentId.value = item.id;
+    activeSlideoverIncident.value = item;
+    if (parseIncidentQueryId(route.query.incident) !== item.id) {
+        void router.replace({ query: { ...route.query, incident: String(item.id) } });
+    }
+}
+
+function closeIncidentSlideover(): void {
+    selectedIncidentId.value = null;
+    activeSlideoverIncident.value = null;
+    if ("incident" in route.query) {
+        const nextQuery = { ...route.query };
+        delete nextQuery.incident;
+        void router.replace({ query: nextQuery });
+    }
+}
+
 onMounted(() => {
+    const queryId = parseIncidentQueryId(route.query.incident);
+    if (queryId !== null) {
+        selectedIncidentId.value = queryId;
+    }
     if (
-        !snapshot.value ||
-        !adminClientCache.isSecurityFresh(selectedFilter.value, SECURITY_CACHE_TTL_MS)
+        !initialPending.value &&
+        (!snapshot.value ||
+            !adminClientCache.isSecurityFresh(selectedFilter.value, SECURITY_CACHE_TTL_MS))
     ) {
         void loadSecurity(selectedFilter.value, false);
     }
@@ -360,7 +436,57 @@ const monitor = computed(() => snapshot.value?.monitor);
 const incidents = computed(() => snapshot.value?.incidents ?? []);
 const recentEvents = computed(() => snapshot.value?.recent_events ?? []);
 const knownOrigins = computed(() => snapshot.value?.known_origins ?? []);
-const pending = computed(() => snapshot.value === null && !errorMessage.value);
+const pending = computed(
+    () =>
+        snapshot.value === null &&
+        !errorMessage.value &&
+        (initialPending.value || loadTask.loading.value || import.meta.server),
+);
+
+watch(
+    () => route.query.incident,
+    (rawQueryId, prevRawQueryId) => {
+        const queryId = parseIncidentQueryId(rawQueryId);
+        const prevQueryId = parseIncidentQueryId(prevRawQueryId);
+        if (queryId === null && prevQueryId !== null) {
+            selectedIncidentId.value = null;
+            activeSlideoverIncident.value = null;
+            expandedForQueryId.value = null;
+        }
+    },
+);
+
+watch(
+    [() => route.query.incident, incidents, snapshot],
+    ([rawQueryId, list, snap]) => {
+        const queryId = parseIncidentQueryId(rawQueryId);
+        const targetId = queryId ?? selectedIncidentId.value;
+        if (targetId === null) {
+            return;
+        }
+        const matched = list.find((entry) => entry.id === targetId);
+        if (matched) {
+            selectedIncidentId.value = matched.id;
+            activeSlideoverIncident.value = matched;
+            return;
+        }
+        // Only auto-expand to `all` on the client when resolving an unmounted deep-link target;
+        // never hijack the active filter after resolving an already-open incident in the slideover.
+        if (
+            import.meta.client &&
+            queryId !== null &&
+            activeSlideoverIncident.value?.id !== queryId &&
+            snap &&
+            selectedFilter.value !== "all" &&
+            expandedForQueryId.value !== queryId
+        ) {
+            expandedForQueryId.value = queryId;
+            selectedTab.value = "incidents";
+            void loadSecurity("all", false);
+        }
+    },
+    { immediate: true },
+);
 const snapshotNowMs = computed(() => {
     const parsed = snapshot.value ? Date.parse(snapshot.value.timestamp) : Number.NaN;
     return Number.isFinite(parsed) ? parsed : undefined;
@@ -431,7 +557,7 @@ function onTabKeyDown(event: KeyboardEvent, currentIndex: number): void {
     <AdminPanel
         id="security"
         title="Security"
-        :loading="loadTask.loading.value || botTask.loading.value"
+        :loading="initialPending || loadTask.loading.value || botTask.loading.value"
         :last-updated="snapshot?.timestamp"
         @refresh="handleRefresh"
     >
@@ -604,10 +730,10 @@ function onTabKeyDown(event: KeyboardEvent, currentIndex: number): void {
                 <AdminSecurityIncidentsTab
                     v-if="selectedTab === 'incidents'"
                     :incidents="incidents"
+                    :selected-id="selectedIncidentId"
                     :pending="pending"
-                    :busy-ids="busyIncidents.busy.value"
                     :snapshot-now-ms="snapshotNowMs"
-                    @update-incident="updateIncident"
+                    @select="selectIncident"
                 />
 
                 <AdminSecurityEventsTab
@@ -635,5 +761,17 @@ function onTabKeyDown(event: KeyboardEvent, currentIndex: number): void {
                 />
             </div>
         </section>
+
+        <AdminSecurityIncidentDetailSlideover
+            :incident="activeSlideoverIncident"
+            :busy="
+                activeSlideoverIncident !== null &&
+                busyIncidents.busy.value.has(activeSlideoverIncident.id)
+            "
+            :time-zone="timeZone"
+            :snapshot-now-ms="snapshotNowMs"
+            @close="closeIncidentSlideover"
+            @update-incident="updateIncident"
+        />
     </AdminPanel>
 </template>

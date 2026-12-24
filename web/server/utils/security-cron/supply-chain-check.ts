@@ -1,6 +1,7 @@
 import { and, eq, inArray } from "drizzle-orm";
 
 import type { SecurityIncidentSeverity } from "../../../shared/types/security";
+import { formatSecuritySource } from "../../../shared/utils/format";
 import { mergeAndDeduplicateSecurityAlerts } from "../../../shared/utils/security-alerts";
 import { securityIncidents } from "../../databases/default";
 import type { VoicettDatabase } from "../d1";
@@ -85,14 +86,22 @@ export async function checkSupplyChainAlerts(params: {
             const sev: SecurityIncidentSeverity =
                 isSecret || alert.severity === "critical" ? "critical" : "high";
             const repoLabel = alert.repo ? ` (${alert.repo})` : "";
+            const pkgName = alert.package_name?.trim() || "";
+            const rawTitle = alert.title.trim();
+            const dedupTitle =
+                pkgName && rawTitle.toLowerCase().startsWith(`${pkgName.toLowerCase()}:`)
+                    ? rawTitle.slice(pkgName.length + 1).trim()
+                    : rawTitle;
+            const subject = pkgName || formatSecuritySource(alert.source);
+            const cveTitle = dedupTitle ? `${subject}: ${dedupTitle}` : rawTitle || subject;
             await trigger(
                 {
                     fingerprint: fp,
                     category: "supply_chain",
                     severity: sev,
                     title: isSecret
-                        ? `GitHub Secret Scanning alert${repoLabel}: ${alert.title}`
-                        : `[${alert.severity.toUpperCase()}] ${alert.package_name ?? alert.source}${repoLabel}: ${alert.title}`,
+                        ? `GitHub Secret Scanning alert${repoLabel}: ${rawTitle}`
+                        : cveTitle,
                     description: isSecret
                         ? `Potential credential leak detected by GitHub Secret Scanning${repoLabel}. Rotate exposed credentials immediately.`
                         : `Vulnerability detected via ${alert.source}${repoLabel}${alert.package_name ? ` in ${alert.package_name}` : ""}${alert.fixed_version ? ` (fixed in ${alert.fixed_version})` : ""}.`,

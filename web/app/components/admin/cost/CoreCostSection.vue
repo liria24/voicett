@@ -10,11 +10,9 @@ import {
 } from "~~/shared/utils/format";
 
 import type { ChartSeries, ChartVerticalMarker } from "~/components/LineChart.vue";
-import type { CostBillingMode } from "~/composables/useCostBillingMode";
 
 const props = defineProps<{
     core: RailwayCostSnapshot | null;
-    billingMode: CostBillingMode;
     timeZone: string;
     timeZoneLabel: string;
     sectionMeta: string;
@@ -39,7 +37,7 @@ const includedCreditUsd = computed(() => {
     return typeof raw === "number" && raw > 0 ? raw : 0;
 });
 const hasBasePlan = computed(() => (props.core?.base_plan_usd ?? 0) > 0);
-const showBilledColumns = computed(() => props.billingMode === "billed" && hasBasePlan.value);
+const showBilledColumns = computed(() => hasBasePlan.value);
 
 const creditUsageRatio = computed(() => {
     if (!props.core?.available || includedCreditUsd.value <= 0) {
@@ -84,6 +82,7 @@ const creditProgressColor = computed<"neutral" | "warning" | "error">(() => {
 
                 <AdminEmptyState
                     v-else-if="!core || core.breakdown.length === 0"
+                    figure="drawer"
                     description="No billing data."
                     padding-class="py-8"
                 />

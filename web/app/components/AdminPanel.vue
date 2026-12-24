@@ -22,7 +22,39 @@ const refreshTooltip = computed(() => {
 });
 
 const isNavigating = ref(false);
+const showDelayedLoading = ref(false);
+let loadingDelayTimer: ReturnType<typeof setTimeout> | null = null;
 const nuxtApp = useNuxtApp();
+
+function clearLoadingTimer(): void {
+    if (loadingDelayTimer !== null) {
+        clearTimeout(loadingDelayTimer);
+        loadingDelayTimer = null;
+    }
+}
+
+watch(
+    () => Boolean(props.loading),
+    (active) => {
+        clearLoadingTimer();
+        if (!active) {
+            showDelayedLoading.value = false;
+            return;
+        }
+        if (!import.meta.client) {
+            return;
+        }
+        loadingDelayTimer = setTimeout(() => {
+            loadingDelayTimer = null;
+            if (props.loading) {
+                showDelayedLoading.value = true;
+            }
+        }, 180);
+    },
+    { immediate: true },
+);
+
+const showProgressBar = computed(() => isNavigating.value || showDelayedLoading.value);
 
 const stopStart = nuxtApp.hook("page:start", () => {
     isNavigating.value = true;
@@ -32,6 +64,7 @@ const stopFinish = nuxtApp.hook("page:finish", () => {
 });
 
 onBeforeUnmount(() => {
+    clearLoadingTimer();
     stopStart();
     stopFinish();
 });
@@ -107,7 +140,7 @@ onBeforeUnmount(() => {
                 </UDashboardNavbar>
 
                 <UProgress
-                    v-if="isNavigating"
+                    v-if="showProgressBar"
                     size="2xs"
                     color="neutral"
                     animation="carousel"

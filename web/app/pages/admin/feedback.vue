@@ -52,28 +52,52 @@ function setTabRef(id: FeedbackFilter, el: unknown): void {
 }
 
 const reqFetch = useRequestFetch();
-const { handleAuthFailure } = useAdminAuth();
+const { handleAuthFailure, handleFetchError } = useAdminAuth();
+let stateRevision = 0;
 
-const { data: initialFeedback } = await useAsyncData<AdminFeedbackListResponse | null>(
-    "admin-feedback-open",
-    () =>
-        adminClientCache.isFeedbackFresh("open", FEEDBACK_CACHE_TTL_MS)
-            ? Promise.resolve(adminClientCache.getFeedback("open"))
-            : adminClientCache.dedup("feedback:open:100", () =>
-                  reqFetch<AdminFeedbackListResponse>("/api/admin/feedback", {
-                      query: { status: "open", limit: 100 },
-                  }).catch(() => null),
-              ),
-);
+const { data: initialFeedback, pending: initialPending } =
+    await useAsyncData<AdminFeedbackListResponse | null>(
+        "admin-feedback-open",
+        () =>
+            adminClientCache.isFeedbackFresh("open", FEEDBACK_CACHE_TTL_MS)
+                ? Promise.resolve(adminClientCache.getFeedback("open"))
+                : adminClientCache
+                      .dedup("feedback:open:100", () =>
+                          reqFetch<AdminFeedbackListResponse>("/api/admin/feedback", {
+                              query: { status: "open", limit: 100 },
+                          }),
+                      )
+                      .catch((err: unknown) => {
+                          if (!handleFetchError(err) && import.meta.client) {
+                              errorMessage.value = "Failed to load feedback submissions.";
+                          }
+                          return null;
+                      }),
+        { lazy: true },
+    );
 
 const data = shallowRef<AdminFeedbackListResponse | null>(
     initialFeedback.value ?? adminClientCache.getFeedback("open"),
 );
-seedClientCache(
-    initialFeedback.value,
-    () => adminClientCache.isFeedbackFresh("open", FEEDBACK_CACHE_TTL_MS),
-    (v) => adminClientCache.setFeedback("open", v),
-);
+
+function applyInitialFeedback(next: AdminFeedbackListResponse | null | undefined): void {
+    if (!next || stateRevision > 0) {
+        return;
+    }
+    if (selectedFilter.value === "open") {
+        data.value = next;
+    }
+    seedClientCache(
+        next,
+        () => adminClientCache.isFeedbackFresh("open", FEEDBACK_CACHE_TTL_MS),
+        (v) => adminClientCache.setFeedback("open", v),
+    );
+}
+
+applyInitialFeedback(initialFeedback.value);
+watch(initialFeedback, (next) => {
+    applyInitialFeedback(next);
+});
 
 const filterTask = useAbortableTask();
 
@@ -90,6 +114,7 @@ function attachLinkedIssue(
     linkedIssue: FeedbackLinkedIssue,
     feedbackUpdate?: AdminFeedbackUpdateResponse,
 ): void {
+    stateRevision++;
     const currentFilter = selectedFilter.value;
     const currentData = data.value;
     if (!currentData || currentData.status !== currentFilter) {
@@ -221,6 +246,7 @@ async function submitCreateIssue(payload: FeedbackIssueSubmitPayload): Promise<v
 }
 
 async function loadFeedback(filter: FeedbackFilter, force = false): Promise<void> {
+    stateRevision++;
     selectedFilter.value = filter;
     errorMessage.value = null;
     const cached = adminClientCache.getFeedback(filter);
@@ -279,6 +305,7 @@ async function toggleStatus(item: AdminFeedbackItem): Promise<void> {
                 return;
             }
             const updated = (await res.json()) as AdminFeedbackUpdateResponse;
+            stateRevision++;
             const mergedUpdatedItem: AdminFeedbackItem = {
                 ...updated.item,
                 ...(item.linked_issue ? { linked_issue: item.linked_issue } : {}),
@@ -328,8 +355,9 @@ async function toggleStatus(item: AdminFeedbackItem): Promise<void> {
 
 onMounted(() => {
     if (
-        !data.value ||
-        !adminClientCache.isFeedbackFresh(selectedFilter.value, FEEDBACK_CACHE_TTL_MS)
+        !initialPending.value &&
+        (!data.value ||
+            !adminClientCache.isFeedbackFresh(selectedFilter.value, FEEDBACK_CACHE_TTL_MS))
     ) {
         void loadFeedback(selectedFilter.value, false);
     }
@@ -337,7 +365,9 @@ onMounted(() => {
 
 const counts = computed(() => data.value?.counts ?? { open: 0, resolved: 0, total: 0 });
 const items = computed(() => data.value?.items ?? []);
-const pending = computed(() => filterTask.loading.value && data.value === null);
+const pending = computed(
+    () => (initialPending.value || filterTask.loading.value) && data.value === null,
+);
 const issueCreationEnabled = computed(() => data.value?.issue_creation_enabled === true);
 const issueRepo = computed(() => data.value?.issue_repo ?? "liria24/voicett");
 
@@ -389,7 +419,7 @@ function onTabKeyDown(event: KeyboardEvent, currentIndex: number): void {
     <AdminPanel
         id="feedback"
         title="Feedback"
-        :loading="filterTask.loading.value"
+        :loading="initialPending || filterTask.loading.value"
         :last-updated="data?.timestamp"
         @refresh="loadFeedback(selectedFilter, true)"
     >

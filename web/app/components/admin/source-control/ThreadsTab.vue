@@ -46,6 +46,8 @@ const emit = defineEmits<{
 
     <AdminEmptyState
         v-else-if="(activeSnapshot !== null && !activeSnapshot.configured) || threads.length === 0"
+        figure="branches"
+        :figure-label="kind === 'pull_requests' ? 'No pull requests' : 'No issues'"
         :description="
             activeSnapshot !== null && !activeSnapshot.configured
                 ? 'Connect a GitHub App to inspect pull requests and issues.'
@@ -53,7 +55,7 @@ const emit = defineEmits<{
                   ? `No ${threadState} pull requests in this scope.`
                   : `No ${threadState} issues in this scope.`
         "
-        padding-class="py-16"
+        padding-class="py-12"
     />
 
     <ul v-else class="divide-y divide-neutral-100 dark:divide-neutral-900">

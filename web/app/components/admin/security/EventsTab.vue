@@ -18,8 +18,10 @@ defineProps<{
 <template>
     <AdminEmptyState
         v-if="events.length === 0"
+        figure="loupe"
+        figure-label="No security events"
         description="No recorded security events yet."
-        padding-class="py-16"
+        padding-class="py-12"
     />
 
     <div v-else class="overflow-x-auto">

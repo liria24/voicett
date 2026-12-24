@@ -44,42 +44,60 @@ const rangeOptions: readonly SegmentedOption<TimeRange>[] = [
 ];
 
 const reqFetch = useRequestFetch();
-const { handleAuthFailure } = useAdminAuth();
+const { handleAuthFailure, handleFetchError } = useAdminAuth();
+let stateRevision = 0;
 
-const { data: initialData } = await useAsyncData<UsageInitialPayload>(
+const { data: initialData, pending: initialPending } = await useAsyncData<UsageInitialPayload>(
     "admin-usage-initial",
     async () => {
         const range = selectedRange.value;
+        let failed = false;
+        const onErr = (err: unknown): null => {
+            if (!handleFetchError(err)) {
+                failed = true;
+            }
+            return null;
+        };
         const [ov, ts, g, act] = await Promise.all([
             adminClientCache.isOverviewFresh(OVERVIEW_CACHE_TTL_MS)
                 ? Promise.resolve(adminClientCache.getOverview())
-                : adminClientCache.dedup("overview", () =>
-                      reqFetch<OverviewEnvelope>("/api/admin/overview").catch(() => null),
-                  ),
+                : adminClientCache
+                      .dedup("overview", () => reqFetch<OverviewEnvelope>("/api/admin/overview"))
+                      .catch(onErr),
             adminClientCache.isSeriesFresh(range, RANGE_CACHE_TTL_MS)
                 ? Promise.resolve(adminClientCache.getSeries(range))
-                : adminClientCache.dedup(`timeseries:${range}`, () =>
-                      reqFetch<AdminTimeSeriesResponse>("/api/admin/timeseries", {
-                          query: { range },
-                      }).catch(() => null),
-                  ),
+                : adminClientCache
+                      .dedup(`timeseries:${range}`, () =>
+                          reqFetch<AdminTimeSeriesResponse>("/api/admin/timeseries", {
+                              query: { range },
+                          }),
+                      )
+                      .catch(onErr),
             adminClientCache.isGuildsFresh(range, RANGE_CACHE_TTL_MS)
                 ? Promise.resolve(adminClientCache.getGuilds(range))
-                : adminClientCache.dedup(`guilds:${range}:100`, () =>
-                      reqFetch<AdminGuildsResponse>("/api/admin/guilds", {
-                          query: { range, limit: 100 },
-                      }).catch(() => null),
-                  ),
+                : adminClientCache
+                      .dedup(`guilds:${range}:100`, () =>
+                          reqFetch<AdminGuildsResponse>("/api/admin/guilds", {
+                              query: { range, limit: 100 },
+                          }),
+                      )
+                      .catch(onErr),
             adminClientCache.isDailyActivityFresh(ACTIVITY_CACHE_TTL_MS)
                 ? Promise.resolve(adminClientCache.getDailyActivity())
-                : adminClientCache.dedup("activity:365", () =>
-                      reqFetch<AdminDailyActivityResponse>("/api/admin/activity", {
-                          query: { days: 365 },
-                      }).catch(() => null),
-                  ),
+                : adminClientCache
+                      .dedup("activity:365", () =>
+                          reqFetch<AdminDailyActivityResponse>("/api/admin/activity", {
+                              query: { days: 365 },
+                          }),
+                      )
+                      .catch(onErr),
         ]);
+        if (failed && import.meta.client && !ov && !ts && !g && !act) {
+            errorMessage.value = "Failed to load usage metrics. Try again shortly.";
+        }
         return { overview: ov, series: ts, guilds: g, activity: act };
     },
+    { lazy: true },
 );
 
 const envelope = shallowRef<OverviewEnvelope | null>(
@@ -95,26 +113,56 @@ const activity = shallowRef<AdminDailyActivityResponse | null>(
     initialData.value?.activity ?? adminClientCache.getDailyActivity(),
 );
 
-seedClientCache(
-    initialData.value?.overview,
-    () => adminClientCache.isOverviewFresh(OVERVIEW_CACHE_TTL_MS),
-    (v) => adminClientCache.setOverview(v),
-);
-seedClientCache(
-    initialData.value?.series,
-    () => adminClientCache.isSeriesFresh("7d", RANGE_CACHE_TTL_MS),
-    (v) => adminClientCache.setSeries("7d", v),
-);
-seedClientCache(
-    initialData.value?.guilds,
-    () => adminClientCache.isGuildsFresh("7d", RANGE_CACHE_TTL_MS),
-    (v) => adminClientCache.setGuilds("7d", v),
-);
-seedClientCache(
-    initialData.value?.activity,
-    () => adminClientCache.isDailyActivityFresh(ACTIVITY_CACHE_TTL_MS),
-    (v) => adminClientCache.setDailyActivity(v),
-);
+function applyInitialUsagePayload(payload: UsageInitialPayload | null | undefined): void {
+    if (!payload) {
+        return;
+    }
+    if (payload.overview) {
+        if (stateRevision === 0) {
+            envelope.value = payload.overview;
+        }
+        seedClientCache(
+            payload.overview,
+            () => adminClientCache.isOverviewFresh(OVERVIEW_CACHE_TTL_MS),
+            (v) => adminClientCache.setOverview(v),
+        );
+    }
+    if (payload.series) {
+        if (stateRevision === 0 && selectedRange.value === "7d") {
+            series.value = payload.series;
+        }
+        seedClientCache(
+            payload.series,
+            () => adminClientCache.isSeriesFresh("7d", RANGE_CACHE_TTL_MS),
+            (v) => adminClientCache.setSeries("7d", v),
+        );
+    }
+    if (payload.guilds) {
+        if (stateRevision === 0 && selectedRange.value === "7d") {
+            guilds.value = payload.guilds;
+        }
+        seedClientCache(
+            payload.guilds,
+            () => adminClientCache.isGuildsFresh("7d", RANGE_CACHE_TTL_MS),
+            (v) => adminClientCache.setGuilds("7d", v),
+        );
+    }
+    if (payload.activity) {
+        if (stateRevision === 0) {
+            activity.value = payload.activity;
+        }
+        seedClientCache(
+            payload.activity,
+            () => adminClientCache.isDailyActivityFresh(ACTIVITY_CACHE_TTL_MS),
+            (v) => adminClientCache.setDailyActivity(v),
+        );
+    }
+}
+
+applyInitialUsagePayload(initialData.value);
+watch(initialData, (payload) => {
+    applyInitialUsagePayload(payload);
+});
 
 // Keep base metadata/activity fetches independent from range toggles so switching 24h/7d/30d
 // never aborts an in-flight overview or 365d activity request.
@@ -122,6 +170,7 @@ const baseTask = useAbortableTask();
 const rangeTask = useAbortableTask();
 
 async function selectRange(range: TimeRange): Promise<void> {
+    stateRevision++;
     selectedRange.value = range;
     errorMessage.value = null;
     const cachedSeries = adminClientCache.getSeries(range);
@@ -183,6 +232,9 @@ async function selectRange(range: TimeRange): Promise<void> {
 }
 
 async function loadAll(force = false): Promise<void> {
+    if (force) {
+        stateRevision++;
+    }
     const range = selectedRange.value;
     errorMessage.value = null;
     const refreshParam = force ? "&refresh=1" : "";
@@ -300,7 +352,9 @@ async function loadAll(force = false): Promise<void> {
 }
 
 onMounted(() => {
-    void loadAll(false);
+    if (!initialPending.value) {
+        void loadAll(false);
+    }
 });
 
 const ov = computed(() => envelope.value?.overview ?? null);
@@ -386,17 +440,25 @@ const rangeCacheSummary = computed<UsageCacheSummary | null>(() => {
 });
 
 const lastUpdated = computed(() => series.value?.timestamp ?? envelope.value?.checked_at);
-const overviewPending = computed(() => baseTask.loading.value && envelope.value === null);
-const activityPending = computed(() => baseTask.loading.value && activity.value === null);
-const seriesPending = computed(() => rangeTask.loading.value && series.value === null);
-const guildsPending = computed(() => rangeTask.loading.value && guilds.value === null);
+const overviewPending = computed(
+    () => (initialPending.value || baseTask.loading.value) && envelope.value === null,
+);
+const activityPending = computed(
+    () => (initialPending.value || baseTask.loading.value) && activity.value === null,
+);
+const seriesPending = computed(
+    () => (initialPending.value || rangeTask.loading.value) && series.value === null,
+);
+const guildsPending = computed(
+    () => (initialPending.value || rangeTask.loading.value) && guilds.value === null,
+);
 </script>
 
 <template>
     <AdminPanel
         id="usage"
         title="Usage"
-        :loading="baseTask.loading.value || rangeTask.loading.value"
+        :loading="initialPending || baseTask.loading.value || rangeTask.loading.value"
         :last-updated="lastUpdated"
         @refresh="loadAll(true)"
     >

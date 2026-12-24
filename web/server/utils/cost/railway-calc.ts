@@ -9,6 +9,7 @@ import type {
 import { isRecord } from "../env";
 
 export const ROLLING_RUN_RATE_WINDOW_MS = 7 * 24 * 3600 * 1000;
+export const BURN_24H_WINDOW_MS = 24 * 3600 * 1000;
 const MIN_OBSERVED_WINDOW_MS = 15 * 60 * 1000;
 export const DEFAULT_CYCLE_DAYS = 30;
 const DAY_MS = 24 * 3600 * 1000;
@@ -57,6 +58,10 @@ export interface RunRateBreakdownResult {
     cycleForecastUsd: number;
     meteredCycleForecastUsd: number;
     observedHours: number;
+    metered24hUsd?: number;
+    dailyBurn24hUsd?: number;
+    dailyBurn7dUsd: number;
+    observed24hHours?: number;
     breakdown: RailwayCostBreakdownItem[];
 }
 
@@ -168,13 +173,16 @@ function parseUsageMap(raw: unknown): Map<string, number> {
  */
 export function calculateRailwayRunRateBreakdown(params: {
     recentUsageRaw: unknown;
+    recent24hUsageRaw?: unknown;
     cycleUsageRaw: unknown;
     nowMs: number;
     meta: CachedProjectMeta | null;
 }): RunRateBreakdownResult {
     const cycleMap = parseUsageMap(params.cycleUsageRaw);
     const recentRawMap = parseUsageMap(params.recentUsageRaw);
+    const recent24hMap = parseUsageMap(params.recent24hUsageRaw);
     const hasRecent = recentRawMap.size > 0;
+    const hasRecent24h = recent24hMap.size > 0 || Array.isArray(params.recent24hUsageRaw);
     const rateMap = hasRecent ? recentRawMap : cycleMap;
 
     const cycleDays = params.meta?.cycle_days ?? DEFAULT_CYCLE_DAYS;
@@ -260,6 +268,32 @@ export function calculateRailwayRunRateBreakdown(params: {
     const overageMonthlyUsd = roundUsd(Math.max(0, meteredMonthlyUsd - includedCreditUsd));
     const overageCycleUsd = roundUsd(Math.max(0, meteredCycleUsd - includedCreditUsd));
     const overageForecastUsd = roundUsd(Math.max(0, roundedMeteredForecast - includedCreditUsd));
+    const dailyBurn7dUsd = roundUsd(cycleDays > 0 ? meteredMonthlyUsd / cycleDays : 0);
+
+    let metered24hUsd: number | undefined;
+    let dailyBurn24hUsd: number | undefined;
+    let observed24hHours: number | undefined;
+    if (hasRecent24h) {
+        let raw24hUsd = 0;
+        for (const [measurement, val] of recent24hMap.entries()) {
+            const unitMeta = RAILWAY_UNIT_META[measurement];
+            if (unitMeta) {
+                raw24hUsd += val * unitMeta.usdPerUnit;
+            }
+        }
+        const rolling24hStartMs = params.nowMs - BURN_24H_WINDOW_MS;
+        const effective24hStartMs = Number.isFinite(projectCreatedMs)
+            ? Math.max(rolling24hStartMs, projectCreatedMs)
+            : rolling24hStartMs;
+        const raw24hElapsedMs = Math.max(0, params.nowMs - effective24hStartMs);
+        const observed24hMs = Math.min(
+            BURN_24H_WINDOW_MS,
+            Math.max(MIN_OBSERVED_WINDOW_MS, raw24hElapsedMs),
+        );
+        metered24hUsd = roundUsd(raw24hUsd);
+        dailyBurn24hUsd = roundUsd(raw24hUsd * (DAY_MS / observed24hMs));
+        observed24hHours = Math.round((observed24hMs / 3_600_000) * 10) / 10;
+    }
 
     return {
         basePlanUsd,
@@ -272,6 +306,10 @@ export function calculateRailwayRunRateBreakdown(params: {
         cycleForecastUsd: roundUsd(basePlanUsd + overageForecastUsd),
         meteredCycleForecastUsd: roundedMeteredForecast,
         observedHours: Math.round((observedMs / 3_600_000) * 10) / 10,
+        ...(metered24hUsd !== undefined ? { metered24hUsd } : {}),
+        ...(dailyBurn24hUsd !== undefined ? { dailyBurn24hUsd } : {}),
+        dailyBurn7dUsd,
+        ...(observed24hHours !== undefined ? { observed24hHours } : {}),
         breakdown,
     };
 }
