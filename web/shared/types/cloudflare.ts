@@ -40,8 +40,13 @@ export interface CloudflareWorkerSummary {
     requests: number;
     errors: number;
     subrequests: number;
+    cpu_p25_ms?: number;
     cpu_p50_ms: number;
+    cpu_p75_ms?: number;
+    cpu_p90_ms?: number;
     cpu_p99_ms: number;
+    cpu_p999_ms?: number;
+    estimated_cpu_mean_ms?: number;
 }
 
 export interface CloudflareBillingWindow {

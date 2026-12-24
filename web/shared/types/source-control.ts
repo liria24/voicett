@@ -119,6 +119,7 @@ export interface SourceControlRepoSummary extends SourceControlRepoInfo {
     pull_request_count: number;
     issue_count: number;
     security_alert_count: number;
+    security_sources?: SecurityScannerStatus[];
     latest_ci_state?: SourceControlCheckState;
 }
 

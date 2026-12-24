@@ -14,6 +14,7 @@ import type { FetchLike } from "./voicett-client";
 const RAILWAY_GRAPHQL_ENDPOINT = "https://backboard.railway.com/graphql/v2";
 const RAILWAY_TIMEOUT_MS = 8000;
 const RAILWAY_CACHE_TTL_MS = 120_000;
+export const RAILWAY_DEGRADED_CACHE_TTL_MS = 20_000;
 const RAILWAY_EMPTY_METRICS_TTL_MS = 60_000;
 const MAX_RAILWAY_CACHE_ENTRIES = 64;
 // Plan & billing cycle metadata rarely changes, so cache for 6 hours (auto-invalidated on cycle rollover).
@@ -276,6 +277,7 @@ async function executeRailwayGraphQL(
             signal: controller.signal,
         });
         if (!res.ok) {
+            await res.body?.cancel().catch(() => undefined);
             throw new Error(`Railway GraphQL HTTP ${res.status}`);
         }
         const raw: unknown = await res.json();
@@ -437,12 +439,16 @@ export function calculateRailwayRunRateBreakdown(params: {
             ? Math.max(cycleStartMs, projectCreatedMs)
             : cycleStartMs;
     } else {
-        effectiveStartMs = params.nowMs - ROLLING_RUN_RATE_WINDOW_MS;
+        const fallbackStartMs = params.nowMs - cycleMs;
+        effectiveStartMs = Number.isFinite(projectCreatedMs)
+            ? Math.max(fallbackStartMs, projectCreatedMs)
+            : fallbackStartMs;
     }
 
     const rawElapsedMs = Math.max(0, params.nowMs - effectiveStartMs);
+    const maxObservedWindowMs = hasRecent ? ROLLING_RUN_RATE_WINDOW_MS : cycleMs;
     const observedMs = Math.min(
-        ROLLING_RUN_RATE_WINDOW_MS,
+        maxObservedWindowMs,
         Math.max(MIN_OBSERVED_WINDOW_MS, rawElapsedMs),
     );
     const runRateMultiplier = cycleMs / observedMs;
@@ -787,9 +793,32 @@ export async function fetchRailwayCostSnapshot(
     let cachedMetrics: CachedMetricsSnapshot | null = null;
     if (!options?.refresh) {
         [cachedCore, cachedMetrics] = await Promise.all([
-            readCache(coreMemoryCache, edgeCache, "core", coreKey, cacheOrigin, nowMs),
+            readCache(coreMemoryCache, edgeCache, "core", coreKey, cacheOrigin, nowMs, (val) =>
+                computeRemainingExpiry(
+                    val.fetched_at,
+                    val.error ? RAILWAY_DEGRADED_CACHE_TTL_MS : RAILWAY_CACHE_TTL_MS,
+                    nowMs,
+                ),
+            ),
             includeMetrics
-                ? readCache(metricsMemoryCache, edgeCache, "metrics", metricsKey, cacheOrigin, nowMs)
+                ? readCache(
+                      metricsMemoryCache,
+                      edgeCache,
+                      "metrics",
+                      metricsKey,
+                      cacheOrigin,
+                      nowMs,
+                      (val) =>
+                          computeRemainingExpiry(
+                              val.fetched_at,
+                              val.error
+                                  ? RAILWAY_DEGRADED_CACHE_TTL_MS
+                                  : val.metrics.length > 0
+                                    ? RAILWAY_CACHE_TTL_MS
+                                    : RAILWAY_EMPTY_METRICS_TTL_MS,
+                              nowMs,
+                          ),
+                  )
                 : Promise.resolve(null),
         ]);
         if (cachedCore && (!includeMetrics || cachedMetrics)) {
@@ -872,17 +901,26 @@ export async function fetchRailwayCostSnapshot(
         const coreErrors: string[] = [];
         const [res, meta] = await Promise.all([
             executeRailwayGraphQL(token, query, variables, fetchImpl).catch((err: unknown) => {
-                coreErrors.push(err instanceof Error ? err.message : "railway core query failed");
+                console.warn("[railway-client] core GraphQL request failed", err);
+                const httpMatch =
+                    err instanceof Error ? /^Railway GraphQL HTTP (\d+)$/.exec(err.message) : null;
+                coreErrors.push(
+                    httpMatch
+                        ? `Railway API returned HTTP ${httpMatch[1]}.`
+                        : "Railway billing query failed.",
+                );
                 return null;
             }),
             loadMeta(),
         ]);
         if (res?.errors && res.errors.length > 0) {
-            for (const e of res.errors) {
-                if (e.message) {
-                    coreErrors.push(e.message);
-                }
-            }
+            console.warn("[railway-client] core GraphQL errors", res.errors);
+            const hasAuthErr = res.errors.some(
+                (e) =>
+                    typeof e.message === "string" &&
+                    /\b(?:not authorized|unauthorized|forbidden)\b/i.test(e.message),
+            );
+            coreErrors.push(hasAuthErr ? "Not Authorized" : "Railway API returned an error.");
         }
         const parsedCost = calculateRailwayRunRateBreakdown({
             recentUsageRaw: res?.data?.recentUsage,
@@ -919,6 +957,7 @@ export async function fetchRailwayCostSnapshot(
             deployments,
         };
         if (coreAvailable) {
+            const coreTtlMs = result.error ? RAILWAY_DEGRADED_CACHE_TTL_MS : RAILWAY_CACHE_TTL_MS;
             writeCache(
                 coreMemoryCache,
                 edgeCache,
@@ -926,7 +965,7 @@ export async function fetchRailwayCostSnapshot(
                 coreKey,
                 cacheOrigin,
                 result,
-                nowMs + RAILWAY_CACHE_TTL_MS,
+                nowMs + coreTtlMs,
                 nowMs,
                 options?.waitUntil,
             );
@@ -959,16 +998,29 @@ export async function fetchRailwayCostSnapshot(
                   },
                   fetchImpl,
               ).catch((err: unknown) => {
-                  metricsErrors.push(err instanceof Error ? err.message : "metrics failed");
+                  console.warn("[railway-client] metrics GraphQL request failed", err);
+                  const httpMatch =
+                      err instanceof Error
+                          ? /^Railway GraphQL HTTP (\d+)$/.exec(err.message)
+                          : null;
+                  metricsErrors.push(
+                      httpMatch
+                          ? `Railway metrics returned HTTP ${httpMatch[1]}.`
+                          : "Railway metrics query failed.",
+                  );
                   return null;
               })
             : null;
         if (metricsRes?.errors && metricsRes.errors.length > 0) {
-            for (const e of metricsRes.errors) {
-                if (e.message) {
-                    metricsErrors.push(e.message);
-                }
-            }
+            console.warn("[railway-client] metrics GraphQL errors", metricsRes.errors);
+            const hasAuthErr = metricsRes.errors.some(
+                (e) =>
+                    typeof e.message === "string" &&
+                    /\b(?:not authorized|unauthorized|forbidden)\b/i.test(e.message),
+            );
+            metricsErrors.push(
+                hasAuthErr ? "Not Authorized" : "Railway metrics API returned an error.",
+            );
         }
         const metrics = parseRailwayMetrics(metricsRes?.data?.metrics);
         const result: CachedMetricsSnapshot = {
@@ -978,9 +1030,11 @@ export async function fetchRailwayCostSnapshot(
         };
         if (metrics.length > 0 || !environmentId || metricsErrors.length === 0) {
             const ttlMs =
-                metrics.length > 0 || !environmentId
-                    ? RAILWAY_CACHE_TTL_MS
-                    : RAILWAY_EMPTY_METRICS_TTL_MS;
+                metricsErrors.length > 0
+                    ? RAILWAY_DEGRADED_CACHE_TTL_MS
+                    : metrics.length > 0 || !environmentId
+                      ? RAILWAY_CACHE_TTL_MS
+                      : RAILWAY_EMPTY_METRICS_TTL_MS;
             writeCache(
                 metricsMemoryCache,
                 edgeCache,

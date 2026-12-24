@@ -191,26 +191,15 @@ export async function acquireVoicettAuthToken(
     );
 }
 
-async function fetchWithTimeout(
-    fetchImpl: FetchLike,
-    url: string,
-    init: RequestInit,
-    timeoutMs: number,
-): Promise<Response> {
-    const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), timeoutMs);
-    try {
-        return await fetchImpl(url, { ...init, signal: controller.signal });
-    } finally {
-        clearTimeout(timer);
-    }
-}
-
 interface RequestVoicettResult<T> {
     data: T;
     latencyMs: number;
     etag?: string;
     notModified: boolean;
+}
+
+async function cancelResponseBody(res: Response): Promise<void> {
+    await res.body?.cancel().catch(() => undefined);
 }
 
 async function requestVoicettJson<T>(
@@ -264,43 +253,67 @@ async function requestVoicettJson<T>(
         }
 
         const started = Date.now();
-        let res: Response;
+        const controller = new AbortController();
+        const timer = setTimeout(() => controller.abort(), timeoutMs);
         try {
-            res = await fetchWithTimeout(
-                fetchImpl,
-                url,
-                { method, headers, body: bodyStr },
-                timeoutMs,
-            );
-        } catch (err) {
-            const message = err instanceof Error ? err.message : "network error";
-            throw new VoicettApiError(
-                502,
-                "upstream_unreachable",
-                `voicett unreachable: ${message}`,
-            );
-        }
+            let res: Response;
+            try {
+                res = await fetchImpl(url, {
+                    method,
+                    headers,
+                    body: bodyStr,
+                    signal: controller.signal,
+                });
+            } catch (err) {
+                const message = err instanceof Error ? err.message : "network error";
+                throw new VoicettApiError(
+                    502,
+                    "upstream_unreachable",
+                    `voicett unreachable: ${message}`,
+                );
+            }
 
-        const latencyMs = Math.max(0, Date.now() - started);
-        const etag = res.headers.get("etag") ?? undefined;
-        if (res.status === 304 && options?.cachedValue !== undefined) {
-            return {
-                data: options.cachedValue,
-                latencyMs,
-                etag: etag ?? options.ifNoneMatch,
-                notModified: true,
-            };
-        }
-        if (!res.ok) {
-            throw new VoicettApiError(
-                res.status,
-                "upstream_http_error",
-                `voicett returned HTTP ${res.status}`,
-            );
-        }
+            const latencyMs = Math.max(0, Date.now() - started);
+            const etag = res.headers.get("etag") ?? undefined;
+            if (res.status === 304 && options?.cachedValue !== undefined) {
+                await cancelResponseBody(res);
+                return {
+                    data: options.cachedValue,
+                    latencyMs,
+                    etag: etag ?? options.ifNoneMatch,
+                    notModified: true,
+                };
+            }
+            if (!res.ok) {
+                await cancelResponseBody(res);
+                throw new VoicettApiError(
+                    res.status,
+                    "upstream_http_error",
+                    `voicett returned HTTP ${res.status}`,
+                );
+            }
 
-        const data = (await res.json()) as T;
-        return { data, latencyMs, etag, notModified: false };
+            try {
+                const data = (await res.json()) as T;
+                return { data, latencyMs, etag, notModified: false };
+            } catch (err) {
+                if (controller.signal.aborted) {
+                    throw new VoicettApiError(
+                        502,
+                        "upstream_unreachable",
+                        "voicett response body timed out",
+                    );
+                }
+                const message = err instanceof Error ? err.message : "invalid json";
+                throw new VoicettApiError(
+                    502,
+                    "upstream_invalid_response",
+                    `voicett returned invalid JSON: ${message}`,
+                );
+            }
+        } finally {
+            clearTimeout(timer);
+        }
     };
 
     try {
@@ -440,6 +453,7 @@ export async function fetchVoicettOverviewEnvelope(
                     etag: overviewRes.etag,
                 };
             } catch (err) {
+                console.warn("[voicett-client] overview request failed", err);
                 const isUnreachable =
                     err instanceof VoicettApiError && err.code === "upstream_unreachable";
                 const healthProbe = isUnreachable
@@ -449,12 +463,18 @@ export async function fetchVoicettOverviewEnvelope(
                           opts.fetchImpl,
                           FALLBACK_HEALTH_TIMEOUT_MS,
                       ).catch(() => null);
-                const message =
-                    err instanceof VoicettApiError
-                        ? `${err.code} (${err.status})`
-                        : err instanceof Error
-                          ? err.message
-                          : "unknown error";
+                let message = "Unable to fetch bot overview.";
+                if (err instanceof VoicettApiError) {
+                    if (err.code === "upstream_unreachable") {
+                        message = "Bot API is currently unreachable.";
+                    } else if (err.code === "upstream_http_error") {
+                        message = `Bot API returned HTTP ${err.status}.`;
+                    } else if (err.code === "upstream_invalid_response") {
+                        message = "Bot API returned an invalid response.";
+                    } else {
+                        message = `Bot API unavailable (HTTP ${err.status}).`;
+                    }
+                }
                 return {
                     value: {
                         online: healthProbe !== null,

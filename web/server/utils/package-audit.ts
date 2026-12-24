@@ -11,7 +11,12 @@ import type {
 } from "../../shared/types/source-control";
 import { sortSecurityAlertsBySeverity } from "../../shared/utils/security-alerts";
 import { type EnvRecord, isRecord } from "./env";
-import { invalidateSwrMemoryCache, readSwrCache, writeSwrCache } from "./source-control-cache";
+import {
+    invalidateSwrMemoryCache,
+    readSwrCache,
+    scheduleSwrRevalidation,
+    writeSwrCache,
+} from "./source-control-cache";
 import {
     getCachedInstallationToken,
     makeRepoRef,
@@ -25,17 +30,20 @@ import type { FetchLike } from "./voicett-client";
 export const PACKAGE_AUDIT_CACHE_TTL_MS = 6 * 60 * 60 * 1000; // 6 hours
 export const PACKAGE_AUDIT_DEGRADED_CACHE_TTL_MS = 5 * 60 * 1000; // 5 minutes for partial failures
 export const PACKAGE_AUDIT_STALE_GRACE_MS = 48 * 60 * 60 * 1000; // 48 hours SWR grace
-export const MAX_REGISTRY_LOOKUPS = 160;
+export const MAX_REGISTRY_LOOKUPS = 80;
+export const MAX_PACKAGE_AUDIT_SUBREQUESTS = 200;
 const MAX_OSV_DETAIL_FETCHES = 10;
 const OSV_DETAIL_CACHE_TTL_MS = 24 * 60 * 60 * 1000; // 24 hours
 const REGISTRY_ITEM_CACHE_TTL_MS = 6 * 60 * 60 * 1000; // 6 hours per-package cache
+export const REGISTRY_NEGATIVE_CACHE_TTL_MS = 60 * 60 * 1000; // 1 hour negative cache for 404/unpublished
 const REGISTRY_CONCURRENCY = 12;
 const REGISTRY_TIMEOUT_MS = 4_500;
 const OSV_TIMEOUT_MS = 6_000;
 const GITHUB_MANIFEST_TIMEOUT_MS = 10_000;
 const DEFAULT_EDGE_CACHE_ORIGIN = "https://voicett.liria.me";
-const MAX_OSV_DETAIL_CACHE_ENTRIES = 128;
-const MAX_REGISTRY_MEMORY_ENTRIES = 512;
+export const MAX_OSV_DETAIL_CACHE_ENTRIES = 128;
+export const MAX_REGISTRY_MEMORY_ENTRIES = 512;
+const SWR_WRITE_SUBREQUEST_RESERVE = 2;
 
 const MANIFEST_SPECS = [
     { path: "go.mod", alias: "goMod", kind: "gomod" },
@@ -69,6 +77,47 @@ interface MemoryCacheEntry<T> {
 interface RegistryLookupResult {
     latestVersion: string | null;
     error?: string;
+    negativeCacheable?: boolean;
+    budgetExhausted?: boolean;
+}
+
+/**
+ * Tracks combined external fetch + Cloudflare Cache API subrequests per invocation so
+ * cold package audits always stay safely below Workers runtime subrequest caps.
+ */
+export class SubrequestBudget {
+    private used = 0;
+    readonly limit: number;
+
+    constructor(limit: number) {
+        this.limit = Math.max(0, Math.trunc(limit));
+    }
+
+    get consumed(): number {
+        return this.used;
+    }
+
+    get remaining(): number {
+        return Math.max(0, this.limit - this.used);
+    }
+
+    tryConsume(count = 1, reserve = 0): boolean {
+        if (count <= 0) {
+            return true;
+        }
+        if (this.used + count + reserve > this.limit) {
+            return false;
+        }
+        this.used += count;
+        return true;
+    }
+
+    refund(count = 1): void {
+        if (count <= 0) {
+            return;
+        }
+        this.used = Math.max(0, this.used - count);
+    }
 }
 
 const osvDetailMemoryCache = new Map<string, MemoryCacheEntry<Record<string, unknown>>>();
@@ -103,6 +152,32 @@ function scheduleWork(
     }
 }
 
+function setBoundedExpiringCache<T>(
+    map: Map<string, MemoryCacheEntry<T>>,
+    key: string,
+    entry: MemoryCacheEntry<T>,
+    nowMs: number,
+    maxEntries: number,
+): void {
+    map.delete(key);
+    map.set(key, entry);
+    if (map.size <= maxEntries) {
+        return;
+    }
+    for (const [candidateKey, candidate] of map) {
+        if (candidate.expiresAt <= nowMs) {
+            map.delete(candidateKey);
+        }
+    }
+    while (map.size > maxEntries) {
+        const oldest = map.keys().next().value;
+        if (oldest === undefined) {
+            break;
+        }
+        map.delete(oldest);
+    }
+}
+
 function isDegradedPackageSnapshot(snapshot: SourceControlPackagesSnapshot): boolean {
     if (snapshot.error || snapshot.osv_status.status === "error") {
         return true;
@@ -119,26 +194,62 @@ function isDegradedPackageSnapshot(snapshot: SourceControlPackagesSnapshot): boo
     return lookupErrors / snapshot.dependencies.length > 0.25;
 }
 
+function readOsvDetailMemory(vulnId: string, nowMs: number): Record<string, unknown> | null {
+    const mem = osvDetailMemoryCache.get(vulnId);
+    if (!mem) {
+        return null;
+    }
+    if (mem.expiresAt > nowMs) {
+        osvDetailMemoryCache.delete(vulnId);
+        osvDetailMemoryCache.set(vulnId, mem);
+        return mem.value;
+    }
+    osvDetailMemoryCache.delete(vulnId);
+    return null;
+}
+
 async function readOsvDetailCache(
     vulnId: string,
     edgeCache: Cache | null,
     nowMs: number,
 ): Promise<Record<string, unknown> | null> {
-    const mem = osvDetailMemoryCache.get(vulnId);
-    if (mem && mem.expiresAt > nowMs) {
-        return mem.value;
+    const memHit = readOsvDetailMemory(vulnId, nowMs);
+    if (memHit) {
+        return memHit;
     }
     if (edgeCache) {
         try {
             const cachedRes = await edgeCache.match(edgeCacheRequest("osv-vuln", vulnId));
             if (cachedRes) {
-                const parsed: unknown = await cachedRes.json();
-                if (isRecord(parsed)) {
-                    osvDetailMemoryCache.set(vulnId, {
-                        value: parsed,
-                        expiresAt: nowMs + OSV_DETAIL_CACHE_TTL_MS,
-                    });
-                    return parsed;
+                const raw: unknown = await cachedRes.json();
+                if (
+                    isRecord(raw) &&
+                    "value" in raw &&
+                    isRecord(raw.value) &&
+                    typeof raw.expiresAt === "number"
+                ) {
+                    if (raw.expiresAt > nowMs) {
+                        setBoundedExpiringCache(
+                            osvDetailMemoryCache,
+                            vulnId,
+                            { value: raw.value, expiresAt: raw.expiresAt },
+                            nowMs,
+                            MAX_OSV_DETAIL_CACHE_ENTRIES,
+                        );
+                        return raw.value;
+                    }
+                    return null;
+                }
+                // Backward compatibility with legacy un-enveloped Edge Cache entries.
+                if (isRecord(raw)) {
+                    setBoundedExpiringCache(
+                        osvDetailMemoryCache,
+                        vulnId,
+                        { value: raw, expiresAt: nowMs + OSV_DETAIL_CACHE_TTL_MS },
+                        nowMs,
+                        MAX_OSV_DETAIL_CACHE_ENTRIES,
+                    );
+                    return raw;
                 }
             }
         } catch {
@@ -154,23 +265,23 @@ function writeOsvDetailCache(
     value: Record<string, unknown>,
     nowMs: number,
     waitUntilFn?: (promise: Promise<unknown>) => void,
+    budget?: SubrequestBudget,
 ): void {
-    osvDetailMemoryCache.delete(vulnId);
-    osvDetailMemoryCache.set(vulnId, { value, expiresAt: nowMs + OSV_DETAIL_CACHE_TTL_MS });
-    while (osvDetailMemoryCache.size > MAX_OSV_DETAIL_CACHE_ENTRIES) {
-        const oldest = osvDetailMemoryCache.keys().next().value;
-        if (oldest === undefined) {
-            break;
-        }
-        osvDetailMemoryCache.delete(oldest);
-    }
-    if (edgeCache) {
+    const expiresAt = nowMs + OSV_DETAIL_CACHE_TTL_MS;
+    setBoundedExpiringCache(
+        osvDetailMemoryCache,
+        vulnId,
+        { value, expiresAt },
+        nowMs,
+        MAX_OSV_DETAIL_CACHE_ENTRIES,
+    );
+    if (edgeCache && (!budget || budget.tryConsume(1, SWR_WRITE_SUBREQUEST_RESERVE))) {
         const maxAgeSeconds = Math.floor(OSV_DETAIL_CACHE_TTL_MS / 1000);
         scheduleWork(
             edgeCache
                 .put(
                     edgeCacheRequest("osv-vuln", vulnId),
-                    new Response(JSON.stringify(value), {
+                    new Response(JSON.stringify({ value, expiresAt }), {
                         headers: {
                             "Content-Type": "application/json",
                             "Cache-Control": `public, max-age=${maxAgeSeconds}`,
@@ -183,29 +294,75 @@ function writeOsvDetailCache(
     }
 }
 
+function readRegistryItemMemory(key: string, nowMs: number): RegistryLookupResult | null {
+    const mem = registryItemMemoryCache.get(key);
+    if (!mem) {
+        return null;
+    }
+    if (mem.expiresAt > nowMs) {
+        registryItemMemoryCache.delete(key);
+        registryItemMemoryCache.set(key, mem);
+        return mem.value;
+    }
+    registryItemMemoryCache.delete(key);
+    return null;
+}
+
 async function readRegistryItemCache(
     key: string,
     edgeCache: Cache | null,
     nowMs: number,
 ): Promise<RegistryLookupResult | null> {
-    const mem = registryItemMemoryCache.get(key);
-    if (mem && mem.expiresAt > nowMs) {
-        return mem.value;
+    const memHit = readRegistryItemMemory(key, nowMs);
+    if (memHit) {
+        return memHit;
     }
     if (edgeCache) {
         try {
             const res = await edgeCache.match(edgeCacheRequest("registry-latest", key));
             if (res) {
                 const raw: unknown = await res.json();
-                if (isRecord(raw) && (typeof raw.latestVersion === "string" || raw.latestVersion === null)) {
+                if (
+                    isRecord(raw) &&
+                    "value" in raw &&
+                    isRecord(raw.value) &&
+                    typeof raw.expiresAt === "number" &&
+                    (typeof raw.value.latestVersion === "string" ||
+                        raw.value.latestVersion === null)
+                ) {
+                    if (raw.expiresAt <= nowMs) {
+                        return null;
+                    }
+                    const value: RegistryLookupResult = {
+                        latestVersion: raw.value.latestVersion,
+                        error:
+                            typeof raw.value.error === "string" ? raw.value.error : undefined,
+                    };
+                    setBoundedExpiringCache(
+                        registryItemMemoryCache,
+                        key,
+                        { value, expiresAt: raw.expiresAt },
+                        nowMs,
+                        MAX_REGISTRY_MEMORY_ENTRIES,
+                    );
+                    return value;
+                }
+                // Backward compatibility with legacy un-enveloped Edge Cache entries.
+                if (
+                    isRecord(raw) &&
+                    (typeof raw.latestVersion === "string" || raw.latestVersion === null)
+                ) {
                     const value: RegistryLookupResult = {
                         latestVersion: raw.latestVersion,
                         error: typeof raw.error === "string" ? raw.error : undefined,
                     };
-                    registryItemMemoryCache.set(key, {
-                        value,
-                        expiresAt: nowMs + REGISTRY_ITEM_CACHE_TTL_MS,
-                    });
+                    setBoundedExpiringCache(
+                        registryItemMemoryCache,
+                        key,
+                        { value, expiresAt: nowMs + REGISTRY_ITEM_CACHE_TTL_MS },
+                        nowMs,
+                        MAX_REGISTRY_MEMORY_ENTRIES,
+                    );
                     return value;
                 }
             }
@@ -222,26 +379,36 @@ function writeRegistryItemCache(
     value: RegistryLookupResult,
     nowMs: number,
     waitUntilFn?: (promise: Promise<unknown>) => void,
+    budget?: SubrequestBudget,
 ): void {
-    if (!value.latestVersion) {
+    const ttlMs = value.latestVersion
+        ? REGISTRY_ITEM_CACHE_TTL_MS
+        : value.negativeCacheable
+          ? REGISTRY_NEGATIVE_CACHE_TTL_MS
+          : 0;
+    if (ttlMs <= 0) {
         return;
     }
-    registryItemMemoryCache.delete(key);
-    registryItemMemoryCache.set(key, { value, expiresAt: nowMs + REGISTRY_ITEM_CACHE_TTL_MS });
-    while (registryItemMemoryCache.size > MAX_REGISTRY_MEMORY_ENTRIES) {
-        const oldest = registryItemMemoryCache.keys().next().value;
-        if (oldest === undefined) {
-            break;
-        }
-        registryItemMemoryCache.delete(oldest);
-    }
-    if (edgeCache) {
-        const maxAgeSeconds = Math.floor(REGISTRY_ITEM_CACHE_TTL_MS / 1000);
+
+    const stored: RegistryLookupResult = {
+        latestVersion: value.latestVersion,
+        ...(value.error ? { error: value.error } : {}),
+    };
+    const expiresAt = nowMs + ttlMs;
+    setBoundedExpiringCache(
+        registryItemMemoryCache,
+        key,
+        { value: stored, expiresAt },
+        nowMs,
+        MAX_REGISTRY_MEMORY_ENTRIES,
+    );
+    if (edgeCache && (!budget || budget.tryConsume(1, SWR_WRITE_SUBREQUEST_RESERVE))) {
+        const maxAgeSeconds = Math.max(60, Math.floor(ttlMs / 1000));
         scheduleWork(
             edgeCache
                 .put(
                     edgeCacheRequest("registry-latest", key),
-                    new Response(JSON.stringify(value), {
+                    new Response(JSON.stringify({ value: stored, expiresAt }), {
                         headers: {
                             "Content-Type": "application/json",
                             "Cache-Control": `public, max-age=${maxAgeSeconds}`,
@@ -252,6 +419,16 @@ function writeRegistryItemCache(
             waitUntilFn,
         );
     }
+}
+
+export function getPackageAuditMemoryCacheSizesForTest(): {
+    osvDetails: number;
+    registryItems: number;
+} {
+    return {
+        osvDetails: osvDetailMemoryCache.size,
+        registryItems: registryItemMemoryCache.size,
+    };
 }
 
 export function resetPackageAuditCacheForTest(): void {
@@ -435,19 +612,62 @@ export function classifyPackageUpdate(
     return "patch";
 }
 
+interface GoReplaceRule {
+    oldPath: string;
+    oldVersion?: string;
+    newTarget: string;
+    newVersion?: string;
+    isLocal: boolean;
+}
+
+function parseGoReplaceRule(code: string): GoReplaceRule | null {
+    const arrowIdx = code.indexOf("=>");
+    if (arrowIdx <= 0) {
+        return null;
+    }
+    const leftTokens = code.slice(0, arrowIdx).trim().split(/\s+/).filter(Boolean);
+    const rightTokens = code.slice(arrowIdx + 2).trim().split(/\s+/).filter(Boolean);
+    if (leftTokens.length === 0 || rightTokens.length === 0) {
+        return null;
+    }
+    const oldPath = leftTokens[0]!;
+    const oldVersion = leftTokens[1];
+    const newTarget = rightTokens[0]!;
+    const newVersion = rightTokens[1];
+    const isLocal =
+        !newVersion ||
+        newTarget.startsWith("./") ||
+        newTarget.startsWith("../") ||
+        newTarget.startsWith("/");
+    return {
+        oldPath,
+        oldVersion,
+        newTarget,
+        newVersion,
+        isLocal,
+    };
+}
+
 export function parseGoMod(content: string, repo = ""): ParsedManifestDependency[] {
     const out: ParsedManifestDependency[] = [];
+    const replaces: GoReplaceRule[] = [];
     const lines = content.split(/\r?\n/);
-    let inRequireBlock = false;
+    let blockMode: "none" | "require" | "replace" = "none";
 
     for (const rawLine of lines) {
         const trimmed = rawLine.trim();
         if (!trimmed || trimmed.startsWith("//")) {
             continue;
         }
-        if (inRequireBlock) {
-            if (trimmed === ")") {
-                inRequireBlock = false;
+        const commentIdx = trimmed.indexOf("//");
+        const code = (commentIdx >= 0 ? trimmed.slice(0, commentIdx) : trimmed).trim();
+        if (!code) {
+            continue;
+        }
+
+        if (blockMode === "require") {
+            if (code === ")") {
+                blockMode = "none";
                 continue;
             }
             const parsed = parseGoRequireEntry(trimmed, repo);
@@ -456,20 +676,69 @@ export function parseGoMod(content: string, repo = ""): ParsedManifestDependency
             }
             continue;
         }
-        if (/^require\s*\($/.test(trimmed)) {
-            inRequireBlock = true;
+        if (blockMode === "replace") {
+            if (code === ")") {
+                blockMode = "none";
+                continue;
+            }
+            const rule = parseGoReplaceRule(code);
+            if (rule) {
+                replaces.push(rule);
+            }
             continue;
         }
-        if (trimmed.startsWith("require ")) {
-            const rest = trimmed.slice("require ".length).trim();
+
+        if (/^require\s*\($/.test(code)) {
+            blockMode = "require";
+            continue;
+        }
+        if (/^replace\s*\($/.test(code)) {
+            blockMode = "replace";
+            continue;
+        }
+        if (code.startsWith("require ")) {
+            const rest = trimmed.slice(trimmed.indexOf("require") + "require".length).trim();
             const parsed = parseGoRequireEntry(rest, repo);
             if (parsed) {
                 out.push(parsed);
             }
+            continue;
+        }
+        if (code.startsWith("replace ")) {
+            const rule = parseGoReplaceRule(code.slice("replace ".length).trim());
+            if (rule) {
+                replaces.push(rule);
+            }
         }
     }
 
-    return out;
+    if (replaces.length === 0) {
+        return out;
+    }
+
+    const resolved: ParsedManifestDependency[] = [];
+    for (const dep of out) {
+        // Specific version replace takes precedence over wildcard module replace.
+        const matchedRule =
+            replaces.find((r) => r.oldPath === dep.name && r.oldVersion === dep.currentSpec) ??
+            replaces.find((r) => r.oldPath === dep.name && !r.oldVersion);
+        if (!matchedRule) {
+            resolved.push(dep);
+            continue;
+        }
+        if (matchedRule.isLocal || !matchedRule.newVersion) {
+            // Skip local filesystem replacements so registries/OSV aren't queried with stale versions.
+            continue;
+        }
+        resolved.push({
+            ...dep,
+            name: matchedRule.newTarget,
+            currentSpec: matchedRule.newVersion,
+            currentVersion: parseSemver(matchedRule.newVersion) ? matchedRule.newVersion : null,
+        });
+    }
+
+    return resolved;
 }
 
 function parseGoRequireEntry(line: string, repo: string): ParsedManifestDependency | null {
@@ -577,17 +846,309 @@ function stripTomlComment(line: string): string {
     return line;
 }
 
-function extractInlineTomlStringField(body: string, field: string): string | null {
-    const pattern = new RegExp(`\\b${field}\\s*=\\s*(?:"([^"]+)"|'([^']+)')`);
-    const match = pattern.exec(body);
-    return match ? (match[1] ?? match[2] ?? null) : null;
+function countBraceDelta(line: string): number {
+    let delta = 0;
+    let inDouble = false;
+    let inSingle = false;
+    let escaped = false;
+    for (let i = 0; i < line.length; i++) {
+        const ch = line.charAt(i);
+        if (escaped) {
+            escaped = false;
+            continue;
+        }
+        if (inDouble) {
+            if (ch === "\\") {
+                escaped = true;
+            } else if (ch === '"') {
+                inDouble = false;
+            }
+            continue;
+        }
+        if (inSingle) {
+            if (ch === "'") {
+                inSingle = false;
+            }
+            continue;
+        }
+        if (ch === '"') {
+            inDouble = true;
+        } else if (ch === "'") {
+            inSingle = true;
+        } else if (ch === "{") {
+            delta++;
+        } else if (ch === "}") {
+            delta--;
+        }
+    }
+    return delta;
+}
+
+function readTomlQuotedString(
+    input: string,
+    startIdx: number,
+): { value: string; nextIdx: number } | null {
+    const quote = input.charAt(startIdx);
+    if (quote !== '"' && quote !== "'") {
+        return null;
+    }
+    let out = "";
+    let i = startIdx + 1;
+    while (i < input.length) {
+        const ch = input.charAt(i);
+        if (quote === '"' && ch === "\\" && i + 1 < input.length) {
+            const next = input.charAt(i + 1);
+            out += next === "n" ? "\n" : next === "t" ? "\t" : next;
+            i += 2;
+            continue;
+        }
+        if (ch === quote) {
+            return { value: out, nextIdx: i + 1 };
+        }
+        out += ch;
+        i++;
+    }
+    return null;
+}
+
+function parseTomlStringLiteral(raw: string): string | null {
+    const trimmed = raw.trim();
+    if (trimmed.length < 2) {
+        return null;
+    }
+    const parsed = readTomlQuotedString(trimmed, 0);
+    if (!parsed || parsed.nextIdx !== trimmed.length) {
+        return null;
+    }
+    return parsed.value;
+}
+
+function parseTomlHeaderSegments(header: string): string[] {
+    const segments: string[] = [];
+    let i = 0;
+    const len = header.length;
+
+    while (i < len) {
+        while (i < len && (header.charAt(i) === " " || header.charAt(i) === "\t")) {
+            i++;
+        }
+        if (i >= len) {
+            break;
+        }
+        const ch = header.charAt(i);
+        if (ch === '"' || ch === "'") {
+            const quoted = readTomlQuotedString(header, i);
+            if (!quoted) {
+                return [];
+            }
+            segments.push(quoted.value);
+            i = quoted.nextIdx;
+        } else {
+            const start = i;
+            while (
+                i < len &&
+                header.charAt(i) !== "." &&
+                header.charAt(i) !== " " &&
+                header.charAt(i) !== "\t"
+            ) {
+                i++;
+            }
+            const bare = header.slice(start, i);
+            if (!bare) {
+                return [];
+            }
+            segments.push(bare);
+        }
+        while (i < len && (header.charAt(i) === " " || header.charAt(i) === "\t")) {
+            i++;
+        }
+        if (i < len) {
+            if (header.charAt(i) !== ".") {
+                return [];
+            }
+            i++;
+        }
+    }
+
+    return segments;
+}
+
+function splitTopLevelTomlKeyValue(line: string): { key: string; value: string } | null {
+    let i = 0;
+    const len = line.length;
+    while (i < len && (line.charAt(i) === " " || line.charAt(i) === "\t")) {
+        i++;
+    }
+    if (i >= len) {
+        return null;
+    }
+    let key: string;
+    const first = line.charAt(i);
+    if (first === '"' || first === "'") {
+        const quoted = readTomlQuotedString(line, i);
+        if (!quoted) {
+            return null;
+        }
+        key = quoted.value;
+        i = quoted.nextIdx;
+    } else {
+        const start = i;
+        while (i < len && /[A-Za-z0-9_-]/.test(line.charAt(i))) {
+            i++;
+        }
+        key = line.slice(start, i);
+        if (!key) {
+            return null;
+        }
+    }
+    while (i < len && (line.charAt(i) === " " || line.charAt(i) === "\t")) {
+        i++;
+    }
+    if (i >= len || line.charAt(i) !== "=") {
+        return null;
+    }
+    const value = line.slice(i + 1).trim();
+    return { key, value };
+}
+
+/**
+ * Parses top-level `key = value` pairs inside a TOML inline table `{ ... }` without
+ * false-matching hyphenated keys or tokens inside string literals / nested structures.
+ */
+function parseInlineTomlTable(
+    inner: string,
+): Map<string, { raw: string; stringValue: string | null }> {
+    const result = new Map<string, { raw: string; stringValue: string | null }>();
+    let i = 0;
+    const len = inner.length;
+
+    while (i < len) {
+        while (
+            i < len &&
+            (inner.charAt(i) === " " ||
+                inner.charAt(i) === "\t" ||
+                inner.charAt(i) === "\r" ||
+                inner.charAt(i) === "\n" ||
+                inner.charAt(i) === ",")
+        ) {
+            i++;
+        }
+        if (i >= len) {
+            break;
+        }
+
+        // Parse key (bare or quoted).
+        let key: string;
+        const ch = inner.charAt(i);
+        if (ch === '"' || ch === "'") {
+            const quoted = readTomlQuotedString(inner, i);
+            if (!quoted) {
+                break;
+            }
+            key = quoted.value;
+            i = quoted.nextIdx;
+        } else {
+            const keyStart = i;
+            while (i < len && /[A-Za-z0-9_-]/.test(inner.charAt(i))) {
+                i++;
+            }
+            key = inner.slice(keyStart, i);
+            if (!key) {
+                // Skip unexpected token until next comma at depth 0.
+                while (i < len && inner.charAt(i) !== ",") {
+                    i++;
+                }
+                continue;
+            }
+        }
+
+        while (i < len && (inner.charAt(i) === " " || inner.charAt(i) === "\t")) {
+            i++;
+        }
+        if (i >= len || inner.charAt(i) !== "=") {
+            break;
+        }
+        i++; // skip '='
+        while (i < len && (inner.charAt(i) === " " || inner.charAt(i) === "\t")) {
+            i++;
+        }
+
+        // Scan value respecting quotes, nested braces, and nested brackets.
+        const valStart = i;
+        let braceDepth = 0;
+        let bracketDepth = 0;
+        let inDouble = false;
+        let inSingle = false;
+        let escaped = false;
+        while (i < len) {
+            const c = inner.charAt(i);
+            if (escaped) {
+                escaped = false;
+                i++;
+                continue;
+            }
+            if (inDouble) {
+                if (c === "\\") {
+                    escaped = true;
+                } else if (c === '"') {
+                    inDouble = false;
+                }
+                i++;
+                continue;
+            }
+            if (inSingle) {
+                if (c === "'") {
+                    inSingle = false;
+                }
+                i++;
+                continue;
+            }
+            if (c === '"') {
+                inDouble = true;
+            } else if (c === "'") {
+                inSingle = true;
+            } else if (c === "{") {
+                braceDepth++;
+            } else if (c === "}") {
+                braceDepth = Math.max(0, braceDepth - 1);
+            } else if (c === "[") {
+                bracketDepth++;
+            } else if (c === "]") {
+                bracketDepth = Math.max(0, bracketDepth - 1);
+            } else if (c === "," && braceDepth === 0 && bracketDepth === 0) {
+                break;
+            }
+            i++;
+        }
+
+        const rawValue = inner.slice(valStart, i).trim();
+        result.set(key, {
+            raw: rawValue,
+            stringValue: parseTomlStringLiteral(rawValue),
+        });
+        if (i < len && inner.charAt(i) === ",") {
+            i++;
+        }
+    }
+
+    return result;
+}
+
+function classifyDepTableSection(segment: string): "direct" | "dev" | null {
+    if (segment === "dependencies" || segment === "build-dependencies") {
+        return "direct";
+    }
+    if (segment === "dev-dependencies") {
+        return "dev";
+    }
+    return null;
 }
 
 /**
  * Parses Cargo.toml `[dependencies]`, `[dev-dependencies]`, `[build-dependencies]`,
- * `[workspace.dependencies]`, target-scoped dependency tables, and sub-table entries
- * (such as `[workspace.dependencies.foo]`). Handles `package = "..."` crate renames and
- * skips local `path` / `git` dependencies without a crates.io version.
+ * `[workspace.dependencies]`, target-scoped dependency tables (`[target.'...'.dependencies]`),
+ * and sub-table entries (including quoted keys and target sub-tables). Handles `package = "..."`
+ * crate renames and skips local `path` / `git` dependencies without a crates.io version.
  */
 export function parseCargoToml(
     content: string,
@@ -630,36 +1191,66 @@ export function parseCargoToml(
     };
 
     const classifyHeader = (header: string): TableMode => {
-        const cleaned = header.trim();
-        if (
-            cleaned === "dependencies" ||
-            cleaned === "workspace.dependencies" ||
-            cleaned === "build-dependencies" ||
-            cleaned.endsWith(".dependencies") ||
-            cleaned.endsWith(".build-dependencies")
-        ) {
-            return { kind: "deps", section: "direct" };
+        const segs = parseTomlHeaderSegments(header.trim());
+        if (segs.length === 0) {
+            return { kind: "none" };
         }
-        if (cleaned === "dev-dependencies" || cleaned.endsWith(".dev-dependencies")) {
-            return { kind: "deps", section: "dev" };
+        if (segs.length === 1) {
+            const section = classifyDepTableSection(segs[0]!);
+            return section ? { kind: "deps", section } : { kind: "none" };
         }
-        const subMatch =
-            /^(?:workspace\.)?(dependencies|dev-dependencies|build-dependencies)\.([A-Za-z0-9_-]+)$/.exec(
-                cleaned,
-            );
-        if (subMatch) {
-            const sec = subMatch[1] === "dev-dependencies" ? "dev" : "direct";
-            return {
-                kind: "subdep",
-                section: sec,
-                keyName: subMatch[2]!,
-                isLocalOrGit: false,
-            };
+        if (segs.length === 2) {
+            if (segs[0] === "workspace") {
+                const section = classifyDepTableSection(segs[1]!);
+                return section ? { kind: "deps", section } : { kind: "none" };
+            }
+            const section = classifyDepTableSection(segs[0]!);
+            if (section) {
+                return {
+                    kind: "subdep",
+                    section,
+                    keyName: segs[1]!,
+                    isLocalOrGit: false,
+                };
+            }
+            return { kind: "none" };
+        }
+        if (segs.length === 3) {
+            if (segs[0] === "workspace") {
+                const section = classifyDepTableSection(segs[1]!);
+                if (section) {
+                    return {
+                        kind: "subdep",
+                        section,
+                        keyName: segs[2]!,
+                        isLocalOrGit: false,
+                    };
+                }
+            }
+            if (segs[0] === "target") {
+                const section = classifyDepTableSection(segs[2]!);
+                if (section) {
+                    return { kind: "deps", section };
+                }
+            }
+            return { kind: "none" };
+        }
+        if (segs.length === 4 && segs[0] === "target") {
+            const section = classifyDepTableSection(segs[2]!);
+            if (section) {
+                return {
+                    kind: "subdep",
+                    section,
+                    keyName: segs[3]!,
+                    isLocalOrGit: false,
+                };
+            }
         }
         return { kind: "none" };
     };
 
     let pendingLine = "";
+    let pendingBraceBalance = 0;
     const logicalLines: string[] = [];
     for (const raw of lines) {
         const stripped = stripTomlComment(raw).trim();
@@ -668,16 +1259,18 @@ export function parseCargoToml(
         }
         if (pendingLine) {
             pendingLine += ` ${stripped}`;
-            const opens = (pendingLine.match(/\{/g) ?? []).length;
-            const closes = (pendingLine.match(/\}/g) ?? []).length;
-            if (closes >= opens) {
+            pendingBraceBalance += countBraceDelta(stripped);
+            if (pendingBraceBalance <= 0) {
                 logicalLines.push(pendingLine);
                 pendingLine = "";
+                pendingBraceBalance = 0;
             }
             continue;
         }
-        if (stripped.includes("{") && !stripped.includes("}")) {
+        const delta = countBraceDelta(stripped);
+        if (delta > 0) {
             pendingLine = stripped;
+            pendingBraceBalance = delta;
             continue;
         }
         logicalLines.push(stripped);
@@ -698,23 +1291,22 @@ export function parseCargoToml(
             continue;
         }
 
-        const eqIdx = line.indexOf("=");
-        if (eqIdx <= 0) {
+        const kv = splitTopLevelTomlKeyValue(line);
+        if (!kv) {
             continue;
         }
-        const key = line.slice(0, eqIdx).trim().replace(/^["']|["']$/g, "");
-        const value = line.slice(eqIdx + 1).trim();
+        const { key, value } = kv;
 
         if (mode.kind === "subdep") {
             if (key === "version") {
-                const m = /^["']([^"']+)["']$/.exec(value);
-                if (m?.[1]) {
-                    mode.version = m[1];
+                const str = parseTomlStringLiteral(value);
+                if (str) {
+                    mode.version = str;
                 }
             } else if (key === "package") {
-                const m = /^["']([^"']+)["']$/.exec(value);
-                if (m?.[1]) {
-                    mode.packageName = m[1];
+                const str = parseTomlStringLiteral(value);
+                if (str) {
+                    mode.packageName = str;
                 }
             } else if (key === "git" || key === "path") {
                 mode.isLocalOrGit = true;
@@ -726,29 +1318,28 @@ export function parseCargoToml(
             continue;
         }
 
-        const stringMatch = /^["']([^"']+)["']$/.exec(value);
-        if (stringMatch?.[1]) {
-            const spec = stringMatch[1];
+        const directSpec = parseTomlStringLiteral(value);
+        if (directSpec) {
             out.push({
                 repo,
                 manifest: manifestPath,
                 ecosystem: "cargo",
                 name: key,
                 section: mode.section,
-                currentSpec: spec,
-                currentVersion: extractConcreteCargoVersion(spec),
+                currentSpec: directSpec,
+                currentVersion: extractConcreteCargoVersion(directSpec),
             });
             continue;
         }
 
         if (value.startsWith("{") && value.endsWith("}")) {
-            const inner = value.slice(1, -1);
-            const version = extractInlineTomlStringField(inner, "version");
-            const hasGitOrPath = /\b(?:git|path)\s*=/.test(inner);
+            const fields = parseInlineTomlTable(value.slice(1, -1));
+            const version = fields.get("version")?.stringValue ?? null;
+            const hasGitOrPath = fields.has("git") || fields.has("path");
             if (!version || hasGitOrPath) {
                 continue;
             }
-            const renamed = extractInlineTomlStringField(inner, "package");
+            const renamed = fields.get("package")?.stringValue ?? null;
             out.push({
                 repo,
                 manifest: manifestPath,
@@ -765,19 +1356,54 @@ export function parseCargoToml(
     return out;
 }
 
+const CRATES_INDEX_YANKED_TRUE_RE = /"yanked"\s*:\s*true(?:\s*[,}])/;
+const CRATES_INDEX_VERS_RE = /"vers"\s*:\s*"([^"]+)"/;
+
 /**
  * Parses NDJSON content returned by `https://index.crates.io/...` and selects the
  * highest non-yanked stable semver (falling back to highest non-yanked prerelease).
+ * Scans backward from the end and avoids `JSON.parse` on historical lines that cannot
+ * improve the best candidate already found.
  */
 export function parseCratesIndexLatest(ndjson: string): string | null {
     let bestStable: { raw: string; parsed: ParsedSemver } | null = null;
     let bestPre: { raw: string; parsed: ParsedSemver } | null = null;
 
-    for (const rawLine of ndjson.split(/\r?\n/)) {
-        const trimmed = rawLine.trim();
+    let end = ndjson.length;
+    while (end > 0) {
+        const nlIdx = ndjson.lastIndexOf("\n", end - 1);
+        const start = nlIdx >= 0 ? nlIdx + 1 : 0;
+        const trimmed = ndjson.slice(start, end).trim();
+        end = nlIdx >= 0 ? nlIdx : 0;
+
         if (!trimmed) {
             continue;
         }
+        // Fast-skip yanked entries before allocating parsed JSON objects.
+        if (CRATES_INDEX_YANKED_TRUE_RE.test(trimmed)) {
+            continue;
+        }
+
+        // Fast-peek version string so historical releases lower than bestStable skip JSON.parse.
+        const versMatch = CRATES_INDEX_VERS_RE.exec(trimmed);
+        if (versMatch?.[1]) {
+            const peeked = parseSemver(versMatch[1]);
+            if (peeked) {
+                if (peeked.prerelease === null) {
+                    if (bestStable && compareSemver(peeked, bestStable.parsed) <= 0) {
+                        continue;
+                    }
+                } else {
+                    if (bestStable !== null) {
+                        continue;
+                    }
+                    if (bestPre && compareSemver(peeked, bestPre.parsed) <= 0) {
+                        continue;
+                    }
+                }
+            }
+        }
+
         let entry: unknown;
         try {
             entry = JSON.parse(trimmed);
@@ -832,6 +1458,7 @@ async function fetchTextWithTimeout(
             signal: controller.signal,
         });
         if (!res.ok) {
+            await res.body?.cancel().catch(() => undefined);
             return { ok: false, status: res.status, text: "" };
         }
         const text = await res.text();
@@ -860,6 +1487,7 @@ async function fetchJsonWithTimeout(
             signal: controller.signal,
         });
         if (!res.ok) {
+            await res.body?.cancel().catch(() => undefined);
             return { ok: false, status: res.status, data: null };
         }
         const data: unknown = await res.json();
@@ -877,14 +1505,37 @@ async function lookupLatestVersion(
         edgeCache?: Cache | null;
         nowMs?: number;
         waitUntil?: (promise: Promise<unknown>) => void;
+        budget?: SubrequestBudget;
     },
 ): Promise<RegistryLookupResult> {
     const nowMs = options?.nowMs ?? Date.now();
     const edgeCache = options?.edgeCache ?? null;
+    const budget = options?.budget;
     const itemKey = `${ecosystem}:${name}`;
-    const cached = await readRegistryItemCache(itemKey, edgeCache, nowMs);
-    if (cached) {
-        return cached;
+
+    const memHit = readRegistryItemMemory(itemKey, nowMs);
+    if (memHit) {
+        return memHit;
+    }
+
+    if (edgeCache) {
+        // Reserve 2 subrequests upfront (1 for edgeCache.match + 1 for fallback fetch) so
+        // concurrent workers never burn the entire budget on cache misses with 0 completed fetches.
+        if (budget && !budget.tryConsume(2, SWR_WRITE_SUBREQUEST_RESERVE)) {
+            // If only 1 subrequest remains, still allow a cache-only Edge Cache probe.
+            if (!budget.tryConsume(1, SWR_WRITE_SUBREQUEST_RESERVE)) {
+                return { latestVersion: null, budgetExhausted: true };
+            }
+            const edgeHit = await readRegistryItemCache(itemKey, edgeCache, nowMs);
+            return edgeHit ?? { latestVersion: null, budgetExhausted: true };
+        }
+        const edgeHit = await readRegistryItemCache(itemKey, edgeCache, nowMs);
+        if (edgeHit) {
+            budget?.refund(1);
+            return edgeHit;
+        }
+    } else if (budget && !budget.tryConsume(1, SWR_WRITE_SUBREQUEST_RESERVE)) {
+        return { latestVersion: null, budgetExhausted: true };
     }
 
     let result: RegistryLookupResult;
@@ -899,7 +1550,11 @@ async function lookupLatestVersion(
                 fetchImpl,
             );
             if (!res.ok || !isRecord(res.data) || typeof res.data.Version !== "string") {
-                result = { latestVersion: null, error: `HTTP ${res.status}` };
+                result = {
+                    latestVersion: null,
+                    error: `HTTP ${res.status}`,
+                    negativeCacheable: res.status === 404 || res.status === 410,
+                };
             } else {
                 result = { latestVersion: res.data.Version };
             }
@@ -912,12 +1567,16 @@ async function lookupLatestVersion(
                 fetchImpl,
             );
             if (!res.ok) {
-                result = { latestVersion: null, error: `HTTP ${res.status}` };
+                result = {
+                    latestVersion: null,
+                    error: `HTTP ${res.status}`,
+                    negativeCacheable: res.status === 404 || res.status === 410,
+                };
             } else {
                 const latest = parseCratesIndexLatest(res.text);
                 result = latest
                     ? { latestVersion: latest }
-                    : { latestVersion: null, error: "no release found" };
+                    : { latestVersion: null, error: "no release found", negativeCacheable: true };
             }
         } else {
             const encoded = name
@@ -932,20 +1591,25 @@ async function lookupLatestVersion(
                 fetchImpl,
             );
             if (!res.ok || !isRecord(res.data) || typeof res.data.version !== "string") {
-                result = { latestVersion: null, error: `HTTP ${res.status}` };
+                result = {
+                    latestVersion: null,
+                    error: `HTTP ${res.status}`,
+                    negativeCacheable: res.status === 404 || res.status === 410,
+                };
             } else {
                 result = { latestVersion: res.data.version };
             }
         }
     } catch (err) {
+        console.warn("[package-audit] registry lookup failed", ecosystem, name, err);
         result = {
             latestVersion: null,
-            error: err instanceof Error ? err.message : "lookup failed",
+            error: "Lookup failed",
         };
     }
 
-    if (result.latestVersion) {
-        writeRegistryItemCache(itemKey, edgeCache, result, nowMs, options?.waitUntil);
+    if (result.latestVersion || result.negativeCacheable) {
+        writeRegistryItemCache(itemKey, edgeCache, result, nowMs, options?.waitUntil, budget);
     }
     return result;
 }
@@ -967,7 +1631,217 @@ async function runWithConcurrency<T, R>(
     return results;
 }
 
-function mapOsvSeverity(vuln: Record<string, unknown>): SecuritySeverity {
+function roundupCvss3(input: number): number {
+    const intInput = Math.round(input * 100_000);
+    if (intInput % 10_000 === 0) {
+        return intInput / 100_000;
+    }
+    return (Math.floor(intInput / 10_000) + 1) / 10;
+}
+
+function computeCvss3BaseScore(metrics: Map<string, string>): number | null {
+    const avMap: Record<string, number> = { N: 0.85, A: 0.62, L: 0.55, P: 0.2 };
+    const acMap: Record<string, number> = { L: 0.77, H: 0.44 };
+    const uiMap: Record<string, number> = { N: 0.85, R: 0.62 };
+    const ciaMap: Record<string, number> = { N: 0, L: 0.22, H: 0.56 };
+
+    const scope = metrics.get("S");
+    if (scope !== "U" && scope !== "C") {
+        return null;
+    }
+    const prMap: Record<string, number> =
+        scope === "C" ? { N: 0.85, L: 0.68, H: 0.5 } : { N: 0.85, L: 0.62, H: 0.27 };
+
+    const av = avMap[metrics.get("AV") ?? ""];
+    const ac = acMap[metrics.get("AC") ?? ""];
+    const pr = prMap[metrics.get("PR") ?? ""];
+    const ui = uiMap[metrics.get("UI") ?? ""];
+    const c = ciaMap[metrics.get("C") ?? ""];
+    const i = ciaMap[metrics.get("I") ?? ""];
+    const a = ciaMap[metrics.get("A") ?? ""];
+
+    if (
+        av === undefined ||
+        ac === undefined ||
+        pr === undefined ||
+        ui === undefined ||
+        c === undefined ||
+        i === undefined ||
+        a === undefined
+    ) {
+        return null;
+    }
+
+    const iss = 1 - (1 - c) * (1 - i) * (1 - a);
+    const impact =
+        scope === "U"
+            ? 6.42 * iss
+            : 7.52 * (iss - 0.029) - 3.25 * Math.pow(iss - 0.02, 15);
+    if (impact <= 0) {
+        return 0;
+    }
+
+    const exploitability = 8.22 * av * ac * pr * ui;
+    const raw =
+        scope === "U"
+            ? Math.min(impact + exploitability, 10)
+            : Math.min(1.08 * (impact + exploitability), 10);
+    return roundupCvss3(raw);
+}
+
+function computeCvss4ApproxBaseScore(metrics: Map<string, string>): number | null {
+    const avMap: Record<string, number> = { N: 0.85, A: 0.62, L: 0.55, P: 0.2 };
+    const acMap: Record<string, number> = { L: 0.77, H: 0.44 };
+    const atMap: Record<string, number> = { N: 1.0, P: 0.72 };
+    const prMap: Record<string, number> = { N: 0.85, L: 0.62, H: 0.27 };
+    const uiMap: Record<string, number> = { N: 0.85, P: 0.72, A: 0.62 };
+    const ciaMap: Record<string, number> = { N: 0, L: 0.22, H: 0.56 };
+
+    const av = avMap[metrics.get("AV") ?? ""];
+    const ac = acMap[metrics.get("AC") ?? ""];
+    const at = atMap[metrics.get("AT") ?? ""];
+    const pr = prMap[metrics.get("PR") ?? ""];
+    const ui = uiMap[metrics.get("UI") ?? ""];
+    const vc = ciaMap[metrics.get("VC") ?? ""];
+    const vi = ciaMap[metrics.get("VI") ?? ""];
+    const va = ciaMap[metrics.get("VA") ?? ""];
+    const sc = ciaMap[metrics.get("SC") ?? ""];
+    const si = ciaMap[metrics.get("SI") ?? ""];
+    const sa = ciaMap[metrics.get("SA") ?? ""];
+
+    if (
+        av === undefined ||
+        ac === undefined ||
+        at === undefined ||
+        pr === undefined ||
+        ui === undefined ||
+        vc === undefined ||
+        vi === undefined ||
+        va === undefined ||
+        sc === undefined ||
+        si === undefined ||
+        sa === undefined
+    ) {
+        return null;
+    }
+
+    const vIss = 1 - (1 - vc) * (1 - vi) * (1 - va);
+    const sIss = 1 - (1 - sc) * (1 - si) * (1 - sa);
+    if (vIss <= 0 && sIss <= 0) {
+        return 0;
+    }
+
+    const hasSubsequent = sIss > 0;
+    const effectiveIss = Math.max(vIss, sIss);
+    const impact = hasSubsequent
+        ? 7.52 * (effectiveIss - 0.029) - 3.25 * Math.pow(effectiveIss - 0.02, 15)
+        : 6.42 * effectiveIss;
+    if (impact <= 0) {
+        return 0;
+    }
+
+    const exploitability = 8.22 * av * ac * at * pr * ui;
+    const raw = hasSubsequent
+        ? Math.min(1.08 * (impact + exploitability), 10)
+        : Math.min(impact + exploitability, 10);
+    return roundupCvss3(raw);
+}
+
+function computeCvss2BaseScore(metrics: Map<string, string>): number | null {
+    const avMap: Record<string, number> = { L: 0.395, A: 0.646, N: 1.0 };
+    const acMap: Record<string, number> = { H: 0.35, M: 0.61, L: 0.71 };
+    const auMap: Record<string, number> = { M: 0.45, S: 0.56, N: 0.704 };
+    const ciaMap: Record<string, number> = { N: 0, P: 0.275, C: 0.66 };
+
+    const av = avMap[metrics.get("AV") ?? ""];
+    const ac = acMap[metrics.get("AC") ?? ""];
+    const au = auMap[metrics.get("Au") ?? metrics.get("AU") ?? ""];
+    const c = ciaMap[metrics.get("C") ?? ""];
+    const i = ciaMap[metrics.get("I") ?? ""];
+    const a = ciaMap[metrics.get("A") ?? ""];
+
+    if (
+        av === undefined ||
+        ac === undefined ||
+        au === undefined ||
+        c === undefined ||
+        i === undefined ||
+        a === undefined
+    ) {
+        return null;
+    }
+
+    const impact = 10.41 * (1 - (1 - c) * (1 - i) * (1 - a));
+    if (impact <= 0) {
+        return 0;
+    }
+    const exploitability = 20 * av * ac * au;
+    const raw = (0.6 * impact + 0.4 * exploitability - 1.5) * 1.176;
+    return Math.round(Math.max(0, Math.min(10, raw)) * 10) / 10;
+}
+
+/**
+ * Evaluates a CVSS v3.0 / v3.1 vector, CVSS v4.0 vector (approximate base score),
+ * CVSS v2.0 vector, or plain numeric score string into a 0.0-10.0 base score.
+ */
+export function computeCvssBaseScore(scoreOrVector: string): number | null {
+    const trimmed = scoreOrVector.trim();
+    if (!trimmed) {
+        return null;
+    }
+
+    if (/^\d+(?:\.\d+)?$/.test(trimmed)) {
+        const numeric = Number.parseFloat(trimmed);
+        if (Number.isFinite(numeric) && numeric >= 0 && numeric <= 10) {
+            return Math.round(numeric * 10) / 10;
+        }
+        return null;
+    }
+
+    const parts = trimmed.split("/");
+    const metrics = new Map<string, string>();
+    let versionPrefix = "";
+    for (let idx = 0; idx < parts.length; idx++) {
+        const part = parts[idx]!;
+        const colon = part.indexOf(":");
+        if (colon <= 0) {
+            continue;
+        }
+        const key = part.slice(0, colon).trim();
+        const val = part.slice(colon + 1).trim();
+        if (idx === 0 && key.toUpperCase() === "CVSS") {
+            versionPrefix = val;
+            continue;
+        }
+        metrics.set(key.toUpperCase(), val.toUpperCase());
+    }
+
+    if (versionPrefix === "3.1" || versionPrefix === "3.0") {
+        return computeCvss3BaseScore(metrics);
+    }
+    if (versionPrefix === "4.0") {
+        return computeCvss4ApproxBaseScore(metrics);
+    }
+    if (versionPrefix === "2.0" || (!versionPrefix && metrics.has("AU"))) {
+        return computeCvss2BaseScore(metrics);
+    }
+    return null;
+}
+
+function severityFromCvssScore(score: number): SecuritySeverity {
+    if (score >= 9.0) {
+        return "critical";
+    }
+    if (score >= 7.0) {
+        return "high";
+    }
+    if (score >= 4.0) {
+        return "medium";
+    }
+    return "low";
+}
+
+export function mapOsvSeverity(vuln: Record<string, unknown>): SecuritySeverity {
     if (isRecord(vuln.database_specific) && typeof vuln.database_specific.severity === "string") {
         const raw = vuln.database_specific.severity.trim().toLowerCase();
         if (raw === "critical") {
@@ -984,24 +1858,17 @@ function mapOsvSeverity(vuln: Record<string, unknown>): SecuritySeverity {
         }
     }
     if (Array.isArray(vuln.severity)) {
+        let highestScore: number | null = null;
         for (const entry of vuln.severity) {
             if (isRecord(entry) && typeof entry.score === "string") {
-                const numeric = Number.parseFloat(entry.score);
-                if (Number.isFinite(numeric)) {
-                    if (numeric >= 9.0) {
-                        return "critical";
-                    }
-                    if (numeric >= 7.0) {
-                        return "high";
-                    }
-                    if (numeric >= 4.0) {
-                        return "medium";
-                    }
-                    if (numeric > 0) {
-                        return "low";
-                    }
+                const score = computeCvssBaseScore(entry.score);
+                if (score !== null && (highestScore === null || score > highestScore)) {
+                    highestScore = score;
                 }
             }
+        }
+        if (highestScore !== null) {
+            return severityFromCvssScore(highestScore);
         }
     }
     return "medium";
@@ -1056,6 +1923,7 @@ export async function queryOsvVulnerabilities(
         edgeCache?: Cache | null;
         nowMs?: number;
         waitUntil?: (promise: Promise<unknown>) => void;
+        budget?: SubrequestBudget;
     },
 ): Promise<{ alerts: SourceControlSecurityAlert[]; status: SecurityScannerStatus }> {
     // Deduplicate (ecosystem, name, version) for the OSV batch query while retaining all owning repos.
@@ -1100,6 +1968,19 @@ export async function queryOsvVulnerabilities(
         };
     }
 
+    const budget = options?.budget;
+    if (budget && !budget.tryConsume(1, SWR_WRITE_SUBREQUEST_RESERVE)) {
+        return {
+            alerts: [],
+            status: {
+                source: "osv",
+                status: "error",
+                detail: "Skipped to stay within subrequest budget",
+                count: 0,
+            },
+        };
+    }
+
     let batchRes: { ok: boolean; status: number; data: unknown };
     try {
         batchRes = await fetchJsonWithTimeout(
@@ -1124,12 +2005,13 @@ export async function queryOsvVulnerabilities(
             fetchImpl,
         );
     } catch (err) {
+        console.warn("[package-audit] OSV.dev batch request failed", err);
         return {
             alerts: [],
             status: {
                 source: "osv",
                 status: "error",
-                detail: err instanceof Error ? err.message : "OSV.dev request failed",
+                detail: "OSV.dev request failed",
                 count: 0,
             },
         };
@@ -1186,18 +2068,91 @@ export async function queryOsvVulnerabilities(
         };
     }
 
-    const uniqueVulnIds = Array.from(
-        new Set(Array.from(matchesByRepoVuln.values()).map((entry) => entry.id)),
-    ).slice(0, MAX_OSV_DETAIL_FETCHES);
+    // Aggregate per-advisory priority metadata so detail fetches are deterministic
+    // and direct/recent/high-impact advisories are never arbitrarily dropped.
+    const vulnMetaMap = new Map<
+        string,
+        { id: string; modifiedMs: number; hasDirectDep: boolean; matchCount: number }
+    >();
+    for (const entry of matchesByRepoVuln.values()) {
+        const parsedMod = entry.modified ? Date.parse(entry.modified) : 0;
+        const modMs = Number.isFinite(parsedMod) ? parsedMod : 0;
+        const isDirect = entry.dep.section !== "indirect";
+        const existing = vulnMetaMap.get(entry.id);
+        if (existing) {
+            existing.matchCount++;
+            existing.hasDirectDep = existing.hasDirectDep || isDirect;
+            existing.modifiedMs = Math.max(existing.modifiedMs, modMs);
+        } else {
+            vulnMetaMap.set(entry.id, {
+                id: entry.id,
+                modifiedMs: modMs,
+                hasDirectDep: isDirect,
+                matchCount: 1,
+            });
+        }
+    }
 
     const detailMap = new Map<string, Record<string, unknown>>();
     const nowMs = options?.nowMs ?? Date.now();
     const edgeCache = options?.edgeCache ?? null;
-    await runWithConcurrency(uniqueVulnIds, 4, async (vulnId) => {
+
+    // Serve isolate-memory hits first (0 subrequests, excluded from MAX_OSV_DETAIL_FETCHES cap).
+    const uncachedVulns: Array<{
+        id: string;
+        modifiedMs: number;
+        hasDirectDep: boolean;
+        matchCount: number;
+    }> = [];
+    for (const meta of vulnMetaMap.values()) {
+        const memHit = readOsvDetailMemory(meta.id, nowMs);
+        if (memHit) {
+            detailMap.set(meta.id, memHit);
+        } else {
+            uncachedVulns.push(meta);
+        }
+    }
+
+    uncachedVulns.sort((a, b) => {
+        if (a.hasDirectDep !== b.hasDirectDep) {
+            return a.hasDirectDep ? -1 : 1;
+        }
+        if (a.matchCount !== b.matchCount) {
+            return b.matchCount - a.matchCount;
+        }
+        if (a.modifiedMs !== b.modifiedMs) {
+            return b.modifiedMs - a.modifiedMs;
+        }
+        return a.id.localeCompare(b.id);
+    });
+
+    const selectedUncached = uncachedVulns.slice(0, MAX_OSV_DETAIL_FETCHES);
+    let skippedDetails = uncachedVulns.length - selectedUncached.length;
+
+    await runWithConcurrency(selectedUncached, 4, async ({ id: vulnId }) => {
         try {
-            const cachedDetail = await readOsvDetailCache(vulnId, edgeCache, nowMs);
-            if (cachedDetail) {
-                detailMap.set(vulnId, cachedDetail);
+            if (edgeCache) {
+                if (budget && !budget.tryConsume(2, SWR_WRITE_SUBREQUEST_RESERVE)) {
+                    if (!budget.tryConsume(1, SWR_WRITE_SUBREQUEST_RESERVE)) {
+                        skippedDetails++;
+                        return;
+                    }
+                    const edgeHit = await readOsvDetailCache(vulnId, edgeCache, nowMs);
+                    if (edgeHit) {
+                        detailMap.set(vulnId, edgeHit);
+                    } else {
+                        skippedDetails++;
+                    }
+                    return;
+                }
+                const edgeHit = await readOsvDetailCache(vulnId, edgeCache, nowMs);
+                if (edgeHit) {
+                    budget?.refund(1);
+                    detailMap.set(vulnId, edgeHit);
+                    return;
+                }
+            } else if (budget && !budget.tryConsume(1, SWR_WRITE_SUBREQUEST_RESERVE)) {
+                skippedDetails++;
                 return;
             }
             const res = await fetchJsonWithTimeout(
@@ -1208,9 +2163,17 @@ export async function queryOsvVulnerabilities(
             );
             if (res.ok && isRecord(res.data)) {
                 detailMap.set(vulnId, res.data);
-                writeOsvDetailCache(vulnId, edgeCache, res.data, nowMs, options?.waitUntil);
+                writeOsvDetailCache(
+                    vulnId,
+                    edgeCache,
+                    res.data,
+                    nowMs,
+                    options?.waitUntil,
+                    budget,
+                );
             }
-        } catch {
+        } catch (err) {
+            console.warn("[package-audit] OSV detail fetch failed", vulnId, err);
             // Keep minimal batch entry when detail lookup fails.
         }
     });
@@ -1260,11 +2223,20 @@ export async function queryOsvVulnerabilities(
     const sorted = sortSecurityAlertsBySeverity(alerts);
     return {
         alerts: sorted,
-        status: { source: "osv", status: "ok", count: sorted.length },
+        status: {
+            source: "osv",
+            status: "ok",
+            ...(skippedDetails > 0
+                ? {
+                      detail: `Detail lookup capped (${skippedDetails} additional advisories using batch metadata)`,
+                  }
+                : {}),
+            count: sorted.length,
+        },
     };
 }
 
-function summarizeDependencies(
+export function summarizeDependencies(
     deps: readonly PackageDependencyItem[],
     osvCount: number,
 ): PackageAuditSummary {
@@ -1329,6 +2301,7 @@ async function fetchRepoManifestsViaGraphQL(
     nowMs: number,
     fetchImpl: FetchLike,
     waitUntil?: (promise: Promise<unknown>) => void,
+    budget?: SubrequestBudget,
 ): Promise<{
     manifestsRead: string[];
     parsed: ParsedManifestDependency[];
@@ -1358,9 +2331,13 @@ async function fetchRepoManifestsViaGraphQL(
                     repo: firstRepo,
                 });
             } catch (err) {
-                errors.push(
-                    `${firstRepo.owner}: ${err instanceof Error ? err.message : "auth failed"}`,
-                );
+                console.warn("[package-audit] GitHub auth failed", firstRepo.owner, err);
+                errors.push(`${firstRepo.owner}: authentication failed`);
+                return;
+            }
+
+            if (budget && !budget.tryConsume(1, SWR_WRITE_SUBREQUEST_RESERVE)) {
+                errors.push(`${firstRepo.owner}: manifest query skipped to stay within budget`);
                 return;
             }
 
@@ -1388,15 +2365,30 @@ async function fetchRepoManifestsViaGraphQL(
                 },
                 GITHUB_MANIFEST_TIMEOUT_MS,
                 fetchImpl,
-            ).catch((err: unknown) => ({
-                ok: false,
-                status: 0,
-                data: err instanceof Error ? err.message : "manifest query failed",
-            }));
+            ).catch((err: unknown) => {
+                console.warn("[package-audit] manifest GraphQL request failed", firstRepo.owner, err);
+                return {
+                    ok: false,
+                    status: 0,
+                    data: null,
+                };
+            });
 
             if (!res.ok || !isRecord(res.data)) {
-                errors.push(`${firstRepo.owner}: manifest fetch HTTP ${res.status}`);
+                errors.push(
+                    res.status > 0
+                        ? `${firstRepo.owner}: manifest fetch HTTP ${res.status}`
+                        : `${firstRepo.owner}: manifest query failed`,
+                );
                 return;
+            }
+            if (Array.isArray(res.data.errors) && res.data.errors.length > 0) {
+                console.warn(
+                    "[package-audit] manifest GraphQL errors",
+                    firstRepo.owner,
+                    res.data.errors,
+                );
+                errors.push(`${firstRepo.owner}: GitHub GraphQL returned partial errors`);
             }
             const data = isRecord(res.data.data) ? res.data.data : null;
             if (!data) {
@@ -1414,7 +2406,7 @@ async function fetchRepoManifestsViaGraphQL(
                     if (!isRecord(rawBlob) || typeof rawBlob.text !== "string") {
                         continue;
                     }
-                    manifestsRead.push(`${repo.name}/${spec.path}`);
+                    manifestsRead.push(`${repo.fullName}/${spec.path}`);
                     if (spec.kind === "gomod") {
                         parsed.push(...parseGoMod(rawBlob.text, repo.fullName));
                     } else if (spec.kind === "cargotoml") {
@@ -1465,9 +2457,7 @@ async function fetchRepoManifestsViaProvider(
         if (!hit) {
             continue;
         }
-        manifestsRead.push(
-            config.repos.length === 1 ? hit.spec.path : `${hit.repo.name}/${hit.spec.path}`,
-        );
+        manifestsRead.push(`${hit.repo.fullName}/${hit.spec.path}`);
         if (hit.spec.kind === "gomod") {
             parsed.push(...parseGoMod(hit.content, hit.repo.fullName));
         } else if (hit.spec.kind === "cargotoml") {
@@ -1488,7 +2478,9 @@ export interface FetchSourceControlPackagesOptions {
     waitUntil?: (promise: Promise<unknown>) => void;
     provider?: ForgeProvider;
     fetchImpl?: FetchLike;
+    edgeCache?: Cache | null;
     maxRegistryLookups?: number;
+    maxSubrequests?: number;
 }
 
 function buildPackagesCacheKey(config: SourceControlConfig): string {
@@ -1499,6 +2491,7 @@ export async function readCachedSourceControlPackagesSnapshot(
     env: EnvRecord,
     options?: {
         nowMs?: number;
+        revalidate?: boolean;
         waitUntil?: (promise: Promise<unknown>) => void;
     },
 ): Promise<SourceControlPackagesSnapshot | null> {
@@ -1515,18 +2508,27 @@ export async function readCachedSourceControlPackagesSnapshot(
         staleGraceMs: PACKAGE_AUDIT_STALE_GRACE_MS,
         env,
         useEdgeCache: true,
+        waitUntil: options?.waitUntil,
     });
     if (!hit) {
         return null;
     }
-    if (hit.stale && options?.waitUntil) {
-        options.waitUntil(
-            fetchSourceControlPackagesSnapshot(env, {
-                refresh: true,
-                nowMs,
-                waitUntil: options.waitUntil,
-            }).catch(() => undefined),
-        );
+    // Cache-only reads (e.g. SSR `cache_only=1`) do NOT trigger background full revalidation
+    // by default to prevent double subrequest storms when CSR refreshes immediately after.
+    if (hit.stale && options?.revalidate === true && options?.waitUntil) {
+        scheduleSwrRevalidation({
+            namespace: "packages",
+            key: cacheKey,
+            nowMs,
+            env,
+            waitUntil: options.waitUntil,
+            task: () =>
+                fetchSourceControlPackagesSnapshot(env, {
+                    refresh: true,
+                    nowMs,
+                    waitUntil: options.waitUntil,
+                }),
+        });
     }
     return {
         ...hit.value,
@@ -1555,11 +2557,19 @@ async function fetchLiveSourceControlPackagesSnapshot(
     };
 
     const fetchImpl = options?.fetchImpl ?? fetch;
-    const edgeCache = options?.provider || options?.fetchImpl ? null : getEdgeCache();
+    const edgeCache =
+        options?.edgeCache !== undefined
+            ? options.edgeCache
+            : options?.provider || options?.fetchImpl
+              ? null
+              : getEdgeCache();
+    const budget = new SubrequestBudget(
+        options?.maxSubrequests ?? MAX_PACKAGE_AUDIT_SUBREQUESTS,
+    );
 
     const manifestData = options?.provider
         ? await fetchRepoManifestsViaProvider(config, options.provider)
-        : await fetchRepoManifestsViaGraphQL(config, nowMs, fetchImpl, options?.waitUntil);
+        : await fetchRepoManifestsViaGraphQL(config, nowMs, fetchImpl, options?.waitUntil, budget);
 
     if (manifestData.manifestsRead.length === 0) {
         return {
@@ -1581,45 +2591,95 @@ async function fetchLiveSourceControlPackagesSnapshot(
         };
     }
 
+    // Run OSV vulnerability scan first so critical security advisories are never starved
+    // by registry lookups, and unused OSV detail budget stays available for registries.
+    const osvResult = await queryOsvVulnerabilities(manifestData.parsed, fetchImpl, {
+        edgeCache,
+        nowMs,
+        waitUntil: options?.waitUntil,
+        budget,
+    });
+
     // Direct dependencies (Go direct + npm deps/devDeps + Cargo workspace/crate deps)
     // are deduplicated by (ecosystem, name) before querying registries; ALL dependencies
-    // (including Go indirect) are scanned via 1 OSV.dev batch request.
+    // (including Go indirect) were scanned via 1 OSV.dev batch request above.
     const directDeps = manifestData.parsed.filter(
         (dep): dep is ParsedManifestDependency & { section: "direct" | "dev" } =>
             dep.section === "direct" || dep.section === "dev",
     );
 
-    const uniqueRegistryKeys: Array<{ key: string; ecosystem: PackageEcosystem; name: string }> = [];
-    const seenRegistryKeys = new Set<string>();
+    const uniqueRegistryByKey = new Map<
+        string,
+        { key: string; ecosystem: PackageEcosystem; name: string; isDirect: boolean }
+    >();
     for (const dep of directDeps) {
         const key = `${dep.ecosystem}:${dep.name}`;
-        if (!seenRegistryKeys.has(key)) {
-            seenRegistryKeys.add(key);
-            uniqueRegistryKeys.push({ key, ecosystem: dep.ecosystem, name: dep.name });
+        const existing = uniqueRegistryByKey.get(key);
+        if (existing) {
+            if (dep.section === "direct") {
+                existing.isDirect = true;
+            }
+        } else {
+            uniqueRegistryByKey.set(key, {
+                key,
+                ecosystem: dep.ecosystem,
+                name: dep.name,
+                isDirect: dep.section === "direct",
+            });
         }
     }
 
-    const lookupCap = options?.maxRegistryLookups ?? MAX_REGISTRY_LOOKUPS;
-    const toLookup = uniqueRegistryKeys.slice(0, lookupCap);
-    const truncated = uniqueRegistryKeys.length > lookupCap;
+    const lookupByKey = new Map<string, RegistryLookupResult>();
+    const uncachedRegistryKeys: Array<{
+        key: string;
+        ecosystem: PackageEcosystem;
+        name: string;
+        isDirect: boolean;
+    }> = [];
 
-    const [osvResult, lookupEntries] = await Promise.all([
-        queryOsvVulnerabilities(manifestData.parsed, fetchImpl, {
+    // Resolve isolate-memory cache hits first at 0 subrequest cost.
+    for (const entry of uniqueRegistryByKey.values()) {
+        const memHit = readRegistryItemMemory(entry.key, nowMs);
+        if (memHit) {
+            lookupByKey.set(entry.key, memHit);
+        } else {
+            uncachedRegistryKeys.push(entry);
+        }
+    }
+
+    // Deterministic priority: direct runtime deps before devDependencies, then ecosystem/name.
+    uncachedRegistryKeys.sort((a, b) => {
+        if (a.isDirect !== b.isDirect) {
+            return a.isDirect ? -1 : 1;
+        }
+        const ecoDiff = a.ecosystem.localeCompare(b.ecosystem);
+        if (ecoDiff !== 0) {
+            return ecoDiff;
+        }
+        return a.name.localeCompare(b.name);
+    });
+
+    const lookupCap = options?.maxRegistryLookups ?? MAX_REGISTRY_LOOKUPS;
+    const toLookup = uncachedRegistryKeys.slice(0, Math.max(0, lookupCap));
+    let truncated = uncachedRegistryKeys.length > toLookup.length;
+
+    const lookupEntries = await runWithConcurrency(toLookup, REGISTRY_CONCURRENCY, async (target) => {
+        const lookup = await lookupLatestVersion(target.ecosystem, target.name, fetchImpl, {
             edgeCache,
             nowMs,
             waitUntil: options?.waitUntil,
-        }),
-        runWithConcurrency(toLookup, REGISTRY_CONCURRENCY, async (target) => {
-            const lookup = await lookupLatestVersion(target.ecosystem, target.name, fetchImpl, {
-                edgeCache,
-                nowMs,
-                waitUntil: options?.waitUntil,
-            });
-            return { key: target.key, lookup };
-        }),
-    ]);
+            budget,
+        });
+        return { key: target.key, lookup };
+    });
 
-    const lookupByKey = new Map(lookupEntries.map((entry) => [entry.key, entry.lookup]));
+    for (const entry of lookupEntries) {
+        if (entry.lookup.budgetExhausted) {
+            truncated = true;
+        } else {
+            lookupByKey.set(entry.key, entry.lookup);
+        }
+    }
 
     const dependencies: PackageDependencyItem[] = directDeps.map((dep) => {
         const key = `${dep.ecosystem}:${dep.name}`;
@@ -1710,6 +2770,57 @@ async function fetchLiveSourceControlPackagesSnapshot(
     return snapshot;
 }
 
+export function filterPackageUpdatesSnapshot(
+    snapshot: SourceControlPackagesSnapshot,
+    options?: { repo?: string; outdatedOnly?: boolean },
+): SourceControlPackagesSnapshot {
+    const repoFilter = options?.repo?.trim().toLowerCase();
+    const outdatedOnly = options?.outdatedOnly === true;
+    if (!repoFilter && !outdatedOnly) {
+        return snapshot;
+    }
+    const filteredDeps = snapshot.dependencies.filter((dep) => {
+        if (repoFilter && dep.repo.toLowerCase() !== repoFilter) {
+            return false;
+        }
+        if (outdatedOnly) {
+            return (
+                dep.update_kind === "major" ||
+                dep.update_kind === "minor" ||
+                dep.update_kind === "patch"
+            );
+        }
+        return true;
+    });
+    const filteredAlerts = repoFilter
+        ? snapshot.osv_alerts.filter((a) => (a.repo ?? "").toLowerCase() === repoFilter)
+        : snapshot.osv_alerts;
+    const filteredRepos = repoFilter
+        ? snapshot.repos.filter((r) => r.toLowerCase() === repoFilter)
+        : snapshot.repos;
+    const filteredManifests = repoFilter
+        ? snapshot.manifests_read.filter((m) => {
+              const lower = m.toLowerCase();
+              const shortRepo = repoFilter.includes("/")
+                  ? repoFilter.slice(repoFilter.indexOf("/") + 1)
+                  : repoFilter;
+              return lower.startsWith(`${repoFilter}/`) || lower.startsWith(`${shortRepo}/`);
+          })
+        : snapshot.manifests_read;
+    return {
+        ...snapshot,
+        repos: filteredRepos,
+        manifests_read: filteredManifests,
+        summary: summarizeDependencies(filteredDeps, filteredAlerts.length),
+        dependencies: filteredDeps,
+        osv_alerts: filteredAlerts,
+        osv_status: {
+            ...snapshot.osv_status,
+            count: filteredAlerts.length,
+        },
+    };
+}
+
 export async function fetchSourceControlPackagesSnapshot(
     env: EnvRecord,
     options?: FetchSourceControlPackagesOptions,
@@ -1758,20 +2869,22 @@ export async function fetchSourceControlPackagesSnapshot(
             staleGraceMs: PACKAGE_AUDIT_STALE_GRACE_MS,
             env,
             useEdgeCache: !options?.provider && !options?.fetchImpl,
+            waitUntil: options?.waitUntil,
         });
         if (hit) {
             if (hit.stale && options?.revalidate !== false) {
-                const revalidate = fetchLiveSourceControlPackagesSnapshot(
-                    env,
-                    config,
+                scheduleSwrRevalidation({
+                    namespace: "packages",
+                    key: cacheKey,
                     nowMs,
-                    { ...options, refresh: true },
-                ).catch(() => undefined);
-                if (options?.waitUntil) {
-                    options.waitUntil(revalidate);
-                } else {
-                    void revalidate;
-                }
+                    env,
+                    waitUntil: options?.waitUntil,
+                    task: () =>
+                        fetchLiveSourceControlPackagesSnapshot(env, config, nowMs, {
+                            ...options,
+                            refresh: true,
+                        }),
+                });
             }
             return {
                 ...hit.value,

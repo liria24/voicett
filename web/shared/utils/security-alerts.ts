@@ -16,8 +16,10 @@ export function sortSecurityAlertsBySeverity(
         if (sevDiff !== 0) {
             return sevDiff;
         }
-        const aTime = a.created_at ? Date.parse(a.created_at) : 0;
-        const bTime = b.created_at ? Date.parse(b.created_at) : 0;
+        const aParsed = a.created_at ? Date.parse(a.created_at) : 0;
+        const bParsed = b.created_at ? Date.parse(b.created_at) : 0;
+        const aTime = Number.isFinite(aParsed) ? aParsed : 0;
+        const bTime = Number.isFinite(bParsed) ? bParsed : 0;
         return bTime - aTime;
     });
 }

@@ -31,9 +31,11 @@ import type {
 import { sortSecurityAlertsBySeverity } from "../../shared/utils/security-alerts";
 import { type EnvRecord, isRecord, readEnvCsv, readEnvString } from "./env";
 import {
+    invalidateSwrCache,
     invalidateSwrMemoryCache,
     readSwrCache,
     resetSourceControlTierCacheForTest,
+    scheduleSwrRevalidation,
     writeSwrCache,
 } from "./source-control-cache";
 
@@ -45,11 +47,12 @@ export const DEFAULT_SOURCE_CONTROL_REPOS = [
 ] as const;
 
 export const SOURCE_CONTROL_CACHE_TTL_MS = 120_000;
+export const SOURCE_CONTROL_DEGRADED_CACHE_TTL_MS = 25_000;
 export const SOURCE_CONTROL_STALE_GRACE_MS = 24 * 60 * 60 * 1000;
 export const SOURCE_CONTROL_USER_AGENT = "voicett-admin/1.0 (+https://voicett.liria.me)";
 const SOURCE_CONTROL_TIMEOUT_MS = 10_000;
 const DEFAULT_EDGE_CACHE_ORIGIN = "https://voicett.liria.me";
-const GITHUB_JWT_LIFETIME_SECONDS = 540;
+const GITHUB_JWT_LIFETIME_SECONDS = 480;
 const GITHUB_TOKEN_REFRESH_MARGIN_MS = 60_000;
 const INSTALLATION_ID_CACHE_TTL_MS = 6 * 60 * 60 * 1000;
 const UNAVAILABLE_SCANNER_CACHE_TTL_MS = 6 * 60 * 60 * 1000;
@@ -188,14 +191,92 @@ export function resetSourceControlCacheForTest(): void {
     resetSourceControlTierCacheForTest();
 }
 
-export function invalidateSourceControlSnapshotCache(repoFullName?: string): void {
-    if (!repoFullName) {
-        commonMemoryCache.clear();
-        invalidateSwrMemoryCache("snapshot:");
+function setBoundedExpiringMap<T>(
+    map: Map<string, MemoryCacheEntry<T>>,
+    key: string,
+    entry: MemoryCacheEntry<T>,
+    nowMs: number,
+    maxSize = MAX_SC_CACHE_ENTRIES,
+): void {
+    map.delete(key);
+    map.set(key, entry);
+    if (map.size <= maxSize) {
         return;
     }
-    commonMemoryCache.delete(repoFullName);
+    for (const [k, v] of map) {
+        if (v.expiresAt <= nowMs) {
+            map.delete(k);
+        }
+    }
+    while (map.size > maxSize) {
+        const oldest = map.keys().next().value;
+        if (oldest === undefined) {
+            break;
+        }
+        map.delete(oldest);
+    }
+}
+
+function commonRepoCacheKey(appId: number | undefined, repoFullName: string): string {
+    return `${appId ?? "provider"}:${repoFullName.trim().toLowerCase()}`;
+}
+
+export async function invalidateSourceControlSnapshotCache(
+    repoFullName?: string,
+    options?: {
+        env?: EnvRecord;
+        config?: SourceControlConfig;
+        waitUntil?: (promise: Promise<unknown>) => void;
+    },
+): Promise<void> {
+    const edgeCache = getEdgeCache();
+    const edgeDeletes: Array<Promise<unknown>> = [];
+
+    if (!repoFullName) {
+        commonMemoryCache.clear();
+    } else {
+        const normalized = repoFullName.trim().toLowerCase();
+        const suffix = `:${normalized}`;
+        for (const key of commonMemoryCache.keys()) {
+            if (key === normalized || key.endsWith(suffix)) {
+                commonMemoryCache.delete(key);
+            }
+        }
+        if (edgeCache && options?.config?.appId) {
+            const commonKey = commonRepoCacheKey(options.config.appId, repoFullName);
+            edgeDeletes.push(
+                edgeCache
+                    .delete(edgeCacheRequest("repo-common", commonKey))
+                    .catch(() => false),
+            );
+        }
+    }
+
+    const snapshotKeys = options?.config
+        ? [
+              buildSnapshotCacheKey(options.config, "open"),
+              buildSnapshotCacheKey(options.config, "closed"),
+          ]
+        : undefined;
+
+    if (options?.env || snapshotKeys) {
+        await Promise.allSettled([
+            invalidateSwrCache({
+                namespace: "snapshot",
+                keys: snapshotKeys,
+                env: options?.env,
+                useEdgeCache: true,
+                waitUntil: options?.waitUntil,
+            }),
+            ...edgeDeletes,
+        ]);
+        return;
+    }
+
     invalidateSwrMemoryCache("snapshot:");
+    if (edgeDeletes.length > 0) {
+        await Promise.allSettled(edgeDeletes);
+    }
 }
 
 function parsePositiveInt(raw: string | undefined): number | undefined {
@@ -526,16 +607,22 @@ export async function signGitHubAppJwt(
     return `${signingInput}.${toBase64UrlBytes(new Uint8Array(sig))}`;
 }
 
-async function fetchWithTimeout(
+async function fetchJsonWithTimeout(
     fetchImpl: ForgeFetchLike,
     url: string,
     init: RequestInit,
     timeoutMs: number,
-): Promise<Response> {
+): Promise<{ ok: boolean; status: number; headers: Headers; data: unknown }> {
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), timeoutMs);
     try {
-        return await fetchImpl(url, { ...init, signal: controller.signal });
+        const res = await fetchImpl(url, { ...init, signal: controller.signal });
+        if (!res.ok) {
+            await res.body?.cancel().catch(() => undefined);
+            return { ok: false, status: res.status, headers: res.headers, data: null };
+        }
+        const data: unknown = await res.json();
+        return { ok: true, status: res.status, headers: res.headers, data };
     } finally {
         clearTimeout(timer);
     }
@@ -554,6 +641,7 @@ export async function resolveInstallationIdForRepo(
         waitUntil?: (promise: Promise<unknown>) => void;
         nowMs?: number;
         timeoutMs?: number;
+        edgeCache?: Cache | null;
     },
 ): Promise<number> {
     if (!config.configured || !config.appId || !config.privateKey || !config.installationId) {
@@ -575,7 +663,12 @@ export async function resolveInstallationIdForRepo(
         return mem.value;
     }
 
-    const edgeCache = options?.fetchImpl ? null : getEdgeCache();
+    const edgeCache =
+        options?.edgeCache !== undefined
+            ? options.edgeCache
+            : options?.fetchImpl
+              ? null
+              : getEdgeCache();
     if (edgeCache) {
         try {
             const cachedRes = await edgeCache.match(edgeCacheRequest("install-id", cacheKey));
@@ -601,7 +694,7 @@ export async function resolveInstallationIdForRepo(
 
     const jwt = await signGitHubAppJwt(config.appId, config.privateKey, nowMs);
     const fetchImpl = createGitHubUserAgentFetch(options?.fetchImpl);
-    const res = await fetchWithTimeout(
+    const res = await fetchJsonWithTimeout(
         fetchImpl,
         `https://api.github.com/repos/${encodeURIComponent(repo.owner)}/${encodeURIComponent(repo.name)}/installation`,
         {
@@ -630,7 +723,7 @@ export async function resolveInstallationIdForRepo(
         );
     }
 
-    const payload: unknown = await res.json();
+    const payload = res.data;
     if (!isRecord(payload) || typeof payload.id !== "number" || payload.id <= 0) {
         throw new SourceControlError(
             502,
@@ -651,7 +744,7 @@ export async function resolveInstallationIdForRepo(
                     new Response(JSON.stringify({ id: payload.id, expiresAt }), {
                         headers: {
                             "Content-Type": "application/json",
-                            "Cache-Control": `private, max-age=${ttlSec}`,
+                            "Cache-Control": `public, max-age=${ttlSec}`,
                         },
                     }),
                 )
@@ -681,34 +774,11 @@ export async function getCachedInstallationTokenForId(
         return mem.token;
     }
 
-    const edgeCache = options?.fetchImpl ? null : getEdgeCache();
-    if (edgeCache) {
-        try {
-            const cachedRes = await edgeCache.match(edgeCacheRequest("install-token", tokenKey));
-            if (cachedRes) {
-                const parsed = (await cachedRes.json()) as Partial<CachedInstallationToken>;
-                if (
-                    typeof parsed.token === "string" &&
-                    parsed.token.length > 0 &&
-                    typeof parsed.expiresAtMs === "number" &&
-                    parsed.expiresAtMs - GITHUB_TOKEN_REFRESH_MARGIN_MS > nowMs
-                ) {
-                    const entry: CachedInstallationToken = {
-                        token: parsed.token,
-                        expiresAtMs: parsed.expiresAtMs,
-                    };
-                    setBoundedMap(installationTokenCache, tokenKey, entry, 16);
-                    return entry.token;
-                }
-            }
-        } catch {
-            // Fall through to live token exchange.
-        }
-    }
-
+    // Installation Bearer tokens are sensitive credentials: keep strictly in isolate memory
+    // and never read from or write to shared Cloudflare Edge Cache.
     const jwt = await signGitHubAppJwt(appId, privateKey, nowMs);
     const fetchImpl = createGitHubUserAgentFetch(options?.fetchImpl);
-    const res = await fetchWithTimeout(
+    const res = await fetchJsonWithTimeout(
         fetchImpl,
         `https://api.github.com/app/installations/${installationId}/access_tokens`,
         {
@@ -730,7 +800,7 @@ export async function getCachedInstallationTokenForId(
         );
     }
 
-    const payload: unknown = await res.json();
+    const payload = res.data;
     if (!isRecord(payload) || typeof payload.token !== "string" || payload.token.length === 0) {
         throw new SourceControlError(
             502,
@@ -747,27 +817,6 @@ export async function getCachedInstallationTokenForId(
         expiresAtMs,
     };
     setBoundedMap(installationTokenCache, tokenKey, entry, 16);
-
-    if (edgeCache) {
-        const ttlSec = Math.max(
-            30,
-            Math.floor((expiresAtMs - GITHUB_TOKEN_REFRESH_MARGIN_MS - nowMs) / 1000),
-        );
-        scheduleWork(
-            edgeCache
-                .put(
-                    edgeCacheRequest("install-token", tokenKey),
-                    new Response(JSON.stringify(entry), {
-                        headers: {
-                            "Content-Type": "application/json",
-                            "Cache-Control": `private, max-age=${ttlSec}`,
-                        },
-                    }),
-                )
-                .catch(() => undefined),
-            options?.waitUntil,
-        );
-    }
 
     return entry.token;
 }
@@ -1124,13 +1173,6 @@ function getErrorStatus(err: unknown): number | undefined {
     return undefined;
 }
 
-function getErrorMessage(err: unknown, fallback: string): string {
-    if (err instanceof Error && err.message.trim().length > 0) {
-        return err.message.trim();
-    }
-    return fallback;
-}
-
 function isUnavailableAlertError(err: unknown): boolean {
     const name = getErrorName(err);
     const status = getErrorStatus(err);
@@ -1172,7 +1214,7 @@ function sortCiRunsDesc(items: SourceControlCiRunItem[]): SourceControlCiRunItem
     });
 }
 
-function aggregateScannerStatuses(
+export function aggregateScannerStatuses(
     perRepoStatuses: readonly SecurityScannerStatus[],
 ): SecurityScannerStatus[] {
     const bySource = new Map<SecurityAlertSource, SecurityScannerStatus>();
@@ -1254,19 +1296,76 @@ function markScannerUnavailable(
     }
 }
 
-function readCommonRepoCache(repoFullName: string, nowMs: number): CommonRepoSlice | null {
-    const hit = commonMemoryCache.get(repoFullName);
-    if (hit && hit.expiresAt > nowMs) {
-        return hit.value;
+async function readCommonRepoCache(
+    cacheKey: string,
+    edgeCache: Cache | null,
+    nowMs: number,
+): Promise<CommonRepoSlice | null> {
+    const hit = commonMemoryCache.get(cacheKey);
+    if (hit) {
+        if (hit.expiresAt > nowMs) {
+            commonMemoryCache.delete(cacheKey);
+            commonMemoryCache.set(cacheKey, hit);
+            return hit.value;
+        }
+        commonMemoryCache.delete(cacheKey);
+    }
+    if (edgeCache) {
+        try {
+            const res = await edgeCache.match(edgeCacheRequest("repo-common", cacheKey));
+            if (res) {
+                const raw: unknown = await res.json();
+                if (
+                    isRecord(raw) &&
+                    "value" in raw &&
+                    isRecord(raw.value) &&
+                    typeof raw.expiresAt === "number" &&
+                    raw.expiresAt > nowMs
+                ) {
+                    const slice = raw.value as unknown as CommonRepoSlice;
+                    setBoundedExpiringMap(
+                        commonMemoryCache,
+                        cacheKey,
+                        { value: slice, expiresAt: raw.expiresAt },
+                        nowMs,
+                    );
+                    return slice;
+                }
+            }
+        } catch {
+            // Fall through to live fetch on edge cache errors.
+        }
     }
     return null;
 }
 
-function writeCommonRepoCache(repoFullName: string, slice: CommonRepoSlice, nowMs: number): void {
-    setBoundedMap(commonMemoryCache, repoFullName, {
-        value: slice,
-        expiresAt: nowMs + SOURCE_CONTROL_CACHE_TTL_MS,
-    });
+function writeCommonRepoCache(
+    cacheKey: string,
+    slice: CommonRepoSlice,
+    ttlMs: number,
+    edgeCache: Cache | null,
+    nowMs: number,
+    waitUntilFn?: (promise: Promise<unknown>) => void,
+): void {
+    const expiresAt = nowMs + ttlMs;
+    setBoundedExpiringMap(commonMemoryCache, cacheKey, { value: slice, expiresAt }, nowMs);
+    if (edgeCache) {
+        const ttlSec = Math.max(1, Math.floor(ttlMs / 1000));
+        scheduleWork(
+            edgeCache
+                .put(
+                    edgeCacheRequest("repo-common", cacheKey),
+                    new Response(JSON.stringify({ value: slice, expiresAt }), {
+                        headers: {
+                            "Content-Type": "application/json",
+                            "Cache-Control": `public, max-age=${ttlSec}`,
+                        },
+                    }),
+                )
+                .catch(() => undefined),
+            waitUntilFn,
+        );
+    }
 }
 
 interface GraphQLBatchResult {
@@ -1414,22 +1513,21 @@ function parseGraphqlPr(raw: unknown, repoFullName: string): SourceControlThread
     const stateRaw = typeof raw.state === "string" ? raw.state.toLowerCase() : "open";
     const state = stateRaw === "merged" ? "merged" : stateRaw === "closed" ? "closed" : "open";
 
-    const reviewers: Array<{ login: string; state: string }> = [];
+    const latestByReviewer = new Map<string, { login: string; state: string }>();
     if (isRecord(raw.reviews) && Array.isArray(raw.reviews.nodes)) {
-        const seen = new Set<string>();
         for (const rev of raw.reviews.nodes) {
             if (!isRecord(rev) || !isRecord(rev.author) || typeof rev.author.login !== "string") {
                 continue;
             }
-            if (!seen.has(rev.author.login)) {
-                seen.add(rev.author.login);
-                reviewers.push({
-                    login: rev.author.login,
-                    state: typeof rev.state === "string" ? rev.state.toLowerCase() : "commented",
-                });
-            }
+            const reviewerKey = rev.author.login.toLowerCase();
+            latestByReviewer.delete(reviewerKey);
+            latestByReviewer.set(reviewerKey, {
+                login: rev.author.login,
+                state: typeof rev.state === "string" ? rev.state.toLowerCase() : "commented",
+            });
         }
     }
+    const reviewers = Array.from(latestByReviewer.values());
 
     let checks: SourceControlChecksSummary | undefined;
     if (isRecord(raw.commits) && Array.isArray(raw.commits.nodes)) {
@@ -1578,6 +1676,23 @@ function parseGraphqlVulnerabilityAlert(
     };
 }
 
+function isGraphqlPermissionOrUnavailableError(errItem: Record<string, unknown>): boolean {
+    if (typeof errItem.type === "string") {
+        const errType = errItem.type.trim().toUpperCase();
+        if (errType === "FORBIDDEN" || errType === "INSUFFICIENT_SCOPES" || errType === "NOT_FOUND") {
+            return true;
+        }
+        return false;
+    }
+    const msg = typeof errItem.message === "string" ? errItem.message : "";
+    if (/\b(?:rate limit|secondary rate|timeout|something went wrong|internal)\b/i.test(msg)) {
+        return false;
+    }
+    return /\b(?:forbidden|permission|not enabled|disabled|resource not accessible|insufficient)\b/i.test(
+        msg,
+    );
+}
+
 async function fetchOwnerReposViaGraphQL(
     repos: readonly RepoSlug[],
     state: SourceControlThreadState,
@@ -1588,9 +1703,9 @@ async function fetchOwnerReposViaGraphQL(
     const query = buildOwnerGraphQLQuery(repos, state, includeDependabot);
     const out: GraphQLBatchResult = { repos: new Map() };
 
-    let res: Response;
+    let res: { ok: boolean; status: number; headers: Headers; data: unknown };
     try {
-        res = await fetchWithTimeout(
+        res = await fetchJsonWithTimeout(
             fetchImpl,
             "https://api.github.com/graphql",
             {
@@ -1605,41 +1720,52 @@ async function fetchOwnerReposViaGraphQL(
             SOURCE_CONTROL_TIMEOUT_MS,
         );
     } catch (err) {
-        out.fatalError = getErrorMessage(err, "GitHub GraphQL request failed");
+        console.warn("[source-control] GitHub GraphQL request failed", err);
+        out.fatalError = "GitHub GraphQL request failed";
         return out;
     }
 
     if (!res.ok) {
+        console.warn("[source-control] GitHub GraphQL HTTP error", res.status);
         out.fatalError = `GitHub GraphQL HTTP ${res.status}`;
         return out;
     }
 
-    const body: unknown = await res.json();
+    const body = res.data;
     if (!isRecord(body)) {
         out.fatalError = "GitHub GraphQL returned invalid response";
         return out;
     }
 
-    const errorsByAlias = new Map<string, { repoErr?: string; vulnForbidden?: boolean }>();
-    if (Array.isArray(body.errors)) {
+    const errorsByAlias = new Map<
+        string,
+        { repoErr?: string; vulnForbidden?: boolean; vulnError?: boolean }
+    >();
+    if (Array.isArray(body.errors) && body.errors.length > 0) {
+        console.warn("[source-control] GitHub GraphQL partial errors", body.errors);
         for (const errItem of body.errors) {
             if (!isRecord(errItem)) {
                 continue;
             }
             const path = Array.isArray(errItem.path) ? errItem.path : [];
             const alias = typeof path[0] === "string" ? path[0] : "";
-            const msg = typeof errItem.message === "string" ? errItem.message : "GraphQL error";
             if (!alias) {
                 if (!out.fatalError) {
-                    out.fatalError = msg;
+                    out.fatalError = "GitHub GraphQL returned an error";
                 }
                 continue;
             }
             const entry = errorsByAlias.get(alias) ?? {};
             if (path.includes("vulnerabilityAlerts")) {
-                entry.vulnForbidden = true;
+                if (isGraphqlPermissionOrUnavailableError(errItem)) {
+                    entry.vulnForbidden = true;
+                } else {
+                    entry.vulnError = true;
+                }
             } else {
-                entry.repoErr = msg;
+                entry.repoErr = isGraphqlPermissionOrUnavailableError(errItem)
+                    ? "Repository not accessible"
+                    : "GitHub GraphQL query error";
             }
             errorsByAlias.set(alias, entry);
         }
@@ -1732,6 +1858,13 @@ async function fetchOwnerReposViaGraphQL(
         let dependabotStatus: SecurityScannerStatus;
         if (!includeDependabot) {
             dependabotStatus = { source: "github_dependabot", status: "ok", count: 0 };
+        } else if (aliasErr?.vulnError) {
+            dependabotStatus = {
+                source: "github_dependabot",
+                status: "error",
+                detail: "Failed to load Dependabot alerts",
+                count: 0,
+            };
         } else if (aliasErr?.vulnForbidden) {
             dependabotStatus = {
                 source: "github_dependabot",
@@ -1782,7 +1915,7 @@ async function fetchRepoActionsRunsRest(
     fetchImpl: ForgeFetchLike,
 ): Promise<{ runs: SourceControlCiRunItem[]; ok: boolean; error?: string }> {
     try {
-        const res = await fetchWithTimeout(
+        const res = await fetchJsonWithTimeout(
             fetchImpl,
             `https://api.github.com/repos/${encodeURIComponent(repo.owner)}/${encodeURIComponent(repo.name)}/actions/runs?per_page=10`,
             {
@@ -1801,7 +1934,7 @@ async function fetchRepoActionsRunsRest(
         if (!res.ok) {
             return { runs: [], ok: false, error: `actions HTTP ${res.status}` };
         }
-        const raw: unknown = await res.json();
+        const raw = res.data;
         if (!isRecord(raw) || !Array.isArray(raw.workflow_runs)) {
             return { runs: [], ok: true };
         }
@@ -1867,7 +2000,8 @@ async function fetchRepoActionsRunsRest(
         }
         return { runs, ok: true };
     } catch (err) {
-        return { runs: [], ok: false, error: getErrorMessage(err, "failed to load CI runs") };
+        console.warn("[source-control] failed to load CI runs", repo.fullName, err);
+        return { runs: [], ok: false, error: "failed to load CI runs" };
     }
 }
 
@@ -1901,7 +2035,7 @@ async function fetchRepoRestSecurityAlerts(
             : `https://api.github.com/repos/${encodeURIComponent(repo.owner)}/${encodeURIComponent(repo.name)}/secret-scanning/alerts?state=open&per_page=30`;
 
     try {
-        const res = await fetchWithTimeout(
+        const res = await fetchJsonWithTimeout(
             fetchImpl,
             endpoint,
             {
@@ -1914,6 +2048,29 @@ async function fetchRepoRestSecurityAlerts(
             },
             SOURCE_CONTROL_TIMEOUT_MS,
         );
+        const rateLimitRemaining = res.headers.get("x-ratelimit-remaining");
+        const retryAfter = res.headers.get("retry-after");
+        const isRateLimited403 =
+            res.status === 403 &&
+            (rateLimitRemaining === "0" || (retryAfter !== null && retryAfter.trim().length > 0));
+        if (isRateLimited403 || res.status === 429) {
+            console.warn("[source-control] GitHub security alerts rate limited", {
+                repo: repo.fullName,
+                kind,
+                status: res.status,
+                rateLimitRemaining,
+                retryAfter,
+            });
+            return {
+                alerts: [],
+                status: {
+                    source,
+                    status: "error",
+                    detail: "GitHub API rate limit exceeded",
+                    count: 0,
+                },
+            };
+        }
         if (res.status === 403 || res.status === 404) {
             markScannerUnavailable(repo.fullName, kind, edgeCache, nowMs, waitUntilFn);
             return {
@@ -1938,7 +2095,7 @@ async function fetchRepoRestSecurityAlerts(
             };
         }
 
-        const raw: unknown = await res.json();
+        const raw = res.data;
         if (!Array.isArray(raw)) {
             return { alerts: [], status: { source, status: "ok", count: 0 } };
         }
@@ -1983,12 +2140,13 @@ async function fetchRepoRestSecurityAlerts(
             status: { source, status: "ok", count: alerts.length },
         };
     } catch (err) {
+        console.warn("[source-control] failed to query security alerts", repo.fullName, kind, err);
         return {
             alerts: [],
             status: {
                 source,
                 status: "error",
-                detail: getErrorMessage(err, "failed to query alerts"),
+                detail: "failed to query alerts",
                 count: 0,
             },
         };
@@ -2002,6 +2160,7 @@ async function fetchSingleRepoViaProvider(
     fetchedAt: string,
     nowMs: number,
     refresh: boolean,
+    appId?: number,
 ): Promise<{
     summary: SourceControlRepoSummary;
     pullRequests: SourceControlThreadItem[];
@@ -2020,7 +2179,8 @@ async function fetchSingleRepoViaProvider(
         url: `https://github.com/${repo.fullName}`,
     };
 
-    const cachedCommon = refresh ? null : readCommonRepoCache(repo.fullName, nowMs);
+    const commonKey = commonRepoCacheKey(appId, repo.fullName);
+    const cachedCommon = refresh ? null : await readCommonRepoCache(commonKey, null, nowMs);
     const prPromise = provider.threads
         .list(repoRef, {
             kind: "pull_request",
@@ -2081,9 +2241,8 @@ async function fetchSingleRepoViaProvider(
                 open_issues_count: r.openIssueCount,
             };
         } else {
-            commonErrors.push(
-                `repo: ${getErrorMessage(repoRes.reason, "failed to load repository")}`,
-            );
+            console.warn("[source-control] provider failed to load repository", repo.fullName, repoRes.reason);
+            commonErrors.push("repo: failed to load repository");
         }
 
         let ciRateLimit: SourceControlRateLimit | undefined;
@@ -2096,7 +2255,8 @@ async function fetchSingleRepoViaProvider(
                 ciRuns.push(mapCiRun(run, repoInfo.full_name));
             }
         } else if (!isUnavailableAlertError(ciRes.reason)) {
-            commonErrors.push(`ci: ${getErrorMessage(ciRes.reason, "failed to load CI runs")}`);
+            console.warn("[source-control] provider failed to load CI runs", repo.fullName, ciRes.reason);
+            commonErrors.push("ci: failed to load CI runs");
         }
 
         const securityAlerts: SourceControlSecurityAlert[] = [];
@@ -2127,10 +2287,16 @@ async function fetchSingleRepoViaProvider(
                     count: 0,
                 });
             } else {
+                console.warn(
+                    "[source-control] provider failed to query security alerts",
+                    repo.fullName,
+                    kind,
+                    settled.reason,
+                );
                 securitySources.push({
                     source,
                     status: "error",
-                    detail: getErrorMessage(settled.reason, "failed to query alerts"),
+                    detail: "failed to query alerts",
                     count: 0,
                 });
             }
@@ -2149,7 +2315,15 @@ async function fetchSingleRepoViaProvider(
         };
 
         if (repoOk || ciOk || securityAlerts.length > 0) {
-            writeCommonRepoCache(repo.fullName, commonSlice, nowMs);
+            const hasCommonErrors =
+                commonErrors.length > 0 || securitySources.some((s) => s.status === "error");
+            writeCommonRepoCache(
+                commonKey,
+                commonSlice,
+                hasCommonErrors ? SOURCE_CONTROL_DEGRADED_CACHE_TTL_MS : SOURCE_CONTROL_CACHE_TTL_MS,
+                null,
+                nowMs,
+            );
         }
     }
 
@@ -2165,7 +2339,8 @@ async function fetchSingleRepoViaProvider(
             pullRequests.push(mapThread(item, commonSlice.repo.full_name));
         }
     } else {
-        errors.push(`pulls: ${getErrorMessage(prRes.reason, "failed to load pull requests")}`);
+        console.warn("[source-control] provider failed to load pull requests", repo.fullName, prRes.reason);
+        errors.push("pulls: failed to load pull requests");
     }
 
     let issuePage: Page<Thread> | null = null;
@@ -2179,17 +2354,36 @@ async function fetchSingleRepoViaProvider(
             }
         }
     } else {
-        errors.push(`issues: ${getErrorMessage(issueRes.reason, "failed to load issues")}`);
+        console.warn("[source-control] provider failed to load issues", repo.fullName, issueRes.reason);
+        errors.push("issues: failed to load issues");
+    }
+
+    // Align `open_issues_count` semantics with GraphQL (`issues(states: [OPEN]) { totalCount }`),
+    // which counts open issues only and excludes pull requests.
+    let alignedOpenIssuesCount = commonSlice.repo.open_issues_count;
+    if (state === "open" && issuePage) {
+        if (typeof issuePage.total === "number") {
+            alignedOpenIssuesCount = issuePage.total;
+        } else if (!issuePage.cursor) {
+            alignedOpenIssuesCount = issues.length;
+        } else if (typeof alignedOpenIssuesCount === "number" && prPage) {
+            const openPrCount =
+                typeof prPage.total === "number" ? prPage.total : pullRequests.length;
+            alignedOpenIssuesCount = Math.max(issues.length, alignedOpenIssuesCount - openPrCount);
+        }
+        commonSlice.repo.open_issues_count = alignedOpenIssuesCount;
     }
 
     const available = successCount > 0;
     const summary: SourceControlRepoSummary = {
         ...commonSlice.repo,
+        open_issues_count: alignedOpenIssuesCount,
         available,
         error: errors.length > 0 ? errors.join(" · ") : undefined,
         pull_request_count: pullRequests.length,
         issue_count: issues.length,
         security_alert_count: commonSlice.security_alerts.length,
+        security_sources: commonSlice.security_sources,
         latest_ci_state: commonSlice.ci_runs[0]?.state,
     };
 
@@ -2230,6 +2424,7 @@ export async function readCachedSourceControlSnapshot(
     options?: {
         state?: SourceControlThreadState;
         nowMs?: number;
+        revalidate?: boolean;
         waitUntil?: (promise: Promise<unknown>) => void;
     },
 ): Promise<SourceControlSnapshot | null> {
@@ -2247,19 +2442,28 @@ export async function readCachedSourceControlSnapshot(
         staleGraceMs: SOURCE_CONTROL_STALE_GRACE_MS,
         env,
         useEdgeCache: true,
+        waitUntil: options?.waitUntil,
     });
     if (!hit) {
         return null;
     }
-    if (hit.stale && options?.waitUntil) {
-        options.waitUntil(
-            fetchSourceControlSnapshot(env, {
-                state,
-                refresh: true,
-                nowMs,
-                waitUntil: options.waitUntil,
-            }).catch(() => undefined),
-        );
+    // Cache-only reads (e.g. SSR `cache_only=1`) do NOT trigger background full revalidation
+    // by default to avoid double-revalidation storms with subsequent CSR refreshes.
+    if (hit.stale && options?.revalidate === true && options?.waitUntil) {
+        scheduleSwrRevalidation({
+            namespace: "snapshot",
+            key: cacheKey,
+            nowMs,
+            env,
+            waitUntil: options.waitUntil,
+            task: () =>
+                fetchSourceControlSnapshot(env, {
+                    state,
+                    refresh: true,
+                    nowMs,
+                    waitUntil: options.waitUntil,
+                }),
+        });
     }
     return {
         ...hit.value,
@@ -2297,6 +2501,7 @@ async function fetchLiveSourceControlSnapshot(
                     fetchedAt,
                     nowMs,
                     options.refresh === true,
+                    config.appId,
                 ),
             ),
         );
@@ -2339,7 +2544,16 @@ async function fetchLiveSourceControlSnapshot(
                         repo: firstRepo,
                     });
                 } catch (err) {
-                    const msg = getErrorMessage(err, `Failed to authenticate for ${firstRepo.owner}`);
+                    console.warn(
+                        "[source-control] failed to authenticate owner installation",
+                        firstRepo.owner,
+                        err,
+                    );
+                    const msg =
+                        err instanceof SourceControlError &&
+                        err.code === "github_app_not_installed"
+                            ? err.message
+                            : `Failed to authenticate for ${firstRepo.owner}`;
                     for (const repo of ownerRepos) {
                         summaryByRepo.set(repo.fullName, {
                             owner: repo.owner,
@@ -2357,8 +2571,29 @@ async function fetchLiveSourceControlSnapshot(
                     return;
                 }
 
+                const cachedCommonByRepo = new Map<string, CommonRepoSlice | null>();
+                if (options?.refresh === true) {
+                    for (const repo of ownerRepos) {
+                        cachedCommonByRepo.set(repo.fullName, null);
+                    }
+                } else {
+                    const loaded = await Promise.all(
+                        ownerRepos.map(async (repo) => ({
+                            fullName: repo.fullName,
+                            slice: await readCommonRepoCache(
+                                commonRepoCacheKey(config.appId, repo.fullName),
+                                edgeCache,
+                                nowMs,
+                            ),
+                        })),
+                    );
+                    for (const entry of loaded) {
+                        cachedCommonByRepo.set(entry.fullName, entry.slice);
+                    }
+                }
+
                 const uncachedCommonRepos = ownerRepos.filter(
-                    (repo) => options?.refresh === true || !readCommonRepoCache(repo.fullName, nowMs),
+                    (repo) => !cachedCommonByRepo.get(repo.fullName),
                 );
                 const needDependabot = uncachedCommonRepos.length > 0;
 
@@ -2411,8 +2646,7 @@ async function fetchLiveSourceControlSnapshot(
 
                 for (const repo of ownerRepos) {
                     const gqlRepo = gqlResult.repos.get(repo.fullName);
-                    const cachedCommon =
-                        options?.refresh === true ? null : readCommonRepoCache(repo.fullName, nowMs);
+                    const cachedCommon = cachedCommonByRepo.get(repo.fullName) ?? null;
                     const rest = restByRepo.get(repo.fullName);
 
                     const baseInfo: SourceControlRepoInfo = gqlRepo?.info ??
@@ -2473,8 +2707,12 @@ async function fetchLiveSourceControlSnapshot(
                         ];
 
                         if (!gqlResult.fatalError && (!gqlRepo?.error || ciOk)) {
+                            const hasCommonError =
+                                Boolean(gqlRepo?.error) ||
+                                Boolean(rest?.ciRes.error) ||
+                                secSources.some((s) => s.status === "error");
                             writeCommonRepoCache(
-                                repo.fullName,
+                                commonRepoCacheKey(config.appId, repo.fullName),
                                 {
                                     fetched_at: fetchedAt,
                                     repo: baseInfo,
@@ -2486,7 +2724,12 @@ async function fetchLiveSourceControlSnapshot(
                                     security_sources: secSources,
                                     errors: [],
                                 },
+                                hasCommonError
+                                    ? SOURCE_CONTROL_DEGRADED_CACHE_TTL_MS
+                                    : SOURCE_CONTROL_CACHE_TTL_MS,
+                                edgeCache,
                                 nowMs,
+                                options?.waitUntil,
                             );
                         }
                     }
@@ -2504,6 +2747,7 @@ async function fetchLiveSourceControlSnapshot(
                         pull_request_count: prs.length,
                         issue_count: issues.length,
                         security_alert_count: secAlerts.length,
+                        security_sources: secSources,
                         latest_ci_state: ciRuns[0]?.state,
                     });
 
@@ -2572,12 +2816,16 @@ async function fetchLiveSourceControlSnapshot(
     };
 
     if (available) {
+        const isDegraded =
+            Boolean(snapshot.error) ||
+            snapshot.repos.some((r) => !r.available || Boolean(r.error)) ||
+            snapshot.security_sources.some((s) => s.status === "error");
         writeSwrCache({
             namespace: "snapshot",
             key: buildSnapshotCacheKey(config, state),
             value: snapshot,
             nowMs,
-            ttlMs: SOURCE_CONTROL_CACHE_TTL_MS,
+            ttlMs: isDegraded ? SOURCE_CONTROL_DEGRADED_CACHE_TTL_MS : SOURCE_CONTROL_CACHE_TTL_MS,
             staleGraceMs: SOURCE_CONTROL_STALE_GRACE_MS,
             env,
             useEdgeCache: !options?.provider && !options?.fetchImpl,
@@ -2643,21 +2891,22 @@ export async function fetchSourceControlSnapshot(
             staleGraceMs: SOURCE_CONTROL_STALE_GRACE_MS,
             env,
             useEdgeCache: !options?.provider && !options?.fetchImpl,
+            waitUntil: options?.waitUntil,
         });
         if (hit) {
             if (hit.stale && options?.revalidate !== false) {
-                const revalidate = fetchLiveSourceControlSnapshot(
-                    env,
-                    config,
-                    state,
+                scheduleSwrRevalidation({
+                    namespace: "snapshot",
+                    key: cacheKey,
                     nowMs,
-                    { ...options, refresh: true },
-                ).catch(() => undefined);
-                if (options?.waitUntil) {
-                    options.waitUntil(revalidate);
-                } else {
-                    void revalidate;
-                }
+                    env,
+                    waitUntil: options?.waitUntil,
+                    task: () =>
+                        fetchLiveSourceControlSnapshot(env, config, state, nowMs, {
+                            ...options,
+                            refresh: true,
+                        }),
+                });
             }
             return {
                 ...hit.value,
@@ -2668,6 +2917,59 @@ export async function fetchSourceControlSnapshot(
     }
 
     return fetchLiveSourceControlSnapshot(env, config, state, nowMs, options);
+}
+
+export function filterSourceControlSnapshot(
+    snapshot: SourceControlSnapshot,
+    repo?: string,
+): SourceControlSnapshot {
+    const repoFilter = repo?.trim().toLowerCase();
+    if (!repoFilter) {
+        return snapshot;
+    }
+    const matches = (itemRepo: string | undefined) =>
+        (itemRepo ?? "").toLowerCase() === repoFilter;
+    const filteredRepos = snapshot.repos.filter((r) => matches(r.full_name));
+    const filteredAlerts = snapshot.security_alerts.filter((a) => matches(a.repo));
+
+    const perRepoSources = filteredRepos.flatMap((r) => r.security_sources ?? []);
+    let filteredSecuritySources: SecurityScannerStatus[];
+    if (perRepoSources.length > 0) {
+        filteredSecuritySources = aggregateScannerStatuses(perRepoSources);
+    } else {
+        const countBySource = new Map<SecurityAlertSource, number>();
+        for (const alert of filteredAlerts) {
+            countBySource.set(alert.source, (countBySource.get(alert.source) ?? 0) + 1);
+        }
+        filteredSecuritySources = snapshot.security_sources.map((src) => ({
+            ...src,
+            count: countBySource.get(src.source) ?? 0,
+        }));
+    }
+
+    const primaryRepo: SourceControlRepoInfo = filteredRepos[0]
+        ? {
+              owner: filteredRepos[0].owner,
+              name: filteredRepos[0].name,
+              full_name: filteredRepos[0].full_name,
+              default_branch: filteredRepos[0].default_branch,
+              visibility: filteredRepos[0].visibility,
+              url: filteredRepos[0].url,
+              open_issues_count: filteredRepos[0].open_issues_count,
+          }
+        : snapshot.repo;
+
+    return {
+        ...snapshot,
+        repo: primaryRepo,
+        repos: filteredRepos,
+        pull_requests: snapshot.pull_requests.filter((p) => matches(p.repo)),
+        issues: snapshot.issues.filter((i) => matches(i.repo)),
+        dependency_prs: snapshot.dependency_prs.filter((p) => matches(p.repo)),
+        ci_runs: snapshot.ci_runs.filter((c) => matches(c.repo)),
+        security_alerts: filteredAlerts,
+        security_sources: filteredSecuritySources,
+    };
 }
 
 export interface CreateRepositoryIssueInput {
@@ -2687,7 +2989,10 @@ export interface CreatedRepositoryIssue {
 export async function createRepositoryIssue(
     env: EnvRecord,
     input: CreateRepositoryIssueInput,
-    options?: { provider?: ForgeProvider },
+    options?: {
+        provider?: ForgeProvider;
+        waitUntil?: (promise: Promise<unknown>) => void;
+    },
 ): Promise<CreatedRepositoryIssue> {
     const config = resolveSourceControlConfig(env);
     if (!options?.provider && !config.configured) {
@@ -2730,7 +3035,11 @@ export async function createRepositoryIssue(
         const issueUrl =
             created.url ?? `https://github.com/${config.repoFullName}/issues/${created.ref.number}`;
 
-        invalidateSourceControlSnapshotCache(config.repoFullName);
+        await invalidateSourceControlSnapshotCache(config.repoFullName, {
+            env,
+            config,
+            waitUntil: options?.waitUntil,
+        });
 
         return {
             repo: config.repoFullName,
@@ -2755,10 +3064,11 @@ export async function createRepositoryIssue(
                 "GitHub App does not have permission to create issues on this repository.",
             );
         }
+        console.warn("[source-control] failed to create GitHub issue", config.repoFullName, err);
         throw new SourceControlError(
             502,
             "github_issue_create_failed",
-            getErrorMessage(err, "Failed to create GitHub issue."),
+            "Failed to create GitHub issue.",
         );
     }
 }
