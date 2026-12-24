@@ -58,6 +58,7 @@ type AppConfig struct {
 	ChibiMaxConcurrency    int
 	SingleEngineMode       bool
 	PrewarmOnJoin          bool
+	ShutdownTimeout        time.Duration
 	LogLevel               slog.Level
 }
 
@@ -199,6 +200,20 @@ func LoadConfig() (AppConfig, error) {
 		}
 	}
 
+	shutdownTimeout := 25 * time.Second
+	if raw := strings.TrimSpace(os.Getenv("RAILWAY_DEPLOYMENT_DRAINING_SECONDS")); raw != "" {
+		secs, convErr := strconv.Atoi(raw)
+		if convErr != nil || secs <= 0 {
+			return AppConfig{}, fmt.Errorf("invalid RAILWAY_DEPLOYMENT_DRAINING_SECONDS %q (expected positive integer)", raw)
+		}
+		total := time.Duration(secs) * time.Second
+		if total > 5*time.Second {
+			shutdownTimeout = total - 5*time.Second
+		} else {
+			shutdownTimeout = total
+		}
+	}
+
 	return AppConfig{
 		HTTPAddr:               port,
 		DataDir:                envOr("DATA_DIR", "./data"),
@@ -242,6 +257,7 @@ func LoadConfig() (AppConfig, error) {
 		ChibiMaxConcurrency:    chibiConcurrency,
 		SingleEngineMode:       parseBoolEnvDefault(os.Getenv("SINGLE_ENGINE_MODE"), true),
 		PrewarmOnJoin:          parseBoolEnvDefault(os.Getenv("PREWARM_ON_JOIN"), true),
+		ShutdownTimeout:        shutdownTimeout,
 		LogLevel:               parseLogLevel(os.Getenv("LOG_LEVEL")),
 	}, nil
 }

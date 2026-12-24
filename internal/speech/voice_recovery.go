@@ -47,7 +47,7 @@ func (p *Pipeline) HandleVoiceServerUpdate(guildID snowflake.ID, endpoint *strin
 		p.mu.Unlock()
 		return
 	}
-	if sess.moving || sess.voiceEndpoint == "" {
+	if sess.moving || sess.awaitingHandoff || sess.voiceEndpoint == "" {
 		sess.voiceEndpoint = ep
 		sess.voiceToken = token
 		p.mu.Unlock()
@@ -76,7 +76,7 @@ func (p *Pipeline) RecoverVoiceConn(guildID snowflake.ID, failedConn voice.Conn,
 	}
 
 	p.mu.Lock()
-	if p.shuttingDown {
+	if p.shuttingDown || p.draining.Load() {
 		p.mu.Unlock()
 		return true
 	}
@@ -292,6 +292,19 @@ func NewRecoveringConnCreateFunc(p *Pipeline) voice.ConnCreateFunc {
 	return newRecoveringConnCreateFuncWithGateway(p, nil)
 }
 
+type probeNotifyingVoiceGateway struct {
+	voice.Gateway
+	onOpenErr func(error)
+}
+
+func (g *probeNotifyingVoiceGateway) Open(ctx context.Context, state voice.State) error {
+	err := g.Gateway.Open(ctx, state)
+	if err != nil && g.onOpenErr != nil {
+		g.onOpenErr(err)
+	}
+	return err
+}
+
 func newRecoveringConnCreateFuncWithGateway(p *Pipeline, baseGW voice.GatewayCreateFunc) voice.ConnCreateFunc {
 	return func(guildID snowflake.ID, userID snowflake.ID, voiceStateUpdateFunc voice.StateUpdateFunc, removeConnFunc func(), opts ...voice.ConnConfigOpt) voice.Conn {
 		if p == nil {
@@ -301,16 +314,29 @@ func newRecoveringConnCreateFuncWithGateway(p *Pipeline, baseGW voice.GatewayCre
 			mu          sync.Mutex
 			createdConn voice.Conn
 		)
-		wrappedOpts := make([]voice.ConnConfigOpt, 0, len(opts)+2)
+		wrappedOpts := make([]voice.ConnConfigOpt, 0, len(opts)+3)
 		wrappedOpts = append(wrappedOpts, opts...)
 		wrappedOpts = append(wrappedOpts,
 			voice.WithConnAudioSenderCreateFunc(NewVoiceAudioSender),
+			voice.WithConnEventHandlerFunc(func(_ voice.Gateway, op voice.Opcode, _ int, _ voice.GatewayMessageData) {
+				if op == voice.OpcodeSessionDescription {
+					mu.Lock()
+					c := createdConn
+					mu.Unlock()
+					if c != nil {
+						p.notifyHandoffProbe(c, nil)
+					}
+				}
+			}),
 			voice.WithConnGatewayCreateFunc(
 				func(daveSession godave.Session, eventHandlerFunc voice.EventHandlerFunc, closeHandlerFunc voice.CloseHandlerFunc, gwOpts ...voice.GatewayConfigOpt) voice.Gateway {
 					wrappedClose := func(gw voice.Gateway, err error) {
 						mu.Lock()
 						c := createdConn
 						mu.Unlock()
+						if c != nil && p.notifyHandoffProbe(c, err) {
+							return
+						}
 						if c != nil && p.RecoverVoiceConn(guildID, c, err) {
 							return
 						}
@@ -318,10 +344,23 @@ func newRecoveringConnCreateFuncWithGateway(p *Pipeline, baseGW voice.GatewayCre
 							closeHandlerFunc(gw, err)
 						}
 					}
+					var inner voice.Gateway
 					if baseGW != nil {
-						return baseGW(daveSession, eventHandlerFunc, wrappedClose, gwOpts...)
+						inner = baseGW(daveSession, eventHandlerFunc, wrappedClose, gwOpts...)
+					} else {
+						inner = voice.NewGateway(daveSession, eventHandlerFunc, wrappedClose, gwOpts...)
 					}
-					return voice.NewGateway(daveSession, eventHandlerFunc, wrappedClose, gwOpts...)
+					return &probeNotifyingVoiceGateway{
+						Gateway: inner,
+						onOpenErr: func(err error) {
+							mu.Lock()
+							c := createdConn
+							mu.Unlock()
+							if c != nil {
+								p.notifyHandoffProbe(c, err)
+							}
+						},
+					}
 				},
 			),
 		)

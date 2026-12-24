@@ -72,9 +72,15 @@ func (s *resilientAudioSender) run() {
 		}
 	}
 
+	closedCh := wp.Closed()
 	for {
 		if s.ctx.Err() != nil {
 			return
+		}
+		select {
+		case <-closedCh:
+			return
+		default:
 		}
 		ticker := time.NewTicker(voice.OpusFrameSizeMs * time.Millisecond)
 		for {
@@ -86,11 +92,14 @@ func (s *resilientAudioSender) run() {
 			case <-s.ctx.Done():
 				ticker.Stop()
 				return
+			case <-closedCh:
+				ticker.Stop()
+				return
 			case <-ticker.C:
 			}
 		}
 
-		// Park at 0 Hz / 0 CGO calls until the next utterance arrives or the sender closes.
+		// Park at 0 Hz / 0 CGO calls until the next utterance arrives or the sender/provider closes.
 		// Never drain wakeCh before blocking so a concurrent SetUtterance cannot be lost.
 		if wp.HasUtterance() {
 			continue
@@ -98,9 +107,39 @@ func (s *resilientAudioSender) run() {
 		select {
 		case <-s.ctx.Done():
 			return
+		case <-closedCh:
+			return
 		case <-wp.Wake():
 		}
 	}
+}
+
+// isVoiceConnReady reports whether conn has established both its UDP transport and DAVE
+// encryption state (or confirmed DAVE protocol version 0 passthrough) so frame 0 can be
+// transmitted without being dropped or leaked unencrypted.
+func isVoiceConnReady(conn voice.Conn) bool {
+	if conn == nil {
+		return false
+	}
+	udp := conn.UDP()
+	if udp == nil {
+		return false
+	}
+	dave := conn.DAVE()
+	if dave == nil {
+		return false
+	}
+	if gw := conn.Gateway(); gw != nil {
+		switch gw.DaveProtocolVersion() {
+		case -1:
+			return false
+		case 0:
+			return true
+		default:
+			return dave.Ready()
+		}
+	}
+	return dave.Ready()
 }
 
 // send processes one 20ms tick and reports true only when completely idle and safe to park.
@@ -114,11 +153,10 @@ func (s *resilientAudioSender) send(wp wakeableOpusProvider) bool {
 		return true
 	}
 
-	dave := s.conn.DAVE()
-	udp := s.conn.UDP()
-	if dave == nil || udp == nil || !dave.Ready() {
+	if !isVoiceConnReady(s.conn) {
 		return false
 	}
+	udp := s.conn.UDP()
 
 	var opus []byte
 	if len(s.pendingFrame) > 0 {
@@ -152,6 +190,9 @@ func (s *resilientAudioSender) send(wp wakeableOpusProvider) bool {
 			}
 			s.sentSpeakingStop = true
 			s.sentSpeakingStart = false
+		}
+		if obs, ok := s.opusProvider.(silenceFlushObserver); ok {
+			obs.NotifySilenceFlushed()
 		}
 		return wp != nil && len(s.pendingFrame) == 0 && s.silentFrames == 0 && !s.sentSpeakingStart && !wp.HasUtterance()
 	}

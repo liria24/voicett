@@ -73,24 +73,43 @@ func (p *utteranceOpusProvider) markDone() {
 }
 
 // wakeableOpusProvider is an optional OpusFrameProvider extension allowing AudioSender
-// to park at 0 Hz / 0 CGO calls while silent and wake immediately on SetUtterance.
+// to park at 0 Hz / 0 CGO calls while silent, wake immediately on SetUtterance, and exit
+// promptly when the provider is closed locally (e.g. during handoff teardown).
 type wakeableOpusProvider interface {
 	voice.OpusFrameProvider
 	Wake() <-chan struct{}
+	Closed() <-chan struct{}
 	HasUtterance() bool
+}
+
+// silenceFlushObserver is an optional OpusFrameProvider extension notified by AudioSender
+// after the trailing 5x Opus silence frames and SpeakingFlagNone have been transmitted.
+type silenceFlushObserver interface {
+	NotifySilenceFlushed()
 }
 
 // sessionOpusProvider is registered once per voice.Conn and swaps active utteranceOpusProvider
 // instances lock-free without tearing down or recreating disgo's audioSender goroutine between chunks.
 type sessionOpusProvider struct {
-	closed  atomic.Bool
-	current atomic.Pointer[utteranceOpusProvider]
-	wakeCh  chan struct{}
+	closed    atomic.Bool
+	closeOnce sync.Once
+	closedCh  chan struct{}
+	current   atomic.Pointer[utteranceOpusProvider]
+	wakeCh    chan struct{}
+
+	flushMu   sync.Mutex
+	flushedCh chan struct{}
+	flushed   bool
 }
 
 func newSessionOpusProvider() *sessionOpusProvider {
+	ch := make(chan struct{})
+	close(ch)
 	return &sessionOpusProvider{
-		wakeCh: make(chan struct{}, 1),
+		closedCh:  make(chan struct{}),
+		wakeCh:    make(chan struct{}, 1),
+		flushedCh: ch,
+		flushed:   true,
 	}
 }
 
@@ -98,8 +117,36 @@ func (s *sessionOpusProvider) Wake() <-chan struct{} {
 	return s.wakeCh
 }
 
+func (s *sessionOpusProvider) Closed() <-chan struct{} {
+	return s.closedCh
+}
+
 func (s *sessionOpusProvider) HasUtterance() bool {
 	return !s.closed.Load() && s.current.Load() != nil
+}
+
+// SilenceFlushed returns a channel closed once the audio sender finishes emitting the 5x
+// trailing Opus silence frames and SpeakingFlagNone for the most recent SetUtterance.
+func (s *sessionOpusProvider) SilenceFlushed() <-chan struct{} {
+	s.flushMu.Lock()
+	ch := s.flushedCh
+	s.flushMu.Unlock()
+	return ch
+}
+
+// NotifySilenceFlushed signals that trailing silence frames and SpeakingFlagNone were sent
+// once no active utterance remains attached.
+func (s *sessionOpusProvider) NotifySilenceFlushed() {
+	s.flushMu.Lock()
+	if s.current.Load() != nil && !s.closed.Load() {
+		s.flushMu.Unlock()
+		return
+	}
+	if !s.flushed && s.flushedCh != nil {
+		close(s.flushedCh)
+		s.flushed = true
+	}
+	s.flushMu.Unlock()
 }
 
 func (s *sessionOpusProvider) ProvideOpusFrame() ([]byte, error) {
@@ -126,10 +173,20 @@ func (s *sessionOpusProvider) SetUtterance(prov *utteranceOpusProvider) {
 		}
 		return
 	}
+	s.flushMu.Lock()
+	if prov != nil {
+		if !s.flushed && s.flushedCh != nil {
+			close(s.flushedCh)
+		}
+		s.flushedCh = make(chan struct{})
+		s.flushed = false
+	}
 	old := s.current.Swap(prov)
+	s.flushMu.Unlock()
 	if s.closed.Load() && prov != nil && s.current.CompareAndSwap(prov, nil) {
 		prov.Skip()
 		prov.Close()
+		s.NotifySilenceFlushed()
 	} else if prov != nil {
 		// Signal AFTER Swap so a sender parking after checking HasUtterance cannot miss the wakeup.
 		select {
@@ -155,6 +212,10 @@ func (s *sessionOpusProvider) Close() {
 		cur.Skip()
 		cur.Close()
 	}
+	s.NotifySilenceFlushed()
+	s.closeOnce.Do(func() {
+		close(s.closedCh)
+	})
 }
 
 func defaultPlaybackTimeout(opusBlob []byte) time.Duration {

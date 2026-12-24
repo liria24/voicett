@@ -73,8 +73,9 @@ type stubSenderConn struct {
 	speakingLog []voice.SpeakingFlags
 }
 
-func (c *stubSenderConn) DAVE() godave.Session { return c.dave }
-func (c *stubSenderConn) UDP() voice.UDPConn   { return c.udp }
+func (c *stubSenderConn) DAVE() godave.Session   { return c.dave }
+func (c *stubSenderConn) UDP() voice.UDPConn     { return c.udp }
+func (c *stubSenderConn) Gateway() voice.Gateway { return nil }
 func (c *stubSenderConn) SetSpeaking(_ context.Context, flags voice.SpeakingFlags) error {
 	if c.speakingFn != nil {
 		if err := c.speakingFn(flags); err != nil {

@@ -783,3 +783,51 @@ func TestDailyActivityQueries(t *testing.T) {
 		t.Fatalf("unexpected daily activity: %+v", activity)
 	}
 }
+
+func TestOpenWithAsyncAudioCache(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+	now := time.Unix(1750000000, 0).UTC()
+
+	// Seed an audio cache entry first with standard synchronous Open.
+	s1, err := Open(ctx, dir)
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	if err := s1.PutAudioCache(ctx, AudioCacheEntry{
+		CacheKey:       "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff",
+		Provider:       "openjtalk",
+		VoiceID:        "mei_normal",
+		SpeedScale:     1.0,
+		TextHash:       "abc",
+		OpusBlob:       []byte{1, 2, 3, 4},
+		LastAccessedAt: now,
+		CreatedAt:      now,
+	}, 1024*1024); err != nil {
+		t.Fatalf("PutAudioCache: %v", err)
+	}
+	if err := s1.Close(ctx); err != nil {
+		t.Fatalf("Close s1: %v", err)
+	}
+
+	// Re-open with WithAsyncAudioCache: voicett.db is immediately usable and audio_cache.db awaits readiness cleanly.
+	s2, err := OpenWithOptions(ctx, dir, WithAsyncAudioCache())
+	if err != nil {
+		t.Fatalf("OpenWithOptions async: %v", err)
+	}
+	if _, err := s2.GetGuildSettings(ctx, "g-async"); err != nil {
+		t.Fatalf("GetGuildSettings immediately after async open: %v", err)
+	}
+	hit, err := s2.GetAudioCache(ctx, "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff", now.Add(time.Minute))
+	if err != nil || hit == nil || len(hit.OpusBlob) != 4 {
+		t.Fatalf("expected seeded cache hit via async open, got hit=%+v err=%v", hit, err)
+	}
+	stats, err := s2.QueryAudioCacheStats(ctx)
+	if err != nil || stats.TotalEntries != 1 {
+		t.Fatalf("expected 1 audio cache entry in stats, got %+v err=%v", stats, err)
+	}
+	s2.IdleMaintenance(ctx)
+	if err := s2.Close(ctx); err != nil {
+		t.Fatalf("Close s2: %v", err)
+	}
+}

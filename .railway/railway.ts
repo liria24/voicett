@@ -26,7 +26,7 @@ export default defineRailway(() => {
         },
         deploy: {
             healthcheckPath: "/health",
-            drainingSeconds: 30,
+            drainingSeconds: 60,
             overlapSeconds: 0,
             sleepApplication: false,
             restartPolicyType: "ON_FAILURE",
@@ -42,7 +42,7 @@ export default defineRailway(() => {
         },
         variables: {
             RAILWAY_RUN_UID: "0",
-            RAILWAY_DEPLOYMENT_DRAINING_SECONDS: "30",
+            RAILWAY_DEPLOYMENT_DRAINING_SECONDS: "60",
             DATA_DIR: "/data",
             GOMEMLIMIT: "64MiB",
             MALLOC_ARENA_MAX: "2",

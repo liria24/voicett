@@ -191,6 +191,9 @@ func scanCacheCandidate(rows *sql.Rows) (cacheCandidate, error) {
 // never unconditionally on hit. Misses short-circuit via the bounded in-memory prefix set without
 // issuing any SQLite query.
 func (s *Store) GetAudioCache(ctx context.Context, cacheKey string, now time.Time) (*AudioCacheEntry, error) {
+	if err := s.waitCacheReady(ctx); err != nil {
+		return nil, err
+	}
 	if !s.hasKnownCacheKey(cacheKey) {
 		return nil, nil
 	}
@@ -279,6 +282,9 @@ func (s *Store) restorePendingTouches(touches map[string]pendingCacheTouch) {
 }
 
 func (s *Store) flushPendingCacheTouches(ctx context.Context) error {
+	if err := s.waitCacheReady(ctx); err != nil {
+		return err
+	}
 	s.flushMu.Lock()
 	defer s.flushMu.Unlock()
 	touches := s.takePendingTouches()
@@ -601,6 +607,9 @@ func (s *Store) PutAudioCache(ctx context.Context, entry AudioCacheEntry, maxByt
 }
 
 func (s *Store) putAudioCache(ctx context.Context, entry AudioCacheEntry, maxBytes int64, maxEntries int) error {
+	if err := s.waitCacheReady(ctx); err != nil {
+		return err
+	}
 	now := entry.CreatedAt
 	if now.IsZero() {
 		now = time.Now().UTC()

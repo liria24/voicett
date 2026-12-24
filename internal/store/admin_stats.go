@@ -217,6 +217,9 @@ func (s *Store) QueryAudioCacheStats(ctx context.Context) (AudioCacheStats, erro
 	if cs.MaxEntries <= 0 {
 		cs.MaxEntries = MaxAudioCacheEntries
 	}
+	if err := s.waitCacheReady(ctx); err != nil {
+		return cs, err
+	}
 	err := s.cache.reader.QueryRowContext(ctx,
 		`SELECT total_bytes, window_bytes, total_entries, window_entries FROM cache_meta WHERE id = 1;`,
 	).Scan(&cs.TotalBytes, &cs.WindowBytes, &cs.TotalEntries, &cs.WindowEntries)

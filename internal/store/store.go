@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"log/slog"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -62,14 +63,45 @@ type Store struct {
 	knownCacheEntries    int
 	maxAudioCacheEntries int
 
+	cacheReady      chan struct{}
+	cacheErr        error
+	cacheInitCancel context.CancelFunc
+
 	closeOnce sync.Once
 	closeErr  error
 }
 
+// OpenOption configures Store initialization behavior.
+type OpenOption func(*openConfig)
+
+type openConfig struct {
+	asyncAudioCache bool
+}
+
+// WithAsyncAudioCache opens audio_cache.db and loads its prefix filter asynchronously
+// after voicett.db is ready, allowing startup latency-sensitive callers (such as Gateway RESUME)
+// to proceed in parallel without blocking on audio cache initialization.
+func WithAsyncAudioCache() OpenOption {
+	return func(c *openConfig) {
+		c.asyncAudioCache = true
+	}
+}
+
 // Open initializes voicett.db and audio_cache.db inside dataDir and runs startup migrations.
 func Open(ctx context.Context, dataDir string) (*Store, error) {
+	return OpenWithOptions(ctx, dataDir)
+}
+
+// OpenWithOptions initializes voicett.db and audio_cache.db inside dataDir with optional settings.
+func OpenWithOptions(ctx context.Context, dataDir string, opts ...OpenOption) (*Store, error) {
 	if strings.TrimSpace(dataDir) == "" {
 		return nil, errors.New("store: dataDir must not be empty")
+	}
+	var cfg openConfig
+	for _, opt := range opts {
+		if opt != nil {
+			opt(&cfg)
+		}
 	}
 	absDir, err := filepath.Abs(dataDir)
 	if err != nil {
@@ -88,16 +120,9 @@ func Open(ctx context.Context, dataDir string) (*Store, error) {
 		return nil, fmt.Errorf("store: open voicett.db: %w", err)
 	}
 
-	cachePair, err := openPair(ctx, cachePath, migrateAudioCacheDB, audioCacheSizeKB, 0, audioReaderMaxConns)
-	if err != nil {
-		_ = closePair(ctx, &mainPair)
-		return nil, fmt.Errorf("store: open audio_cache.db: %w", err)
-	}
-
 	s := &Store{
 		dataDir:              absDir,
 		main:                 mainPair,
-		cache:                cachePair,
 		pendingTouch:         make(map[string]pendingCacheTouch),
 		lastTouchSync:        make(map[[16]byte]time.Time),
 		touchFlushCh:         make(chan struct{}, 1),
@@ -105,14 +130,62 @@ func Open(ctx context.Context, dataDir string) (*Store, error) {
 		touchDoneCh:          make(chan struct{}),
 		knownCacheKeys:       make(map[[16]byte]uint16),
 		maxAudioCacheEntries: MaxAudioCacheEntries,
+		cacheReady:           make(chan struct{}),
 	}
+
+	if cfg.asyncAudioCache {
+		initCtx, initCancel := context.WithTimeout(context.Background(), 30*time.Second)
+		s.cacheInitCancel = initCancel
+		go func() {
+			defer initCancel()
+			defer close(s.cacheReady)
+			cachePair, err := openPair(initCtx, cachePath, migrateAudioCacheDB, audioCacheSizeKB, 0, audioReaderMaxConns)
+			if err != nil {
+				s.cacheErr = fmt.Errorf("store: open audio_cache.db: %w", err)
+				slog.Default().Error("async audio_cache.db open failed", slog.Any("err", s.cacheErr))
+				return
+			}
+			s.cache = cachePair
+			if err := s.loadKnownCacheKeys(initCtx); err != nil {
+				_ = closePair(context.Background(), &s.cache)
+				s.cache = dbPair{}
+				s.cacheErr = fmt.Errorf("store: load audio cache keys: %w", err)
+				slog.Default().Error("async audio_cache.db key scan failed", slog.Any("err", s.cacheErr))
+				return
+			}
+		}()
+		go s.runTouchFlusher()
+		return s, nil
+	}
+
+	cachePair, err := openPair(ctx, cachePath, migrateAudioCacheDB, audioCacheSizeKB, 0, audioReaderMaxConns)
+	if err != nil {
+		_ = closePair(ctx, &mainPair)
+		return nil, fmt.Errorf("store: open audio_cache.db: %w", err)
+	}
+	s.cache = cachePair
 	if err := s.loadKnownCacheKeys(ctx); err != nil {
 		_ = closePair(ctx, &cachePair)
 		_ = closePair(ctx, &mainPair)
 		return nil, fmt.Errorf("store: load audio cache keys: %w", err)
 	}
+	close(s.cacheReady)
 	go s.runTouchFlusher()
 	return s, nil
+}
+
+func (s *Store) waitCacheReady(ctx context.Context) error {
+	if s == nil {
+		return errors.New("store: nil store")
+	}
+	if s.cacheReady != nil {
+		select {
+		case <-s.cacheReady:
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
+	return s.cacheErr
 }
 
 func (s *Store) runTouchFlusher() {
@@ -228,13 +301,19 @@ func (s *Store) MainWriter() *sql.DB {
 	return s.main.writer
 }
 
-// CacheReader returns the read-only pool for audio_cache.db.
+// CacheReader returns the read-only pool for audio_cache.db (nil if async open failed).
 func (s *Store) CacheReader() *sql.DB {
+	if s.cacheReady != nil {
+		<-s.cacheReady
+	}
 	return s.cache.reader
 }
 
-// CacheWriter returns the single-connection writer pool for audio_cache.db.
+// CacheWriter returns the single-connection writer pool for audio_cache.db (nil if async open failed).
 func (s *Store) CacheWriter() *sql.DB {
+	if s.cacheReady != nil {
+		<-s.cacheReady
+	}
 	return s.cache.writer
 }
 
@@ -245,8 +324,12 @@ func (s *Store) IdleMaintenance(ctx context.Context) {
 	if s == nil {
 		return
 	}
-	_ = s.flushPendingCacheTouches(ctx)
-	for _, pair := range []*dbPair{&s.main, &s.cache} {
+	pairs := []*dbPair{&s.main}
+	if s.waitCacheReady(ctx) == nil {
+		_ = s.flushPendingCacheTouches(ctx)
+		pairs = append(pairs, &s.cache)
+	}
+	for _, pair := range pairs {
 		if pair.writer != nil {
 			_, _ = pair.writer.ExecContext(ctx, "PRAGMA wal_checkpoint(PASSIVE);")
 			_, _ = pair.writer.ExecContext(ctx, "PRAGMA incremental_vacuum(64);")
@@ -263,19 +346,29 @@ func (s *Store) IdleMaintenance(ctx context.Context) {
 // runs PRAGMA wal_checkpoint(TRUNCATE) on both writers, and closes writer pools.
 func (s *Store) Close(ctx context.Context) error {
 	s.closeOnce.Do(func() {
+		if s.cacheInitCancel != nil {
+			s.cacheInitCancel()
+		}
 		if s.touchStopCh != nil {
 			close(s.touchStopCh)
 			<-s.touchDoneCh
 		}
 		var errs []error
-		if err := s.flushPendingCacheTouches(ctx); err != nil {
-			errs = append(errs, fmt.Errorf("audio_cache.db flush touches: %w", err))
+		if s.cacheReady != nil {
+			<-s.cacheReady
+		}
+		if s.cacheErr == nil && s.cache.writer != nil {
+			if err := s.flushPendingCacheTouches(ctx); err != nil {
+				errs = append(errs, fmt.Errorf("audio_cache.db flush touches: %w", err))
+			}
 		}
 		if err := closePair(ctx, &s.main); err != nil {
 			errs = append(errs, fmt.Errorf("voicett.db: %w", err))
 		}
-		if err := closePair(ctx, &s.cache); err != nil {
-			errs = append(errs, fmt.Errorf("audio_cache.db: %w", err))
+		if s.cacheErr == nil {
+			if err := closePair(ctx, &s.cache); err != nil {
+				errs = append(errs, fmt.Errorf("audio_cache.db: %w", err))
+			}
 		}
 		s.closeErr = errors.Join(errs...)
 	})

@@ -45,9 +45,9 @@ func runServer() error {
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
 
-	// Initialize separated SQLite databases (voicett.db + audio_cache.db) and run startup migrations
-	// AFTER Railway Volume is mounted (never in preDeploy).
-	st, err := store.Open(ctx, cfg.DataDir)
+	// Initialize voicett.db synchronously and open audio_cache.db asynchronously so
+	// Gateway RESUME (Lane A) starts within milliseconds after Railway Volume mount.
+	st, err := store.OpenWithOptions(ctx, cfg.DataDir, store.WithAsyncAudioCache())
 	if err != nil {
 		return fmt.Errorf("open store: %w", err)
 	}
@@ -145,7 +145,7 @@ func runServer() error {
 	sup = supervisor.NewSupervisor(
 		logger,
 		[]supervisor.Module{voiceBot, httpMod},
-		supervisor.WithShutdownTimeout(25*time.Second),
+		supervisor.WithShutdownTimeout(cfg.ShutdownTimeout),
 	)
 
 	logger.Info("starting liria24/voicett runtime",

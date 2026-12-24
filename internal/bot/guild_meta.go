@@ -102,3 +102,19 @@ func (c *guildMetaCache) All() []GuildMeta {
 	c.mu.RUnlock()
 	return out
 }
+
+func (c *guildMetaCache) Seed(metas []GuildMeta) {
+	if c == nil || len(metas) == 0 {
+		return
+	}
+	c.mu.Lock()
+	for _, m := range metas {
+		if m.ID == 0 {
+			continue
+		}
+		if _, exists := c.guilds[m.ID]; !exists {
+			c.guilds[m.ID] = m
+		}
+	}
+	c.mu.Unlock()
+}
