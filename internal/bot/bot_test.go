@@ -43,6 +43,7 @@ func (fakeVoiceMgr) GetConn(_ snowflake.ID) voice.Conn    { return &fakeVoiceCon
 func (fakeVoiceMgr) Close(_ context.Context)              {}
 
 func TestTTSCommandsStructureAndLicenseAttribution(t *testing.T) {
+	t.Parallel()
 	if defaultStatusMessage != "Let me in with /join" {
 		t.Fatalf("unexpected default status message: %q", defaultStatusMessage)
 	}
@@ -207,6 +208,7 @@ func inspectComponents(t *testing.T, comps any) (total int, maxOverflowItems int
 }
 
 func TestComponentsV2CardsAndModalsConstraints(t *testing.T) {
+	t.Parallel()
 	cfg := store.GuildSettings{
 		GuildID:             "100",
 		DefaultProvider:     speech.ProviderOpenJTalk,
@@ -376,6 +378,7 @@ func TestComponentsV2CardsAndModalsConstraints(t *testing.T) {
 }
 
 func TestMenuActionItemInteractionUnmarshal(t *testing.T) {
+	t.Parallel()
 	payload := `{
 		"id": "1234567890",
 		"application_id": "999",
@@ -415,6 +418,7 @@ func TestMenuActionItemInteractionUnmarshal(t *testing.T) {
 }
 
 func TestParseVoiceSelectionAndValidationAndAutocomplete(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	st, err := store.Open(ctx, t.TempDir())
 	if err != nil {
@@ -468,6 +472,7 @@ func TestParseVoiceSelectionAndValidationAndAutocomplete(t *testing.T) {
 }
 
 func TestVoiceResolutionPriorityAndPrewarmRollbackAndDBErrorGuard(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	st, err := store.Open(ctx, t.TempDir())
 	if err != nil {
@@ -567,6 +572,7 @@ func TestVoiceResolutionPriorityAndPrewarmRollbackAndDBErrorGuard(t *testing.T) 
 }
 
 func TestTTSSettingsCacheWarmAndInvalidation(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	st, err := store.Open(ctx, t.TempDir())
 	if err != nil {
@@ -626,6 +632,7 @@ func (f fakeInspector) NonBotMemberCount(_, _ snowflake.ID) (int, bool) {
 }
 
 func TestShutdownSavesSessionsAndAutoReconnectRules(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	st, err := store.Open(ctx, t.TempDir())
 	if err != nil {
@@ -715,6 +722,7 @@ func TestShutdownSavesSessionsAndAutoReconnectRules(t *testing.T) {
 }
 
 func TestEmbeddedStartupCatalogSyncRunsOnlyWhenChanged(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	st, err := store.Open(ctx, t.TempDir())
 	if err != nil {
@@ -762,6 +770,7 @@ func TestEmbeddedStartupCatalogSyncRunsOnlyWhenChanged(t *testing.T) {
 }
 
 func TestDelayedPrewarmSkippedWhenDisconnectedAndRollsBackLease(t *testing.T) {
+	t.Parallel()
 	if prewarmCallTimeout != 60*time.Second {
 		t.Fatalf("expected prewarmCallTimeout=60s, got %s", prewarmCallTimeout)
 	}
@@ -893,6 +902,7 @@ func TestDelayedPrewarmSkippedWhenDisconnectedAndRollsBackLease(t *testing.T) {
 }
 
 func TestInFlightPrewarmCanceledOnGuildLeaveAndZeroVC(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	st, err := store.Open(ctx, t.TempDir())
 	if err != nil {
@@ -1015,6 +1025,7 @@ func TestInFlightPrewarmCanceledOnGuildLeaveAndZeroVC(t *testing.T) {
 }
 
 func TestRunJoinPrewarmDeduplicatesConcurrentCalls(t *testing.T) {
+	t.Parallel()
 	var hits atomic.Int32
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
@@ -1059,6 +1070,7 @@ func TestRunJoinPrewarmDeduplicatesConcurrentCalls(t *testing.T) {
 }
 
 func TestCanControlActiveVCAndUserFacingError(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	st, err := store.Open(ctx, t.TempDir())
 	if err != nil {
@@ -1100,6 +1112,7 @@ func TestCanControlActiveVCAndUserFacingError(t *testing.T) {
 }
 
 func TestChibiTTSValidationSelectionAndResolution(t *testing.T) {
+	t.Parallel()
 	if !isValidProvider(speech.ProviderOpenJTalk) || !isValidProvider(speech.ProviderChibi) || !isValidProvider(speech.ProviderVoicevox) {
 		t.Fatal("expected openjtalk, chibi, and voicevox to be valid providers")
 	}
@@ -1202,6 +1215,7 @@ func TestChibiTTSValidationSelectionAndResolution(t *testing.T) {
 }
 
 func TestChibiTTSComponentsV2AndModals(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	st, err := store.Open(ctx, t.TempDir())
 	if err != nil {
@@ -1355,6 +1369,7 @@ func TestChibiTTSComponentsV2AndModals(t *testing.T) {
 }
 
 func TestChibiTTSPrewarmSkipsVoicevox(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	st, err := store.Open(ctx, t.TempDir())
 	if err != nil {
@@ -1439,6 +1454,7 @@ func TestChibiTTSPrewarmSkipsVoicevox(t *testing.T) {
 }
 
 func TestBotFlagMemberCacheOnlyRetainsBotFlags(t *testing.T) {
+	t.Parallel()
 	c := newBotFlagMemberCache()
 	g1 := snowflake.ID(100)
 	g2 := snowflake.ID(200)
@@ -1571,6 +1587,7 @@ func TestSingleEngineModeMutualExclusion(t *testing.T) {
 }
 
 func TestTTSSettingsCacheKeyScopedInvalidationAndLRU(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	st, err := store.Open(ctx, t.TempDir())
 	if err != nil {
@@ -1703,6 +1720,7 @@ func TestTTSSettingsCacheKeyScopedInvalidationAndLRU(t *testing.T) {
 }
 
 func TestDynamicSingleEngineModeAndSessionLeftHook(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	st, err := store.Open(ctx, t.TempDir())
 	if err != nil {
@@ -1773,6 +1791,7 @@ func TestDynamicSingleEngineModeAndSessionLeftHook(t *testing.T) {
 }
 
 func TestCrossEngineVoiceSearchAndPatch(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	st, err := store.Open(ctx, t.TempDir())
 	if err != nil {
@@ -1852,6 +1871,7 @@ func TestCrossEngineVoiceSearchAndPatch(t *testing.T) {
 }
 
 func TestDictMemberPermissionsAndAutocomplete(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	st, err := store.Open(ctx, t.TempDir())
 	if err != nil {
@@ -1896,6 +1916,7 @@ func TestDictMemberPermissionsAndAutocomplete(t *testing.T) {
 }
 
 func TestMessageIgnorePrefixAndVCMembersOnly(t *testing.T) {
+	t.Parallel()
 	for _, ignored := range []string{"", "   ", "/join", ";muted note", "；全角ミュート"} {
 		if !shouldIgnoreTTSMessage(ignored) {
 			t.Fatalf("expected %q to be ignored", ignored)
@@ -1952,6 +1973,7 @@ func TestMessageIgnorePrefixAndVCMembersOnly(t *testing.T) {
 }
 
 func TestTelemetryOwnerAuthzAndSleepSafeSampling(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	st, err := store.Open(ctx, t.TempDir())
 	if err != nil {
@@ -1994,6 +2016,7 @@ func TestTelemetryOwnerAuthzAndSleepSafeSampling(t *testing.T) {
 }
 
 func TestLazyRandomVoiceAssignmentImmutabilityOverrideAndReroll(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	st, err := store.Open(ctx, t.TempDir())
 	if err != nil {
@@ -2112,6 +2135,7 @@ func TestLazyRandomVoiceAssignmentImmutabilityOverrideAndReroll(t *testing.T) {
 }
 
 func TestComponentRouterModalRoutesNotAutoDeferred(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	st, err := store.Open(ctx, t.TempDir())
 	if err != nil {
@@ -2150,6 +2174,7 @@ func TestComponentRouterModalRoutesNotAutoDeferred(t *testing.T) {
 }
 
 func TestFeedbackSubmissionValidationCooldownAndAdminAPI(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	st, err := store.Open(ctx, t.TempDir())
 	if err != nil {
@@ -2210,6 +2235,7 @@ func TestFeedbackSubmissionValidationCooldownAndAdminAPI(t *testing.T) {
 }
 
 func TestTTSRejectsNaNAndInfParams(t *testing.T) {
+	t.Parallel()
 	nan := math.NaN()
 	inf := math.Inf(1)
 	if _, _, err := validateVoiceSetParams(speech.ProviderOpenJTalk, &nan, nil); err == nil {
@@ -2240,6 +2266,7 @@ func TestTTSRejectsNaNAndInfParams(t *testing.T) {
 }
 
 func TestNewGuildDefaultsToVoicevoxWhilePreservingExistingOpenJTalk(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	st, err := store.Open(ctx, t.TempDir())
 	if err != nil {

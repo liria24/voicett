@@ -15,6 +15,7 @@ func sha256HexKey(s string) string {
 }
 
 func TestAudioCacheExistenceFilterSkipsReaderOnMiss(t *testing.T) {
+	t.Parallel()
 	s := openTestStore(t)
 	ctx := context.Background()
 	now := time.Unix(1750000000, 0).UTC()
@@ -42,6 +43,7 @@ func TestAudioCacheExistenceFilterSkipsReaderOnMiss(t *testing.T) {
 }
 
 func TestAudioCacheMaxEntriesEvictionAndFilterSync(t *testing.T) {
+	t.Parallel()
 	if MaxAudioCacheEntries != 65536 {
 		t.Fatalf("expected MaxAudioCacheEntries=65536, got %d", MaxAudioCacheEntries)
 	}
@@ -129,6 +131,7 @@ func TestAudioCacheMaxEntriesEvictionAndFilterSync(t *testing.T) {
 }
 
 func TestAudioCacheTinyLFULoadsColdMainBeforeEvictingPromotedWindow(t *testing.T) {
+	t.Parallel()
 	s := openTestStore(t)
 	ctx := context.Background()
 
@@ -206,6 +209,7 @@ func TestAudioCacheTinyLFULoadsColdMainBeforeEvictingPromotedWindow(t *testing.T
 }
 
 func TestAudioCacheJournalLimitAndHysteresis(t *testing.T) {
+	t.Parallel()
 	s := openTestStore(t)
 	ctx := context.Background()
 
@@ -243,6 +247,7 @@ func TestAudioCacheJournalLimitAndHysteresis(t *testing.T) {
 }
 
 func TestAudioCacheCoveringIndexesForEvictionQueries(t *testing.T) {
+	t.Parallel()
 	s := openTestStore(t)
 	ctx := context.Background()
 
@@ -307,6 +312,7 @@ func TestAudioCacheCoveringIndexesForEvictionQueries(t *testing.T) {
 }
 
 func TestAudioCacheWSS07EvictsDecayedAncientMainAndBoundsScan(t *testing.T) {
+	t.Parallel()
 	s := openTestStore(t)
 	ctx := context.Background()
 	now := time.Unix(1750000000, 0).UTC()
@@ -413,6 +419,7 @@ func TestAudioCacheWSS07EvictsDecayedAncientMainAndBoundsScan(t *testing.T) {
 }
 
 func TestAudioCachePendingTouchBoundAndEarlyFlush(t *testing.T) {
+	t.Parallel()
 	s := openTestStore(t)
 	ctx := context.Background()
 	t0 := time.Unix(1750000000, 0).UTC()

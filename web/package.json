@@ -3,7 +3,6 @@
     "private": true,
     "type": "module",
     "scripts": {
-        "postinstall": "nuxt prepare",
         "dev": "nuxt dev",
         "build": "nuxt build",
         "prepare": "nuxt prepare",

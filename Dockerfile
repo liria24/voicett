@@ -142,7 +142,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
        'Cflags: -I${includedir}' \
        > /out/lib/pkgconfig/openjtalk.pc
 
-FROM golang:1.27.5-trixie AS builder
+FROM golang:1.27.5-trixie AS builder-deps
 
 ARG TARGETARCH
 ARG LIBDAVE_VERSION=v1.3.0
@@ -198,13 +198,15 @@ WORKDIR /src
 COPY go.mod go.sum ./
 RUN go mod download
 
+FROM builder-deps AS builder
+
 COPY . .
 
 RUN CGO_ENABLED=1 go build -tags nochibi -trimpath -ldflags="-s -w" -o /out/voicett ./cmd/voicett \
  && CGO_ENABLED=1 go build -trimpath -ldflags="-s -w" -o /out/ojt-worker ./cmd/ojt-worker \
  && CGO_ENABLED=1 go build -trimpath -ldflags="-s -w" -o /out/chibi-worker ./cmd/chibi-worker
 
-FROM debian:trixie-slim AS runtime
+FROM debian:trixie-slim AS runtime-base
 
 RUN sed -i -E 's/^Components: main([[:space:]]*)$/Components: main contrib\1/' /etc/apt/sources.list.d/debian.sources \
   && apt-get update && apt-get install -y --no-install-recommends \
@@ -236,6 +238,8 @@ COPY --from=voicevox-dist /usr/local/lib/libvoicevox_onnxruntime.so* /usr/local/
 COPY --from=voicevox-dist /var/lib/voicevox/models/0.vvm /var/lib/voicevox/models/0.vvm
 COPY --from=voicevox-dist /usr/share/licenses/voicevox-go/ /usr/share/licenses/voicett/voicevox-go/
 COPY THIRD_PARTY_NOTICES.md /usr/share/licenses/voicett/THIRD_PARTY_NOTICES.md
+
+FROM runtime-base AS runtime
 
 COPY --from=builder /out/voicett /usr/local/bin/voicett
 COPY --from=builder /out/ojt-worker /usr/local/bin/ojt-worker

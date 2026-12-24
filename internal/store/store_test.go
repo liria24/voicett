@@ -27,6 +27,7 @@ func openTestStore(t *testing.T) *Store {
 }
 
 func TestAudioCacheLRUEviction(t *testing.T) {
+	t.Parallel()
 	s := openTestStore(t)
 	ctx := context.Background()
 	t0 := time.Unix(1700000000, 0).UTC()
@@ -72,6 +73,7 @@ func TestAudioCacheLRUEviction(t *testing.T) {
 }
 
 func TestGuildSettingsDefaultAndPersistence(t *testing.T) {
+	t.Parallel()
 	s := openTestStore(t)
 	ctx := context.Background()
 
@@ -157,6 +159,7 @@ func TestGuildSettingsDefaultAndPersistence(t *testing.T) {
 }
 
 func TestUserPrefsResolutionAndReset(t *testing.T) {
+	t.Parallel()
 	s := openTestStore(t)
 	ctx := context.Background()
 
@@ -238,6 +241,7 @@ func TestUserPrefsResolutionAndReset(t *testing.T) {
 }
 
 func TestDictEntriesCRUDAndOrdering(t *testing.T) {
+	t.Parallel()
 	s := openTestStore(t)
 	ctx := context.Background()
 
@@ -266,6 +270,7 @@ func TestDictEntriesCRUDAndOrdering(t *testing.T) {
 }
 
 func TestSpeakerCatalogActiveSessionsAndMeta(t *testing.T) {
+	t.Parallel()
 	s := openTestStore(t)
 	ctx := context.Background()
 	now := time.Unix(1750000000, 0).UTC()
@@ -315,6 +320,7 @@ func TestSpeakerCatalogActiveSessionsAndMeta(t *testing.T) {
 }
 
 func TestAudioCacheNoPrematurePromotionAndMetaAccuracy(t *testing.T) {
+	t.Parallel()
 	s := openTestStore(t)
 	ctx := context.Background()
 	t0 := time.Unix(1700000000, 0).UTC()
@@ -346,6 +352,7 @@ func TestAudioCacheNoPrematurePromotionAndMetaAccuracy(t *testing.T) {
 }
 
 func TestAudioCacheWindowLRUBurstProtectsMainLFU(t *testing.T) {
+	t.Parallel()
 	s := openTestStore(t)
 	ctx := context.Background()
 	t0 := time.Unix(1700000000, 0).UTC()
@@ -391,6 +398,7 @@ func TestAudioCacheWindowLRUBurstProtectsMainLFU(t *testing.T) {
 }
 
 func TestAudioCacheTimeDecayingLFU(t *testing.T) {
+	t.Parallel()
 	s := openTestStore(t)
 	ctx := context.Background()
 	t0 := time.Unix(1700000000, 0).UTC()
@@ -428,6 +436,7 @@ func TestAudioCacheTimeDecayingLFU(t *testing.T) {
 }
 
 func TestBuildSQLiteDSNBusyTimeoutBeforeWAL(t *testing.T) {
+	t.Parallel()
 	dsn := buildSQLiteDSN("/tmp/voicett.db", true)
 	busyIdx := strings.Index(dsn, "busy_timeout")
 	walIdx := strings.Index(dsn, "journal_mode")
@@ -437,6 +446,7 @@ func TestBuildSQLiteDSNBusyTimeoutBeforeWAL(t *testing.T) {
 }
 
 func TestStoreRestrictivePermissions(t *testing.T) {
+	t.Parallel()
 	if runtime.GOOS == "windows" {
 		t.Skip("POSIX file permissions are verified on Linux/Unix")
 	}
@@ -473,6 +483,7 @@ func TestStoreRestrictivePermissions(t *testing.T) {
 }
 
 func TestSQLiteIndexPragmasResolveAndAsyncTouchPower(t *testing.T) {
+	t.Parallel()
 	s := openTestStore(t)
 	ctx := context.Background()
 
@@ -536,6 +547,7 @@ func TestSQLiteIndexPragmasResolveAndAsyncTouchPower(t *testing.T) {
 }
 
 func TestSQLitePageCacheAndReaderPoolLimits(t *testing.T) {
+	t.Parallel()
 	s := openTestStore(t)
 	ctx := context.Background()
 
@@ -584,6 +596,7 @@ func TestSQLitePageCacheAndReaderPoolLimits(t *testing.T) {
 }
 
 func TestStoreIdleMaintenanceFlushesTouchesAndKeepsDBHealthy(t *testing.T) {
+	t.Parallel()
 	s := openTestStore(t)
 	ctx := context.Background()
 	t0 := time.Unix(1750000000, 0).UTC()
@@ -617,6 +630,7 @@ func TestStoreIdleMaintenanceFlushesTouchesAndKeepsDBHealthy(t *testing.T) {
 }
 
 func TestTelemetryRollupUpsertQueryAndPrune(t *testing.T) {
+	t.Parallel()
 	s := openTestStore(t)
 	ctx := context.Background()
 	now := time.Unix(1750003200, 0).UTC()
@@ -694,6 +708,7 @@ func TestTelemetryRollupUpsertQueryAndPrune(t *testing.T) {
 }
 
 func TestFeedbackCRUDCountsAndFiltering(t *testing.T) {
+	t.Parallel()
 	s := openTestStore(t)
 	ctx := context.Background()
 	t0 := time.Unix(1750000000, 0).UTC()
@@ -765,6 +780,7 @@ func TestFeedbackCRUDCountsAndFiltering(t *testing.T) {
 }
 
 func TestDailyActivityQueries(t *testing.T) {
+	t.Parallel()
 	s := openTestStore(t)
 	ctx := context.Background()
 
@@ -785,6 +801,7 @@ func TestDailyActivityQueries(t *testing.T) {
 }
 
 func TestOpenWithAsyncAudioCache(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	dir := t.TempDir()
 	now := time.Unix(1750000000, 0).UTC()

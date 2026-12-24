@@ -5,84 +5,94 @@ on:
   push:
     branches: [main]
 
+permissions:
+  contents: read
+  pull-requests: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
-  changes:
-    runs-on: ubuntu-latest
-    outputs:
-      backend: ${{ steps.filter.outputs.backend }}
-      railway_iac: ${{ steps.filter.outputs.railway_iac }}
-      web: ${{ steps.filter.outputs.web }}
-    steps:
-      - uses: actions/checkout@v7
-        with:
-          fetch-depth: 0
-      - id: filter
-        shell: bash
-        run: |
-          if [ "${{ github.event_name }}" = "pull_request" ]; then
-            BASE="${{ github.event.pull_request.base.sha }}"
-            HEAD="${{ github.event.pull_request.head.sha }}"
-          else
-            BASE="${{ github.event.before }}"
-            HEAD="${{ github.sha }}"
-          fi
-
-          if [ -z "${BASE}" ] || [ "${BASE}" = "0000000000000000000000000000000000000000" ] || ! git cat-file -e "${BASE}^{commit}" 2>/dev/null; then
-            echo "backend=true" >> "${GITHUB_OUTPUT}"
-            echo "railway_iac=true" >> "${GITHUB_OUTPUT}"
-            echo "web=true" >> "${GITHUB_OUTPUT}"
-            exit 0
-          fi
-
-          FILES="$(git diff --name-only "${BASE}" "${HEAD}")"
-          echo "Changed files:"
-          echo "${FILES}"
-
-          backend=false
-          railway_iac=false
-          web=false
-
-          while IFS= read -r f; do
-            [ -z "$f" ] && continue
-            case "$f" in
-              cmd/*|csrc/*|internal/*|Dockerfile|.dockerignore|go.mod|go.sum|THIRD_PARTY_NOTICES.md|.github/workflows/ci.yml)
-                backend=true
-                ;;
-            esac
-            case "$f" in
-              .railway/*|package.json|bun.lock|.github/workflows/ci.yml|.github/workflows/railway-config.yml)
-                railway_iac=true
-                ;;
-            esac
-            case "$f" in
-              web/*|.github/workflows/ci.yml)
-                web=true
-                ;;
-            esac
-          done <<< "${FILES}"
-
-          echo "backend=${backend}" >> "${GITHUB_OUTPUT}"
-          echo "railway_iac=${railway_iac}" >> "${GITHUB_OUTPUT}"
-          echo "web=${web}" >> "${GITHUB_OUTPUT}"
-
   go-test:
-    needs: changes
     runs-on: ubuntu-latest
     env:
       CGO_ENABLED: "0"
     steps:
-      - name: Skip when no backend files changed
-        if: needs.changes.outputs.backend != 'true'
-        run: echo "No backend changes detected; skipping go-test."
+      - name: Detect backend changes
+        id: detect
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EVENT_NAME: ${{ github.event_name }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          PR_CHANGED_FILES: ${{ github.event.pull_request.changed_files }}
+          PUSH_BEFORE: ${{ github.event.before }}
+          PUSH_AFTER: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          fallback=false
+          files=""
+
+          if [ "${EVENT_NAME}" = "pull_request" ]; then
+            if [ "${PR_CHANGED_FILES:-0}" -ge 3000 ]; then
+              echo "PR has ${PR_CHANGED_FILES} changed files (>=3000 API cap); failing open."
+              fallback=true
+            elif ! files="$(gh api --paginate "repos/${GITHUB_REPOSITORY}/pulls/${PR_NUMBER}/files?per_page=100" --jq '.[] | .filename, (.previous_filename // empty)')"; then
+              echo "Failed to fetch PR files via API; failing open."
+              fallback=true
+            fi
+          else
+            if [ -z "${PUSH_BEFORE}" ] || [ "${PUSH_BEFORE}" = "0000000000000000000000000000000000000000" ]; then
+              fallback=true
+            else
+              tmp_resp="$(mktemp)"
+              trap 'rm -f "${tmp_resp}"' EXIT
+              if ! gh api "repos/${GITHUB_REPOSITORY}/compare/${PUSH_BEFORE}...${PUSH_AFTER}" > "${tmp_resp}"; then
+                echo "Failed to compare commits via API; failing open."
+                fallback=true
+              elif ! count="$(jq -er '(.files | if type == "array" then length else error("missing files array") end)' "${tmp_resp}")"; then
+                echo "Unexpected compare API payload; failing open."
+                fallback=true
+              elif [ "${count}" -ge 300 ]; then
+                echo "Compare API returned ${count} files (>=300 cap); failing open."
+                fallback=true
+              elif [ "${count}" -gt 0 ] && ! files="$(jq -er '.files[] | .filename, (.previous_filename // empty)' "${tmp_resp}")"; then
+                echo "Failed to extract changed files from compare API; failing open."
+                fallback=true
+              fi
+            fi
+          fi
+
+          if [ "${fallback}" = "true" ]; then
+            echo "run=true" >> "${GITHUB_OUTPUT}"
+            exit 0
+          fi
+
+          should_run=false
+          while IFS= read -r f; do
+            [ -z "${f}" ] && continue
+            case "${f}" in
+              cmd/*|csrc/*|internal/*|Dockerfile|.dockerignore|go.mod|go.sum|THIRD_PARTY_NOTICES.md|.github/workflows/ci.yml)
+                should_run=true
+                break
+                ;;
+            esac
+          done <<< "${files}"
+
+          echo "run=${should_run}" >> "${GITHUB_OUTPUT}"
+          if [ "${should_run}" != "true" ]; then
+            echo "No backend changes detected; skipping go-test."
+          fi
       - uses: actions/checkout@v7
-        if: needs.changes.outputs.backend == 'true'
+        if: steps.detect.outputs.run == 'true'
       - uses: actions/setup-go@v7
-        if: needs.changes.outputs.backend == 'true'
+        if: steps.detect.outputs.run == 'true'
         with:
           go-version-file: go.mod
           cache-dependency-path: 'go.sum'
       - name: Check gofmt
-        if: needs.changes.outputs.backend == 'true'
+        if: steps.detect.outputs.run == 'true'
         run: |
           unformatted="$(gofmt -l .)"
           if [ -n "${unformatted}" ]; then
@@ -90,105 +100,324 @@ jobs:
             echo "${unformatted}"
             exit 1
           fi
-      - if: needs.changes.outputs.backend == 'true'
+      - if: steps.detect.outputs.run == 'true'
         run: go vet ./...
-      - if: needs.changes.outputs.backend == 'true'
-        run: go vet -tags nochibi ./...
-      - if: needs.changes.outputs.backend == 'true'
-        run: go test -count=1 -v ./...
-      - if: needs.changes.outputs.backend == 'true'
-        run: go test -tags nochibi -count=1 -v ./internal/speech ./cmd/voicett
+      - if: steps.detect.outputs.run == 'true'
+        run: go test -count=1 ./...
 
   docker-cgo:
-    needs: changes
     runs-on: ubuntu-latest
     steps:
-      - name: Skip when no backend files changed
-        if: needs.changes.outputs.backend != 'true'
-        run: echo "No backend changes detected; skipping docker-cgo."
+      - name: Detect backend changes
+        id: detect
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EVENT_NAME: ${{ github.event_name }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          PR_CHANGED_FILES: ${{ github.event.pull_request.changed_files }}
+          PUSH_BEFORE: ${{ github.event.before }}
+          PUSH_AFTER: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          fallback=false
+          files=""
+
+          if [ "${EVENT_NAME}" = "pull_request" ]; then
+            if [ "${PR_CHANGED_FILES:-0}" -ge 3000 ]; then
+              echo "PR has ${PR_CHANGED_FILES} changed files (>=3000 API cap); failing open."
+              fallback=true
+            elif ! files="$(gh api --paginate "repos/${GITHUB_REPOSITORY}/pulls/${PR_NUMBER}/files?per_page=100" --jq '.[] | .filename, (.previous_filename // empty)')"; then
+              echo "Failed to fetch PR files via API; failing open."
+              fallback=true
+            fi
+          else
+            if [ -z "${PUSH_BEFORE}" ] || [ "${PUSH_BEFORE}" = "0000000000000000000000000000000000000000" ]; then
+              fallback=true
+            else
+              tmp_resp="$(mktemp)"
+              trap 'rm -f "${tmp_resp}"' EXIT
+              if ! gh api "repos/${GITHUB_REPOSITORY}/compare/${PUSH_BEFORE}...${PUSH_AFTER}" > "${tmp_resp}"; then
+                echo "Failed to compare commits via API; failing open."
+                fallback=true
+              elif ! count="$(jq -er '(.files | if type == "array" then length else error("missing files array") end)' "${tmp_resp}")"; then
+                echo "Unexpected compare API payload; failing open."
+                fallback=true
+              elif [ "${count}" -ge 300 ]; then
+                echo "Compare API returned ${count} files (>=300 cap); failing open."
+                fallback=true
+              elif [ "${count}" -gt 0 ] && ! files="$(jq -er '.files[] | .filename, (.previous_filename // empty)' "${tmp_resp}")"; then
+                echo "Failed to extract changed files from compare API; failing open."
+                fallback=true
+              fi
+            fi
+          fi
+
+          if [ "${fallback}" = "true" ]; then
+            echo "run=true" >> "${GITHUB_OUTPUT}"
+            exit 0
+          fi
+
+          should_run=false
+          while IFS= read -r f; do
+            [ -z "${f}" ] && continue
+            case "${f}" in
+              cmd/*|csrc/*|internal/*|Dockerfile|.dockerignore|go.mod|go.sum|THIRD_PARTY_NOTICES.md|.github/workflows/ci.yml)
+                should_run=true
+                break
+                ;;
+            esac
+          done <<< "${files}"
+
+          echo "run=${should_run}" >> "${GITHUB_OUTPUT}"
+          if [ "${should_run}" != "true" ]; then
+            echo "No backend changes detected; skipping docker-cgo."
+          fi
       - uses: actions/checkout@v7
-        if: needs.changes.outputs.backend == 'true'
-      - uses: docker/setup-buildx-action@v3
-        if: needs.changes.outputs.backend == 'true'
-      - name: Build CGO builder target and run CGO tests
-        if: needs.changes.outputs.backend == 'true'
+        if: steps.detect.outputs.run == 'true'
+      - name: Restore CGO Go build cache
+        if: steps.detect.outputs.run == 'true'
+        uses: actions/cache@v6
+        with:
+          path: ${{ runner.temp }}/cgo-gocache
+          key: cgo-gocache-${{ runner.os }}-${{ hashFiles('Dockerfile', 'go.sum', 'csrc/**') }}
+          restore-keys: |
+            cgo-gocache-${{ runner.os }}-
+      - uses: docker/setup-buildx-action@v4
+        if: steps.detect.outputs.run == 'true'
+      - name: Build CGO builder-deps image
+        if: steps.detect.outputs.run == 'true'
+        uses: docker/build-push-action@v7
+        with:
+          context: .
+          target: builder-deps
+          load: true
+          tags: voicett:builder-deps
+          cache-from: type=gha,scope=builder-deps
+          cache-to: ${{ (github.event_name != 'pull_request' || !github.event.pull_request.head.repo.fork) && 'type=gha,mode=max,scope=builder-deps,ignore-error=true' || '' }}
+      - name: Warm runtime-base BuildKit cache
+        if: steps.detect.outputs.run == 'true'
+        uses: docker/build-push-action@v7
+        with:
+          context: .
+          target: runtime-base
+          outputs: type=cacheonly
+          cache-from: |
+            type=gha,scope=runtime-base
+            type=gha,scope=builder-deps
+          cache-to: ${{ (github.event_name != 'pull_request' || !github.event.pull_request.head.repo.fork) && 'type=gha,mode=max,scope=runtime-base,ignore-error=true' || '' }}
+      - name: Build slim runtime image
+        if: steps.detect.outputs.run == 'true'
+        uses: docker/build-push-action@v7
+        with:
+          context: .
+          target: runtime
+          load: true
+          tags: voicett:ci
+          cache-from: |
+            type=gha,scope=builder-deps
+            type=gha,scope=runtime-base
+      - name: Run CGO tests and runtime verification in parallel
+        if: steps.detect.outputs.run == 'true'
+        shell: bash
         run: |
-          docker buildx build --target builder --load --cache-from type=gha,scope=builder --cache-to type=gha,mode=max,scope=builder -t voicett:builder .
-          docker run --rm -e CGO_ENABLED=1 voicett:builder go vet ./...
-          docker run --rm -e CGO_ENABLED=1 voicett:builder go vet -tags nochibi ./...
-          docker run --rm -e CGO_ENABLED=1 voicett:builder go test -race -count=1 ./...
-          docker run --rm -e CGO_ENABLED=1 voicett:builder go test -tags nochibi -race -count=1 ./internal/speech ./cmd/voicett
-      - name: Build slim runtime image and verify linkage, Open JTalk, Chibi-TTS, and embedded voicevox-go
-        if: needs.changes.outputs.backend == 'true'
-        run: |
-          docker buildx build --load --cache-from type=gha,scope=builder --cache-from type=gha,scope=runtime --cache-to type=gha,mode=max,scope=runtime -t voicett:ci .
-          docker run --rm --entrypoint sh voicett:ci -c "ldd /usr/local/bin/voicett | tee /dev/stderr | grep -q libdave.so"
-          docker run --rm --entrypoint sh voicett:ci -c "ldd /usr/local/bin/voicett | grep -q libopus"
-          docker run --rm --entrypoint sh voicett:ci -c "! ldd /usr/local/bin/voicett | grep -q libHTSEngine"
-          docker run --rm --entrypoint sh voicett:ci -c "ldd /usr/local/bin/ojt-worker | tee /dev/stderr | grep -q libHTSEngine"
-          docker run --rm --entrypoint sh voicett:ci -c "ldd /usr/local/bin/ojt-worker | grep -q libopus"
-          docker run --rm --entrypoint sh voicett:ci -c "ldd /usr/local/bin/chibi-worker | grep -q libopus"
-          docker run --rm --entrypoint sh voicett:ci -c "
-            set -eu
-            test -z \"\${LD_PRELOAD:-}\"
-            test \"\$(id -u voicevox)\" = \"10001\"
-            test -f /var/lib/voicevox/models/0.vvm
-            test -f /usr/share/licenses/voicett/voicevox-go/TERMS.txt
-            test -f /var/lib/chibi/chibi-tts-int8.gguf
-            test -f /var/lib/chibi/chibi-yomi-int8.gguf
-            test -f /var/lib/chibi/words.tsv
-            test -f /usr/share/licenses/voicett/chibi/LICENSE
-            ldd /usr/local/bin/voicevox-go | tee /dev/stderr | grep -q libvoicevox_core.so
-            ldd /usr/local/bin/voicevox-go | grep -q libopus
-            test -f /usr/share/licenses/voicett/THIRD_PARTY_NOTICES.md
-            test -f /usr/share/licenses/voicett/mei/COPYRIGHT.txt
-            test -f /usr/share/licenses/voicett/takumi/COPYRIGHT.txt
-            for v in \
-              /usr/share/hts-voice/mei/mei_normal.htsvoice \
-              /usr/share/hts-voice/mei/mei_happy.htsvoice \
-              /usr/share/hts-voice/mei/mei_angry.htsvoice \
-              /usr/share/hts-voice/mei/mei_sad.htsvoice \
-              /usr/share/hts-voice/mei/mei_bashful.htsvoice \
-              /usr/share/hts-voice/takumi/takumi_normal.htsvoice \
-              /usr/share/hts-voice/takumi/takumi_happy.htsvoice \
-              /usr/share/hts-voice/takumi/takumi_angry.htsvoice \
-              /usr/share/hts-voice/takumi/takumi_sad.htsvoice \
-              /usr/share/hts-voice/nitech-jp-atr503-m001/nitech_jp_atr503_m001.htsvoice; do
-              test -f \"\$v\"
-            done
-            printf 'テスト' | open_jtalk \
-              -x /var/lib/mecab/dic/open-jtalk/naist-jdic \
-              -m /usr/share/hts-voice/mei/mei_normal.htsvoice \
-              -ow /dev/stdout > /tmp/ojt-test.wav
-            SIZE=\$(wc -c < /tmp/ojt-test.wav)
-            test \"\$SIZE\" -gt 44
-            HEAD=\$(head -c 4 /tmp/ojt-test.wav)
-            test \"\$HEAD\" = \"RIFF\"
-            echo \"Open JTalk WAV smoke test OK: \${SIZE} bytes\"
-          "
-          docker run --rm -e DATA_DIR=/tmp/smoke-root -e VOICEVOX_STOP_GRACE=1s -e OPEN_JTALK_STOP_GRACE=1s -e CHIBI_STOP_GRACE=1s -e DISCORD_TOKEN=smoke-secret-token -e TELEMETRY_BEARER_TOKEN=smoke-tel-token voicett:ci smoke
-          docker run --rm --user 1000:1000 -e DATA_DIR=/tmp/smoke-nonroot -e VOICEVOX_STOP_GRACE=1s -e OPEN_JTALK_STOP_GRACE=1s -e CHIBI_STOP_GRACE=1s -e DISCORD_TOKEN=smoke-secret-token -e TELEMETRY_BEARER_TOKEN=smoke-tel-token voicett:ci smoke
+          set -euo pipefail
+          mkdir -p "${{ runner.temp }}/cgo-gocache"
+          cgo_log="${{ runner.temp }}/cgo-tests.log"
+          runtime_log="${{ runner.temp }}/runtime-verify.log"
+
+          # Lane 1: CGO vet + race tests inside a single builder-deps container with persistent GOCACHE
+          (
+            set -euo pipefail
+            docker run --rm \
+              -v "${GITHUB_WORKSPACE}:/src:ro" \
+              -v "${{ runner.temp }}/cgo-gocache:/gocache" \
+              -e CGO_ENABLED=1 \
+              -e GOCACHE=/gocache \
+              -e GOFLAGS=-buildvcs=false \
+              -e HOST_UID="$(id -u)" \
+              -e HOST_GID="$(id -g)" \
+              voicett:builder-deps \
+              sh -eu -c '
+                trap '\''chown -R "${HOST_UID}:${HOST_GID}" /gocache'\'' EXIT
+                go vet ./...
+                go vet -tags nochibi ./...
+                go test -race -count=1 ./...
+                go test -tags nochibi -race -count=1 ./cmd/voicett ./cmd/chibi-worker
+                go test -tags nochibi -race -count=1 -run "Chibi" ./internal/speech
+              '
+          ) > "${cgo_log}" 2>&1 &
+          cgo_pid=$!
+
+          # Lane 2: Linkage/asset verification + parallel root/non-root smoke tests against built voicett:ci
+          (
+            set -euo pipefail
+            docker run --rm --entrypoint sh voicett:ci -c '
+              set -eu
+              ldd /usr/local/bin/voicett | tee /dev/stderr | grep -q libdave.so
+              ldd /usr/local/bin/voicett | grep -q libopus
+              ! ldd /usr/local/bin/voicett | grep -q libHTSEngine
+              ldd /usr/local/bin/ojt-worker | tee /dev/stderr | grep -q libHTSEngine
+              ldd /usr/local/bin/ojt-worker | grep -q libopus
+              ldd /usr/local/bin/chibi-worker | grep -q libopus
+              test -z "${LD_PRELOAD:-}"
+              test "$(id -u voicevox)" = "10001"
+              test -f /var/lib/voicevox/models/0.vvm
+              test -f /usr/share/licenses/voicett/voicevox-go/TERMS.txt
+              test -f /var/lib/chibi/chibi-tts-int8.gguf
+              test -f /var/lib/chibi/chibi-yomi-int8.gguf
+              test -f /var/lib/chibi/words.tsv
+              test -f /usr/share/licenses/voicett/chibi/LICENSE
+              ldd /usr/local/bin/voicevox-go | tee /dev/stderr | grep -q libvoicevox_core.so
+              ldd /usr/local/bin/voicevox-go | grep -q libopus
+              test -f /usr/share/licenses/voicett/THIRD_PARTY_NOTICES.md
+              test -f /usr/share/licenses/voicett/mei/COPYRIGHT.txt
+              test -f /usr/share/licenses/voicett/takumi/COPYRIGHT.txt
+              for v in \
+                /usr/share/hts-voice/mei/mei_normal.htsvoice \
+                /usr/share/hts-voice/mei/mei_happy.htsvoice \
+                /usr/share/hts-voice/mei/mei_angry.htsvoice \
+                /usr/share/hts-voice/mei/mei_sad.htsvoice \
+                /usr/share/hts-voice/mei/mei_bashful.htsvoice \
+                /usr/share/hts-voice/takumi/takumi_normal.htsvoice \
+                /usr/share/hts-voice/takumi/takumi_happy.htsvoice \
+                /usr/share/hts-voice/takumi/takumi_angry.htsvoice \
+                /usr/share/hts-voice/takumi/takumi_sad.htsvoice \
+                /usr/share/hts-voice/nitech-jp-atr503-m001/nitech_jp_atr503_m001.htsvoice; do
+                test -f "$v"
+              done
+              printf '\''テスト'\'' | open_jtalk \
+                -x /var/lib/mecab/dic/open-jtalk/naist-jdic \
+                -m /usr/share/hts-voice/mei/mei_normal.htsvoice \
+                -ow /dev/stdout > /tmp/ojt-test.wav
+              SIZE=$(wc -c < /tmp/ojt-test.wav)
+              test "$SIZE" -gt 44
+              HEAD=$(head -c 4 /tmp/ojt-test.wav)
+              test "$HEAD" = "RIFF"
+              echo "Open JTalk WAV smoke test OK: ${SIZE} bytes"
+            '
+
+            smoke_root_log="${{ runner.temp }}/smoke-root.log"
+            smoke_nonroot_log="${{ runner.temp }}/smoke-nonroot.log"
+            docker run --rm -e DATA_DIR=/tmp/smoke-root -e VOICEVOX_STOP_GRACE=1s -e OPEN_JTALK_STOP_GRACE=1s -e CHIBI_STOP_GRACE=1s -e DISCORD_TOKEN=smoke-secret-token -e TELEMETRY_BEARER_TOKEN=smoke-tel-token voicett:ci smoke > "${smoke_root_log}" 2>&1 &
+            sr_pid=$!
+            docker run --rm --user 1000:1000 -e DATA_DIR=/tmp/smoke-nonroot -e VOICEVOX_STOP_GRACE=1s -e OPEN_JTALK_STOP_GRACE=1s -e CHIBI_STOP_GRACE=1s -e DISCORD_TOKEN=smoke-secret-token -e TELEMETRY_BEARER_TOKEN=smoke-tel-token voicett:ci smoke > "${smoke_nonroot_log}" 2>&1 &
+            snr_pid=$!
+
+            sr_rc=0; wait "${sr_pid}" || sr_rc=$?
+            snr_rc=0; wait "${snr_pid}" || snr_rc=$?
+            echo "--- smoke (root, exit=${sr_rc}) ---"
+            cat "${smoke_root_log}"
+            echo "--- smoke (non-root, exit=${snr_rc}) ---"
+            cat "${smoke_nonroot_log}"
+            [ "${sr_rc}" -eq 0 ] && [ "${snr_rc}" -eq 0 ]
+          ) > "${runtime_log}" 2>&1 &
+          runtime_pid=$!
+
+          cgo_rc=0; wait "${cgo_pid}" || cgo_rc=$?
+          runtime_rc=0; wait "${runtime_pid}" || runtime_rc=$?
+
+          if [ "${cgo_rc}" -eq 0 ]; then
+            echo "::group::CGO vet & race tests (PASS)"
+            cat "${cgo_log}"
+            echo "::endgroup::"
+          else
+            echo "::error::CGO vet & race tests failed (exit=${cgo_rc})"
+            cat "${cgo_log}"
+          fi
+
+          if [ "${runtime_rc}" -eq 0 ]; then
+            echo "::group::Runtime linkage & smoke tests (PASS)"
+            cat "${runtime_log}"
+            echo "::endgroup::"
+          else
+            echo "::error::Runtime linkage & smoke tests failed (exit=${runtime_rc})"
+            cat "${runtime_log}"
+          fi
+
+          [ "${cgo_rc}" -eq 0 ] && [ "${runtime_rc}" -eq 0 ]
 
   railway-iac:
-    needs: changes
     runs-on: ubuntu-latest
     steps:
-      - name: Skip when no Railway IaC files changed
-        if: needs.changes.outputs.railway_iac != 'true'
-        run: echo "No Railway IaC changes detected; skipping railway-iac."
+      - name: Detect Railway IaC changes
+        id: detect
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EVENT_NAME: ${{ github.event_name }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          PR_CHANGED_FILES: ${{ github.event.pull_request.changed_files }}
+          PUSH_BEFORE: ${{ github.event.before }}
+          PUSH_AFTER: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          fallback=false
+          files=""
+
+          if [ "${EVENT_NAME}" = "pull_request" ]; then
+            if [ "${PR_CHANGED_FILES:-0}" -ge 3000 ]; then
+              echo "PR has ${PR_CHANGED_FILES} changed files (>=3000 API cap); failing open."
+              fallback=true
+            elif ! files="$(gh api --paginate "repos/${GITHUB_REPOSITORY}/pulls/${PR_NUMBER}/files?per_page=100" --jq '.[] | .filename, (.previous_filename // empty)')"; then
+              echo "Failed to fetch PR files via API; failing open."
+              fallback=true
+            fi
+          else
+            if [ -z "${PUSH_BEFORE}" ] || [ "${PUSH_BEFORE}" = "0000000000000000000000000000000000000000" ]; then
+              fallback=true
+            else
+              tmp_resp="$(mktemp)"
+              trap 'rm -f "${tmp_resp}"' EXIT
+              if ! gh api "repos/${GITHUB_REPOSITORY}/compare/${PUSH_BEFORE}...${PUSH_AFTER}" > "${tmp_resp}"; then
+                echo "Failed to compare commits via API; failing open."
+                fallback=true
+              elif ! count="$(jq -er '(.files | if type == "array" then length else error("missing files array") end)' "${tmp_resp}")"; then
+                echo "Unexpected compare API payload; failing open."
+                fallback=true
+              elif [ "${count}" -ge 300 ]; then
+                echo "Compare API returned ${count} files (>=300 cap); failing open."
+                fallback=true
+              elif [ "${count}" -gt 0 ] && ! files="$(jq -er '.files[] | .filename, (.previous_filename // empty)' "${tmp_resp}")"; then
+                echo "Failed to extract changed files from compare API; failing open."
+                fallback=true
+              fi
+            fi
+          fi
+
+          if [ "${fallback}" = "true" ]; then
+            echo "run=true" >> "${GITHUB_OUTPUT}"
+            exit 0
+          fi
+
+          should_run=false
+          while IFS= read -r f; do
+            [ -z "${f}" ] && continue
+            case "${f}" in
+              .railway/*|package.json|bun.lock|.github/workflows/ci.yml|.github/workflows/railway-config.yml)
+                should_run=true
+                break
+                ;;
+            esac
+          done <<< "${files}"
+
+          echo "run=${should_run}" >> "${GITHUB_OUTPUT}"
+          if [ "${should_run}" != "true" ]; then
+            echo "No Railway IaC changes detected; skipping railway-iac."
+          fi
       - uses: actions/checkout@v7
-        if: needs.changes.outputs.railway_iac == 'true'
+        if: steps.detect.outputs.run == 'true'
       - uses: actions/setup-node@v7
-        if: needs.changes.outputs.railway_iac == 'true'
+        if: steps.detect.outputs.run == 'true'
         with:
           node-version: '24'
           package-manager-cache: false
       - uses: oven-sh/setup-bun@v2
-        if: needs.changes.outputs.railway_iac == 'true'
-      - if: needs.changes.outputs.railway_iac == 'true'
+        if: steps.detect.outputs.run == 'true'
+      - if: steps.detect.outputs.run == 'true'
         run: bun install --frozen-lockfile
       - name: Evaluate .railway/railway.ts
-        if: needs.changes.outputs.railway_iac == 'true'
+        if: steps.detect.outputs.run == 'true'
         run: |
           node --experimental-strip-types --input-type=module -e '
             import assert from "node:assert/strict";
@@ -217,46 +446,247 @@ jobs:
           '
 
   web:
-    needs: changes
     runs-on: ubuntu-latest
     defaults:
       run:
         working-directory: web
     steps:
-      - name: Skip when no web files changed
-        if: needs.changes.outputs.web != 'true'
+      - name: Detect web changes
+        id: detect
         working-directory: .
-        run: echo "No web changes detected; skipping web checks."
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EVENT_NAME: ${{ github.event_name }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          PR_CHANGED_FILES: ${{ github.event.pull_request.changed_files }}
+          PUSH_BEFORE: ${{ github.event.before }}
+          PUSH_AFTER: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          fallback=false
+          files=""
+
+          if [ "${EVENT_NAME}" = "pull_request" ]; then
+            if [ "${PR_CHANGED_FILES:-0}" -ge 3000 ]; then
+              echo "PR has ${PR_CHANGED_FILES} changed files (>=3000 API cap); failing open."
+              fallback=true
+            elif ! files="$(gh api --paginate "repos/${GITHUB_REPOSITORY}/pulls/${PR_NUMBER}/files?per_page=100" --jq '.[] | .filename, (.previous_filename // empty)')"; then
+              echo "Failed to fetch PR files via API; failing open."
+              fallback=true
+            fi
+          else
+            if [ -z "${PUSH_BEFORE}" ] || [ "${PUSH_BEFORE}" = "0000000000000000000000000000000000000000" ]; then
+              fallback=true
+            else
+              tmp_resp="$(mktemp)"
+              trap 'rm -f "${tmp_resp}"' EXIT
+              if ! gh api "repos/${GITHUB_REPOSITORY}/compare/${PUSH_BEFORE}...${PUSH_AFTER}" > "${tmp_resp}"; then
+                echo "Failed to compare commits via API; failing open."
+                fallback=true
+              elif ! count="$(jq -er '(.files | if type == "array" then length else error("missing files array") end)' "${tmp_resp}")"; then
+                echo "Unexpected compare API payload; failing open."
+                fallback=true
+              elif [ "${count}" -ge 300 ]; then
+                echo "Compare API returned ${count} files (>=300 cap); failing open."
+                fallback=true
+              elif [ "${count}" -gt 0 ] && ! files="$(jq -er '.files[] | .filename, (.previous_filename // empty)' "${tmp_resp}")"; then
+                echo "Failed to extract changed files from compare API; failing open."
+                fallback=true
+              fi
+            fi
+          fi
+
+          if [ "${fallback}" = "true" ]; then
+            echo "run=true" >> "${GITHUB_OUTPUT}"
+            exit 0
+          fi
+
+          should_run=false
+          while IFS= read -r f; do
+            [ -z "${f}" ] && continue
+            case "${f}" in
+              web/*|.github/workflows/ci.yml)
+                should_run=true
+                break
+                ;;
+            esac
+          done <<< "${files}"
+
+          echo "run=${should_run}" >> "${GITHUB_OUTPUT}"
+          if [ "${should_run}" != "true" ]; then
+            echo "No web changes detected; skipping web checks."
+          fi
       - uses: actions/checkout@v7
-        if: needs.changes.outputs.web == 'true'
+        if: steps.detect.outputs.run == 'true'
       - uses: actions/setup-node@v7
-        if: needs.changes.outputs.web == 'true'
+        if: steps.detect.outputs.run == 'true'
         with:
           node-version: '24'
           package-manager-cache: false
       - uses: oven-sh/setup-bun@v2
-        if: needs.changes.outputs.web == 'true'
-      - if: needs.changes.outputs.web == 'true'
+        if: steps.detect.outputs.run == 'true'
+      - name: Cache Bun package store
+        if: steps.detect.outputs.run == 'true'
+        uses: actions/cache@v6
+        with:
+          path: ~/.bun/install/cache
+          key: bun-install-cache-${{ runner.os }}-${{ hashFiles('web/bun.lock') }}
+          restore-keys: |
+            bun-install-cache-${{ runner.os }}-
+      - name: Cache Nuxt build assets
+        if: steps.detect.outputs.run == 'true'
+        uses: actions/cache@v6
+        with:
+          path: web/node_modules/.cache/nuxt
+          key: nuxt-build-cache-${{ runner.os }}-${{ hashFiles('web/bun.lock', 'web/nuxt.config.ts', 'web/app/assets/css/main.css') }}
+          restore-keys: |
+            nuxt-build-cache-${{ runner.os }}-
+      - name: Install web dependencies
+        if: steps.detect.outputs.run == 'true'
         run: bun install --frozen-lockfile
-      - if: needs.changes.outputs.web == 'true'
-        run: bun run format:check
-      - if: needs.changes.outputs.web == 'true'
-        run: bun run lint
-      - if: needs.changes.outputs.web == 'true'
-        run: bun run lint:tailwind
-      - if: needs.changes.outputs.web == 'true'
-        run: bun run check:doctor
-      - if: needs.changes.outputs.web == 'true'
-        run: bun run typecheck
-      - if: needs.changes.outputs.web == 'true'
-        run: bun run test
-      - if: needs.changes.outputs.web == 'true'
-        run: bun run build
-      - if: needs.changes.outputs.web == 'true'
-        run: bun run check:wrangler
-      - if: needs.changes.outputs.web == 'true'
-        run: bun run test:worker
-      - if: needs.changes.outputs.web == 'true'
-        run: bun x playwright install --with-deps --only-shell chromium
-      - if: needs.changes.outputs.web == 'true'
-        run: bun run test:a11y
+      - name: Resolve Playwright version
+        id: playwright-ver
+        if: steps.detect.outputs.run == 'true'
+        run: echo "version=$(node -p "require(require.resolve('playwright-core/package.json')).version")" >> "${GITHUB_OUTPUT}"
+      - name: Cache Playwright headless shell
+        id: playwright-cache
+        if: steps.detect.outputs.run == 'true'
+        uses: actions/cache@v6
+        with:
+          path: ~/.cache/ms-playwright
+          key: playwright-shell-${{ runner.os }}-${{ steps.playwright-ver.outputs.version }}
+      - name: Run static checks and unit tests in parallel
+        if: steps.detect.outputs.run == 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          log_dir="${{ runner.temp }}/web-checks"
+          mkdir -p "${log_dir}"
+
+          declare -a names=("format:check" "lint" "lint:tailwind" "check:doctor" "test")
+          declare -a pids=()
+          for name in "${names[@]}"; do
+            log="${log_dir}/${name//:/-}.log"
+            bun run "${name}" > "${log}" 2>&1 &
+            pids+=("$!")
+          done
+
+          failed=0
+          for i in "${!names[@]}"; do
+            name="${names[$i]}"
+            log="${log_dir}/${name//:/-}.log"
+            rc=0
+            wait "${pids[$i]}" || rc=$?
+            if [ "${rc}" -eq 0 ]; then
+              echo "::group::bun run ${name} (PASS)"
+              cat "${log}"
+              echo "::endgroup::"
+            else
+              echo "::error::bun run ${name} failed (exit=${rc})"
+              cat "${log}"
+              failed=1
+            fi
+          done
+          exit "${failed}"
+      - name: Build production Worker and prepare Playwright runtime in parallel
+        if: steps.detect.outputs.run == 'true'
+        shell: bash
+        env:
+          PLAYWRIGHT_CACHE_HIT: ${{ steps.playwright-cache.outputs.cache-hit }}
+        run: |
+          set -euo pipefail
+          log_dir="${{ runner.temp }}/web-build"
+          mkdir -p "${log_dir}"
+          build_log="${log_dir}/build.log"
+          pw_log="${log_dir}/playwright.log"
+
+          bun run build > "${build_log}" 2>&1 &
+          build_pid=$!
+
+          (
+            set -euo pipefail
+            if [ "${PLAYWRIGHT_CACHE_HIT}" != "true" ]; then
+              bun x playwright install --only-shell chromium
+            else
+              echo "Playwright chromium-headless-shell restored from cache."
+            fi
+            shell_bin="$(find "${HOME}/.cache/ms-playwright" -name 'chrome-headless-shell' -type f -print -quit 2>/dev/null || true)"
+            if [ -n "${shell_bin}" ]; then
+              ldd_out="$(ldd "${shell_bin}" 2>&1 || true)"
+              if grep -q "not found" <<< "${ldd_out}"; then
+                echo "Missing Playwright shared libraries detected; running playwright install-deps..."
+                bun x playwright install-deps chromium
+              fi
+            fi
+            if ! command -v fc-list >/dev/null 2>&1 || [ -z "$(fc-list :lang=ja)" ]; then
+              echo "Installing Japanese font fallback for Playwright a11y/layout checks..."
+              sudo apt-get update -qq
+              sudo apt-get install -y --no-install-recommends fonts-ipafont-gothic
+            fi
+          ) > "${pw_log}" 2>&1 &
+          pw_pid=$!
+
+          build_rc=0; wait "${build_pid}" || build_rc=$?
+          pw_rc=0; wait "${pw_pid}" || pw_rc=$?
+
+          if [ "${build_rc}" -eq 0 ]; then
+            echo "::group::bun run build (PASS)"
+            cat "${build_log}"
+            echo "::endgroup::"
+          else
+            echo "::error::bun run build failed (exit=${build_rc})"
+            cat "${build_log}"
+          fi
+
+          if [ "${pw_rc}" -eq 0 ]; then
+            echo "::group::Playwright runtime setup (PASS)"
+            cat "${pw_log}"
+            echo "::endgroup::"
+          else
+            echo "::error::Playwright runtime setup failed (exit=${pw_rc})"
+            cat "${pw_log}"
+          fi
+
+          [ "${build_rc}" -eq 0 ] && [ "${pw_rc}" -eq 0 ]
+      - name: Restore Nuxt typecheck cache
+        if: steps.detect.outputs.run == 'true'
+        uses: actions/cache@v6
+        with:
+          path: web/.nuxt/cache/typecheck
+          key: nuxt-typecheck-${{ runner.os }}-${{ hashFiles('web/bun.lock') }}-${{ hashFiles('web/app/**', 'web/server/**', 'web/shared/**', 'web/tests/**', 'web/scripts/**', 'web/nuxt.config.ts', 'web/vite.config.ts', 'web/tsconfig*.json') }}
+          restore-keys: |
+            nuxt-typecheck-${{ runner.os }}-${{ hashFiles('web/bun.lock') }}-
+      - name: Run typecheck, wrangler dry-run, worker tests, and a11y audit in parallel
+        if: steps.detect.outputs.run == 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          log_dir="${{ runner.temp }}/web-verify"
+          mkdir -p "${log_dir}"
+
+          declare -a names=("typecheck" "check:wrangler" "test:worker" "test:a11y")
+          declare -a pids=()
+          for name in "${names[@]}"; do
+            log="${log_dir}/${name//:/-}.log"
+            bun run "${name}" > "${log}" 2>&1 &
+            pids+=("$!")
+          done
+
+          failed=0
+          for i in "${!names[@]}"; do
+            name="${names[$i]}"
+            log="${log_dir}/${name//:/-}.log"
+            rc=0
+            wait "${pids[$i]}" || rc=$?
+            if [ "${rc}" -eq 0 ]; then
+              echo "::group::bun run ${name} (PASS)"
+              cat "${log}"
+              echo "::endgroup::"
+            else
+              echo "::error::bun run ${name} failed (exit=${rc})"
+              cat "${log}"
+              failed=1
+            fi
+          done
+          exit "${failed}"

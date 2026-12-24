@@ -22,6 +22,7 @@ import (
 )
 
 func TestHandoffStateAtomicRoundTripAndFreshness(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 	now := time.Unix(1750000000, 0).UTC()
 
@@ -104,6 +105,7 @@ func TestHandoffStateAtomicRoundTripAndFreshness(t *testing.T) {
 }
 
 func TestMessageDedupAndLastSeenTracker(t *testing.T) {
+	t.Parallel()
 	d := newMessageDedup(3)
 	if !d.Add(0) || !d.Add(0) {
 		t.Fatal("zero message ID must always pass dedup")
@@ -147,6 +149,7 @@ func TestMessageDedupAndLastSeenTracker(t *testing.T) {
 }
 
 func TestTrackedEventDispatcherStrictFIFOOrderAndWaitInFlight(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	st, err := store.Open(ctx, t.TempDir())
 	if err != nil {
@@ -221,6 +224,7 @@ func TestTrackedEventDispatcherStrictFIFOOrderAndWaitInFlight(t *testing.T) {
 }
 
 func TestTrackedEventDispatcherOrdersVoiceKickBeforeResumed(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	st, err := store.Open(ctx, t.TempDir())
 	if err != nil {
@@ -329,6 +333,7 @@ func (m *trackingVoiceMgr) GetConn(_ snowflake.ID) voice.Conn    { return m.conn
 func (m *trackingVoiceMgr) Close(_ context.Context)              { m.closeCalls.Add(1) }
 
 func TestBotShutdownHandoffUsesCode4000SkipsOpcode4LeaveAndHydratesNewBot(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	dataDir := t.TempDir()
 	st, err := store.Open(ctx, dataDir)
@@ -478,6 +483,7 @@ func (f *fakeMessagesFetcher) GetMessages(_ snowflake.ID, _, _, after snowflake.
 }
 
 func TestBotInvalidSessionFallbackRESTDifferentialRecovery(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	st, err := store.Open(ctx, t.TempDir())
 	if err != nil {
@@ -639,6 +645,7 @@ func waitForBootMode(t *testing.T, b *Bot, want string) {
 }
 
 func TestBotBootModeTransitions(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	st, err := store.Open(ctx, t.TempDir())
 	if err != nil {
@@ -775,6 +782,7 @@ func TestBotBootModeTransitions(t *testing.T) {
 }
 
 func TestBotShutdownKeepsHealthyDuringUtteranceDrain(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	st, err := store.Open(ctx, t.TempDir())
 	if err != nil {

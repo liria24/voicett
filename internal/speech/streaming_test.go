@@ -80,6 +80,7 @@ func (p *controlledStreamProvider) SynthesizeStream(ctx context.Context, req Syn
 
 // 1. P0-1: Skipping while prefetched chunk 1 sits queued in readyCh cancels chunk 1's upstream HTTP ctx promptly.
 func TestPipelineStreamingPrefetchSkipCancelsQueuedChunkUpstream(t *testing.T) {
+	t.Parallel()
 	chunk1Started := make(chan struct{}, 1)
 	chunk1Prebuffered := make(chan struct{}, 1)
 	chunk1Canceled := make(chan struct{}, 1)
@@ -182,6 +183,7 @@ func TestPipelineStreamingPrefetchSkipCancelsQueuedChunkUpstream(t *testing.T) {
 
 // 2a & 2b. Gateway Session Handoff x Streaming: pre-commit drain requeues with 0 errors; post-commit drain finishes all slices.
 func TestPipelineStreamingHandoffPreAndPostCommitDrain(t *testing.T) {
+	t.Parallel()
 	t.Run("pre_commit_drain_cancels_upstream_requeues_and_zero_errors", func(t *testing.T) {
 		ctx := context.Background()
 		st, err := store.Open(ctx, t.TempDir())
@@ -377,6 +379,7 @@ func TestPipelineStreamingHandoffPreAndPostCommitDrain(t *testing.T) {
 
 // 2c. Lane B streaming pre-synthesis waits for Voice/DAVE barrier without premature consumer/upstream stall timeouts.
 func TestPipelineStreamingRestoreHandoffLaneBNoPrematureTimeout(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	synthDone := make(chan struct{})
 	prov := &controlledStreamProvider{
@@ -464,6 +467,7 @@ func TestPipelineStreamingRestoreHandoffLaneBNoPrematureTimeout(t *testing.T) {
 
 // 4. P0-3: Mid-stream HTTP abort, missing X-VV-Audio-Ms trailer, empty EOF, and pre-200 vs post-200 retry semantics.
 func TestVoicevoxStreamingMidStreamAbortTrailerAndRetrySemantics(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 
 	t.Run("chunked_mid_stream_abort_never_caches_and_never_retries_after_frame0", func(t *testing.T) {
@@ -800,6 +804,7 @@ func TestStreamingUnderrunResilienceAndStallWatchdog(t *testing.T) {
 
 // 6. Multi-guild singleflight streaming coalescing & independent /skip (-race safe).
 func TestRouterStreamingMultiGuildCoalescingAndIndependentSkip(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	st, err := store.Open(ctx, t.TempDir())
 	if err != nil {
@@ -909,6 +914,7 @@ func TestRouterStreamingMultiGuildCoalescingAndIndependentSkip(t *testing.T) {
 
 // 7. P2-1 & P2-5: Hybrid VolumePercent != 100 (<=24 runes canonical cache+rescale, >24 runes direct stream) + privacy-safe slow log.
 func TestRouterStreamingHybridVolumeAndPrivacySafeSlowLog(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	st, err := store.Open(ctx, t.TempDir())
 	if err != nil {
@@ -1208,6 +1214,7 @@ func TestStreamingLongPlaybackNoFalseTimeoutVoiceRecoveryAndPostCommitSkipTeleme
 
 // 8. P1-4: Verify monotonic BaseIdleTTL across all residency tiers and RecentVVMWindow > BaseIdleTTL + IdleExitTTL.
 func TestResidencyMonotonicTTLsAndWindowInvariant(t *testing.T) {
+	t.Parallel()
 	rc := NewResidencyController(ResidencyControllerConfig{
 		BaseMaxRSSMB:     DefaultVoicevoxMaxRSSMB,
 		CgroupLimitBytes: 4 << 30,
@@ -1243,6 +1250,7 @@ func TestResidencyMonotonicTTLsAndWindowInvariant(t *testing.T) {
 // M3 (no Chunk 1 prefetch on Chunk 0 upstream error), M4 (partial SynthMs subtracts SemWait/Spawn),
 // L1 (Open JTalk 2s prefetch lead), L2 (0ms TTFB), L4 (buffered missing trailer).
 func TestStreamingAuditRegressions(t *testing.T) {
+	t.Parallel()
 	t.Run("C1_afterfunc_concurrent_cancel_and_close_race_free", func(t *testing.T) {
 		r := NewRouter(nil, nil, nil)
 		defer r.Shutdown(context.Background())

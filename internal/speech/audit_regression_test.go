@@ -21,6 +21,7 @@ import (
 )
 
 func TestPipe01LeaveDuringReattachWindowsSendsOpcode4(t *testing.T) {
+	t.Parallel()
 	// Leave racing in Attempt 1 -> Attempt 2 window (conn == nil, awaitingHandoff == false)
 	// must still send Opcode 4 Leave so the bot is never stranded in VC.
 	p := NewPipeline(callbackSynth{fn: func(_ context.Context, _ SynthesisRequest) ([]byte, bool, error) {
@@ -109,6 +110,7 @@ func TestPipe01LeaveDuringReattachWindowsSendsOpcode4(t *testing.T) {
 }
 
 func TestPipe02WrappedCloseNilErrNotifiesFailure(t *testing.T) {
+	t.Parallel()
 	p := NewPipeline(callbackSynth{fn: func(_ context.Context, _ SynthesisRequest) ([]byte, bool, error) {
 		return makeDummyOpusLE32(1), false, nil
 	}}, nil)
@@ -141,6 +143,7 @@ func TestPipe02WrappedCloseNilErrNotifiesFailure(t *testing.T) {
 }
 
 func TestPipe03DrainingPreventsAsyncOpcode4AndClearsVoiceToken(t *testing.T) {
+	t.Parallel()
 	p := NewPipeline(callbackSynth{fn: func(_ context.Context, _ SynthesisRequest) ([]byte, bool, error) {
 		return makeDummyOpusLE32(1), false, nil
 	}}, nil)
@@ -201,6 +204,7 @@ func TestPipe03DrainingPreventsAsyncOpcode4AndClearsVoiceToken(t *testing.T) {
 }
 
 func TestPipe04CallerCancelBeforeAttempt3CleansUpOrphanedSession(t *testing.T) {
+	t.Parallel()
 	p := NewPipeline(callbackSynth{fn: func(_ context.Context, _ SynthesisRequest) ([]byte, bool, error) {
 		return makeDummyOpusLE32(1), false, nil
 	}}, nil)
@@ -256,6 +260,7 @@ func TestPipe04CallerCancelBeforeAttempt3CleansUpOrphanedSession(t *testing.T) {
 }
 
 func TestPipe10DictZeroWidthRegexAndTrimSpaceConsistency(t *testing.T) {
+	t.Parallel()
 	for _, bad := range []string{`\b`, `a|\b`, `\B`, `^`, `$`, `(?m)^`, `a*`} {
 		if err := ValidateDictPattern(bad, true); !errors.Is(err, ErrInvalidRegex) {
 			t.Fatalf("ValidateDictPattern(%q, true) = %v, want ErrInvalidRegex", bad, err)
@@ -283,6 +288,7 @@ func TestPipe10DictZeroWidthRegexAndTrimSpaceConsistency(t *testing.T) {
 }
 
 func TestPipe13ScalePCM16LENaNInfAndHugeGain(t *testing.T) {
+	t.Parallel()
 	makePCM := func(v int16) []byte {
 		b := make([]byte, 2)
 		binary.LittleEndian.PutUint16(b, uint16(v))
@@ -362,6 +368,7 @@ func (c *slowCloseConn) Close(_ context.Context) {
 }
 
 func TestPipe15ChunkerURLAndMathAsterisks(t *testing.T) {
+	t.Parallel()
 	// URL must NOT swallow trailing Japanese text.
 	gotURL := SanitizeDiscordText("https://example.comです")
 	if gotURL != "URL省略 です" {
@@ -381,6 +388,7 @@ func TestPipe15ChunkerURLAndMathAsterisks(t *testing.T) {
 }
 
 func TestPipe16AwaitingHandoffMoveClearsOldVCMembers(t *testing.T) {
+	t.Parallel()
 	p := NewPipeline(callbackSynth{fn: func(_ context.Context, _ SynthesisRequest) ([]byte, bool, error) {
 		return makeDummyOpusLE32(1), false, nil
 	}}, nil)
@@ -406,6 +414,7 @@ func TestPipe16AwaitingHandoffMoveClearsOldVCMembers(t *testing.T) {
 }
 
 func TestPipe23DictCacheBoundedLRU(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	st, err := store.Open(ctx, t.TempDir())
 	if err != nil {

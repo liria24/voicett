@@ -21,6 +21,7 @@ import (
 )
 
 func TestShouldRecoverVoiceGatewayClose(t *testing.T) {
+	t.Parallel()
 	recoverable := []struct {
 		name string
 		err  error
@@ -65,6 +66,7 @@ func TestShouldRecoverVoiceGatewayClose(t *testing.T) {
 }
 
 func TestPipelineRecoverVoiceConnFreshSessionAndPlayback(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	guildID := snowflake.ID(810)
 	botID := snowflake.ID(999)
@@ -216,6 +218,7 @@ func TestPipelineRecoverVoiceConnFreshSessionAndPlayback(t *testing.T) {
 }
 
 func TestPipelineRecoverVoiceConnRetriesAndExhaustion(t *testing.T) {
+	t.Parallel()
 	t.Run("recovers after transient failure", func(t *testing.T) {
 		ctx := context.Background()
 		guildID := snowflake.ID(811)
@@ -369,6 +372,7 @@ func TestPipelineRecoverVoiceConnRetriesAndExhaustion(t *testing.T) {
 }
 
 func TestPipelineRecoverVoiceConnEmptyVCNonRecoverableStaleAndWrapper(t *testing.T) {
+	t.Parallel()
 	t.Run("aborts on empty VC without creating new conn", func(t *testing.T) {
 		ctx := context.Background()
 		guildID := snowflake.ID(813)
