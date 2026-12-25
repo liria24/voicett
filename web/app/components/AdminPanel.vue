@@ -82,7 +82,7 @@ onBeforeUnmount(() => {
         :id="props.id"
         :ui="{
             root: 'bg-white dark:bg-neutral-950 lg:my-2 lg:me-2 lg:min-h-[calc(100svh-1rem)] lg:max-h-[calc(100svh-1rem)] lg:rounded-[14px] lg:ring-1 lg:ring-neutral-200 dark:lg:ring-neutral-800 lg:shadow-[0_1px_2px_rgba(0,0,0,0.03)] overflow-hidden',
-            body: 'p-0',
+            body: props.flush ? 'p-0 sm:p-0 gap-0 sm:gap-0' : 'p-0',
         }"
     >
         <template #header>

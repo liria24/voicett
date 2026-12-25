@@ -56,9 +56,9 @@ function handleValueChange(next: string | null): void {
             :value="opt.value"
             :class="
                 props.variant === 'text'
-                    ? 'touch-target relative inline-flex cursor-pointer items-center justify-center rounded-xs text-[12px]/4 font-medium whitespace-nowrap tabular-nums text-neutral-500 transition-colors hover:text-neutral-950 focus-visible:outline-2 focus-visible:outline-offset-4 focus-visible:outline-neutral-950 data-checked:font-semibold data-checked:text-neutral-950 dark:text-neutral-400 dark:hover:text-white dark:focus-visible:outline-white dark:data-checked:text-white'
+                    ? 'touch-target relative inline-flex cursor-pointer items-center justify-center gap-1.5 rounded-xs text-[12px]/4 font-medium whitespace-nowrap tabular-nums text-neutral-500 transition-colors hover:text-neutral-950 focus-visible:outline-2 focus-visible:outline-offset-4 focus-visible:outline-neutral-950 data-checked:font-semibold data-checked:text-neutral-950 dark:text-neutral-400 dark:hover:text-white dark:focus-visible:outline-white dark:data-checked:text-white'
                     : [
-                          'inline-flex cursor-pointer items-center justify-center font-medium whitespace-nowrap tabular-nums text-neutral-500 transition-colors hover:text-neutral-950 focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-neutral-950 data-checked:bg-white data-checked:text-neutral-950 data-checked:shadow-xs data-checked:ring-1 data-checked:ring-black/6 dark:text-neutral-400 dark:hover:text-neutral-200 dark:focus-visible:outline-white dark:data-checked:bg-neutral-800 dark:data-checked:text-white dark:data-checked:ring-white/10',
+                          'inline-flex cursor-pointer items-center justify-center gap-1.5 font-medium whitespace-nowrap tabular-nums text-neutral-500 transition-colors hover:text-neutral-950 focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-neutral-950 data-checked:bg-white data-checked:text-neutral-950 data-checked:shadow-xs data-checked:ring-1 data-checked:ring-black/6 dark:text-neutral-400 dark:hover:text-neutral-200 dark:focus-visible:outline-white dark:data-checked:bg-neutral-800 dark:data-checked:text-white dark:data-checked:ring-white/10',
                           props.size === 'xs'
                               ? 'h-5 rounded-[4px] px-2 text-[11px]/4'
                               : 'h-7 rounded-[6px] px-2.5 text-[13px]/4',
@@ -67,7 +67,19 @@ function handleValueChange(next: string | null): void {
             @pointerenter="emit('hover', opt.value)"
             @focus="emit('hover', opt.value)"
         >
+            <span
+                v-if="opt.dotClass"
+                class="size-1.5 shrink-0 rounded-full"
+                :class="opt.dotClass"
+                aria-hidden="true"
+            />
             <span class="text-trim">{{ opt.label }}</span>
+            <span
+                v-if="opt.count !== undefined && opt.count !== null && opt.count !== ''"
+                class="text-trim text-[11px]/4 tabular-nums text-neutral-400 dark:text-neutral-500"
+            >
+                {{ opt.count }}
+            </span>
             <span
                 v-if="props.variant === 'text' && props.modelValue === opt.value"
                 aria-hidden="true"

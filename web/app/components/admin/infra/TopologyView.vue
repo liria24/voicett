@@ -1,14 +1,14 @@
 <script setup lang="ts">
+import type { ChartSeries, ChartVerticalMarker } from "~~/shared/types/dashboard";
 import type {
     CloudflareInfraSnapshot,
     InfraLogType,
-    InfraScope,
     RailwayInfraSnapshot,
 } from "~~/shared/types/infra";
 import { formatNumber } from "~~/shared/utils/format";
 
 import { adminClientCache } from "~/utils/admin-cache";
-import { buildInfraTopologyGraph, defaultTopologyNodeForScope } from "~/utils/infra-topology-graph";
+import { buildInfraTopologyGraph } from "~/utils/infra-topology-graph";
 import type { TopologyEdge, TopologyNodeId } from "~/utils/infra-topology-graph";
 import {
     createInfraTopologyController,
@@ -21,9 +21,18 @@ import {
 const props = defineProps<{
     core: RailwayInfraSnapshot | null;
     web: CloudflareInfraSnapshot | null;
-    selectedScope: InfraScope;
     pending: boolean;
     snapshotNowMs?: number;
+    timeZoneLabel?: string;
+    coreLoadLabels?: string[];
+    coreLoadSeries?: ChartSeries[];
+    coreLoadMarkers?: ChartVerticalMarker[];
+    coreLoadLoading?: boolean;
+    coreLoadSummary?: {
+        latestCpu: number | null;
+        latestMemMb: number | null;
+        peakMemMb: number | null;
+    } | null;
 }>();
 
 const emit = defineEmits<{
@@ -31,7 +40,7 @@ const emit = defineEmits<{
 }>();
 
 const controller = createInfraTopologyController();
-const selectedNodeId = ref<TopologyNodeId>(defaultTopologyNodeForScope(props.selectedScope));
+const selectedNodeId = ref<TopologyNodeId>("worker");
 const canvasWrapRef = ref<HTMLElement | null>(null);
 const envFilter = ref("");
 const clientHydrated = ref(false);
@@ -53,7 +62,6 @@ const graph = computed(() =>
         core: props.core,
         web: props.web,
         overview: cachedOverview.value,
-        scope: props.selectedScope,
         snapshotNowMs: props.snapshotNowMs,
     }),
 );
@@ -65,10 +73,22 @@ const selectedNode = computed(
 const worldWidth = computed(() => graph.value.bounds.right + 48);
 const worldHeight = computed(() => graph.value.bounds.bottom + 48);
 
-function isEdgeHighlighted(edge: TopologyEdge): boolean {
-    if (edge.dimmed) {
-        return false;
+const coreLoadSummaryText = computed(() => {
+    const s = props.coreLoadSummary;
+    if (!s) {
+        return props.coreLoadLoading ? "Loading..." : "No samples";
     }
+    const parts: string[] = [];
+    if (s.latestCpu !== null) {
+        parts.push(`${s.latestCpu.toFixed(3)} vCPU`);
+    }
+    if (s.latestMemMb !== null) {
+        parts.push(`${formatNumber(s.latestMemMb)} MB`);
+    }
+    return parts.join(" · ");
+});
+
+function isEdgeHighlighted(edge: TopologyEdge): boolean {
     return edge.from === selectedNodeId.value || edge.to === selectedNodeId.value;
 }
 
@@ -77,7 +97,7 @@ function fitFocusView(): void {
         return;
     }
     const compact = canvasWrapRef.value.clientWidth < 640;
-    const fitted = controller.fit(graph.value.focusBounds, {
+    const fitted = controller.fit(graph.value.bounds, {
         padding: compact
             ? { top: 20, right: 16, bottom: 52, left: 16 }
             : { top: 28, right: 28, bottom: 56, left: 28 },
@@ -116,17 +136,6 @@ function handleValueChange(next: string | null): void {
         selectedNodeId.value = found.id;
     }
 }
-
-watch(
-    () => props.selectedScope,
-    (scope) => {
-        const current = graph.value.nodes.find((n) => n.id === selectedNodeId.value);
-        if (!current || current.dimmed) {
-            selectedNodeId.value = defaultTopologyNodeForScope(scope);
-        }
-        scheduleFit();
-    },
-);
 
 watch(
     () => props.pending,
@@ -216,11 +225,7 @@ const filteredEnvKeys = computed(() => {
                                 class="pointer-events-none absolute inset-0 overflow-visible"
                                 aria-hidden="true"
                             >
-                                <g
-                                    v-for="edge in graph.edges"
-                                    :key="edge.id"
-                                    :opacity="edge.dimmed ? 0.25 : 1"
-                                >
+                                <g v-for="edge in graph.edges" :key="edge.id">
                                     <path
                                         :d="edge.path"
                                         fill="none"
@@ -242,11 +247,9 @@ const filteredEnvKeys = computed(() => {
                                 aria-hidden="true"
                                 class="font-id pointer-events-none absolute -translate-x-1/2 -translate-y-1/2 rounded border px-1.5 py-0.5 text-[10px]/3 whitespace-nowrap"
                                 :class="
-                                    edge.dimmed
-                                        ? 'border-neutral-200/70 bg-white/80 text-neutral-400 opacity-45 dark:border-neutral-800/70 dark:bg-neutral-950/80 dark:text-neutral-600'
-                                        : isEdgeHighlighted(edge)
-                                          ? 'border-neutral-400 bg-white text-neutral-900 dark:border-neutral-600 dark:bg-neutral-950 dark:text-neutral-100'
-                                          : 'border-neutral-200 bg-white text-neutral-500 dark:border-neutral-800 dark:bg-neutral-950 dark:text-neutral-400'
+                                    isEdgeHighlighted(edge)
+                                        ? 'border-neutral-400 bg-white text-neutral-900 dark:border-neutral-600 dark:bg-neutral-950 dark:text-neutral-100'
+                                        : 'border-neutral-200 bg-white text-neutral-500 dark:border-neutral-800 dark:bg-neutral-950 dark:text-neutral-400'
                                 "
                                 :style="{
                                     left: `${edge.labelX}px`,
@@ -262,11 +265,7 @@ const filteredEnvKeys = computed(() => {
                                 :key="node.id"
                                 :value="node.id"
                                 :data-node-id="node.id"
-                                class="absolute flex cursor-pointer flex-col justify-between rounded-xl border bg-white px-3.5 py-2.5 text-left transition-colors focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-neutral-950 dark:bg-neutral-950 dark:focus-visible:outline-white"
-                                :class="[
-                                    node.dimmed ? 'opacity-40' : 'opacity-100',
-                                    'border-neutral-200 hover:border-neutral-400 data-selected:border-neutral-950 data-selected:ring-1 data-selected:ring-neutral-950 dark:border-neutral-800 dark:hover:border-neutral-600 dark:data-selected:border-white dark:data-selected:ring-white',
-                                ]"
+                                class="absolute flex cursor-pointer flex-col justify-between rounded-xl border border-neutral-200 bg-white px-3.5 py-2.5 text-left transition-colors hover:border-neutral-400 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-neutral-950 data-selected:border-neutral-950 data-selected:ring-1 data-selected:ring-neutral-950 dark:border-neutral-800 dark:bg-neutral-950 dark:hover:border-neutral-600 dark:focus-visible:outline-white dark:data-selected:border-white dark:data-selected:ring-white"
                                 :style="{
                                     left: `${node.x}px`,
                                     top: `${node.y}px`,
@@ -558,6 +557,48 @@ const filteredEnvKeys = computed(() => {
                             </span>
                         </li>
                     </ul>
+                </div>
+
+                <!-- Optional Core 1h Load Chart (scoped cleanly to Core Service inspector) -->
+                <div
+                    v-if="selectedNode.inspector.showCoreLoad && core?.configured"
+                    class="border-t border-neutral-100 pt-4 dark:border-neutral-900"
+                >
+                    <div class="mb-2 flex items-baseline justify-between gap-2">
+                        <h3 class="text-micro text-neutral-500 dark:text-neutral-400">
+                            Core load (1h)
+                        </h3>
+                        <span
+                            class="truncate text-[12px]/4 tabular-nums text-neutral-500 dark:text-neutral-400"
+                        >
+                            {{ coreLoadSummaryText }}
+                        </span>
+                    </div>
+
+                    <LineChart
+                        title="CPU & Memory"
+                        :subtitle="timeZoneLabel ? `Last 1h · ${timeZoneLabel}` : 'Last 1h'"
+                        :labels="coreLoadLabels ?? []"
+                        :series="coreLoadSeries ?? []"
+                        unit="vCPU"
+                        right-unit="GB"
+                        :markers="coreLoadMarkers ?? []"
+                        marker-legend-label="Deploy"
+                        :aspect-width="296"
+                        :height="112"
+                        :loading="Boolean(coreLoadLoading)"
+                        embedded
+                    />
+
+                    <div class="mt-2 flex justify-end">
+                        <ULink
+                            to="/admin/cost"
+                            class="inline-flex items-center gap-1 rounded text-[12px]/4 font-medium text-neutral-500 transition-colors hover:text-neutral-950 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-neutral-950 dark:text-neutral-400 dark:hover:text-white dark:focus-visible:outline-white"
+                        >
+                            <span>Billing &amp; ranges</span>
+                            <UIcon name="i-ph-arrow-right" class="size-3" />
+                        </ULink>
+                    </div>
                 </div>
 
                 <!-- Core Searchable Environment Variable Keys (values hidden) -->

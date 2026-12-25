@@ -2,7 +2,6 @@ import type { OverviewEnvelope } from "~~/shared/types/dashboard";
 import type {
     CloudflareInfraSnapshot,
     InfraLogType,
-    InfraScope,
     RailwayInfraSnapshot,
 } from "~~/shared/types/infra";
 import {
@@ -86,6 +85,7 @@ export interface TopologyInspectorData {
     list?: TopologyInspectorList;
     note?: string;
     emptyMessage?: string;
+    showCoreLoad?: boolean;
     showCoreEnvKeys?: boolean;
 }
 
@@ -101,7 +101,6 @@ export interface TopologyNode {
     y: number;
     width: number;
     height: number;
-    dimmed: boolean;
     usageRatio?: number;
     usageWarning?: boolean;
     inspector: TopologyInspectorData;
@@ -117,7 +116,6 @@ export interface TopologyEdge {
     path: string;
     labelX: number;
     labelY: number;
-    dimmed: boolean;
     dashed?: boolean;
     bidirectional?: boolean;
 }
@@ -133,7 +131,6 @@ export interface TopologyGraph {
     nodes: readonly TopologyNode[];
     edges: readonly TopologyEdge[];
     bounds: TopologyBounds;
-    focusBounds: TopologyBounds;
 }
 
 export interface TopologyBuildContext {
@@ -613,6 +610,7 @@ const TOPOLOGY_BLUEPRINT: {
                                                   core.error ??
                                                   "Service configuration unavailable.",
                                           }),
+                                    showCoreLoad: true,
                                     showCoreEnvKeys: true,
                                 }
                               : { emptyMessage: "Core service details unavailable." }),
@@ -975,16 +973,6 @@ function buildEdgeGeometry(
     };
 }
 
-function isNodeDimmed(platform: TopologyPlatform, scope: InfraScope): boolean {
-    if (scope === "all") {
-        return false;
-    }
-    if (scope === "core") {
-        return platform !== "core";
-    }
-    return platform === "core";
-}
-
 function computeBounds(nodes: readonly TopologyNode[]): TopologyBounds {
     if (nodes.length === 0) {
         return { left: 0, top: 0, right: 800, bottom: 360 };
@@ -1002,15 +990,10 @@ function computeBounds(nodes: readonly TopologyNode[]): TopologyBounds {
     return { left, top, right, bottom };
 }
 
-export function defaultTopologyNodeForScope(scope: InfraScope): TopologyNodeId {
-    return scope === "core" ? "core" : "worker";
-}
-
 export function buildInfraTopologyGraph(params: {
     core: RailwayInfraSnapshot | null;
     web: CloudflareInfraSnapshot | null;
     overview?: OverviewEnvelope | null;
-    scope: InfraScope;
     snapshotNowMs?: number;
 }): TopologyGraph {
     const ctx: TopologyBuildContext = {
@@ -1033,7 +1016,6 @@ export function buildInfraTopologyGraph(params: {
             y: pos.y,
             width: TOPOLOGY_NODE_WIDTH,
             height: TOPOLOGY_NODE_HEIGHT,
-            dimmed: isNodeDimmed(bp.platform, params.scope),
         };
     });
 
@@ -1056,15 +1038,12 @@ export function buildInfraTopologyGraph(params: {
             toSide,
             label,
             ...geom,
-            dimmed: fromNode.dimmed || toNode.dimmed,
             ...(spec.dashed ? { dashed: true } : {}),
             ...(spec.bidirectional ? { bidirectional: true } : {}),
         };
     });
 
     const bounds = computeBounds(nodes);
-    const activeNodes = nodes.filter((n) => !n.dimmed);
-    const focusBounds = computeBounds(activeNodes.length > 0 ? activeNodes : nodes);
 
-    return { nodes, edges, bounds, focusBounds };
+    return { nodes, edges, bounds };
 }

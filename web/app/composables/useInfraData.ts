@@ -50,7 +50,7 @@ export interface InfraWorkspaceTabItem {
 }
 
 export function useInfraData() {
-    const selectedScope = ref<InfraScope>("all");
+    const deploymentsFilter = ref<InfraScope>("all");
     const activeTab = ref<InfraWorkspaceTab>("topology");
     // Persist collapse preference in a cookie so SSR and client hydration agree with zero CLS.
     const loadStripCookie = useCookie<string>(LOAD_STRIP_COOKIE_KEY, {
@@ -322,7 +322,7 @@ export function useInfraData() {
 
     const unifiedDeployments = computed<UnifiedDeploymentRow[]>(() => {
         const rows: UnifiedDeploymentRow[] = [];
-        if (selectedScope.value !== "web") {
+        if (deploymentsFilter.value !== "web") {
             for (const dep of core.value?.deployments ?? []) {
                 const metaParts: string[] = [];
                 if (dep.branch) {
@@ -351,7 +351,7 @@ export function useInfraData() {
                 });
             }
         }
-        if (selectedScope.value !== "core") {
+        if (deploymentsFilter.value !== "core") {
             const webDeps = web.value?.deployments ?? [];
             webDeps.forEach((dep, idx) => {
                 const triggerLabel = formatCloudflareTrigger(dep.triggered_by);
@@ -398,12 +398,14 @@ export function useInfraData() {
             (railway1h.value === null || railway1h.value.metrics.length === 0),
     );
 
-    const showLoadStrip = computed(
-        () => selectedScope.value !== "web" && (core.value === null || core.value.configured),
+    const totalDeploymentsCount = computed(
+        () => (core.value?.deployments.length ?? 0) + (web.value?.deployments.length ?? 0),
     );
 
+    const showLoadStrip = computed(() => core.value === null || core.value.configured);
+
     return {
-        selectedScope,
+        deploymentsFilter,
         activeTab,
         loadStripOpen,
         setLoadStripOpen,
@@ -425,6 +427,7 @@ export function useInfraData() {
         chartMarkers1h,
         loadSummary1h,
         unifiedDeployments,
+        totalDeploymentsCount,
         refreshAll,
         refreshMetrics1h,
     };

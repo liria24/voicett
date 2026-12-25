@@ -1,9 +1,6 @@
 import { describe, expect, it } from "vitest";
 
-import {
-    buildInfraTopologyGraph,
-    defaultTopologyNodeForScope,
-} from "../app/utils/infra-topology-graph";
+import { buildInfraTopologyGraph } from "../app/utils/infra-topology-graph";
 import type { OverviewEnvelope } from "../shared/types/dashboard";
 import type { CloudflareInfraSnapshot, RailwayInfraSnapshot } from "../shared/types/infra";
 
@@ -242,13 +239,11 @@ describe("buildInfraTopologyGraph", () => {
             core: makeCore(),
             web: makeWeb(),
             overview: makeOverview(),
-            scope: "all",
             snapshotNowMs: Date.parse("2026-12-25T08:00:00Z"),
         });
 
         expect(graph.nodes).toHaveLength(8);
         expect(graph.edges).toHaveLength(7);
-        expect(graph.nodes.every((n) => !n.dimmed)).toBe(true);
         expect(graph.edges.every((e) => e.path.startsWith("M "))).toBe(true);
 
         const coreEdge = graph.edges.find((e) => e.id === "worker-core");
@@ -267,32 +262,16 @@ describe("buildInfraTopologyGraph", () => {
         expect(discordEdge?.fromSide).toBe("right");
         expect(discordEdge?.toSide).toBe("left");
 
+        const coreNode = graph.nodes.find((n) => n.id === "core");
+        expect(coreNode?.inspector.showCoreLoad).toBe(true);
+        expect(coreNode?.inspector.showCoreEnvKeys).toBe(true);
+
         const discordNode = graph.nodes.find((n) => n.id === "discord");
         expect(discordNode?.metric).toContain("Connected");
         expect(discordNode?.metric).toContain("1 VC");
         expect(discordNode?.metric).toContain("48 guilds");
         expect(discordNode?.inspector.rows?.some((r) => r.label === "Active VCs")).toBe(true);
-    });
-
-    it("includes Discord in Core scope focus and dims Web-only nodes", () => {
-        const graph = buildInfraTopologyGraph({
-            core: makeCore(),
-            web: makeWeb(),
-            scope: "core",
-        });
-
-        const coreNode = graph.nodes.find((n) => n.id === "core");
-        const volumeNode = graph.nodes.find((n) => n.id === "volume");
-        const discordNode = graph.nodes.find((n) => n.id === "discord");
-        const workerNode = graph.nodes.find((n) => n.id === "worker");
-
-        expect(coreNode?.dimmed).toBe(false);
-        expect(volumeNode?.dimmed).toBe(false);
-        expect(discordNode?.dimmed).toBe(false);
-        expect(workerNode?.dimmed).toBe(true);
-        expect(graph.focusBounds.left).toBe(coreNode?.x);
-        expect(graph.focusBounds.right).toBe((discordNode?.x ?? 0) + (discordNode?.width ?? 0));
-        expect(defaultTopologyNodeForScope("core")).toBe("core");
+        expect(graph.bounds.right).toBe((discordNode?.x ?? 0) + (discordNode?.width ?? 0));
     });
 
     it("gracefully handles null snapshots and uncached overview", () => {
@@ -300,13 +279,10 @@ describe("buildInfraTopologyGraph", () => {
             core: null,
             web: null,
             overview: null,
-            scope: "web",
         });
 
         const discordNode = graph.nodes.find((n) => n.id === "discord");
-        expect(discordNode?.dimmed).toBe(true);
         expect(discordNode?.metric).toBe("Gateway & Voice UDP");
         expect(discordNode?.inspector.note).toContain("cached Overview");
-        expect(defaultTopologyNodeForScope("web")).toBe("worker");
     });
 });
