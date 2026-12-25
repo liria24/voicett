@@ -160,6 +160,159 @@ body {
     }
 }
 
+/* Scoped monochrome prose styles for Comark Markdown inside /admin/feedback. */
+.voicett-feedback-markdown .comark-content {
+    font-size: 0.875rem;
+    line-height: 1.625;
+    color: var(--ui-text);
+    overflow-wrap: anywhere;
+}
+
+.voicett-feedback-markdown .comark-content > * {
+    margin-block: 0;
+}
+
+.voicett-feedback-markdown .comark-content > * + * {
+    margin-block-start: 0.65em;
+}
+
+.voicett-feedback-markdown
+    .comark-content
+    :where(.voicett-fb-h1, .voicett-fb-h2, .voicett-fb-h3, .voicett-fb-h4) {
+    margin-block-start: 0.9em;
+    font-weight: 600;
+    letter-spacing: -0.015em;
+    line-height: 1.35;
+    color: var(--ui-text-highlighted);
+}
+
+.voicett-feedback-markdown .comark-content .voicett-fb-h1 {
+    font-size: 0.9375rem;
+}
+
+.voicett-feedback-markdown .comark-content :where(.voicett-fb-h2, .voicett-fb-h3, .voicett-fb-h4) {
+    font-size: 0.875rem;
+}
+
+.voicett-feedback-markdown .comark-content > :first-child {
+    margin-block-start: 0;
+}
+
+.voicett-feedback-markdown .comark-content :where(ul, ol) {
+    padding-inline-start: 1.25rem;
+}
+
+.voicett-feedback-markdown .comark-content ul {
+    list-style-type: disc;
+}
+
+.voicett-feedback-markdown .comark-content ol {
+    list-style-type: decimal;
+}
+
+.voicett-feedback-markdown .comark-content ul.contains-task-list {
+    list-style-type: none;
+    padding-inline-start: 0;
+}
+
+.voicett-feedback-markdown .comark-content li + li {
+    margin-block-start: 0.25em;
+}
+
+.voicett-feedback-markdown .comark-content li.task-list-item {
+    position: relative;
+    padding-inline-start: 1.35rem;
+}
+
+.voicett-feedback-markdown .comark-content input.task-list-item-checkbox {
+    position: absolute;
+    inset-inline-start: 0;
+    top: 0.34em;
+    margin: 0;
+    accent-color: var(--ui-primary);
+}
+
+.voicett-feedback-markdown .comark-content :where(code):not(pre code) {
+    font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+    font-size: 0.8125rem;
+    background: var(--ui-bg-muted);
+    border: 1px solid var(--ui-border);
+    border-radius: 0.3125rem;
+    padding: 0.08em 0.35em;
+}
+
+.voicett-feedback-markdown .comark-content pre {
+    max-width: 100%;
+    overflow-x: auto;
+    border: 1px solid var(--ui-border);
+    border-radius: 0.5rem;
+    background: var(--ui-bg-muted);
+    padding: 0.625rem 0.75rem;
+    font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+    font-size: 0.8125rem;
+    line-height: 1.55;
+}
+
+.voicett-feedback-markdown .comark-content pre:focus-visible,
+.voicett-feedback-markdown .comark-content .voicett-fb-table-wrap:focus-visible {
+    outline: 2px solid var(--ui-text-highlighted);
+    outline-offset: 2px;
+}
+
+.voicett-feedback-markdown .comark-content pre code {
+    background: transparent;
+    border: 0;
+    padding: 0;
+    font-size: inherit;
+}
+
+.voicett-feedback-markdown .comark-content .voicett-fb-table-wrap {
+    max-width: 100%;
+    overflow-x: auto;
+    border-radius: 0.375rem;
+}
+
+.voicett-feedback-markdown .comark-content :where(table) {
+    border-collapse: collapse;
+    font-size: 0.8125rem;
+}
+
+.voicett-feedback-markdown .comark-content :where(th, td) {
+    border: 1px solid var(--ui-border);
+    padding: 0.375rem 0.625rem;
+    text-align: left;
+}
+
+.voicett-feedback-markdown .comark-content :where(th) {
+    background: var(--ui-bg-muted);
+    font-weight: 500;
+    color: var(--ui-text-highlighted);
+}
+
+.voicett-feedback-markdown .comark-content :where(hr) {
+    border: 0;
+    border-top: 1px solid var(--ui-border);
+    margin-block: 0.85em;
+}
+
+.voicett-feedback-markdown .comark-content :where(blockquote) {
+    border-inline-start: 2px solid var(--ui-border-accented);
+    color: var(--ui-text-toned);
+    padding-inline-start: 0.875rem;
+}
+
+.voicett-feedback-markdown .comark-content :where(a) {
+    color: var(--ui-text-highlighted);
+    text-decoration: underline;
+    text-decoration-color: var(--ui-border-accented);
+    text-underline-offset: 0.2em;
+    transition: text-decoration-color 150ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.voicett-feedback-markdown .comark-content :where(a):hover {
+    text-decoration-color: var(--ui-text-highlighted);
+}
+
 @media (prefers-reduced-motion: reduce) {
     *,
     *::before,

@@ -83,8 +83,8 @@ func buildSlashCommands() []discord.ApplicationCommandCreate {
 		},
 		discord.SlashCommandCreate{
 			Name:                     "voice",
-			Description:              "自分の声・速度を確認・変更（引数なしで設定カードを表示）",
-			DescriptionLocalizations: locDesc("自分の声・速度を確認・変更（引数なしで設定カードを表示）", "View or change your voice and speed (run without options for the card)"),
+			Description:              "読み上げのボイス・速度を確認・変更（引数なしで設定カードを表示）",
+			DescriptionLocalizations: locDesc("読み上げのボイス・速度を確認・変更（引数なしで設定カードを表示）", "View or change your reading voice and speed (run without options for the card)"),
 			Options: []discord.ApplicationCommandOption{
 				discord.ApplicationCommandOptionString{
 					Name:                     "voice",

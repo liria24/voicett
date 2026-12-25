@@ -172,7 +172,38 @@ func TestCardsAndModalsRespectDiscordLimitsAllLocales(t *testing.T) {
 				if utf8.RuneCountInString(lbl.Description) > 100 {
 					t.Fatalf("locale=%s modal %s label description exceeds 100 runes: %q", loc, m.CustomID, lbl.Description)
 				}
+				if ti, ok := lbl.Component.(discord.TextInputComponent); ok {
+					if utf8.RuneCountInString(ti.Placeholder) > 100 {
+						t.Fatalf("locale=%s modal %s text input placeholder exceeds 100 runes: %q", loc, m.CustomID, ti.Placeholder)
+					}
+				}
 			}
+		}
+
+		// Verify feedback modal advertises Markdown and matches MaxFeedbackMessageRunes (2000).
+		fbModalRaw, err := json.Marshal(BuildFeedbackModal(loc))
+		if err != nil {
+			t.Fatalf("marshal feedback modal (%s): %v", loc, err)
+		}
+		if !strings.Contains(string(fbModalRaw), "Markdown") || !strings.Contains(string(fbModalRaw), fmt.Sprintf("%d", store.MaxFeedbackMessageRunes)) {
+			t.Fatalf("locale=%s expected feedback modal to mention Markdown and %d limit: %s", loc, store.MaxFeedbackMessageRunes, string(fbModalRaw))
+		}
+
+		// Verify /join panel uses clear voice settings copy (no misleading "自分の声" / "My Voice").
+		joinRaw, err := json.Marshal(BuildJoinPanelComponents(loc, 1, 2, cfg, "", nil))
+		if err != nil {
+			t.Fatalf("marshal join panel (%s): %v", loc, err)
+		}
+		joinStr := string(joinRaw)
+		if strings.Contains(joinStr, "自分の声") || strings.Contains(joinStr, "My Voice") {
+			t.Fatalf("locale=%s join panel should not contain misleading voice-changer wording: %s", loc, joinStr)
+		}
+		expectedBtn := "ボイス設定"
+		if loc == i18n.LocaleEN {
+			expectedBtn = "Voice Settings"
+		}
+		if !strings.Contains(joinStr, expectedBtn) || !strings.Contains(joinStr, "🎛️") {
+			t.Fatalf("locale=%s expected join panel button %q with 🎛️ emoji: %s", loc, expectedBtn, joinStr)
 		}
 
 		helpRaw, err := json.Marshal(BuildHelpComponents(loc, ""))

@@ -49,6 +49,7 @@ function parseIncidentQueryId(raw: unknown): number | null {
 }
 
 const { timeZone, timeZoneLabel } = useAdminTimeZone();
+const { syncSecurityIncidentCounts } = useAdminNavBadges();
 const tabElements = new Map<ViewTab, HTMLButtonElement>();
 
 function setTabRef(id: ViewTab, el: unknown): void {
@@ -108,6 +109,7 @@ function applyInitialSecuritySnapshot(next: AdminSecuritySnapshot | null | undef
     if (!next || stateRevision > 0) {
         return;
     }
+    syncSecurityIncidentCounts(next.counts);
     if (selectedFilter.value === "active") {
         snapshot.value =
             botSecurityState.value || botSecurityError.value
@@ -170,6 +172,7 @@ async function loadSecurity(filter: SecurityIncidentStatusFilter, force = false)
             if (!isCurrent()) {
                 return;
             }
+            syncSecurityIncidentCounts(next.counts);
             if (force) {
                 const freshSnap: AdminSecuritySnapshot = {
                     ...next,
@@ -229,6 +232,7 @@ async function loadBotSignals(force = false): Promise<void> {
             if (!isCurrent()) {
                 return;
             }
+            syncSecurityIncidentCounts(next.counts);
             botSecurityState.value = next.bot_security ?? null;
             botSecurityError.value = next.bot_security_error ?? null;
             if (snapshot.value) {
@@ -291,6 +295,7 @@ async function updateIncident(
             }
             const updated = (await res.json()) as AdminSecurityIncidentUpdateResponse;
             stateRevision++;
+            syncSecurityIncidentCounts(updated.counts);
             if (activeSlideoverIncident.value?.id === updated.incident.id) {
                 activeSlideoverIncident.value = updated.incident;
             }

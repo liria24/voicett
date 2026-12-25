@@ -32,7 +32,7 @@ var messagesEN = Messages{
 	JoinPanelTitle:          "### 🔊 Connected to Voice Channel",
 	JoinPanelVCOnlyNote:     " (VC members only)",
 	JoinPanelBodyFmt:        "Voice channel: <#%s>\nReading channel: <#%s>%s\nServer volume: `%d%%` / Default speed: `%.2fx`",
-	JoinBtnVoice:            "My Voice",
+	JoinBtnVoice:            "Voice Settings",
 	JoinBtnSkip:             "Skip",
 	JoinBtnLeave:            "Leave",
 	JoinMenuGroupPlayback:   "Playback",
@@ -75,9 +75,9 @@ var messagesEN = Messages{
 		"`/leave` Disconnect from the voice channel\n" +
 		"`/skip [all]` Skip the current message (use `all` to clear the queue)\n" +
 		"`/feedback` Send bug reports or feature requests to the team",
-	HelpSecVoice: "Your Voice Settings",
-	HelpSecVoiceBody: "`/voice` Open your voice settings card to customize with menus and buttons\n" +
-		"`/voice [voice] [speed]` Quickly search voices across all engines or change speed\n" +
+	HelpSecVoice: "Voice Settings",
+	HelpSecVoiceBody: "`/voice` Open your reading voice settings card to customize with menus and buttons\n" +
+		"`/voice [voice] [speed]` Quickly search reading voices across all engines or change speed\n" +
 		"Tip: Adjust pitch, tone, scope (this server / all servers), or reset from the card.",
 	HelpSecDictSettings: "Dictionary & Server Settings",
 	HelpSecDictBody: "`/dict list` View this server's pronunciation dictionary (add/remove from the card)\n" +
@@ -97,7 +97,7 @@ var messagesEN = Messages{
 		"• **Chibi-TTS / Chibi-Yomi**: Simulacra Inc. — **Apache-2.0** (https://github.com/simulacra-inc/chibi-runtime)\n" +
 		"• **VOICEVOX**: Please include character credits (e.g. `VOICEVOX:ずんだもん`) when required by each character's terms. See `THIRD_PARTY_NOTICES.md` in the repository for full notices.",
 
-	VoiceCardTitle:           "### 🎙️ Your Voice Settings",
+	VoiceCardTitle:           "### 🎛️ Voice Settings",
 	VoiceAutoAssignedSuffix:  " (Auto-assigned)",
 	VoiceSummaryFmt:          "Source: **%s**\nEngine: %s\nVoice: **%s**\nSpeed: `%.2fx` / Server volume: `%d%%`",
 	VoiceDetailPitchFmt:      "Pitch (shared scale -5.0 to +5.0): `%+.1f`\n",
@@ -280,8 +280,8 @@ var messagesEN = Messages{
 	FeedbackCatOther:       "Other",
 	FeedbackCatOtherDesc:   "General thoughts or questions",
 	FeedbackMessageLabel:   "Details",
-	FeedbackMessagePH:      "Please describe steps to reproduce or your idea in detail",
-	FeedbackMessageDescFmt: "Up to %d characters",
+	FeedbackMessagePH:      "Describe steps to reproduce or your idea (Markdown: **bold**, - list, `code`)",
+	FeedbackMessageDescFmt: "Supports Markdown formatting (up to %d characters)",
 	FeedbackErrSendFailed:  "❌ Could not send feedback. Please try again later.",
 	FeedbackErrMinLenFmt:   "⚠️ Please enter at least %d characters.",
 	FeedbackErrMaxLenFmt:   "⚠️ Please keep your message within %d characters.",

@@ -15,6 +15,23 @@ const emit = defineEmits<{
     createIssue: [item: AdminFeedbackItem];
     toggleStatus: [item: AdminFeedbackItem];
 }>();
+
+const rawViewOverrides = ref<Record<number, boolean>>({});
+
+function isRawView(item: AdminFeedbackItem): boolean {
+    const override = rawViewOverrides.value[item.id];
+    if (override !== undefined) {
+        return override;
+    }
+    return item.security_risk?.risk_level === "high";
+}
+
+function toggleRawView(item: AdminFeedbackItem): void {
+    rawViewOverrides.value = {
+        ...rawViewOverrides.value,
+        [item.id]: !isRawView(item),
+    };
+}
 </script>
 
 <template>
@@ -69,13 +86,40 @@ const emit = defineEmits<{
                     <span class="tabular-nums">
                         {{ formatDateTime(item.created_at, timeZone) }}
                     </span>
+                    <span aria-hidden="true">·</span>
+                    <button
+                        type="button"
+                        :aria-pressed="isRawView(item)"
+                        class="cursor-pointer text-[13px] underline-offset-2 transition-colors duration-150 hover:text-neutral-900 hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-neutral-900 dark:hover:text-neutral-100 dark:focus-visible:ring-white"
+                        :class="
+                            isRawView(item)
+                                ? 'font-medium text-neutral-900 underline dark:text-neutral-100'
+                                : 'text-neutral-500 dark:text-neutral-400'
+                        "
+                        @click="toggleRawView(item)"
+                    >
+                        Raw
+                    </button>
                 </div>
 
-                <p
-                    class="mt-2 max-w-[65ch] whitespace-pre-wrap wrap-break-word text-[14px] leading-relaxed text-neutral-900 dark:text-neutral-100"
-                >
-                    {{ item.message }}
-                </p>
+                <pre
+                    v-if="isRawView(item)"
+                    tabindex="0"
+                    class="mt-2 max-w-[65ch] overflow-x-auto whitespace-pre-wrap wrap-break-word rounded-lg border border-neutral-200 bg-neutral-50 px-3 py-2 font-mono text-[13px] leading-relaxed text-neutral-800 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-neutral-900 dark:border-neutral-800 dark:bg-neutral-900/70 dark:text-neutral-200 dark:focus-visible:ring-white"
+                    >{{ item.message }}</pre>
+
+                <div v-else class="mt-2 max-w-[65ch]">
+                    <ClientOnly>
+                        <AdminFeedbackMarkdown :content="item.message" />
+                        <template #fallback>
+                            <p
+                                class="whitespace-pre-wrap wrap-break-word text-[14px] leading-relaxed text-neutral-900 dark:text-neutral-100"
+                            >
+                                {{ item.message }}
+                            </p>
+                        </template>
+                    </ClientOnly>
+                </div>
 
                 <div
                     v-if="

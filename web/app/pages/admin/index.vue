@@ -137,6 +137,7 @@ const securitySummary = shallowRef<AdminSecuritySnapshot | null>(
     initialData.value?.security ?? adminClientCache.getSecuritySummary(),
 );
 const { timeZone, timeZoneLabel } = useAdminTimeZone();
+const { syncSecurityIncidentCounts } = useAdminNavBadges();
 
 function applyInitialOverviewPayload(payload: OverviewInitialPayload | null | undefined): void {
     if (!payload) {
@@ -182,6 +183,7 @@ function applyInitialOverviewPayload(payload: OverviewInitialPayload | null | un
         );
     }
     if (payload.security) {
+        syncSecurityIncidentCounts(payload.security.counts);
         seedClientCache(
             payload.security,
             () => adminClientCache.isSecuritySummaryFresh(SECURITY_POLL_THROTTLE_MS),
@@ -370,6 +372,7 @@ async function refreshAll(manual = false): Promise<void> {
                 if (isCurrent()) {
                     securitySummary.value = data;
                     adminClientCache.setSecuritySummary(data);
+                    syncSecurityIncidentCounts(data.counts);
                 }
             }
 

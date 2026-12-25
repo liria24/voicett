@@ -15,6 +15,13 @@ export default defineNuxtConfig({
         "~~": root,
         "~": `${root}app`,
     },
+    components: [
+        {
+            path: `${root}app/components/admin/feedback`,
+            pattern: "Markdown.client.vue",
+            prefix: "AdminFeedback",
+        },
+    ],
     imports: {
         presets: [{ from: "vite-hub/auth/vue", imports: ["useUserSession"] }],
         dirs: [

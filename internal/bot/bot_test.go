@@ -2206,10 +2206,18 @@ func TestFeedbackSubmissionValidationCooldownAndAdminAPI(t *testing.T) {
 		t.Fatalf("expected short feedback rejected, got msg=%q err=%v", msg, err)
 	}
 
-	// Valid submission succeeds.
-	saved, msg, err := b.submitFeedback(ctx, guildID, userID, "Alice (@alice)", store.FeedbackCategoryBug, "VC 切断後に再接続ができません")
+	// Too long (> 2000 runes) rejected without setting cooldown.
+	if _, msg, err := b.submitFeedback(ctx, guildID, userID, "alice", store.FeedbackCategoryBug, strings.Repeat("あ", store.MaxFeedbackMessageRunes+1)); err != nil || !strings.Contains(msg, "2000 文字以内") {
+		t.Fatalf("expected oversized feedback rejected, got msg=%q err=%v", msg, err)
+	}
+
+	// Valid Markdown submission with CRLF newlines succeeds and normalizes line endings.
+	saved, msg, err := b.submitFeedback(ctx, guildID, userID, "Alice (@alice)", store.FeedbackCategoryBug, "## 再現手順\r\n- VC 切断後に再接続ができません\r\n`err`")
 	if err != nil || saved.ID <= 0 || !strings.Contains(msg, "送信しました") {
 		t.Fatalf("expected feedback saved, got saved=%+v msg=%q err=%v", saved, msg, err)
+	}
+	if strings.Contains(saved.Message, "\r") || saved.Message != "## 再現手順\n- VC 切断後に再接続ができません\n`err`" {
+		t.Fatalf("expected CRLF normalized to LF in saved markdown feedback, got %q", saved.Message)
 	}
 
 	// Immediate second submission hits 30s cooldown.

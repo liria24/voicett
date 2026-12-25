@@ -56,3 +56,10 @@ export interface SegmentedOption<V extends string = string> {
     value: V;
     label: string;
 }
+
+export interface AdminNavBadgesResponse {
+    timestamp: string;
+    feedback_open: number | null;
+    security_open: number | null;
+    security_open_high_plus: number | null;
+}

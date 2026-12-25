@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import type { AdminFeedbackItem } from "~~/shared/types/voicett";
+import { stripMarkdownForIssueTitle } from "~~/shared/utils/feedback-markdown";
 import { formatFeedbackCategory } from "~~/shared/utils/format";
 
 export interface FeedbackIssueSubmitPayload {
@@ -33,12 +34,9 @@ function buildIssueDefaults(item: AdminFeedbackItem): {
     body: string;
     labels: string;
 } {
-    const firstLine =
-        item.message
-            .split(/\r?\n/)
-            .map((line) => line.trim())
-            .find((line) => line.length > 0) ?? "User feedback";
-    const trimmedSummary = firstLine.length > 72 ? `${firstLine.slice(0, 69)}...` : firstLine;
+    const firstLine = stripMarkdownForIssueTitle(item.message);
+    const chars = Array.from(firstLine);
+    const trimmedSummary = chars.length > 72 ? `${chars.slice(0, 69).join("")}...` : firstLine;
     const prefix =
         item.category === "bug"
             ? "[Bug]"
