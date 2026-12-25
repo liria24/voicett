@@ -11,19 +11,18 @@ import (
 	"github.com/disgoorg/disgo/events"
 	"github.com/disgoorg/snowflake/v2"
 	"github.com/liria24/voicett/internal/discordx"
+	"github.com/liria24/voicett/internal/i18n"
 )
-
-const defaultManageDeniedMsg = "⛔ サーバー別プロフィールの変更には「サーバー管理」権限が必要です。"
 
 // HandlerConfig configures shared /profile slash command, component, and modal handling.
 type HandlerConfig struct {
 	Prefix          string
 	BotDisplayName  string
 	AccentColor     int
-	AutoBio         func() string
+	AutoBio         func(i18n.Locale) string
 	HTTPClient      *http.Client
 	Logger          *slog.Logger
-	ManageDeniedMsg string
+	ManageDeniedMsg func(i18n.Locale) string
 }
 
 // Handler encapsulates the shared guild-profile card, button, overflow reset, and modal flows.
@@ -36,36 +35,43 @@ func NewHandler(cfg HandlerConfig) *Handler {
 	if cfg.Logger == nil {
 		cfg.Logger = slog.Default()
 	}
-	if cfg.ManageDeniedMsg == "" {
-		cfg.ManageDeniedMsg = defaultManageDeniedMsg
-	}
 	return &Handler{cfg: cfg}
 }
 
-func (h *Handler) autoBio() string {
+func (h *Handler) autoBio(loc i18n.Locale) string {
 	if h.cfg.AutoBio == nil {
 		return ""
 	}
-	return h.cfg.AutoBio()
+	return h.cfg.AutoBio(loc)
 }
 
-func (h *Handler) buildCard(avatarURL, notice string) []discord.LayoutComponent {
-	return BuildCard(h.cfg.Prefix, h.cfg.BotDisplayName, avatarURL, h.autoBio(), h.cfg.AccentColor, notice)
+func (h *Handler) manageDeniedMsg(loc i18n.Locale) string {
+	if h.cfg.ManageDeniedMsg != nil {
+		if msg := h.cfg.ManageDeniedMsg(loc); msg != "" {
+			return msg
+		}
+	}
+	return i18n.Catalog(loc).ProfileManageDenied
+}
+
+func (h *Handler) buildCard(loc i18n.Locale, avatarURL, notice string) []discord.LayoutComponent {
+	return BuildCardLocale(loc, h.cfg.Prefix, h.cfg.BotDisplayName, avatarURL, h.autoBio(loc), h.cfg.AccentColor, notice)
 }
 
 // HandleSlashCommand renders the ephemeral V2 profile management card when permitted.
 func (h *Handler) HandleSlashCommand(e *events.ApplicationCommandInteractionCreate, canManage bool) {
+	loc := i18n.ResolveUserLocale(e.Locale())
 	if !canManage {
-		discordx.ReplyEphemeral(e, h.cfg.Logger, h.cfg.ManageDeniedMsg)
+		discordx.ReplyEphemeral(e, h.cfg.Logger, h.manageDeniedMsg(loc))
 		return
 	}
 	_ = e.CreateMessage(discord.NewMessageCreateV2(
-		h.buildCard(discordx.SelfAvatarURL(e.Client()), "")...,
+		h.buildCard(loc, discordx.SelfAvatarURL(e.Client()), "")...,
 	).WithEphemeral(true))
 }
 
 // HandleComponent handles edit/auto-bio/reset profile interactions and reports whether customID matched.
-// Caller must pass a validated guildID and permission check; deniedMsgOverride may be "" to use ManageDeniedMsg.
+// Caller must pass a validated guildID and permission check.
 func (h *Handler) HandleComponent(
 	e *events.ComponentInteractionCreate,
 	guildID snowflake.ID,
@@ -78,13 +84,14 @@ func (h *Handler) HandleComponent(
 	if !isEdit && !isAutoBio && !isReset {
 		return false
 	}
+	loc := i18n.ResolveUserLocale(e.Locale())
 	if !canManage {
-		discordx.ReplyComponentEphemeral(e, h.cfg.Logger, h.cfg.ManageDeniedMsg)
+		discordx.ReplyComponentEphemeral(e, h.cfg.Logger, h.manageDeniedMsg(loc))
 		return true
 	}
 	if isEdit {
 		// Modal-opening action: never call DeferUpdateMessage here.
-		_ = e.Modal(BuildEditModal(h.cfg.Prefix))
+		_ = e.Modal(BuildEditModalLocale(loc, h.cfg.Prefix))
 		return true
 	}
 	if err := e.DeferUpdateMessage(); err != nil {
@@ -100,11 +107,11 @@ func (h *Handler) HandleComponent(
 	)
 	if isAutoBio {
 		action = "auto-bio"
-		bio := h.autoBio()
-		notice, err = ApplyUpdate(ctx, e.Client().Rest, guildID, UpdateInput{Bio: &bio})
+		bio := h.autoBio(loc)
+		notice, err = ApplyUpdateLocale(ctx, loc, e.Client().Rest, guildID, UpdateInput{Bio: &bio})
 	} else {
 		action = "reset"
-		notice, err = ApplyReset(ctx, e.Client().Rest, guildID)
+		notice, err = ApplyResetLocale(ctx, loc, e.Client().Rest, guildID)
 	}
 	if err != nil {
 		notice = "⚠️ " + err.Error()
@@ -112,7 +119,7 @@ func (h *Handler) HandleComponent(
 	if _, uErr := e.Client().Rest.UpdateInteractionResponse(
 		e.ApplicationID(),
 		e.Token(),
-		discord.NewMessageUpdateV2(h.buildCard(discordx.SelfAvatarURL(e.Client()), notice)...),
+		discord.NewMessageUpdateV2(h.buildCard(loc, discordx.SelfAvatarURL(e.Client()), notice)...),
 	); uErr != nil {
 		h.cfg.Logger.Warn("failed to update profile card", slog.String("prefix", h.cfg.Prefix), slog.String("action", action), slog.Any("err", uErr))
 	}
@@ -128,8 +135,9 @@ func (h *Handler) HandleModalSubmit(
 	if e.Data.CustomID != CustomIDModal(h.cfg.Prefix) {
 		return false
 	}
+	loc := i18n.ResolveUserLocale(e.Locale())
 	if !canManage {
-		discordx.ReplyModalEphemeral(e, h.cfg.Logger, h.cfg.ManageDeniedMsg)
+		discordx.ReplyModalEphemeral(e, h.cfg.Logger, h.manageDeniedMsg(loc))
 		return true
 	}
 	if err := e.DeferCreateMessage(true); err != nil {
@@ -138,7 +146,7 @@ func (h *Handler) HandleModalSubmit(
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
 
-	notice, err := applyModalUpdate(ctx, e.Client().Rest, h.cfg.HTTPClient, guildID, e.Data)
+	notice, err := applyModalUpdateLocale(ctx, loc, e.Client().Rest, h.cfg.HTTPClient, guildID, e.Data)
 	if err != nil {
 		var parseErr *modalParseError
 		if errors.As(err, &parseErr) {
@@ -154,7 +162,7 @@ func (h *Handler) HandleModalSubmit(
 	_, _ = e.Client().Rest.UpdateInteractionResponse(
 		e.ApplicationID(),
 		e.Token(),
-		discord.NewMessageUpdateV2(h.buildCard(discordx.SelfAvatarURL(e.Client()), notice)...),
+		discord.NewMessageUpdateV2(h.buildCard(loc, discordx.SelfAvatarURL(e.Client()), notice)...),
 	)
 	return true
 }

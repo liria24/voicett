@@ -323,3 +323,101 @@ export interface AdminFeedbackIssueCreateResponse {
     resolve_warning?: string;
     feedback_update?: AdminFeedbackUpdateResponse;
 }
+
+export type ChangelogCategory = "feature" | "improvement" | "fix" | "announcement";
+export type ChangelogStatus = "draft" | "published" | "archived";
+export type ChangelogFilter = "all" | ChangelogStatus;
+
+export interface AdminChangelogCounts {
+    draft: number;
+    published: number;
+    archived: number;
+    total: number;
+}
+
+export interface AdminChangelogItem {
+    id: number;
+    slug: string;
+    version: string;
+    category: ChangelogCategory;
+    status: ChangelogStatus;
+    notify_on_join: boolean;
+    publish_seq: number;
+    title_ja: string;
+    summary_ja: string;
+    body_ja: string;
+    title_en: string;
+    summary_en: string;
+    body_en: string;
+    published_at?: string;
+    created_at: string;
+    updated_at: string;
+}
+
+export interface AdminChangelogListResponse {
+    timestamp: string;
+    status: ChangelogFilter;
+    counts: AdminChangelogCounts;
+    items: AdminChangelogItem[];
+}
+
+export interface AdminChangelogMutationResponse {
+    timestamp: string;
+    created?: boolean;
+    item: AdminChangelogItem;
+    counts: AdminChangelogCounts;
+}
+
+export interface AdminChangelogDeleteResponse {
+    timestamp: string;
+    deleted_id: number;
+    counts: AdminChangelogCounts;
+}
+
+export interface ChangelogUpsertPayload {
+    slug: string;
+    version?: string;
+    category?: ChangelogCategory;
+    status?: ChangelogStatus;
+    notify_on_join?: boolean;
+    title_ja: string;
+    summary_ja: string;
+    body_ja?: string;
+    title_en?: string;
+    summary_en?: string;
+    body_en?: string;
+}
+
+export interface ChangelogPatchPayload {
+    slug?: string;
+    version?: string;
+    category?: ChangelogCategory;
+    status?: ChangelogStatus;
+    notify_on_join?: boolean;
+    title_ja?: string;
+    summary_ja?: string;
+    body_ja?: string;
+    title_en?: string;
+    summary_en?: string;
+    body_en?: string;
+}
+
+export interface PublicChangelogEntry {
+    id: number;
+    slug: string;
+    version: string;
+    category: ChangelogCategory;
+    title_ja: string;
+    summary_ja: string;
+    body_ja: string;
+    title_en: string;
+    summary_en: string;
+    body_en: string;
+    published_at: string;
+}
+
+export interface PublicChangelogResponse {
+    checked_at: string;
+    stale: boolean;
+    items: PublicChangelogEntry[];
+}

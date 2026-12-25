@@ -12,6 +12,38 @@ describe.runIf(process.env.VOICETT_TEST_BUILT_WORKER === "true")("built Worker",
         const nowSec = Math.floor(Date.now() / 1000);
         const minuteUnix = Math.floor(nowSec / 60) * 60;
         const hourUnix = Math.floor(nowSec / 3600) * 3600;
+        const seededChangelogPayload = JSON.stringify({
+            checked_at: new Date(nowSec * 1000).toISOString(),
+            stale: false,
+            items: [
+                {
+                    id: 1,
+                    slug: "2026-12-ga-release",
+                    version: "v1.0.0",
+                    category: "feature",
+                    title_ja: "一般提供を開始しました",
+                    summary_ja: "更新履歴ページと多言語対応を追加しました。",
+                    body_ja: "- Web で過去の更新を確認可能\n- /join で最新のお知らせを表示",
+                    title_en: "General availability launch",
+                    summary_en: "Added public changelog and Japanese-first localization.",
+                    body_en: "- Browse history on the web\n- See updates on /join",
+                    published_at: "2026-12-25T00:00:00Z",
+                },
+                {
+                    id: 2,
+                    slug: "2026-12-ja-only-note",
+                    version: "",
+                    category: "improvement",
+                    title_ja: "読み上げの遅延を短縮しました",
+                    summary_ja: "初回発話までの待ち時間を改善しました。",
+                    body_ja: "",
+                    title_en: "",
+                    summary_en: "",
+                    body_en: "",
+                    published_at: "2026-12-24T00:00:00Z",
+                },
+            ],
+        });
         await app.env.DB.batch([
             app.env.DB.prepare(
                 "INSERT INTO uptime_minutes (minute_unix, status, reason, boot_id, latency_ms, checked_at) VALUES (?, 'operational', NULL, 'boot-secret-id', 18, ?)",
@@ -22,6 +54,9 @@ describe.runIf(process.env.VOICETT_TEST_BUILT_WORKER === "true")("built Worker",
             app.env.DB.prepare(
                 "INSERT INTO uptime_monitor_state (id, last_minute_unix, last_status, last_reason, last_boot_id, last_checked_at, last_latency_ms) VALUES (1, ?, 'operational', NULL, 'boot-secret-id', ?, 18)",
             ).bind(minuteUnix, nowSec),
+            app.env.DB.prepare(
+                "INSERT INTO changelog_cache (cache_key, payload_json, fetched_at, expires_at) VALUES ('published:v1', ?, ?, ?)",
+            ).bind(seededChangelogPayload, nowSec, nowSec + 3600),
         ]);
     }, 60_000);
 
@@ -37,6 +72,7 @@ describe.runIf(process.env.VOICETT_TEST_BUILT_WORKER === "true")("built Worker",
             "/api/admin/guilds",
             "/api/admin/activity",
             "/api/admin/feedback",
+            "/api/admin/changelog",
             "/api/admin/railway",
             "/api/admin/cloudflare",
             "/api/admin/source-control",
@@ -108,6 +144,45 @@ describe.runIf(process.env.VOICETT_TEST_BUILT_WORKER === "true")("built Worker",
         expect(JSON.stringify(body)).not.toContain("restart_count");
     });
 
+    test("renders locale-aware /changelog SSR HTML (ja default + en fallback) and serves /api/public/changelog", async () => {
+        // Default without Accept-Language renders in Japanese
+        const defaultRes = await app.server.fetch("/changelog", {
+            headers: { Accept: "text/html" },
+        });
+        expect(defaultRes.status).toBe(200);
+        expect(defaultRes.headers.get("content-type")).toContain("text/html");
+        expect(defaultRes.headers.get("vary")).toContain("Accept-Language");
+        expect(defaultRes.headers.get("vary")).toContain("Cookie");
+        const defaultHtml = await defaultRes.text();
+        expect(defaultHtml).toContain('lang="ja"');
+        expect(defaultHtml).toContain('content="index, follow"');
+        expect(defaultHtml).toContain("更新履歴");
+        expect(defaultHtml).toContain("一般提供を開始しました");
+
+        // English Accept-Language renders English UI + English entry + Japanese fallback entry
+        const enRes = await app.server.fetch("/changelog", {
+            headers: { Accept: "text/html", "Accept-Language": "en-US,en;q=0.9" },
+        });
+        expect(enRes.status).toBe(200);
+        const enHtml = await enRes.text();
+        expect(enHtml).toContain('lang="en"');
+        expect(enHtml).toContain("General availability launch");
+        expect(enHtml).toContain("読み上げの遅延を短縮しました");
+        expect(enHtml).toContain("Showing Japanese release notes");
+
+        const apiRes = await app.server.fetch("/api/public/changelog");
+        expect(apiRes.status).toBe(200);
+        const apiBody = (await apiRes.json()) as {
+            stale: boolean;
+            items: Array<{ slug: string }>;
+        };
+        expect(apiBody.stale).toBe(false);
+        expect(apiBody.items.map((item) => item.slug)).toEqual([
+            "2026-12-ga-release",
+            "2026-12-ja-only-note",
+        ]);
+    });
+
     test("keeps /login strictly English and noindex even with a Japanese locale cookie, and renders error.vue on 404", async () => {
         const loginRes = await app.server.fetch("/login", {
             headers: { Accept: "text/html", Cookie: "voicett_locale=ja" },
@@ -124,8 +199,15 @@ describe.runIf(process.env.VOICETT_TEST_BUILT_WORKER === "true")("built Worker",
         });
         expect(notFoundRes.status).toBe(404);
         const notFoundHtml = await notFoundRes.text();
-        expect(notFoundHtml).toContain("Page not found");
+        expect(notFoundHtml).toContain("ページが見つかりません");
         expect(notFoundHtml).toContain('content="noindex, nofollow"');
+
+        const notFoundEnRes = await app.server.fetch("/definitely-missing-page-xyz", {
+            headers: { Accept: "text/html", "Accept-Language": "en-US" },
+        });
+        expect(notFoundEnRes.status).toBe(404);
+        const notFoundEnHtml = await notFoundEnRes.text();
+        expect(notFoundEnHtml).toContain("Page not found");
 
         const callbackRes = await app.server.fetch("/invite/callback?error=access_denied", {
             headers: { Accept: "text/html" },

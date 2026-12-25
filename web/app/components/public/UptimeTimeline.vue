@@ -139,12 +139,12 @@ function formatLocalizedDuration(totalMinutes: number): string {
     const hours = Math.floor(rounded / 60);
     const mins = rounded % 60;
     if (hours === 0) {
-        return t`${mins}m`;
+        return t`${mins}分`;
     }
     if (mins === 0) {
-        return t`${hours}h`;
+        return t`${hours}時間`;
     }
-    return t`${hours}h ${mins}m`;
+    return t`${hours}時間${mins}分`;
 }
 
 const utcDayFormatter = computed(
@@ -215,13 +215,13 @@ function bucketSwatchClass(status: UptimeStatus): string {
 function statusText(status: UptimeStatus): string {
     switch (status) {
         case "operational":
-            return t`Operational`;
+            return t`正常`;
         case "degraded":
-            return t`Degraded`;
+            return t`不安定`;
         case "down":
-            return t`Outage`;
+            return t`停止`;
         default:
-            return t`No data`;
+            return t`データなし`;
     }
 }
 
@@ -238,14 +238,14 @@ function formatIncidentSummary(
         const downText = formatLocalizedDuration(downMinutes);
         const degText = formatLocalizedDuration(degradedMinutes);
         return {
-            text: t`${downText} outage · ${degText} degraded`,
+            text: t`停止 ${downText}・不安定 ${degText}`,
             toneClass: "text-(--pub-err-text)",
         };
     }
     if (degradedMinutes > 0 && downMinutes === 0) {
         const degText = formatLocalizedDuration(degradedMinutes);
         return {
-            text: t`${degText} degraded`,
+            text: t`不安定 ${degText}`,
             toneClass: "text-(--pub-warn-text)",
         };
     }
@@ -253,7 +253,7 @@ function formatIncidentSummary(
         downMinutes > 0 ? downMinutes : totalDowntimeMinutes,
     );
     return {
-        text: t`${downtimeText} downtime`,
+        text: t`停止 ${downtimeText}`,
         toneClass: "text-(--pub-err-text)",
     };
 }
@@ -290,10 +290,10 @@ const overallDowntimeSummary = computed<{ text: string; toneClass: string } | nu
 
 const chartAriaLabel = computed(() => {
     if (!props.uptime?.has_data) {
-        return t`Service uptime history. Collecting monitoring data.`;
+        return t`サービスの稼働履歴。監視データを収集中です。`;
     }
     const pct = props.uptime.overall_pct.toFixed(2);
-    return t`Service uptime history: ${pct}% overall availability. Use left and right arrow keys to inspect individual time periods.`;
+    return t`サービスの稼働履歴：全体の稼働率 ${pct}%。左右の矢印キーで各時間帯の詳細を確認できます。`;
 });
 
 const activeLiveSummary = computed(() => {
@@ -313,7 +313,7 @@ const activeLiveSummary = computed(() => {
 </script>
 
 <template>
-    <section :aria-label="t`Uptime history`" class="border-t border-(--pub-rule) pt-4.5">
+    <section :aria-label="t`稼働履歴`" class="border-t border-(--pub-rule) pt-4.5">
         <div
             class="mb-3 flex min-h-5.5 flex-wrap items-baseline justify-between gap-x-4 gap-y-1 text-[13px] tabular-nums"
         >
@@ -345,7 +345,7 @@ const activeLiveSummary = computed(() => {
                     aria-hidden="true"
                 />
                 <span>
-                    {{ uptime?.has_data ? t`Past 72 hours` : t`Collecting monitoring data` }}
+                    {{ uptime?.has_data ? t`直近72時間` : t`監視データを収集中` }}
                 </span>
             </div>
 
@@ -413,8 +413,8 @@ const activeLiveSummary = computed(() => {
         <div
             class="mt-2.5 flex items-center justify-between text-[13px] tabular-nums text-(--pub-ink-muted)"
         >
-            <span>{{ t`72 hours ago` }}</span>
-            <span>{{ t`Now` }}</span>
+            <span>{{ t`72時間前` }}</span>
+            <span>{{ t`現在` }}</span>
         </div>
     </section>
 </template>

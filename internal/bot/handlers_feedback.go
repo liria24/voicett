@@ -11,6 +11,7 @@ import (
 	"github.com/disgoorg/disgo/discord"
 	"github.com/disgoorg/disgo/events"
 	"github.com/disgoorg/snowflake/v2"
+	"github.com/liria24/voicett/internal/i18n"
 	"github.com/liria24/voicett/internal/store"
 	ttsui "github.com/liria24/voicett/internal/ui"
 )
@@ -20,8 +21,8 @@ const (
 	feedbackCooldown        = 30 * time.Second
 )
 
-func (b *Bot) handleFeedbackCommand(e *events.ApplicationCommandInteractionCreate) {
-	if err := e.Modal(ttsui.BuildFeedbackModal()); err != nil {
+func (b *Bot) handleFeedbackCommand(e *events.ApplicationCommandInteractionCreate, loc i18n.Locale) {
+	if err := e.Modal(ttsui.BuildFeedbackModal(loc)); err != nil {
 		b.logger.Warn("failed to open feedback modal",
 			slog.String("guild_id", e.GuildID().String()),
 			slog.String("user_id", e.User().ID.String()),
@@ -31,6 +32,8 @@ func (b *Bot) handleFeedbackCommand(e *events.ApplicationCommandInteractionCreat
 }
 
 func (b *Bot) handleFeedbackModalSubmit(e *events.ModalSubmitInteractionCreate) {
+	loc := i18n.ResolveUserLocale(e.Locale())
+	m := i18n.Catalog(loc)
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 
@@ -42,14 +45,14 @@ func (b *Bot) handleFeedbackModalSubmit(e *events.ModalSubmitInteractionCreate) 
 	guildID := *e.GuildID()
 	user := e.User()
 
-	_, userMsg, err := b.submitFeedback(ctx, guildID, user.ID, formatFeedbackAuthor(user), category, rawMessage)
+	_, userMsg, err := b.submitFeedbackLocale(ctx, loc, guildID, user.ID, formatFeedbackAuthor(user), category, rawMessage)
 	if err != nil {
 		b.logger.Error("failed to persist user feedback",
 			slog.String("guild_id", guildID.String()),
 			slog.String("user_id", user.ID.String()),
 			slog.Any("err", err),
 		)
-		b.replyModalEphemeral(e, "❌ フィードバックの送信に失敗しました。時間をおいて再度お試しください。")
+		b.replyModalEphemeral(e, m.FeedbackErrSendFailed)
 		return
 	}
 	b.replyModalEphemeral(e, userMsg)
@@ -63,6 +66,19 @@ func (b *Bot) submitFeedback(
 	category string,
 	rawMessage string,
 ) (store.FeedbackEntry, string, error) {
+	return b.submitFeedbackLocale(ctx, i18n.LocaleJA, guildID, userID, userName, category, rawMessage)
+}
+
+func (b *Bot) submitFeedbackLocale(
+	ctx context.Context,
+	loc i18n.Locale,
+	guildID snowflake.ID,
+	userID snowflake.ID,
+	userName string,
+	category string,
+	rawMessage string,
+) (store.FeedbackEntry, string, error) {
+	m := i18n.Catalog(loc)
 	if err := b.requireStore(); err != nil {
 		return store.FeedbackEntry{}, "", err
 	}
@@ -70,16 +86,16 @@ func (b *Bot) submitFeedback(
 	msg := strings.TrimSpace(rawMessage)
 	n := utf8.RuneCountInString(msg)
 	if n < feedbackMinMessageRunes {
-		return store.FeedbackEntry{}, fmt.Sprintf("⚠️ 内容は %d 文字以上で入力してください。", feedbackMinMessageRunes), nil
+		return store.FeedbackEntry{}, fmt.Sprintf(m.FeedbackErrMinLenFmt, feedbackMinMessageRunes), nil
 	}
 	if n > store.MaxFeedbackMessageRunes {
-		return store.FeedbackEntry{}, fmt.Sprintf("⚠️ 内容は %d 文字以内で入力してください。", store.MaxFeedbackMessageRunes), nil
+		return store.FeedbackEntry{}, fmt.Sprintf(m.FeedbackErrMaxLenFmt, store.MaxFeedbackMessageRunes), nil
 	}
 
 	reservedAt, waitSec := b.tryReserveFeedbackCooldown(userID)
 	if waitSec > 0 {
 		b.security.RecordFeedbackCooldownHit(guildID.String(), userID.String())
-		return store.FeedbackEntry{}, fmt.Sprintf("⏳ 連続送信はできません。あと %d 秒ほどお待ちください。", waitSec), nil
+		return store.FeedbackEntry{}, fmt.Sprintf(m.FeedbackErrCooldownFmt, waitSec), nil
 	}
 
 	guildName := ""
@@ -107,7 +123,7 @@ func (b *Bot) submitFeedback(
 		slog.String("category", saved.Category),
 		slog.String("guild_id", saved.GuildID),
 	)
-	return saved, "✅ フィードバックを送信しました。ご協力ありがとうございます！", nil
+	return saved, m.FeedbackSuccess, nil
 }
 
 func (b *Bot) tryReserveFeedbackCooldown(userID snowflake.ID) (time.Time, int) {

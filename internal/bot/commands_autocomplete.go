@@ -11,6 +11,7 @@ import (
 	"github.com/disgoorg/disgo/discord"
 	"github.com/disgoorg/disgo/events"
 	"github.com/liria24/voicett/internal/guildguard"
+	"github.com/liria24/voicett/internal/i18n"
 	"github.com/liria24/voicett/internal/speech"
 	ttsui "github.com/liria24/voicett/internal/ui"
 )
@@ -198,9 +199,14 @@ func (b *Bot) searchCrossEngineVoices(query string, limit int) []discord.Autocom
 }
 
 func (b *Bot) parseCrossEngineVoiceSelection(raw string) (provider, voiceID string, styleID int, label string, err error) {
+	return b.parseCrossEngineVoiceSelectionLocale(i18n.LocaleJA, raw)
+}
+
+func (b *Bot) parseCrossEngineVoiceSelectionLocale(loc i18n.Locale, raw string) (provider, voiceID string, styleID int, label string, err error) {
+	m := i18n.Catalog(loc)
 	trimmed := strings.TrimSpace(raw)
 	if trimmed == "" {
-		return "", "", 0, "", fmt.Errorf("声またはスタイルを入力してください。")
+		return "", "", 0, "", fmt.Errorf("%s", m.VoiceErrInputEmpty)
 	}
 
 	// 1. Explicit "<provider>:<id>" value produced by cross-engine autocomplete.
@@ -208,7 +214,7 @@ func (b *Bot) parseCrossEngineVoiceSelection(raw string) (provider, voiceID stri
 		prefix := strings.ToLower(strings.TrimSpace(trimmed[:idx]))
 		rest := strings.TrimSpace(trimmed[idx+1:])
 		if isValidProvider(prefix) {
-			vID, sID, lbl, parseErr := b.parseVoiceSelection(prefix, rest)
+			vID, sID, lbl, parseErr := b.parseVoiceSelection(loc, prefix, rest)
 			if parseErr != nil {
 				return "", "", 0, "", parseErr
 			}
@@ -253,14 +259,14 @@ func (b *Bot) parseCrossEngineVoiceSelection(raw string) (provider, voiceID stri
 		}
 	}
 	if id, convErr := strconv.Atoi(clean); convErr == nil && id >= 0 {
-		_, sID, lbl, parseErr := b.parseVoiceSelection(speech.ProviderVoicevox, clean)
+		_, sID, lbl, parseErr := b.parseVoiceSelection(loc, speech.ProviderVoicevox, clean)
 		if parseErr != nil {
 			return "", "", 0, "", parseErr
 		}
 		return speech.ProviderVoicevox, "", sID, lbl, nil
 	}
 
-	return "", "", 0, "", fmt.Errorf("一致する声が見つかりませんでした: %q（表示される候補から選択してください）", trimmed)
+	return "", "", 0, "", fmt.Errorf(m.VoiceErrNotFoundFmt, trimmed)
 }
 
 func (b *Bot) onAutocomplete(e *events.AutocompleteInteractionCreate) {
@@ -329,13 +335,17 @@ func (b *Bot) onAutocomplete(e *events.AutocompleteInteractionCreate) {
 		guildID := e.GuildID().String()
 		canManage := hasManageGuild(e.Member())
 		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-		choices := b.dictRemoveAutocompleteChoices(ctx, guildID, query, canManage)
+		choices := b.dictRemoveAutocompleteChoicesLocale(ctx, i18n.ResolveUserLocale(e.Locale()), guildID, query, canManage)
 		cancel()
 		_ = e.AutocompleteResult(choices)
 	}
 }
 
 func (b *Bot) dictRemoveAutocompleteChoices(ctx context.Context, guildID, query string, canManage bool) []discord.AutocompleteChoice {
+	return b.dictRemoveAutocompleteChoicesLocale(ctx, i18n.LocaleJA, guildID, query, canManage)
+}
+
+func (b *Bot) dictRemoveAutocompleteChoicesLocale(ctx context.Context, loc i18n.Locale, guildID, query string, canManage bool) []discord.AutocompleteChoice {
 	if b.store == nil || guildID == "" {
 		return nil
 	}
@@ -353,6 +363,7 @@ func (b *Bot) dictRemoveAutocompleteChoices(ctx context.Context, guildID, query 
 	if err != nil {
 		return nil
 	}
+	regexTag := i18n.Catalog(loc).DictAutocompleteRegexTag
 	q := strings.ToLower(strings.TrimSpace(query))
 	choices := make([]discord.AutocompleteChoice, 0, min(25, len(entries)))
 	for i := range entries {
@@ -368,7 +379,7 @@ func (b *Bot) dictRemoveAutocompleteChoices(ctx context.Context, guildID, query 
 		}
 		prefix := ""
 		if item.Entry.IsRegex {
-			prefix = "[正規表現] "
+			prefix = regexTag
 		}
 		choices = append(choices, discord.AutocompleteChoiceString{
 			Name:  clampChoiceName(prefix + fmt.Sprintf("%s → %s (%s)", item.Entry.Pattern, item.Entry.Replacement, item.IDTag)),

@@ -1,6 +1,9 @@
 import type { OverviewEnvelope } from "../../../shared/types/dashboard";
 import type { GoAdminSecurityResponse } from "../../../shared/types/security";
 import type {
+    AdminChangelogDeleteResponse,
+    AdminChangelogListResponse,
+    AdminChangelogMutationResponse,
     AdminDailyActivityResponse,
     AdminFeedbackListResponse,
     AdminFeedbackUpdateResponse,
@@ -8,6 +11,11 @@ import type {
     AdminOwnersResponse,
     AdminOverviewResponse,
     AdminTimeSeriesResponse,
+    ChangelogCategory,
+    ChangelogFilter,
+    ChangelogPatchPayload,
+    ChangelogStatus,
+    ChangelogUpsertPayload,
     FeedbackFilter,
     FeedbackStatus,
     HealthResponse,
@@ -285,6 +293,123 @@ export async function fetchVoicettSecurity(
     });
 }
 
+export async function fetchVoicettChangelog(
+    env: EnvRecord,
+    status: ChangelogFilter = "all",
+    limit = 100,
+    opts?: VoicettRequestOptions,
+): Promise<AdminChangelogListResponse> {
+    const resolved = opts ?? {};
+    const clamped = Math.max(1, Math.min(200, Math.trunc(limit)));
+    return cachedVoicettRead(env, `changelog:${status}:${clamped}`, resolved, async (previous) => {
+        const { data, etag } = await requestVoicettJson<AdminChangelogListResponse>(
+            env,
+            `/v1/admin/changelog?status=${encodeURIComponent(status)}&limit=${clamped}`,
+            {
+                authenticated: true,
+                fetchImpl: resolved.fetchImpl,
+                token: resolved.token,
+                ifNoneMatch: previous?.etag,
+                cachedValue: previous?.value,
+            },
+        );
+        return { value: data, etag };
+    });
+}
+
+export async function createVoicettChangelog(
+    env: EnvRecord,
+    payload: ChangelogUpsertPayload,
+    opts?: VoicettRequestOptions,
+): Promise<AdminChangelogMutationResponse> {
+    const { data } = await requestVoicettJson<AdminChangelogMutationResponse>(
+        env,
+        "/v1/admin/changelog",
+        {
+            method: "POST",
+            body: payload,
+            authenticated: true,
+            fetchImpl: opts?.fetchImpl,
+            token: opts?.token,
+        },
+    );
+    invalidateVoicettReadPrefix(env, "changelog:");
+    return data;
+}
+
+export async function upsertVoicettChangelogBySlug(
+    env: EnvRecord,
+    slug: string,
+    payload: Omit<ChangelogUpsertPayload, "slug"> & { slug?: string },
+    opts?: VoicettRequestOptions,
+): Promise<AdminChangelogMutationResponse> {
+    const trimmed = slug.trim().toLowerCase();
+    if (!trimmed) {
+        throw new VoicettApiError(400, "invalid_slug", "Changelog slug is required");
+    }
+    const { data } = await requestVoicettJson<AdminChangelogMutationResponse>(
+        env,
+        `/v1/admin/changelog/slug/${encodeURIComponent(trimmed)}`,
+        {
+            method: "PUT",
+            body: { ...payload, slug: trimmed },
+            authenticated: true,
+            fetchImpl: opts?.fetchImpl,
+            token: opts?.token,
+        },
+    );
+    invalidateVoicettReadPrefix(env, "changelog:");
+    return data;
+}
+
+export async function updateVoicettChangelog(
+    env: EnvRecord,
+    id: number,
+    patch: ChangelogPatchPayload,
+    opts?: VoicettRequestOptions,
+): Promise<AdminChangelogMutationResponse> {
+    const safeId = Math.trunc(id);
+    if (!Number.isSafeInteger(safeId) || safeId <= 0) {
+        throw new VoicettApiError(400, "invalid_id", "Changelog id must be a positive integer");
+    }
+    const { data } = await requestVoicettJson<AdminChangelogMutationResponse>(
+        env,
+        `/v1/admin/changelog/${safeId}`,
+        {
+            method: "PATCH",
+            body: patch,
+            authenticated: true,
+            fetchImpl: opts?.fetchImpl,
+            token: opts?.token,
+        },
+    );
+    invalidateVoicettReadPrefix(env, "changelog:");
+    return data;
+}
+
+export async function deleteVoicettChangelog(
+    env: EnvRecord,
+    id: number,
+    opts?: VoicettRequestOptions,
+): Promise<AdminChangelogDeleteResponse> {
+    const safeId = Math.trunc(id);
+    if (!Number.isSafeInteger(safeId) || safeId <= 0) {
+        throw new VoicettApiError(400, "invalid_id", "Changelog id must be a positive integer");
+    }
+    const { data } = await requestVoicettJson<AdminChangelogDeleteResponse>(
+        env,
+        `/v1/admin/changelog/${safeId}`,
+        {
+            method: "DELETE",
+            authenticated: true,
+            fetchImpl: opts?.fetchImpl,
+            token: opts?.token,
+        },
+    );
+    invalidateVoicettReadPrefix(env, "changelog:");
+    return data;
+}
+
 export function normalizeTimeRange(raw: string | undefined): TimeRange {
     switch ((raw ?? "").trim().toLowerCase()) {
         case "7d":
@@ -315,5 +440,46 @@ export function normalizeFeedbackFilter(raw: string | undefined): FeedbackFilter
             return "resolved";
         default:
             return "all";
+    }
+}
+
+export function normalizeChangelogFilter(raw: string | undefined): ChangelogFilter {
+    switch ((raw ?? "").trim().toLowerCase()) {
+        case "draft":
+            return "draft";
+        case "published":
+            return "published";
+        case "archived":
+            return "archived";
+        default:
+            return "all";
+    }
+}
+
+export function normalizeChangelogCategory(raw: string | undefined): ChangelogCategory | null {
+    switch ((raw ?? "").trim().toLowerCase()) {
+        case "feature":
+            return "feature";
+        case "improvement":
+            return "improvement";
+        case "fix":
+            return "fix";
+        case "announcement":
+            return "announcement";
+        default:
+            return null;
+    }
+}
+
+export function normalizeChangelogStatus(raw: string | undefined): ChangelogStatus | null {
+    switch ((raw ?? "").trim().toLowerCase()) {
+        case "draft":
+            return "draft";
+        case "published":
+            return "published";
+        case "archived":
+            return "archived";
+        default:
+            return null;
     }
 }

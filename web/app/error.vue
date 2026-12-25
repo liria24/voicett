@@ -12,12 +12,14 @@ const { locale } = useLocale();
 const statusCode = computed(() => props.error.status ?? props.error.statusCode ?? 500);
 const isNotFound = computed(() => statusCode.value === 404);
 
-const heading = computed(() => (isNotFound.value ? t`Page not found` : t`Something went wrong`));
+const heading = computed(() =>
+    isNotFound.value ? t`ページが見つかりません` : t`エラーが発生しました`,
+);
 
 const description = computed(() =>
     isNotFound.value
-        ? t`The page you requested does not exist or may have moved.`
-        : t`An unexpected error occurred while loading this page. Try again shortly.`,
+        ? t`お探しのページは存在しないか、移動した可能性があります。`
+        : t`ページの読み込み中に問題が発生しました。しばらくしてからもう一度お試しください。`,
 );
 
 useHead({
@@ -34,7 +36,7 @@ useHead({
         <div
             class="mx-auto flex min-h-[calc(100dvh-3rem)] w-full max-w-205 flex-col justify-between sm:min-h-[calc(100dvh-4rem)]"
         >
-            <PublicPageHeader action-href="/invite" :action-label="t`Invite bot`" />
+            <PublicPageHeader action-href="/invite" :action-label="t`Botを招待`" />
 
             <main class="flex flex-1 flex-col justify-between">
                 <section class="my-auto py-12 sm:py-16">
@@ -54,7 +56,7 @@ useHead({
                             href="/uptime"
                             class="inline-flex h-10.5 items-center justify-center bg-(--pub-cta-bg) px-5 text-[14px] font-medium text-(--pub-cta-ink) transition-colors duration-150 hover:bg-(--pub-cta-hover) focus-visible:outline-2 focus-visible:outline-offset-4 focus-visible:outline-(--pub-ring)"
                         >
-                            {{ t`View service status` }}
+                            {{ t`稼働状況を見る` }}
                         </a>
 
                         <a
@@ -64,7 +66,7 @@ useHead({
                             <span
                                 class="border-b border-(--pub-rule) pb-0.5 transition-colors duration-150 group-hover:border-(--pub-rule-strong)"
                             >
-                                {{ t`Invite bot` }}
+                                {{ t`Botを招待` }}
                             </span>
                             <span aria-hidden="true">↗</span>
                         </a>

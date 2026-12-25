@@ -66,6 +66,12 @@ const primaryNavItems = computed<NavigationMenuItem[]>(() => [
         active: currentPath.value === "/admin/feedback",
     },
     {
+        label: "Changelog",
+        icon: "i-ph-megaphone",
+        to: "/admin/changelog",
+        active: currentPath.value === "/admin/changelog",
+    },
+    {
         label: "Security",
         icon: "i-ph-shield-warning",
         to: "/admin/security",
@@ -90,6 +96,13 @@ const secondaryNavItems: NavigationMenuItem[] = [
         label: "Public status",
         icon: "i-ph-heartbeat",
         to: "/uptime",
+        target: "_blank",
+        external: true,
+    },
+    {
+        label: "Public changelog",
+        icon: "i-ph-newspaper",
+        to: "/changelog",
         target: "_blank",
         external: true,
     },

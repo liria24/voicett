@@ -376,8 +376,8 @@ describe("Public uptime backed by D1 monitor", () => {
 
     test("partitions /uptime HTML edge cache keys by resolved request locale", () => {
         expect(uptimeHtmlCacheUrl("en")).not.toBe(uptimeHtmlCacheUrl("ja"));
-        expect(uptimeHtmlCacheUrl("en")).toMatch(/\/__internal-cache\/uptime-html-v3\/en$/);
-        expect(uptimeHtmlCacheUrl("ja")).toMatch(/\/__internal-cache\/uptime-html-v3\/ja$/);
+        expect(uptimeHtmlCacheUrl("en")).toMatch(/\/__internal-cache\/uptime-html-v4\/en$/);
+        expect(uptimeHtmlCacheUrl("ja")).toMatch(/\/__internal-cache\/uptime-html-v4\/ja$/);
 
         expect(
             resolveRequestLocale(
@@ -405,6 +405,6 @@ describe("Public uptime backed by D1 monitor", () => {
         ).toBe("ja");
         expect(
             resolveRequestLocale(new Headers({ "Accept-Language": "fr-FR" }), PUBLIC_I18N_CONFIG),
-        ).toBe("en");
+        ).toBe("ja");
     });
 });

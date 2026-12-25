@@ -57,9 +57,26 @@ type FeedbackStore interface {
 	UpdateFeedbackStatus(ctx context.Context, id int64, status string, now time.Time) (*FeedbackEntry, error)
 }
 
+// ChangelogStore abstracts voicett.db changelog entries and per-guild read cursor persistence.
+type ChangelogStore interface {
+	CountChangelog(ctx context.Context) (ChangelogCounts, error)
+	ListChangelog(ctx context.Context, statusFilter string, limit int) ([]ChangelogEntry, ChangelogCounts, error)
+	ListPublishedChangelog(ctx context.Context, limit int) ([]ChangelogEntry, error)
+	GetChangelogByID(ctx context.Context, id int64) (*ChangelogEntry, error)
+	GetChangelogBySlug(ctx context.Context, slug string) (*ChangelogEntry, error)
+	CreateChangelog(ctx context.Context, input ChangelogUpsertInput, now time.Time) (ChangelogEntry, error)
+	UpsertChangelogBySlug(ctx context.Context, slug string, input ChangelogSlugUpsertInput, now time.Time) (ChangelogEntry, bool, error)
+	UpdateChangelog(ctx context.Context, id int64, patch ChangelogPatchInput, now time.Time) (*ChangelogEntry, error)
+	DeleteChangelog(ctx context.Context, id int64) (bool, error)
+	GetGuildChangelogSeen(ctx context.Context, guildID string) (int64, bool, error)
+	UpsertGuildChangelogSeen(ctx context.Context, guildID string, seq int64, now time.Time) error
+	RollbackGuildChangelogSeen(ctx context.Context, guildID string, expectedSeq int64, prevSeq int64, prevExisted bool, now time.Time) error
+}
+
 var (
 	_ AudioCacheStore = (*Store)(nil)
 	_ ConfigStore     = (*Store)(nil)
 	_ TelemetryStore  = (*Store)(nil)
 	_ FeedbackStore   = (*Store)(nil)
+	_ ChangelogStore  = (*Store)(nil)
 )

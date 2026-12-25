@@ -470,6 +470,7 @@ func (b *Bot) Shutdown(ctx context.Context) error {
 	if !handoffSaved && client != nil {
 		client.Close(ctx)
 	}
+	b.waitChangelogTasks(ctx)
 	return nil
 }
 

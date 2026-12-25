@@ -6,7 +6,9 @@ import (
 
 	"github.com/disgoorg/disgo/discord"
 	"github.com/liria24/voicett/internal/appemoji"
+	"github.com/liria24/voicett/internal/i18n"
 	"github.com/liria24/voicett/internal/speech"
+	"github.com/liria24/voicett/internal/store"
 	"github.com/liria24/voicett/internal/textutil"
 )
 
@@ -62,18 +64,19 @@ func NextProvider(cur string) string {
 	}
 }
 
-func BuildProviderSelectOptions(current string, emojis *appemoji.Registry) []discord.StringSelectMenuOption {
+func BuildProviderSelectOptions(loc i18n.Locale, current string, emojis *appemoji.Registry) []discord.StringSelectMenuOption {
+	m := i18n.Catalog(loc)
 	return []discord.StringSelectMenuOption{
 		discord.NewStringSelectMenuOption("VOICEVOX", speech.ProviderVoicevox).
-			WithDescription("多話者・高表現力（既定）").
+			WithDescription(m.ProviderVVDesc).
 			WithEmoji(emojis.ComponentEmoji(appemoji.EmojiVoicevox, "🗣️")).
 			WithDefault(current == speech.ProviderVoicevox),
 		discord.NewStringSelectMenuOption("Open JTalk", speech.ProviderOpenJTalk).
-			WithDescription("超軽量・10 声種").
+			WithDescription(m.ProviderOJTDesc).
 			WithEmoji(emojis.ComponentEmoji(appemoji.EmojiOpenJTalk, "🌊")).
 			WithDefault(current == speech.ProviderOpenJTalk),
 		discord.NewStringSelectMenuOption("Chibi-TTS", speech.ProviderChibi).
-			WithDescription("軽量ニューラル・ミオ / ヤマト").
+			WithDescription(m.ProviderChibiDesc).
 			WithEmoji(emojis.ComponentEmoji(appemoji.EmojiChibi, "✨")).
 			WithDefault(current == speech.ProviderChibi),
 	}
@@ -90,39 +93,69 @@ func ProviderBadge(provider string, emojis *appemoji.Registry) string {
 	}
 }
 
-func FormatBoolOnOff(v bool) string {
+func FormatBoolOnOff(loc i18n.Locale, v bool) string {
+	m := i18n.Catalog(loc)
 	if v {
-		return "オン"
+		return m.BoolOn
 	}
-	return "オフ"
+	return m.BoolOff
 }
 
-func FormatMemberDictLabel(allow bool) string {
+func FormatMemberDictLabel(loc i18n.Locale, allow bool) string {
+	m := i18n.Catalog(loc)
 	if allow {
-		return "許可（通常単語のみ）"
+		return m.MemberDictAllowed
 	}
-	return "管理者のみ"
+	return m.MemberDictAdminsOnly
 }
 
-func FormatVoiceSourceLabel(source string) string {
+func FormatVoiceSourceLabel(loc i18n.Locale, source string) string {
+	m := i18n.Catalog(loc)
 	switch source {
 	case "guild_override":
-		return "このサーバー限定設定"
+		return m.VoiceSourceGuild
 	case "global_pref":
-		return "全サーバー共通設定"
+		return m.VoiceSourceGlobal
 	case "guild_auto_assigned":
-		return "自動割り当て（固定）"
+		return m.VoiceSourceAutoFixed
 	case "guild_auto_pending":
-		return "自動割り当て（初回発話時に決定）"
+		return m.VoiceSourceAutoPending
 	case "guild_default_auto":
-		return "サーバー既定（自動振り分け）"
+		return m.VoiceSourceDefaultAuto
 	default:
-		return "サーバー既定"
+		return m.VoiceSourceDefault
+	}
+}
+
+func FormatGuildLocaleLabel(loc i18n.Locale, setting string) string {
+	m := i18n.Catalog(loc)
+	switch i18n.NormalizeGuildLocaleSetting(setting) {
+	case string(i18n.LocaleJA):
+		return m.GuildLocaleJALabel
+	case string(i18n.LocaleEN):
+		return m.GuildLocaleENLabel
+	default:
+		return m.GuildLocaleAutoLabel
+	}
+}
+
+func FormatChangelogCategory(loc i18n.Locale, category string) (emoji string, label string) {
+	m := i18n.Catalog(loc)
+	switch category {
+	case store.ChangelogCategoryImprovement:
+		return "⚡", m.ChangelogCatImprovement
+	case store.ChangelogCategoryFix:
+		return "🛠️", m.ChangelogCatFix
+	case store.ChangelogCategoryAnnouncement:
+		return "📢", m.ChangelogCatAnnouncement
+	default:
+		return "✨", m.ChangelogCatFeature
 	}
 }
 
 // BuildVoicevoxSpeakerSelectOptions returns up to 25 speaker options, keeping currentSpeaker visible.
-func BuildVoicevoxSpeakerSelectOptions(groups []speech.SpeakerGroup, currentStyle *speech.Style) (opts []discord.StringSelectMenuOption, currentSpeaker string, totalSpeakers int) {
+func BuildVoicevoxSpeakerSelectOptions(loc i18n.Locale, groups []speech.SpeakerGroup, currentStyle *speech.Style) (opts []discord.StringSelectMenuOption, currentSpeaker string, totalSpeakers int) {
+	m := i18n.Catalog(loc)
 	totalSpeakers = len(groups)
 	if currentStyle != nil {
 		currentSpeaker = currentStyle.SpeakerName
@@ -144,15 +177,20 @@ func BuildVoicevoxSpeakerSelectOptions(groups []speech.SpeakerGroup, currentStyl
 	opts = make([]discord.StringSelectMenuOption, 0, len(selected))
 	for _, g := range selected {
 		pref := g.PreferredStyle()
+		styleCountDesc := m.VoiceStyleCountOneDesc
+		if len(g.Styles) != 1 {
+			styleCountDesc = fmt.Sprintf(m.VoiceStyleCountDescFmt, len(g.Styles))
+		}
 		opts = append(opts, discord.NewStringSelectMenuOption(ClampChoiceName(g.SpeakerName), strconv.Itoa(pref.ID)).
-			WithDescription(fmt.Sprintf("%d スタイル", len(g.Styles))).
+			WithDescription(styleCountDesc).
 			WithDefault(g.SpeakerName == currentSpeaker))
 	}
 	return opts, currentSpeaker, totalSpeakers
 }
 
 // BuildVoicevoxStyleSelectOptions returns up to 25 style options for a speaker, keeping currentStyleID visible.
-func BuildVoicevoxStyleSelectOptions(styles []speech.Style, currentStyle *speech.Style, currentStyleID int) []discord.StringSelectMenuOption {
+func BuildVoicevoxStyleSelectOptions(loc i18n.Locale, styles []speech.Style, currentStyle *speech.Style, currentStyleID int) []discord.StringSelectMenuOption {
+	m := i18n.Catalog(loc)
 	if len(styles) == 0 {
 		if currentStyle != nil {
 			styles = []speech.Style{*currentStyle}
@@ -170,7 +208,7 @@ func BuildVoicevoxStyleSelectOptions(styles []speech.Style, currentStyle *speech
 			name = st.DisplayName()
 		}
 		opts = append(opts, discord.NewStringSelectMenuOption(ClampChoiceName(name), strconv.Itoa(st.ID)).
-			WithDescription(fmt.Sprintf("スタイル ID: %d", st.ID)).
+			WithDescription(fmt.Sprintf(m.VoiceStyleIDDescFmt, st.ID)).
 			WithDefault(st.ID == currentStyleID))
 	}
 	return opts

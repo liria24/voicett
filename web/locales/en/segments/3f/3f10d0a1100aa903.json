@@ -1,0 +1,10 @@
+{
+  "hash": "3f10d0a1100aa903",
+  "source": "サービスの稼働履歴：全体の稼働率 {pct}%。左右の矢印キーで各時間帯の詳細を確認できます。",
+  "text": "Service uptime history: {pct}% overall availability. Use left and right arrow keys to inspect individual time periods.",
+  "origin": "human",
+  "review": "edited",
+  "derived": "fresh",
+  "by": "voicett",
+  "updatedAt": "2026-12-25T04:03:23.746Z"
+}

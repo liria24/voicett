@@ -11,6 +11,7 @@ import (
 
 	"github.com/disgoorg/disgo/discord"
 	"github.com/disgoorg/disgo/events"
+	"github.com/liria24/voicett/internal/i18n"
 	"github.com/liria24/voicett/internal/speech"
 	"github.com/liria24/voicett/internal/store"
 	ttsui "github.com/liria24/voicett/internal/ui"
@@ -30,20 +31,29 @@ func isFiniteFloat(v float64) bool {
 }
 
 func validateVoiceSetParams(provider string, pitchOpt *float64, alphaOpt *float64) (float64, *float64, error) {
+	return validateVoiceSetParamsLocale(i18n.LocaleJA, provider, pitchOpt, alphaOpt)
+}
+
+func validateVoiceSetParamsLocale(loc i18n.Locale, provider string, pitchOpt *float64, alphaOpt *float64) (float64, *float64, error) {
+	m := i18n.Catalog(loc)
 	if pitchOpt != nil && !isFiniteFloat(*pitchOpt) {
-		return 0, nil, fmt.Errorf("声の高さには有限の数値を指定してください。")
+		return 0, nil, fmt.Errorf("%s", m.VoiceErrPitchFinite)
 	}
 	if alphaOpt != nil && !isFiniteFloat(*alphaOpt) {
-		return 0, nil, fmt.Errorf("声質・声の太さには有限の数値を指定してください。")
+		return 0, nil, fmt.Errorf("%s", m.VoiceErrTimbreFinite)
 	}
 	pitch := 0.0
 	switch provider {
 	case speech.ProviderVoicevox:
 		if alphaOpt != nil {
-			return 0, nil, fmt.Errorf("声質・声の太さは Open JTalk 専用の設定です（VOICEVOX では指定できません）。")
+			return 0, nil, fmt.Errorf(m.VoiceErrTimbreOJTOnlyFmt, "VOICEVOX")
 		}
 		if pitchOpt != nil {
 			if *pitchOpt < speech.MinVoicevoxPitch || *pitchOpt > speech.MaxVoicevoxPitch {
+				if loc == i18n.LocaleEN {
+					return 0, nil, fmt.Errorf("VOICEVOX pitch must be between `%.2f` and `+%.2f` (got `%.2f`).",
+						speech.MinVoicevoxPitch, speech.MaxVoicevoxPitch, *pitchOpt)
+				}
 				return 0, nil, fmt.Errorf("VOICEVOX の声の高さは `%.2f` 〜 `+%.2f` の範囲で指定してください（指定値: `%.2f`）。",
 					speech.MinVoicevoxPitch, speech.MaxVoicevoxPitch, *pitchOpt)
 			}
@@ -52,10 +62,14 @@ func validateVoiceSetParams(provider string, pitchOpt *float64, alphaOpt *float6
 		return pitch, nil, nil
 	case speech.ProviderChibi:
 		if alphaOpt != nil {
-			return 0, nil, fmt.Errorf("声質・声の太さは Open JTalk 専用の設定です（Chibi-TTS では指定できません）。")
+			return 0, nil, fmt.Errorf(m.VoiceErrTimbreOJTOnlyFmt, "Chibi-TTS")
 		}
 		if pitchOpt != nil {
 			if *pitchOpt < speech.MinChibiPitch || *pitchOpt > speech.MaxChibiPitch {
+				if loc == i18n.LocaleEN {
+					return 0, nil, fmt.Errorf("Chibi-TTS pitch must be between `%.1f` and `+%.1f` (got `%.2f`).",
+						speech.MinChibiPitch, speech.MaxChibiPitch, *pitchOpt)
+				}
 				return 0, nil, fmt.Errorf("Chibi-TTS の声の高さは `%.1f` 〜 `+%.1f` の範囲で指定してください（指定値: `%.2f`）。",
 					speech.MinChibiPitch, speech.MaxChibiPitch, *pitchOpt)
 			}
@@ -66,6 +80,10 @@ func validateVoiceSetParams(provider string, pitchOpt *float64, alphaOpt *float6
 
 	if pitchOpt != nil {
 		if *pitchOpt < speech.MinOpenJTalkPitch || *pitchOpt > speech.MaxOpenJTalkPitch {
+			if loc == i18n.LocaleEN {
+				return 0, nil, fmt.Errorf("Open JTalk pitch must be between `%.1f` and `+%.1f` (got `%.2f`).",
+					speech.MinOpenJTalkPitch, speech.MaxOpenJTalkPitch, *pitchOpt)
+			}
 			return 0, nil, fmt.Errorf("Open JTalk の声の高さは `%.1f` 〜 `+%.1f` の範囲で指定してください（指定値: `%.2f`）。",
 				speech.MinOpenJTalkPitch, speech.MaxOpenJTalkPitch, *pitchOpt)
 		}
@@ -74,6 +92,10 @@ func validateVoiceSetParams(provider string, pitchOpt *float64, alphaOpt *float6
 	var alphaPtr *float64
 	if alphaOpt != nil {
 		if *alphaOpt < speech.MinOpenJTalkAlpha || *alphaOpt > speech.MaxOpenJTalkAlpha {
+			if loc == i18n.LocaleEN {
+				return 0, nil, fmt.Errorf("Open JTalk voice tone must be between `%.2f` and `%.2f` (got `%.3f`).",
+					speech.MinOpenJTalkAlpha, speech.MaxOpenJTalkAlpha, *alphaOpt)
+			}
 			return 0, nil, fmt.Errorf("Open JTalk の声質・声の太さは `%.2f` 〜 `%.2f` の範囲で指定してください（指定値: `%.3f`）。",
 				speech.MinOpenJTalkAlpha, speech.MaxOpenJTalkAlpha, *alphaOpt)
 		}
@@ -83,7 +105,8 @@ func validateVoiceSetParams(provider string, pitchOpt *float64, alphaOpt *float6
 	return pitch, alphaPtr, nil
 }
 
-func (b *Bot) handleVoiceCommand(e *events.ApplicationCommandInteractionCreate, data discord.SlashCommandInteractionData) {
+func (b *Bot) handleVoiceCommand(e *events.ApplicationCommandInteractionCreate, data discord.SlashCommandInteractionData, loc i18n.Locale) {
+	m := i18n.Catalog(loc)
 	if err := e.DeferCreateMessage(true); err != nil {
 		return
 	}
@@ -109,29 +132,34 @@ func (b *Bot) handleVoiceCommand(e *events.ApplicationCommandInteractionCreate, 
 		req, guildCfg, source, err := b.resolveUserSynthesisRequest(ctx, guildID, userID)
 		if err != nil {
 			b.logger.Error("failed to load user voice pref", slog.String("guild_id", guildID), slog.String("user_id", userID), slog.Any("err", err))
-			b.editDeferred(e, errMsgGenericLoad)
+			b.editDeferred(e, m.ErrGenericLoad)
 			return
 		}
-		b.editDeferredV2(e, b.buildVoiceCardForRequest(req, guildCfg, source, avatarURL, ""))
+		b.editDeferredV2(e, b.buildVoiceCardForRequest(loc, req, guildCfg, source, avatarURL, ""))
 		return
 	}
 
-	req, guildCfg, source, notice, err := b.patchUserVoice(ctx, guildID, userID, voiceOpt, speedOpt)
+	req, guildCfg, source, notice, err := b.patchUserVoiceLocale(ctx, loc, guildID, userID, voiceOpt, speedOpt)
 	if err != nil {
 		b.editDeferred(e, err.Error())
 		return
 	}
-	b.editDeferredV2(e, b.buildVoiceCardForRequest(req, guildCfg, source, avatarURL, notice))
+	b.editDeferredV2(e, b.buildVoiceCardForRequest(loc, req, guildCfg, source, avatarURL, notice))
 }
 
 func (b *Bot) patchUserVoice(ctx context.Context, guildID, userID string, voiceOpt *string, speedOpt *float64) (speech.SynthesisRequest, store.GuildSettings, string, string, error) {
+	return b.patchUserVoiceLocale(ctx, i18n.LocaleJA, guildID, userID, voiceOpt, speedOpt)
+}
+
+func (b *Bot) patchUserVoiceLocale(ctx context.Context, loc i18n.Locale, guildID, userID string, voiceOpt *string, speedOpt *float64) (speech.SynthesisRequest, store.GuildSettings, string, string, error) {
+	m := i18n.Catalog(loc)
 	req, origCfg, source, err := b.resolveUserSynthesisRequest(ctx, guildID, userID)
 	if err != nil {
 		b.logger.Error("failed to load user voice pref for patch", slog.String("guild_id", guildID), slog.String("user_id", userID), slog.Any("err", err))
-		return speech.SynthesisRequest{}, store.GuildSettings{}, "", "", fmt.Errorf("%s", errMsgGenericLoad)
+		return speech.SynthesisRequest{}, store.GuildSettings{}, "", "", fmt.Errorf("%s", m.ErrGenericLoad)
 	}
 
-	prefGuildID, _, scopeLabel := resolveEditableUserScope(source, guildID)
+	prefGuildID, _, scopeLabel := resolveEditableUserScopeLocale(loc, source, guildID)
 
 	next := store.UserPref{
 		GuildID:    prefGuildID,
@@ -147,7 +175,7 @@ func (b *Bot) patchUserVoice(ctx context.Context, guildID, userID string, voiceO
 
 	var parts []string
 	if voiceOpt != nil {
-		provider, voiceID, styleID, label, parseErr := b.parseCrossEngineVoiceSelection(*voiceOpt)
+		provider, voiceID, styleID, label, parseErr := b.parseCrossEngineVoiceSelectionLocale(loc, *voiceOpt)
 		if parseErr != nil {
 			return speech.SynthesisRequest{}, store.GuildSettings{}, "", "", fmt.Errorf("⚠️ %s", parseErr.Error())
 		}
@@ -155,23 +183,23 @@ func (b *Bot) patchUserVoice(ctx context.Context, guildID, userID string, voiceO
 		next.Provider = provider
 		next.VoiceID = voiceID
 		next.StyleID = styleID
-		parts = append(parts, fmt.Sprintf("声: **%s**（`%s`）", label, ttsui.FormatProviderName(provider)))
+		parts = append(parts, fmt.Sprintf(m.VoicePartVoiceFmt, label, ttsui.FormatProviderName(provider)))
 	}
 	if speedOpt != nil {
 		if !isFiniteFloat(*speedOpt) || *speedOpt < speech.MinSpeedScale || *speedOpt > speech.MaxSpeedScale {
-			return speech.SynthesisRequest{}, store.GuildSettings{}, "", "", fmt.Errorf("⚠️ 読み上げ速度は `%.2f` 〜 `%.2f` の範囲で指定してください。", speech.MinSpeedScale, speech.MaxSpeedScale)
+			return speech.SynthesisRequest{}, store.GuildSettings{}, "", "", fmt.Errorf(m.VoiceErrSpeedRangeFmt, speech.MinSpeedScale, speech.MaxSpeedScale)
 		}
 		next.SpeedScale = *speedOpt
-		parts = append(parts, fmt.Sprintf("速度: `%.2fx`", next.SpeedScale))
+		parts = append(parts, fmt.Sprintf(m.VoicePartSpeedFmt, next.SpeedScale))
 	}
 
 	if err := b.requireStore(); err != nil {
 		b.logger.Error("failed to save user voice pref", slog.String("guild_id", guildID), slog.String("user_id", userID), slog.Any("err", err))
-		return speech.SynthesisRequest{}, store.GuildSettings{}, "", "", fmt.Errorf("%s", errMsgGenericSave)
+		return speech.SynthesisRequest{}, store.GuildSettings{}, "", "", fmt.Errorf("%s", m.ErrGenericSave)
 	}
 	if err := b.store.UpsertUserPref(ctx, next); err != nil {
 		b.logger.Error("failed to save user voice pref", slog.String("guild_id", guildID), slog.String("user_id", userID), slog.Any("err", err))
-		return speech.SynthesisRequest{}, store.GuildSettings{}, "", "", fmt.Errorf("%s", errMsgGenericSave)
+		return speech.SynthesisRequest{}, store.GuildSettings{}, "", "", fmt.Errorf("%s", m.ErrGenericSave)
 	}
 	b.invalidateUserPref(prefGuildID, userID)
 
@@ -190,11 +218,16 @@ func (b *Bot) patchUserVoice(ctx context.Context, guildID, userID string, voiceO
 		})
 		newSource = source
 	}
-	notice := fmt.Sprintf("✅ ボイス設定を更新しました（%s）: %s", scopeLabel, strings.Join(parts, " / "))
+	notice := fmt.Sprintf(m.VoiceNoticePatchedFmt, scopeLabel, strings.Join(parts, " / "))
 	return updatedReq, guildCfg, newSource, notice, nil
 }
 
 func (b *Bot) resetUserVoicePref(ctx context.Context, guildID, userID, scope string) (string, error) {
+	return b.resetUserVoicePrefLocale(ctx, i18n.LocaleJA, guildID, userID, scope)
+}
+
+func (b *Bot) resetUserVoicePrefLocale(ctx context.Context, loc i18n.Locale, guildID, userID, scope string) (string, error) {
+	m := i18n.Catalog(loc)
 	if err := b.requireStore(); err != nil {
 		return "", err
 	}
@@ -206,9 +239,9 @@ func (b *Bot) resetUserVoicePref(ctx context.Context, guildID, userID, scope str
 		}
 		b.invalidateUserPref(guildID, userID)
 		if !deleted {
-			return "このサーバー限定の個別設定はありません。", nil
+			return m.VoiceResetGuildNone, nil
 		}
-		return "🔄 このサーバー限定のボイス設定をリセットしました。", nil
+		return m.VoiceResetGuildDone, nil
 	case "global":
 		deleted, err := b.store.DeleteUserPref(ctx, "", userID)
 		if err != nil {
@@ -216,9 +249,9 @@ func (b *Bot) resetUserVoicePref(ctx context.Context, guildID, userID, scope str
 		}
 		b.invalidateUserPref("", userID)
 		if !deleted {
-			return "全サーバー共通の個別設定はありません。", nil
+			return m.VoiceResetGlobalNone, nil
 		}
-		return "🔄 全サーバー共通のボイス設定をリセットしました。", nil
+		return m.VoiceResetGlobalDone, nil
 	default:
 		n, err := b.store.DeleteAllUserPrefs(ctx, guildID, userID)
 		if err != nil {
@@ -226,13 +259,14 @@ func (b *Bot) resetUserVoicePref(ctx context.Context, guildID, userID, scope str
 		}
 		b.invalidateUserPref("", userID)
 		if n == 0 {
-			return "個別設定は登録されていません（既にサーバー既定を使用しています）。", nil
+			return m.VoiceResetAllNone, nil
 		}
-		return "🔄 個別ボイス設定をすべてリセットしました（サーバー既定へ戻ります）。", nil
+		return m.VoiceResetAllDone, nil
 	}
 }
 
-func (b *Bot) parseVoiceSelection(provider, raw string) (voiceID string, styleID int, label string, err error) {
+func (b *Bot) parseVoiceSelection(loc i18n.Locale, provider, raw string) (voiceID string, styleID int, label string, err error) {
+	m := i18n.Catalog(loc)
 	switch provider {
 	case speech.ProviderVoicevox:
 		if id, convErr := strconv.Atoi(raw); convErr == nil && id >= 0 {
@@ -240,37 +274,37 @@ func (b *Bot) parseVoiceSelection(provider, raw string) (voiceID string, styleID
 				return "", st.ID, fmt.Sprintf("%s (ID: %d)", st.DisplayName(), st.ID), nil
 			}
 			if b.catalog.IsSynced() {
-				return "", 0, "", fmt.Errorf("存在しない VOICEVOX スタイル ID です: %d（表示される候補から選択してください）", id)
+				return "", 0, "", fmt.Errorf(m.VoiceErrVVStyleNotFound, id)
 			}
-			return "", id, fmt.Sprintf("スタイル %d", id), nil
+			return "", id, fmt.Sprintf(m.VoiceStyleFallbackFmt, id), nil
 		}
 		matches := b.catalog.Search(raw, 1)
 		if len(matches) == 1 && strings.EqualFold(matches[0].DisplayName(), raw) {
 			return "", matches[0].ID, fmt.Sprintf("%s (ID: %d)", matches[0].DisplayName(), matches[0].ID), nil
 		}
-		return "", 0, "", fmt.Errorf("VOICEVOX のスタイル ID（数値）または表示される候補から選択してください: %q", raw)
+		return "", 0, "", fmt.Errorf(m.VoiceErrVVStyleInvalid, raw)
 	case speech.ProviderChibi:
 		v, ok := speech.LookupChibiVoice(raw)
 		if !ok {
-			return "", 0, "", fmt.Errorf("無効な Chibi-TTS の声です: %q（表示される候補から選択してください）", raw)
+			return "", 0, "", fmt.Errorf(m.VoiceErrChibiInvalid, raw)
 		}
 		return v.ID, speech.DefaultStyleID, v.Name, nil
 	default:
 		v, ok := speech.LookupOpenJTalkVoice(raw)
 		if !ok {
-			return "", 0, "", fmt.Errorf("無効な Open JTalk の声です: %q（表示される候補から選択してください）", raw)
+			return "", 0, "", fmt.Errorf(m.VoiceErrOJTInvalid, raw)
 		}
 		return v.ID, speech.DefaultStyleID, v.Name, nil
 	}
 }
 
-func (b *Bot) formatVoiceLabel(provider, voiceID string, styleID int) string {
+func (b *Bot) formatVoiceLabel(loc i18n.Locale, provider, voiceID string, styleID int) string {
 	switch provider {
 	case speech.ProviderVoicevox:
 		if st, ok := b.catalog.Lookup(styleID); ok {
 			return fmt.Sprintf("%s (ID: %d)", st.DisplayName(), st.ID)
 		}
-		return fmt.Sprintf("スタイル %d", styleID)
+		return fmt.Sprintf(i18n.Catalog(loc).VoiceStyleFallbackFmt, styleID)
 	case speech.ProviderChibi:
 		if v, ok := speech.LookupChibiVoice(voiceID); ok {
 			return v.Name

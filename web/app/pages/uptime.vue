@@ -9,7 +9,7 @@ definePageMeta({
 const { locale } = useLocale();
 
 useHead({
-    title: () => t`Status - voicett`,
+    title: () => t`稼働状況 - voicett`,
     htmlAttrs: {
         lang: () => locale.value,
     },
@@ -17,7 +17,7 @@ useHead({
         {
             name: "description",
             content: () =>
-                t`Live availability and uptime history for the voicett Discord text-to-speech bot.`,
+                t`Discord読み上げBot「voicett」の現在の稼働状況とこれまでの稼働履歴です。`,
         },
         { name: "robots", content: "index, follow" },
     ],
@@ -52,28 +52,28 @@ const statusMeta = computed<{ heading: string; detail: string | null }>(() => {
     switch (currentData.value?.status) {
         case "operational":
             return {
-                heading: t`All systems operational`,
+                heading: t`正常に稼働しています`,
                 detail: null,
             };
         case "degraded":
             return {
-                heading: t`Degraded performance`,
-                detail: t`Some Discord voice channels may experience intermittent interruptions.`,
+                heading: t`一部で不安定な状態です`,
+                detail: t`一部のボイスチャンネルで読み上げが途切れる場合があります。`,
             };
         case "outage":
             return {
-                heading: t`Service outage`,
-                detail: t`The bot is currently unreachable. Service recovery is underway.`,
+                heading: t`現在サービスが停止しています`,
+                detail: t`現在Botへ接続できません。復旧に向けて対応しています。`,
             };
         default:
             if (fetchStatus.value === "error") {
                 return {
-                    heading: t`Unable to check status`,
-                    detail: t`Try reloading this page shortly.`,
+                    heading: t`稼働状況を確認できませんでした`,
+                    detail: t`しばらくしてから再読み込みしてください。`,
                 };
             }
             return {
-                heading: t`Checking status`,
+                heading: t`稼働状況を確認中`,
                 detail: null,
             };
     }
@@ -88,7 +88,11 @@ const serviceStatus = computed(() => currentData.value?.status ?? null);
         <div
             class="mx-auto flex min-h-[calc(100dvh-3rem)] w-full max-w-205 flex-col justify-between sm:min-h-[calc(100dvh-4rem)]"
         >
-            <PublicPageHeader action-href="/invite" :action-label="t`Invite bot`" />
+            <PublicPageHeader
+                active-page="uptime"
+                action-href="/invite"
+                :action-label="t`Botを招待`"
+            />
 
             <main class="flex flex-1 flex-col justify-between">
                 <section class="my-auto py-12 sm:py-16">
@@ -116,7 +120,7 @@ const serviceStatus = computed(() => currentData.value?.status ?? null);
                         />
                         <span>
                             {{
-                                t`Status monitor sync is delayed. Showing latest recorded history.`
+                                t`監視データの同期が遅れています。直近に記録された履歴を表示しています。`
                             }}
                         </span>
                     </p>

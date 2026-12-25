@@ -1,8 +1,8 @@
-export const PUBLIC_I18N_LOCALES = ["en", "ja"] as const;
+export const PUBLIC_I18N_LOCALES = ["ja", "en"] as const;
 
 export type PublicLocale = (typeof PUBLIC_I18N_LOCALES)[number];
 
-export const PUBLIC_I18N_SOURCE_LOCALE: PublicLocale = "en";
+export const PUBLIC_I18N_SOURCE_LOCALE: PublicLocale = "ja";
 
 export const PUBLIC_I18N_COOKIE = "voicett_locale";
 

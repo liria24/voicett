@@ -240,6 +240,7 @@ func toGuildSettingsView(cfg store.GuildSettings) ttsui.GuildSettingsView {
 		AutoReadTextInVoice: cfg.AutoReadTextInVoice,
 		ReadVCMembersOnly:   cfg.ReadVCMembersOnly,
 		AllowMemberDict:     cfg.AllowMemberDict,
+		Locale:              cfg.Locale,
 	}
 }
 

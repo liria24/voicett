@@ -1,5 +1,8 @@
 export { acquireVoicettAuthToken, VoicettApiError } from "./voicett/auth";
 export {
+    createVoicettChangelog,
+    deleteVoicettChangelog,
+    fetchVoicettChangelog,
     fetchVoicettDailyActivity,
     fetchVoicettFeedback,
     fetchVoicettGuilds,
@@ -8,10 +11,15 @@ export {
     fetchVoicettOwners,
     fetchVoicettSecurity,
     fetchVoicettTimeSeries,
+    normalizeChangelogCategory,
+    normalizeChangelogFilter,
+    normalizeChangelogStatus,
     normalizeFeedbackFilter,
     normalizeTimeRange,
     normalizeUptimeWindow,
+    updateVoicettChangelog,
     updateVoicettFeedbackStatus,
+    upsertVoicettChangelogBySlug,
 } from "./voicett/endpoints";
 export {
     type FetchLike,

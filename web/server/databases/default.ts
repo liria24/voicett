@@ -58,6 +58,17 @@ export const sourceControlCache = sqliteTable(
     (table) => [index("sourceControlCache_expiresAt_idx").on(table.expiresAt)],
 );
 
+export const changelogCache = sqliteTable(
+    "changelog_cache",
+    {
+        cacheKey: text("cache_key").primaryKey(),
+        payloadJson: text("payload_json").notNull(),
+        fetchedAt: integer("fetched_at").notNull(),
+        expiresAt: integer("expires_at").notNull(),
+    },
+    (table) => [index("changelogCache_expiresAt_idx").on(table.expiresAt)],
+);
+
 export const securityEvents = sqliteTable(
     "security_events",
     {
@@ -163,6 +174,7 @@ export default defineDatabase({
         uptimeMonitorState,
         feedbackIssues,
         sourceControlCache,
+        changelogCache,
         securityEvents,
         securityIncidents,
         securityKnownOrigins,

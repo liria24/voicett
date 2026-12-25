@@ -155,6 +155,45 @@ var mainMigrations = []migration{
 			`DROP TABLE IF EXISTS uptime_hourly;`,
 		},
 	},
+	{
+		version: 5,
+		stmts: []string{
+			`ALTER TABLE guild_settings ADD COLUMN locale TEXT NOT NULL DEFAULT '';`,
+			`CREATE TABLE IF NOT EXISTS changelog_entries (
+				id INTEGER PRIMARY KEY AUTOINCREMENT,
+				slug TEXT NOT NULL UNIQUE,
+				version TEXT NOT NULL DEFAULT '',
+				category TEXT NOT NULL DEFAULT 'feature',
+				status TEXT NOT NULL DEFAULT 'draft',
+				notify_on_join INTEGER NOT NULL DEFAULT 1,
+				publish_seq INTEGER NOT NULL DEFAULT 0,
+				title_ja TEXT NOT NULL,
+				summary_ja TEXT NOT NULL,
+				body_ja TEXT NOT NULL DEFAULT '',
+				title_en TEXT NOT NULL DEFAULT '',
+				summary_en TEXT NOT NULL DEFAULT '',
+				body_en TEXT NOT NULL DEFAULT '',
+				published_at INTEGER,
+				created_at INTEGER NOT NULL,
+				updated_at INTEGER NOT NULL
+			);`,
+			`CREATE INDEX IF NOT EXISTS idx_changelog_status_seq ON changelog_entries (status, publish_seq DESC, id DESC);`,
+			`CREATE TABLE IF NOT EXISTS changelog_meta (
+				id INTEGER PRIMARY KEY CHECK (id = 1),
+				last_publish_seq INTEGER NOT NULL DEFAULT 0
+			);`,
+			`INSERT OR IGNORE INTO changelog_meta (id, last_publish_seq) VALUES (1, 0);`,
+			`CREATE TABLE IF NOT EXISTS guild_changelog_state (
+				guild_id TEXT PRIMARY KEY,
+				last_seen_publish_seq INTEGER NOT NULL DEFAULT 0,
+				updated_at INTEGER NOT NULL
+			);`,
+			`INSERT OR IGNORE INTO guild_changelog_state (guild_id, last_seen_publish_seq, updated_at)
+				SELECT guild_id, 0, strftime('%s', 'now') FROM guild_settings
+				UNION
+				SELECT DISTINCT guild_id, 0, strftime('%s', 'now') FROM guild_usage_daily;`,
+		},
+	},
 }
 
 var audioCacheMigrations = []migration{

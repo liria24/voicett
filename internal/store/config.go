@@ -6,6 +6,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"strings"
 	"time"
 )
 
@@ -22,6 +23,7 @@ type GuildSettings struct {
 	AutoReadTextInVoice bool
 	ReadVCMembersOnly   bool
 	AllowMemberDict     bool
+	Locale              string
 	UpdatedAt           time.Time
 }
 
@@ -75,6 +77,17 @@ type CatalogMeta struct {
 	SyncedAt       time.Time
 }
 
+func normalizeGuildLocale(raw string) string {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "ja", "ja-jp":
+		return "ja"
+	case "en", "en-us", "en-gb":
+		return "en"
+	default:
+		return ""
+	}
+}
+
 func normalizeGuildSettings(st *GuildSettings) {
 	st.DefaultProvider = cmp.Or(st.DefaultProvider, "voicevox")
 	st.DefaultVoiceID = cmp.Or(st.DefaultVoiceID, "mei_normal")
@@ -84,6 +97,7 @@ func normalizeGuildSettings(st *GuildSettings) {
 	if st.MaxChars <= 0 {
 		st.MaxChars = 90
 	}
+	st.Locale = normalizeGuildLocale(st.Locale)
 }
 
 // GetGuildSettings loads guild settings, returning defaults if not explicitly configured.
@@ -100,6 +114,7 @@ func (s *Store) GetGuildSettings(ctx context.Context, guildID string) (GuildSett
 		AutoReadTextInVoice: true,
 		ReadVCMembersOnly:   false,
 		AllowMemberDict:     true,
+		Locale:              "",
 	}
 	var st GuildSettings
 	var autoRead, autoAssign, readVCMembersOnly, allowMemberDict int
@@ -107,14 +122,14 @@ func (s *Store) GetGuildSettings(ctx context.Context, guildID string) (GuildSett
 	err := s.main.reader.QueryRowContext(ctx,
 		`SELECT guild_id, default_provider, default_voice_id, auto_assign_voice,
 		        style_id, speed_scale, volume_percent, max_chars, auto_read_text_in_voice,
-		        read_vc_members_only, allow_member_dict, updated_at
+		        read_vc_members_only, allow_member_dict, locale, updated_at
 		 FROM guild_settings
 		 WHERE guild_id = ?;`,
 		guildID,
 	).Scan(
 		&st.GuildID, &st.DefaultProvider, &st.DefaultVoiceID, &autoAssign,
 		&st.StyleID, &st.SpeedScale, &st.VolumePercent, &st.MaxChars, &autoRead,
-		&readVCMembersOnly, &allowMemberDict, &updatedAt,
+		&readVCMembersOnly, &allowMemberDict, &st.Locale, &updatedAt,
 	)
 	if errors.Is(err, sql.ErrNoRows) {
 		return def, nil
@@ -143,8 +158,8 @@ func (s *Store) UpsertGuildSettings(ctx context.Context, st GuildSettings) error
 			`INSERT INTO guild_settings
 			   (guild_id, default_provider, default_voice_id, auto_assign_voice,
 			    style_id, speed_scale, volume_percent, max_chars, auto_read_text_in_voice,
-			    read_vc_members_only, allow_member_dict, updated_at)
-			 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+			    read_vc_members_only, allow_member_dict, locale, updated_at)
+			 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 			 ON CONFLICT(guild_id) DO UPDATE SET
 			   default_provider = excluded.default_provider,
 			   default_voice_id = excluded.default_voice_id,
@@ -156,10 +171,11 @@ func (s *Store) UpsertGuildSettings(ctx context.Context, st GuildSettings) error
 			   auto_read_text_in_voice = excluded.auto_read_text_in_voice,
 			   read_vc_members_only = excluded.read_vc_members_only,
 			   allow_member_dict = excluded.allow_member_dict,
+			   locale = excluded.locale,
 			   updated_at = excluded.updated_at;`,
 			st.GuildID, st.DefaultProvider, st.DefaultVoiceID, boolToInt(st.AutoAssignVoice),
 			st.StyleID, st.SpeedScale, st.VolumePercent, st.MaxChars, boolToInt(st.AutoReadTextInVoice),
-			boolToInt(st.ReadVCMembersOnly), boolToInt(st.AllowMemberDict), now.Unix(),
+			boolToInt(st.ReadVCMembersOnly), boolToInt(st.AllowMemberDict), st.Locale, now.Unix(),
 		)
 		return err
 	})

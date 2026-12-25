@@ -53,7 +53,7 @@ export async function requestVoicettJson<T>(
     env: EnvRecord,
     path: string,
     options?: {
-        method?: "GET" | "PATCH";
+        method?: "GET" | "POST" | "PUT" | "PATCH" | "DELETE";
         body?: unknown;
         authenticated?: boolean;
         timeoutMs?: number;

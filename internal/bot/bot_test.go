@@ -21,6 +21,7 @@ import (
 	"github.com/disgoorg/disgo/voice"
 	"github.com/disgoorg/snowflake/v2"
 	"github.com/liria24/voicett/internal/authz"
+	"github.com/liria24/voicett/internal/i18n"
 	"github.com/liria24/voicett/internal/speech"
 	"github.com/liria24/voicett/internal/store"
 	ttsui "github.com/liria24/voicett/internal/ui"
@@ -116,7 +117,7 @@ func TestTTSCommandsStructureAndLicenseAttribution(t *testing.T) {
 		}
 	}
 
-	msg := ttsui.BuildHelpMessage("https://cdn.discordapp.com/embed/avatars/0.png")
+	msg := ttsui.BuildHelpMessage(i18n.LocaleJA, "https://cdn.discordapp.com/embed/avatars/0.png")
 	if !msg.Flags.Has(discord.MessageFlagIsComponentsV2) {
 		t.Fatal("help message must set MessageFlagIsComponentsV2")
 	}
@@ -248,29 +249,30 @@ func TestComponentsV2CardsAndModalsConstraints(t *testing.T) {
 	}{
 		{
 			name:      "join panel with avatar",
-			comps:     ttsui.BuildJoinPanelComponents(200, 300, toGuildSettingsView(cfg), avatar),
-			wantTypes: []string{`"type":25`, `"type":26`, `"type":11`, `"size":4`, ttsui.CustomIDJoinOpenVoice, ttsui.CustomIDJoinSkipAll},
+			comps:     ttsui.BuildJoinPanelComponents(i18n.LocaleJA, 200, 300, toGuildSettingsView(cfg), avatar, nil),
+			wantTypes: []string{`"type":25`, `"type":26`, `"type":11`, `"size":4`, ttsui.CustomIDJoinOpenVoice, ttsui.CustomIDJoinSkipAll, ttsui.CustomIDJoinOpenChangelog},
 		},
 		{
 			name:      "join panel without avatar omits Section",
-			comps:     ttsui.BuildJoinPanelComponents(200, 300, toGuildSettingsView(cfg), ""),
+			comps:     ttsui.BuildJoinPanelComponents(i18n.LocaleJA, 200, 300, toGuildSettingsView(cfg), "", nil),
 			wantTypes: []string{`"type":25`, `"type":26`, ttsui.CustomIDJoinOpenVoice},
 			noSection: true,
 		},
 		{
 			name:      "voice card with avatar",
-			comps:     ttsui.BuildVoiceCard(req, toGuildSettingsView(cfg), "guild_override", "メイ（ノーマル）", avatar, "", voiceOpts, nil, 0, nil),
+			comps:     ttsui.BuildVoiceCard(i18n.LocaleJA, req, toGuildSettingsView(cfg), "guild_override", "メイ（ノーマル）", avatar, "", voiceOpts, nil, 0, nil),
 			wantTypes: []string{`"type":24`, `"type":25`, `"type":26`, `"type":11`},
 		},
 		{
 			name:      "voice card without avatar omits Section",
-			comps:     ttsui.BuildVoiceCard(req, toGuildSettingsView(cfg), "global_pref", "メイ（ノーマル）", "", "", voiceOpts, nil, 0, nil),
+			comps:     ttsui.BuildVoiceCard(i18n.LocaleJA, req, toGuildSettingsView(cfg), "global_pref", "メイ（ノーマル）", "", "", voiceOpts, nil, 0, nil),
 			wantTypes: []string{`"type":24`, `"type":25`, `"type":26`},
 			noSection: true,
 		},
 		{
 			name: "voice card voicevox 2-step >25 speakers",
 			comps: ttsui.BuildVoiceCard(
+				i18n.LocaleJA,
 				speech.SynthesisRequest{Provider: speech.ProviderVoicevox, StyleID: 3, SpeedScale: 1.0, PitchScale: 0.075},
 				toGuildSettingsView(cfg), "global_pref", "ずんだもん（ノーマル） (ID: 3)", avatar, "",
 				[]discord.StringSelectMenuOption{discord.NewStringSelectMenuOption("ノーマル", "3").WithDefault(true)},
@@ -282,37 +284,37 @@ func TestComponentsV2CardsAndModalsConstraints(t *testing.T) {
 		},
 		{
 			name:      "dict list empty admin",
-			comps:     ttsui.BuildDictListComponents(nil, 0, true, true, ""),
+			comps:     ttsui.BuildDictListComponents(i18n.LocaleJA, nil, 0, true, true, ""),
 			wantTypes: []string{`"type":24`, `"type":25`, `"type":26`, ttsui.CustomIDDictAddPrefix},
 		},
 		{
 			name:      "dict list member allowed",
-			comps:     ttsui.BuildDictListComponents(toDictEntryViews(manyEntries[:5]), 0, false, true, ""),
+			comps:     ttsui.BuildDictListComponents(i18n.LocaleJA, toDictEntryViews(manyEntries[:5]), 0, false, true, ""),
 			wantTypes: []string{`"type":24`, `"type":25`, `"type":26`, ttsui.CustomIDDictAddPrefix},
 		},
 		{
 			name:      "dict list member readonly",
-			comps:     ttsui.BuildDictListComponents(toDictEntryViews(manyEntries[:5]), 0, false, false, ""),
+			comps:     ttsui.BuildDictListComponents(i18n.LocaleJA, toDictEntryViews(manyEntries[:5]), 0, false, false, ""),
 			wantTypes: []string{`"type":24`},
 		},
 		{
 			name:      "dict list 25 entries page 1",
-			comps:     ttsui.BuildDictListComponents(toDictEntryViews(manyEntries), 1, true, true, ""),
+			comps:     ttsui.BuildDictListComponents(i18n.LocaleJA, toDictEntryViews(manyEntries), 1, true, true, ""),
 			wantTypes: []string{`"type":24`, `"type":25`, `"type":26`},
 		},
 		{
 			name:      "settings card admin",
-			comps:     ttsui.BuildSettingsCard(toGuildSettingsView(cfg), "メイ（ノーマル）", avatar, true, "", voiceOpts, nil, 0, nil),
+			comps:     ttsui.BuildSettingsCard(i18n.LocaleJA, toGuildSettingsView(cfg), "メイ（ノーマル）", avatar, true, "", voiceOpts, nil, 0, nil),
 			wantTypes: []string{`"type":11`, `"size":4`},
 		},
 		{
 			name:      "settings card readonly no avatar",
-			comps:     ttsui.BuildSettingsCard(toGuildSettingsView(cfg), "メイ（ノーマル）", "", false, "", voiceOpts, nil, 0, nil),
+			comps:     ttsui.BuildSettingsCard(i18n.LocaleJA, toGuildSettingsView(cfg), "メイ（ノーマル）", "", false, "", voiceOpts, nil, 0, nil),
 			noSection: true,
 		},
 		{
 			name:      "disconnected panel",
-			comps:     ttsui.BuildDisconnectedPanelComponents(avatar),
+			comps:     ttsui.BuildDisconnectedPanelComponents(i18n.LocaleJA, avatar),
 			wantTypes: []string{`"type":11`},
 		},
 	}
@@ -348,12 +350,12 @@ func TestComponentsV2CardsAndModalsConstraints(t *testing.T) {
 	}
 
 	modals := []discord.ModalCreate{
-		ttsui.BuildVoiceEditModal(req, "global", voiceOpts),
-		ttsui.BuildVoiceEditModal(speech.SynthesisRequest{Provider: speech.ProviderVoicevox, StyleID: 3, SpeedScale: 1.0}, "guild", voiceOpts),
-		ttsui.BuildSettingsEditModal(toGuildSettingsView(cfg), voiceOpts),
-		ttsui.BuildDictAddModal(0, true),
-		ttsui.BuildDictAddModal(0, false),
-		ttsui.BuildDictRemoveModal(0),
+		ttsui.BuildVoiceEditModal(i18n.LocaleJA, req, "global", voiceOpts),
+		ttsui.BuildVoiceEditModal(i18n.LocaleJA, speech.SynthesisRequest{Provider: speech.ProviderVoicevox, StyleID: 3, SpeedScale: 1.0}, "guild", voiceOpts),
+		ttsui.BuildSettingsEditModal(i18n.LocaleJA, toGuildSettingsView(cfg), voiceOpts),
+		ttsui.BuildDictAddModal(i18n.LocaleJA, 0, true),
+		ttsui.BuildDictAddModal(i18n.LocaleJA, 0, false),
+		ttsui.BuildDictRemoveModal(i18n.LocaleJA, 0),
 	}
 	for _, m := range modals {
 		if utf8.RuneCountInString(m.Title) > 45 {
@@ -429,16 +431,16 @@ func TestParseVoiceSelectionAndValidationAndAutocomplete(t *testing.T) {
 	b := NewBot(Config{}, st, nil, nil)
 
 	// PR7-H2: Unsynced catalog allows numeric fallback; synced catalog rejects unknown IDs.
-	if _, id, _, err := b.parseVoiceSelection(speech.ProviderVoicevox, "99999"); err != nil || id != 99999 {
+	if _, id, _, err := b.parseVoiceSelection(i18n.LocaleJA, speech.ProviderVoicevox, "99999"); err != nil || id != 99999 {
 		t.Fatalf("expected unsynced numeric fallback allowed, got id=%d err=%v", id, err)
 	}
 	if err := b.catalog.UpdateFromSpeakers(ctx, []speech.Style{{ID: 3, SpeakerName: "ずんだもん", StyleName: "ノーマル"}}); err != nil {
 		t.Fatalf("UpdateFromSpeakers: %v", err)
 	}
-	if _, _, _, err := b.parseVoiceSelection(speech.ProviderVoicevox, "99999"); err == nil {
+	if _, _, _, err := b.parseVoiceSelection(i18n.LocaleJA, speech.ProviderVoicevox, "99999"); err == nil {
 		t.Fatal("PR7-H2: expected unknown numeric style_id rejected when catalog is synced")
 	}
-	if _, id, _, err := b.parseVoiceSelection(speech.ProviderVoicevox, "3"); err != nil || id != 3 {
+	if _, id, _, err := b.parseVoiceSelection(i18n.LocaleJA, speech.ProviderVoicevox, "3"); err != nil || id != 3 {
 		t.Fatalf("expected known style_id 3 accepted, got id=%d err=%v", id, err)
 	}
 
@@ -1104,9 +1106,12 @@ func TestCanControlActiveVCAndUserFacingError(t *testing.T) {
 	if !b.canControlActiveVC(guildID, outsideUser, mgr) {
 		t.Fatal("expected ManageGuild member outside active VC to be allowed")
 	}
-	for _, forbidden := range []string{"ManageGuild", "voicevox-go", "$0", "RE2", "%v"} {
-		if strings.Contains(errMsgVCControlRequired, forbidden) {
-			t.Fatalf("errMsgVCControlRequired contains forbidden token %q: %q", forbidden, errMsgVCControlRequired)
+	for _, loc := range []i18n.Locale{i18n.LocaleJA, i18n.LocaleEN} {
+		msg := i18n.Catalog(loc).ErrVCControlRequired
+		for _, forbidden := range []string{"ManageGuild", "voicevox-go", "$0", "RE2", "%v"} {
+			if strings.Contains(msg, forbidden) {
+				t.Fatalf("ErrVCControlRequired(%s) contains forbidden token %q: %q", loc, forbidden, msg)
+			}
 		}
 	}
 }
@@ -1159,24 +1164,24 @@ func TestChibiTTSValidationSelectionAndResolution(t *testing.T) {
 	b := NewBot(Config{Chibi: ChibiConfig{ModelsDir: t.TempDir()}}, st, nil, nil)
 	defer func() { _ = b.Shutdown(ctx) }()
 
-	voiceID, styleID, label, err := b.parseVoiceSelection(speech.ProviderChibi, "mio")
+	voiceID, styleID, label, err := b.parseVoiceSelection(i18n.LocaleJA, speech.ProviderChibi, "mio")
 	if err != nil || voiceID != "mio" || styleID != speech.DefaultStyleID || !strings.Contains(label, "ミオ") {
 		t.Fatalf("parseVoiceSelection(mio) = (%q, %d, %q, %v)", voiceID, styleID, label, err)
 	}
-	voiceID, styleID, label, err = b.parseVoiceSelection(speech.ProviderChibi, "yamato")
+	voiceID, styleID, label, err = b.parseVoiceSelection(i18n.LocaleJA, speech.ProviderChibi, "yamato")
 	if err != nil || voiceID != "yamato" || styleID != speech.DefaultStyleID || !strings.Contains(label, "ヤマト") {
 		t.Fatalf("parseVoiceSelection(yamato) = (%q, %d, %q, %v)", voiceID, styleID, label, err)
 	}
 	for _, badVoice := range []string{"mei_normal", "3", "nonexistent"} {
-		if _, _, _, err := b.parseVoiceSelection(speech.ProviderChibi, badVoice); err == nil {
+		if _, _, _, err := b.parseVoiceSelection(i18n.LocaleJA, speech.ProviderChibi, badVoice); err == nil {
 			t.Fatalf("expected invalid Chibi voice %q rejected", badVoice)
 		}
 	}
 
-	if got := b.formatVoiceLabel(speech.ProviderChibi, "yamato", 0); !strings.Contains(got, "ヤマト") {
+	if got := b.formatVoiceLabel(i18n.LocaleJA, speech.ProviderChibi, "yamato", 0); !strings.Contains(got, "ヤマト") {
 		t.Fatalf("unexpected yamato label: %q", got)
 	}
-	if got := b.formatVoiceLabel(speech.ProviderChibi, "invalid_id", 0); !strings.Contains(got, "ミオ") {
+	if got := b.formatVoiceLabel(i18n.LocaleJA, speech.ProviderChibi, "invalid_id", 0); !strings.Contains(got, "ミオ") {
 		t.Fatalf("expected unknown Chibi voice to fall back to default mio label, got %q", got)
 	}
 
@@ -1226,7 +1231,7 @@ func TestChibiTTSComponentsV2AndModals(t *testing.T) {
 	b := NewBot(Config{Chibi: ChibiConfig{ModelsDir: t.TempDir()}}, st, nil, nil)
 	defer func() { _ = b.Shutdown(ctx) }()
 
-	voiceOpts := b.buildVoiceSelectOptions(speech.ProviderChibi, "yamato", 0)
+	voiceOpts := b.buildVoiceSelectOptions(i18n.LocaleJA, speech.ProviderChibi, "yamato", 0)
 	if len(voiceOpts) != 2 {
 		t.Fatalf("expected 2 Chibi voice options, got %d", len(voiceOpts))
 	}
@@ -1240,7 +1245,7 @@ func TestChibiTTSComponentsV2AndModals(t *testing.T) {
 		t.Fatalf("expected yamato option marked default, got %+v", voiceOpts)
 	}
 
-	helpMsg := ttsui.BuildHelpMessage("https://cdn.discordapp.com/embed/avatars/0.png")
+	helpMsg := ttsui.BuildHelpMessage(i18n.LocaleJA, "https://cdn.discordapp.com/embed/avatars/0.png")
 	helpRaw, err := json.Marshal(helpMsg.Components)
 	if err != nil {
 		t.Fatalf("marshal help: %v", err)
@@ -1281,17 +1286,17 @@ func TestChibiTTSComponentsV2AndModals(t *testing.T) {
 	}{
 		{
 			name:  "voice card chibi",
-			comps: ttsui.BuildVoiceCard(req, toGuildSettingsView(cfg), "global_pref", "ヤマト（男性・標準）", avatar, "", voiceOpts, nil, 0, nil),
+			comps: ttsui.BuildVoiceCard(i18n.LocaleJA, req, toGuildSettingsView(cfg), "global_pref", "ヤマト（男性・標準）", avatar, "", voiceOpts, nil, 0, nil),
 			must:  []string{"Chibi-TTS", ttsui.CustomIDVoiceSelectProvider, ttsui.CustomIDVoiceSelect},
 		},
 		{
 			name:  "settings card chibi admin",
-			comps: ttsui.BuildSettingsCard(toGuildSettingsView(cfg), "ヤマト（男性・標準）", avatar, true, "", voiceOpts, nil, 0, nil),
+			comps: ttsui.BuildSettingsCard(i18n.LocaleJA, toGuildSettingsView(cfg), "ヤマト（男性・標準）", avatar, true, "", voiceOpts, nil, 0, nil),
 			must:  []string{"Chibi-TTS", ttsui.CustomIDSettingsSelectProvider, ttsui.CustomIDSettingsSelectVoice},
 		},
 		{
 			name:  "settings card chibi readonly",
-			comps: ttsui.BuildSettingsCard(toGuildSettingsView(cfg), "ヤマト（男性・標準）", avatar, false, "", voiceOpts, nil, 0, nil),
+			comps: ttsui.BuildSettingsCard(i18n.LocaleJA, toGuildSettingsView(cfg), "ヤマト（男性・標準）", avatar, false, "", voiceOpts, nil, 0, nil),
 			must:  []string{"Chibi-TTS"},
 		},
 	}
@@ -1322,7 +1327,7 @@ func TestChibiTTSComponentsV2AndModals(t *testing.T) {
 		})
 	}
 
-	voiceModal := ttsui.BuildVoiceEditModal(req, "global", voiceOpts)
+	voiceModal := ttsui.BuildVoiceEditModal(i18n.LocaleJA, req, "global", voiceOpts)
 	voiceModalRaw, err := json.Marshal(voiceModal)
 	if err != nil {
 		t.Fatalf("marshal voice modal: %v", err)
@@ -1336,7 +1341,7 @@ func TestChibiTTSComponentsV2AndModals(t *testing.T) {
 		}
 	}
 
-	settingsModal := ttsui.BuildSettingsEditModal(toGuildSettingsView(cfg), voiceOpts)
+	settingsModal := ttsui.BuildSettingsEditModal(i18n.LocaleJA, toGuildSettingsView(cfg), voiceOpts)
 	settingsModalRaw, err := json.Marshal(settingsModal)
 	if err != nil {
 		t.Fatalf("marshal settings modal: %v", err)
@@ -1903,10 +1908,11 @@ func TestDictMemberPermissionsAndAutocomplete(t *testing.T) {
 		t.Fatalf("member remove plain by #id failed: got=%+v errMsg=%q", got, errMsg)
 	}
 	// Regular member CANNOT remove regex rule.
-	if got, errMsg := b.resolveDictRemovalTarget(entries, regexEnt.Pattern, false); got != nil || errMsg != errMsgDictRegexPerm {
+	wantRegexPerm := i18n.Catalog(i18n.LocaleJA).ErrDictRegexPerm
+	if got, errMsg := b.resolveDictRemovalTarget(entries, regexEnt.Pattern, false); got != nil || errMsg != wantRegexPerm {
 		t.Fatalf("expected member regex delete rejected, got=%+v errMsg=%q", got, errMsg)
 	}
-	if got, errMsg := b.resolveDictRemovalTarget(entries, strconv.FormatInt(regexEnt.EntryID, 10), false); got != nil || errMsg != errMsgDictRegexPerm {
+	if got, errMsg := b.resolveDictRemovalTarget(entries, strconv.FormatInt(regexEnt.EntryID, 10), false); got != nil || errMsg != wantRegexPerm {
 		t.Fatalf("expected member regex delete by ID rejected, got=%+v errMsg=%q", got, errMsg)
 	}
 	// Admin CAN remove regex rule.
@@ -2127,7 +2133,7 @@ func TestLazyRandomVoiceAssignmentImmutabilityOverrideAndReroll(t *testing.T) {
 	}
 
 	// Card renders (自動割り当て) indicator and reroll button.
-	card := ttsui.BuildVoiceCard(rerolled, toGuildSettingsView(cfg), "guild_auto_assigned", "メイ（ノーマル）", "", "", nil, nil, 0, nil)
+	card := ttsui.BuildVoiceCard(i18n.LocaleJA, rerolled, toGuildSettingsView(cfg), "guild_auto_assigned", "メイ（ノーマル）", "", "", nil, nil, 0, nil)
 	rawCard, _ := json.Marshal(card)
 	if !strings.Contains(string(rawCard), "自動割り当て") || !strings.Contains(string(rawCard), ttsui.CustomIDVoiceReroll) {
 		t.Fatalf("expected voice card to show auto-assign indicator and reroll button: %s", string(rawCard))
@@ -2162,6 +2168,8 @@ func TestComponentRouterModalRoutesNotAutoDeferred(t *testing.T) {
 	nonModalRoutes := []string{
 		ttsui.CustomIDJoinSkip,
 		ttsui.CustomIDJoinOpenVoice,
+		ttsui.CustomIDJoinOpenChangelog,
+		ttsui.CustomIDChangelogPagePrefix + "1",
 		ttsui.CustomIDVoiceReroll,
 		ttsui.CustomIDSettingsToggleProvider,
 		ttsui.CustomIDDictPagePrefix + "1",

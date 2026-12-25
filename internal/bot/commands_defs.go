@@ -10,18 +10,13 @@ import (
 
 const voicettProfilePrefix = "voicett"
 
-const (
-	errMsgGuildOnly         = "このコマンドはサーバー内でのみ利用できます。"
-	errMsgManageRequired    = "⛔ サーバー既定設定の変更には「サーバー管理」権限が必要です。"
-	errMsgDictPerm          = "⛔ 辞書の編集には「サーバー管理」権限が必要です。"
-	errMsgDictRegexPerm     = "⛔ 正規表現ルールの削除には「サーバー管理」権限が必要です。"
-	errMsgGenericLoad       = "❌ 設定の取得に失敗しました。時間をおいて再度お試しください。"
-	errMsgGenericSave       = "❌ 設定の保存に失敗しました。時間をおいて再度お試しください。"
-	errMsgGenericDelete     = "❌ 削除に失敗しました。時間をおいて再度お試しください。"
-	errMsgGenericList       = "❌ 一覧の取得に失敗しました。時間をおいて再度お試しください。"
-	errMsgNotConnected      = "現在ボイスチャンネルに接続していません。"
-	errMsgVCControlRequired = "⛔ この操作は同じボイスチャンネルに参加しているメンバー、またはサーバー管理権限を持つメンバーのみ実行できます。"
-)
+func locDesc(ja, en string) map[discord.Locale]string {
+	return map[discord.Locale]string{
+		discord.LocaleJapanese:  ja,
+		discord.LocaleEnglishUS: en,
+		discord.LocaleEnglishGB: en,
+	}
+}
 
 func buildSlashCommands() []discord.ApplicationCommandCreate {
 	minSpeed := speech.MinSpeedScale
@@ -35,86 +30,119 @@ func buildSlashCommands() []discord.ApplicationCommandCreate {
 		{Name: "Chibi-TTS", Value: speech.ProviderChibi},
 	}
 
+	languageChoices := []discord.ApplicationCommandOptionChoiceString{
+		{
+			Name:              "自動（日本語優先）",
+			NameLocalizations: locDesc("自動（日本語優先）", "Auto (Japanese default)"),
+			Value:             "auto",
+		},
+		{
+			Name:              "日本語",
+			NameLocalizations: locDesc("日本語", "Japanese"),
+			Value:             "ja",
+		},
+		{
+			Name:              "English",
+			NameLocalizations: locDesc("英語 (English)", "English"),
+			Value:             "en",
+		},
+	}
+
 	cmds := []discord.ApplicationCommandCreate{
 		discord.SlashCommandCreate{
-			Name:        "join",
-			Description: "参加中のVCに接続してチャットを読み上げ",
+			Name:                     "join",
+			Description:              "参加中のVCに接続してチャットを読み上げ",
+			DescriptionLocalizations: locDesc("参加中のVCに接続してチャットを読み上げ", "Join your voice channel and read chat messages"),
 			Options: []discord.ApplicationCommandOption{
 				discord.ApplicationCommandOptionChannel{
-					Name:         "text_channel",
-					Description:  "読み上げ対象のテキストチャンネル（省略時はコマンド実行チャンネル）",
-					Required:     false,
-					ChannelTypes: []discord.ChannelType{discord.ChannelTypeGuildText, discord.ChannelTypeGuildVoice},
+					Name:                     "text_channel",
+					Description:              "読み上げ対象のテキストチャンネル（省略時はコマンド実行チャンネル）",
+					DescriptionLocalizations: locDesc("読み上げ対象のテキストチャンネル（省略時はコマンド実行チャンネル）", "Text channel to read (defaults to the current channel)"),
+					Required:                 false,
+					ChannelTypes:             []discord.ChannelType{discord.ChannelTypeGuildText, discord.ChannelTypeGuildVoice},
 				},
 			},
 		},
 		discord.SlashCommandCreate{
-			Name:        "leave",
-			Description: "ボイスチャンネルから切断",
+			Name:                     "leave",
+			Description:              "ボイスチャンネルから切断",
+			DescriptionLocalizations: locDesc("ボイスチャンネルから切断", "Disconnect from the voice channel"),
 		},
 		discord.SlashCommandCreate{
-			Name:        "skip",
-			Description: "読み上げをスキップ（既定: 現在の1件のみ）",
+			Name:                     "skip",
+			Description:              "読み上げをスキップ（既定: 現在の1件のみ）",
+			DescriptionLocalizations: locDesc("読み上げをスキップ（既定: 現在の1件のみ）", "Skip speech playback (default: current message only)"),
 			Options: []discord.ApplicationCommandOption{
 				discord.ApplicationCommandOptionBool{
-					Name:        "all",
-					Description: "待機中の読み上げもすべて消去する（既定: オフ）",
-					Required:    false,
+					Name:                     "all",
+					Description:              "待機中の読み上げもすべて消去する（既定: オフ）",
+					DescriptionLocalizations: locDesc("待機中の読み上げもすべて消去する（既定: オフ）", "Also clear all queued messages (default: off)"),
+					Required:                 false,
 				},
 			},
 		},
 		discord.SlashCommandCreate{
-			Name:        "voice",
-			Description: "自分の声・速度を確認・変更（引数なしで設定カードを表示）",
+			Name:                     "voice",
+			Description:              "自分の声・速度を確認・変更（引数なしで設定カードを表示）",
+			DescriptionLocalizations: locDesc("自分の声・速度を確認・変更（引数なしで設定カードを表示）", "View or change your voice and speed (run without options for the card)"),
 			Options: []discord.ApplicationCommandOption{
 				discord.ApplicationCommandOptionString{
-					Name:         "voice",
-					Description:  "声・キャラクターを検索して変更（全エンジン横断検索）",
-					Required:     false,
-					Autocomplete: true,
+					Name:                     "voice",
+					Description:              "声・キャラクターを検索して変更（全エンジン横断検索）",
+					DescriptionLocalizations: locDesc("声・キャラクターを検索して変更（全エンジン横断検索）", "Search and select a voice across all engines"),
+					Required:                 false,
+					Autocomplete:             true,
 				},
 				discord.ApplicationCommandOptionFloat{
-					Name:        "speed",
-					Description: "自分の読み上げ速度（0.50〜2.00、標準: 1.00）",
-					Required:    false,
-					MinValue:    &minSpeed,
-					MaxValue:    &maxSpeed,
+					Name:                     "speed",
+					Description:              "自分の読み上げ速度（0.50〜2.00、標準: 1.00）",
+					DescriptionLocalizations: locDesc("自分の読み上げ速度（0.50〜2.00、標準: 1.00）", "Your speaking speed (0.50-2.00, default: 1.00)"),
+					Required:                 false,
+					MinValue:                 &minSpeed,
+					MaxValue:                 &maxSpeed,
 				},
 			},
 		},
 		discord.SlashCommandCreate{
-			Name:        "dict",
-			Description: "サーバー別の読み替え辞書を管理",
+			Name:                     "dict",
+			Description:              "サーバー別の読み替え辞書を管理",
+			DescriptionLocalizations: locDesc("サーバー別の読み替え辞書を管理", "Manage this server's pronunciation dictionary"),
 			Options: []discord.ApplicationCommandOption{
 				discord.ApplicationCommandOptionSubCommand{
-					Name:        "list",
-					Description: "このサーバーの読み替え辞書一覧を表示",
+					Name:                     "list",
+					Description:              "このサーバーの読み替え辞書一覧を表示",
+					DescriptionLocalizations: locDesc("このサーバーの読み替え辞書一覧を表示", "Show this server's pronunciation dictionary"),
 				},
 				discord.ApplicationCommandOptionSubCommand{
-					Name:        "add",
-					Description: "単語の読み方を追加・更新",
+					Name:                     "add",
+					Description:              "単語の読み方を追加・更新",
+					DescriptionLocalizations: locDesc("単語の読み方を追加・更新", "Add or update a word pronunciation"),
 					Options: []discord.ApplicationCommandOption{
 						discord.ApplicationCommandOptionString{
-							Name:        "word",
-							Description: "読み替え前の単語",
-							Required:    true,
+							Name:                     "word",
+							Description:              "読み替え前の単語",
+							DescriptionLocalizations: locDesc("読み替え前の単語", "Word to replace"),
+							Required:                 true,
 						},
 						discord.ApplicationCommandOptionString{
-							Name:        "reading",
-							Description: "読み方（ひらがな・カタカナ推奨）",
-							Required:    true,
+							Name:                     "reading",
+							Description:              "読み方（ひらがな・カタカナ推奨）",
+							DescriptionLocalizations: locDesc("読み方（ひらがな・カタカナ推奨）", "Pronunciation reading (kana recommended)"),
+							Required:                 true,
 						},
 					},
 				},
 				discord.ApplicationCommandOptionSubCommand{
-					Name:        "remove",
-					Description: "登録済みの単語を辞書から削除",
+					Name:                     "remove",
+					Description:              "登録済みの単語を辞書から削除",
+					DescriptionLocalizations: locDesc("登録済みの単語を辞書から削除", "Remove a registered word from the dictionary"),
 					Options: []discord.ApplicationCommandOption{
 						discord.ApplicationCommandOptionString{
-							Name:         "word",
-							Description:  "削除する単語を選択（検索可能）",
-							Required:     true,
-							Autocomplete: true,
+							Name:                     "word",
+							Description:              "削除する単語を選択（検索可能）",
+							DescriptionLocalizations: locDesc("削除する単語を選択（検索可能）", "Select the word or ID to remove"),
+							Required:                 true,
+							Autocomplete:             true,
 						},
 					},
 				},
@@ -123,64 +151,82 @@ func buildSlashCommands() []discord.ApplicationCommandCreate {
 		discord.SlashCommandCreate{
 			Name:                     "settings",
 			Description:              "サーバーの既定設定を確認・変更（サーバー管理権限が必要）",
+			DescriptionLocalizations: locDesc("サーバーの既定設定を確認・変更（サーバー管理権限が必要）", "View or update server defaults (Manage Server required)"),
 			DefaultMemberPermissions: omit.NewPtr(discord.PermissionManageGuild),
 			Options: []discord.ApplicationCommandOption{
 				discord.ApplicationCommandOptionString{
-					Name:        "provider",
-					Description: "既定エンジン",
-					Required:    false,
-					Choices:     providerChoices,
+					Name:                     "provider",
+					Description:              "既定エンジン",
+					DescriptionLocalizations: locDesc("既定エンジン", "Default speech engine"),
+					Required:                 false,
+					Choices:                  providerChoices,
 				},
 				discord.ApplicationCommandOptionString{
-					Name:         "voice",
-					Description:  "既定の声・スタイル",
-					Required:     false,
-					Autocomplete: true,
+					Name:                     "voice",
+					Description:              "既定の声・スタイル",
+					DescriptionLocalizations: locDesc("既定の声・スタイル", "Default voice or style"),
+					Required:                 false,
+					Autocomplete:             true,
 				},
 				discord.ApplicationCommandOptionFloat{
-					Name:        "speed",
-					Description: "既定の読み上げ速度（0.50〜2.00）",
-					Required:    false,
-					MinValue:    &minSpeed,
-					MaxValue:    &maxSpeed,
+					Name:                     "speed",
+					Description:              "既定の読み上げ速度（0.50〜2.00）",
+					DescriptionLocalizations: locDesc("既定の読み上げ速度（0.50〜2.00）", "Default speaking speed (0.50-2.00)"),
+					Required:                 false,
+					MinValue:                 &minSpeed,
+					MaxValue:                 &maxSpeed,
 				},
 				discord.ApplicationCommandOptionInt{
-					Name:        "volume",
-					Description: "サーバー音量（10〜200%、標準: 100%）",
-					Required:    false,
-					MinValue:    &minVolume,
-					MaxValue:    &maxVolume,
+					Name:                     "volume",
+					Description:              "サーバー音量（10〜200%、標準: 100%）",
+					DescriptionLocalizations: locDesc("サーバー音量（10〜200%、標準: 100%）", "Server volume (10-200%, default: 100%)"),
+					Required:                 false,
+					MinValue:                 &minVolume,
+					MaxValue:                 &maxVolume,
 				},
 				discord.ApplicationCommandOptionBool{
-					Name:        "auto_assign",
-					Description: "未設定ユーザーの声を初回発話時にランダムで自動割り当てする",
-					Required:    false,
+					Name:                     "auto_assign",
+					Description:              "未設定ユーザーの声を初回発話時にランダムで自動割り当てする",
+					DescriptionLocalizations: locDesc("未設定ユーザーの声を初回発話時にランダムで自動割り当てする", "Auto-assign random voices to new speakers on first message"),
+					Required:                 false,
 				},
 				discord.ApplicationCommandOptionBool{
-					Name:        "auto_read_text_in_voice",
-					Description: "別チャンネル指定時も VC 内チャットを併読する",
-					Required:    false,
+					Name:                     "auto_read_text_in_voice",
+					Description:              "別チャンネル指定時も VC 内チャットを併読する",
+					DescriptionLocalizations: locDesc("別チャンネル指定時も VC 内チャットを併読する", "Also read text-in-voice chat alongside another text channel"),
+					Required:                 false,
 				},
 				discord.ApplicationCommandOptionBool{
-					Name:        "vc_members_only",
-					Description: "ボイスチャンネル参加中のメンバーの発言のみ読み上げる",
-					Required:    false,
+					Name:                     "vc_members_only",
+					Description:              "ボイスチャンネル参加中のメンバーの発言のみ読み上げる",
+					DescriptionLocalizations: locDesc("ボイスチャンネル参加中のメンバーの発言のみ読み上げる", "Only read messages from members inside the voice channel"),
+					Required:                 false,
 				},
 				discord.ApplicationCommandOptionBool{
-					Name:        "allow_member_dict",
-					Description: "一般メンバーにも通常単語の辞書追加・削除を許可する",
-					Required:    false,
+					Name:                     "allow_member_dict",
+					Description:              "一般メンバーにも通常単語の辞書追加・削除を許可する",
+					DescriptionLocalizations: locDesc("一般メンバーにも通常単語の辞書追加・削除を許可する", "Allow regular members to add and remove plain dictionary words"),
+					Required:                 false,
+				},
+				discord.ApplicationCommandOptionString{
+					Name:                     "language",
+					Description:              "共有パネルの表示言語（既定: 自動・日本語優先）",
+					DescriptionLocalizations: locDesc("共有パネルの表示言語（既定: 自動・日本語優先）", "Shared panel display language (default: Auto, Japanese first)"),
+					Required:                 false,
+					Choices:                  languageChoices,
 				},
 			},
 		},
 		guildprofile.BuildCommand(),
 		discord.SlashCommandCreate{
-			Name:        "feedback",
-			Description: "不具合報告や機能要望を運営へ送信",
+			Name:                     "feedback",
+			Description:              "不具合報告や機能要望を運営へ送信",
+			DescriptionLocalizations: locDesc("不具合報告や機能要望を運営へ送信", "Send bug reports or feature requests to the team"),
 		},
 		discord.SlashCommandCreate{
-			Name:        "help",
-			Description: "使い方・コマンド一覧・ライセンス表記を表示",
+			Name:                     "help",
+			Description:              "使い方・コマンド一覧・ライセンス表記を表示",
+			DescriptionLocalizations: locDesc("使い方・コマンド一覧・ライセンス表記を表示", "Show usage guide, commands, and license credits"),
 		},
 	}
 	return guildguard.EnforceGuildOnlyCommands(cmds)

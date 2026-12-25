@@ -289,3 +289,41 @@ func TestLoadConfigRailwayDrainingSeconds(t *testing.T) {
 		t.Fatal("expected error for invalid RAILWAY_DEPLOYMENT_DRAINING_SECONDS")
 	}
 }
+
+func TestLoadConfigPublicBaseURL(t *testing.T) {
+	t.Setenv("VOICEVOX_MODE", "embedded")
+	t.Setenv("VOICEVOX_VVM_TIER", "commercial")
+	t.Setenv("OIDC_ISSUER", "")
+	t.Setenv("PUBLIC_BASE_URL", "")
+
+	cfg, err := LoadConfig()
+	if err != nil {
+		t.Fatalf("LoadConfig default PUBLIC_BASE_URL: %v", err)
+	}
+	if cfg.PublicBaseURL != "https://voicett.liria.me" {
+		t.Fatalf("expected default PublicBaseURL, got %q", cfg.PublicBaseURL)
+	}
+
+	t.Setenv("PUBLIC_BASE_URL", "https://custom.example.com/")
+	cfg, err = LoadConfig()
+	if err != nil {
+		t.Fatalf("LoadConfig custom PUBLIC_BASE_URL: %v", err)
+	}
+	if cfg.PublicBaseURL != "https://custom.example.com" || cfg.BotConfig().PublicBaseURL != "https://custom.example.com" {
+		t.Fatalf("expected trimmed custom PublicBaseURL, got %q", cfg.PublicBaseURL)
+	}
+
+	for _, bad := range []string{
+		"not-a-url",
+		"javascript:alert(1)",
+		"https://user:pass@example.com",
+		"https://example.com?a=1",
+		"https://example.com#frag",
+		"https://example.com/foo bar",
+	} {
+		t.Setenv("PUBLIC_BASE_URL", bad)
+		if _, err := LoadConfig(); err == nil {
+			t.Fatalf("expected invalid PUBLIC_BASE_URL %q rejected", bad)
+		}
+	}
+}

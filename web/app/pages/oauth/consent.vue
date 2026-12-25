@@ -199,7 +199,8 @@ async function submitConsent(accept: boolean): Promise<void> {
                         <div class="flex items-start justify-between gap-3">
                             <span class="text-(--ui-text-muted) shrink-0">Access</span>
                             <div class="text-right text-xs text-(--ui-text-toned)">
-                                Monitor overview, uptime, usage, Railway cost, and manage feedback.
+                                Monitor overview, uptime, usage, Railway cost, and manage feedback
+                                and changelog entries.
                             </div>
                         </div>
 

@@ -1,17 +1,28 @@
 package ui
 
-const (
-	AccentColor      = 0x22C55E
-	MutedAccentColor = 0x64748B
-	DictPageSize     = 8
+import "time"
 
-	CustomIDJoinSkip         = "voicett:join:skip"
-	CustomIDJoinSkipAll      = "voicett:join:skip_all"
-	CustomIDJoinLeave        = "voicett:join:leave"
-	CustomIDJoinOpenVoice    = "voicett:join:open_voice"
-	CustomIDJoinOpenDict     = "voicett:join:open_dict"
-	CustomIDJoinOpenSettings = "voicett:join:open_settings"
-	CustomIDJoinOpenHelp     = "voicett:join:open_help"
+const (
+	AccentColor       = 0x22C55E
+	UpdateAccentColor = 0x0EA5E9
+	MutedAccentColor  = 0x64748B
+	DictPageSize      = 8
+	ChangelogPageSize = 5
+
+	// JoinChangelogMaxItems caps how many unread updates are shown inline in the /join panel.
+	JoinChangelogMaxItems = 3
+
+	CustomIDJoinSkip            = "voicett:join:skip"
+	CustomIDJoinSkipAll         = "voicett:join:skip_all"
+	CustomIDJoinLeave           = "voicett:join:leave"
+	CustomIDJoinOpenVoice       = "voicett:join:open_voice"
+	CustomIDJoinOpenDict        = "voicett:join:open_dict"
+	CustomIDJoinOpenSettings    = "voicett:join:open_settings"
+	CustomIDJoinOpenChangelog   = "voicett:join:open_changelog"
+	CustomIDJoinNoticeChangelog = "voicett:join:notice_changelog"
+	CustomIDJoinOpenHelp        = "voicett:join:open_help"
+
+	CustomIDChangelogPagePrefix = "voicett:changelog:page:"
 
 	CustomIDVoiceSelect         = "voicett:voice:select"
 	CustomIDVoiceSelectSpeaker  = "voicett:voice:select_speaker"
@@ -53,6 +64,7 @@ type GuildSettingsView struct {
 	AutoReadTextInVoice bool
 	ReadVCMembersOnly   bool
 	AllowMemberDict     bool
+	Locale              string
 }
 
 // DictEntryView carries a dictionary rule for pure list rendering.
@@ -62,4 +74,22 @@ type DictEntryView struct {
 	IsRegex     bool
 	Replacement string
 	Priority    int
+}
+
+// ChangelogEntryView carries a localized published changelog entry for pure Discord rendering.
+type ChangelogEntryView struct {
+	Slug         string
+	Version      string
+	Category     string
+	Title        string
+	Summary      string
+	FallbackToJA bool
+	PublishedAt  time.Time
+}
+
+// JoinChangelogNotice carries unread release notes attached to the /join control panel.
+type JoinChangelogNotice struct {
+	Entries       []ChangelogEntryView
+	OverflowCount int
+	ChangelogURL  string
 }

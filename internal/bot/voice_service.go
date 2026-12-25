@@ -7,6 +7,7 @@ import (
 	"log/slog"
 
 	"github.com/liria24/voicett/internal/appemoji"
+	"github.com/liria24/voicett/internal/i18n"
 	"github.com/liria24/voicett/internal/speech"
 	"github.com/liria24/voicett/internal/store"
 )
@@ -105,10 +106,15 @@ func (b *Bot) listDictEntries(ctx context.Context, guildID string) ([]store.Dict
 // Users currently using a guild override or a per-guild auto-assigned voice save to the current
 // guild so editing an auto-assigned voice never silently overwrites other servers' global settings.
 func resolveEditableUserScope(source, guildID string) (prefGuildID, scopeKey, scopeLabel string) {
+	return resolveEditableUserScopeLocale(i18n.LocaleJA, source, guildID)
+}
+
+func resolveEditableUserScopeLocale(loc i18n.Locale, source, guildID string) (prefGuildID, scopeKey, scopeLabel string) {
+	m := i18n.Catalog(loc)
 	if source == "guild_override" || source == "guild_auto_assigned" {
-		return guildID, "guild", "このサーバー限定"
+		return guildID, "guild", m.VoiceScopeGuild
 	}
-	return "", "global", "全サーバー共通"
+	return "", "global", m.VoiceScopeGlobal
 }
 
 // adaptUserPitchAndAlpha normalizes pitch onto targetProvider's native scale and clears
@@ -252,6 +258,10 @@ func (b *Bot) assignRandomUserVoice(ctx context.Context, guildID, userID string,
 }
 
 func (b *Bot) rerollUserRandomVoice(ctx context.Context, guildID, userID string) (speech.SynthesisRequest, store.GuildSettings, string, string, error) {
+	return b.rerollUserRandomVoiceLocale(ctx, i18n.LocaleJA, guildID, userID)
+}
+
+func (b *Bot) rerollUserRandomVoiceLocale(ctx context.Context, loc i18n.Locale, guildID, userID string) (speech.SynthesisRequest, store.GuildSettings, string, string, error) {
 	if err := b.requireStore(); err != nil {
 		return speech.SynthesisRequest{}, store.GuildSettings{}, "", "", err
 	}
@@ -274,6 +284,9 @@ func (b *Bot) rerollUserRandomVoice(ctx context.Context, guildID, userID string)
 	}
 	pick, ok := speech.PickRandomVoiceCandidate(pool, counts, &exclude, nil)
 	if !ok {
+		if loc == i18n.LocaleEN {
+			return curReq, guildCfg, "guild_default", "⚠️ Could not find another voice to roll.", nil
+		}
 		return curReq, guildCfg, "guild_default", "⚠️ 抽選できる声が見つかりませんでした。", nil
 	}
 
@@ -309,9 +322,14 @@ func (b *Bot) rerollUserRandomVoice(ctx context.Context, guildID, userID string)
 	if err != nil {
 		return speech.SynthesisRequest{}, store.GuildSettings{}, "", "", err
 	}
-	label := b.formatVoiceLabel(updatedReq.Provider, updatedReq.VoiceID, updatedReq.StyleID)
+	label := b.formatVoiceLabel(loc, updatedReq.Provider, updatedReq.VoiceID, updatedReq.StyleID)
 	dice := b.emojis.Markdown(appemoji.EmojiDice, "🎲")
-	notice := fmt.Sprintf("%s ボイスを引き直しました: **%s**", dice, label)
+	var notice string
+	if loc == i18n.LocaleEN {
+		notice = fmt.Sprintf("%s Rolled a new voice: **%s**", dice, label)
+	} else {
+		notice = fmt.Sprintf("%s ボイスを引き直しました: **%s**", dice, label)
+	}
 	return updatedReq, updatedCfg, newSource, notice, nil
 }
 

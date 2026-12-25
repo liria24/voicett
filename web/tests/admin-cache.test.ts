@@ -10,6 +10,7 @@ import type {
     SourceControlSnapshot,
 } from "../shared/types/source-control";
 import type {
+    AdminChangelogListResponse,
     AdminDailyActivityResponse,
     AdminFeedbackListResponse,
     AdminGuildsResponse,
@@ -117,6 +118,12 @@ describe("adminClientCache.clearAll and dedup (WB-M21)", () => {
             counts: { open: 0, resolved: 0, total: 0 },
             items: [],
         } satisfies AdminFeedbackListResponse);
+        adminClientCache.setChangelog("all", {
+            timestamp: "2026-12-24T00:00:00Z",
+            status: "all",
+            counts: { draft: 0, published: 0, archived: 0, total: 0 },
+            items: [],
+        } satisfies AdminChangelogListResponse);
         adminClientCache.setSourceControl("open", {
             configured: false,
             available: false,
@@ -199,6 +206,7 @@ describe("adminClientCache.clearAll and dedup (WB-M21)", () => {
         expect(adminClientCache.getCloudflare("24h")).toBeNull();
         expect(adminClientCache.getCloudflareSummary()).toBeNull();
         expect(adminClientCache.getFeedback("open")).toBeNull();
+        expect(adminClientCache.getChangelog("all")).toBeNull();
         expect(adminClientCache.getSourceControl("open")).toBeNull();
         expect(adminClientCache.getSourceControlPackages()).toBeNull();
         expect(adminClientCache.getSecurity("active")).toBeNull();
