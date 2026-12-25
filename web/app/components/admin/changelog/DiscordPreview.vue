@@ -76,15 +76,15 @@ const todayLabel = computed(() => {
 
 <template>
     <div
-        class="rounded-lg border border-neutral-200 bg-neutral-50 p-3.5 dark:border-neutral-800 dark:bg-neutral-900/60"
+        class="rounded-xl border border-neutral-200 bg-neutral-50 p-3.5 dark:border-neutral-800 dark:bg-neutral-900/60"
     >
         <div class="mb-2.5 flex flex-wrap items-center justify-between gap-2">
             <div class="flex items-center gap-2">
-                <span class="text-[12px] font-medium text-neutral-700 dark:text-neutral-300">
+                <span class="text-[12px]/4 font-medium text-neutral-700 dark:text-neutral-300">
                     Discord /join preview
                 </span>
                 <span
-                    class="rounded border px-1.5 py-0.5 text-[11px]"
+                    class="rounded border px-1.5 py-0.5 text-[11px]/4"
                     :class="
                         props.notifyOnJoin
                             ? 'border-neutral-300 bg-white text-neutral-700 dark:border-neutral-700 dark:bg-neutral-950 dark:text-neutral-200'
@@ -96,11 +96,11 @@ const todayLabel = computed(() => {
             </div>
 
             <div
-                class="inline-flex items-center rounded-md border border-neutral-200 bg-white p-0.5 text-[11px] dark:border-neutral-800 dark:bg-neutral-950"
+                class="inline-flex items-center rounded-md border border-neutral-200 bg-white p-0.5 text-[11px]/4 dark:border-neutral-800 dark:bg-neutral-950"
             >
                 <button
                     type="button"
-                    class="cursor-pointer rounded px-2 py-0.5 font-medium transition-colors"
+                    class="text-trim cursor-pointer select-none rounded px-2 py-0.5 font-medium tracking-[0.02em] transition-colors focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-neutral-950 dark:focus-visible:outline-white"
                     :class="
                         previewLocale === 'ja'
                             ? 'bg-neutral-900 text-white dark:bg-white dark:text-neutral-950'
@@ -112,7 +112,7 @@ const todayLabel = computed(() => {
                 </button>
                 <button
                     type="button"
-                    class="cursor-pointer rounded px-2 py-0.5 font-medium transition-colors"
+                    class="text-trim cursor-pointer select-none rounded px-2 py-0.5 font-medium tracking-[0.02em] transition-colors focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-neutral-950 dark:focus-visible:outline-white"
                     :class="
                         previewLocale === 'en'
                             ? 'bg-neutral-900 text-white dark:bg-white dark:text-neutral-950'
@@ -126,29 +126,29 @@ const todayLabel = computed(() => {
         </div>
 
         <div
-            class="rounded-md border-l-3 border-sky-500 bg-white px-3.5 py-3 text-[13px] shadow-xs dark:bg-neutral-950"
+            class="rounded-lg border-l-3 border-sky-500 bg-white px-3.5 py-3 text-[13px]/5 shadow-xs dark:bg-neutral-950"
         >
             <p class="font-semibold text-neutral-950 dark:text-white">
                 {{ previewLocale === "en" ? "✨ What's New" : "✨ アップデートのお知らせ" }}
             </p>
-            <p class="mt-1.5 text-[13px] text-neutral-900 dark:text-neutral-100">
+            <p class="mt-1.5 text-[13px]/5 text-neutral-900 dark:text-neutral-100">
                 <span>{{ categoryDisplay.emoji }} </span>
                 <strong class="font-semibold">{{ displayTitle }}</strong>
-                <span class="ml-1 text-[12px] text-neutral-500 dark:text-neutral-400">
+                <span class="ml-1 text-[12px]/4 text-neutral-500 dark:text-neutral-400">
                     ({{ categoryDisplay.label }}
                     <template v-if="props.version.trim()">
-                        · <code class="font-mono">{{ props.version.trim() }}</code>
+                        · <code class="font-id">{{ props.version.trim() }}</code>
                     </template>
                     · {{ todayLabel }})
                 </span>
             </p>
             <p
-                class="mt-1 whitespace-pre-line text-[12.5px] leading-relaxed text-neutral-700 dark:text-neutral-300"
+                class="mt-1 whitespace-pre-line text-[13px]/5 leading-relaxed text-neutral-700 dark:text-neutral-300"
             >
                 {{ displaySummary }}
             </p>
             <div
-                class="mt-2.5 flex flex-wrap gap-2 border-t border-neutral-100 pt-2.5 text-[11.5px] dark:border-neutral-800"
+                class="mt-2.5 flex flex-wrap gap-2 border-t border-neutral-100 pt-2.5 text-[12px]/4 dark:border-neutral-800"
             >
                 <span
                     class="rounded bg-neutral-100 px-2 py-1 font-medium text-neutral-700 dark:bg-neutral-900 dark:text-neutral-300"
@@ -165,7 +165,7 @@ const todayLabel = computed(() => {
 
         <p
             v-if="summaryClampedInJoin"
-            class="mt-2 text-[11.5px] text-amber-700 dark:text-amber-400"
+            class="mt-2 text-[12px]/4 text-amber-700 dark:text-amber-400"
         >
             {{ previewLocale.toUpperCase() }} summary is {{ activeSummaryLen }} chars — Discord
             /join truncates inline summaries at 180 chars (full text still shows on /changelog).

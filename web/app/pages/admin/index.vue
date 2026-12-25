@@ -588,6 +588,7 @@ const uptimePending = computed(
             v-if="envelope && (!envelope.online || !ov)"
             color="error"
             variant="subtle"
+            icon="i-ph-warning-circle"
             title="Backend unreachable."
             :description="envelope.error"
             class="mb-6"
@@ -597,6 +598,7 @@ const uptimePending = computed(
             v-else-if="refreshError"
             color="error"
             variant="subtle"
+            icon="i-ph-warning-circle"
             :description="refreshError"
             class="mb-6"
         />
@@ -612,6 +614,11 @@ const uptimePending = computed(
                     ? normalizeIncidentTitle(topOpenIncident)
                     : 'Review active security incidents and audit events.'
             "
+            :ui="{
+                root: 'flex-col items-stretch gap-3 md:flex-row md:items-center md:justify-between md:gap-4',
+                description: 'md:truncate',
+                actions: 'mt-0 ps-7 md:ps-0 shrink-0',
+            }"
             class="mb-6"
         >
             <template #actions>
@@ -621,6 +628,7 @@ const uptimePending = computed(
                     variant="outline"
                     size="xs"
                     label="Review incidents"
+                    class="bg-white dark:bg-neutral-950"
                 />
             </template>
         </UAlert>
@@ -653,6 +661,11 @@ const uptimePending = computed(
                 to="/admin/usage"
                 :value="ov ? formatNumber(ov.telemetry.last_24h.requests) : '-'"
                 :meta="ov ? `RTF ${ov.telemetry.last_24h.rtf.toFixed(2)}` : undefined"
+                :tick-ratio="
+                    ov && ov.telemetry.last_24h.requests > 0
+                        ? ov.telemetry.last_24h.cache_hit_rate
+                        : undefined
+                "
                 :detail="requestsDetail"
             />
             <StatCard

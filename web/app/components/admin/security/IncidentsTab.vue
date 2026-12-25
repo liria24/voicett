@@ -37,15 +37,15 @@ const emit = defineEmits<{
         padding-class="py-12"
     />
 
-    <ul v-else class="divide-y divide-neutral-100 dark:divide-neutral-900">
+    <ul v-else class="-my-2.5 divide-y divide-neutral-100 dark:divide-neutral-900">
         <li
             v-for="item in incidents"
             :key="item.id"
-            class="py-1 first:pt-0 last:pb-0 [content-visibility:auto] [contain-intrinsic-size:64px]"
+            class="py-1 [content-visibility:auto] [contain-intrinsic-size:64px]"
         >
             <button
                 type="button"
-                class="group flex w-full cursor-pointer items-center justify-between gap-4 rounded-lg px-2.5 py-2.5 text-left transition-colors duration-150 hover:bg-neutral-100/80 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-neutral-900 dark:hover:bg-neutral-900/80 dark:focus-visible:ring-white"
+                class="group -mx-2.5 flex w-[calc(100%+1.25rem)] cursor-pointer items-center justify-between gap-4 rounded-lg px-2.5 py-2.5 text-left transition-colors hover:bg-neutral-100/80 focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-neutral-950 dark:hover:bg-neutral-900/80 dark:focus-visible:outline-white"
                 :class="
                     selectedId === item.id ? 'bg-neutral-100/90 dark:bg-neutral-900/90' : undefined
                 "
@@ -53,18 +53,18 @@ const emit = defineEmits<{
             >
                 <div class="flex min-w-0 flex-1 items-start gap-2.5">
                     <span
-                        class="mt-1.5 h-2 w-2 shrink-0 rounded-full"
+                        class="mt-1.5 size-2 shrink-0 rounded-full"
                         :class="securitySeverityDotClass(item.severity)"
                         aria-hidden="true"
                     />
                     <div class="min-w-0 flex-1">
                         <p
-                            class="truncate text-[14px] font-medium text-neutral-950 dark:text-white"
+                            class="truncate text-[14px]/5 font-medium text-neutral-950 dark:text-white"
                         >
                             {{ normalizeIncidentTitle(item) }}
                         </p>
                         <div
-                            class="mt-0.5 flex flex-wrap items-center gap-x-1.5 gap-y-0.5 text-[13px] text-neutral-500 dark:text-neutral-400"
+                            class="mt-0.5 flex flex-wrap items-center gap-x-1.5 gap-y-0.5 text-[13px]/5 text-neutral-500 dark:text-neutral-400"
                         >
                             <span>{{ formatSecurityCategory(item.category) }}</span>
                             <template
@@ -87,7 +87,7 @@ const emit = defineEmits<{
                 </div>
 
                 <div
-                    class="hidden shrink-0 items-center gap-3 text-[13px] tabular-nums text-neutral-500 sm:flex dark:text-neutral-400"
+                    class="hidden shrink-0 items-center gap-3 whitespace-nowrap text-[13px]/5 tabular-nums text-neutral-500 sm:flex dark:text-neutral-400"
                 >
                     <span>{{ formatIncidentStatus(item.status) }}</span>
                     <span>{{ item.occurrence_count }}x</span>
@@ -96,7 +96,7 @@ const emit = defineEmits<{
                     </span>
                     <UIcon
                         name="i-ph-caret-right"
-                        class="size-3.5 text-neutral-400 transition-transform duration-150 group-hover:translate-x-0.5 dark:text-neutral-600"
+                        class="size-3.5 text-neutral-400 group-hover:text-neutral-700 dark:text-neutral-600 dark:group-hover:text-neutral-300"
                         aria-hidden="true"
                     />
                 </div>

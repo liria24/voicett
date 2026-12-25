@@ -273,7 +273,7 @@ const chartDefinition = computed(() => {
             ticks: {
                 values: xTickValues.value,
                 line: false as const,
-                padding: 8,
+                padding: 10,
                 format: (v: number) => props.labels[Math.round(v)] ?? "",
             },
             tickLabels: {
@@ -360,7 +360,7 @@ const chartDefinition = computed(() => {
                     },
                 },
             },
-            margin: { top: 10, right: 42, bottom: 24 },
+            margin: { top: 10, right: 44, bottom: 28, left: 40 },
         });
     }
 
@@ -378,7 +378,7 @@ const chartDefinition = computed(() => {
             x: xScaleConfig,
             y: yScaleConfig,
         },
-        margin: { top: 10, right: 20, bottom: 24 },
+        margin: { top: 10, right: 20, bottom: 28, left: 40 },
     });
 });
 
@@ -525,7 +525,7 @@ function buildTooltipDisplay(points: readonly ChartPoint<unknown>[]): TooltipDis
         :ui="{
             root: 'select-none tabular-nums',
             tooltip:
-                'min-w-41 rounded-lg border border-neutral-200 bg-white/95 px-3 py-2 text-[13px] shadow-sm backdrop-blur-sm ring-0 dark:border-neutral-800 dark:bg-neutral-950/95',
+                'min-w-41 rounded-lg border border-neutral-200 bg-white/95 px-3 py-2 text-[13px]/5 shadow-md backdrop-blur-sm ring-0 dark:border-neutral-800 dark:bg-neutral-950/95',
         }"
     >
         <template #tooltip="{ points }">

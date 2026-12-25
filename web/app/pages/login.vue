@@ -125,7 +125,7 @@ async function signInWithDiscord(): Promise<void> {
 
 <template>
     <main
-        class="flex min-h-screen flex-col items-center justify-center bg-neutral-50 px-4 py-12 dark:bg-black"
+        class="flex min-h-screen flex-col items-center justify-center bg-neutral-100 px-4 py-12 dark:bg-black"
     >
         <div class="w-full max-w-90">
             <div
@@ -134,12 +134,12 @@ async function signInWithDiscord(): Promise<void> {
                 <div class="flex items-center gap-2.5">
                     <BrandIcon size="md" />
                     <h1
-                        class="text-[26px] font-semibold leading-tight tracking-[-0.03em] text-neutral-950 dark:text-white"
+                        class="text-trim text-[26px] font-semibold leading-tight tracking-[-0.03em] text-neutral-950 dark:text-white"
                     >
                         voicett
                     </h1>
                 </div>
-                <p class="mt-1.5 text-[14px] text-neutral-500 dark:text-neutral-400">
+                <p class="mt-2 text-[14px]/5 text-neutral-500 dark:text-neutral-400">
                     {{ hasOAuthQuery ? "Authorize MCP client" : "Owner console" }}
                 </p>
 
@@ -147,6 +147,7 @@ async function signInWithDiscord(): Promise<void> {
                     v-if="clientError || queryErrorMessage"
                     color="error"
                     variant="subtle"
+                    icon="i-ph-warning-circle"
                     :description="clientError ?? queryErrorMessage ?? undefined"
                     class="mt-6"
                 />
@@ -177,14 +178,14 @@ async function signInWithDiscord(): Promise<void> {
                 />
             </div>
 
-            <div class="mt-4 flex items-center justify-center gap-4">
+            <div class="mt-4 flex items-center justify-center gap-3">
                 <UButton
                     to="/uptime"
                     color="neutral"
                     variant="link"
                     size="sm"
                     label="Status"
-                    class="text-neutral-500 hover:text-neutral-950 dark:text-neutral-400 dark:hover:text-white"
+                    class="h-auto px-0 py-1 text-neutral-500 hover:text-neutral-950 dark:text-neutral-400 dark:hover:text-white"
                 />
                 <span class="text-neutral-300 dark:text-neutral-700" aria-hidden="true">·</span>
                 <UButton
@@ -195,7 +196,7 @@ async function signInWithDiscord(): Promise<void> {
                     size="sm"
                     trailing-icon="i-ph-arrow-up-right"
                     label="Invite bot"
-                    class="text-neutral-500 hover:text-neutral-950 dark:text-neutral-400 dark:hover:text-white"
+                    class="h-auto px-0 py-1 text-neutral-500 hover:text-neutral-950 dark:text-neutral-400 dark:hover:text-white"
                 />
             </div>
         </div>

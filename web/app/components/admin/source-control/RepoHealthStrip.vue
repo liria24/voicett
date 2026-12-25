@@ -32,7 +32,7 @@ const emit = defineEmits<{
         <div
             v-for="repo in repos"
             :key="repo.full_name"
-            class="group relative flex min-h-20.5 flex-col justify-between transition-colors duration-150"
+            class="group relative flex min-h-22 flex-col justify-between transition-colors"
             :class="
                 selectedRepo === repo.full_name
                     ? 'bg-neutral-100 ring-1 ring-inset ring-neutral-900/15 dark:bg-neutral-900 dark:ring-white/20'
@@ -42,12 +42,12 @@ const emit = defineEmits<{
             <button
                 type="button"
                 :aria-pressed="selectedRepo === repo.full_name"
-                class="flex h-full w-full cursor-pointer flex-col justify-between p-4 pr-10 text-left focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-neutral-900 dark:focus-visible:ring-white"
+                class="flex h-full w-full cursor-pointer flex-col justify-between p-4 pe-11 text-left focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-neutral-950 sm:p-5 sm:pe-11 dark:focus-visible:outline-white"
                 @click="emit('selectRepo', repo.full_name)"
             >
                 <div class="flex min-w-0 items-center gap-2">
                     <span
-                        class="h-2 w-2 shrink-0 rounded-full"
+                        class="size-2 shrink-0 rounded-full"
                         :class="
                             repo.error
                                 ? 'bg-amber-500'
@@ -57,12 +57,12 @@ const emit = defineEmits<{
                         "
                     />
                     <span
-                        class="truncate text-[14px] font-semibold text-neutral-950 dark:text-white"
+                        class="truncate text-[14px]/5 font-semibold text-neutral-950 dark:text-white"
                     >
                         {{ repo.name }}
                     </span>
                     <span
-                        class="shrink-0 text-[13px]"
+                        class="shrink-0 text-[13px]/5"
                         :class="
                             selectedRepo === repo.full_name
                                 ? 'text-neutral-600 dark:text-neutral-300'
@@ -73,14 +73,14 @@ const emit = defineEmits<{
                     </span>
                     <span
                         v-if="selectedRepo === repo.full_name"
-                        class="shrink-0 text-[13px] font-medium text-neutral-950 dark:text-white"
+                        class="shrink-0 text-[13px]/5 font-medium text-neutral-950 dark:text-white"
                     >
                         · Active
                     </span>
                 </div>
 
                 <p
-                    class="mt-2 w-full truncate text-[13px] tabular-nums"
+                    class="mt-2.5 w-full truncate text-[13px]/5 tabular-nums"
                     :class="
                         repo.error
                             ? 'text-amber-700 dark:text-amber-400'
@@ -121,7 +121,7 @@ const emit = defineEmits<{
                 :href="repo.url"
                 target="_blank"
                 rel="noopener noreferrer"
-                class="absolute right-3 top-3 inline-flex items-center rounded p-1 text-neutral-500 transition-colors duration-150 hover:text-neutral-950 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-neutral-900 dark:text-neutral-400 dark:hover:text-white dark:focus-visible:ring-white"
+                class="touch-target absolute inset-e-3.5 top-3.5 inline-flex items-center rounded p-1 text-neutral-500 transition-colors hover:text-neutral-950 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-neutral-950 dark:text-neutral-400 dark:hover:text-white dark:focus-visible:outline-white"
                 :aria-label="`Open ${repo.full_name} on GitHub`"
             >
                 <UIcon name="i-ph-arrow-up-right" class="size-4" />

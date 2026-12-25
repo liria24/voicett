@@ -5,7 +5,7 @@
 :root {
     color-scheme: light;
     --ui-header-height: 3.5rem;
-    --ui-bg: #fafafa;
+    --ui-bg: #f5f5f5;
     --ui-bg-muted: #f5f5f5;
     --ui-bg-elevated: #f5f5f5;
     --ui-bg-accented: #e5e5e5;
@@ -84,7 +84,88 @@ body {
         -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
     background-color: var(--ui-bg);
     color: var(--ui-text);
-    -webkit-font-smoothing: antialiased;
+    font-variant-ligatures: common-ligatures contextual;
+}
+
+/* Optical cap-to-alphabetic trim for non-truncated English/numeric UI chrome.
+ * Never combine with `truncate` (`overflow: hidden`) or CJK/user-generated copy. */
+@utility text-trim {
+    text-box: trim-both cap alphabetic;
+}
+
+/* Monospace uppercase section micro-heading and table header style. */
+@utility text-micro {
+    font-family: "Geist Mono", ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+    font-size: 0.6875rem;
+    line-height: 1rem;
+    font-weight: 500;
+    letter-spacing: 0.06em;
+    text-transform: uppercase;
+}
+
+/* Disambiguated glyphs (ss02 + slashed zero) scoped strictly to identifiers. */
+@utility font-id {
+    font-family: "Geist Mono", ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+    font-feature-settings:
+        "ss02" 1,
+        "zero" 1;
+    font-variant-numeric: slashed-zero tabular-nums;
+}
+
+/* Hide horizontal scrollbar on tablists so it never obscures the active underline. */
+@utility no-scrollbar {
+    scrollbar-width: none;
+    &::-webkit-scrollbar {
+        display: none;
+    }
+}
+
+/* Expand touch hit target to ~44px on coarse pointers without altering visual size. */
+@utility touch-target {
+    position: relative;
+    &::after {
+        content: "";
+        position: absolute;
+        inset: -6px;
+    }
+    @media (pointer: fine) {
+        &::after {
+            display: none;
+        }
+    }
+}
+
+/* Shared monochrome data table discipline for Admin Console. */
+.voicett-admin-table {
+    width: 100%;
+    border-collapse: collapse;
+    text-align: left;
+    font-size: 0.875rem;
+    line-height: 1.25rem;
+}
+
+.voicett-admin-table > thead > tr {
+    border-bottom: 1px solid var(--ui-border);
+}
+
+.voicett-admin-table > thead > tr > th {
+    padding-bottom: 0.625rem;
+    font-family: "Geist Mono", ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+    font-size: 0.6875rem;
+    line-height: 1rem;
+    font-weight: 500;
+    letter-spacing: 0.06em;
+    text-transform: uppercase;
+    white-space: nowrap;
+    color: var(--ui-text-muted);
+}
+
+.voicett-admin-table > tbody > tr + tr {
+    border-top: 1px solid var(--ui-border-muted);
+}
+
+.voicett-admin-table > tbody > tr:last-child > td {
+    padding-bottom: 0;
 }
 
 /* @lucasmarkes/hairline monochrome tokens matched to Admin Console card & canvas surfaces. */
@@ -233,8 +314,9 @@ body {
 }
 
 .voicett-feedback-markdown .comark-content :where(code):not(pre code) {
-    font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+    font-family: "Geist Mono", ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
     font-size: 0.8125rem;
+    font-variant-numeric: slashed-zero tabular-nums;
     background: var(--ui-bg-muted);
     border: 1px solid var(--ui-border);
     border-radius: 0.3125rem;
@@ -248,7 +330,7 @@ body {
     border-radius: 0.5rem;
     background: var(--ui-bg-muted);
     padding: 0.625rem 0.75rem;
-    font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+    font-family: "Geist Mono", ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
     font-size: 0.8125rem;
     line-height: 1.55;
 }

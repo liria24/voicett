@@ -74,6 +74,7 @@ const {
             v-if="errorMessage"
             color="error"
             variant="subtle"
+            icon="i-ph-warning-circle"
             :description="errorMessage"
             class="mb-6"
         />
@@ -82,15 +83,17 @@ const {
             v-else-if="core && !core.configured"
             color="neutral"
             variant="outline"
+            icon="i-ph-info"
             title="Core billing not configured."
             description="Set RAILWAY_API_TOKEN and RAILWAY_PROJECT_ID to load Core billing and resource metrics."
-            class="mb-6 bg-white dark:bg-neutral-950"
+            class="mb-6 bg-neutral-50 dark:bg-neutral-900/70"
         />
 
         <UAlert
             v-else-if="core?.error"
             color="warning"
             variant="subtle"
+            icon="i-ph-warning"
             title="Partial Core cost data."
             :description="core.error"
             class="mb-6"

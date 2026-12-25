@@ -113,18 +113,25 @@ function handleSubmit(): void {
     >
         <template #body>
             <div class="space-y-4">
-                <UAlert v-if="error" color="error" variant="subtle" :description="error" />
+                <UAlert
+                    v-if="error"
+                    color="error"
+                    variant="subtle"
+                    icon="i-ph-warning-circle"
+                    :description="error"
+                />
 
                 <div>
                     <label
                         for="feedback-issue-title"
-                        class="mb-1.5 block text-[13px] font-medium text-neutral-700 dark:text-neutral-300"
+                        class="mb-1.5 block text-[13px]/5 font-medium text-neutral-700 dark:text-neutral-300"
                     >
                         Title
                     </label>
                     <UInput
                         id="feedback-issue-title"
                         v-model="title"
+                        size="sm"
                         placeholder="Issue title"
                         class="w-full"
                         :disabled="submitting"
@@ -134,13 +141,14 @@ function handleSubmit(): void {
                 <div>
                     <label
                         for="feedback-issue-labels"
-                        class="mb-1.5 block text-[13px] font-medium text-neutral-700 dark:text-neutral-300"
+                        class="mb-1.5 block text-[13px]/5 font-medium text-neutral-700 dark:text-neutral-300"
                     >
                         Labels (comma-separated)
                     </label>
                     <UInput
                         id="feedback-issue-labels"
                         v-model="labelsText"
+                        size="sm"
                         placeholder="bug, feedback"
                         class="w-full"
                         :disabled="submitting"
@@ -150,13 +158,14 @@ function handleSubmit(): void {
                 <div>
                     <label
                         for="feedback-issue-body"
-                        class="mb-1.5 block text-[13px] font-medium text-neutral-700 dark:text-neutral-300"
+                        class="mb-1.5 block text-[13px]/5 font-medium text-neutral-700 dark:text-neutral-300"
                     >
                         Body (Markdown)
                     </label>
                     <UTextarea
                         id="feedback-issue-body"
                         v-model="body"
+                        size="sm"
                         :rows="8"
                         class="w-full font-mono text-[13px]"
                         :disabled="submitting"
@@ -176,7 +185,8 @@ function handleSubmit(): void {
             <div class="flex w-full justify-end gap-2">
                 <UButton
                     color="neutral"
-                    variant="outline"
+                    variant="ghost"
+                    size="sm"
                     label="Cancel"
                     :disabled="submitting"
                     @click="open = false"
@@ -184,6 +194,7 @@ function handleSubmit(): void {
                 <UButton
                     color="neutral"
                     variant="solid"
+                    size="sm"
                     icon="i-ph-git-branch"
                     label="Create issue"
                     :loading="submitting"

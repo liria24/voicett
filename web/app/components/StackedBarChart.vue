@@ -49,7 +49,7 @@ const svgWidth = computed(() => renderedSize.value?.width ?? chartWidth.value);
 const svgHeight = computed(() => renderedSize.value?.height ?? chartHeight.value);
 const marginTop = 10;
 const marginRight = 16;
-const marginBottom = 24;
+const marginBottom = 26;
 
 const totals = computed<number[]>(() =>
     props.labels.map((_, idx) => {
@@ -399,30 +399,30 @@ const srAnnouncement = computed(() => {
 
 <template>
     <section
-        class="rounded-xl border border-neutral-200 bg-white p-5 dark:border-neutral-800 dark:bg-neutral-950"
+        class="rounded-xl border border-neutral-200 bg-white p-4 sm:p-5 dark:border-neutral-800 dark:bg-neutral-950"
     >
         <div class="mb-4 flex flex-wrap items-baseline justify-between gap-2">
-            <div class="flex items-baseline gap-2">
-                <h2 class="text-[14px] font-semibold text-neutral-950 dark:text-white">
+            <div class="flex items-baseline gap-2 whitespace-nowrap">
+                <h2 class="text-[14px]/5 font-semibold text-neutral-950 dark:text-white">
                     {{ title }}
                 </h2>
-                <span v-if="subtitle" class="text-[13px] text-neutral-500 dark:text-neutral-400">
+                <span v-if="subtitle" class="text-[13px]/5 text-neutral-500 dark:text-neutral-400">
                     {{ subtitle }}
                 </span>
             </div>
 
-            <div class="flex flex-wrap items-center gap-4 text-[13px]">
+            <div class="flex flex-wrap items-center gap-3.5 text-[13px]/5">
                 <span
                     v-for="s in series"
                     :key="s.id"
-                    class="inline-flex items-center gap-1.5 text-neutral-500 dark:text-neutral-400"
+                    class="inline-flex items-center gap-1.5 whitespace-nowrap text-neutral-500 dark:text-neutral-400"
                 >
                     <span
-                        class="h-2.5 w-2.5 shrink-0 rounded-[2px]"
+                        class="size-2.5 shrink-0 rounded-[2px]"
                         :style="{ backgroundColor: s.color }"
                         aria-hidden="true"
                     />
-                    <span>{{ s.label }}</span>
+                    <span class="text-trim">{{ s.label }}</span>
                 </span>
             </div>
         </div>
@@ -454,7 +454,7 @@ const srAnnouncement = computed(() => {
             <svg
                 ref="svgRef"
                 :viewBox="`0 0 ${svgWidth} ${svgHeight}`"
-                class="block h-full w-full select-none tabular-nums focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-neutral-900 dark:focus-visible:ring-white rounded-md"
+                class="block h-full w-full select-none tabular-nums focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-neutral-950 dark:focus-visible:outline-white rounded-md"
                 role="img"
                 tabindex="0"
                 :aria-label="`${title}. Use left and right arrow keys to inspect time slots.`"
@@ -529,7 +529,7 @@ const srAnnouncement = computed(() => {
             <div
                 v-if="activeSlot"
                 :style="tooltipStyle"
-                class="pointer-events-none absolute top-0 z-20 min-w-44 rounded-lg border border-neutral-200 bg-white/95 px-3 py-2 text-[13px] shadow-sm backdrop-blur-sm dark:border-neutral-800 dark:bg-neutral-950/95"
+                class="pointer-events-none absolute top-0 z-20 min-w-44 rounded-lg border border-neutral-200 bg-white/95 px-3 py-2 text-[13px]/5 shadow-md backdrop-blur-sm dark:border-neutral-800 dark:bg-neutral-950/95"
             >
                 <p class="mb-1.5 font-medium tabular-nums text-neutral-950 dark:text-white">
                     {{ activeSlot.label }}

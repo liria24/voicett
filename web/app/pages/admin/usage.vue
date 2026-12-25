@@ -475,6 +475,7 @@ const guildsPending = computed(
             v-if="errorMessage"
             color="error"
             variant="subtle"
+            icon="i-ph-warning-circle"
             :description="errorMessage"
             class="mb-6"
         />

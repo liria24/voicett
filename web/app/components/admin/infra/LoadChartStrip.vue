@@ -45,35 +45,37 @@ const summaryText = computed(() => {
         class="mt-6 rounded-xl border border-neutral-200 bg-white dark:border-neutral-800 dark:bg-neutral-950"
         aria-label="Core CPU and memory load over the last hour"
     >
-        <div class="flex flex-wrap items-center justify-between gap-x-4 gap-y-1.5 px-5 py-3.5">
+        <div
+            class="flex flex-wrap items-center justify-between gap-x-4 gap-y-1.5 px-4 py-3.5 sm:px-5"
+        >
             <button
                 type="button"
                 :aria-expanded="open"
-                class="flex min-w-0 cursor-pointer flex-wrap items-center gap-x-2.5 gap-y-0.5 text-left focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-neutral-900 dark:focus-visible:ring-white"
+                class="flex min-w-0 cursor-pointer flex-wrap items-center gap-x-2.5 gap-y-0.5 rounded text-left focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-neutral-950 dark:focus-visible:outline-white"
                 @click="emit('update:open', !open)"
             >
                 <span class="inline-flex shrink-0 items-center gap-2 whitespace-nowrap">
                     <UIcon
                         name="i-ph-caret-down"
-                        class="size-4 shrink-0 text-neutral-500 transition-transform duration-200 dark:text-neutral-400"
+                        class="size-4 shrink-0 text-neutral-500 dark:text-neutral-400"
                         :class="open ? 'rotate-0' : '-rotate-90'"
                     />
-                    <span class="text-[14px] font-semibold text-neutral-950 dark:text-white">
+                    <span class="text-[14px]/5 font-semibold text-neutral-950 dark:text-white">
                         Core load (1h)
                     </span>
                     <span
                         v-if="liveSynced"
-                        class="relative inline-flex h-2 w-2 shrink-0"
+                        class="relative inline-flex size-2 shrink-0"
                         title="Synced every 60s while Live logs are active"
                     >
                         <span
                             class="voicett-status-ping absolute inline-flex h-full w-full rounded-full bg-emerald-500"
                         />
-                        <span class="relative inline-flex h-2 w-2 rounded-full bg-emerald-500" />
+                        <span class="relative inline-flex size-2 rounded-full bg-emerald-500" />
                     </span>
                 </span>
                 <span
-                    class="truncate text-[13px] tabular-nums text-neutral-500 dark:text-neutral-400"
+                    class="truncate text-[13px]/5 tabular-nums text-neutral-500 dark:text-neutral-400"
                 >
                     {{ summaryText }}
                 </span>
@@ -81,7 +83,7 @@ const summaryText = computed(() => {
 
             <ULink
                 to="/admin/cost"
-                class="inline-flex shrink-0 items-center gap-1 text-[13px] font-medium text-neutral-500 transition-colors duration-150 hover:text-neutral-950 dark:text-neutral-400 dark:hover:text-white"
+                class="inline-flex shrink-0 items-center gap-1 whitespace-nowrap rounded text-[13px]/5 font-medium text-neutral-500 transition-colors hover:text-neutral-950 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-neutral-950 dark:text-neutral-400 dark:hover:text-white dark:focus-visible:outline-white"
             >
                 <span>Billing &amp; ranges</span>
                 <UIcon name="i-ph-arrow-right" class="size-3.5" />
@@ -90,7 +92,7 @@ const summaryText = computed(() => {
 
         <div
             v-if="open"
-            class="border-t border-neutral-100 px-5 pb-4 pt-3.5 dark:border-neutral-900"
+            class="border-t border-neutral-100 px-4 py-4 sm:px-5 sm:pb-5 sm:pt-4 dark:border-neutral-900"
         >
             <LineChart
                 title="CPU & Memory"

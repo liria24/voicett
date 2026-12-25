@@ -50,15 +50,6 @@ function parseIncidentQueryId(raw: unknown): number | null {
 
 const { timeZone, timeZoneLabel } = useAdminTimeZone();
 const { syncSecurityIncidentCounts } = useAdminNavBadges();
-const tabElements = new Map<ViewTab, HTMLButtonElement>();
-
-function setTabRef(id: ViewTab, el: unknown): void {
-    if (el instanceof HTMLButtonElement) {
-        tabElements.set(id, el);
-    } else {
-        tabElements.delete(id);
-    }
-}
 
 const filterOptions: readonly SegmentedOption<SecurityIncidentStatusFilter>[] = [
     { value: "active", label: "Active" },
@@ -502,12 +493,12 @@ const openHighPlus = computed(
 );
 
 const workspaceTabs = computed<
-    Array<{ id: ViewTab; label: string; count: number | null; dotClass?: string }>
+    Array<{ id: ViewTab; label: string; count: string; dotClass?: string }>
 >(() => [
     {
         id: "incidents",
         label: "Incidents",
-        count: snapshot.value ? incidents.value.length : null,
+        count: snapshot.value ? formatNumber(incidents.value.length) : "-",
         dotClass:
             openHighPlus.value > 0
                 ? "bg-rose-500"
@@ -518,44 +509,21 @@ const workspaceTabs = computed<
     {
         id: "events",
         label: "Events",
-        count: snapshot.value ? recentEvents.value.length : null,
+        count: snapshot.value ? formatNumber(recentEvents.value.length) : "-",
     },
     {
         id: "origins",
         label: "Origins",
-        count: snapshot.value ? knownOrigins.value.length : null,
+        count: snapshot.value ? formatNumber(knownOrigins.value.length) : "-",
     },
     {
         id: "bot",
         label: "Bot signals",
-        count: botSecurityState.value ? botSecurityState.value.recent_events.length : null,
+        count: botSecurityState.value
+            ? formatNumber(botSecurityState.value.recent_events.length)
+            : "-",
     },
 ]);
-
-function onTabKeyDown(event: KeyboardEvent, currentIndex: number): void {
-    const tabs = workspaceTabs.value;
-    if (tabs.length === 0) {
-        return;
-    }
-    let nextIndex: number;
-    if (event.key === "ArrowRight") {
-        nextIndex = (currentIndex + 1) % tabs.length;
-    } else if (event.key === "ArrowLeft") {
-        nextIndex = (currentIndex - 1 + tabs.length) % tabs.length;
-    } else if (event.key === "Home") {
-        nextIndex = 0;
-    } else if (event.key === "End") {
-        nextIndex = tabs.length - 1;
-    } else {
-        return;
-    }
-    event.preventDefault();
-    const target = tabs[nextIndex];
-    if (target) {
-        selectedTab.value = target.id;
-        tabElements.get(target.id)?.focus();
-    }
-}
 </script>
 
 <template>
@@ -575,7 +543,7 @@ function onTabKeyDown(event: KeyboardEvent, currentIndex: number): void {
                     icon="i-ph-bell-ringing"
                     aria-label="Test alert"
                     :loading="sendingTest"
-                    class="bg-white dark:bg-neutral-950"
+                    class="touch-target bg-white max-sm:size-8 max-sm:justify-center max-sm:px-0 dark:bg-neutral-950"
                     @click="sendTestWebhook"
                 >
                     <span class="hidden sm:inline">Test alert</span>
@@ -587,6 +555,7 @@ function onTabKeyDown(event: KeyboardEvent, currentIndex: number): void {
             v-if="errorMessage"
             color="error"
             variant="subtle"
+            icon="i-ph-warning-circle"
             :description="errorMessage"
             class="mb-6"
         />
@@ -595,6 +564,7 @@ function onTabKeyDown(event: KeyboardEvent, currentIndex: number): void {
             v-if="bannerNotice"
             color="success"
             variant="subtle"
+            icon="i-ph-check-circle"
             :description="bannerNotice"
             class="mb-6"
         />
@@ -637,135 +607,84 @@ function onTabKeyDown(event: KeyboardEvent, currentIndex: number): void {
             />
         </StatGrid>
 
-        <!-- Unified Tabbed Workspace (matching Source Control) -->
-        <section
-            class="mt-6 flex min-h-105 flex-col rounded-xl border border-neutral-200 bg-white dark:border-neutral-800 dark:bg-neutral-950"
+        <AdminTabbedCard
+            v-model="selectedTab"
+            :tabs="workspaceTabs"
+            label="Security views"
+            id-prefix="sec"
+            min-height-class="min-h-105"
+            class="mt-6"
         >
-            <div
-                class="flex flex-col justify-between gap-3 border-b border-neutral-200 px-5 pt-3 sm:flex-row sm:items-center dark:border-neutral-800"
-            >
-                <div
-                    role="tablist"
-                    aria-label="Security views"
-                    class="-mb-px flex items-center gap-5 overflow-x-auto"
-                >
-                    <button
-                        v-for="(tab, idx) in workspaceTabs"
-                        :id="`sec-tab-${tab.id}`"
-                        :key="tab.id"
-                        :ref="(el) => setTabRef(tab.id, el)"
-                        type="button"
-                        role="tab"
-                        :aria-selected="selectedTab === tab.id"
-                        :aria-controls="`sec-panel-${tab.id}`"
-                        :tabindex="selectedTab === tab.id ? 0 : -1"
-                        class="inline-flex shrink-0 cursor-pointer items-center gap-1.5 border-b-2 pb-3 pt-1 text-[14px] font-medium transition-colors duration-150 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-neutral-900 dark:focus-visible:ring-white"
-                        :class="
-                            selectedTab === tab.id
-                                ? 'border-neutral-950 text-neutral-950 dark:border-white dark:text-white'
-                                : 'border-transparent text-neutral-500 hover:text-neutral-900 dark:text-neutral-400 dark:hover:text-neutral-100'
-                        "
-                        @click="selectedTab = tab.id"
-                        @keydown="onTabKeyDown($event, idx)"
-                    >
-                        <span
-                            v-if="tab.dotClass"
-                            class="h-1.5 w-1.5 shrink-0 rounded-full"
-                            :class="tab.dotClass"
-                            aria-hidden="true"
-                        />
-                        <span>{{ tab.label }}</span>
-                        <span
-                            class="text-[13px] tabular-nums"
-                            :class="
-                                selectedTab === tab.id
-                                    ? 'text-neutral-600 dark:text-neutral-300'
-                                    : 'text-neutral-500 dark:text-neutral-400'
-                            "
-                        >
-                            {{ tab.count !== null ? formatNumber(tab.count) : "-" }}
-                        </span>
-                    </button>
-                </div>
-
-                <div class="flex min-h-8 shrink-0 flex-wrap items-center gap-2 pb-3 sm:pb-2.5">
-                    <ResponsiveSegmentedControl
-                        v-if="selectedTab === 'incidents'"
-                        :model-value="selectedFilter"
-                        :options="filterOptions"
-                        label="Filter incident status"
-                        breakpoint="md"
-                        select-class="w-36 bg-white dark:bg-neutral-950"
-                        @update:model-value="loadSecurity($event, false)"
-                    />
-                    <span
-                        v-else-if="selectedTab === 'origins'"
-                        class="text-[13px] text-neutral-500 dark:text-neutral-400"
-                    >
-                        Baseline:
-                        {{ monitor?.baseline_initialized ? "Initialized" : "Pending first cron" }}
-                    </span>
-                    <span
-                        v-else-if="selectedTab === 'bot'"
-                        class="font-mono text-[13px] text-neutral-500 dark:text-neutral-400"
-                    >
-                        {{
-                            botSecurityState?.boot_id
-                                ? `boot ${botSecurityState.boot_id.slice(0, 8)}`
-                                : botTask.loading.value
-                                  ? "loading..."
-                                  : "unavailable"
-                        }}
-                    </span>
-                    <span
-                        v-else-if="selectedTab === 'events'"
-                        class="text-[13px] text-neutral-500 dark:text-neutral-400"
-                    >
-                        Latest audit log
-                    </span>
-                </div>
-            </div>
-
-            <div
-                :id="`sec-panel-${selectedTab}`"
-                role="tabpanel"
-                :aria-labelledby="`sec-tab-${selectedTab}`"
-                class="flex-1 p-5"
-            >
-                <AdminSecurityIncidentsTab
+            <template #controls>
+                <ResponsiveSegmentedControl
                     v-if="selectedTab === 'incidents'"
-                    :incidents="incidents"
-                    :selected-id="selectedIncidentId"
-                    :pending="pending"
-                    :snapshot-now-ms="snapshotNowMs"
-                    @select="selectIncident"
+                    :model-value="selectedFilter"
+                    :options="filterOptions"
+                    label="Filter incident status"
+                    breakpoint="md"
+                    select-class="w-36 bg-white dark:bg-neutral-950"
+                    @update:model-value="loadSecurity($event, false)"
                 />
-
-                <AdminSecurityEventsTab
-                    v-else-if="selectedTab === 'events'"
-                    :events="recentEvents"
-                    :time-zone="timeZone"
-                    :time-zone-label="timeZoneLabel"
-                />
-
-                <AdminSecurityOriginsTab
+                <span
                     v-else-if="selectedTab === 'origins'"
-                    :origins="knownOrigins"
-                    :busy-keys="busyOrigins.busy.value"
-                    :snapshot-now-ms="snapshotNowMs"
-                    @mutate-origin="mutateOrigin"
-                />
+                    class="text-[13px]/5 text-neutral-500 @xl:pe-2 dark:text-neutral-400"
+                >
+                    Baseline:
+                    {{ monitor?.baseline_initialized ? "Initialized" : "Pending first cron" }}
+                </span>
+                <span
+                    v-else-if="selectedTab === 'bot'"
+                    class="font-id text-[13px]/5 text-neutral-500 @xl:pe-2 dark:text-neutral-400"
+                >
+                    {{
+                        botSecurityState?.boot_id
+                            ? `boot ${botSecurityState.boot_id.slice(0, 8)}`
+                            : botTask.loading.value
+                              ? "loading..."
+                              : "unavailable"
+                    }}
+                </span>
+                <span
+                    v-else-if="selectedTab === 'events'"
+                    class="text-[13px]/5 text-neutral-500 @xl:pe-2 dark:text-neutral-400"
+                >
+                    Latest audit log
+                </span>
+            </template>
 
-                <AdminSecurityBotSignalsTab
-                    v-else
-                    :bot-security="botSecurityState"
-                    :bot-security-error="botSecurityError"
-                    :loading="botTask.loading.value"
-                    :snapshot-now-ms="snapshotNowMs"
-                    @retry="loadBotSignals(true)"
-                />
-            </div>
-        </section>
+            <AdminSecurityIncidentsTab
+                v-if="selectedTab === 'incidents'"
+                :incidents="incidents"
+                :selected-id="selectedIncidentId"
+                :pending="pending"
+                :snapshot-now-ms="snapshotNowMs"
+                @select="selectIncident"
+            />
+
+            <AdminSecurityEventsTab
+                v-else-if="selectedTab === 'events'"
+                :events="recentEvents"
+                :time-zone="timeZone"
+                :time-zone-label="timeZoneLabel"
+            />
+
+            <AdminSecurityOriginsTab
+                v-else-if="selectedTab === 'origins'"
+                :origins="knownOrigins"
+                :busy-keys="busyOrigins.busy.value"
+                :snapshot-now-ms="snapshotNowMs"
+                @mutate-origin="mutateOrigin"
+            />
+
+            <AdminSecurityBotSignalsTab
+                v-else
+                :bot-security="botSecurityState"
+                :bot-security-error="botSecurityError"
+                :loading="botTask.loading.value"
+                :snapshot-now-ms="snapshotNowMs"
+                @retry="loadBotSignals(true)"
+            />
+        </AdminTabbedCard>
 
         <AdminSecurityIncidentDetailSlideover
             :incident="activeSlideoverIncident"

@@ -24,11 +24,14 @@ const props = withDefaults(
 const emit = defineEmits<{
     retry: [];
 }>();
+
+const slots = useSlots();
+const hasCustomLayout = computed(() => Boolean(props.figure || props.retryLabel || slots.actions));
 </script>
 
 <template>
     <div
-        v-if="props.figure || props.retryLabel"
+        v-if="hasCustomLayout"
         class="mx-auto flex max-w-sm flex-col items-center justify-center gap-3 text-center"
         :class="props.paddingClass"
     >
@@ -45,29 +48,32 @@ const emit = defineEmits<{
             </ClientOnly>
         </div>
 
-        <p class="text-[13px] text-neutral-500 dark:text-neutral-400">
+        <p class="text-[13px]/5 text-pretty text-neutral-500 dark:text-neutral-400">
             {{ props.description }}
         </p>
 
-        <UButton
-            v-if="props.retryLabel"
-            color="neutral"
-            variant="outline"
-            size="sm"
-            icon="i-ph-arrows-clockwise"
-            :label="props.retryLabel"
-            :loading="props.retrying"
-            class="bg-white dark:bg-neutral-950"
-            @click="emit('retry')"
-        />
+        <div v-if="props.retryLabel || $slots.actions" class="flex flex-wrap justify-center gap-2">
+            <UButton
+                v-if="props.retryLabel"
+                color="neutral"
+                variant="outline"
+                size="sm"
+                icon="i-ph-arrows-clockwise"
+                :label="props.retryLabel"
+                :loading="props.retrying"
+                class="bg-white dark:bg-neutral-950"
+                @click="emit('retry')"
+            />
+            <slot name="actions" />
+        </div>
     </div>
     <UEmpty
         v-else
         variant="naked"
         :description="props.description"
         :ui="{
-            root: props.paddingClass,
-            description: 'text-[13px] text-neutral-500 dark:text-neutral-400',
+            root: ['p-0 sm:p-0 lg:p-0', props.paddingClass],
+            description: 'text-[13px]/5 text-pretty text-neutral-500 dark:text-neutral-400',
         }"
     />
 </template>
