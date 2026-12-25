@@ -32,7 +32,7 @@ var messagesJA = Messages{
 	JoinPanelTitle:          "### 🔊 ボイスチャンネルへ接続しました",
 	JoinPanelVCOnlyNote:     "（VC 参加者のみ）",
 	JoinPanelBodyFmt:        "接続先 VC: <#%s>\n読み上げ対象: <#%s>%s\nサーバー音量: `%d%%` / 既定速度: `%.2fx`",
-	JoinBtnVoice:            "自分の声",
+	JoinBtnVoice:            "ボイス設定",
 	JoinBtnSkip:             "スキップ",
 	JoinBtnLeave:            "切断",
 	JoinMenuGroupPlayback:   "再生操作",
@@ -75,9 +75,9 @@ var messagesJA = Messages{
 		"`/leave` ボイスチャンネルから切断\n" +
 		"`/skip [all]` 現在再生中の 1 件をスキップ（`all` で待機キューも全消去）\n" +
 		"`/feedback` 不具合報告や機能要望を運営へ送信",
-	HelpSecVoice: "自分のボイス設定",
-	HelpSecVoiceBody: "`/voice` 自分の声設定カードを表示してボタンやメニューから編集\n" +
-		"`/voice [voice] [speed]` 全エンジン横断で声や速度をその場ですぐ変更\n" +
+	HelpSecVoice: "ボイス設定",
+	HelpSecVoiceBody: "`/voice` 読み上げ用のボイス設定カードを表示してボタンやメニューから編集\n" +
+		"`/voice [voice] [speed]` 全エンジン横断で読み上げ音声や速度をその場ですぐ変更\n" +
 		"※ 声の高さ・声質・適用範囲（このサーバー限定／全サーバー共通）・リセットはカードから調整できます。",
 	HelpSecDictSettings: "読み替え辞書・サーバー設定",
 	HelpSecDictBody: "`/dict list` 読み替え辞書の一覧を表示（画面から追加・削除も可能）\n" +
@@ -97,7 +97,7 @@ var messagesJA = Messages{
 		"• **Chibi-TTS / Chibi-Yomi**: Simulacra Inc. — **Apache-2.0** (https://github.com/simulacra-inc/chibi-runtime)\n" +
 		"• **VOICEVOX**: 各キャラクターの利用規約に基づき、必要に応じてクレジット表記（例: `VOICEVOX:ずんだもん`）をご利用ください。詳細なライセンス通知はリポジトリの `THIRD_PARTY_NOTICES.md` を参照してください。",
 
-	VoiceCardTitle:           "### 🎙️ 自分のボイス設定",
+	VoiceCardTitle:           "### 🎛️ ボイス設定",
 	VoiceAutoAssignedSuffix:  "（自動割り当て）",
 	VoiceSummaryFmt:          "適用元: **%s**\nエンジン: %s\n声: **%s**\n速度: `%.2fx` / サーバー音量: `%d%%`",
 	VoiceDetailPitchFmt:      "声の高さ（共通スケール -5.0〜+5.0）: `%+.1f`\n",
@@ -280,8 +280,8 @@ var messagesJA = Messages{
 	FeedbackCatOther:       "その他",
 	FeedbackCatOtherDesc:   "感想・質問など",
 	FeedbackMessageLabel:   "内容",
-	FeedbackMessagePH:      "再現手順やご要望をできるだけ具体的にご記入ください",
-	FeedbackMessageDescFmt: "最大 %d 文字まで入力できます",
+	FeedbackMessagePH:      "再現手順やご要望をご記入ください（Markdown 対応: **太字**, - 箇条書き, `コード`）",
+	FeedbackMessageDescFmt: "Markdown 記法に対応しています（最大 %d 文字）",
 	FeedbackErrSendFailed:  "❌ フィードバックの送信に失敗しました。時間をおいて再度お試しください。",
 	FeedbackErrMinLenFmt:   "⚠️ 内容は %d 文字以上で入力してください。",
 	FeedbackErrMaxLenFmt:   "⚠️ 内容は %d 文字以内で入力してください。",

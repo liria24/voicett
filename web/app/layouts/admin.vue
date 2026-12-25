@@ -21,6 +21,7 @@ function warmChartChunk(): void {
 
 const route = useRoute();
 const { user, signOut } = useUserSession();
+const { badges, activateNavBadges, refreshNavBadges, resetNavBadges } = useAdminNavBadges();
 
 useHead({
     htmlAttrs: {
@@ -40,56 +41,120 @@ const currentPath = computed(() => {
     return raw || "/";
 });
 
-const primaryNavItems = computed<NavigationMenuItem[]>(() => [
-    {
-        label: "Overview",
-        icon: "i-ph-squares-four",
-        to: "/admin",
-        active: currentPath.value === "/admin",
-    },
-    {
-        label: "Usage",
-        icon: "i-ph-chart-bar",
-        to: "/admin/usage",
-        active: currentPath.value === "/admin/usage",
-    },
-    {
-        label: "Cost",
-        icon: "i-ph-currency-dollar",
-        to: "/admin/cost",
-        active: currentPath.value === "/admin/cost",
-    },
-    {
+const MONO_BADGE_CLASS =
+    "tabular-nums font-medium px-1.5 py-0.5 text-[11px] leading-none rounded-full bg-neutral-100 text-neutral-700 inset-ring inset-ring-neutral-200/80 dark:bg-neutral-800 dark:text-neutral-200 dark:inset-ring-neutral-700/80";
+const ROSE_BADGE_CLASS =
+    "tabular-nums font-medium px-1.5 py-0.5 text-[11px] leading-none rounded-full bg-rose-500/12 text-rose-700 inset-ring inset-ring-rose-500/30 dark:bg-rose-500/20 dark:text-rose-300 dark:inset-ring-rose-500/35";
+const MONO_CHIP_UI = {
+    base: "bg-neutral-900 dark:bg-neutral-100 ring-white dark:ring-neutral-950",
+};
+const ROSE_CHIP_UI = {
+    base: "bg-rose-500 ring-white dark:ring-neutral-950",
+};
+
+function buildPrimaryNavItems(collapsed: boolean): NavigationMenuItem[] {
+    const feedbackOpen = badges.value.feedbackOpen;
+    const securityOpen = badges.value.securityOpen;
+    const securityHighPlus = badges.value.securityOpenHighPlus;
+
+    const feedbackItem: NavigationMenuItem = {
         label: "Feedback",
         icon: "i-ph-chat-text",
         to: "/admin/feedback",
         active: currentPath.value === "/admin/feedback",
-    },
-    {
-        label: "Changelog",
-        icon: "i-ph-megaphone",
-        to: "/admin/changelog",
-        active: currentPath.value === "/admin/changelog",
-    },
-    {
+        ...(feedbackOpen > 0
+            ? collapsed
+                ? {
+                      chip: { color: "neutral", size: "2xs", inset: true, ui: MONO_CHIP_UI },
+                      tooltip: { text: `Feedback · ${feedbackOpen} open` },
+                  }
+                : {
+                      badge: {
+                          label: formatNavBadgeCount(feedbackOpen),
+                          color: "neutral",
+                          variant: "subtle",
+                          class: MONO_BADGE_CLASS,
+                      },
+                  }
+            : {}),
+    };
+
+    const securityIsHigh = securityHighPlus > 0;
+    const securityItem: NavigationMenuItem = {
         label: "Security",
         icon: "i-ph-shield-warning",
         to: "/admin/security",
         active: currentPath.value === "/admin/security",
-    },
-    {
-        label: "Source Control",
-        icon: "i-ph-git-branch",
-        to: "/admin/source-control",
-        active: currentPath.value === "/admin/source-control",
-    },
-    {
-        label: "Infrastructure",
-        icon: "i-ph-hard-drives",
-        to: "/admin/infra",
-        active: currentPath.value === "/admin/infra",
-    },
-]);
+        ...(securityOpen > 0
+            ? collapsed
+                ? {
+                      chip: {
+                          color: securityIsHigh ? "error" : "neutral",
+                          size: "2xs",
+                          inset: true,
+                          ui: securityIsHigh ? ROSE_CHIP_UI : MONO_CHIP_UI,
+                      },
+                      tooltip: {
+                          text: securityIsHigh
+                              ? `Security · ${securityOpen} open (${securityHighPlus} high+)`
+                              : `Security · ${securityOpen} open`,
+                      },
+                  }
+                : {
+                      badge: {
+                          label: formatNavBadgeCount(securityOpen),
+                          color: securityIsHigh ? "error" : "neutral",
+                          variant: "subtle",
+                          class: securityIsHigh ? ROSE_BADGE_CLASS : MONO_BADGE_CLASS,
+                      },
+                  }
+            : {}),
+    };
+
+    return [
+        {
+            label: "Overview",
+            icon: "i-ph-squares-four",
+            to: "/admin",
+            active: currentPath.value === "/admin",
+        },
+        {
+            label: "Usage",
+            icon: "i-ph-chart-bar",
+            to: "/admin/usage",
+            active: currentPath.value === "/admin/usage",
+        },
+        {
+            label: "Cost",
+            icon: "i-ph-currency-dollar",
+            to: "/admin/cost",
+            active: currentPath.value === "/admin/cost",
+        },
+        feedbackItem,
+        {
+            label: "Changelog",
+            icon: "i-ph-megaphone",
+            to: "/admin/changelog",
+            active: currentPath.value === "/admin/changelog",
+        },
+        securityItem,
+        {
+            label: "Source Control",
+            icon: "i-ph-git-branch",
+            to: "/admin/source-control",
+            active: currentPath.value === "/admin/source-control",
+        },
+        {
+            label: "Infrastructure",
+            icon: "i-ph-hard-drives",
+            to: "/admin/infra",
+            active: currentPath.value === "/admin/infra",
+        },
+    ];
+}
+
+const expandedPrimaryNavItems = computed<NavigationMenuItem[]>(() => buildPrimaryNavItems(false));
+const collapsedPrimaryNavItems = computed<NavigationMenuItem[]>(() => buildPrimaryNavItems(true));
 
 const secondaryNavItems: NavigationMenuItem[] = [
     {
@@ -148,6 +213,7 @@ async function handleSignOut(): Promise<void> {
     signingOut.value = true;
     cancelAdminRoutePrefetch();
     adminClientCache.clearAll();
+    resetNavBadges();
     try {
         await signOut({ redirectTo: "/login" });
     } catch {
@@ -160,7 +226,18 @@ async function handleSignOut(): Promise<void> {
 let idleHandle: number | null = null;
 let fallbackTimer: ReturnType<typeof setTimeout> | null = null;
 
+function handleVisibilityChange(): void {
+    if (typeof document !== "undefined" && !document.hidden) {
+        void refreshNavBadges(false);
+    }
+}
+
 onMounted(() => {
+    activateNavBadges();
+    void refreshNavBadges(false);
+    if (typeof document !== "undefined") {
+        document.addEventListener("visibilitychange", handleVisibilityChange);
+    }
     if (chartChunkWarmed || typeof window === "undefined") {
         return;
     }
@@ -179,6 +256,9 @@ onMounted(() => {
 
 onBeforeUnmount(() => {
     cancelAdminRoutePrefetch();
+    if (typeof document !== "undefined") {
+        document.removeEventListener("visibilitychange", handleVisibilityChange);
+    }
     if (
         idleHandle !== null &&
         typeof window !== "undefined" &&
@@ -243,7 +323,7 @@ onBeforeUnmount(() => {
                 >
                     <UNavigationMenu
                         :collapsed="collapsed"
-                        :items="primaryNavItems"
+                        :items="collapsed ? collapsedPrimaryNavItems : expandedPrimaryNavItems"
                         orientation="vertical"
                         color="neutral"
                         variant="pill"

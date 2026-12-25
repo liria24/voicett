@@ -28,11 +28,16 @@ import {
     normalizeMonitorStateRow,
     toIso,
 } from "./config-mappers";
-import { invalidateSecuritySnapshotCache, securitySnapshotCache } from "./types";
+import {
+    invalidateSecuritySnapshotCache,
+    securityCountsCache,
+    securitySnapshotCache,
+} from "./types";
 import type {
     CountRow,
     KnownOriginDbRow,
     SecurityEventDbRow,
+    SecurityIncidentCountsResult,
     SecurityIncidentDbRow,
     SecurityMonitorStateDbRow,
 } from "./types";
@@ -275,6 +280,13 @@ export async function querySecuritySnapshot(
             { snapshot: baseSnapshot, expiresAtMs: nowMs + ttlMs },
             MAX_SNAPSHOT_CACHE_ENTRIES,
         );
+        securityCountsCache.entry = {
+            result: {
+                timestamp: baseSnapshot.timestamp,
+                counts: baseSnapshot.counts,
+            },
+            expiresAtMs: nowMs + ttlMs,
+        };
 
         return {
             ...baseSnapshot,
@@ -318,6 +330,76 @@ export async function querySecuritySummary(
         bot_security: snap.bot_security,
         ...(snap.bot_security_error ? { bot_security_error: snap.bot_security_error } : {}),
     };
+}
+
+/**
+ * Lightweight counts-only reader for sidebar badges. Reuses any fresh snapshot/counts cache entry
+ * when available, runs only a single `GROUP BY` query on cache miss, and returns `null` when D1
+ * is unavailable or errors so callers never overwrite active badge counts with a fabricated `0`.
+ */
+export async function querySecurityIncidentCounts(
+    env: EnvRecord,
+    options?: { refresh?: boolean },
+): Promise<SecurityIncidentCountsResult | null> {
+    const nowMs = Date.now();
+    const nowSec = Math.floor(nowMs / 1000);
+    const db = resolveAppDatabase(env);
+    if (!db) {
+        return null;
+    }
+
+    if (!options?.refresh) {
+        const cachedCounts = securityCountsCache.entry;
+        if (cachedCounts && cachedCounts.expiresAtMs > nowMs) {
+            return cachedCounts.result;
+        }
+        let freshestSnapshot: {
+            timestamp: string;
+            counts: AdminSecuritySnapshot["counts"];
+            expiresAtMs: number;
+        } | null = null;
+        for (const entry of securitySnapshotCache.values()) {
+            if (
+                entry.expiresAtMs > nowMs &&
+                (!freshestSnapshot || entry.expiresAtMs > freshestSnapshot.expiresAtMs)
+            ) {
+                freshestSnapshot = {
+                    timestamp: entry.snapshot.timestamp,
+                    counts: entry.snapshot.counts,
+                    expiresAtMs: entry.expiresAtMs,
+                };
+            }
+        }
+        if (freshestSnapshot) {
+            return {
+                timestamp: freshestSnapshot.timestamp,
+                counts: freshestSnapshot.counts,
+            };
+        }
+    }
+
+    try {
+        const countRows = await db
+            .select({
+                status: securityIncidents.status,
+                severity: securityIncidents.severity,
+                cnt: sql<number>`COUNT(*)`.as("cnt"),
+            })
+            .from(securityIncidents)
+            .groupBy(securityIncidents.status, securityIncidents.severity);
+        const result: SecurityIncidentCountsResult = {
+            timestamp: toIso(nowSec),
+            counts: aggregateCounts(countRows),
+        };
+        securityCountsCache.entry = {
+            result,
+            expiresAtMs: nowMs + SUMMARY_SNAPSHOT_CACHE_TTL_MS,
+        };
+        return result;
+    } catch (err) {
+        console.warn("[security-store] failed to query security incident counts", err);
+        return null;
+    }
 }
 
 export async function pruneExpiredSecurityRows(

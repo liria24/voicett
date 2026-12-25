@@ -83,7 +83,9 @@ func (b *Bot) submitFeedbackLocale(
 		return store.FeedbackEntry{}, "", err
 	}
 
-	msg := strings.TrimSpace(rawMessage)
+	normalized := strings.ReplaceAll(rawMessage, "\r\n", "\n")
+	normalized = strings.ReplaceAll(normalized, "\r", "\n")
+	msg := strings.TrimSpace(normalized)
 	n := utf8.RuneCountInString(msg)
 	if n < feedbackMinMessageRunes {
 		return store.FeedbackEntry{}, fmt.Sprintf(m.FeedbackErrMinLenFmt, feedbackMinMessageRunes), nil

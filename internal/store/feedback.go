@@ -16,7 +16,7 @@ const (
 	FeedbackStatusOpen     = "open"
 	FeedbackStatusResolved = "resolved"
 
-	MaxFeedbackMessageRunes = 1000
+	MaxFeedbackMessageRunes = 2000
 )
 
 // FeedbackEntry represents one user-submitted feedback item persisted in voicett.db.

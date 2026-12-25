@@ -28,6 +28,7 @@ export {
 export {
     fetchOptionalBotSecurity,
     pruneExpiredSecurityRows,
+    querySecurityIncidentCounts,
     querySecuritySnapshot,
     querySecuritySummary,
 } from "./security/snapshot";
@@ -40,6 +41,7 @@ export {
     resetSecuritySnapshotCacheForTest,
     type SecurityEventInput,
     SecurityIncidentConflictError,
+    type SecurityIncidentCountsResult,
     type SecurityIncidentInput,
     type SecurityMonitorStateRow,
 } from "./security/types";

@@ -162,7 +162,7 @@ func BuildJoinPanelComponents(loc i18n.Locale, vcID, textChID snowflake.ID, cfg 
 	items = append(items,
 		discord.NewSmallSeparator(),
 		discord.NewActionRow(
-			discord.NewPrimaryButton(m.JoinBtnVoice, CustomIDJoinOpenVoice).WithEmoji(discord.NewComponentEmoji("🎙️")),
+			discord.NewPrimaryButton(m.JoinBtnVoice, CustomIDJoinOpenVoice).WithEmoji(discord.NewComponentEmoji("🎛️")),
 			discord.NewSecondaryButton(m.JoinBtnSkip, CustomIDJoinSkip).WithEmoji(discord.NewComponentEmoji("⏭️")),
 			discord.NewDangerButton(m.JoinBtnLeave, CustomIDJoinLeave).WithEmoji(discord.NewComponentEmoji("👋")),
 			discord.NewOverflowMenu(

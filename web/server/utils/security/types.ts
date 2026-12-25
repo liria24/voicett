@@ -3,6 +3,7 @@ import type {
     SecurityEventSeverity,
     SecurityEventSource,
     SecurityIncidentCategory,
+    SecurityIncidentCounts,
     SecurityIncidentSeverity,
     SecurityOriginKind,
 } from "../../../shared/types/security";
@@ -118,12 +119,27 @@ export interface CachedSecuritySnapshotEntry {
     expiresAtMs: number;
 }
 
+export interface SecurityIncidentCountsResult {
+    timestamp: string;
+    counts: SecurityIncidentCounts;
+}
+
+export interface CachedSecurityCountsEntry {
+    result: SecurityIncidentCountsResult;
+    expiresAtMs: number;
+}
+
 export const securitySnapshotCache = new Map<string, CachedSecuritySnapshotEntry>();
+export const securityCountsCache: { entry: CachedSecurityCountsEntry | null } = {
+    entry: null,
+};
 
 export function invalidateSecuritySnapshotCache(): void {
     securitySnapshotCache.clear();
+    securityCountsCache.entry = null;
 }
 
 export function resetSecuritySnapshotCacheForTest(): void {
     securitySnapshotCache.clear();
+    securityCountsCache.entry = null;
 }

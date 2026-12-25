@@ -41,6 +41,7 @@ watch(issueModalOpen, (open) => {
 });
 
 const { timeZone } = useAdminTimeZone();
+const { syncFeedbackOpenCount } = useAdminNavBadges();
 const tabElements = new Map<FeedbackFilter, HTMLButtonElement>();
 
 function setTabRef(id: FeedbackFilter, el: unknown): void {
@@ -84,6 +85,7 @@ function applyInitialFeedback(next: AdminFeedbackListResponse | null | undefined
     if (!next || stateRevision > 0) {
         return;
     }
+    syncFeedbackOpenCount(next.counts.open);
     if (selectedFilter.value === "open") {
         data.value = next;
     }
@@ -154,6 +156,7 @@ function attachLinkedIssue(
         items: nextItems,
     };
     data.value = nextSnapshot;
+    syncFeedbackOpenCount(nextSnapshot.counts.open);
     adminClientCache.setFeedback(currentFilter, nextSnapshot);
     adminClientCache.clearFeedbackExcept(currentFilter);
 }
@@ -275,6 +278,7 @@ async function loadFeedback(filter: FeedbackFilter, force = false): Promise<void
                 return;
             }
             adminClientCache.setFeedback(filter, json);
+            syncFeedbackOpenCount(json.counts.open);
             if (selectedFilter.value === filter) {
                 data.value = json;
             }
@@ -306,6 +310,7 @@ async function toggleStatus(item: AdminFeedbackItem): Promise<void> {
             }
             const updated = (await res.json()) as AdminFeedbackUpdateResponse;
             stateRevision++;
+            syncFeedbackOpenCount(updated.counts.open);
             const mergedUpdatedItem: AdminFeedbackItem = {
                 ...updated.item,
                 ...(item.linked_issue ? { linked_issue: item.linked_issue } : {}),
