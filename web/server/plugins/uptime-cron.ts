@@ -91,6 +91,12 @@ export default definePlugin((nitro) => {
 
             // Proactively keep the D1 + Edge Source Control cache warm on staggered minutes (:03 / :07)
             // when the uptime check stayed healthy and within elapsed wall-clock budget.
+            let warmedSourceControl:
+                | Awaited<ReturnType<typeof fetchSourceControlSnapshot>>
+                | undefined;
+            let warmedPackages:
+                | Awaited<ReturnType<typeof fetchSourceControlPackagesSnapshot>>
+                | undefined;
             const scConfig = resolveSourceControlConfig(cronEnv);
             if (scConfig.configured) {
                 const warmupPlan = planScheduledCronWarmups({
@@ -100,24 +106,28 @@ export default definePlugin((nitro) => {
                 });
 
                 if (warmupPlan.runSourceControlWarmup) {
-                    await fetchSourceControlSnapshot(cronEnv, {
-                        state: "open",
-                        refresh: true,
-                        nowMs: controller.scheduledTime,
-                        waitUntil,
-                    }).catch((err: unknown) => {
-                        console.warn("[uptime-cron] source-control cache warmup failed", err);
-                    });
+                    warmedSourceControl =
+                        (await fetchSourceControlSnapshot(cronEnv, {
+                            state: "open",
+                            refresh: true,
+                            nowMs: controller.scheduledTime,
+                            waitUntil,
+                        }).catch((err: unknown) => {
+                            console.warn("[uptime-cron] source-control cache warmup failed", err);
+                            return undefined;
+                        })) ?? undefined;
                 }
 
                 if (warmupPlan.runPackageAuditWarmup) {
-                    await fetchSourceControlPackagesSnapshot(cronEnv, {
-                        refresh: true,
-                        nowMs: controller.scheduledTime,
-                        waitUntil,
-                    }).catch((err: unknown) => {
-                        console.warn("[uptime-cron] package-audit cache warmup failed", err);
-                    });
+                    warmedPackages =
+                        (await fetchSourceControlPackagesSnapshot(cronEnv, {
+                            refresh: true,
+                            nowMs: controller.scheduledTime,
+                            waitUntil,
+                        }).catch((err: unknown) => {
+                            console.warn("[uptime-cron] package-audit cache warmup failed", err);
+                            return undefined;
+                        })) ?? undefined;
                 }
             }
 
@@ -125,6 +135,8 @@ export default definePlugin((nitro) => {
                 scheduledTimeMs: controller.scheduledTime,
                 uptimeResult,
                 waitUntil,
+                sourceControlSnapshot: warmedSourceControl,
+                packagesSnapshot: warmedPackages,
             }).catch((err: unknown) => {
                 console.error("[uptime-cron] security cron checks failed", err);
             });

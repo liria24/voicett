@@ -71,6 +71,12 @@ function isDegradedPackageSnapshot(snapshot: SourceControlPackagesSnapshot): boo
     if (snapshot.error || snapshot.osv_status.status === "error") {
         return true;
     }
+    if (
+        snapshot.osv_status.incomplete === true &&
+        (snapshot.osv_status.detail ?? "").toLowerCase().includes("failed")
+    ) {
+        return true;
+    }
     if (snapshot.dependencies.length === 0) {
         return false;
     }
@@ -139,6 +145,8 @@ export async function readCachedSourceControlPackagesSnapshot(
     options?: {
         nowMs?: number;
         revalidate?: boolean;
+        useMemoryCache?: boolean;
+        useEdgeCache?: boolean;
         waitUntil?: (promise: Promise<unknown>) => void;
     },
 ): Promise<SourceControlPackagesSnapshot | null> {
@@ -154,7 +162,8 @@ export async function readCachedSourceControlPackagesSnapshot(
         nowMs,
         staleGraceMs: PACKAGE_AUDIT_STALE_GRACE_MS,
         env,
-        useEdgeCache: true,
+        useMemoryCache: options?.useMemoryCache ?? true,
+        useEdgeCache: options?.useEdgeCache ?? true,
         waitUntil: options?.waitUntil,
     });
     if (!hit) {

@@ -4,6 +4,8 @@ import { HTTPError } from "vite-hub/server";
 import { extractUserDiscordId, isBotOwner } from "./utils/owner";
 import { getRuntimeEnv, scheduleWaitUntil } from "./utils/runtime-env";
 import {
+    AUTH_401_BURST_THRESHOLD,
+    classifyAuth401BurstSeverity,
     extractRequestNetworkInfo,
     securityBurstTracker,
     shouldSampleBurstIncident,
@@ -36,14 +38,15 @@ export default defineMcpHooks({
             const net = extractRequestNetworkInfo(event);
             const ipKey = net.ipAddress ?? "unknown";
             const hits = securityBurstTracker.record(`mcp_401:${ipKey}`, MCP_AUTH_WINDOW_MS);
-            if (shouldSampleBurstIncident(hits, 5)) {
+            if (shouldSampleBurstIncident(hits, AUTH_401_BURST_THRESHOLD)) {
+                const severity = classifyAuth401BurstSeverity(hits);
                 scheduleSecurityIncident(
                     event,
                     env,
                     {
                         fingerprint: `mcp:401_burst:${ipKey}`,
                         category: "unauthorized_access",
-                        severity: "high",
+                        severity,
                         title: `Unauthenticated MCP access burst (${ipKey})`,
                         description: `Detected ${hits} unauthenticated MCP requests from ${ipKey} within 5 minutes.`,
                         evidence: {

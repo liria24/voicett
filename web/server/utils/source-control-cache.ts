@@ -44,6 +44,7 @@ export interface ReadSwrCacheOptions {
     nowMs: number;
     staleGraceMs: number;
     env?: EnvRecord;
+    useMemoryCache?: boolean;
     useEdgeCache?: boolean;
     waitUntil?: (promise: Promise<unknown>) => void;
 }
@@ -266,20 +267,23 @@ export async function readSwrCache<T>(
 ): Promise<SwrCacheHit<T> | null> {
     const fullKey = compoundKey(options.namespace, options.key);
 
-    const mem = memoryCache.get(fullKey);
-    if (mem) {
-        const check = isUsable(mem, options.nowMs, options.staleGraceMs);
-        if (check.usable) {
-            // Maintain LRU recency on memory cache hit.
-            touchLruMapEntry(memoryCache, fullKey, mem);
-            return {
-                value: mem.value as T,
-                stale: check.stale,
-                layer: "memory",
-            };
+    const useMemoryCache = options.useMemoryCache !== false;
+    if (useMemoryCache) {
+        const mem = memoryCache.get(fullKey);
+        if (mem) {
+            const check = isUsable(mem, options.nowMs, options.staleGraceMs);
+            if (check.usable) {
+                // Maintain LRU recency on memory cache hit.
+                touchLruMapEntry(memoryCache, fullKey, mem);
+                return {
+                    value: mem.value as T,
+                    stale: check.stale,
+                    layer: "memory",
+                };
+            }
+            // Prune expired entry beyond staleGraceMs.
+            memoryCache.delete(fullKey);
         }
-        // Prune expired entry beyond staleGraceMs.
-        memoryCache.delete(fullKey);
     }
 
     const edgeCache = options.useEdgeCache !== false ? getEdgeCache() : null;
@@ -299,11 +303,13 @@ export async function readSwrCache<T>(
                     const envelope = raw as unknown as EdgeEnvelope<T>;
                     const check = isUsable(envelope, options.nowMs, options.staleGraceMs);
                     if (check.usable) {
-                        setMemoryEntry(fullKey, {
-                            value: envelope.value,
-                            fetchedAtMs: envelope.fetchedAtMs,
-                            expiresAtMs: envelope.expiresAtMs,
-                        });
+                        if (useMemoryCache) {
+                            setMemoryEntry(fullKey, {
+                                value: envelope.value,
+                                fetchedAtMs: envelope.fetchedAtMs,
+                                expiresAtMs: envelope.expiresAtMs,
+                            });
+                        }
                         return {
                             value: envelope.value,
                             stale: check.stale,
@@ -323,11 +329,13 @@ export async function readSwrCache<T>(
         if (d1Entry) {
             const check = isUsable(d1Entry, options.nowMs, options.staleGraceMs);
             if (check.usable) {
-                setMemoryEntry(fullKey, {
-                    value: d1Entry.value,
-                    fetchedAtMs: d1Entry.fetchedAtMs,
-                    expiresAtMs: d1Entry.expiresAtMs,
-                });
+                if (useMemoryCache) {
+                    setMemoryEntry(fullKey, {
+                        value: d1Entry.value,
+                        fetchedAtMs: d1Entry.fetchedAtMs,
+                        expiresAtMs: d1Entry.expiresAtMs,
+                    });
+                }
                 if (edgeCache && !check.stale) {
                     const remainingMaxAgeSeconds = Math.max(
                         60,

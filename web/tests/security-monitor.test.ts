@@ -12,7 +12,10 @@ import { resetRailwayCacheForTest } from "../server/utils/railway-client";
 import { getRuntimeEnv } from "../server/utils/runtime-env";
 import { runSecurityCronChecks } from "../server/utils/security-cron";
 import { checkRailwayAnomalies } from "../server/utils/security-cron/infra-check";
+import { checkSupplyChainAlerts } from "../server/utils/security-cron/supply-chain-check";
 import {
+    classifyAuth401BurstSeverity,
+    classifyEdgeProbeSeverity,
     classifyHighRiskProbePath,
     SecurityBurstTracker,
     shouldSampleBurstIncident,
@@ -27,12 +30,22 @@ import {
     readRailwayMemoryPressureMiB,
     recordOwnerSignInSecurity,
     recordSecurityEvent,
+    reportSecurityIncident,
     resetSecuritySnapshotCacheForTest,
     resolveOpenIncidentsByFingerprint,
     updateSecurityIncidentStatus,
     upsertSecurityIncident,
 } from "../server/utils/security-store";
+import {
+    resetSourceControlTierCacheForTest,
+    writeSwrCache,
+} from "../server/utils/source-control-cache";
 import type { GoAdminSecurityResponse } from "../shared/types/security";
+import type {
+    SourceControlPackagesSnapshot,
+    SourceControlSnapshot,
+} from "../shared/types/source-control";
+import { mergeAndDeduplicateSecurityAlerts } from "../shared/utils/security-alerts";
 import { openMigratedTestD1 } from "./helpers/sqlite-d1";
 import type { SqliteTestD1 } from "./helpers/sqlite-d1";
 
@@ -141,6 +154,20 @@ describe("security-request edge classification and burst tracking", () => {
             }
         }
         expect(sampled1).toEqual([1, 3, 10, 25, 50, 100]);
+    });
+
+    test("classifies calibrated 401 burst and edge probe severity tiers accurately", () => {
+        expect(classifyAuth401BurstSeverity(10)).toBe("low");
+        expect(classifyAuth401BurstSeverity(24)).toBe("low");
+        expect(classifyAuth401BurstSeverity(25)).toBe("medium");
+        expect(classifyAuth401BurstSeverity(99)).toBe("medium");
+        expect(classifyAuth401BurstSeverity(100)).toBe("high");
+
+        expect(classifyEdgeProbeSeverity(1)).toBe("low");
+        expect(classifyEdgeProbeSeverity(9)).toBe("low");
+        expect(classifyEdgeProbeSeverity(10)).toBe("medium");
+        expect(classifyEdgeProbeSeverity(49)).toBe("medium");
+        expect(classifyEdgeProbeSeverity(50)).toBe("high");
     });
 
     test("retains Stack #25 Cloudflare Web Cost and multi-repo env keys in getRuntimeEnv", () => {
@@ -906,5 +933,882 @@ describe("security-cron layered detection", () => {
             },
         });
         expect(explicitTriggered).not.toContain("railway:cost_threshold");
+    });
+
+    test("suppresses permanent false_positive CVEs across aliases, preserves them on prune, and enforces 24h dynamic false_positive windows with escalation breakthrough", async () => {
+        resetSecuritySnapshotCacheForTest();
+        const { db } = createTestD1();
+        let webhookCalls = 0;
+        const fakeFetch = async () => {
+            webhookCalls++;
+            return new Response(null, { status: 204 });
+        };
+        const env: EnvRecord = {
+            DB: db,
+            SECURITY_WEBHOOK_URL:
+                "https://discord.com/api/webhooks/123456789012345678/abcdefghijklmnopqrstuvwxyz1234567890",
+        };
+        const t0 = 1_766_600_000;
+
+        // 1. Entity-scoped CVE marked false_positive under RUSTSEC alias permanently suppresses
+        //    canonical GHSA alias with zero webhooks and zero duplicate security_events.
+        const initialCve = await reportSecurityIncident(
+            env,
+            {
+                fingerprint: "cve:liry24/voicevox_core:RUSTSEC-2026-0429",
+                category: "supply_chain",
+                severity: "high",
+                title: "zip: symlink abort",
+                description: "Detected via OSV",
+                nowSec: t0,
+                fetchImpl: fakeFetch,
+            },
+            { source: "supply_chain", eventType: "cve_high_alert", recordEventOnRepeat: false },
+        );
+        expect(initialCve.created).toBe(true);
+        expect(initialCve.notified).toBe(true);
+        expect(webhookCalls).toBe(1);
+
+        await updateSecurityIncidentStatus(
+            env,
+            initialCve.incident!.id,
+            "false_positive",
+            "owner-1",
+            "Not reachable in runtime",
+            t0 + 60,
+        );
+
+        const suppressed = await reportSecurityIncident(
+            env,
+            {
+                fingerprint: "cve:liry24/voicevox_core:GHSA-Q7V9-X93C-XQV3",
+                aliasFingerprints: [
+                    "cve:liry24/voicevox_core:CVE-2026-115909",
+                    "cve:liry24/voicevox_core:RUSTSEC-2026-0429",
+                ],
+                category: "supply_chain",
+                severity: "critical",
+                title: "zip: symlink abort",
+                description: "Detected via OSV",
+                nowSec: t0 + 30 * 86400,
+                fetchImpl: fakeFetch,
+            },
+            { source: "supply_chain", eventType: "cve_high_alert", recordEventOnRepeat: false },
+        );
+        expect(suppressed.suppressed).toBe(true);
+        expect(suppressed.created).toBe(false);
+        expect(suppressed.notified).toBe(false);
+        expect(suppressed.incident?.id).toBe(initialCve.incident!.id);
+        // Permanent false_positive short-circuits with zero D1 writes (occurrence_count unchanged).
+        expect(suppressed.incident?.occurrence_count).toBe(1);
+        expect(webhookCalls).toBe(1);
+
+        const snapSuppressed = await querySecuritySnapshot(env, { status: "all", refresh: true });
+        expect(snapSuppressed.counts.open_total).toBe(0);
+        expect(snapSuppressed.counts.false_positive_total).toBe(1);
+        expect(
+            snapSuppressed.recent_events.filter((e) => e.event_type === "cve_high_alert").length,
+        ).toBe(1);
+
+        // Reopening the permanently suppressed CVE lifts suppression cleanly.
+        await updateSecurityIncidentStatus(env, initialCve.incident!.id, "open", "owner-1");
+        const afterReopen = await reportSecurityIncident(
+            env,
+            {
+                fingerprint: "cve:liry24/voicevox_core:GHSA-Q7V9-X93C-XQV3",
+                aliasFingerprints: ["cve:liry24/voicevox_core:RUSTSEC-2026-0429"],
+                category: "supply_chain",
+                severity: "high",
+                title: "zip: symlink abort",
+                description: "Detected via OSV",
+                nowSec: t0 + 30 * 86400 + 60,
+                fetchImpl: fakeFetch,
+            },
+            { source: "supply_chain", eventType: "cve_high_alert", recordEventOnRepeat: false },
+        );
+        expect(afterReopen.suppressed).toBe(false);
+        expect(afterReopen.incident?.id).toBe(initialCve.incident!.id);
+        expect(afterReopen.incident?.status).toBe("open");
+        // Re-mark false_positive so the pruning check below validates permanent preservation.
+        await updateSecurityIncidentStatus(
+            env,
+            initialCve.incident!.id,
+            "false_positive",
+            "owner-1",
+            "Not reachable in runtime",
+            t0 + 60,
+        );
+
+        // 2. Dynamic burst false_positive suppresses same/lower severity for 24h,
+        //    breaks through immediately on severity escalation, and expires after 24h.
+        const burst = await upsertSecurityIncident(env, {
+            fingerprint: "admin_api:401_burst:198.51.100.77",
+            category: "unauthorized_access",
+            severity: "medium",
+            title: "Admin 401 burst",
+            description: "25 hits",
+            nowSec: t0,
+            fetchImpl: fakeFetch,
+        });
+        expect(burst.created).toBe(true);
+        expect(webhookCalls).toBe(2);
+
+        await updateSecurityIncidentStatus(
+            env,
+            burst.incident!.id,
+            "false_positive",
+            "owner-1",
+            "Known scanner",
+            t0 + 10,
+        );
+
+        const burstMuted = await upsertSecurityIncident(env, {
+            fingerprint: "admin_api:401_burst:198.51.100.77",
+            category: "unauthorized_access",
+            severity: "medium",
+            title: "Admin 401 burst",
+            description: "25 hits again",
+            nowSec: t0 + 3600,
+            fetchImpl: fakeFetch,
+        });
+        expect(burstMuted.suppressed).toBe(true);
+        expect(burstMuted.created).toBe(false);
+        expect(webhookCalls).toBe(2);
+
+        // Escalation medium -> high breaks through 24h mute immediately.
+        const burstEscalated = await upsertSecurityIncident(env, {
+            fingerprint: "admin_api:401_burst:198.51.100.77",
+            category: "unauthorized_access",
+            severity: "high",
+            title: "Admin 401 flood",
+            description: "100 hits",
+            nowSec: t0 + 7200,
+            fetchImpl: fakeFetch,
+        });
+        expect(burstEscalated.suppressed).toBe(false);
+        expect(burstEscalated.created).toBe(true);
+        expect(burstEscalated.notified).toBe(true);
+        expect(webhookCalls).toBe(3);
+
+        // Mark escalated high incident false_positive; after 24h window expires it can reopen.
+        await updateSecurityIncidentStatus(
+            env,
+            burstEscalated.incident!.id,
+            "false_positive",
+            "owner-1",
+            "Cleared",
+            t0 + 7210,
+        );
+        const burstAfter24h = await upsertSecurityIncident(env, {
+            fingerprint: "admin_api:401_burst:198.51.100.77",
+            category: "unauthorized_access",
+            severity: "high",
+            title: "Admin 401 flood next day",
+            description: "100 hits next day",
+            nowSec: t0 + 7210 + 86400 + 1,
+            fetchImpl: fakeFetch,
+        });
+        expect(burstAfter24h.suppressed).toBe(false);
+        expect(burstAfter24h.created).toBe(true);
+        expect(webhookCalls).toBe(4);
+
+        // 3. Acknowledged incident stops repeat notifications even past cooldown.
+        await updateSecurityIncidentStatus(
+            env,
+            burstAfter24h.incident!.id,
+            "acknowledged",
+            "owner-1",
+        );
+        const ackRepeat = await upsertSecurityIncident(env, {
+            fingerprint: "admin_api:401_burst:198.51.100.77",
+            category: "unauthorized_access",
+            severity: "high",
+            title: "Admin 401 flood still ongoing",
+            description: "200 hits",
+            nowSec: t0 + 7210 + 2 * 86400,
+            fetchImpl: fakeFetch,
+        });
+        expect(ackRepeat.notified).toBe(false);
+        expect(webhookCalls).toBe(4);
+
+        // 4. Pruning after 200 days removes dynamic false_positive rows but preserves permanent CVE false_positive rows.
+        await updateSecurityIncidentStatus(
+            env,
+            burstAfter24h.incident!.id,
+            "resolved",
+            "owner-1",
+            undefined,
+            t0 + 7210 + 2 * 86400,
+        );
+        await pruneExpiredSecurityRows(db, t0 + 220 * 86400);
+        const snapPruned = await querySecuritySnapshot(env, { status: "all", refresh: true });
+        expect(snapPruned.incidents.map((i) => i.fingerprint)).toEqual([
+            "cve:liry24/voicevox_core:RUSTSEC-2026-0429",
+        ]);
+    });
+
+    test("keeps DLP audit logs active under temporary suppression, anchors NULL resolved_at to first_seen_at, and retries failed escalation webhooks", async () => {
+        resetSecuritySnapshotCacheForTest();
+        const { sqlite, db } = createTestD1();
+        let webhookCalls = 0;
+        let failWebhook = false;
+        const fakeFetch = async () => {
+            webhookCalls++;
+            return new Response(null, { status: failWebhook ? 503 : 204 });
+        };
+        const env: EnvRecord = {
+            DB: db,
+            SECURITY_WEBHOOK_URL:
+                "https://discord.com/api/webhooks/123456789012345678/abcdefghijklmnopqrstuvwxyz1234567890",
+        };
+        const t0 = 1_766_700_000;
+
+        // 1. DLP incident marked false_positive is NOT permanently muted (expires after 24h)
+        //    and STILL writes security_events audit rows when alwaysRecordEvent is set.
+        const dlp1 = await reportSecurityIncident(
+            env,
+            {
+                fingerprint: "dlp:mcp:changelog:v1-2-0",
+                category: "prompt_injection",
+                severity: "high",
+                title: "Blocked MCP changelog write",
+                description: "Matched token pattern",
+                nowSec: t0,
+                fetchImpl: fakeFetch,
+            },
+            {
+                source: "mcp",
+                eventType: "dlp_changelog_blocked",
+                alwaysRecordEvent: true,
+            },
+        );
+        expect(dlp1.created).toBe(true);
+        await updateSecurityIncidentStatus(
+            env,
+            dlp1.incident!.id,
+            "false_positive",
+            "owner-1",
+            undefined,
+            t0 + 10,
+        );
+
+        const dlpWithin24h = await reportSecurityIncident(
+            env,
+            {
+                fingerprint: "dlp:mcp:changelog:v1-2-0",
+                category: "prompt_injection",
+                severity: "high",
+                title: "Blocked MCP changelog write",
+                description: "Second attempt within 24h",
+                nowSec: t0 + 3600,
+                fetchImpl: fakeFetch,
+            },
+            {
+                source: "mcp",
+                eventType: "dlp_changelog_blocked",
+                alwaysRecordEvent: true,
+            },
+        );
+        expect(dlpWithin24h.suppressed).toBe(true);
+        const snapDlp = await querySecuritySnapshot(env, { status: "all", refresh: true });
+        expect(
+            snapDlp.recent_events.filter((e) => e.event_type === "dlp_changelog_blocked").length,
+        ).toBe(2);
+
+        // After 24h, DLP false_positive expires and re-alerts.
+        const dlpAfter24h = await reportSecurityIncident(
+            env,
+            {
+                fingerprint: "dlp:mcp:changelog:v1-2-0",
+                category: "prompt_injection",
+                severity: "high",
+                title: "Blocked MCP changelog write next day",
+                description: "Exfiltration retry",
+                nowSec: t0 + 86400 + 60,
+                fetchImpl: fakeFetch,
+            },
+            {
+                source: "mcp",
+                eventType: "dlp_changelog_blocked",
+                alwaysRecordEvent: true,
+            },
+        );
+        expect(dlpAfter24h.suppressed).toBe(false);
+        expect(dlpAfter24h.created).toBe(true);
+
+        // 2. Dynamic false_positive with NULL resolved_at anchors to first_seen_at (not sliding last_seen_at).
+        sqlite
+            .prepare(
+                `INSERT INTO security_incidents (
+                    fingerprint, category, severity, status, title, description,
+                    occurrence_count, first_seen_at, last_seen_at, resolved_at
+                ) VALUES ('edge:probe:203.0.113.5', 'unauthorized_access', 'medium', 'false_positive', 'Probe', 'desc', 1, ?, ?, NULL)`,
+            )
+            .run(t0, t0);
+        const midWindow = await upsertSecurityIncident(env, {
+            fingerprint: "edge:probe:203.0.113.5",
+            category: "unauthorized_access",
+            severity: "medium",
+            title: "Probe",
+            description: "Still muted at +20h",
+            nowSec: t0 + 20 * 3600,
+            notify: false,
+        });
+        expect(midWindow.suppressed).toBe(true);
+        // At +25h from first_seen_at (only +5h from bumped last_seen_at), mute MUST have expired.
+        const afterAnchor = await upsertSecurityIncident(env, {
+            fingerprint: "edge:probe:203.0.113.5",
+            category: "unauthorized_access",
+            severity: "medium",
+            title: "Probe",
+            description: "After 24h from first_seen_at",
+            nowSec: t0 + 25 * 3600,
+            notify: false,
+        });
+        expect(afterAnchor.suppressed).toBe(false);
+        expect(afterAnchor.created).toBe(true);
+
+        // 3. Escalation on an acknowledged incident reopens it and clears lastNotifiedAt so a
+        //    transient webhook failure (503) is retried on the next tick instead of being lost.
+        const ackInc = await upsertSecurityIncident(env, {
+            fingerprint: "uptime:discord_disconnected",
+            category: "infra_anomaly",
+            severity: "high",
+            title: "Discord disconnected",
+            description: "Initial high",
+            nowSec: t0,
+            fetchImpl: fakeFetch,
+        });
+        expect(ackInc.notified).toBe(true);
+        await updateSecurityIncidentStatus(env, ackInc.incident!.id, "acknowledged", "owner-1");
+
+        const callsBeforeEscalation = webhookCalls;
+        failWebhook = true;
+        const failedEscalation = await upsertSecurityIncident(env, {
+            fingerprint: "uptime:discord_disconnected",
+            category: "infra_anomaly",
+            severity: "critical",
+            title: "Discord outage escalated",
+            description: "Escalated while webhook returns 503",
+            nowSec: t0 + 120,
+            fetchImpl: fakeFetch,
+        });
+        expect(failedEscalation.escalated).toBe(true);
+        expect(failedEscalation.notified).toBe(false);
+        expect(failedEscalation.incident?.status).toBe("open");
+        expect(failedEscalation.incident?.last_notified_at).toBeUndefined();
+        expect(webhookCalls).toBe(callsBeforeEscalation + 1);
+
+        failWebhook = false;
+        const retryEscalation = await upsertSecurityIncident(env, {
+            fingerprint: "uptime:discord_disconnected",
+            category: "infra_anomaly",
+            severity: "critical",
+            title: "Discord outage escalated",
+            description: "Retry succeeds",
+            nowSec: t0 + 180,
+            fetchImpl: fakeFetch,
+        });
+        expect(retryEscalation.notified).toBe(true);
+        expect(webhookCalls).toBe(callsBeforeEscalation + 2);
+    });
+
+    test("mergeAndDeduplicateSecurityAlerts merges OSV aliases/severity into overlapping GitHub alerts and preserves RUSTSEC false_positive suppression", async () => {
+        const merged = mergeAndDeduplicateSecurityAlerts(
+            [
+                {
+                    repo: "liry24/voicevox_core",
+                    id: "gh-dep-1",
+                    advisory_ids: ["GHSA-Q7V9-X93C-XQV3", "CVE-2026-115909"],
+                    source: "github_dependabot",
+                    kind: "dependency",
+                    severity: "medium",
+                    state: "open",
+                    title: "zip advisory",
+                    package_name: "zip",
+                    ecosystem: "cargo",
+                },
+            ],
+            [
+                {
+                    repo: "liry24/voicevox_core",
+                    id: "osv-1",
+                    advisory_ids: ["RUSTSEC-2026-0429", "CVE-2026-115909", "GHSA-Q7V9-X93C-XQV3"],
+                    source: "osv",
+                    kind: "dependency",
+                    severity: "high",
+                    state: "open",
+                    title: "zip advisory",
+                    package_name: "zip",
+                    ecosystem: "cargo",
+                    fixed_version: "9.0.0",
+                },
+            ],
+        );
+        expect(merged.length).toBe(1);
+        expect(merged[0]?.severity).toBe("high");
+        expect(merged[0]?.fixed_version).toBe("9.0.0");
+        expect(merged[0]?.advisory_ids).toEqual([
+            "GHSA-Q7V9-X93C-XQV3",
+            "CVE-2026-115909",
+            "RUSTSEC-2026-0429",
+        ]);
+
+        // Verify checkSupplyChainAlerts uses merged aliases so an existing RUSTSEC false_positive
+        // stays suppressed even when GitHub Dependabot also reports GHSA-Q7V9-X93C-XQV3.
+        resetSecuritySnapshotCacheForTest();
+        const { db } = createTestD1();
+        const appDb = resolveAppDatabase({ DB: db })!;
+        const env: EnvRecord = { DB: db };
+        const nowMs = Date.UTC(2026, 11, 25, 11, 0, 0);
+        const nowSec = Math.floor(nowMs / 1000);
+
+        const existingRustsec = await upsertSecurityIncident(env, {
+            fingerprint: "cve:liry24/voicevox_core:RUSTSEC-2026-0429",
+            category: "supply_chain",
+            severity: "high",
+            title: "zip: symlink abort",
+            description: "Old RUSTSEC fp",
+            nowSec: nowSec - 3600,
+            notify: false,
+        });
+        await updateSecurityIncidentStatus(
+            env,
+            existingRustsec.incident!.id,
+            "false_positive",
+            "owner-1",
+            "Unreachable",
+            nowSec - 3500,
+        );
+
+        let createdOrNotified = 0;
+        await checkSupplyChainAlerts({
+            db: appDb,
+            env,
+            nowMs,
+            nowSec,
+            sourceControlSnapshot: {
+                configured: true,
+                available: true,
+                can_write: true,
+                fetched_at: new Date(nowMs).toISOString(),
+                cached: false,
+                state: "open",
+                repo: {
+                    owner: "liry24",
+                    name: "voicevox_core",
+                    full_name: "liry24/voicevox_core",
+                    url: "https://github.com/liry24/voicevox_core",
+                },
+                repos: [
+                    {
+                        owner: "liry24",
+                        name: "voicevox_core",
+                        full_name: "liry24/voicevox_core",
+                        url: "https://github.com/liry24/voicevox_core",
+                        available: true,
+                        pull_request_count: 0,
+                        issue_count: 0,
+                        security_alert_count: 1,
+                    },
+                ],
+                pull_requests: [],
+                issues: [],
+                dependency_prs: [],
+                ci_runs: [],
+                security_alerts: [
+                    {
+                        repo: "liry24/voicevox_core",
+                        id: "gh-dep-1",
+                        advisory_ids: ["GHSA-Q7V9-X93C-XQV3", "CVE-2026-115909"],
+                        source: "github_dependabot",
+                        kind: "dependency",
+                        severity: "high",
+                        state: "open",
+                        title: "zip: symlink abort",
+                        package_name: "zip",
+                        ecosystem: "cargo",
+                    },
+                ],
+                security_sources: [
+                    { source: "github_dependabot", status: "ok", count: 1 },
+                    { source: "github_secret_scanning", status: "ok", count: 0 },
+                ],
+            },
+            packagesSnapshot: {
+                configured: true,
+                available: true,
+                fetched_at: new Date(nowMs).toISOString(),
+                cached: false,
+                repo: "liry24/voicevox_core",
+                repos: ["liry24/voicevox_core"],
+                manifests_read: ["liry24/voicevox_core/Cargo.toml"],
+                summary: {
+                    total_direct: 1,
+                    outdated: 0,
+                    major: 0,
+                    minor: 0,
+                    patch: 0,
+                    prerelease: 0,
+                    up_to_date: 1,
+                    unknown: 0,
+                    osv_vulnerabilities: 1,
+                },
+                dependencies: [],
+                osv_alerts: [
+                    {
+                        repo: "liry24/voicevox_core",
+                        id: "osv-1",
+                        advisory_ids: [
+                            "RUSTSEC-2026-0429",
+                            "CVE-2026-115909",
+                            "GHSA-Q7V9-X93C-XQV3",
+                        ],
+                        source: "osv",
+                        kind: "dependency",
+                        severity: "high",
+                        state: "open",
+                        title: "zip: symlink abort",
+                        package_name: "zip",
+                        ecosystem: "cargo",
+                    },
+                ],
+                osv_status: { source: "osv", status: "ok", count: 1 },
+                truncated_lookups: false,
+            },
+            trigger: async (input, meta) => {
+                const res = await reportSecurityIncident(
+                    env,
+                    { ...input, nowSec, notify: false },
+                    meta,
+                );
+                if (!res.suppressed) {
+                    createdOrNotified++;
+                }
+            },
+        });
+        expect(createdOrNotified).toBe(0);
+        const snap = await querySecuritySnapshot(env, { status: "active", refresh: true });
+        expect(snap.incidents.length).toBe(0);
+    });
+
+    test("checkSupplyChainAlerts reads global D1 directly, deduplicates repeat events, and refuses auto-resolve when OSV is incomplete", async () => {
+        resetSecuritySnapshotCacheForTest();
+        resetSourceControlTierCacheForTest();
+        const { db } = createTestD1();
+        const appDb = resolveAppDatabase({ DB: db })!;
+        let webhookCalls = 0;
+        const fakeFetch = async () => {
+            webhookCalls++;
+            return new Response(null, { status: 204 });
+        };
+        const env: EnvRecord = {
+            DB: db,
+            FORGES_GITHUB_APP_ID: "12345",
+            FORGES_GITHUB_INSTALLATION_ID: "67890",
+            FORGES_GITHUB_PRIVATE_KEY:
+                "-----BEGIN PRIVATE KEY-----\ntest\n-----END PRIVATE KEY-----",
+            FORGES_GITHUB_REPOS: "liry24/voicevox_core",
+            SECURITY_WEBHOOK_URL:
+                "https://discord.com/api/webhooks/123456789012345678/abcdefghijklmnopqrstuvwxyz1234567890",
+        };
+        const nowMs = Date.UTC(2026, 11, 25, 10, 0, 0);
+        const nowSec = Math.floor(nowMs / 1000);
+
+        const healthySc: SourceControlSnapshot = {
+            configured: true,
+            available: true,
+            can_write: true,
+            fetched_at: new Date(nowMs).toISOString(),
+            cached: false,
+            state: "open",
+            repo: {
+                owner: "liry24",
+                name: "voicevox_core",
+                full_name: "liry24/voicevox_core",
+                url: "https://github.com/liry24/voicevox_core",
+            },
+            repos: [
+                {
+                    owner: "liry24",
+                    name: "voicevox_core",
+                    full_name: "liry24/voicevox_core",
+                    url: "https://github.com/liry24/voicevox_core",
+                    available: true,
+                    pull_request_count: 0,
+                    issue_count: 0,
+                    security_alert_count: 0,
+                },
+            ],
+            pull_requests: [],
+            issues: [],
+            dependency_prs: [],
+            ci_runs: [],
+            security_alerts: [],
+            security_sources: [
+                { source: "github_dependabot", status: "ok", count: 0 },
+                { source: "github_secret_scanning", status: "ok", count: 0 },
+            ],
+        };
+        const pkgWithZipHigh: SourceControlPackagesSnapshot = {
+            configured: true,
+            available: true,
+            fetched_at: new Date(nowMs).toISOString(),
+            cached: false,
+            repo: "liry24/voicevox_core",
+            repos: ["liry24/voicevox_core"],
+            manifests_read: ["liry24/voicevox_core/Cargo.toml"],
+            summary: {
+                total_direct: 1,
+                outdated: 0,
+                major: 0,
+                minor: 0,
+                patch: 0,
+                prerelease: 0,
+                up_to_date: 1,
+                unknown: 0,
+                osv_vulnerabilities: 1,
+            },
+            dependencies: [],
+            osv_alerts: [
+                {
+                    repo: "liry24/voicevox_core",
+                    id: "liry24/voicevox_core:osv:RUSTSEC-2026-0429:zip",
+                    advisory_ids: ["RUSTSEC-2026-0429", "CVE-2026-115909", "GHSA-Q7V9-X93C-XQV3"],
+                    source: "osv",
+                    kind: "dependency",
+                    severity: "high",
+                    state: "open",
+                    title: "zip: symlink abort",
+                    package_name: "zip",
+                    ecosystem: "cargo",
+                    installed_version: "0.6.3",
+                    fixed_version: "9.0.0",
+                    url: "https://osv.dev/vulnerability/RUSTSEC-2026-0429",
+                },
+            ],
+            osv_status: { source: "osv", status: "ok", count: 1 },
+            truncated_lookups: false,
+        };
+
+        // Write authoritative snapshots to D1.
+        writeSwrCache({
+            namespace: "snapshot",
+            key: "liry24/voicevox_core:open:rw",
+            value: healthySc,
+            nowMs,
+            ttlMs: 120_000,
+            staleGraceMs: 86_400_000,
+            env,
+            useEdgeCache: false,
+        });
+        writeSwrCache({
+            namespace: "packages",
+            key: "liry24/voicevox_core",
+            value: pkgWithZipHigh,
+            nowMs,
+            ttlMs: 6 * 3600_000,
+            staleGraceMs: 48 * 3600_000,
+            env,
+            useEdgeCache: false,
+        });
+        // Poison isolate memory cache with an empty packages snapshot (without writing to D1)
+        // to confirm checkSupplyChainAlerts reads D1 directly and ignores stale isolate memory.
+        writeSwrCache({
+            namespace: "packages",
+            key: "liry24/voicevox_core",
+            value: {
+                ...pkgWithZipHigh,
+                osv_alerts: [],
+                osv_status: { source: "osv", status: "ok", count: 0 },
+            },
+            nowMs,
+            ttlMs: 6 * 3600_000,
+            staleGraceMs: 48 * 3600_000,
+            useEdgeCache: false,
+        });
+
+        const trigger = async (
+            input: Parameters<typeof reportSecurityIncident>[1],
+            meta: Parameters<typeof reportSecurityIncident>[2],
+        ) => {
+            await reportSecurityIncident(env, { ...input, nowSec, fetchImpl: fakeFetch }, meta);
+        };
+
+        // Tick 1: Creates canonical GHSA fingerprint, notifies once, records 1 event.
+        await checkSupplyChainAlerts({
+            db: appDb,
+            env,
+            nowMs,
+            nowSec,
+            fetchImpl: fakeFetch,
+            trigger,
+        });
+        // Tick 2 (+30m): Same CVE still present -> no 2nd webhook, no 2nd security_events row.
+        await checkSupplyChainAlerts({
+            db: appDb,
+            env,
+            nowMs: nowMs + 1800_000,
+            nowSec: nowSec + 1800,
+            fetchImpl: fakeFetch,
+            trigger: async (input, meta) => {
+                await reportSecurityIncident(
+                    env,
+                    { ...input, nowSec: nowSec + 1800, fetchImpl: fakeFetch },
+                    meta,
+                );
+            },
+        });
+
+        const snapAfterTwo = await querySecuritySnapshot(env, { status: "active", refresh: true });
+        expect(snapAfterTwo.incidents.map((i) => i.fingerprint)).toEqual([
+            "cve:liry24/voicevox_core:GHSA-Q7V9-X93C-XQV3",
+        ]);
+        expect(snapAfterTwo.incidents[0]?.occurrence_count).toBe(2);
+        expect(webhookCalls).toBe(1);
+        expect(
+            snapAfterTwo.recent_events.filter((e) => e.event_type === "cve_high_alert").length,
+        ).toBe(1);
+
+        // Incomplete OSV scan (capped details) must NOT auto-resolve open CVE.
+        writeSwrCache({
+            namespace: "packages",
+            key: "liry24/voicevox_core",
+            value: {
+                ...pkgWithZipHigh,
+                osv_alerts: [],
+                osv_status: {
+                    source: "osv",
+                    status: "ok",
+                    incomplete: true,
+                    detail: "Detail lookup capped (7 additional advisories using batch metadata)",
+                    count: 0,
+                },
+            },
+            nowMs: nowMs + 3600_000,
+            ttlMs: 6 * 3600_000,
+            staleGraceMs: 48 * 3600_000,
+            env,
+            useEdgeCache: false,
+        });
+        const resolvedIncomplete = await checkSupplyChainAlerts({
+            db: appDb,
+            env,
+            nowMs: nowMs + 3600_000,
+            nowSec: nowSec + 3600,
+            fetchImpl: fakeFetch,
+            trigger,
+        });
+        expect(resolvedIncomplete).toBe(0);
+        expect(webhookCalls).toBe(1);
+
+        // Clean, complete OSV scan with 0 alerts DOES auto-resolve and sends [RESOLVED].
+        writeSwrCache({
+            namespace: "packages",
+            key: "liry24/voicevox_core",
+            value: {
+                ...pkgWithZipHigh,
+                osv_alerts: [],
+                osv_status: { source: "osv", status: "ok", count: 0 },
+            },
+            nowMs: nowMs + 5400_000,
+            ttlMs: 6 * 3600_000,
+            staleGraceMs: 48 * 3600_000,
+            env,
+            useEdgeCache: false,
+        });
+        const resolvedComplete = await checkSupplyChainAlerts({
+            db: appDb,
+            env,
+            nowMs: nowMs + 5400_000,
+            nowSec: nowSec + 5400,
+            fetchImpl: fakeFetch,
+            trigger,
+        });
+        expect(resolvedComplete).toBe(1);
+        expect(webhookCalls).toBe(2);
+    });
+
+    test("calibrates auth rate_limit (/get-session trusted owner exemption) and localhost OAuth DCR severity", async () => {
+        resetSecuritySnapshotCacheForTest();
+        const { sqlite, db } = createTestD1();
+        const t0Ms = Date.UTC(2026, 11, 25, 2, 0, 0);
+        const env: EnvRecord = { DB: db };
+
+        // Bootstrap with a trusted owner IP.
+        insertAuthSession(
+            sqlite,
+            "base-1",
+            "owner-u",
+            "61.197.223.94",
+            "Firefox/162",
+            t0Ms - 60_000,
+        );
+        await runSecurityCronChecks(env, { scheduledTimeMs: t0Ms });
+
+        // Insert localhost-only OAuth DCR client + various rate_limit rows.
+        const t1Ms = t0Ms + 60_000;
+        insertOauthClient(
+            sqlite,
+            "orca-local",
+            "Orca",
+            '["http://127.0.0.1:63340/callback"]',
+            t1Ms - 5_000,
+        );
+        sqlite
+            .prepare(`INSERT INTO rate_limit (id, key, count, last_request) VALUES (?, ?, ?, ?)`)
+            .run("rl-1", "61.197.223.94|/get-session", 22, t1Ms - 1_000);
+        sqlite
+            .prepare(`INSERT INTO rate_limit (id, key, count, last_request) VALUES (?, ?, ?, ?)`)
+            .run("rl-2", "203.0.113.88|/get-session", 25, t1Ms - 1_000);
+        sqlite
+            .prepare(`INSERT INTO rate_limit (id, key, count, last_request) VALUES (?, ?, ?, ?)`)
+            .run("rl-3", "203.0.113.89|/get-session", 45, t1Ms - 1_000);
+        sqlite
+            .prepare(`INSERT INTO rate_limit (id, key, count, last_request) VALUES (?, ?, ?, ?)`)
+            .run("rl-4", "203.0.113.90|/sign-in/social", 22, t1Ms - 1_000);
+        // Spoofed path ending in /get-session must NOT inherit /get-session exemption.
+        sqlite
+            .prepare(`INSERT INTO rate_limit (id, key, count, last_request) VALUES (?, ?, ?, ?)`)
+            .run("rl-5", "203.0.113.91|/sign-in/get-session", 22, t1Ms - 1_000);
+        // Untrusted /get-session >= 100 escalates to high; 25 benign /get-session rows (count=35)
+        // must NOT starve the lower-count /sign-in/social brute-force alert.
+        sqlite
+            .prepare(`INSERT INTO rate_limit (id, key, count, last_request) VALUES (?, ?, ?, ?)`)
+            .run("rl-6", "203.0.113.92|/get-session", 120, t1Ms - 1_000);
+        for (let i = 0; i < 25; i++) {
+            sqlite
+                .prepare(
+                    `INSERT INTO rate_limit (id, key, count, last_request) VALUES (?, ?, ?, ?)`,
+                )
+                .run(`rl-flood-${i}`, `198.51.100.${100 + i}|/get-session`, 35, t1Ms - 1_000);
+        }
+
+        await runSecurityCronChecks(env, { scheduledTimeMs: t1Ms });
+
+        const snap = await querySecuritySnapshot(env, { status: "active", refresh: true });
+        const byFp = new Map(snap.incidents.map((i) => [i.fingerprint, i]));
+        expect(byFp.get("oauth:new_client:orca-local")?.severity).toBe("low");
+        expect(byFp.has("auth:rate_limit:61.197.223.94|/get-session")).toBe(false);
+        expect(byFp.has("auth:rate_limit:203.0.113.88|/get-session")).toBe(false);
+        expect(byFp.get("auth:rate_limit:203.0.113.89|/get-session")?.severity).toBe("medium");
+        expect(byFp.get("auth:rate_limit:203.0.113.90|/sign-in/social")?.severity).toBe("medium");
+        expect(byFp.get("auth:rate_limit:203.0.113.91|/sign-in/get-session")?.severity).toBe(
+            "medium",
+        );
+        expect(byFp.get("auth:rate_limit:203.0.113.92|/get-session")?.severity).toBe("high");
+
+        // Trusted owner IP /get-session still escalates on extreme loops (100 -> medium, 300 -> high).
+        const t2Ms = t1Ms + 60_000;
+        sqlite
+            .prepare(`UPDATE rate_limit SET count = 320, last_request = ? WHERE id = 'rl-1'`)
+            .run(t2Ms - 1_000);
+        await runSecurityCronChecks(env, { scheduledTimeMs: t2Ms });
+        const snap2 = await querySecuritySnapshot(env, { status: "active", refresh: true });
+        expect(
+            snap2.incidents.find(
+                (i) => i.fingerprint === "auth:rate_limit:61.197.223.94|/get-session",
+            )?.severity,
+        ).toBe("high");
     });
 });

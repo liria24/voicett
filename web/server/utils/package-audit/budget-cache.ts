@@ -10,7 +10,7 @@ import { SOURCE_CONTROL_CACHE_PREFIX } from "../source-control/config";
 
 export const MAX_REGISTRY_LOOKUPS = 80;
 export const MAX_PACKAGE_AUDIT_SUBREQUESTS = 200;
-export const MAX_OSV_DETAIL_FETCHES = 10;
+export const MAX_OSV_DETAIL_FETCHES = 30;
 export const OSV_DETAIL_CACHE_TTL_MS = 24 * 60 * 60 * 1000; // 24 hours
 export const REGISTRY_ITEM_CACHE_TTL_MS = 6 * 60 * 60 * 1000; // 6 hours per-package cache
 export const REGISTRY_NEGATIVE_CACHE_TTL_MS = 60 * 60 * 1000; // 1 hour negative cache for 404/unpublished

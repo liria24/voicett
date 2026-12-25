@@ -2,7 +2,9 @@ import { defineHandler } from "vite-hub/server";
 
 import { getRuntimeEnv } from "../utils/runtime-env";
 import {
+    classifyEdgeProbeSeverity,
     classifyHighRiskProbePath,
+    EDGE_SCANNER_BURST_THRESHOLD,
     extractPathnameFast,
     extractRequestNetworkInfo,
     securityBurstTracker,
@@ -11,7 +13,6 @@ import {
 import { scheduleSecurityIncident } from "../utils/security-store";
 
 const PROBE_WINDOW_MS = 5 * 60_000;
-const SCANNER_BURST_THRESHOLD = 3;
 
 /**
  * Lightweight edge probe detector for autonomous scanners targeting sensitive dotfiles or
@@ -29,10 +30,10 @@ export default defineHandler((event) => {
     const ipKey = net.ipAddress ?? "unknown";
     const count = securityBurstTracker.record(`edge_probe:${ipKey}`, PROBE_WINDOW_MS);
 
-    const sampleThreshold = kind === "secret_probe" ? 1 : SCANNER_BURST_THRESHOLD;
+    const sampleThreshold = kind === "secret_probe" ? 1 : EDGE_SCANNER_BURST_THRESHOLD;
     if (shouldSampleBurstIncident(count, sampleThreshold)) {
         const env = getRuntimeEnv(event);
-        const severity = count >= SCANNER_BURST_THRESHOLD ? "high" : "medium";
+        const severity = classifyEdgeProbeSeverity(count);
         scheduleSecurityIncident(
             event,
             env,

@@ -8,6 +8,8 @@ import type { EnvRecord } from "./env";
 import { extractUserDiscordId, isBotOwner } from "./owner";
 import { createWaitUntil, getRuntimeEnv, scheduleWaitUntil } from "./runtime-env";
 import {
+    AUTH_401_BURST_THRESHOLD,
+    classifyAuth401BurstSeverity,
     extractPathnameFast,
     extractRequestNetworkInfo,
     securityBurstTracker,
@@ -17,7 +19,6 @@ import { recordSecurityEvent, scheduleSecurityIncident } from "./security-store"
 import { VoicettApiError } from "./voicett-client";
 
 const ADMIN_401_WINDOW_MS = 5 * 60_000;
-const ADMIN_401_BURST_THRESHOLD = 5;
 const POSITIVE_INT_STRING_RE = /^[1-9]\d*$/;
 
 /**
@@ -150,14 +151,15 @@ export function defineAdminApiHandler<T>(
             const net = extractRequestNetworkInfo(event);
             const ipKey = net.ipAddress ?? "unknown";
             const hits = securityBurstTracker.record(`admin_401:${ipKey}`, ADMIN_401_WINDOW_MS);
-            if (shouldSampleBurstIncident(hits, ADMIN_401_BURST_THRESHOLD)) {
+            if (shouldSampleBurstIncident(hits, AUTH_401_BURST_THRESHOLD)) {
+                const severity = classifyAuth401BurstSeverity(hits);
                 scheduleSecurityIncident(
                     event,
                     env,
                     {
                         fingerprint: `admin_api:401_burst:${ipKey}`,
                         category: "unauthorized_access",
-                        severity: "high",
+                        severity,
                         title: `Unauthenticated /api/admin scan burst (${ipKey})`,
                         description: `Detected ${hits} unauthenticated requests to admin API endpoints from ${ipKey} within 5 minutes.`,
                         evidence: {

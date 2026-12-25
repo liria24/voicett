@@ -101,6 +101,7 @@ export interface SecurityScannerStatus {
     status: "ok" | "unavailable" | "error";
     detail?: string;
     count: number;
+    incomplete?: boolean;
 }
 
 export interface SourceControlRepoInfo {

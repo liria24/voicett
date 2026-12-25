@@ -82,3 +82,23 @@ Cloudflare Dashboard → **Security → WAF → Rate limiting rules** に追加�
 | `supply_chain`（Secret Scanning / Critical CVE） | 秘密鍵・トークン漏洩または重大脆弱性 | 1. **Secret Scanning** は最優先で該当シークレットを即ローテーション（Discord Token / GitHub App Private Key / Railway Token 等）。<br>2. CVE は `/admin/source-control` で修正バージョンを確認し依存更新 PR をマージする（解消後 Cron が自動クローズします）。 |
 | `infra_anomaly`（連続ダウン・再起動ループ・コスト急増） | OOM / DoS / 障害 / デプロイ失敗 | 1. Railway ログと `/admin/cost` の CPU / Memory / Egress を確認。<br>2. 攻撃起因の負荷であれば Cloudflare Under Attack Mode または Rate Limit を一時強化する。 |
 | `bot_abuse`（DM 拒否・権限拒否・大量 Guild 参加・TTS エラー急増） | Discord Bot 悪用・荒らし | 1. `/admin/security` の **Bot Signals** タブで対象 `guild_id` やイベント種別を確認。<br>2. `/admin/usage` で異常リクエストを出しているギルドを特定する。 |
+
+---
+
+## 5. インシデント抑止・通知ポリシー・検知閾値
+
+アラート疲れと誤検知のフラッピングを防ぐため、以下のルールでライフサイクルと通知を制御します。
+
+- **`false_positive` による再検知抑止**
+  - **エンティティ固有インシデント**（`cve:*`, `secret:*`, `feedback:prompt_injection:*`, `railway:deploy:*`, `oauth:new_client:*`）: `false_positive` に設定すると、手動で `Reopen` するまで同一 fingerprint（CVE は `GHSA-` / `CVE-` / `GO-` / `RUSTSEC-` エイリアス横断）の再起票・通知・監査イベント連打および 180 日自動削除を永続抑止します。
+  - **動的・バースト系インシデント**（`admin_api:*`, `mcp:*`, `edge:probe:*`, `auth:*`, `dlp:*`, `uptime:*`, `railway:cost_threshold`, `railway:memory_pressure`, `go:*`, `bot:*`, `invite:*`）: `false_positive` から 24 時間は同一以下の重要度を抑止します。重要度が上がった場合または 24 時間経過後は再検知します（なお `dlp:*` は抑止中であっても監査イベント `security_events` への記録を継続します）。
+- **Discord Webhook 再通知（クールダウン）**
+  - `acknowledged` にすると、重要度がさらに上昇しない限り定期リマインド通知を停止します（重要度上昇時は `open` に戻し再通知します）。
+  - `supply_chain` の CVE（`cve:*`）は初回検知時と重要度上昇時のみ通知します（`secret:*` のみ未対応 `open` の間 6 時間間隔でリマインド）。
+  - その他の `open` インシデントの再通知間隔は `critical: 1h` / `high: 6h` / `medium: 24h` / `low: 初回のみ` です。
+  - `supply_chain` Cron は同ティックでウォームアップ済みのスナップショット、または PoP ローカルの Edge Cache を経由しないグローバル D1 を直接参照し、OSV 詳細取得が上限到達・失敗した不完全スナップショットでは自動クローズ（`[RESOLVED]` 通知）を実行しません。
+- **アクセス制御・探索系の適正化閾値**
+  - `/api/admin/*`・`/mcp` の未認証 `401` バースト: 5 分間に `10〜24` 件で `low`、`25〜99` 件で `medium`、`100` 件以上で `high`（認証済み非オーナー `403` は 1 件から `high`）。
+  - エッジ `404` 探索（`/.env`, `/wp-login.php` 等）: 5 分間に `1〜9` 件（一般探索は `5〜9` 件）で `low`、`10〜49` 件で `medium`、`50` 件以上で `high`。
+  - Better Auth `rate_limit`: 信頼済み `owner_ip` の `/get-session` は 100 件未満を除外（`100→medium`, `300→high`）。未信頼 IP の `/get-session` は `40→medium`, `100→high`、その他認証パスは `20→medium`, `50→high`。
+  - MCP OAuth DCR（`oauth:new_client:*`）: 外部リダイレクト URI を含む場合は `high`、ループバック専用（`localhost` / `127.0.0.1` / `::1`）は `low`。

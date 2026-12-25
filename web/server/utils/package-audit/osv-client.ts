@@ -4,6 +4,7 @@ import type {
     SourceControlSecurityAlert,
 } from "../../../shared/types/source-control";
 import { sortSecurityAlertsBySeverity } from "../../../shared/utils/security-alerts";
+import { orderCanonicalAdvisoryIds } from "../../../shared/utils/security-suppression";
 import { isRecord } from "../env";
 import { fetchJsonWithTimeout } from "../http-client";
 import { SOURCE_CONTROL_USER_AGENT } from "../source-control/config";
@@ -74,6 +75,7 @@ export async function queryOsvVulnerabilities(
         nowMs?: number;
         waitUntil?: (promise: Promise<unknown>) => void;
         budget?: SubrequestBudget;
+        maxDetailFetches?: number;
     },
 ): Promise<{ alerts: SourceControlSecurityAlert[]; status: SecurityScannerStatus }> {
     const uniqueTargets: Array<{
@@ -272,8 +274,10 @@ export async function queryOsvVulnerabilities(
         return a.id.localeCompare(b.id);
     });
 
-    const selectedUncached = uncachedVulns.slice(0, MAX_OSV_DETAIL_FETCHES);
+    const detailCap = Math.max(0, Math.trunc(options?.maxDetailFetches ?? MAX_OSV_DETAIL_FETCHES));
+    const selectedUncached = uncachedVulns.slice(0, detailCap);
     let skippedDetails = uncachedVulns.length - selectedUncached.length;
+    let failedDetails = 0;
 
     await runWithConcurrency(selectedUncached, 4, async ({ id: vulnId }) => {
         try {
@@ -311,13 +315,16 @@ export async function queryOsvVulnerabilities(
             if (res.ok && isRecord(res.data)) {
                 detailMap.set(vulnId, res.data);
                 writeOsvDetailCache(vulnId, edgeCache, res.data, nowMs, options?.waitUntil, budget);
+            } else {
+                failedDetails++;
             }
         } catch (err) {
+            failedDetails++;
             console.warn("[package-audit] OSV detail fetch failed", vulnId, err);
         }
     });
 
-    const alerts: SourceControlSecurityAlert[] = [];
+    const rawAlerts: Array<{ alert: SourceControlSecurityAlert; hasDetail: boolean }> = [];
     for (const match of matchesByRepoVuln.values()) {
         const detail = detailMap.get(match.id);
         const advisoryIds = new Set<string>([match.id.toUpperCase()]);
@@ -328,6 +335,7 @@ export async function queryOsvVulnerabilities(
                 }
             }
         }
+        const canonicalIds = orderCanonicalAdvisoryIds(Array.from(advisoryIds));
         const summary =
             detail && typeof detail.summary === "string" && detail.summary.trim().length > 0
                 ? detail.summary.trim()
@@ -337,37 +345,127 @@ export async function queryOsvVulnerabilities(
         const published =
             detail && typeof detail.published === "string" ? detail.published : match.modified;
 
-        alerts.push({
-            repo: match.dep.repo || undefined,
-            id: match.dep.repo
-                ? `${match.dep.repo}:osv:${match.id}:${match.dep.name}`
-                : `osv:${match.id}:${match.dep.name}`,
-            advisory_ids: Array.from(advisoryIds),
-            source: "osv",
-            kind: "dependency",
-            severity,
-            state: "open",
-            title: summary,
-            package_name: match.dep.name,
-            ecosystem: match.dep.ecosystem,
-            installed_version: match.dep.currentVersion ?? undefined,
-            fixed_version: fixedVersion,
-            url: `https://osv.dev/vulnerability/${encodeURIComponent(match.id)}`,
-            created_at: published,
+        rawAlerts.push({
+            hasDetail: detail !== undefined,
+            alert: {
+                repo: match.dep.repo || undefined,
+                id: match.dep.repo
+                    ? `${match.dep.repo}:osv:${match.id}:${match.dep.name}`
+                    : `osv:${match.id}:${match.dep.name}`,
+                advisory_ids: canonicalIds,
+                source: "osv",
+                kind: "dependency",
+                severity,
+                state: "open",
+                title: summary,
+                package_name: match.dep.name,
+                ecosystem: match.dep.ecosystem,
+                installed_version: match.dep.currentVersion ?? undefined,
+                fixed_version: fixedVersion,
+                url: `https://osv.dev/vulnerability/${encodeURIComponent(match.id)}`,
+                created_at: published,
+            },
         });
     }
 
-    const sorted = sortSecurityAlertsBySeverity(alerts);
+    // Sort detail-enriched records BEFORE fallback stubs (so a failed/capped "medium" stub never
+    // overrides a real detail-enriched "low" advisory), then highest severity first so aliased
+    // OSV records (e.g. GHSA critical + RUSTSEC medium) merge into the strongest entry.
+    const severityOrder: Record<SourceControlSecurityAlert["severity"], number> = {
+        critical: 0,
+        high: 1,
+        medium: 2,
+        low: 3,
+        unknown: 4,
+    };
+    const sortedBySev = [...rawAlerts]
+        .sort((a, b) => {
+            if (a.hasDetail !== b.hasDetail) {
+                return a.hasDetail ? -1 : 1;
+            }
+            const sevDiff = severityOrder[a.alert.severity] - severityOrder[b.alert.severity];
+            if (sevDiff !== 0) {
+                return sevDiff;
+            }
+            const aTime = a.alert.created_at ? Date.parse(a.alert.created_at) : 0;
+            const bTime = b.alert.created_at ? Date.parse(b.alert.created_at) : 0;
+            const safeATime = Number.isFinite(aTime) ? aTime : 0;
+            const safeBTime = Number.isFinite(bTime) ? bTime : 0;
+            if (safeATime !== safeBTime) {
+                return safeBTime - safeATime;
+            }
+            return a.alert.id.localeCompare(b.alert.id);
+        })
+        .map((r) => r.alert);
+
+    const mergedAlerts: SourceControlSecurityAlert[] = [];
+    const byRepoPkgAlias = new Map<string, SourceControlSecurityAlert>();
+    for (const candidate of sortedBySev) {
+        const scope = `${(candidate.repo ?? "").trim().toLowerCase()}|${(candidate.package_name ?? "").trim().toLowerCase()}`;
+        const matches = new Set<SourceControlSecurityAlert>();
+        for (const id of candidate.advisory_ids) {
+            const hit = byRepoPkgAlias.get(`${scope}|${id}`);
+            if (hit) {
+                matches.add(hit);
+            }
+        }
+        if (matches.size > 0) {
+            // Preserve the highest-priority already-merged alert (sortedBySev order:
+            // detail-enriched first, then highest severity) regardless of advisory_ids order.
+            const matchedList = Array.from(matches).sort(
+                (a, b) => mergedAlerts.indexOf(a) - mergedAlerts.indexOf(b),
+            );
+            const primary = matchedList[0]!;
+            const allIds = [...primary.advisory_ids, ...candidate.advisory_ids];
+            if (!primary.fixed_version && candidate.fixed_version) {
+                primary.fixed_version = candidate.fixed_version;
+            }
+            for (let i = 1; i < matchedList.length; i++) {
+                const redundant = matchedList[i]!;
+                allIds.push(...redundant.advisory_ids);
+                if (severityOrder[redundant.severity] < severityOrder[primary.severity]) {
+                    primary.severity = redundant.severity;
+                }
+                if (!primary.fixed_version && redundant.fixed_version) {
+                    primary.fixed_version = redundant.fixed_version;
+                }
+                const idx = mergedAlerts.indexOf(redundant);
+                if (idx >= 0) {
+                    mergedAlerts.splice(idx, 1);
+                }
+            }
+            primary.advisory_ids = orderCanonicalAdvisoryIds(allIds);
+            for (const id of primary.advisory_ids) {
+                byRepoPkgAlias.set(`${scope}|${id}`, primary);
+            }
+            continue;
+        }
+        mergedAlerts.push(candidate);
+        for (const id of candidate.advisory_ids) {
+            byRepoPkgAlias.set(`${scope}|${id}`, candidate);
+        }
+    }
+
+    const sorted = sortSecurityAlertsBySeverity(mergedAlerts);
+    const incomplete = skippedDetails > 0 || failedDetails > 0;
+    const detailParts: string[] = [];
+    if (skippedDetails > 0) {
+        detailParts.push(
+            `Detail lookup capped (${skippedDetails} additional advisories using batch metadata)`,
+        );
+    }
+    if (failedDetails > 0) {
+        detailParts.push(
+            `Detail lookup failed for ${failedDetails} advisories (using batch metadata)`,
+        );
+    }
     return {
         alerts: sorted,
         status: {
             source: "osv",
             status: "ok",
-            ...(skippedDetails > 0
-                ? {
-                      detail: `Detail lookup capped (${skippedDetails} additional advisories using batch metadata)`,
-                  }
-                : {}),
+            ...(incomplete ? { incomplete: true } : {}),
+            ...(detailParts.length > 0 ? { detail: detailParts.join(" · ") } : {}),
             count: sorted.length,
         },
     };

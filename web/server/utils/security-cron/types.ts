@@ -1,4 +1,8 @@
 import type { GoAdminSecurityResponse } from "../../../shared/types/security";
+import type {
+    SourceControlPackagesSnapshot,
+    SourceControlSnapshot,
+} from "../../../shared/types/source-control";
 import type { EnvRecord } from "../env";
 import type { ReportEventMeta, SecurityIncidentInput } from "../security-store";
 import type { RunUptimeCronResult } from "../uptime-monitor";
@@ -18,6 +22,8 @@ export interface RunSecurityCronOptions {
     fetchImpl?: FetchLike;
     waitUntil?: (promise: Promise<unknown>) => void;
     botSecurityLoader?: (env: EnvRecord) => Promise<GoAdminSecurityResponse>;
+    sourceControlSnapshot?: SourceControlSnapshot;
+    packagesSnapshot?: SourceControlPackagesSnapshot;
 }
 
 export interface RunSecurityCronResult {

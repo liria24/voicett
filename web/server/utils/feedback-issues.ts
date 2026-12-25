@@ -409,6 +409,7 @@ export function checkFeedbackIssueDlp(params: {
                 params.source === "mcp" ? "mcp:create_feedback_issue" : "/api/admin/feedback/issue",
             summary: `Blocked issue creation for feedback #${params.feedbackId}: ${hits.join(", ")}`,
             metadata: { feedback_id: params.feedbackId, rules: hits, client: params.clientName },
+            alwaysRecordEvent: true,
         },
     );
     return hits;

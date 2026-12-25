@@ -7,6 +7,10 @@ import type {
     SecurityIncidentItem,
     SecurityIncidentStatus,
 } from "../../../shared/types/security";
+import {
+    isPermanentSuppressionFingerprint,
+    TEMPORARY_FP_SUPPRESSION_SECONDS,
+} from "../../../shared/utils/security-suppression";
 import { securityIncidents } from "../../databases/default";
 import { executeDrizzleBatch, isUniqueConstraintError, resolveAppDatabase } from "../d1";
 import type { EnvRecord } from "../env";
@@ -37,6 +41,40 @@ import type {
 } from "./types";
 
 const ACTIVE_STATUSES = ["open", "acknowledged"] as const;
+const MAX_CANDIDATE_FINGERPRINTS = 8;
+
+function buildCandidateFingerprints(
+    primary: string,
+    aliases?: readonly string[],
+): [string, ...string[]] {
+    const unique = new Set<string>([primary]);
+    if (aliases) {
+        for (const raw of aliases) {
+            const clean = clampString(raw, 160);
+            if (clean) {
+                unique.add(clean);
+                if (unique.size >= MAX_CANDIDATE_FINGERPRINTS) {
+                    break;
+                }
+            }
+        }
+    }
+    return Array.from(unique) as [string, ...string[]];
+}
+
+function fingerprintMatchCondition(candidates: readonly string[]) {
+    return candidates.length === 1
+        ? eq(securityIncidents.fingerprint, candidates[0]!)
+        : inArray(securityIncidents.fingerprint, [...candidates]);
+}
+
+export interface UpsertSecurityIncidentResult {
+    incident: SecurityIncidentItem | null;
+    created: boolean;
+    notified: boolean;
+    escalated: boolean;
+    suppressed: boolean;
+}
 
 export async function recordSecurityEvent(
     env: EnvRecord,
@@ -59,13 +97,20 @@ export async function recordSecurityEvent(
 export async function upsertSecurityIncident(
     env: EnvRecord,
     input: SecurityIncidentInput,
-): Promise<{ incident: SecurityIncidentItem | null; created: boolean; notified: boolean }> {
+): Promise<UpsertSecurityIncidentResult> {
     const db = resolveAppDatabase(env);
     if (!db) {
-        return { incident: null, created: false, notified: false };
+        return {
+            incident: null,
+            created: false,
+            notified: false,
+            escalated: false,
+            suppressed: false,
+        };
     }
     const nowSec = input.nowSec ?? Math.floor(Date.now() / 1000);
     const fingerprint = clampString(input.fingerprint, 160) ?? "generic";
+    const candidateFingerprints = buildCandidateFingerprints(fingerprint, input.aliasFingerprints);
     const title = clampString(input.title, 200) ?? "Security incident";
     const description = clampString(input.description, 1500) ?? title;
     const evidenceJson = serializeBoundedJson(input.evidence);
@@ -76,7 +121,7 @@ export async function upsertSecurityIncident(
             .from(securityIncidents)
             .where(
                 and(
-                    eq(securityIncidents.fingerprint, fingerprint),
+                    fingerprintMatchCondition(candidateFingerprints),
                     inArray(securityIncidents.status, [...ACTIVE_STATUSES]),
                 ),
             )
@@ -96,6 +141,9 @@ export async function upsertSecurityIncident(
                 .update(securityIncidents)
                 .set({
                     severity: nextSev,
+                    // On severity escalation, reopen acknowledged incidents and clear lastNotifiedAt
+                    // so a transient webhook failure or tick cap never permanently drops the escalation alert.
+                    ...(escalated ? { status: "open", lastNotifiedAt: null } : {}),
                     title,
                     description,
                     evidenceJson: sql`COALESCE(${evidenceJson}, ${securityIncidents.evidenceJson})`,
@@ -106,6 +154,76 @@ export async function upsertSecurityIncident(
                 .returning();
             row = updated;
         } else {
+            const [falsePositive] = await db
+                .select()
+                .from(securityIncidents)
+                .where(
+                    and(
+                        fingerprintMatchCondition(candidateFingerprints),
+                        eq(securityIncidents.status, "false_positive"),
+                    ),
+                )
+                .orderBy(desc(securityIncidents.resolvedAt), desc(securityIncidents.id))
+                .limit(1);
+
+            if (falsePositive) {
+                const isPermanent =
+                    isPermanentSuppressionFingerprint(fingerprint) ||
+                    isPermanentSuppressionFingerprint(falsePositive.fingerprint);
+                // Anchor the 24h window to resolvedAt (or immutable firstSeenAt if resolvedAt is NULL)
+                // so bumping lastSeenAt never slides the mute window forward indefinitely.
+                const suppressedAtSec = Number(
+                    falsePositive.resolvedAt ?? falsePositive.firstSeenAt,
+                );
+                const escalatedBeyondFp =
+                    compareSeverity(
+                        input.severity,
+                        normalizeIncidentSeverity(falsePositive.severity),
+                    ) > 0;
+                const withinTemporaryWindow =
+                    !escalatedBeyondFp &&
+                    nowSec - suppressedAtSec < TEMPORARY_FP_SUPPRESSION_SECONDS;
+
+                if (isPermanent) {
+                    // Permanent entity suppressions (e.g. dismissed CVEs) short-circuit with zero
+                    // D1 writes so 30m polling neither burns writes nor floats muted rows in lists.
+                    return {
+                        incident: mapIncidentRow(falsePositive),
+                        created: false,
+                        notified: false,
+                        escalated: false,
+                        suppressed: true,
+                    };
+                }
+
+                if (withinTemporaryWindow) {
+                    const [updatedFp] = await db
+                        .update(securityIncidents)
+                        .set({
+                            occurrenceCount: sql`${securityIncidents.occurrenceCount} + 1`,
+                            lastSeenAt: nowSec,
+                        })
+                        .where(
+                            and(
+                                eq(securityIncidents.id, falsePositive.id),
+                                eq(securityIncidents.status, "false_positive"),
+                            ),
+                        )
+                        .returning();
+                    if (updatedFp) {
+                        invalidateSecuritySnapshotCache();
+                        return {
+                            incident: mapIncidentRow(updatedFp),
+                            created: false,
+                            notified: false,
+                            escalated: false,
+                            suppressed: true,
+                        };
+                    }
+                    // If the row was concurrently reopened/changed, fall through to normal handling.
+                }
+            }
+
             // Single round-trip INSERT RETURNING; handles rare concurrent race against partial unique index.
             try {
                 const [inserted] = await db
@@ -134,7 +252,7 @@ export async function upsertSecurityIncident(
                     .from(securityIncidents)
                     .where(
                         and(
-                            eq(securityIncidents.fingerprint, fingerprint),
+                            fingerprintMatchCondition(candidateFingerprints),
                             inArray(securityIncidents.status, [...ACTIVE_STATUSES]),
                         ),
                     )
@@ -149,6 +267,7 @@ export async function upsertSecurityIncident(
                         .update(securityIncidents)
                         .set({
                             severity: nextSev,
+                            ...(escalated ? { status: "open", lastNotifiedAt: null } : {}),
                             title,
                             description,
                             evidenceJson: sql`COALESCE(${evidenceJson}, ${securityIncidents.evidenceJson})`,
@@ -163,7 +282,13 @@ export async function upsertSecurityIncident(
         }
 
         if (!row) {
-            return { incident: null, created, notified: false };
+            return {
+                incident: null,
+                created,
+                notified: false,
+                escalated,
+                suppressed: false,
+            };
         }
         invalidateSecuritySnapshotCache();
 
@@ -177,6 +302,9 @@ export async function upsertSecurityIncident(
                 lastNotifiedAtSec: row.lastNotifiedAt ? Number(row.lastNotifiedAt) : null,
                 nowSec,
                 escalated,
+                status: item.status,
+                category: item.category,
+                fingerprint: item.fingerprint,
             });
             if (shouldSend) {
                 const res = await sendDiscordSecurityAlert(env, item, {
@@ -193,10 +321,16 @@ export async function upsertSecurityIncident(
             }
         }
 
-        return { incident: item, created, notified };
+        return { incident: item, created, notified, escalated, suppressed: false };
     } catch (err) {
         console.warn("[security-store] failed to upsert incident", err);
-        return { incident: null, created: false, notified: false };
+        return {
+            incident: null,
+            created: false,
+            notified: false,
+            escalated: false,
+            suppressed: false,
+        };
     }
 }
 
@@ -207,8 +341,20 @@ export async function reportSecurityIncident(
     env: EnvRecord,
     incidentInput: SecurityIncidentInput,
     eventMeta: ReportEventMeta,
-): Promise<{ incident: SecurityIncidentItem | null; created: boolean; notified: boolean }> {
+): Promise<UpsertSecurityIncidentResult> {
     const res = await upsertSecurityIncident(env, incidentInput);
+    if (res.suppressed && !eventMeta.alwaysRecordEvent) {
+        return res;
+    }
+    if (
+        !eventMeta.alwaysRecordEvent &&
+        eventMeta.recordEventOnRepeat === false &&
+        !res.created &&
+        !res.escalated &&
+        !res.notified
+    ) {
+        return res;
+    }
     await recordSecurityEvent(env, {
         occurredAtSec: incidentInput.nowSec,
         source: eventMeta.source,
