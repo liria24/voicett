@@ -47,9 +47,24 @@ interface InfraTopologyState {
 }
 
 const DEFAULT_VIEWPORT: Viewport = { x: 0, y: 0, zoom: 1 };
+const TOUCH_DRAG_THRESHOLD_PX = 5;
 
 export function createInfraTopologyController(): InfraTopologyController {
     return createController<InfraTopologyController>();
+}
+
+function isInteractiveControl(target: Element | null): boolean {
+    if (!target) {
+        return false;
+    }
+    return (
+        target.closest("[data-slot='infra-topology-node']") !== null ||
+        target.closest("button, a, input") !== null
+    );
+}
+
+function isToolbarTarget(target: Element | null): boolean {
+    return target !== null && target.closest("[data-topology-toolbar='true']") !== null;
 }
 
 export const infraTopology = definePrimitive({
@@ -75,8 +90,8 @@ export const infraTopology = definePrimitive({
         const viewport = createViewport<InfraTopologyState>(context, {
             key: "viewport",
             surface: () => context.element("frame"),
-            minZoom: () => 0.55,
-            maxZoom: () => 1.6,
+            minZoom: () => 0.25,
+            maxZoom: () => 2.5,
             set: (next, details) => {
                 context.store.set({ viewport: next });
                 context.options().onViewportChange?.(next, details.reason);
@@ -126,19 +141,97 @@ export const infraTopology = definePrimitive({
             on: {
                 wheel: (event, { api }) => api.viewport.wheel(event),
                 pointerdown: (event, { el, api }) => {
+                    // Touch gestures are coordinated in capture phase inside `bind` so two-finger
+                    // pinch and drag work even when fingers land directly on top of node cards.
+                    if (event.pointerType === "touch") {
+                        return;
+                    }
                     const target = event.target as Element | null;
-                    if (
-                        event.target === el ||
-                        (target !== null &&
-                            target.closest("[data-slot='infra-topology-node']") === null &&
-                            target.closest("button, a, input") === null)
-                    ) {
+                    if (event.target === el || !isInteractiveControl(target)) {
                         api.viewport.pointerdown(event);
                     }
                 },
                 keydown: (event, { api }) => api.viewport.keydown(event),
             },
-            bind: (el, { api }) => api.viewport.bindPan(el),
+            bind: (el, { api }) => {
+                const unbindPan = api.viewport.bindPan(el);
+
+                // Coordinate mobile touch gestures so:
+                // - Single-finger tap on a node selects it
+                // - Single-finger drag anywhere (including starting on a node) pans smoothly
+                // - Two-finger pinch anywhere (even when fingers land on nodes) zooms smoothly
+                interface TrackedTouch {
+                    downEvent: PointerEvent;
+                    handedToViewport: boolean;
+                }
+                const activeTouches = new Map<number, TrackedTouch>();
+
+                const handAllTouchesToViewport = (): void => {
+                    for (const entry of activeTouches.values()) {
+                        if (!entry.handedToViewport) {
+                            entry.handedToViewport = true;
+                            api.viewport.pointerdown(entry.downEvent);
+                        }
+                    }
+                };
+
+                const onTouchPointerDown = (event: PointerEvent): void => {
+                    if (event.pointerType !== "touch") {
+                        return;
+                    }
+                    const target = event.target as Element | null;
+                    if (isToolbarTarget(target)) {
+                        return;
+                    }
+                    const onNode = target !== null && isInteractiveControl(target);
+                    const entry: TrackedTouch = {
+                        downEvent: event,
+                        handedToViewport: false,
+                    };
+                    activeTouches.set(event.pointerId, entry);
+
+                    if (activeTouches.size >= 2 || !onNode) {
+                        handAllTouchesToViewport();
+                    }
+                };
+
+                const onTouchPointerMove = (event: PointerEvent): void => {
+                    if (event.pointerType !== "touch") {
+                        return;
+                    }
+                    const entry = activeTouches.get(event.pointerId);
+                    if (!entry || entry.handedToViewport) {
+                        return;
+                    }
+                    const dx = event.clientX - entry.downEvent.clientX;
+                    const dy = event.clientY - entry.downEvent.clientY;
+                    if (Math.hypot(dx, dy) >= TOUCH_DRAG_THRESHOLD_PX) {
+                        handAllTouchesToViewport();
+                    }
+                };
+
+                const onTouchPointerEnd = (event: PointerEvent): void => {
+                    if (event.pointerType !== "touch") {
+                        return;
+                    }
+                    activeTouches.delete(event.pointerId);
+                };
+
+                const win = el.ownerDocument.defaultView ?? window;
+                el.addEventListener("pointerdown", onTouchPointerDown, { capture: true });
+                el.addEventListener("pointermove", onTouchPointerMove, { capture: true });
+                win.addEventListener("pointerup", onTouchPointerEnd, { capture: true });
+                win.addEventListener("pointercancel", onTouchPointerEnd, { capture: true });
+
+                return () => {
+                    activeTouches.clear();
+                    el.removeEventListener("pointerdown", onTouchPointerDown, { capture: true });
+                    el.removeEventListener("pointermove", onTouchPointerMove, { capture: true });
+                    win.removeEventListener("pointerup", onTouchPointerEnd, { capture: true });
+                    win.removeEventListener("pointercancel", onTouchPointerEnd, { capture: true });
+                    unbindPan();
+                };
+            },
         }),
         world: slot({
             attrs: () => ({
@@ -163,6 +256,7 @@ export const infraTopology = definePrimitive({
                 tabindex: part.api.roving.tabIndex(state, part),
                 "aria-pressed": String(state.value === part.props.value),
                 "data-selected": state.value === part.props.value ? "" : undefined,
+                style: css({ "touch-action": "none" }),
             }),
             press: ({ api, props }, event) => api.select(props.value, "node-press", event),
             on: {

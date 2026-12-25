@@ -122,6 +122,7 @@ function handleRefresh(): void {
         title="Infrastructure"
         :loading="loading || logsLoading"
         :last-updated="lastUpdated"
+        :flush="true"
         @refresh="handleRefresh"
     >
         <template #controls>
@@ -134,26 +135,28 @@ function handleRefresh(): void {
             />
         </template>
 
-        <UAlert
-            v-if="errorMessage"
-            color="error"
-            variant="subtle"
-            icon="i-ph-warning-circle"
-            :description="errorMessage"
-            class="mb-6"
-        />
+        <div
+            v-if="errorMessage || (core?.configured && core.error)"
+            class="border-b border-neutral-200 px-4 py-3 sm:px-6 dark:border-neutral-800"
+        >
+            <UAlert
+                v-if="errorMessage"
+                color="error"
+                variant="subtle"
+                icon="i-ph-warning-circle"
+                :description="errorMessage"
+            />
+            <UAlert
+                v-else-if="core?.configured && core.error"
+                color="warning"
+                variant="subtle"
+                icon="i-ph-warning"
+                title="Partial Core infrastructure data."
+                :description="core.error"
+            />
+        </div>
 
-        <UAlert
-            v-else-if="core?.configured && core.error"
-            color="warning"
-            variant="subtle"
-            icon="i-ph-warning"
-            title="Partial Core infrastructure data."
-            :description="core.error"
-            class="mb-6"
-        />
-
-        <!-- Persistent Collapsible 1h Core Load Strip (collapsed by default so Topology leads) -->
+        <!-- Persistent Collapsible 1h Core Load Strip (flush, no nested card box) -->
         <AdminInfraLoadChartStrip
             v-if="showLoadStrip"
             :open="loadStripOpen"
@@ -164,17 +167,18 @@ function handleRefresh(): void {
             :loading="chartPending1h"
             :live-synced="liveEnabled && (streamMode === 'sse' || streamMode === 'polling')"
             :summary="loadSummary1h"
-            class="mb-6"
+            :flush="true"
             @update:open="setLoadStripOpen($event)"
         />
 
-        <!-- Unified Tabbed Workspace -->
+        <!-- Full-bleed Tabbed Workspace (no redundant nested card around Topology) -->
         <AdminTabbedCard
             v-model="activeTab"
             :tabs="adminTabs"
             label="Infrastructure views"
             id-prefix="infra"
-            :body-class="activeTab === 'topology' ? 'p-0' : 'p-4 sm:p-5'"
+            :flush="true"
+            :body-class="activeTab === 'topology' ? 'p-0' : 'p-4 sm:p-6'"
             class="flex-1"
         >
             <template #controls>

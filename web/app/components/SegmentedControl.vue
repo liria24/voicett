@@ -13,9 +13,11 @@ const props = withDefaults(
         options: readonly SegmentedOption<T>[];
         label: string;
         size?: "sm" | "xs";
+        variant?: "pill" | "text";
     }>(),
     {
         size: "sm",
+        variant: "pill",
     },
 );
 
@@ -39,11 +41,12 @@ function handleValueChange(next: string | null): void {
     <UiSegmentedControl
         :value="props.modelValue"
         :aria-label="props.label"
-        class="inline-flex items-center gap-0.5 ring-1 ring-inset ring-neutral-200/80 dark:ring-neutral-800"
         :class="
-            props.size === 'xs'
-                ? 'h-6 rounded-md bg-neutral-100/80 p-0.5 dark:bg-neutral-900/80'
-                : 'h-8 rounded-lg bg-neutral-100 p-0.5 dark:bg-neutral-900'
+            props.variant === 'text'
+                ? 'inline-flex items-center gap-2.5'
+                : props.size === 'xs'
+                  ? 'inline-flex h-6 items-center gap-0.5 rounded-md bg-neutral-100/80 p-0.5 ring-1 ring-inset ring-neutral-200/80 dark:bg-neutral-900/80 dark:ring-neutral-800'
+                  : 'inline-flex h-8 items-center gap-0.5 rounded-lg bg-neutral-100 p-0.5 ring-1 ring-inset ring-neutral-200/80 dark:bg-neutral-900 dark:ring-neutral-800'
         "
         @update:value="handleValueChange"
     >
@@ -51,16 +54,25 @@ function handleValueChange(next: string | null): void {
             v-for="opt in props.options"
             :key="opt.value"
             :value="opt.value"
-            class="inline-flex cursor-pointer items-center justify-center font-medium whitespace-nowrap tabular-nums text-neutral-500 transition-colors hover:text-neutral-950 focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-neutral-950 data-checked:bg-white data-checked:text-neutral-950 data-checked:shadow-xs data-checked:ring-1 data-checked:ring-black/6 dark:text-neutral-400 dark:hover:text-neutral-200 dark:focus-visible:outline-white dark:data-checked:bg-neutral-800 dark:data-checked:text-white dark:data-checked:ring-white/10"
             :class="
-                props.size === 'xs'
-                    ? 'h-5 rounded-[4px] px-2 text-[11px]/4'
-                    : 'h-7 rounded-[6px] px-2.5 text-[13px]/4'
+                props.variant === 'text'
+                    ? 'touch-target relative inline-flex cursor-pointer items-center justify-center rounded-xs text-[12px]/4 font-medium whitespace-nowrap tabular-nums text-neutral-500 transition-colors hover:text-neutral-950 focus-visible:outline-2 focus-visible:outline-offset-4 focus-visible:outline-neutral-950 data-checked:font-semibold data-checked:text-neutral-950 dark:text-neutral-400 dark:hover:text-white dark:focus-visible:outline-white dark:data-checked:text-white'
+                    : [
+                          'inline-flex cursor-pointer items-center justify-center font-medium whitespace-nowrap tabular-nums text-neutral-500 transition-colors hover:text-neutral-950 focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-neutral-950 data-checked:bg-white data-checked:text-neutral-950 data-checked:shadow-xs data-checked:ring-1 data-checked:ring-black/6 dark:text-neutral-400 dark:hover:text-neutral-200 dark:focus-visible:outline-white dark:data-checked:bg-neutral-800 dark:data-checked:text-white dark:data-checked:ring-white/10',
+                          props.size === 'xs'
+                              ? 'h-5 rounded-[4px] px-2 text-[11px]/4'
+                              : 'h-7 rounded-[6px] px-2.5 text-[13px]/4',
+                      ]
             "
             @pointerenter="emit('hover', opt.value)"
             @focus="emit('hover', opt.value)"
         >
             <span class="text-trim">{{ opt.label }}</span>
+            <span
+                v-if="props.variant === 'text' && props.modelValue === opt.value"
+                aria-hidden="true"
+                class="pointer-events-none absolute inset-x-0 -bottom-1.5 h-[1.5px] rounded-full bg-neutral-950 dark:bg-white"
+            />
         </UiSegmentedControlItem>
     </UiSegmentedControl>
 </template>

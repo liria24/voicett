@@ -319,7 +319,7 @@ const srAnnouncement = computed(() => {
                 </span>
             </div>
 
-            <div class="flex items-center gap-3">
+            <div class="flex items-center gap-4">
                 <div
                     class="hidden items-center gap-3 text-[12px]/4 text-neutral-500 sm:flex dark:text-neutral-400"
                 >
@@ -341,7 +341,7 @@ const srAnnouncement = computed(() => {
                     :model-value="props.window"
                     :options="windowOptions"
                     label="Uptime window"
-                    size="xs"
+                    variant="text"
                     @update:model-value="emit('update:window', $event)"
                 />
             </div>

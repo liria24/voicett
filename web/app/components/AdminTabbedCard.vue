@@ -16,11 +16,13 @@ const props = withDefaults(
         idPrefix?: string;
         bodyClass?: string;
         minHeightClass?: string;
+        flush?: boolean;
     }>(),
     {
         idPrefix: undefined,
         bodyClass: "p-4 sm:p-5",
         minHeightClass: "min-h-88",
+        flush: false,
     },
 );
 
@@ -45,12 +47,18 @@ function handleValueChange(next: string | null): void {
 <template>
     <Tabs
         :value="props.modelValue"
-        class="@container flex flex-col overflow-hidden rounded-xl border border-neutral-200 bg-white dark:border-neutral-800 dark:bg-neutral-950"
-        :class="props.minHeightClass"
+        class="@container flex flex-col bg-white dark:bg-neutral-950"
+        :class="[
+            props.flush
+                ? 'flex-1'
+                : 'overflow-hidden rounded-xl border border-neutral-200 dark:border-neutral-800',
+            props.minHeightClass,
+        ]"
         @update:value="handleValueChange"
     >
         <div
-            class="flex flex-col border-b border-neutral-200 @xl:flex-row @xl:items-stretch @xl:justify-between @xl:gap-3 @xl:ps-5 @xl:pe-3 dark:border-neutral-800"
+            class="flex flex-col border-b border-neutral-200 @xl:flex-row @xl:items-stretch @xl:justify-between @xl:gap-3 dark:border-neutral-800"
+            :class="props.flush ? '@xl:ps-6 @xl:pe-4' : '@xl:ps-5 @xl:pe-3'"
         >
             <TabsList
                 :aria-label="props.label"

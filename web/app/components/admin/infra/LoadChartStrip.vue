@@ -11,6 +11,7 @@ const props = defineProps<{
     markers: ChartVerticalMarker[];
     loading: boolean;
     liveSynced: boolean;
+    flush?: boolean;
     summary: {
         latestCpu: number | null;
         latestMemMb: number | null;
@@ -45,11 +46,16 @@ const summaryText = computed(() => {
     <Collapsible
         :open="props.open"
         aria-label="Core CPU and memory load over the last hour"
-        class="rounded-xl border border-neutral-200 bg-white dark:border-neutral-800 dark:bg-neutral-950"
+        :class="
+            props.flush
+                ? 'border-b border-neutral-200 bg-white dark:border-neutral-800 dark:bg-neutral-950'
+                : 'rounded-xl border border-neutral-200 bg-white dark:border-neutral-800 dark:bg-neutral-950'
+        "
         @update:open="emit('update:open', $event)"
     >
         <div
-            class="flex flex-wrap items-center justify-between gap-x-4 gap-y-1.5 px-4 py-3.5 sm:px-5"
+            class="flex flex-wrap items-center justify-between gap-x-4 gap-y-1.5 py-3"
+            :class="props.flush ? 'px-4 sm:px-6' : 'px-4 sm:px-5'"
         >
             <CollapsibleTrigger
                 class="group flex min-w-0 cursor-pointer flex-wrap items-center gap-x-2.5 gap-y-0.5 rounded text-left focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-neutral-950 dark:focus-visible:outline-white"

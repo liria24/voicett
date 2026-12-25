@@ -9,6 +9,7 @@ const props = defineProps<{
     showAutoRefresh?: boolean;
     autoRefresh?: boolean;
     hideRefresh?: boolean;
+    flush?: boolean;
 }>();
 
 const emit = defineEmits<{
@@ -180,7 +181,11 @@ onBeforeUnmount(() => {
 
         <template #body>
             <div
-                class="mx-auto flex min-h-full w-full max-w-6xl shrink-0 flex-col px-4 py-5 sm:px-6 sm:py-6 *:shrink-0"
+                :class="
+                    props.flush
+                        ? 'flex min-h-full w-full shrink-0 flex-col *:shrink-0'
+                        : 'mx-auto flex min-h-full w-full max-w-6xl shrink-0 flex-col px-4 py-5 sm:px-6 sm:py-6 *:shrink-0'
+                "
             >
                 <slot />
             </div>

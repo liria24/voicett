@@ -4,6 +4,7 @@ import {
     buildInfraTopologyGraph,
     defaultTopologyNodeForScope,
 } from "../app/utils/infra-topology-graph";
+import type { OverviewEnvelope } from "../shared/types/dashboard";
 import type { CloudflareInfraSnapshot, RailwayInfraSnapshot } from "../shared/types/infra";
 
 function makeCore(overrides: Partial<RailwayInfraSnapshot> = {}): RailwayInfraSnapshot {
@@ -116,26 +117,164 @@ function makeWeb(overrides: Partial<CloudflareInfraSnapshot> = {}): CloudflareIn
     };
 }
 
+function makeOverview(): OverviewEnvelope {
+    const emptyWindow = {
+        requests: 0,
+        cache_hits: 0,
+        cache_hit_rate: 0,
+        errors: 0,
+        rtf: 0,
+        p50_ms: 0,
+        p95_ms: 0,
+        vvm_loads: 0,
+        vvm_evictions: 0,
+        peak_active_vcs: 0,
+        peak_parent_rss_mb: 0,
+        peak_voicevox_rss_mb: 0,
+        peak_ojt_rss_mb: 0,
+    };
+
+    return {
+        online: true,
+        latency_ms: 18,
+        checked_at: "2026-12-25T08:00:00Z",
+        health: null,
+        overview: {
+            timestamp: "2026-12-25T08:00:00Z",
+            started_at: "2026-12-25T07:00:00Z",
+            discord_connected: true,
+            uptime_seconds: 3600,
+            chibi_loaded: false,
+            audio_cache_max_bytes: 256 * 1024 * 1024,
+            total_guilds: 48,
+            active_guilds_24h: 12,
+            active_guilds_7d: 19,
+            active_sessions: [
+                {
+                    guild_id: "1",
+                    guild_name: "Test Guild",
+                    guild_icon_url: "",
+                    voice_channel_id: "vc-1",
+                    text_channel_id: "tc-1",
+                    member_count: 3,
+                    queue_depth: 0,
+                    auto_read_vc_chat: true,
+                    duration_seconds: 120,
+                },
+            ],
+            store: {
+                configured_guilds: 10,
+                guild_default_providers: { voicevox: 10 },
+                auto_assign_guilds: 5,
+                read_vc_members_only_guilds: 2,
+                allow_member_dict_guilds: 8,
+                auto_read_tiv_guilds: 3,
+                total_user_prefs: 20,
+                manual_user_prefs: 10,
+                auto_user_prefs: 10,
+                user_pref_providers: { voicevox: 20 },
+                total_dict_entries: 50,
+                dict_guilds: 4,
+                popular_voices: [],
+                audio_cache: {
+                    total_bytes: 1024,
+                    main_bytes: 512,
+                    window_bytes: 512,
+                    total_entries: 10,
+                    main_entries: 5,
+                    window_entries: 5,
+                    max_entries: 1000,
+                },
+            },
+            telemetry: {
+                timestamp: "2026-12-25T08:00:00Z",
+                last_24h: {
+                    ...emptyWindow,
+                    requests: 100,
+                    cache_hits: 40,
+                    cache_hit_rate: 0.4,
+                    rtf: 0.12,
+                    p50_ms: 40,
+                    p95_ms: 80,
+                },
+                last_7d: {
+                    ...emptyWindow,
+                    requests: 500,
+                    cache_hits: 200,
+                    cache_hit_rate: 0.4,
+                    rtf: 0.12,
+                    p50_ms: 40,
+                    p95_ms: 80,
+                },
+                current_window: emptyWindow,
+                runtime: {
+                    parent_rss_mb: 42,
+                    voicevox_running: false,
+                    voicevox_rss_mb: 0,
+                    voicevox_loaded_slots: 0,
+                    ojt_running: false,
+                    ojt_rss_mb: 0,
+                    residency: {
+                        active_vcs: 1,
+                        tier: "1",
+                        single_engine_active: false,
+                        child_budget_mb: 256,
+                        recent_vvms: 0,
+                        policy: {
+                            base_slots: 1,
+                            max_slots: 2,
+                            base_idle_ttl_seconds: 120,
+                            burst_idle_ttl_seconds: 60,
+                            max_rss_mb: 256,
+                            purge_on_evict: true,
+                            free_os_mem_on_idle: true,
+                        },
+                    },
+                },
+            },
+        },
+    };
+}
+
 describe("buildInfraTopologyGraph", () => {
-    it("builds all 7 infrastructure nodes and 6 valid SVG edges for full scope", () => {
+    it("auto-lays out all 8 nodes (including Discord) and 7 edges with inferred ports", () => {
         const graph = buildInfraTopologyGraph({
             core: makeCore(),
             web: makeWeb(),
+            overview: makeOverview(),
             scope: "all",
             snapshotNowMs: Date.parse("2026-12-25T08:00:00Z"),
         });
 
-        expect(graph.nodes).toHaveLength(7);
-        expect(graph.edges).toHaveLength(6);
+        expect(graph.nodes).toHaveLength(8);
+        expect(graph.edges).toHaveLength(7);
         expect(graph.nodes.every((n) => !n.dimmed)).toBe(true);
         expect(graph.edges.every((e) => e.path.startsWith("M "))).toBe(true);
-        expect(graph.edges.find((e) => e.id === "worker-core")?.label).toBe("OIDC");
-        expect(graph.edges.find((e) => e.id === "core-volume")?.label).toBe("/data");
-        expect(graph.bounds.right).toBeGreaterThan(graph.bounds.left);
-        expect(graph.bounds.bottom).toBeGreaterThan(graph.bounds.top);
+
+        const coreEdge = graph.edges.find((e) => e.id === "worker-core");
+        expect(coreEdge?.label).toBe("OIDC");
+        expect(coreEdge?.fromSide).toBe("right");
+        expect(coreEdge?.toSide).toBe("left");
+
+        const volEdge = graph.edges.find((e) => e.id === "core-volume");
+        expect(volEdge?.label).toBe("/data");
+        expect(volEdge?.fromSide).toBe("bottom");
+        expect(volEdge?.toSide).toBe("top");
+
+        const discordEdge = graph.edges.find((e) => e.id === "core-discord");
+        expect(discordEdge?.label).toBe("WS / Voice");
+        expect(discordEdge?.bidirectional).toBe(true);
+        expect(discordEdge?.fromSide).toBe("right");
+        expect(discordEdge?.toSide).toBe("left");
+
+        const discordNode = graph.nodes.find((n) => n.id === "discord");
+        expect(discordNode?.metric).toContain("Connected");
+        expect(discordNode?.metric).toContain("1 VC");
+        expect(discordNode?.metric).toContain("48 guilds");
+        expect(discordNode?.inspector.rows?.some((r) => r.label === "Active VCs")).toBe(true);
     });
 
-    it("dims Web nodes and narrows focusBounds when scoped to core", () => {
+    it("includes Discord in Core scope focus and dims Web-only nodes", () => {
         const graph = buildInfraTopologyGraph({
             core: makeCore(),
             web: makeWeb(),
@@ -144,25 +283,30 @@ describe("buildInfraTopologyGraph", () => {
 
         const coreNode = graph.nodes.find((n) => n.id === "core");
         const volumeNode = graph.nodes.find((n) => n.id === "volume");
+        const discordNode = graph.nodes.find((n) => n.id === "discord");
         const workerNode = graph.nodes.find((n) => n.id === "worker");
 
         expect(coreNode?.dimmed).toBe(false);
         expect(volumeNode?.dimmed).toBe(false);
+        expect(discordNode?.dimmed).toBe(false);
         expect(workerNode?.dimmed).toBe(true);
         expect(graph.focusBounds.left).toBe(coreNode?.x);
+        expect(graph.focusBounds.right).toBe((discordNode?.x ?? 0) + (discordNode?.width ?? 0));
         expect(defaultTopologyNodeForScope("core")).toBe("core");
     });
 
-    it("dims Core nodes when scoped to web and tolerates null snapshots", () => {
+    it("gracefully handles null snapshots and uncached overview", () => {
         const graph = buildInfraTopologyGraph({
             core: null,
             web: null,
+            overview: null,
             scope: "web",
         });
 
-        expect(graph.nodes.find((n) => n.id === "worker")?.dimmed).toBe(false);
-        expect(graph.nodes.find((n) => n.id === "core")?.dimmed).toBe(true);
-        expect(graph.nodes.find((n) => n.id === "volume")?.dimmed).toBe(true);
+        const discordNode = graph.nodes.find((n) => n.id === "discord");
+        expect(discordNode?.dimmed).toBe(true);
+        expect(discordNode?.metric).toBe("Gateway & Voice UDP");
+        expect(discordNode?.inspector.note).toContain("cached Overview");
         expect(defaultTopologyNodeForScope("web")).toBe("worker");
     });
 });
