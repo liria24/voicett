@@ -4,14 +4,22 @@ import type { EnvRecord } from "../server/utils/env";
 import {
     VoicettApiError,
     acquireVoicettAuthToken,
+    createVoicettChangelog,
+    deleteVoicettChangelog,
+    fetchVoicettChangelog,
     fetchVoicettFeedback,
     fetchVoicettOverviewEnvelope,
     fetchVoicettTimeSeries,
+    normalizeChangelogCategory,
+    normalizeChangelogFilter,
+    normalizeChangelogStatus,
     normalizeFeedbackFilter,
     normalizeTimeRange,
     normalizeUptimeWindow,
     resetVoicettCacheForTest,
+    updateVoicettChangelog,
     updateVoicettFeedbackStatus,
+    upsertVoicettChangelogBySlug,
 } from "../server/utils/voicett-client";
 import type { FetchLike } from "../server/utils/voicett-client";
 
@@ -420,5 +428,93 @@ describe("voicett OIDC client", () => {
         expect(ov.online).toBe(false);
         expect(ov.error).toBe("Bot API is currently unreachable.");
         expect(ov.error).not.toContain("10.0.0.42");
+    });
+
+    test("normalizes changelog filters/enums and invalidates changelog cache on mutations", async () => {
+        expect(normalizeChangelogFilter("draft")).toBe("draft");
+        expect(normalizeChangelogFilter("published")).toBe("published");
+        expect(normalizeChangelogFilter("archived")).toBe("archived");
+        expect(normalizeChangelogFilter("invalid")).toBe("all");
+        expect(normalizeChangelogCategory("fix")).toBe("fix");
+        expect(normalizeChangelogCategory("bad")).toBeNull();
+        expect(normalizeChangelogStatus("published")).toBe("published");
+        expect(normalizeChangelogStatus("unknown")).toBeNull();
+
+        const requests: string[] = [];
+        const mockFetch: FetchLike = async (input, init) => {
+            const url = new URL(String(input));
+            const method = init?.method ?? "GET";
+            requests.push(`${method} ${url.pathname}${url.search}`);
+            if (method === "GET" && url.pathname === "/v1/admin/changelog") {
+                return new Response(
+                    JSON.stringify({
+                        timestamp: "2026-12-25T00:00:00Z",
+                        status: "all",
+                        counts: { draft: 1, published: 0, archived: 0, total: 1 },
+                        items: [],
+                    }),
+                    { status: 200 },
+                );
+            }
+            if (method === "DELETE" && url.pathname === "/v1/admin/changelog/1") {
+                return new Response(
+                    JSON.stringify({
+                        timestamp: "2026-12-25T00:00:00Z",
+                        deleted_id: 1,
+                        counts: { draft: 0, published: 0, archived: 0, total: 0 },
+                    }),
+                    { status: 200 },
+                );
+            }
+            return new Response(
+                JSON.stringify({
+                    timestamp: "2026-12-25T00:00:00Z",
+                    item: { id: 1, slug: "2026-12-note", status: "draft" },
+                    counts: { draft: 1, published: 0, archived: 0, total: 1 },
+                }),
+                { status: 200 },
+            );
+        };
+
+        const env: EnvRecord = {
+            VOICETT_API_BASE_URL: "https://api.voicett.liria.me",
+            VOICETT_OIDC: { getToken: async () => "jwt" },
+        };
+
+        await fetchVoicettChangelog(env, "all", 50, { fetchImpl: mockFetch, token: "jwt" });
+        await fetchVoicettChangelog(env, "all", 50, { fetchImpl: mockFetch, token: "jwt" });
+        expect(requests.filter((r) => r.startsWith("GET ")).length).toBe(1);
+
+        await createVoicettChangelog(
+            env,
+            {
+                slug: "2026-12-note",
+                category: "feature",
+                title_ja: "新機能",
+                summary_ja: "概要",
+            },
+            { fetchImpl: mockFetch, token: "jwt" },
+        );
+        await fetchVoicettChangelog(env, "all", 50, { fetchImpl: mockFetch, token: "jwt" });
+        expect(requests.filter((r) => r.startsWith("GET ")).length).toBe(2);
+
+        await upsertVoicettChangelogBySlug(
+            env,
+            "2026-12-note",
+            { category: "improvement", title_ja: "改善", summary_ja: "概要" },
+            { fetchImpl: mockFetch, token: "jwt" },
+        );
+        await updateVoicettChangelog(
+            env,
+            1,
+            { status: "published" },
+            { fetchImpl: mockFetch, token: "jwt" },
+        );
+        await deleteVoicettChangelog(env, 1, { fetchImpl: mockFetch, token: "jwt" });
+
+        expect(requests).toContain("POST /v1/admin/changelog");
+        expect(requests).toContain("PUT /v1/admin/changelog/slug/2026-12-note");
+        expect(requests).toContain("PATCH /v1/admin/changelog/1");
+        expect(requests).toContain("DELETE /v1/admin/changelog/1");
     });
 });

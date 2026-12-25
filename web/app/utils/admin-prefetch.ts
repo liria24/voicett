@@ -8,6 +8,7 @@ import type {
     SourceControlSnapshot,
 } from "~~/shared/types/source-control";
 import type {
+    AdminChangelogListResponse,
     AdminDailyActivityResponse,
     AdminFeedbackListResponse,
     AdminGuildsResponse,
@@ -24,6 +25,7 @@ const UPTIME_TTL_MS = 30_000;
 const ACTIVITY_TTL_MS = 300_000;
 const COST_TTL_MS = 120_000;
 const FEEDBACK_TTL_MS = 15_000;
+const CHANGELOG_TTL_MS = 15_000;
 const SECURITY_TTL_MS = 15_000;
 const SECURITY_SUMMARY_TTL_MS = 60_000;
 const SC_SNAPSHOT_TTL_MS = 120_000;
@@ -230,6 +232,22 @@ function prefetchFeedback(): void {
     }
 }
 
+function prefetchChangelog(): void {
+    if (!adminClientCache.isChangelogFresh("all", CHANGELOG_TTL_MS)) {
+        swallowPrefetchError(
+            adminClientCache.dedup("changelog:all:100", async () => {
+                const data = await fetchJsonForPrefetch<AdminChangelogListResponse>(
+                    "/api/admin/changelog?status=all&limit=100",
+                );
+                if (data) {
+                    adminClientCache.setChangelog("all", data);
+                }
+                return data;
+            }),
+        );
+    }
+}
+
 function prefetchSecurity(): void {
     if (!adminClientCache.isSecurityFresh("active", SECURITY_TTL_MS)) {
         swallowPrefetchError(
@@ -318,6 +336,9 @@ export function prefetchAdminRoute(rawPath: string): void {
             break;
         case "/admin/feedback":
             prefetchFeedback();
+            break;
+        case "/admin/changelog":
+            prefetchChangelog();
             break;
         case "/admin/security":
             prefetchSecurity();

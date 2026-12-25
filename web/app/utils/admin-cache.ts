@@ -9,11 +9,13 @@ import type {
     SourceControlThreadState,
 } from "~~/shared/types/source-control";
 import type {
+    AdminChangelogListResponse,
     AdminDailyActivityResponse,
     AdminFeedbackListResponse,
     AdminGuildsResponse,
     AdminTimeSeriesResponse,
     AdminUptimeResponse,
+    ChangelogFilter,
     FeedbackFilter,
     TimeRange,
     UptimeWindow,
@@ -161,6 +163,7 @@ const railwaySlot = createKeyedCacheSlot<CostRange, RailwayCostSnapshot>();
 const cloudflareSummarySlot = createCacheSlot<CloudflareCostSnapshot>();
 const cloudflareSlot = createKeyedCacheSlot<CostRange, CloudflareCostSnapshot>();
 const feedbackSlot = createKeyedCacheSlot<FeedbackFilter, AdminFeedbackListResponse>();
+const changelogSlot = createKeyedCacheSlot<ChangelogFilter, AdminChangelogListResponse>();
 const sourceControlSlot = createKeyedCacheSlot<SourceControlThreadState, SourceControlSnapshot>();
 const sourceControlPackagesSlot = createCacheSlot<SourceControlPackagesSnapshot>();
 const securitySummarySlot = createCacheSlot<AdminSecuritySnapshot>();
@@ -290,6 +293,14 @@ export const adminClientCache = {
         feedbackSlot.set(filter, value);
     },
     clearFeedbackExcept: feedbackSlot.clearExcept,
+
+    getChangelog: changelogSlot.get,
+    isChangelogFresh: changelogSlot.isFresh,
+    setChangelog(filter: ChangelogFilter, value: AdminChangelogListResponse): void {
+        changelogSlot.set(filter, value);
+    },
+    clearChangelog: changelogSlot.clear,
+    clearChangelogExcept: changelogSlot.clearExcept,
 
     getSelectedUptimeWindow: (): UptimeWindow => (isBrowser() ? selectedUptimeWindow : "72h"),
     setSelectedUptimeWindow(window: UptimeWindow): void {

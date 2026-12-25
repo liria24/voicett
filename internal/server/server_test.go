@@ -765,3 +765,129 @@ func TestServeCachedAdminJSONRespectsClientCancel(t *testing.T) {
 		t.Fatalf("expected request 2 status 200, got %d", rec2.Code)
 	}
 }
+
+func TestAdminChangelogEndpointsAuthDrainingAndCacheInvalidation(t *testing.T) {
+	var draining atomic.Bool
+	srv := NewServer(Config{
+		OIDCVerifier: stubVerifier{validToken: "oidc-jwt"},
+		HealthMetaProvider: func() HealthMeta {
+			return HealthMeta{Draining: draining.Load()}
+		},
+	}, nil, nil)
+
+	var listCalls atomic.Int32
+	srv.SetAdminChangelogListProvider(func(_ context.Context, status string, limit int) (any, error) {
+		n := listCalls.Add(1)
+		return map[string]any{"status": status, "limit": limit, "rev": n}, nil
+	})
+	srv.SetAdminChangelogCreateProvider(func(_ context.Context, body []byte) (any, error) {
+		if strings.Contains(string(body), "dup") {
+			return nil, ErrConflict
+		}
+		return map[string]any{"created": true}, nil
+	})
+	srv.SetAdminChangelogUpsertBySlugProvider(func(_ context.Context, slug string, _ []byte) (any, error) {
+		return map[string]any{"slug": slug}, nil
+	})
+	srv.SetAdminChangelogUpdateProvider(func(_ context.Context, id int64, _ []byte) (any, error) {
+		if id == 999 {
+			return nil, ErrNotFound
+		}
+		return map[string]any{"id": id}, nil
+	})
+	srv.SetAdminChangelogDeleteProvider(func(_ context.Context, id int64) (any, error) {
+		if id == 1 {
+			return nil, ErrBadRequest
+		}
+		return map[string]any{"deleted_id": id}, nil
+	})
+
+	// Unauthenticated rejected with 401.
+	reqNoAuth := httptest.NewRequest(http.MethodGet, "/v1/admin/changelog", nil)
+	recNoAuth := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(recNoAuth, reqNoAuth)
+	if recNoAuth.Code != http.StatusUnauthorized {
+		t.Fatalf("expected 401 without OIDC token, got %d", recNoAuth.Code)
+	}
+
+	getRev := func() int {
+		req := httptest.NewRequest(http.MethodGet, "/v1/admin/changelog?status=published&limit=50", nil)
+		req.Header.Set("Authorization", "Bearer oidc-jwt")
+		rec := httptest.NewRecorder()
+		srv.Handler().ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("GET changelog: expected 200, got %d", rec.Code)
+		}
+		var out struct {
+			Rev int `json:"rev"`
+		}
+		_ = json.Unmarshal(rec.Body.Bytes(), &out)
+		return out.Rev
+	}
+
+	if r1 := getRev(); r1 != 1 {
+		t.Fatalf("expected rev=1, got %d", r1)
+	}
+	if rCached := getRev(); rCached != 1 {
+		t.Fatalf("expected cached rev=1, got %d", rCached)
+	}
+
+	// POST duplicate returns 409; valid POST returns 201 and invalidates cache.
+	reqDup := httptest.NewRequest(http.MethodPost, "/v1/admin/changelog", strings.NewReader(`{"slug":"dup"}`))
+	reqDup.Header.Set("Authorization", "Bearer oidc-jwt")
+	recDup := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(recDup, reqDup)
+	if recDup.Code != http.StatusConflict {
+		t.Fatalf("expected 409 on duplicate slug, got %d", recDup.Code)
+	}
+
+	reqCreate := httptest.NewRequest(http.MethodPost, "/v1/admin/changelog", strings.NewReader(`{"slug":"ok"}`))
+	reqCreate.Header.Set("Authorization", "Bearer oidc-jwt")
+	recCreate := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(recCreate, reqCreate)
+	if recCreate.Code != http.StatusCreated {
+		t.Fatalf("expected 201 on create, got %d", recCreate.Code)
+	}
+	if rAfter := getRev(); rAfter != 2 {
+		t.Fatalf("expected cache invalidated rev=2, got %d", rAfter)
+	}
+
+	// PUT slug upsert returns 200 and invalidates cache.
+	reqPut := httptest.NewRequest(http.MethodPut, "/v1/admin/changelog/slug/test-slug", strings.NewReader(`{"title_ja":"a"}`))
+	reqPut.Header.Set("Authorization", "Bearer oidc-jwt")
+	recPut := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(recPut, reqPut)
+	if recPut.Code != http.StatusOK {
+		t.Fatalf("expected 200 on PUT slug, got %d", recPut.Code)
+	}
+	if rAfterPut := getRev(); rAfterPut != 3 {
+		t.Fatalf("expected cache invalidated rev=3, got %d", rAfterPut)
+	}
+
+	// PATCH 404 & DELETE 400 error mapping.
+	reqPatch404 := httptest.NewRequest(http.MethodPatch, "/v1/admin/changelog/999", strings.NewReader(`{"status":"published"}`))
+	reqPatch404.Header.Set("Authorization", "Bearer oidc-jwt")
+	recPatch404 := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(recPatch404, reqPatch404)
+	if recPatch404.Code != http.StatusNotFound {
+		t.Fatalf("expected 404 on missing id, got %d", recPatch404.Code)
+	}
+
+	reqDel400 := httptest.NewRequest(http.MethodDelete, "/v1/admin/changelog/1", nil)
+	reqDel400.Header.Set("Authorization", "Bearer oidc-jwt")
+	recDel400 := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(recDel400, reqDel400)
+	if recDel400.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 deleting published entry, got %d", recDel400.Code)
+	}
+
+	// Draining returns 503 for mutations.
+	draining.Store(true)
+	reqDrain := httptest.NewRequest(http.MethodPost, "/v1/admin/changelog", strings.NewReader(`{"slug":"x"}`))
+	reqDrain.Header.Set("Authorization", "Bearer oidc-jwt")
+	recDrain := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(recDrain, reqDrain)
+	if recDrain.Code != http.StatusServiceUnavailable {
+		t.Fatalf("expected 503 while draining, got %d", recDrain.Code)
+	}
+}

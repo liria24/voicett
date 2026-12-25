@@ -17,7 +17,7 @@
         "check:wrangler": "wrangler deploy --dry-run --config .output/server/wrangler.json",
         "test": "vp test run",
         "test:worker": "VOICETT_TEST_BUILT_WORKER=true vp test run --project node tests/worker/deployment.test.ts tests/worker/built-app.test.ts",
-        "test:a11y": "VOICETT_TEST_BUILT_WORKER=true vp test run --project node tests/worker/uptime-a11y.browser.test.ts"
+        "test:a11y": "VOICETT_TEST_BUILT_WORKER=true vp test run --project node tests/worker/uptime-a11y.browser.test.ts tests/worker/changelog-a11y.browser.test.ts"
     },
     "dependencies": {
         "@better-auth/oauth-provider": "1.7.32",

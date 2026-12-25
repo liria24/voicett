@@ -78,28 +78,28 @@ const localizedCopy = computed(() => {
     switch (result.value.code) {
         case "added":
             return {
-                heading: guildName ? t`Added to ${guildName}` : t`Added to server`,
-                message: t`Join a voice channel and run /join to start.`,
+                heading: guildName ? t`${guildName} に追加しました` : t`サーバーに追加しました`,
+                message: t`ボイスチャンネルに参加して /join を実行すると読み上げが始まります。`,
             };
         case "cancelled":
             return {
-                heading: t`Invite cancelled`,
-                message: t`No changes were made.`,
+                heading: t`招待をキャンセルしました`,
+                message: t`サーバーへの変更は行われていません。`,
             };
         case "session_expired":
             return {
-                heading: t`Session expired`,
-                message: t`Open the invite link again to continue.`,
+                heading: t`招待の有効期限が切れました`,
+                message: t`もう一度招待リンクを開き直してください。`,
             };
         case "missing_code":
             return {
-                heading: t`Missing authorization code`,
-                message: t`Discord returned an incomplete response. Try again.`,
+                heading: t`招待を完了できませんでした`,
+                message: t`Discordからの応答が不完全でした。もう一度お試しください。`,
             };
         case "oauth_error":
             return {
-                heading: t`Unable to add bot`,
-                message: t`Authorization did not complete. Try again.`,
+                heading: t`Botを追加できませんでした`,
+                message: t`認証が完了しませんでした。もう一度お試しください。`,
             };
         default:
             return {
@@ -112,12 +112,12 @@ const localizedCopy = computed(() => {
 useHead({
     title: () => {
         if (result.value.status === "success") {
-            return t`Added - voicett`;
+            return t`追加完了 - voicett`;
         }
         if (result.value.status === "cancelled") {
-            return t`Cancelled - voicett`;
+            return t`招待キャンセル - voicett`;
         }
-        return t`Invite error - voicett`;
+        return t`招待エラー - voicett`;
     },
     htmlAttrs: {
         lang: () => locale.value,
@@ -132,10 +132,10 @@ useHead({
 });
 
 const quickCommands = computed(() => [
-    { command: "/join", description: t`Start reading in your voice channel` },
-    { command: "/voice", description: t`Change voice and speaking speed` },
-    { command: "/settings", description: t`Configure server defaults` },
-    { command: "/dict", description: t`Manage custom pronunciations` },
+    { command: "/join", description: t`参加中のボイスチャンネルで読み上げを開始` },
+    { command: "/voice", description: t`声の種類や読み上げ速度を変更` },
+    { command: "/settings", description: t`サーバーの標準設定を変更` },
+    { command: "/dict", description: t`単語の読み方を登録・管理` },
 ]);
 </script>
 
@@ -146,7 +146,7 @@ const quickCommands = computed(() => [
         >
             <PublicPageHeader
                 action-href="/uptime"
-                :action-label="t`Status`"
+                :action-label="t`稼働状況`"
                 :action-external="false"
             />
 
@@ -156,7 +156,7 @@ const quickCommands = computed(() => [
                         <img
                             v-if="showGuildIcon"
                             :src="result.guildIconUrl"
-                            :alt="result.guildName ?? t`Discord server`"
+                            :alt="result.guildName ?? t`Discordサーバー`"
                             width="44"
                             height="44"
                             decoding="async"
@@ -184,7 +184,7 @@ const quickCommands = computed(() => [
                             rel="noopener noreferrer"
                             class="inline-flex h-10.5 items-center gap-2 bg-(--pub-cta-bg) px-5 text-[14px] font-medium text-(--pub-cta-ink) transition-colors duration-150 hover:bg-(--pub-cta-hover) focus-visible:outline-2 focus-visible:outline-offset-4 focus-visible:outline-(--pub-ring)"
                         >
-                            <span>{{ t`Open Discord` }}</span>
+                            <span>{{ t`Discordを開く` }}</span>
                             <span aria-hidden="true">↗</span>
                         </a>
                         <a
@@ -192,14 +192,14 @@ const quickCommands = computed(() => [
                             href="/invite"
                             class="inline-flex h-10.5 items-center gap-2 bg-(--pub-cta-bg) px-5 text-[14px] font-medium text-(--pub-cta-ink) transition-colors duration-150 hover:bg-(--pub-cta-hover) focus-visible:outline-2 focus-visible:outline-offset-4 focus-visible:outline-(--pub-ring)"
                         >
-                            <span>{{ t`Try again` }}</span>
+                            <span>{{ t`もう一度招待する` }}</span>
                         </a>
                     </div>
                 </section>
 
                 <section
                     v-if="result.status === 'success'"
-                    :aria-label="t`Quick commands`"
+                    :aria-label="t`よく使うコマンド`"
                     class="border-t border-(--pub-rule)"
                 >
                     <dl class="divide-y divide-(--pub-rule)">

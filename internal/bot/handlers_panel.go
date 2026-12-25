@@ -3,6 +3,8 @@ package bot
 import (
 	"context"
 	"log/slog"
+	"strconv"
+	"strings"
 	"time"
 
 	"github.com/disgoorg/disgo/bot"
@@ -11,6 +13,7 @@ import (
 	"github.com/liria24/voicett/internal/discordx"
 	"github.com/liria24/voicett/internal/guildguard"
 	"github.com/liria24/voicett/internal/guildprofile"
+	"github.com/liria24/voicett/internal/i18n"
 	"github.com/liria24/voicett/internal/speech"
 	"github.com/liria24/voicett/internal/store"
 	ttsui "github.com/liria24/voicett/internal/ui"
@@ -30,7 +33,12 @@ func (b *Bot) newComponentRouter() *discordx.ComponentRouter {
 	r.HandleComponent(ttsui.CustomIDJoinOpenVoice, b.handleJoinOpenVoice)
 	r.HandleComponent(ttsui.CustomIDJoinOpenDict, b.handleJoinOpenDict)
 	r.HandleComponent(ttsui.CustomIDJoinOpenSettings, b.handleJoinOpenSettings)
+	r.HandleComponent(ttsui.CustomIDJoinOpenChangelog, b.handleJoinOpenChangelog)
+	r.HandleComponent(ttsui.CustomIDJoinNoticeChangelog, b.handleJoinOpenChangelog)
 	r.HandleComponent(ttsui.CustomIDJoinOpenHelp, b.handleJoinOpenHelp)
+
+	// Changelog viewer pagination
+	r.HandleComponentPrefix(ttsui.CustomIDChangelogPagePrefix, b.handleChangelogPage)
 
 	// Voice settings card (modal-opening route marked OpensModal: true)
 	r.HandleComponentModal(ttsui.CustomIDVoiceEdit, b.handleVoiceEditOpen)
@@ -88,9 +96,10 @@ func componentCustomID(e *events.ComponentInteractionCreate) (string, bool) {
 }
 
 func (b *Bot) handleComponent(e *events.ComponentInteractionCreate) {
+	loc := i18n.ResolveUserLocale(e.Locale())
 	if err := guildguard.RequireGuild(e.GuildID()); err != nil {
 		b.recordDMRejected(e.User().ID, "component")
-		_ = e.CreateMessage(discord.NewMessageCreate().WithContent(errMsgGuildOnly).WithEphemeral(true))
+		_ = e.CreateMessage(discord.NewMessageCreate().WithContent(i18n.Catalog(loc).ErrGuildOnly).WithEphemeral(true))
 		return
 	}
 	customID, ok := componentCustomID(e)
@@ -101,43 +110,50 @@ func (b *Bot) handleComponent(e *events.ComponentInteractionCreate) {
 }
 
 func (b *Bot) handleModalSubmit(e *events.ModalSubmitInteractionCreate) {
+	loc := i18n.ResolveUserLocale(e.Locale())
 	if err := guildguard.RequireGuild(e.GuildID()); err != nil {
 		b.recordDMRejected(e.User().ID, "modal")
-		_ = e.CreateMessage(discord.NewMessageCreate().WithContent(errMsgGuildOnly).WithEphemeral(true))
+		_ = e.CreateMessage(discord.NewMessageCreate().WithContent(i18n.Catalog(loc).ErrGuildOnly).WithEphemeral(true))
 		return
 	}
 	b.componentRouter.DispatchModal(e.Data.CustomID, e)
 }
 
 func (b *Bot) handleJoinSkip(e *events.ComponentInteractionCreate) {
+	loc := i18n.ResolveUserLocale(e.Locale())
+	m := i18n.Catalog(loc)
 	guildID := *e.GuildID()
 	if _, _, connected := b.pipeline.MonitoredChannels(guildID); connected && !b.canControlActiveVC(guildID, e.User().ID, e.Member()) {
 		b.recordPermDenied(e.GuildID(), e.User().ID, "panel_skip")
-		b.replyComponentEphemeral(e, errMsgVCControlRequired)
+		b.replyComponentEphemeral(e, m.ErrVCControlRequired)
 		return
 	}
 	if !b.pipeline.SkipCurrent(guildID) {
-		b.replyComponentEphemeral(e, errMsgNotConnected)
+		b.replyComponentEphemeral(e, m.ErrNotConnected)
 		return
 	}
-	b.replyComponentEphemeral(e, "⏭️ 現在再生中の読み上げをスキップしました。")
+	b.replyComponentEphemeral(e, m.SkipCurrentSuccess)
 }
 
 func (b *Bot) handleJoinSkipAll(e *events.ComponentInteractionCreate) {
+	loc := i18n.ResolveUserLocale(e.Locale())
+	m := i18n.Catalog(loc)
 	guildID := *e.GuildID()
 	if _, _, connected := b.pipeline.MonitoredChannels(guildID); connected && !b.canControlActiveVC(guildID, e.User().ID, e.Member()) {
 		b.recordPermDenied(e.GuildID(), e.User().ID, "panel_skip_all")
-		b.replyComponentEphemeral(e, errMsgVCControlRequired)
+		b.replyComponentEphemeral(e, m.ErrVCControlRequired)
 		return
 	}
 	if !b.pipeline.Skip(guildID) {
-		b.replyComponentEphemeral(e, errMsgNotConnected)
+		b.replyComponentEphemeral(e, m.ErrNotConnected)
 		return
 	}
-	b.replyComponentEphemeral(e, "⏭️ 現在の読み上げと待機キューをすべてスキップしました。")
+	b.replyComponentEphemeral(e, m.SkipAllSuccess)
 }
 
 func (b *Bot) handleJoinLeave(e *events.ComponentInteractionCreate) {
+	userLoc := i18n.ResolveUserLocale(e.Locale())
+	mUser := i18n.Catalog(userLoc)
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	guildID := *e.GuildID()
@@ -147,21 +163,27 @@ func (b *Bot) handleJoinLeave(e *events.ComponentInteractionCreate) {
 	if connected {
 		if !b.canControlActiveVC(guildID, e.User().ID, e.Member()) {
 			b.recordPermDenied(e.GuildID(), e.User().ID, "panel_leave")
-			b.replyComponentEphemeral(e, errMsgVCControlRequired)
+			b.replyComponentEphemeral(e, mUser.ErrVCControlRequired)
 			return
 		}
 	} else if !canManage {
-		b.replyComponentEphemeral(e, errMsgNotConnected)
+		b.replyComponentEphemeral(e, mUser.ErrNotConnected)
 		return
+	}
+	guildLoc := i18n.ResolveGuildLocale("", e.GuildLocale(), e.Locale())
+	if cfg, cfgErr := b.loadGuildSettings(ctx, guildStr); cfgErr == nil {
+		guildLoc = i18n.ResolveGuildLocale(cfg.Locale, e.GuildLocale(), e.Locale())
 	}
 	_ = b.pipeline.Leave(ctx, guildID)
 	if b.store != nil {
 		_ = b.store.DeleteActiveSession(ctx, guildStr)
 	}
-	_ = e.UpdateMessage(discord.NewMessageUpdateV2(ttsui.BuildDisconnectedPanelComponents(botAvatarURL(e.Client()))...))
+	_ = e.UpdateMessage(discord.NewMessageUpdateV2(ttsui.BuildDisconnectedPanelComponents(guildLoc, botAvatarURL(e.Client()))...))
 }
 
 func (b *Bot) handleJoinOpenVoice(e *events.ComponentInteractionCreate) {
+	loc := i18n.ResolveUserLocale(e.Locale())
+	m := i18n.Catalog(loc)
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	guildStr := e.GuildID().String()
@@ -169,13 +191,15 @@ func (b *Bot) handleJoinOpenVoice(e *events.ComponentInteractionCreate) {
 	req, guildCfg, source, err := b.resolveUserSynthesisRequest(ctx, guildStr, userStr)
 	if err != nil {
 		b.logger.Error("failed to load user voice pref from panel", slog.String("guild_id", guildStr), slog.String("user_id", userStr), slog.Any("err", err))
-		b.replyComponentEphemeral(e, errMsgGenericLoad)
+		b.replyComponentEphemeral(e, m.ErrGenericLoad)
 		return
 	}
-	_ = e.CreateMessage(discord.NewMessageCreateV2(b.buildVoiceCardForRequest(req, guildCfg, source, e.User().EffectiveAvatarURL(), "")...).WithEphemeral(true))
+	_ = e.CreateMessage(discord.NewMessageCreateV2(b.buildVoiceCardForRequest(loc, req, guildCfg, source, e.User().EffectiveAvatarURL(), "")...).WithEphemeral(true))
 }
 
 func (b *Bot) handleJoinOpenDict(e *events.ComponentInteractionCreate) {
+	loc := i18n.ResolveUserLocale(e.Locale())
+	m := i18n.Catalog(loc)
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	guildStr := e.GuildID().String()
@@ -183,19 +207,21 @@ func (b *Bot) handleJoinOpenDict(e *events.ComponentInteractionCreate) {
 	guildCfg, err := b.loadGuildSettings(ctx, guildStr)
 	if err != nil {
 		b.logger.Error("failed to load guild settings for dict panel", slog.String("guild_id", guildStr), slog.Any("err", err))
-		b.replyComponentEphemeral(e, errMsgGenericLoad)
+		b.replyComponentEphemeral(e, m.ErrGenericLoad)
 		return
 	}
 	entries, err := b.listDictEntries(ctx, guildStr)
 	if err != nil {
 		b.logger.Error("failed to list dict entries from panel", slog.String("guild_id", guildStr), slog.Any("err", err))
-		b.replyComponentEphemeral(e, errMsgGenericList)
+		b.replyComponentEphemeral(e, m.ErrGenericList)
 		return
 	}
-	_ = e.CreateMessage(discord.NewMessageCreateV2(ttsui.BuildDictListComponents(toDictEntryViews(entries), 0, canManage, guildCfg.AllowMemberDict, "")...).WithEphemeral(true))
+	_ = e.CreateMessage(discord.NewMessageCreateV2(ttsui.BuildDictListComponents(loc, toDictEntryViews(entries), 0, canManage, guildCfg.AllowMemberDict, "")...).WithEphemeral(true))
 }
 
 func (b *Bot) handleJoinOpenSettings(e *events.ComponentInteractionCreate) {
+	loc := i18n.ResolveUserLocale(e.Locale())
+	m := i18n.Catalog(loc)
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	guildStr := e.GuildID().String()
@@ -203,25 +229,61 @@ func (b *Bot) handleJoinOpenSettings(e *events.ComponentInteractionCreate) {
 	cfg, err := b.loadGuildSettings(ctx, guildStr)
 	if err != nil {
 		b.logger.Error("failed to load guild settings from panel", slog.String("guild_id", guildStr), slog.Any("err", err))
-		b.replyComponentEphemeral(e, errMsgGenericLoad)
+		b.replyComponentEphemeral(e, m.ErrGenericLoad)
 		return
 	}
-	_ = e.CreateMessage(discord.NewMessageCreateV2(b.buildSettingsCardForConfig(cfg, botAvatarURL(e.Client()), canManage, "")...).WithEphemeral(true))
+	_ = e.CreateMessage(discord.NewMessageCreateV2(b.buildSettingsCardForConfig(loc, cfg, botAvatarURL(e.Client()), canManage, "")...).WithEphemeral(true))
+}
+
+func (b *Bot) handleJoinOpenChangelog(e *events.ComponentInteractionCreate) {
+	loc := i18n.ResolveUserLocale(e.Locale())
+	m := i18n.Catalog(loc)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	views, err := b.listLocalizedChangelogViews(ctx, loc)
+	if err != nil {
+		b.logger.Error("failed to list changelog from panel", slog.String("guild_id", e.GuildID().String()), slog.Any("err", err))
+		b.replyComponentEphemeral(e, m.ErrGenericList)
+		return
+	}
+	card := ttsui.BuildChangelogCard(loc, views, 0, b.publicChangelogURL())
+	_ = e.CreateMessage(discord.NewMessageCreateV2(card...).WithEphemeral(true).WithAllowedMentions(&discord.AllowedMentions{}))
+}
+
+func (b *Bot) handleChangelogPage(e *events.ComponentInteractionCreate) {
+	loc := i18n.ResolveUserLocale(e.Locale())
+	m := i18n.Catalog(loc)
+	customID, _ := componentCustomID(e)
+	page, err := strconv.Atoi(strings.TrimPrefix(customID, ttsui.CustomIDChangelogPagePrefix))
+	if err != nil {
+		page = 0
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	views, err := b.listLocalizedChangelogViews(ctx, loc)
+	if err != nil {
+		b.logger.Error("failed to list changelog for page", slog.String("guild_id", e.GuildID().String()), slog.Any("err", err))
+		b.replyComponentEphemeral(e, m.ErrGenericList)
+		return
+	}
+	card := ttsui.BuildChangelogCard(loc, views, page, b.publicChangelogURL())
+	_ = e.UpdateMessage(discord.NewMessageUpdateV2(card...).WithAllowedMentions(&discord.AllowedMentions{}))
 }
 
 func (b *Bot) handleJoinOpenHelp(e *events.ComponentInteractionCreate) {
-	_ = e.CreateMessage(ttsui.BuildHelpMessage(botAvatarURL(e.Client())))
+	loc := i18n.ResolveUserLocale(e.Locale())
+	_ = e.CreateMessage(ttsui.BuildHelpMessage(loc, botAvatarURL(e.Client())))
 }
 
-func (b *Bot) buildVoicevoxSpeakerSelectOptions(currentStyleID int) ([]discord.StringSelectMenuOption, string, int) {
+func (b *Bot) buildVoicevoxSpeakerSelectOptions(loc i18n.Locale, currentStyleID int) ([]discord.StringSelectMenuOption, string, int) {
 	var curPtr *speech.Style
 	if cur, ok := b.catalog.Lookup(currentStyleID); ok {
 		curPtr = &cur
 	}
-	return ttsui.BuildVoicevoxSpeakerSelectOptions(b.catalog.Speakers(), curPtr)
+	return ttsui.BuildVoicevoxSpeakerSelectOptions(loc, b.catalog.Speakers(), curPtr)
 }
 
-func (b *Bot) buildVoicevoxStyleSelectOptions(speakerName string, currentStyleID int) []discord.StringSelectMenuOption {
+func (b *Bot) buildVoicevoxStyleSelectOptions(loc i18n.Locale, speakerName string, currentStyleID int) []discord.StringSelectMenuOption {
 	var styles []speech.Style
 	if speakerName != "" {
 		styles = b.catalog.StylesForSpeaker(speakerName)
@@ -230,39 +292,39 @@ func (b *Bot) buildVoicevoxStyleSelectOptions(speakerName string, currentStyleID
 	if cur, ok := b.catalog.Lookup(currentStyleID); ok {
 		curPtr = &cur
 	}
-	return ttsui.BuildVoicevoxStyleSelectOptions(styles, curPtr, currentStyleID)
+	return ttsui.BuildVoicevoxStyleSelectOptions(loc, styles, curPtr, currentStyleID)
 }
 
-func (b *Bot) buildVoiceSelectOptions(provider, currentVoiceID string, currentStyleID int) []discord.StringSelectMenuOption {
+func (b *Bot) buildVoiceSelectOptions(loc i18n.Locale, provider, currentVoiceID string, currentStyleID int) []discord.StringSelectMenuOption {
 	if provider == speech.ProviderVoicevox {
-		_, speakerName, _ := b.buildVoicevoxSpeakerSelectOptions(currentStyleID)
-		return b.buildVoicevoxStyleSelectOptions(speakerName, currentStyleID)
+		_, speakerName, _ := b.buildVoicevoxSpeakerSelectOptions(loc, currentStyleID)
+		return b.buildVoicevoxStyleSelectOptions(loc, speakerName, currentStyleID)
 	}
 	return ttsui.BuildVoiceSelectOptions(provider, currentVoiceID)
 }
 
-func (b *Bot) resolveCardVoiceOptions(provider, voiceID string, styleID int) (voiceOpts, speakerOpts []discord.StringSelectMenuOption, totalSpeakers int) {
+func (b *Bot) resolveCardVoiceOptions(loc i18n.Locale, provider, voiceID string, styleID int) (voiceOpts, speakerOpts []discord.StringSelectMenuOption, totalSpeakers int) {
 	if provider == speech.ProviderVoicevox {
 		var speakerName string
-		speakerOpts, speakerName, totalSpeakers = b.buildVoicevoxSpeakerSelectOptions(styleID)
-		voiceOpts = b.buildVoicevoxStyleSelectOptions(speakerName, styleID)
+		speakerOpts, speakerName, totalSpeakers = b.buildVoicevoxSpeakerSelectOptions(loc, styleID)
+		voiceOpts = b.buildVoicevoxStyleSelectOptions(loc, speakerName, styleID)
 		return voiceOpts, speakerOpts, totalSpeakers
 	}
-	return b.buildVoiceSelectOptions(provider, voiceID, styleID), nil, 0
+	return b.buildVoiceSelectOptions(loc, provider, voiceID, styleID), nil, 0
 }
 
-func (b *Bot) buildVoiceCardForRequest(req speech.SynthesisRequest, guildCfg store.GuildSettings, source, userAvatar, notice string) []discord.LayoutComponent {
-	label := b.formatVoiceLabel(req.Provider, req.VoiceID, req.StyleID)
+func (b *Bot) buildVoiceCardForRequest(loc i18n.Locale, req speech.SynthesisRequest, guildCfg store.GuildSettings, source, userAvatar, notice string) []discord.LayoutComponent {
+	label := b.formatVoiceLabel(loc, req.Provider, req.VoiceID, req.StyleID)
 	cfgView := toGuildSettingsView(guildCfg)
-	voiceOpts, speakerOpts, totalSpeakers := b.resolveCardVoiceOptions(req.Provider, req.VoiceID, req.StyleID)
-	return ttsui.BuildVoiceCard(req, cfgView, source, label, userAvatar, notice, voiceOpts, speakerOpts, totalSpeakers, b.emojis)
+	voiceOpts, speakerOpts, totalSpeakers := b.resolveCardVoiceOptions(loc, req.Provider, req.VoiceID, req.StyleID)
+	return ttsui.BuildVoiceCard(loc, req, cfgView, source, label, userAvatar, notice, voiceOpts, speakerOpts, totalSpeakers, b.emojis)
 }
 
-func (b *Bot) buildSettingsCardForConfig(cfg store.GuildSettings, avatarURL string, canManage bool, notice string) []discord.LayoutComponent {
-	label := b.formatVoiceLabel(cfg.DefaultProvider, cfg.DefaultVoiceID, cfg.StyleID)
+func (b *Bot) buildSettingsCardForConfig(loc i18n.Locale, cfg store.GuildSettings, avatarURL string, canManage bool, notice string) []discord.LayoutComponent {
+	label := b.formatVoiceLabel(loc, cfg.DefaultProvider, cfg.DefaultVoiceID, cfg.StyleID)
 	cfgView := toGuildSettingsView(cfg)
-	voiceOpts, speakerOpts, totalSpeakers := b.resolveCardVoiceOptions(cfg.DefaultProvider, cfg.DefaultVoiceID, cfg.StyleID)
-	return ttsui.BuildSettingsCard(cfgView, label, avatarURL, canManage, notice, voiceOpts, speakerOpts, totalSpeakers, b.emojis)
+	voiceOpts, speakerOpts, totalSpeakers := b.resolveCardVoiceOptions(loc, cfg.DefaultProvider, cfg.DefaultVoiceID, cfg.StyleID)
+	return ttsui.BuildSettingsCard(loc, cfgView, label, avatarURL, canManage, notice, voiceOpts, speakerOpts, totalSpeakers, b.emojis)
 }
 
 func (b *Bot) respondModalCardUpdate(e *events.ModalSubmitInteractionCreate, components []discord.LayoutComponent) {

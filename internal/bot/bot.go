@@ -93,6 +93,7 @@ type ResidencyConfig struct {
 type Config struct {
 	Token              string
 	DataDir            string
+	PublicBaseURL      string
 	OwnerGuildID       snowflake.ID
 	DisableJoinPrewarm bool
 	Voicevox           VoicevoxConfig
@@ -129,35 +130,44 @@ type Bot struct {
 	nowFn         func() time.Time
 	startedAt     time.Time
 
-	mu                sync.Mutex
-	client            *bot.Client
-	clientReady       atomic.Bool
-	appID             atomic.Uint64
-	appSynced         atomic.Bool
-	shuttingDown      atomic.Bool
-	bootCancel        context.CancelFunc
-	telCancel         context.CancelFunc
-	telDone           chan struct{}
-	laneBCancel       context.CancelFunc
-	laneBDone         chan struct{}
-	idleMaintMu       sync.Mutex
-	idleMaintTimer    *time.Timer
-	idleMaintGen      uint64
-	feedbackMu        sync.Mutex
-	feedbackCooldowns map[snowflake.ID]time.Time
-	activeSessMu      sync.Mutex
-	voiceSearchMu     sync.RWMutex
-	voiceSearchSynced bool
-	voiceSearchAt     time.Time
-	voiceSearchDef    []discord.AutocompleteChoice
-	voiceSearchIdx    []voiceSearchEntry
-	healthy           atomic.Bool
-	prewarmCoord      *prewarmCoordinator
-	componentRouter   *discordx.ComponentRouter
-	msgDedup          *messageDedup
-	lastSeen          *lastSeenTracker
-	dispatcher        *trackedEventDispatcher
-	handoff           *handoffCoordinator
+	mu                 sync.Mutex
+	client             *bot.Client
+	clientReady        atomic.Bool
+	appID              atomic.Uint64
+	appSynced          atomic.Bool
+	shuttingDown       atomic.Bool
+	bootCancel         context.CancelFunc
+	telCancel          context.CancelFunc
+	telDone            chan struct{}
+	laneBCancel        context.CancelFunc
+	laneBDone          chan struct{}
+	idleMaintMu        sync.Mutex
+	idleMaintTimer     *time.Timer
+	idleMaintGen       uint64
+	feedbackMu         sync.Mutex
+	feedbackCooldowns  map[snowflake.ID]time.Time
+	changelogMu        sync.RWMutex
+	changelogLoaded    bool
+	changelogGen       uint64
+	publishedChangelog []store.ChangelogEntry
+	latestPublishSeq   int64
+	guildChangelogMu   sync.Mutex
+	guildChangelogGen  uint64
+	guildChangelogSeen map[string]guildChangelogCursor
+	changelogWG        sync.WaitGroup
+	activeSessMu       sync.Mutex
+	voiceSearchMu      sync.RWMutex
+	voiceSearchSynced  bool
+	voiceSearchAt      time.Time
+	voiceSearchDef     []discord.AutocompleteChoice
+	voiceSearchIdx     []voiceSearchEntry
+	healthy            atomic.Bool
+	prewarmCoord       *prewarmCoordinator
+	componentRouter    *discordx.ComponentRouter
+	msgDedup           *messageDedup
+	lastSeen           *lastSeenTracker
+	dispatcher         *trackedEventDispatcher
+	handoff            *handoffCoordinator
 }
 
 type speechStack struct {

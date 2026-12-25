@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -149,6 +150,61 @@ func runServer() error {
 		}
 		return res, nil
 	})
+	mapChangelogErr := func(err error) error {
+		switch {
+		case errors.Is(err, bot.ErrChangelogNotFound):
+			return cleanServerError{sentinel: server.ErrNotFound, message: err.Error()}
+		case errors.Is(err, bot.ErrChangelogConflict):
+			return cleanServerError{sentinel: server.ErrConflict, message: err.Error()}
+		case errors.Is(err, bot.ErrChangelogBadRequest):
+			return cleanServerError{sentinel: server.ErrBadRequest, message: err.Error()}
+		default:
+			return err
+		}
+	}
+	httpMod.SetAdminChangelogListProvider(func(ctx context.Context, status string, limit int) (any, error) {
+		return voiceBot.AdminListChangelog(ctx, status, limit)
+	})
+	httpMod.SetAdminChangelogCreateProvider(func(ctx context.Context, raw []byte) (any, error) {
+		var req bot.AdminChangelogUpsertRequest
+		if err := json.Unmarshal(raw, &req); err != nil {
+			return nil, fmt.Errorf("%w: invalid JSON payload", server.ErrBadRequest)
+		}
+		res, err := voiceBot.AdminCreateChangelog(ctx, req)
+		if err != nil {
+			return nil, mapChangelogErr(err)
+		}
+		return res, nil
+	})
+	httpMod.SetAdminChangelogUpsertBySlugProvider(func(ctx context.Context, slug string, raw []byte) (any, error) {
+		var req bot.AdminChangelogSlugUpsertRequest
+		if err := json.Unmarshal(raw, &req); err != nil {
+			return nil, cleanServerError{sentinel: server.ErrBadRequest, message: "invalid JSON payload"}
+		}
+		res, err := voiceBot.AdminUpsertChangelogBySlug(ctx, slug, req)
+		if err != nil {
+			return nil, mapChangelogErr(err)
+		}
+		return res, nil
+	})
+	httpMod.SetAdminChangelogUpdateProvider(func(ctx context.Context, id int64, raw []byte) (any, error) {
+		var req bot.AdminChangelogPatchRequest
+		if err := json.Unmarshal(raw, &req); err != nil {
+			return nil, fmt.Errorf("%w: invalid JSON payload", server.ErrBadRequest)
+		}
+		res, err := voiceBot.AdminUpdateChangelog(ctx, id, req)
+		if err != nil {
+			return nil, mapChangelogErr(err)
+		}
+		return res, nil
+	})
+	httpMod.SetAdminChangelogDeleteProvider(func(ctx context.Context, id int64) (any, error) {
+		res, err := voiceBot.AdminDeleteChangelog(ctx, id)
+		if err != nil {
+			return nil, mapChangelogErr(err)
+		}
+		return res, nil
+	})
 	if secTracker := voiceBot.SecurityTracker(); secTracker != nil {
 		secTracker.SetBootID(httpMod.BootID())
 		httpMod.SetSecurityTracker(secTracker)
@@ -170,3 +226,11 @@ func runServer() error {
 	)
 	return sup.Run(ctx)
 }
+
+type cleanServerError struct {
+	sentinel error
+	message  string
+}
+
+func (e cleanServerError) Error() string { return e.message }
+func (e cleanServerError) Unwrap() error { return e.sentinel }

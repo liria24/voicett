@@ -18,6 +18,7 @@ import (
 	"github.com/disgoorg/disgo/rest"
 	"github.com/disgoorg/omit"
 	"github.com/disgoorg/snowflake/v2"
+	"github.com/liria24/voicett/internal/i18n"
 )
 
 type fakeMemberUpdater struct {
@@ -53,79 +54,85 @@ func TestProfileCardAndModalConstraints(t *testing.T) {
 		t.Fatalf("expected ManageGuild default permission, got %+v", cmd.DefaultMemberPermissions)
 	}
 
-	for _, avatar := range []string{"https://cdn.discordapp.com/embed/avatars/0.png", ""} {
-		card := BuildCard("tts", "TTS Bot", avatar, "読み上げ機能を案内するサンプル Bio", 0x22C55E, "")
-		raw, err := json.Marshal(card)
-		if err != nil {
-			t.Fatalf("marshal card: %v", err)
-		}
-		s := string(raw)
-		if avatar == "" && strings.Contains(s, `"type":9`) {
-			t.Fatalf("expected no Section when avatar empty, got %s", s)
-		}
-		if avatar != "" && !strings.Contains(s, `"type":9`) {
-			t.Fatalf("expected Section when avatar present, got %s", s)
-		}
-		for _, forbidden := range []string{"ManageGuild", "CHANGE_NICKNAME", "voicevox-go", "$0", "RE2", "%v"} {
-			if strings.Contains(s, forbidden) {
-				t.Fatalf("card JSON contains forbidden token %q", forbidden)
+	if cmd.DescriptionLocalizations[discord.LocaleEnglishUS] == "" || cmd.DescriptionLocalizations[discord.LocaleJapanese] == "" {
+		t.Fatalf("expected /profile DescriptionLocalizations for ja and en-US, got %+v", cmd.DescriptionLocalizations)
+	}
+
+	for _, loc := range []i18n.Locale{i18n.LocaleJA, i18n.LocaleEN} {
+		for _, avatar := range []string{"https://cdn.discordapp.com/embed/avatars/0.png", ""} {
+			card := BuildCardLocale(loc, "tts", "TTS Bot", avatar, "読み上げ機能を案内するサンプル Bio", 0x22C55E, "")
+			raw, err := json.Marshal(card)
+			if err != nil {
+				t.Fatalf("marshal card: %v", err)
 			}
-		}
-		// Count components and overflow items.
-		var root any
-		_ = json.Unmarshal(raw, &root)
-		total, maxOverflow := 0, 0
-		var walk func(any)
-		walk = func(n any) {
-			switch v := n.(type) {
-			case []any:
-				for _, e := range v {
-					walk(e)
+			s := string(raw)
+			if avatar == "" && strings.Contains(s, `"type":9`) {
+				t.Fatalf("expected no Section when avatar empty, got %s", s)
+			}
+			if avatar != "" && !strings.Contains(s, `"type":9`) {
+				t.Fatalf("expected Section when avatar present, got %s", s)
+			}
+			for _, forbidden := range []string{"ManageGuild", "CHANGE_NICKNAME", "voicevox-go", "$0", "RE2", "%v"} {
+				if strings.Contains(s, forbidden) {
+					t.Fatalf("card JSON contains forbidden token %q", forbidden)
 				}
-			case map[string]any:
-				if tv, ok := v["type"].(float64); ok {
-					total++
-					if int(tv) == int(discord.ComponentTypeOverflowMenu) {
-						items := 0
-						if groups, ok := v["groups"].([]any); ok {
-							for _, g := range groups {
-								if gm, ok := g.(map[string]any); ok {
-									if gc, ok := gm["components"].([]any); ok {
-										items += len(gc)
+			}
+			// Count components and overflow items.
+			var root any
+			_ = json.Unmarshal(raw, &root)
+			total, maxOverflow := 0, 0
+			var walk func(any)
+			walk = func(n any) {
+				switch v := n.(type) {
+				case []any:
+					for _, e := range v {
+						walk(e)
+					}
+				case map[string]any:
+					if tv, ok := v["type"].(float64); ok {
+						total++
+						if int(tv) == int(discord.ComponentTypeOverflowMenu) {
+							items := 0
+							if groups, ok := v["groups"].([]any); ok {
+								for _, g := range groups {
+									if gm, ok := g.(map[string]any); ok {
+										if gc, ok := gm["components"].([]any); ok {
+											items += len(gc)
+										}
 									}
 								}
 							}
-						}
-						if items > maxOverflow {
-							maxOverflow = items
+							if items > maxOverflow {
+								maxOverflow = items
+							}
 						}
 					}
-				}
-				for _, child := range v {
-					walk(child)
+					for _, child := range v {
+						walk(child)
+					}
 				}
 			}
+			walk(root)
+			if total > 40 || maxOverflow > 8 {
+				t.Fatalf("locale=%s card exceeds limits: total=%d maxOverflow=%d", loc, total, maxOverflow)
+			}
 		}
-		walk(root)
-		if total > 40 || maxOverflow > 8 {
-			t.Fatalf("card exceeds limits: total=%d maxOverflow=%d", total, maxOverflow)
-		}
-	}
 
-	modal := BuildEditModal("vrcitems")
-	if utf8.RuneCountInString(modal.Title) > 45 {
-		t.Fatalf("modal title exceeds 45 runes: %q", modal.Title)
-	}
-	if len(modal.Components) != 4 {
-		t.Fatalf("expected 4 modal labels, got %d", len(modal.Components))
-	}
-	for _, c := range modal.Components {
-		lbl, ok := c.(discord.LabelComponent)
-		if !ok {
-			t.Fatalf("expected LabelComponent, got %T", c)
+		modal := BuildEditModalLocale(loc, "vrcitems")
+		if utf8.RuneCountInString(modal.Title) > 45 {
+			t.Fatalf("locale=%s modal title exceeds 45 runes: %q", loc, modal.Title)
 		}
-		if utf8.RuneCountInString(lbl.Label) > 45 || utf8.RuneCountInString(lbl.Description) > 100 {
-			t.Fatalf("label/desc too long: %q / %q", lbl.Label, lbl.Description)
+		if len(modal.Components) != 4 {
+			t.Fatalf("locale=%s expected 4 modal labels, got %d", loc, len(modal.Components))
+		}
+		for _, c := range modal.Components {
+			lbl, ok := c.(discord.LabelComponent)
+			if !ok {
+				t.Fatalf("locale=%s expected LabelComponent, got %T", loc, c)
+			}
+			if utf8.RuneCountInString(lbl.Label) > 45 || utf8.RuneCountInString(lbl.Description) > 100 {
+				t.Fatalf("locale=%s label/desc too long: %q / %q", loc, lbl.Label, lbl.Description)
+			}
 		}
 	}
 }
@@ -180,19 +187,19 @@ func TestFetchAttachmentIconSecurityAndMagicBytes(t *testing.T) {
 		t.Fatal("expected http scheme rejected")
 	}
 	// Redirect to non-allowed host rejected.
-	if _, err := fetchAttachmentIconWithHosts(ctx, srv.Client(), discord.Attachment{URL: srv.URL + "/redirect-evil"}, allowed, false); err == nil {
+	if _, err := fetchAttachmentIconWithHosts(ctx, i18n.LocaleJA, srv.Client(), discord.Attachment{URL: srv.URL + "/redirect-evil"}, allowed, false); err == nil {
 		t.Fatal("expected redirect to evil host rejected")
 	}
 	// Spoofed HTML disguised as .png rejected.
-	if _, err := fetchAttachmentIconWithHosts(ctx, srv.Client(), discord.Attachment{URL: srv.URL + "/fake.png"}, allowed, false); err == nil {
+	if _, err := fetchAttachmentIconWithHosts(ctx, i18n.LocaleJA, srv.Client(), discord.Attachment{URL: srv.URL + "/fake.png"}, allowed, false); err == nil {
 		t.Fatal("expected spoofed HTML rejected")
 	}
 	// Oversized rejected.
-	if _, err := fetchAttachmentIconWithHosts(ctx, srv.Client(), discord.Attachment{URL: srv.URL + "/big.png"}, allowed, false); err == nil {
+	if _, err := fetchAttachmentIconWithHosts(ctx, i18n.LocaleJA, srv.Client(), discord.Attachment{URL: srv.URL + "/big.png"}, allowed, false); err == nil {
 		t.Fatal("expected oversized attachment rejected")
 	}
 	// Valid PNG succeeds.
-	icon, err := fetchAttachmentIconWithHosts(ctx, srv.Client(), discord.Attachment{URL: srv.URL + "/ok.png"}, allowed, false)
+	icon, err := fetchAttachmentIconWithHosts(ctx, i18n.LocaleJA, srv.Client(), discord.Attachment{URL: srv.URL + "/ok.png"}, allowed, false)
 	if err != nil || icon == nil || icon.Type != discord.IconTypePNG {
 		t.Fatalf("expected valid PNG icon, got icon=%+v err=%v", icon, err)
 	}
@@ -308,7 +315,7 @@ func TestParseUpdateFromModalCombinedSizeBound(t *testing.T) {
 			},
 		},
 	}
-	if _, err := parseUpdateFromModalWithHosts(ctx, data, srv.Client(), allowed, false); err == nil {
+	if _, err := parseUpdateFromModalWithHosts(ctx, i18n.LocaleJA, data, srv.Client(), allowed, false); err == nil {
 		t.Fatal("expected combined >8MB attachment pair to be rejected by ParseUpdateFromModal")
 	}
 
@@ -346,7 +353,7 @@ func TestParseUpdateFromModalCombinedSizeBound(t *testing.T) {
 			return nil
 		},
 	}
-	msg, err := applyModalUpdateWithHosts(ctx, up, seqSrv.Client(), 100, seqData, seqAllowed, false)
+	msg, err := applyModalUpdateWithHosts(ctx, i18n.LocaleJA, up, seqSrv.Client(), 100, seqData, seqAllowed, false)
 	if err != nil {
 		t.Fatalf("expected sequential modal update to succeed, got err=%v", err)
 	}
@@ -366,7 +373,7 @@ func TestHandleSlashCommandUsesConfiguredManageDeniedMsg(t *testing.T) {
 	h := NewHandler(HandlerConfig{
 		Prefix:          "voicett",
 		BotDisplayName:  "voicett",
-		ManageDeniedMsg: customDenied,
+		ManageDeniedMsg: func(i18n.Locale) string { return customDenied },
 	})
 	var gotContent string
 	e := &events.ApplicationCommandInteractionCreate{

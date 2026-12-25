@@ -108,6 +108,7 @@ func (b *Bot) onGuildLeave(e *events.GuildLeave) {
 	b.dictCache.Invalidate(gid)
 	b.lastSeen.DeleteGuild(e.GuildID)
 	b.settingsCache.InvalidateGuild(gid)
+	b.evictGuildChangelogSeen(gid)
 	b.cancelGuildPrewarms(e.GuildID)
 	b.pipeline.CleanupGuild(e.GuildID)
 	b.security.RecordGuildLeave(gid)

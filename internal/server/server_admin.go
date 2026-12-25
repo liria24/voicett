@@ -193,6 +193,177 @@ func (s *Server) handleAdminFeedbackUpdate(w http.ResponseWriter, r *http.Reques
 	writeJSONForRequest(w, r, http.StatusOK, res, false)
 }
 
+const maxChangelogBodyBytes = 64 * 1024
+
+func (s *Server) readBoundedJSONBody(w http.ResponseWriter, r *http.Request, maxBytes int64) ([]byte, bool) {
+	body, err := io.ReadAll(io.LimitReader(r.Body, maxBytes+1))
+	if err != nil {
+		writeJSONError(w, http.StatusBadRequest, "invalid_body", "failed to read request body")
+		return nil, false
+	}
+	if int64(len(body)) > maxBytes {
+		writeJSONError(w, http.StatusRequestEntityTooLarge, "payload_too_large", "request body exceeds size limit")
+		return nil, false
+	}
+	if !json.Valid(body) {
+		writeJSONError(w, http.StatusBadRequest, "invalid_json", "request body must be valid JSON")
+		return nil, false
+	}
+	return body, true
+}
+
+func (s *Server) writeAdminMutationError(w http.ResponseWriter, action string, err error, fallbackMsg string) {
+	switch {
+	case errors.Is(err, ErrBadRequest):
+		writeJSONError(w, http.StatusBadRequest, "invalid_request", err.Error())
+	case errors.Is(err, ErrNotFound):
+		writeJSONError(w, http.StatusNotFound, "not_found", "resource not found")
+	case errors.Is(err, ErrConflict):
+		writeJSONError(w, http.StatusConflict, "conflict", "resource already exists")
+	default:
+		s.logger.Error(action+" failed", slog.Any("err", err))
+		writeJSONError(w, http.StatusInternalServerError, "admin_error", fallbackMsg)
+	}
+}
+
+func (s *Server) handleAdminChangelogList(w http.ResponseWriter, r *http.Request) {
+	if !s.authenticateAdminOIDC(w, r) {
+		return
+	}
+	fnPtr := s.adminChangelogListFn.Load()
+	if fnPtr == nil || *fnPtr == nil {
+		writeJSONError(w, http.StatusServiceUnavailable, "admin_unavailable", "admin changelog provider is not configured")
+		return
+	}
+	status := normalizeChangelogStatusFilter(r.URL.Query().Get("status"))
+	limit := 100
+	if raw := strings.TrimSpace(r.URL.Query().Get("limit")); raw != "" {
+		if parsed, err := strconv.Atoi(raw); err == nil && parsed > 0 {
+			limit = min(parsed, 200)
+		}
+	}
+	fn := *fnPtr
+	key := fmt.Sprintf("changelog:%s:%d", status, limit)
+	s.serveCachedAdminJSON(w, r, key, adminSnapTTL, "failed to load changelog list", func(ctx context.Context) (any, error) {
+		return fn(ctx, status, limit)
+	})
+}
+
+func (s *Server) handleAdminChangelogCreate(w http.ResponseWriter, r *http.Request) {
+	if !s.authenticateAdminOIDC(w, r) {
+		return
+	}
+	if s.isDraining() {
+		writeJSONError(w, http.StatusServiceUnavailable, "draining", "server is draining for deployment")
+		return
+	}
+	fnPtr := s.adminChangelogCreateFn.Load()
+	if fnPtr == nil || *fnPtr == nil {
+		writeJSONError(w, http.StatusServiceUnavailable, "admin_unavailable", "admin changelog create provider is not configured")
+		return
+	}
+	body, ok := s.readBoundedJSONBody(w, r, maxChangelogBodyBytes)
+	if !ok {
+		return
+	}
+	res, err := (*fnPtr)(r.Context(), body)
+	if err != nil {
+		s.writeAdminMutationError(w, "admin changelog create", err, "failed to create changelog entry")
+		return
+	}
+	s.invalidateSnapCachePrefix("changelog:")
+	writeJSONForRequest(w, r, http.StatusCreated, res, false)
+}
+
+func (s *Server) handleAdminChangelogUpsertBySlug(w http.ResponseWriter, r *http.Request) {
+	if !s.authenticateAdminOIDC(w, r) {
+		return
+	}
+	if s.isDraining() {
+		writeJSONError(w, http.StatusServiceUnavailable, "draining", "server is draining for deployment")
+		return
+	}
+	fnPtr := s.adminChangelogUpsertSlugFn.Load()
+	if fnPtr == nil || *fnPtr == nil {
+		writeJSONError(w, http.StatusServiceUnavailable, "admin_unavailable", "admin changelog upsert provider is not configured")
+		return
+	}
+	slug := strings.TrimSpace(r.PathValue("slug"))
+	if slug == "" {
+		writeJSONError(w, http.StatusBadRequest, "invalid_slug", "changelog slug is required")
+		return
+	}
+	body, ok := s.readBoundedJSONBody(w, r, maxChangelogBodyBytes)
+	if !ok {
+		return
+	}
+	res, err := (*fnPtr)(r.Context(), slug, body)
+	if err != nil {
+		s.writeAdminMutationError(w, "admin changelog upsert", err, "failed to upsert changelog entry")
+		return
+	}
+	s.invalidateSnapCachePrefix("changelog:")
+	writeJSONForRequest(w, r, http.StatusOK, res, false)
+}
+
+func (s *Server) handleAdminChangelogUpdate(w http.ResponseWriter, r *http.Request) {
+	if !s.authenticateAdminOIDC(w, r) {
+		return
+	}
+	if s.isDraining() {
+		writeJSONError(w, http.StatusServiceUnavailable, "draining", "server is draining for deployment")
+		return
+	}
+	fnPtr := s.adminChangelogUpdateFn.Load()
+	if fnPtr == nil || *fnPtr == nil {
+		writeJSONError(w, http.StatusServiceUnavailable, "admin_unavailable", "admin changelog update provider is not configured")
+		return
+	}
+	id, err := strconv.ParseInt(strings.TrimSpace(r.PathValue("id")), 10, 64)
+	if err != nil || id <= 0 {
+		writeJSONError(w, http.StatusBadRequest, "invalid_id", "changelog id must be a positive integer")
+		return
+	}
+	body, ok := s.readBoundedJSONBody(w, r, maxChangelogBodyBytes)
+	if !ok {
+		return
+	}
+	res, err := (*fnPtr)(r.Context(), id, body)
+	if err != nil {
+		s.writeAdminMutationError(w, "admin changelog update", err, "failed to update changelog entry")
+		return
+	}
+	s.invalidateSnapCachePrefix("changelog:")
+	writeJSONForRequest(w, r, http.StatusOK, res, false)
+}
+
+func (s *Server) handleAdminChangelogDelete(w http.ResponseWriter, r *http.Request) {
+	if !s.authenticateAdminOIDC(w, r) {
+		return
+	}
+	if s.isDraining() {
+		writeJSONError(w, http.StatusServiceUnavailable, "draining", "server is draining for deployment")
+		return
+	}
+	fnPtr := s.adminChangelogDeleteFn.Load()
+	if fnPtr == nil || *fnPtr == nil {
+		writeJSONError(w, http.StatusServiceUnavailable, "admin_unavailable", "admin changelog delete provider is not configured")
+		return
+	}
+	id, err := strconv.ParseInt(strings.TrimSpace(r.PathValue("id")), 10, 64)
+	if err != nil || id <= 0 {
+		writeJSONError(w, http.StatusBadRequest, "invalid_id", "changelog id must be a positive integer")
+		return
+	}
+	res, err := (*fnPtr)(r.Context(), id)
+	if err != nil {
+		s.writeAdminMutationError(w, "admin changelog delete", err, "failed to delete changelog entry")
+		return
+	}
+	s.invalidateSnapCachePrefix("changelog:")
+	writeJSONForRequest(w, r, http.StatusOK, res, false)
+}
+
 func (s *Server) handleAdminSecurity(w http.ResponseWriter, r *http.Request) {
 	if !s.authenticateAdminOIDC(w, r) {
 		return
@@ -305,6 +476,19 @@ func normalizeFeedbackStatusFilter(raw string) string {
 		return "open"
 	case "resolved":
 		return "resolved"
+	default:
+		return "all"
+	}
+}
+
+func normalizeChangelogStatusFilter(raw string) string {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "draft":
+		return "draft"
+	case "published":
+		return "published"
+	case "archived":
+		return "archived"
 	default:
 		return "all"
 	}

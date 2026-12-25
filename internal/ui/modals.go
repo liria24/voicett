@@ -5,6 +5,7 @@ import (
 	"strconv"
 
 	"github.com/disgoorg/disgo/discord"
+	"github.com/liria24/voicett/internal/i18n"
 	"github.com/liria24/voicett/internal/speech"
 	"github.com/liria24/voicett/internal/store"
 )
@@ -21,7 +22,7 @@ func providerRadioLabel(label, current string) discord.LabelComponent {
 	)
 }
 
-func optionalVoiceSelectLabel(label, description string, voiceOptions []discord.StringSelectMenuOption) (discord.LabelComponent, bool) {
+func optionalVoiceSelectLabel(label, description, placeholder string, voiceOptions []discord.StringSelectMenuOption) (discord.LabelComponent, bool) {
 	if len(voiceOptions) == 0 {
 		return discord.LabelComponent{}, false
 	}
@@ -31,7 +32,7 @@ func optionalVoiceSelectLabel(label, description string, voiceOptions []discord.
 	}
 	lbl := discord.NewLabel(
 		label,
-		discord.NewStringSelectMenu("voice", "現在の声のまま（変更時のみ選択）", opts...).WithRequired(false),
+		discord.NewStringSelectMenu("voice", placeholder, opts...).WithRequired(false),
 	)
 	if description != "" {
 		lbl = lbl.WithDescription(description)
@@ -39,142 +40,147 @@ func optionalVoiceSelectLabel(label, description string, voiceOptions []discord.
 	return lbl, true
 }
 
-func BuildVoiceEditModal(req speech.SynthesisRequest, currentScope string, voiceOptions []discord.StringSelectMenuOption) discord.ModalCreate {
+func BuildVoiceEditModal(loc i18n.Locale, req speech.SynthesisRequest, currentScope string, voiceOptions []discord.StringSelectMenuOption) discord.ModalCreate {
+	m := i18n.Catalog(loc)
 	speedVal := fmt.Sprintf("%.2f", req.SpeedScale)
 	normPitch := speech.NormalizePitchToScale(req.Provider, req.PitchScale)
 	pitchVal := fmt.Sprintf("%.1f", normPitch)
 
-	comps := []discord.LayoutComponent{providerRadioLabel("読み上げエンジン", req.Provider)}
-	if lbl, ok := optionalVoiceSelectLabel("声・スタイル", "別エンジンへ変更した場合はその既定の声になります", voiceOptions); ok {
+	comps := []discord.LayoutComponent{providerRadioLabel(m.VoiceModalProviderLabel, req.Provider)}
+	if lbl, ok := optionalVoiceSelectLabel(m.VoiceModalVoiceLabel, m.VoiceModalVoiceDesc, m.VoiceModalVoiceKeepPH, voiceOptions); ok {
 		comps = append(comps, lbl)
 	}
 	comps = append(comps,
 		discord.NewLabel(
-			"読み上げ速度",
-			discord.NewShortTextInput("speed").WithRequired(true).WithValue(speedVal).WithPlaceholder("例: 1.00"),
-		).WithDescription("0.50〜2.00（標準: 1.00）"),
+			m.VoiceModalSpeedLabel,
+			discord.NewShortTextInput("speed").WithRequired(true).WithValue(speedVal).WithPlaceholder(m.VoiceModalSpeedPH),
+		).WithDescription(m.VoiceModalSpeedDesc),
 		discord.NewLabel(
-			"声の高さ",
-			discord.NewShortTextInput("pitch").WithRequired(true).WithValue(pitchVal).WithPlaceholder("例: 0.0"),
-		).WithDescription("-5.0〜+5.0（標準: 0.0、低い〜高い）"),
+			m.VoiceModalPitchLabel,
+			discord.NewShortTextInput("pitch").WithRequired(true).WithValue(pitchVal).WithPlaceholder(m.VoiceModalPitchPH),
+		).WithDescription(m.VoiceModalPitchDesc),
 		discord.NewLabel(
-			"設定の適用範囲",
+			m.VoiceModalScopeLabel,
 			discord.NewRadioGroup(
 				"scope",
-				discord.NewRadioGroupOption("global", "全サーバー共通").WithDefault(currentScope != "guild"),
-				discord.NewRadioGroupOption("guild", "このサーバー限定").WithDefault(currentScope == "guild"),
+				discord.NewRadioGroupOption("global", m.VoiceScopeGlobal).WithDefault(currentScope != "guild"),
+				discord.NewRadioGroupOption("guild", m.VoiceScopeGuild).WithDefault(currentScope == "guild"),
 			).WithRequired(true),
 		),
 	)
 
-	return discord.NewModalCreate(CustomIDModalVoiceEdit, "ボイス詳細設定", comps...)
+	return discord.NewModalCreate(CustomIDModalVoiceEdit, m.VoiceModalTitle, comps...)
 }
 
-func BuildSettingsEditModal(cfg GuildSettingsView, voiceOptions []discord.StringSelectMenuOption) discord.ModalCreate {
-	comps := []discord.LayoutComponent{providerRadioLabel("既定エンジン", cfg.DefaultProvider)}
-	if lbl, ok := optionalVoiceSelectLabel("既定の声・スタイル", "", voiceOptions); ok {
+func BuildSettingsEditModal(loc i18n.Locale, cfg GuildSettingsView, voiceOptions []discord.StringSelectMenuOption) discord.ModalCreate {
+	m := i18n.Catalog(loc)
+	comps := []discord.LayoutComponent{providerRadioLabel(m.SettingsModalProviderLbl, cfg.DefaultProvider)}
+	if lbl, ok := optionalVoiceSelectLabel(m.SettingsModalVoiceLbl, "", m.VoiceModalVoiceKeepPH, voiceOptions); ok {
 		comps = append(comps, lbl)
 	}
 	comps = append(comps,
 		discord.NewLabel(
-			"既定の読み上げ速度",
-			discord.NewShortTextInput("speed").WithRequired(true).WithValue(fmt.Sprintf("%.2f", cfg.SpeedScale)).WithPlaceholder("例: 1.00"),
-		).WithDescription("0.50〜2.00（標準: 1.00）"),
+			m.SettingsModalSpeedLbl,
+			discord.NewShortTextInput("speed").WithRequired(true).WithValue(fmt.Sprintf("%.2f", cfg.SpeedScale)).WithPlaceholder(m.SettingsModalSpeedPH),
+		).WithDescription(m.SettingsModalSpeedDesc),
 		discord.NewLabel(
-			"サーバー音量",
-			discord.NewShortTextInput("volume").WithRequired(true).WithValue(strconv.Itoa(cfg.VolumePercent)).WithPlaceholder("例: 100"),
-		).WithDescription("10〜200%（標準: 100%）"),
+			m.SettingsModalVolumeLbl,
+			discord.NewShortTextInput("volume").WithRequired(true).WithValue(strconv.Itoa(cfg.VolumePercent)).WithPlaceholder(m.SettingsModalVolumePH),
+		).WithDescription(m.SettingsModalVolumeDesc),
 		discord.NewLabel(
-			"オプション設定",
+			m.SettingsModalOptionsLbl,
 			discord.NewCheckboxGroup(
 				"options",
-				discord.NewCheckboxGroupOption("auto_assign", "未設定ユーザーの声をランダム自動割り当て").
-					WithDescription("初回発話時に声を抽選して固定（手動設定で上書き可）").
+				discord.NewCheckboxGroupOption("auto_assign", m.SettingsOptAutoAssign).
+					WithDescription(m.SettingsOptAutoAssignDesc).
 					WithDefault(cfg.AutoAssignVoice),
-				discord.NewCheckboxGroupOption("auto_read_tiv", "VC 内チャットも併読する").
-					WithDescription("別チャンネル指定時も VC 内蔵チャットを読み上げ").
+				discord.NewCheckboxGroupOption("auto_read_tiv", m.SettingsOptAutoRead).
+					WithDescription(m.SettingsOptAutoReadDesc).
 					WithDefault(cfg.AutoReadTextInVoice),
-				discord.NewCheckboxGroupOption("vc_members_only", "VC 参加者のみ読み上げる").
-					WithDescription("接続中 VC にいるメンバーの発言だけを読み上げ").
+				discord.NewCheckboxGroupOption("vc_members_only", m.SettingsOptVCOnly).
+					WithDescription(m.SettingsOptVCOnlyDesc).
 					WithDefault(cfg.ReadVCMembersOnly),
-				discord.NewCheckboxGroupOption("allow_member_dict", "一般メンバーの辞書編集を許可").
-					WithDescription("通常単語の追加・削除のみ許可（正規表現は管理者限定）").
+				discord.NewCheckboxGroupOption("allow_member_dict", m.SettingsOptMemberDict).
+					WithDescription(m.SettingsOptMemberDictDesc).
 					WithDefault(cfg.AllowMemberDict),
 			).WithRequired(false),
 		),
 	)
-	return discord.NewModalCreate(CustomIDModalSettingsEdit, "サーバー既定の読み上げ設定", comps...)
+	return discord.NewModalCreate(CustomIDModalSettingsEdit, m.SettingsModalTitle, comps...)
 }
 
-func BuildDictAddModal(page int, allowAdvanced bool) discord.ModalCreate {
-	wordLabel := "読み替え前の単語"
+func BuildDictAddModal(loc i18n.Locale, page int, allowAdvanced bool) discord.ModalCreate {
+	m := i18n.Catalog(loc)
+	wordLabel := m.DictModalWordLabel
 	if allowAdvanced {
-		wordLabel = "読み替え前の単語（または正規表現）"
+		wordLabel = m.DictModalWordRegexLabel
 	}
 	comps := []discord.LayoutComponent{
 		discord.NewLabel(
 			wordLabel,
 			discord.NewShortTextInput("pattern").WithRequired(true).WithMaxLength(speech.MaxDictPatternRunes),
-		).WithDescription(fmt.Sprintf("最大 %d 文字", speech.MaxDictPatternRunes)),
+		).WithDescription(fmt.Sprintf(m.DictModalMaxCharsFmt, speech.MaxDictPatternRunes)),
 		discord.NewLabel(
-			"読み方",
+			m.DictModalReadingLabel,
 			discord.NewShortTextInput("replacement").WithRequired(true).WithMaxLength(speech.MaxDictReplacementRunes),
-		).WithDescription(fmt.Sprintf("ひらがな・カタカナ推奨（最大 %d 文字）", speech.MaxDictReplacementRunes)),
+		).WithDescription(fmt.Sprintf(m.DictModalReadingDescFmt, speech.MaxDictReplacementRunes)),
 	}
 	if allowAdvanced {
 		comps = append(comps,
 			discord.NewLabel(
-				"優先度",
-				discord.NewShortTextInput("priority").WithRequired(false).WithValue("100").WithPlaceholder("0〜1000"),
-			).WithDescription("大きいほど先に適用（0〜1000、既定: 100）"),
+				m.DictModalPriorityLabel,
+				discord.NewShortTextInput("priority").WithRequired(false).WithValue("100").WithPlaceholder(m.DictModalPriorityPH),
+			).WithDescription(m.DictModalPriorityDesc),
 			discord.NewLabel(
-				"正規表現として扱う",
+				m.DictModalRegexLabel,
 				discord.NewCheckbox("is_regex").WithDefault(false),
-			).WithDescription("チェックすると正規表現パターンとして登録します"),
+			).WithDescription(m.DictModalRegexDesc),
 		)
 	}
-	title := "単語を辞書に追加"
+	title := m.DictModalAddWordTitle
 	if allowAdvanced {
-		title = "読み替えルールを追加"
+		title = m.DictModalAddRuleTitle
 	}
 	return discord.NewModalCreate(fmt.Sprintf("%s%d", CustomIDModalDictAddPrefix, page), title, comps...)
 }
 
-func BuildDictRemoveModal(page int) discord.ModalCreate {
+func BuildDictRemoveModal(loc i18n.Locale, page int) discord.ModalCreate {
+	m := i18n.Catalog(loc)
 	return discord.NewModalCreate(
 		fmt.Sprintf("%s%d", CustomIDModalDictRemovePrefix, page),
-		"辞書エントリを削除",
+		m.DictModalRemoveTitle,
 		discord.NewLabel(
-			"削除する単語または ID",
-			discord.NewShortTextInput("target").WithRequired(true).WithPlaceholder("例: 単語名 または #12"),
-		).WithDescription("登録済みの単語、または /dict list の #番号"),
+			m.DictModalRemoveLabel,
+			discord.NewShortTextInput("target").WithRequired(true).WithPlaceholder(m.DictModalRemovePH),
+		).WithDescription(m.DictModalRemoveDesc),
 	)
 }
 
-func BuildFeedbackModal() discord.ModalCreate {
+func BuildFeedbackModal(loc i18n.Locale) discord.ModalCreate {
+	m := i18n.Catalog(loc)
 	return discord.NewModalCreate(
 		CustomIDModalFeedback,
-		"フィードバックを送信",
+		m.FeedbackModalTitle,
 		discord.NewLabel(
-			"種別",
+			m.FeedbackCategoryLabel,
 			discord.NewRadioGroup(
 				"category",
-				discord.NewRadioGroupOption(store.FeedbackCategoryBug, "不具合報告").
-					WithDescription("うまく動かない・エラーが出る"),
-				discord.NewRadioGroupOption(store.FeedbackCategoryFeature, "機能要望").
-					WithDescription("ほしい機能や改善のアイデア").
+				discord.NewRadioGroupOption(store.FeedbackCategoryBug, m.FeedbackCatBug).
+					WithDescription(m.FeedbackCatBugDesc),
+				discord.NewRadioGroupOption(store.FeedbackCategoryFeature, m.FeedbackCatFeature).
+					WithDescription(m.FeedbackCatFeatureDesc).
 					WithDefault(true),
-				discord.NewRadioGroupOption(store.FeedbackCategoryOther, "その他").
-					WithDescription("感想・質問など"),
+				discord.NewRadioGroupOption(store.FeedbackCategoryOther, m.FeedbackCatOther).
+					WithDescription(m.FeedbackCatOtherDesc),
 			).WithRequired(true),
 		),
 		discord.NewLabel(
-			"内容",
+			m.FeedbackMessageLabel,
 			discord.NewParagraphTextInput("message").
 				WithRequired(true).
 				WithMinLength(5).
 				WithMaxLength(store.MaxFeedbackMessageRunes).
-				WithPlaceholder("再現手順やご要望をできるだけ具体的にご記入ください"),
-		).WithDescription(fmt.Sprintf("最大 %d 文字まで入力できます", store.MaxFeedbackMessageRunes)),
+				WithPlaceholder(m.FeedbackMessagePH),
+		).WithDescription(fmt.Sprintf(m.FeedbackMessageDescFmt, store.MaxFeedbackMessageRunes)),
 	)
 }

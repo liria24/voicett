@@ -81,8 +81,14 @@ func compileDictRegexCached(pattern string) *regexp.Regexp {
 	return compiled
 }
 
-// ErrInvalidRegex indicates a dictionary regex failed RE2 compilation or matched the empty string.
-var ErrInvalidRegex = errors.New("正規表現の構文が不正です")
+// Sentinel errors for dictionary entry validation so callers can localize user-facing messages.
+var (
+	ErrInvalidRegex           = errors.New("invalid regex syntax")
+	ErrDictPatternEmpty       = errors.New("dictionary pattern cannot be empty")
+	ErrDictPatternTooLong     = errors.New("dictionary pattern exceeds max length")
+	ErrDictReplacementTooLong = errors.New("dictionary replacement exceeds max length")
+	ErrDictRegexEmptyMatch    = errors.New("dictionary regex must not match empty string")
+)
 
 // DictRule is a validated, precompiled guild dictionary replacement rule.
 type DictRule struct {
@@ -98,10 +104,10 @@ type DictRule struct {
 func validateAndCompilePattern(pattern string, isRegex bool) (*regexp.Regexp, error) {
 	pattern = strings.TrimSpace(pattern)
 	if pattern == "" {
-		return nil, errors.New("単語／パターンは空にできません")
+		return nil, fmt.Errorf("%w: 単語／パターンは空にできません", ErrDictPatternEmpty)
 	}
 	if utf8.RuneCountInString(pattern) > MaxDictPatternRunes {
-		return nil, fmt.Errorf("パターンは %d 文字以内で指定してください", MaxDictPatternRunes)
+		return nil, fmt.Errorf("%w: パターンは %d 文字以内で指定してください", ErrDictPatternTooLong, MaxDictPatternRunes)
 	}
 	if isRegex {
 		re, err := regexp.Compile(pattern)
@@ -109,7 +115,7 @@ func validateAndCompilePattern(pattern string, isRegex bool) (*regexp.Regexp, er
 			return nil, fmt.Errorf("%w: %v", ErrInvalidRegex, err)
 		}
 		if hasZeroWidthMatch(re) {
-			return nil, fmt.Errorf("%w: 空文字に一致する正規表現は登録できません", ErrInvalidRegex)
+			return nil, fmt.Errorf("%w: %w: 空文字に一致する正規表現は登録できません", ErrInvalidRegex, ErrDictRegexEmptyMatch)
 		}
 		return re, nil
 	}
@@ -133,7 +139,7 @@ func ValidateAndCompileDictEntry(entry store.DictEntry) (DictRule, error) {
 		return DictRule{}, err
 	}
 	if utf8.RuneCountInString(entry.Replacement) > MaxDictReplacementRunes {
-		return DictRule{}, fmt.Errorf("読み替え後の文字列は %d 文字以内で指定してください", MaxDictReplacementRunes)
+		return DictRule{}, fmt.Errorf("%w: 読み替え後の文字列は %d 文字以内で指定してください", ErrDictReplacementTooLong, MaxDictReplacementRunes)
 	}
 
 	return DictRule{

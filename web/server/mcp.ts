@@ -16,6 +16,9 @@ const MCP_WRITE_TOOLS = new Set([
     "update_feedback_status",
     "create_feedback_issue",
     "update_security_incident",
+    "upsert_changelog",
+    "set_changelog_status",
+    "delete_changelog",
 ]);
 
 export interface VoicettMcpCaller {

@@ -286,6 +286,7 @@ export function classifyHighRiskProbePath(
         matchesRoutePrefix(normalized, "/admin") ||
         normalized.startsWith("/api/") ||
         matchesRoutePrefix(normalized, "/uptime") ||
+        matchesRoutePrefix(normalized, "/changelog") ||
         matchesRoutePrefix(normalized, "/invite") ||
         matchesRoutePrefix(normalized, "/login") ||
         matchesRoutePrefix(normalized, "/oauth") ||

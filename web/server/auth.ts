@@ -203,6 +203,7 @@ export default defineAuth(({ request, requestOrigin }) => {
             pages: {
                 "/admin/**": "user",
                 "/uptime": false,
+                "/changelog": false,
             },
             policy: {
                 recheck: "5m",

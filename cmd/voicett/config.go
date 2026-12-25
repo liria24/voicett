@@ -18,6 +18,7 @@ import (
 type AppConfig struct {
 	HTTPAddr               string
 	DataDir                string
+	PublicBaseURL          string
 	TelemetryBearerToken   string
 	OIDCIssuer             string
 	OIDCAudience           string
@@ -197,9 +198,15 @@ func LoadConfig() (AppConfig, error) {
 		}
 	}
 
+	publicBaseURL := envOr("PUBLIC_BASE_URL", "https://voicett.liria.me")
+	if err := validatePublicBaseURL(publicBaseURL, "PUBLIC_BASE_URL"); err != nil {
+		return AppConfig{}, err
+	}
+
 	return AppConfig{
 		HTTPAddr:               port,
 		DataDir:                envOr("DATA_DIR", "./data"),
+		PublicBaseURL:          strings.TrimRight(publicBaseURL, "/"),
 		TelemetryBearerToken:   strings.TrimSpace(os.Getenv("TELEMETRY_BEARER_TOKEN")),
 		OIDCIssuer:             oidcIssuer,
 		OIDCAudience:           oidcAudience,
@@ -250,6 +257,7 @@ func (c AppConfig) BotConfig() bot.Config {
 	return bot.Config{
 		Token:              c.DiscordToken,
 		DataDir:            c.DataDir,
+		PublicBaseURL:      c.PublicBaseURL,
 		OwnerGuildID:       c.OwnerGuildID,
 		DisableJoinPrewarm: !c.PrewarmOnJoin,
 		Voicevox: bot.VoicevoxConfig{
@@ -399,6 +407,17 @@ func parseLogLevel(raw string) slog.Level {
 func validateHTTPURL(raw, field string) error {
 	u, err := url.Parse(raw)
 	if err != nil || (u.Scheme != "https" && u.Scheme != "http") || u.Host == "" {
+		return fmt.Errorf("invalid %s %q", field, raw)
+	}
+	return nil
+}
+
+func validatePublicBaseURL(raw, field string) error {
+	if strings.IndexFunc(raw, func(r rune) bool { return r <= ' ' || r == 0x7f }) >= 0 {
+		return fmt.Errorf("invalid %s %q", field, raw)
+	}
+	u, err := url.Parse(raw)
+	if err != nil || (u.Scheme != "https" && u.Scheme != "http") || u.Host == "" || u.User != nil || u.RawQuery != "" || u.Fragment != "" {
 		return fmt.Errorf("invalid %s %q", field, raw)
 	}
 	return nil

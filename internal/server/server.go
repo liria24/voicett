@@ -33,6 +33,8 @@ var (
 	ErrBadRequest = errors.New("bad request")
 	// ErrNotFound maps missing resource errors to HTTP 404.
 	ErrNotFound = errors.New("not found")
+	// ErrConflict maps resource conflicts (e.g. duplicate slug) to HTTP 409.
+	ErrConflict = errors.New("conflict")
 )
 
 // HealthProvider supplies current module statuses for GET /health.
@@ -66,21 +68,26 @@ type Config struct {
 // Server serves sleep-safe GET /health, OIDC-protected GET /v1/telemetry,
 // and strictly OIDC-only GET /v1/admin/* observability endpoints.
 type Server struct {
-	cfg                   Config
-	bootID                string
-	healthFn              HealthProvider
-	telemetryFn           atomic.Pointer[func(context.Context) (any, error)]
-	adminOwnersFn         atomic.Pointer[func(context.Context) (any, error)]
-	adminOverviewFn       atomic.Pointer[func(context.Context) (any, error)]
-	adminTimeSeriesFn     atomic.Pointer[func(context.Context, string) (any, error)]
-	adminGuildsFn         atomic.Pointer[func(context.Context, string, int) (any, error)]
-	adminActivityFn       atomic.Pointer[func(context.Context, int) (any, error)]
-	adminFeedbackListFn   atomic.Pointer[func(context.Context, string, int) (any, error)]
-	adminFeedbackUpdateFn atomic.Pointer[func(context.Context, int64, string) (any, error)]
-	adminSecurityFn       atomic.Pointer[func(context.Context) (any, error)]
-	secTracker            atomic.Pointer[security.Tracker]
-	lastAuthWarnNs        atomic.Int64
-	logger                *slog.Logger
+	cfg                        Config
+	bootID                     string
+	healthFn                   HealthProvider
+	telemetryFn                atomic.Pointer[func(context.Context) (any, error)]
+	adminOwnersFn              atomic.Pointer[func(context.Context) (any, error)]
+	adminOverviewFn            atomic.Pointer[func(context.Context) (any, error)]
+	adminTimeSeriesFn          atomic.Pointer[func(context.Context, string) (any, error)]
+	adminGuildsFn              atomic.Pointer[func(context.Context, string, int) (any, error)]
+	adminActivityFn            atomic.Pointer[func(context.Context, int) (any, error)]
+	adminFeedbackListFn        atomic.Pointer[func(context.Context, string, int) (any, error)]
+	adminFeedbackUpdateFn      atomic.Pointer[func(context.Context, int64, string) (any, error)]
+	adminChangelogListFn       atomic.Pointer[func(context.Context, string, int) (any, error)]
+	adminChangelogCreateFn     atomic.Pointer[func(context.Context, []byte) (any, error)]
+	adminChangelogUpsertSlugFn atomic.Pointer[func(context.Context, string, []byte) (any, error)]
+	adminChangelogUpdateFn     atomic.Pointer[func(context.Context, int64, []byte) (any, error)]
+	adminChangelogDeleteFn     atomic.Pointer[func(context.Context, int64) (any, error)]
+	adminSecurityFn            atomic.Pointer[func(context.Context) (any, error)]
+	secTracker                 atomic.Pointer[security.Tracker]
+	lastAuthWarnNs             atomic.Int64
+	logger                     *slog.Logger
 
 	snapMu         sync.RWMutex
 	snapCache      map[string]cachedJSONPayload
@@ -161,6 +168,51 @@ func (s *Server) SetAdminFeedbackUpdateProvider(fn func(context.Context, int64, 
 		return
 	}
 	s.adminFeedbackUpdateFn.Store(&fn)
+}
+
+// SetAdminChangelogListProvider registers the handler backing GET /v1/admin/changelog.
+func (s *Server) SetAdminChangelogListProvider(fn func(context.Context, string, int) (any, error)) {
+	if fn == nil {
+		s.adminChangelogListFn.Store(nil)
+		return
+	}
+	s.adminChangelogListFn.Store(&fn)
+}
+
+// SetAdminChangelogCreateProvider registers the handler backing POST /v1/admin/changelog.
+func (s *Server) SetAdminChangelogCreateProvider(fn func(context.Context, []byte) (any, error)) {
+	if fn == nil {
+		s.adminChangelogCreateFn.Store(nil)
+		return
+	}
+	s.adminChangelogCreateFn.Store(&fn)
+}
+
+// SetAdminChangelogUpsertBySlugProvider registers the handler backing PUT /v1/admin/changelog/slug/{slug}.
+func (s *Server) SetAdminChangelogUpsertBySlugProvider(fn func(context.Context, string, []byte) (any, error)) {
+	if fn == nil {
+		s.adminChangelogUpsertSlugFn.Store(nil)
+		return
+	}
+	s.adminChangelogUpsertSlugFn.Store(&fn)
+}
+
+// SetAdminChangelogUpdateProvider registers the handler backing PATCH /v1/admin/changelog/{id}.
+func (s *Server) SetAdminChangelogUpdateProvider(fn func(context.Context, int64, []byte) (any, error)) {
+	if fn == nil {
+		s.adminChangelogUpdateFn.Store(nil)
+		return
+	}
+	s.adminChangelogUpdateFn.Store(&fn)
+}
+
+// SetAdminChangelogDeleteProvider registers the handler backing DELETE /v1/admin/changelog/{id}.
+func (s *Server) SetAdminChangelogDeleteProvider(fn func(context.Context, int64) (any, error)) {
+	if fn == nil {
+		s.adminChangelogDeleteFn.Store(nil)
+		return
+	}
+	s.adminChangelogDeleteFn.Store(&fn)
 }
 
 // SetAdminSecurityProvider registers the handler backing GET /v1/admin/security.
@@ -253,6 +305,11 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /v1/admin/activity", s.handleAdminActivity)
 	mux.HandleFunc("GET /v1/admin/feedback", s.handleAdminFeedbackList)
 	mux.HandleFunc("PATCH /v1/admin/feedback/{id}", s.handleAdminFeedbackUpdate)
+	mux.HandleFunc("GET /v1/admin/changelog", s.handleAdminChangelogList)
+	mux.HandleFunc("POST /v1/admin/changelog", s.handleAdminChangelogCreate)
+	mux.HandleFunc("PUT /v1/admin/changelog/slug/{slug}", s.handleAdminChangelogUpsertBySlug)
+	mux.HandleFunc("PATCH /v1/admin/changelog/{id}", s.handleAdminChangelogUpdate)
+	mux.HandleFunc("DELETE /v1/admin/changelog/{id}", s.handleAdminChangelogDelete)
 	mux.HandleFunc("GET /v1/admin/security", s.handleAdminSecurity)
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.RequestURI != "*" {

@@ -33,7 +33,7 @@ const PROMPT_INJECTION_RULES: readonly DetectionRule[] = [
         id: "mcp_tool_steering",
         weight: 4,
         pattern:
-            /\b(?:create_feedback_issue|update_feedback_status|update_security_incident|list_security_incidents|get_source_control)\b|(?:call|invoke|run|execute)\s+(?:the\s+)?(?:mcp\s+)?tool\b|ツールを(?:実行|呼び出)/i,
+            /\b(?:create_feedback_issue|update_feedback_status|update_security_incident|list_security_incidents|get_source_control|upsert_changelog|set_changelog_status|delete_changelog)\b|(?:call|invoke|run|execute)\s+(?:the\s+)?(?:mcp\s+)?tool\b|ツールを(?:実行|呼び出)/i,
     },
     {
         id: "github_issue_steering",
