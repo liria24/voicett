@@ -102,7 +102,7 @@ const healthcheckSummary = computed(() => {
 
     <div
         v-else
-        class="grid grid-cols-1"
+        class="grid flex-1 grid-cols-1"
         :class="
             showCore && showWeb
                 ? 'divide-y divide-neutral-200/80 lg:grid-cols-2 lg:divide-x lg:divide-y-0 dark:divide-neutral-800/80'
@@ -110,7 +110,7 @@ const healthcheckSummary = computed(() => {
         "
     >
         <!-- Core · Railway -->
-        <div v-if="showCore" :class="showWeb ? 'pb-7 lg:pb-0 lg:pr-7' : ''">
+        <div v-if="showCore" class="flex flex-col" :class="showWeb ? 'pb-7 lg:pb-0 lg:pr-7' : ''">
             <div class="mb-4 flex items-baseline justify-between gap-2">
                 <h2 class="text-[14px] font-semibold text-neutral-950 dark:text-white">
                     Core · Railway
@@ -358,7 +358,7 @@ const healthcheckSummary = computed(() => {
         </div>
 
         <!-- Web · Cloudflare -->
-        <div v-if="showWeb" :class="showCore ? 'pt-7 lg:pl-7 lg:pt-0' : ''">
+        <div v-if="showWeb" class="flex flex-col" :class="showCore ? 'pt-7 lg:pl-7 lg:pt-0' : ''">
             <div class="mb-4 flex items-baseline justify-between gap-2">
                 <h2 class="text-[14px] font-semibold text-neutral-950 dark:text-white">
                     Web · Cloudflare

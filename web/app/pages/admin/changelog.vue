@@ -484,7 +484,7 @@ function hasEnglishTranslation(item: AdminChangelogItem): boolean {
             :tabs="filterTabs"
             label="Filter changelog status"
             id-prefix="cl"
-            min-height-class="min-h-105"
+            class="flex-1"
             @update:model-value="loadChangelog($event)"
         >
             <template #controls>

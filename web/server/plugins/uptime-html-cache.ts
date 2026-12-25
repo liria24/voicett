@@ -4,12 +4,13 @@ import type { H3Event } from "vite-hub/server";
 
 import { PUBLIC_I18N_CONFIG } from "../../shared/constants/i18n";
 import { changelogHtmlCacheUrl, getEdgeCache, uptimeHtmlCacheUrl } from "../utils/edge-cache";
+import { isPreviewRequest } from "../utils/preview-access";
 import {
     isCacheableChangelogHtmlResponse,
     isCacheableChangelogHtmlUrl,
 } from "../utils/public-changelog";
 import { isCacheableUptimeHtmlResponse, isCacheableUptimeHtmlUrl } from "../utils/public-uptime";
-import { scheduleWaitUntil } from "../utils/runtime-env";
+import { getRuntimeEnv, scheduleWaitUntil } from "../utils/runtime-env";
 
 const UPTIME_NORMAL_TTL_SECONDS = 60;
 const UPTIME_OUTAGE_TTL_SECONDS = 15;
@@ -38,7 +39,7 @@ function extractTtlSeconds(cacheControl: string | null, minSec: number, maxSec: 
 export default definePlugin((nitro) => {
     nitro.hooks.hook("response", (res, event) => {
         const req = event.req;
-        if (req.method !== "GET") {
+        if (req.method !== "GET" || isPreviewRequest(getRuntimeEnv(event), req.url)) {
             return;
         }
 

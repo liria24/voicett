@@ -265,4 +265,36 @@ describe.runIf(process.env.VOICETT_TEST_BUILT_WORKER === "true")("built Worker",
             await withDevFlag.close();
         }
     }, 30_000);
+
+    test("disables /api/preview/session in production and fails closed with 403 + noindex in preview without Access JWT", async () => {
+        const prodRes = await app.server.fetch("/api/preview/session", {
+            method: "POST",
+        });
+        expect(prodRes.status).toBe(404);
+
+        const previewApp = await builtWorker({
+            secrets: {
+                VOICETT_ENV: "preview",
+                CF_ACCESS_TEAM_DOMAIN: "example.cloudflareaccess.com",
+                CF_ACCESS_PREVIEW_AUD: "preview-aud-123",
+                CF_ACCESS_PREVIEW_ALLOWED_EMAILS: "owner@example.com",
+            },
+        });
+        try {
+            const unauthUptime = await previewApp.server.fetch("/uptime");
+            expect(unauthUptime.status).toBe(403);
+            expect(unauthUptime.headers.get("x-robots-tag")).toBe("noindex, nofollow, noarchive");
+            expect(unauthUptime.headers.get("cache-control")).toBe("private, no-store");
+
+            const blockedMcp = await previewApp.server.fetch("/mcp");
+            expect(blockedMcp.status).toBe(403);
+
+            const blockedPreviewSession = await previewApp.server.fetch("/api/preview/session", {
+                method: "POST",
+            });
+            expect(blockedPreviewSession.status).toBe(403);
+        } finally {
+            await previewApp.close();
+        }
+    }, 30_000);
 });

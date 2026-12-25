@@ -437,7 +437,7 @@ const filterTabs = computed<Array<{ id: FeedbackFilter; label: string; count: st
             :tabs="filterTabs"
             label="Filter feedback status"
             id-prefix="fb"
-            min-height-class="min-h-105"
+            class="flex-1"
             @update:model-value="loadFeedback($event)"
         >
             <template #controls>

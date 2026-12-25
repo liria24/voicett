@@ -18,7 +18,7 @@ const props = withDefaults(
     {
         idPrefix: undefined,
         bodyClass: "p-4 sm:p-5",
-        minHeightClass: "",
+        minHeightClass: "min-h-88",
     },
 );
 
@@ -138,7 +138,7 @@ function onTabKeyDown(event: KeyboardEvent, idx: number): void {
             :aria-labelledby="
                 props.idPrefix ? `${props.idPrefix}-tab-${props.modelValue}` : undefined
             "
-            class="flex-1"
+            class="flex flex-1 flex-col"
             :class="props.bodyClass"
         >
             <slot />

@@ -612,8 +612,7 @@ const workspaceTabs = computed<
             :tabs="workspaceTabs"
             label="Security views"
             id-prefix="sec"
-            min-height-class="min-h-105"
-            class="mt-6"
+            class="mt-6 flex-1"
         >
             <template #controls>
                 <ResponsiveSegmentedControl

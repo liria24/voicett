@@ -16,24 +16,27 @@ const emit = defineEmits<{
 </script>
 
 <template>
-    <UFieldGroup role="group" :aria-label="props.label" size="sm">
-        <UButton
+    <div
+        role="group"
+        :aria-label="props.label"
+        class="inline-flex h-8 items-center gap-0.5 rounded-lg bg-neutral-100 p-0.5 ring-1 ring-inset ring-neutral-200/80 dark:bg-neutral-900 dark:ring-neutral-800"
+    >
+        <button
             v-for="opt in props.options"
             :key="opt.value"
-            :label="opt.label"
-            color="neutral"
-            :variant="props.modelValue === opt.value ? 'solid' : 'outline'"
-            size="sm"
+            type="button"
             :aria-pressed="props.modelValue === opt.value"
-            class="tabular-nums"
+            class="inline-flex h-7 cursor-pointer items-center justify-center rounded-[6px] px-2.5 text-[13px]/4 font-medium whitespace-nowrap tabular-nums transition-colors focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-neutral-950 dark:focus-visible:outline-white"
             :class="
                 props.modelValue === opt.value
-                    ? ''
-                    : 'bg-white text-neutral-500 hover:text-neutral-950 dark:bg-neutral-950 dark:text-neutral-400 dark:hover:text-white'
+                    ? 'bg-white text-neutral-950 shadow-xs ring-1 ring-black/6 dark:bg-neutral-800 dark:text-white dark:ring-white/10'
+                    : 'text-neutral-500 hover:text-neutral-950 dark:text-neutral-400 dark:hover:text-neutral-200'
             "
             @pointerenter="emit('hover', opt.value)"
             @focus="emit('hover', opt.value)"
             @click="emit('update:modelValue', opt.value)"
-        />
-    </UFieldGroup>
+        >
+            <span class="text-trim">{{ opt.label }}</span>
+        </button>
+    </div>
 </template>

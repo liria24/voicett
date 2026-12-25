@@ -6,6 +6,7 @@ import { resolveAppDatabase, resolveRawD1Binding } from "../utils/d1";
 import { isRecord } from "../utils/env";
 import type { EnvRecord } from "../utils/env";
 import { fetchSourceControlPackagesSnapshot } from "../utils/package-audit";
+import { isPreviewEnvironment } from "../utils/preview-access";
 import { getRuntimeEnv } from "../utils/runtime-env";
 import { runSecurityCronChecks } from "../utils/security-cron";
 import { pruneExpiredSecurityRows } from "../utils/security-store";
@@ -27,6 +28,9 @@ export default definePlugin((nitro) => {
             // Project through `appEnv` + `VOICETT_OIDC` (omitting raw `DB` so every DB call
             // resolves natively through ViteHub's `useDatabase()` / `useDatabaseBinding()`).
             const cronEnv = getRuntimeEnv();
+            if (isPreviewEnvironment(cronEnv)) {
+                return;
+            }
             const waitUntil =
                 context && typeof context.waitUntil === "function"
                     ? (promise: Promise<unknown>) => context.waitUntil(promise)

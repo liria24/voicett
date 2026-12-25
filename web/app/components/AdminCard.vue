@@ -34,7 +34,7 @@ const hasActions = computed(() => Boolean(slots.actions));
 
 <template>
     <section
-        class="@container rounded-xl border border-neutral-200 bg-white dark:border-neutral-800 dark:bg-neutral-950"
+        class="@container flex flex-col rounded-xl border border-neutral-200 bg-white dark:border-neutral-800 dark:bg-neutral-950"
         :class="props.flushBody ? 'overflow-hidden' : 'p-4 sm:p-5'"
     >
         <div

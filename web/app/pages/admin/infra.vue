@@ -184,8 +184,7 @@ function handleRefresh(): void {
             :tabs="adminTabs"
             label="Infrastructure views"
             id-prefix="infra"
-            min-height-class="min-h-105"
-            class="mt-6"
+            class="mt-6 flex-1"
         >
             <template #controls>
                 <SegmentedControl

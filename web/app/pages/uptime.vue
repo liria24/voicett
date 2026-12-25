@@ -7,6 +7,9 @@ definePageMeta({
 });
 
 const { locale } = useLocale();
+const isPreview = useState<boolean>("voicett-preview-mode", () =>
+    import.meta.server ? useRequestEvent()?.res.headers.get("x-voicett-preview") === "1" : false,
+);
 
 useHead({
     title: () => t`稼働状況 - voicett`,
@@ -19,7 +22,10 @@ useHead({
             content: () =>
                 t`Discord読み上げBot「voicett」の現在の稼働状況とこれまでの稼働履歴です。`,
         },
-        { name: "robots", content: "index, follow" },
+        {
+            name: "robots",
+            content: () => (isPreview.value ? "noindex, nofollow" : "index, follow"),
+        },
     ],
 });
 
@@ -86,7 +92,7 @@ const serviceStatus = computed(() => currentData.value?.status ?? null);
 <template>
     <div class="voicett-public min-h-dvh px-4 py-6 sm:px-8 sm:py-8">
         <div
-            class="mx-auto flex min-h-[calc(100dvh-3rem)] w-full max-w-205 flex-col justify-between sm:min-h-[calc(100dvh-4rem)]"
+            class="mx-auto flex min-h-[calc(100dvh-3rem)] w-full max-w-205 flex-col sm:min-h-[calc(100dvh-4rem)]"
         >
             <PublicPageHeader
                 active-page="uptime"
@@ -94,8 +100,8 @@ const serviceStatus = computed(() => currentData.value?.status ?? null);
                 :action-label="t`Botを招待`"
             />
 
-            <main class="flex flex-1 flex-col justify-between">
-                <section class="my-auto py-12 sm:py-16">
+            <main class="flex flex-1 flex-col justify-center gap-10 py-12 sm:gap-12 sm:py-16">
+                <section>
                     <h1
                         class="text-[clamp(1.75rem,4.6vw,2.625rem)] font-medium leading-[1.18] tracking-[-0.04em] text-(--pub-ink)"
                     >

@@ -177,7 +177,9 @@ onBeforeUnmount(() => {
         </template>
 
         <template #body>
-            <div class="mx-auto w-full max-w-6xl px-4 py-5 sm:px-6 sm:py-6">
+            <div
+                class="mx-auto flex min-h-full w-full max-w-6xl shrink-0 flex-col px-4 py-5 sm:px-6 sm:py-6 *:shrink-0"
+            >
                 <slot />
             </div>
         </template>

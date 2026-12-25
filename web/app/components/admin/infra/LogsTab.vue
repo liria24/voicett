@@ -270,7 +270,7 @@ function formatDurationMs(ms: number | null): string {
         padding-class="py-12"
     />
 
-    <div v-else class="flex flex-col gap-3">
+    <div v-else class="flex flex-1 flex-col gap-3">
         <!-- Primary log controls -->
         <div class="flex flex-wrap items-center justify-between gap-2.5">
             <div class="flex min-w-0 flex-1 flex-wrap items-center gap-2">

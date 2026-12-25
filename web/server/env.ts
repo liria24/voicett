@@ -13,6 +13,10 @@ export const appEnv = defineEnv({
             optional: true,
             source: env.source("NODE_ENV"),
         }),
+        voicettEnv: env({
+            optional: true,
+            source: env.source("VOICETT_ENV"),
+        }),
         publicBaseUrl: env({
             optional: true,
             source: env.source("PUBLIC_BASE_URL"),
@@ -21,6 +25,21 @@ export const appEnv = defineEnv({
             optional: true,
             source: env.source("OWNER_USER_IDS"),
         }),
+        preview: {
+            accessTeamDomain: env({
+                optional: true,
+                source: env.source("CF_ACCESS_TEAM_DOMAIN"),
+            }),
+            accessAud: env({
+                optional: true,
+                source: env.source("CF_ACCESS_PREVIEW_AUD"),
+            }),
+            allowedEmails: env({
+                optional: true,
+                secret: true,
+                source: env.source("CF_ACCESS_PREVIEW_ALLOWED_EMAILS"),
+            }),
+        },
         voicett: {
             apiBaseUrl: env({
                 optional: true,

@@ -32,6 +32,25 @@ const wranglerSchema = z.object({
         }),
     ),
     workers_dev: z.boolean().optional(),
+    preview_urls: z.boolean().optional(),
+    previews: z
+        .object({
+            placement: z.object({ mode: z.string() }).optional(),
+            vars: z.record(z.string(), z.string()).optional(),
+            d1_databases: z
+                .array(
+                    z.object({
+                        binding: z.string(),
+                        database_id: z.string(),
+                        database_name: z.string(),
+                        migrations_dir: z.string(),
+                    }),
+                )
+                .optional(),
+            oidc_tokens: z.array(z.unknown()).optional(),
+            triggers: z.unknown().optional(),
+        })
+        .optional(),
 });
 
 test.runIf(process.env.VOICETT_TEST_BUILT_WORKER === "true")(
@@ -61,5 +80,18 @@ test.runIf(process.env.VOICETT_TEST_BUILT_WORKER === "true")(
         expect(existsSync(migrationsDir)).toBe(true);
         expect(parsed.routes).toEqual([{ pattern: "voicett.liria.me", custom_domain: true }]);
         expect(parsed.workers_dev).toBe(false);
+        expect(parsed.preview_urls).toBe(true);
+
+        // Previews must stay strictly isolated from production D1, OIDC, and Cron triggers.
+        expect(parsed.previews?.vars?.VOICETT_ENV).toBe("preview");
+        expect(parsed.previews?.vars?.CF_ACCESS_TEAM_DOMAIN).toBe("liria.cloudflareaccess.com");
+        expect(parsed.previews?.vars?.CF_ACCESS_PREVIEW_AUD).toBeTruthy();
+        expect(parsed.previews?.d1_databases).toHaveLength(1);
+        expect(parsed.previews?.d1_databases?.[0]?.database_name).toBe("voicett-web-preview");
+        expect(parsed.previews?.d1_databases?.[0]?.database_id).not.toBe(
+            parsed.d1_databases[0]?.database_id,
+        );
+        expect(parsed.previews?.oidc_tokens).toBeUndefined();
+        expect(parsed.previews?.triggers).toBeUndefined();
     },
 );
