@@ -1,5 +1,6 @@
 import type { CloudflareCostSnapshot } from "~~/shared/types/cloudflare";
 import type { OverviewEnvelope } from "~~/shared/types/dashboard";
+import type { InfraSnapshot } from "~~/shared/types/infra";
 import type { CostRange, RailwayCostSnapshot } from "~~/shared/types/railway";
 import type { AdminSecuritySnapshot, SecurityIncidentStatusFilter } from "~~/shared/types/security";
 import type {
@@ -164,6 +165,7 @@ const sourceControlSlot = createKeyedCacheSlot<SourceControlThreadState, SourceC
 const sourceControlPackagesSlot = createCacheSlot<SourceControlPackagesSnapshot>();
 const securitySummarySlot = createCacheSlot<AdminSecuritySnapshot>();
 const securitySlot = createKeyedCacheSlot<SecurityIncidentStatusFilter, AdminSecuritySnapshot>();
+const infraSlot = createCacheSlot<InfraSnapshot>();
 
 let selectedUptimeWindow: UptimeWindow = "72h";
 slotResetters.push(() => {
@@ -332,6 +334,13 @@ export const adminClientCache = {
         }
         securitySlot.clearExcept(keep);
     },
+
+    getInfra: infraSlot.get,
+    isInfraFresh: infraSlot.isFresh,
+    setInfra(value: InfraSnapshot): void {
+        infraSlot.set(value);
+    },
+    clearInfra: infraSlot.clear,
 
     /**
      * Clears all registered admin cache slots and in-flight dedup entries (e.g. on sign-out)

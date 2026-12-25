@@ -41,6 +41,9 @@ describe.runIf(process.env.VOICETT_TEST_BUILT_WORKER === "true")("built Worker",
             "/api/admin/cloudflare",
             "/api/admin/source-control",
             "/api/admin/security",
+            "/api/admin/infra",
+            "/api/admin/infra/logs",
+            "/api/admin/infra/logs/stream",
         ];
         for (const path of paths) {
             const res = await app.server.fetch(path);
