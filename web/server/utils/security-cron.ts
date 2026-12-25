@@ -63,7 +63,9 @@ export async function runSecurityCronChecks(
         if (res.notified) {
             notificationsSentThisTick += 1;
         }
-        incidentsTriggered += 1;
+        if (!res.suppressed) {
+            incidentsTriggered += 1;
+        }
     };
 
     // 1. Uptime outage / Discord disconnection / restart loop detection (every minute)
@@ -126,6 +128,9 @@ export async function runSecurityCronChecks(
             nowMs,
             nowSec,
             fetchImpl: options?.fetchImpl,
+            waitUntil: options?.waitUntil,
+            sourceControlSnapshot: options?.sourceControlSnapshot,
+            packagesSnapshot: options?.packagesSnapshot,
             trigger,
         });
     }

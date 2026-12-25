@@ -1,4 +1,9 @@
-import type { SecurityIncidentItem, SecurityIncidentSeverity } from "../../shared/types/security";
+import type {
+    SecurityIncidentCategory,
+    SecurityIncidentItem,
+    SecurityIncidentSeverity,
+    SecurityIncidentStatus,
+} from "../../shared/types/security";
 import { DEFAULT_EDGE_CACHE_ORIGIN } from "./edge-cache";
 import { readEnvString } from "./env";
 import type { EnvRecord } from "./env";
@@ -23,12 +28,14 @@ const SEVERITY_COLOR: Record<SecurityIncidentSeverity, number> = {
     low: 0x2563eb,
 };
 
-const COOLDOWN_SECONDS_BY_SEVERITY: Record<SecurityIncidentSeverity, number> = {
-    critical: 15 * 60,
-    high: 60 * 60,
-    medium: 6 * 60 * 60,
-    low: 24 * 60 * 60,
+const COOLDOWN_SECONDS_BY_SEVERITY: Record<SecurityIncidentSeverity, number | null> = {
+    critical: 60 * 60,
+    high: 6 * 60 * 60,
+    medium: 24 * 60 * 60,
+    low: null,
 };
+
+const SECRET_SCANNING_REMINDER_SECONDS = 6 * 60 * 60;
 
 const DISCORD_WEBHOOK_RE =
     /^https:\/\/(?:(?:canary|ptb)\.)?discord(?:app)?\.com\/api\/webhooks\/\d{17,22}\/[A-Za-z0-9_-]{20,128}(?:\?thread_id=\d{17,22})?$/;
@@ -69,17 +76,38 @@ export function shouldNotifyIncident(params: {
     lastNotifiedAtSec: number | null;
     nowSec: number;
     escalated?: boolean;
+    status?: SecurityIncidentStatus;
+    category?: SecurityIncidentCategory;
+    fingerprint?: string;
 }): boolean {
     if (SEVERITY_RANK[params.severity] < SEVERITY_RANK[params.minSeverity]) {
+        return false;
+    }
+    if (params.status === "resolved" || params.status === "false_positive") {
         return false;
     }
     if (params.escalated) {
         return true;
     }
+    if (params.status === "acknowledged") {
+        return false;
+    }
     if (params.lastNotifiedAtSec === null || params.lastNotifiedAtSec <= 0) {
         return true;
     }
+    if (params.category === "supply_chain") {
+        const lowerFp = params.fingerprint?.toLowerCase() ?? "";
+        if (lowerFp.startsWith("cve:")) {
+            return false;
+        }
+        if (lowerFp.startsWith("secret:")) {
+            return params.nowSec - params.lastNotifiedAtSec >= SECRET_SCANNING_REMINDER_SECONDS;
+        }
+    }
     const cooldown = COOLDOWN_SECONDS_BY_SEVERITY[params.severity];
+    if (cooldown === null) {
+        return false;
+    }
     return params.nowSec - params.lastNotifiedAtSec >= cooldown;
 }
 

@@ -1,3 +1,7 @@
+import { and, eq } from "drizzle-orm";
+
+import type { SecurityIncidentSeverity } from "../../../shared/types/security";
+import { securityKnownOrigins } from "../../databases/default";
 import { executeD1QueryBatch } from "../d1";
 import type { D1DatabaseLike, VoicettDatabase } from "../d1";
 import { knownOriginBatchKey, observeKnownOriginsBatch } from "../security-store";
@@ -5,7 +9,13 @@ import type { BatchOriginObservationInput, SecurityMonitorStateRow } from "../se
 import type { TriggerFn } from "./types";
 
 const RATE_LIMIT_SPIKE_THRESHOLD = 20;
+const RATE_LIMIT_HIGH_THRESHOLD = 50;
+const RATE_LIMIT_GET_SESSION_TRUSTED_MEDIUM = 100;
+const RATE_LIMIT_GET_SESSION_TRUSTED_HIGH = 300;
+const RATE_LIMIT_GET_SESSION_UNTRUSTED_MEDIUM = 40;
+const RATE_LIMIT_GET_SESSION_UNTRUSTED_HIGH = 100;
 const RATE_LIMIT_SCAN_WINDOW_MS = 65_000;
+const RATE_LIMIT_SCAN_LIMIT = 50;
 const AUTH_SCAN_BATCH_LIMIT = 50;
 const AUTH_SAME_MS_EXTRA_PAGES = 5;
 
@@ -51,6 +61,48 @@ function isLocalhostUri(uri: string): boolean {
     } catch {
         return false;
     }
+}
+
+function parseRateLimitKey(rawKey: string): { ip: string | null; path: string } {
+    const sepIdx = rawKey.indexOf("|");
+    if (sepIdx < 0) {
+        return { ip: null, path: rawKey.trim().toLowerCase() };
+    }
+    const ip = rawKey.slice(0, sepIdx).trim();
+    const path = rawKey
+        .slice(sepIdx + 1)
+        .trim()
+        .toLowerCase();
+    return { ip: ip.length > 0 ? ip : null, path };
+}
+
+function isGetSessionRateLimitPath(path: string): boolean {
+    const withoutQuery = (path.split(/[?#]/)[0] ?? path).replace(/\/+$/, "");
+    return withoutQuery === "/get-session" || withoutQuery === "/api/auth/get-session";
+}
+
+function classifyRateLimitSpike(
+    key: string,
+    count: number,
+    trustedOwnerIps: ReadonlySet<string>,
+): SecurityIncidentSeverity | null {
+    const { ip, path } = parseRateLimitKey(key);
+    if (isGetSessionRateLimitPath(path)) {
+        if (ip && trustedOwnerIps.has(ip.toLowerCase())) {
+            if (count < RATE_LIMIT_GET_SESSION_TRUSTED_MEDIUM) {
+                return null;
+            }
+            return count >= RATE_LIMIT_GET_SESSION_TRUSTED_HIGH ? "high" : "medium";
+        }
+        if (count < RATE_LIMIT_GET_SESSION_UNTRUSTED_MEDIUM) {
+            return null;
+        }
+        return count >= RATE_LIMIT_GET_SESSION_UNTRUSTED_HIGH ? "high" : "medium";
+    }
+    if (count < RATE_LIMIT_SPIKE_THRESHOLD) {
+        return null;
+    }
+    return count >= RATE_LIMIT_HIGH_THRESHOLD ? "high" : "medium";
 }
 
 function parseRedirectUris(raw: string): string[] {
@@ -125,15 +177,38 @@ export async function checkBetterAuthTables(
         .bind(state.last_oauth_client_created_at_ms, AUTH_SCAN_BATCH_LIMIT);
 
     const rateLimitCutoff = nowMs - RATE_LIMIT_SCAN_WINDOW_MS;
+    // Filter out benign 20..39 /get-session rows in SQL so they cannot fill the LIMIT slots
+    // and starve genuine /sign-in/* or /oauth2/* brute-force spikes.
     const rateLimitStmt = db
         .prepare(
             `SELECT key, count, last_request
              FROM rate_limit
-             WHERE last_request >= ? AND count >= ?
+             WHERE last_request >= ?
+               AND (
+                   (
+                       (LOWER(key) LIKE '%|/get-session'
+                        OR LOWER(key) LIKE '%|/api/auth/get-session'
+                        OR LOWER(key) = '/get-session'
+                        OR LOWER(key) = '/api/auth/get-session')
+                       AND count >= ?
+                   )
+                   OR (
+                       LOWER(key) NOT LIKE '%|/get-session'
+                       AND LOWER(key) NOT LIKE '%|/api/auth/get-session'
+                       AND LOWER(key) != '/get-session'
+                       AND LOWER(key) != '/api/auth/get-session'
+                       AND count >= ?
+                   )
+               )
              ORDER BY count DESC
-             LIMIT 20`,
+             LIMIT ?`,
         )
-        .bind(rateLimitCutoff, RATE_LIMIT_SPIKE_THRESHOLD);
+        .bind(
+            rateLimitCutoff,
+            RATE_LIMIT_GET_SESSION_UNTRUSTED_MEDIUM,
+            RATE_LIMIT_SPIKE_THRESHOLD,
+            RATE_LIMIT_SCAN_LIMIT,
+        );
 
     let sessions: SessionRow[];
     let clients: OAuthClientRow[];
@@ -369,11 +444,11 @@ export async function checkBetterAuthTables(
                 {
                     fingerprint: `oauth:new_client:${client.client_id}`,
                     category: "mcp_abuse",
-                    severity: hasExternalRedirect ? "high" : "medium",
+                    severity: hasExternalRedirect ? "high" : "low",
                     title: `New MCP OAuth client registered (${client.name || client.client_id})`,
                     description: hasExternalRedirect
                         ? "Dynamic Client Registration created a new OAuth client with a non-localhost redirect URI."
-                        : "Dynamic Client Registration created a new MCP OAuth client.",
+                        : "Dynamic Client Registration created a new localhost-only MCP OAuth client.",
                     evidence: {
                         client_id: client.client_id,
                         client_name: client.name ?? undefined,
@@ -390,12 +465,30 @@ export async function checkBetterAuthTables(
         }
     }
 
+    const trustedOwnerIps = new Set<string>();
+    if (rateLimits.length > 0) {
+        const trustedRows = await appDb
+            .select({ value: securityKnownOrigins.value })
+            .from(securityKnownOrigins)
+            .where(
+                and(eq(securityKnownOrigins.kind, "owner_ip"), eq(securityKnownOrigins.trusted, 1)),
+            )
+            .catch(() => [] as Array<{ value: string }>);
+        for (const row of trustedRows) {
+            trustedOwnerIps.add(row.value.trim().toLowerCase());
+        }
+    }
+
     for (const rl of rateLimits) {
+        const severity = classifyRateLimitSpike(rl.key, rl.count, trustedOwnerIps);
+        if (!severity) {
+            continue;
+        }
         await trigger(
             {
                 fingerprint: `auth:rate_limit:${rl.key.slice(0, 80)}`,
                 category: "unauthorized_access",
-                severity: rl.count >= 50 ? "high" : "medium",
+                severity,
                 title: `Auth rate limit spike (${rl.count} hits)`,
                 description: `Better Auth rate limiter recorded ${rl.count} requests for key "${rl.key}".`,
                 evidence: {

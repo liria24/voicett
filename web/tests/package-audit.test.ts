@@ -572,6 +572,7 @@ replace ( // replacements
 
         const res = await queryOsvVulnerabilities(deps, mockFetch, {
             nowMs: Date.parse("2026-12-23T12:00:00Z"),
+            maxDetailFetches: 10,
         });
         expect(fetchedDetailIds.length).toBe(10);
         // Direct dependency (#11, newest) MUST be fetched even though it was last in input order.
@@ -582,6 +583,202 @@ replace ( // replacements
         expect(res.alerts.find((a) => a.advisory_ids.includes("GO-2026-0011"))?.severity).toBe(
             "critical",
         );
+        expect(res.status.incomplete).toBe(true);
+        expect(res.status.detail).toContain("Detail lookup capped");
+    });
+
+    test("deduplicates aliased OSV advisories keeping highest severity and marks incomplete on detail HTTP failure", async () => {
+        const deps = [
+            {
+                repo: "liry24/voicevox_core",
+                manifest: "Cargo.toml",
+                ecosystem: "cargo" as const,
+                name: "zip",
+                section: "direct" as const,
+                currentSpec: "0.6.3",
+                currentVersion: "0.6.3",
+            },
+        ];
+
+        const mockFetch: FetchLike = async (input) => {
+            const url =
+                typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+            if (url === "https://api.osv.dev/v1/querybatch") {
+                return new Response(
+                    JSON.stringify({
+                        results: [
+                            {
+                                vulns: [
+                                    { id: "RUSTSEC-2026-0548", modified: "2026-10-29T00:00:00Z" },
+                                    { id: "GHSA-m665-v7pm-7grj", modified: "2026-10-28T00:00:00Z" },
+                                    { id: "RUSTSEC-2026-0999", modified: "2026-10-27T00:00:00Z" },
+                                ],
+                            },
+                        ],
+                    }),
+                    { status: 200 },
+                );
+            }
+            if (url.endsWith("/RUSTSEC-2026-0548")) {
+                return new Response(
+                    JSON.stringify({
+                        id: "RUSTSEC-2026-0548",
+                        aliases: ["CVE-2026-115905", "GHSA-m665-v7pm-7grj"],
+                        summary: "RustSec summary without CVSS",
+                    }),
+                    { status: 200 },
+                );
+            }
+            if (url.endsWith("/GHSA-m665-v7pm-7grj")) {
+                return new Response(
+                    JSON.stringify({
+                        id: "GHSA-m665-v7pm-7grj",
+                        aliases: ["CVE-2026-115905", "RUSTSEC-2026-0548"],
+                        summary: "zip: Zip Cloaking RCE",
+                        database_specific: { severity: "CRITICAL" },
+                        affected: [
+                            {
+                                package: { name: "zip" },
+                                ranges: [{ events: [{ fixed: "9.0.5" }] }],
+                            },
+                        ],
+                    }),
+                    { status: 200 },
+                );
+            }
+            return new Response("upstream error", { status: 503 });
+        };
+
+        const res = await queryOsvVulnerabilities(deps, mockFetch, {
+            nowMs: Date.parse("2026-12-25T12:00:00Z"),
+        });
+
+        expect(res.status.status).toBe("ok");
+        expect(res.status.incomplete).toBe(true);
+        expect(res.status.detail).toContain("Detail lookup failed for 1");
+        // RUSTSEC-2026-0548 and GHSA-m665-v7pm-7grj merged into one critical alert.
+        expect(res.alerts.length).toBe(2);
+        const merged = res.alerts.find((a) => a.advisory_ids.includes("GHSA-M665-V7PM-7GRJ"));
+        expect(merged?.severity).toBe("critical");
+        expect(merged?.fixed_version).toBe("9.0.5");
+        expect(merged?.advisory_ids).toEqual([
+            "GHSA-M665-V7PM-7GRJ",
+            "CVE-2026-115905",
+            "RUSTSEC-2026-0548",
+        ]);
+    });
+
+    test("prefers detail-enriched low advisory over failed medium stub and merges 3-way transitive alias chains", async () => {
+        const deps = [
+            {
+                repo: "liry24/voicevox_core",
+                manifest: "Cargo.toml",
+                ecosystem: "cargo" as const,
+                name: "zip",
+                section: "direct" as const,
+                currentSpec: "0.6.3",
+                currentVersion: "0.6.3",
+            },
+        ];
+
+        const mockFetch: FetchLike = async (input) => {
+            const url =
+                typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+            if (url === "https://api.osv.dev/v1/querybatch") {
+                return new Response(
+                    JSON.stringify({
+                        results: [
+                            {
+                                vulns: [
+                                    // Low detailed advisory + failed medium stub sharing an alias
+                                    { id: "GHSA-aaaa-1111-2222", modified: "2026-10-20T00:00:00Z" },
+                                    { id: "RUSTSEC-2026-0111", modified: "2026-10-21T00:00:00Z" },
+                                    // 3-way transitive bridge: A=[GHSA-1], B=[RUSTSEC-2], C=[GHSA-1, CVE-9, RUSTSEC-2]
+                                    { id: "GHSA-bbbb-3333-4444", modified: "2026-10-25T00:00:00Z" },
+                                    { id: "RUSTSEC-2026-0222", modified: "2026-10-24T00:00:00Z" },
+                                    { id: "CVE-2026-999999", modified: "2026-10-23T00:00:00Z" },
+                                ],
+                            },
+                        ],
+                    }),
+                    { status: 200 },
+                );
+            }
+            if (url.endsWith("/GHSA-aaaa-1111-2222")) {
+                return new Response(
+                    JSON.stringify({
+                        id: "GHSA-aaaa-1111-2222",
+                        aliases: ["RUSTSEC-2026-0111"],
+                        summary: "Low-impact detail-enriched advisory",
+                        database_specific: { severity: "LOW" },
+                    }),
+                    { status: 200 },
+                );
+            }
+            if (url.endsWith("/RUSTSEC-2026-0111")) {
+                return new Response("upstream timeout", { status: 503 });
+            }
+            if (url.endsWith("/GHSA-bbbb-3333-4444")) {
+                return new Response(
+                    JSON.stringify({
+                        id: "GHSA-bbbb-3333-4444",
+                        summary: "Secondary GHSA medium",
+                        database_specific: { severity: "MODERATE" },
+                    }),
+                    { status: 200 },
+                );
+            }
+            if (url.endsWith("/RUSTSEC-2026-0222")) {
+                return new Response(
+                    JSON.stringify({
+                        id: "RUSTSEC-2026-0222",
+                        summary: "Primary RUSTSEC critical",
+                        database_specific: { severity: "CRITICAL" },
+                        affected: [
+                            {
+                                package: { name: "zip" },
+                                ranges: [{ events: [{ fixed: "9.1.0" }] }],
+                            },
+                        ],
+                    }),
+                    { status: 200 },
+                );
+            }
+            if (url.endsWith("/CVE-2026-999999")) {
+                return new Response(
+                    JSON.stringify({
+                        id: "CVE-2026-999999",
+                        aliases: ["GHSA-bbbb-3333-4444", "RUSTSEC-2026-0222"],
+                        summary: "Bridging CVE record",
+                        database_specific: { severity: "LOW" },
+                    }),
+                    { status: 200 },
+                );
+            }
+            return new Response("not found", { status: 404 });
+        };
+
+        const res = await queryOsvVulnerabilities(deps, mockFetch, {
+            nowMs: Date.parse("2026-12-25T12:00:00Z"),
+        });
+
+        expect(res.alerts.length).toBe(2);
+        const lowMerged = res.alerts.find((a) => a.advisory_ids.includes("GHSA-AAAA-1111-2222"));
+        expect(lowMerged?.severity).toBe("low");
+        expect(lowMerged?.title).toBe("Low-impact detail-enriched advisory");
+        expect(lowMerged?.advisory_ids).toEqual(["GHSA-AAAA-1111-2222", "RUSTSEC-2026-0111"]);
+
+        // Even though GHSA- appears before RUSTSEC- in the bridging CVE's canonical advisory_ids,
+        // the critical RUSTSEC entry must remain primary without silently downgrading to medium.
+        const bridged = res.alerts.find((a) => a.advisory_ids.includes("GHSA-BBBB-3333-4444"));
+        expect(bridged?.severity).toBe("critical");
+        expect(bridged?.title).toBe("Primary RUSTSEC critical");
+        expect(bridged?.fixed_version).toBe("9.1.0");
+        expect(bridged?.advisory_ids).toEqual([
+            "GHSA-BBBB-3333-4444",
+            "CVE-2026-999999",
+            "RUSTSEC-2026-0222",
+        ]);
     });
 
     test("enforces combined subrequest budget, negative-caches 404s, preserves Edge Cache expiresAt, and caps memory size (WP-H01/M08/M09/WB-L08)", async () => {

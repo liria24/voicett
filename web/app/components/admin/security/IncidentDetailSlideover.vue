@@ -1,6 +1,10 @@
 <script setup lang="ts">
 import type { SecurityIncidentItem, SecurityIncidentStatus } from "~~/shared/types/security";
 import { formatDateTime, formatRelativeTime } from "~~/shared/utils/format";
+import {
+    isPermanentSuppressionFingerprint,
+    TEMPORARY_FP_SUPPRESSION_SECONDS,
+} from "~~/shared/utils/security-suppression";
 
 import {
     formatIncidentEvidenceEntries,
@@ -35,6 +39,24 @@ const open = computed({
 
 const displayTitle = computed(() => (props.incident ? normalizeIncidentTitle(props.incident) : ""));
 const evidenceEntries = computed(() => formatIncidentEvidenceEntries(props.incident?.evidence));
+const suppressionLabel = computed(() => {
+    if (!props.incident || props.incident.status !== "false_positive") {
+        return null;
+    }
+    if (isPermanentSuppressionFingerprint(props.incident.fingerprint)) {
+        return "Muted until reopened";
+    }
+    const anchorIso = props.incident.resolved_at ?? props.incident.first_seen_at;
+    const anchorMs = Date.parse(anchorIso);
+    const nowMs = props.snapshotNowMs ?? Date.now();
+    if (
+        Number.isFinite(anchorMs) &&
+        (nowMs - anchorMs) / 1000 >= TEMPORARY_FP_SUPPRESSION_SECONDS
+    ) {
+        return "24h mute expired";
+    }
+    return "Muted 24h (reopens on escalation)";
+});
 </script>
 
 <template>
@@ -143,6 +165,19 @@ const evidenceEntries = computed(() => formatIncidentEvidenceEntries(props.incid
                                 {{ formatIncidentStatus(incident.status) }}
                             </dd>
                         </div>
+                        <div
+                            v-if="suppressionLabel"
+                            class="flex items-baseline justify-between gap-4"
+                        >
+                            <dt class="shrink-0 text-neutral-500 dark:text-neutral-400">
+                                Suppression
+                            </dt>
+                            <dd
+                                class="min-w-0 wrap-break-word text-right text-neutral-700 dark:text-neutral-300"
+                            >
+                                {{ suppressionLabel }}
+                            </dd>
+                        </div>
                         <div class="flex items-baseline justify-between gap-4">
                             <dt class="text-neutral-500 dark:text-neutral-400">Occurrences</dt>
                             <dd class="text-neutral-900 dark:text-neutral-100">
@@ -171,6 +206,19 @@ const evidenceEntries = computed(() => formatIncidentEvidenceEntries(props.incid
                             <dt class="text-neutral-500 dark:text-neutral-400">Resolved</dt>
                             <dd class="text-neutral-900 dark:text-neutral-100">
                                 {{ formatDateTime(incident.resolved_at, timeZone) }}
+                            </dd>
+                        </div>
+                        <div
+                            v-if="incident.resolved_by"
+                            class="flex items-baseline justify-between gap-4"
+                        >
+                            <dt class="shrink-0 text-neutral-500 dark:text-neutral-400">
+                                Resolved by
+                            </dt>
+                            <dd
+                                class="font-id min-w-0 wrap-break-word text-right text-[12px]/5 text-neutral-900 dark:text-neutral-100"
+                            >
+                                {{ incident.resolved_by }}
                             </dd>
                         </div>
                         <div class="flex flex-col gap-1 pt-1">

@@ -12,6 +12,7 @@ export {
     reportSecurityIncident,
     resolveOpenIncidentsByFingerprint,
     scheduleSecurityIncident,
+    type UpsertSecurityIncidentResult,
     updateSecurityIncidentStatus,
     upsertSecurityIncident,
 } from "./security/incidents";

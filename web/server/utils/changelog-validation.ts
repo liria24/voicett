@@ -235,6 +235,7 @@ export function checkChangelogDlp(params: {
             path: params.source === "mcp" ? "mcp:upsert_changelog" : "/api/admin/changelog",
             summary: `Blocked changelog write (${params.slugOrId}): ${hits.join(", ")}`,
             metadata: { target: params.slugOrId, rules: hits },
+            alwaysRecordEvent: true,
         },
     );
     return hits;

@@ -36,7 +36,7 @@ describe("security-notifier", () => {
         expect(isValidDiscordWebhookUrl("https://discord.com/api/v10/users/@me")).toBe(false);
     });
 
-    test("respects minimum severity, cooldown windows, and escalation override", () => {
+    test("respects minimum severity, calmer cooldown windows, acknowledged muting, one-shot CVE alerting, and escalation override", () => {
         const now = 1_766_534_400;
         expect(
             shouldNotifyIncident({
@@ -47,21 +47,176 @@ describe("security-notifier", () => {
             }),
         ).toBe(false);
 
+        // Low notifies once when minSeverity allows it, then never repeats unless escalated.
         expect(
             shouldNotifyIncident({
-                severity: "high",
-                minSeverity: "medium",
-                lastNotifiedAtSec: now - 300,
+                severity: "low",
+                minSeverity: "low",
+                lastNotifiedAtSec: null,
+                nowSec: now,
+            }),
+        ).toBe(true);
+        expect(
+            shouldNotifyIncident({
+                severity: "low",
+                minSeverity: "low",
+                lastNotifiedAtSec: now - 48 * 3600,
                 nowSec: now,
             }),
         ).toBe(false);
 
+        // High cooldown is 6 hours.
         expect(
             shouldNotifyIncident({
                 severity: "high",
                 minSeverity: "medium",
                 lastNotifiedAtSec: now - 3601,
                 nowSec: now,
+            }),
+        ).toBe(false);
+        expect(
+            shouldNotifyIncident({
+                severity: "high",
+                minSeverity: "medium",
+                lastNotifiedAtSec: now - 6 * 3600 - 1,
+                nowSec: now,
+            }),
+        ).toBe(true);
+
+        // Critical cooldown is 1 hour; medium cooldown is 24 hours.
+        expect(
+            shouldNotifyIncident({
+                severity: "critical",
+                minSeverity: "medium",
+                lastNotifiedAtSec: now - 30 * 60,
+                nowSec: now,
+            }),
+        ).toBe(false);
+        expect(
+            shouldNotifyIncident({
+                severity: "critical",
+                minSeverity: "medium",
+                lastNotifiedAtSec: now - 3601,
+                nowSec: now,
+            }),
+        ).toBe(true);
+        expect(
+            shouldNotifyIncident({
+                severity: "medium",
+                minSeverity: "medium",
+                lastNotifiedAtSec: now - 6 * 3600 - 1,
+                nowSec: now,
+            }),
+        ).toBe(false);
+        expect(
+            shouldNotifyIncident({
+                severity: "medium",
+                minSeverity: "medium",
+                lastNotifiedAtSec: now - 24 * 3600 - 1,
+                nowSec: now,
+            }),
+        ).toBe(true);
+
+        // Acknowledged incidents mute repeat alerts even past cooldown, unless escalated.
+        expect(
+            shouldNotifyIncident({
+                severity: "critical",
+                minSeverity: "medium",
+                lastNotifiedAtSec: now - 24 * 3600,
+                nowSec: now,
+                status: "acknowledged",
+            }),
+        ).toBe(false);
+        expect(
+            shouldNotifyIncident({
+                severity: "critical",
+                minSeverity: "medium",
+                lastNotifiedAtSec: now - 10,
+                nowSec: now,
+                status: "acknowledged",
+                escalated: true,
+            }),
+        ).toBe(true);
+
+        // Resolved / false_positive incidents never notify, even if escalated flag is set.
+        expect(
+            shouldNotifyIncident({
+                severity: "critical",
+                minSeverity: "medium",
+                lastNotifiedAtSec: null,
+                nowSec: now,
+                status: "false_positive",
+                escalated: true,
+            }),
+        ).toBe(false);
+        expect(
+            shouldNotifyIncident({
+                severity: "critical",
+                minSeverity: "medium",
+                lastNotifiedAtSec: null,
+                nowSec: now,
+                status: "resolved",
+                escalated: true,
+            }),
+        ).toBe(false);
+
+        // Supply-chain CVEs notify once on creation and on escalation only (no repeat nagging).
+        expect(
+            shouldNotifyIncident({
+                severity: "critical",
+                minSeverity: "medium",
+                lastNotifiedAtSec: null,
+                nowSec: now,
+                status: "open",
+                category: "supply_chain",
+                fingerprint: "cve:liry24/voicevox_core:GHSA-M665-V7PM-7GRJ",
+            }),
+        ).toBe(true);
+        expect(
+            shouldNotifyIncident({
+                severity: "critical",
+                minSeverity: "medium",
+                lastNotifiedAtSec: now - 7 * 86400,
+                nowSec: now,
+                status: "open",
+                category: "supply_chain",
+                fingerprint: "cve:liry24/voicevox_core:GHSA-M665-V7PM-7GRJ",
+            }),
+        ).toBe(false);
+        expect(
+            shouldNotifyIncident({
+                severity: "critical",
+                minSeverity: "medium",
+                lastNotifiedAtSec: now - 10,
+                nowSec: now,
+                status: "open",
+                category: "supply_chain",
+                fingerprint: "cve:liry24/voicevox_core:GHSA-M665-V7PM-7GRJ",
+                escalated: true,
+            }),
+        ).toBe(true);
+
+        // Supply-chain secret scanning leaks remind every 6h while open.
+        expect(
+            shouldNotifyIncident({
+                severity: "critical",
+                minSeverity: "medium",
+                lastNotifiedAtSec: now - 2 * 3600,
+                nowSec: now,
+                status: "open",
+                category: "supply_chain",
+                fingerprint: "secret:liria24/voicett:1",
+            }),
+        ).toBe(false);
+        expect(
+            shouldNotifyIncident({
+                severity: "critical",
+                minSeverity: "medium",
+                lastNotifiedAtSec: now - 6 * 3600 - 1,
+                nowSec: now,
+                status: "open",
+                category: "supply_chain",
+                fingerprint: "secret:liria24/voicett:1",
             }),
         ).toBe(true);
 

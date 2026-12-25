@@ -47,6 +47,7 @@ export interface SecurityEventInput {
 
 export interface SecurityIncidentInput {
     fingerprint: string;
+    aliasFingerprints?: readonly string[];
     category: SecurityIncidentCategory;
     severity: SecurityIncidentSeverity;
     title: string;
@@ -65,6 +66,8 @@ export interface ReportEventMeta {
     summary?: string;
     metadata?: Record<string, unknown>;
     net?: RequestNetworkInfo;
+    recordEventOnRepeat?: boolean;
+    alwaysRecordEvent?: boolean;
 }
 
 export type SecurityEventDbRow = typeof securityEvents.$inferSelect;

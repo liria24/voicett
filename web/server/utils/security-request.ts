@@ -1,5 +1,6 @@
 import type { H3Event } from "vite-hub/server";
 
+import type { SecurityIncidentSeverity } from "../../shared/types/security";
 import { isRecord } from "./env";
 
 export interface RequestLike {
@@ -231,6 +232,40 @@ export function shouldSampleBurstIncident(count: number, threshold: number): boo
         return true;
     }
     return count === 10 || count === 25 || count === 50 || count % 100 === 0;
+}
+
+export const AUTH_401_BURST_THRESHOLD = 10;
+export const AUTH_401_MEDIUM_THRESHOLD = 25;
+export const AUTH_401_HIGH_THRESHOLD = 100;
+export const EDGE_SCANNER_BURST_THRESHOLD = 5;
+export const EDGE_PROBE_MEDIUM_THRESHOLD = 10;
+export const EDGE_PROBE_HIGH_THRESHOLD = 50;
+
+/**
+ * Classifies unauthenticated 401 burst counts (5-minute window) for /api/admin/* and /mcp.
+ * Single expired browser tabs (~5-7 parallel calls) stay below threshold; sustained floods escalate.
+ */
+export function classifyAuth401BurstSeverity(hits: number): SecurityIncidentSeverity {
+    if (hits >= AUTH_401_HIGH_THRESHOLD) {
+        return "high";
+    }
+    if (hits >= AUTH_401_MEDIUM_THRESHOLD) {
+        return "medium";
+    }
+    return "low";
+}
+
+/**
+ * Classifies blocked 404 edge probe counts (5-minute window) for sensitive dotfiles and scanners.
+ */
+export function classifyEdgeProbeSeverity(hits: number): SecurityIncidentSeverity {
+    if (hits >= EDGE_PROBE_HIGH_THRESHOLD) {
+        return "high";
+    }
+    if (hits >= EDGE_PROBE_MEDIUM_THRESHOLD) {
+        return "medium";
+    }
+    return "low";
 }
 
 const IMMEDIATE_SECRET_PROBES = /^\/(?:\.env(?:\.|$)|\.git(?:\/|$)|\.aws(?:\/|$)|\.ssh(?:\/|$))/i;

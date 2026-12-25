@@ -6,6 +6,7 @@ import type {
     GoAdminSecurityResponse,
     SecurityIncidentStatusFilter,
 } from "../../../shared/types/security";
+import { PERMANENT_FP_FINGERPRINT_PREFIXES } from "../../../shared/utils/security-suppression";
 import {
     securityEvents,
     securityIncidents,
@@ -410,7 +411,10 @@ export async function pruneExpiredSecurityRows(
     const eventCutoff = nowSec - EVENT_RETENTION_SECONDS;
     const incidentCutoff = nowSec - RESOLVED_INCIDENT_RETENTION_SECONDS;
     const originCutoff = nowSec - UNTRUSTED_ORIGIN_RETENTION_SECONDS;
-    const closedStatuses = ["resolved", "false_positive"] as const;
+    const nonPermanentFpGuards = PERMANENT_FP_FINGERPRINT_PREFIXES.map(
+        (prefix) =>
+            sql`SUBSTR(LOWER(${securityIncidents.fingerprint}), 1, ${prefix.length}) != ${prefix}`,
+    );
 
     try {
         await appDb.batch([
@@ -419,7 +423,7 @@ export async function pruneExpiredSecurityRows(
                 .delete(securityIncidents)
                 .where(
                     and(
-                        inArray(securityIncidents.status, [...closedStatuses]),
+                        eq(securityIncidents.status, "resolved"),
                         isNotNull(securityIncidents.resolvedAt),
                         lt(securityIncidents.resolvedAt, incidentCutoff),
                     ),
@@ -428,9 +432,29 @@ export async function pruneExpiredSecurityRows(
                 .delete(securityIncidents)
                 .where(
                     and(
-                        inArray(securityIncidents.status, [...closedStatuses]),
+                        eq(securityIncidents.status, "resolved"),
                         isNull(securityIncidents.resolvedAt),
                         lt(securityIncidents.lastSeenAt, incidentCutoff),
+                    ),
+                ),
+            appDb
+                .delete(securityIncidents)
+                .where(
+                    and(
+                        eq(securityIncidents.status, "false_positive"),
+                        isNotNull(securityIncidents.resolvedAt),
+                        lt(securityIncidents.resolvedAt, incidentCutoff),
+                        ...nonPermanentFpGuards,
+                    ),
+                ),
+            appDb
+                .delete(securityIncidents)
+                .where(
+                    and(
+                        eq(securityIncidents.status, "false_positive"),
+                        isNull(securityIncidents.resolvedAt),
+                        lt(securityIncidents.lastSeenAt, incidentCutoff),
+                        ...nonPermanentFpGuards,
                     ),
                 ),
             appDb

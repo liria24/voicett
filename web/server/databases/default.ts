@@ -122,6 +122,12 @@ export const securityIncidents = sqliteTable(
         uniqueIndex("securityIncidents_activeFingerprint_uidx")
             .on(table.fingerprint)
             .where(sql`${table.status} IN ('open', 'acknowledged')`),
+        index("securityIncidents_statusFingerprint_idx").on(
+            table.status,
+            table.fingerprint,
+            desc(table.resolvedAt),
+            desc(table.id),
+        ),
     ],
 );
 

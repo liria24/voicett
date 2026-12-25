@@ -90,6 +90,8 @@ export async function readCachedSourceControlSnapshot(
         state?: SourceControlThreadState;
         nowMs?: number;
         revalidate?: boolean;
+        useMemoryCache?: boolean;
+        useEdgeCache?: boolean;
         waitUntil?: (promise: Promise<unknown>) => void;
     },
 ): Promise<SourceControlSnapshot | null> {
@@ -106,7 +108,8 @@ export async function readCachedSourceControlSnapshot(
         nowMs,
         staleGraceMs: SOURCE_CONTROL_STALE_GRACE_MS,
         env,
-        useEdgeCache: true,
+        useMemoryCache: options?.useMemoryCache ?? true,
+        useEdgeCache: options?.useEdgeCache ?? true,
         waitUntil: options?.waitUntil,
     });
     if (!hit) {
