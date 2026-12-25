@@ -137,7 +137,7 @@ const webSummaryLine = computed(() => {
     >
         <!-- Core · Railway -->
         <div
-            class="group relative flex min-h-20.5 flex-col justify-between transition-colors duration-150"
+            class="group relative flex min-h-22 flex-col justify-between transition-colors"
             :class="
                 selectedScope === 'core'
                     ? 'bg-neutral-100 ring-1 ring-inset ring-neutral-900/15 dark:bg-neutral-900 dark:ring-white/20'
@@ -147,18 +147,18 @@ const webSummaryLine = computed(() => {
             <button
                 type="button"
                 :aria-pressed="selectedScope === 'core'"
-                class="flex h-full w-full cursor-pointer flex-col justify-between p-4 pr-10 text-left focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-neutral-900 dark:focus-visible:ring-white"
+                class="flex h-full w-full cursor-pointer flex-col justify-between p-4 pe-11 text-left focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-neutral-950 sm:p-5 sm:pe-11 dark:focus-visible:outline-white"
                 @click="emit('selectPlatform', 'core')"
             >
                 <div class="flex min-w-0 items-center gap-2">
-                    <span class="h-2 w-2 shrink-0 rounded-full" :class="coreDotClass" />
+                    <span class="size-2 shrink-0 rounded-full" :class="coreDotClass" />
                     <span
-                        class="truncate text-[14px] font-semibold text-neutral-950 dark:text-white"
+                        class="truncate text-[14px]/5 font-semibold text-neutral-950 dark:text-white"
                     >
                         Core
                     </span>
                     <span
-                        class="shrink-0 text-[13px]"
+                        class="shrink-0 text-[13px]/5"
                         :class="
                             selectedScope === 'core'
                                 ? 'text-neutral-600 dark:text-neutral-300'
@@ -169,14 +169,14 @@ const webSummaryLine = computed(() => {
                     </span>
                     <span
                         v-if="selectedScope === 'core'"
-                        class="shrink-0 text-[13px] font-medium text-neutral-950 dark:text-white"
+                        class="shrink-0 text-[13px]/5 font-medium text-neutral-950 dark:text-white"
                     >
                         · Active
                     </span>
                 </div>
 
                 <p
-                    class="mt-2 w-full truncate text-[13px] tabular-nums"
+                    class="mt-2.5 w-full truncate text-[13px]/5 tabular-nums"
                     :class="
                         core?.error && !core.available
                             ? 'text-amber-700 dark:text-amber-400'
@@ -195,7 +195,7 @@ const webSummaryLine = computed(() => {
                 :href="core.dashboard_url"
                 target="_blank"
                 rel="noopener noreferrer"
-                class="absolute right-3 top-3 inline-flex items-center rounded p-1 text-neutral-500 transition-colors duration-150 hover:text-neutral-950 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-neutral-900 dark:text-neutral-400 dark:hover:text-white dark:focus-visible:ring-white"
+                class="touch-target absolute inset-e-3.5 top-3.5 inline-flex items-center rounded p-1 text-neutral-500 transition-colors hover:text-neutral-950 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-neutral-950 dark:text-neutral-400 dark:hover:text-white dark:focus-visible:outline-white"
                 aria-label="Open Core service on Railway"
             >
                 <UIcon name="i-ph-arrow-up-right" class="size-4" />
@@ -204,7 +204,7 @@ const webSummaryLine = computed(() => {
 
         <!-- Web · Cloudflare -->
         <div
-            class="group relative flex min-h-20.5 flex-col justify-between transition-colors duration-150"
+            class="group relative flex min-h-22 flex-col justify-between transition-colors"
             :class="
                 selectedScope === 'web'
                     ? 'bg-neutral-100 ring-1 ring-inset ring-neutral-900/15 dark:bg-neutral-900 dark:ring-white/20'
@@ -214,18 +214,18 @@ const webSummaryLine = computed(() => {
             <button
                 type="button"
                 :aria-pressed="selectedScope === 'web'"
-                class="flex h-full w-full cursor-pointer flex-col justify-between p-4 pr-10 text-left focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-neutral-900 dark:focus-visible:ring-white"
+                class="flex h-full w-full cursor-pointer flex-col justify-between p-4 pe-11 text-left focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-neutral-950 sm:p-5 sm:pe-11 dark:focus-visible:outline-white"
                 @click="emit('selectPlatform', 'web')"
             >
                 <div class="flex min-w-0 items-center gap-2">
-                    <span class="h-2 w-2 shrink-0 rounded-full" :class="webDotClass" />
+                    <span class="size-2 shrink-0 rounded-full" :class="webDotClass" />
                     <span
-                        class="truncate text-[14px] font-semibold text-neutral-950 dark:text-white"
+                        class="truncate text-[14px]/5 font-semibold text-neutral-950 dark:text-white"
                     >
                         Web
                     </span>
                     <span
-                        class="shrink-0 text-[13px]"
+                        class="shrink-0 text-[13px]/5"
                         :class="
                             selectedScope === 'web'
                                 ? 'text-neutral-600 dark:text-neutral-300'
@@ -236,14 +236,14 @@ const webSummaryLine = computed(() => {
                     </span>
                     <span
                         v-if="selectedScope === 'web'"
-                        class="shrink-0 text-[13px] font-medium text-neutral-950 dark:text-white"
+                        class="shrink-0 text-[13px]/5 font-medium text-neutral-950 dark:text-white"
                     >
                         · Active
                     </span>
                 </div>
 
                 <p
-                    class="mt-2 w-full truncate text-[13px] tabular-nums"
+                    class="mt-2.5 w-full truncate text-[13px]/5 tabular-nums"
                     :class="
                         web?.error && !web.available
                             ? 'text-amber-700 dark:text-amber-400'
@@ -262,7 +262,7 @@ const webSummaryLine = computed(() => {
                 :href="web.dashboard_url"
                 target="_blank"
                 rel="noopener noreferrer"
-                class="absolute right-3 top-3 inline-flex items-center rounded p-1 text-neutral-500 transition-colors duration-150 hover:text-neutral-950 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-neutral-900 dark:text-neutral-400 dark:hover:text-white dark:focus-visible:ring-white"
+                class="touch-target absolute inset-e-3.5 top-3.5 inline-flex items-center rounded p-1 text-neutral-500 transition-colors hover:text-neutral-950 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-neutral-950 dark:text-neutral-400 dark:hover:text-white dark:focus-visible:outline-white"
                 aria-label="Open Web worker on Cloudflare"
             >
                 <UIcon name="i-ph-arrow-up-right" class="size-4" />

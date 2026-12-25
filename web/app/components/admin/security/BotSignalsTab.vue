@@ -43,7 +43,12 @@ const recentBotEvents = computed(() => (props.botSecurity?.recent_events ?? []).
         v-if="botSecurityError"
         color="warning"
         variant="subtle"
+        icon="i-ph-warning"
         :description="botSecurityError"
+        :ui="{
+            root: 'flex-col items-stretch gap-3 md:flex-row md:items-center md:justify-between md:gap-4',
+            actions: 'mt-0 ps-7 md:ps-0 shrink-0',
+        }"
         class="mb-4"
     >
         <template #actions>
@@ -54,6 +59,7 @@ const recentBotEvents = computed(() => (props.botSecurity?.recent_events ?? []).
                 icon="i-ph-arrows-clockwise"
                 label="Retry"
                 :loading="loading"
+                class="bg-white dark:bg-neutral-950"
                 @click="emit('retry')"
             />
         </template>
@@ -65,33 +71,31 @@ const recentBotEvents = computed(() => (props.botSecurity?.recent_events ?? []).
     </div>
 
     <div v-else-if="botSecurity" class="grid grid-cols-1 gap-6 lg:grid-cols-2">
-        <div class="overflow-x-auto">
-            <table class="w-full text-left text-[14px]">
-                <thead>
-                    <tr
-                        class="border-b border-neutral-200 text-[13px] text-neutral-500 dark:border-neutral-800 dark:text-neutral-400"
+        <AdminTable>
+            <thead>
+                <tr>
+                    <th class="pr-4">Counter (since boot)</th>
+                    <th class="text-right">Value</th>
+                </tr>
+            </thead>
+            <tbody>
+                <tr v-for="row in botCounterRows" :key="row.label">
+                    <td class="py-2.5 pr-4 text-neutral-700 dark:text-neutral-300">
+                        {{ row.label }}
+                    </td>
+                    <td
+                        class="whitespace-nowrap py-2.5 text-right font-medium tabular-nums text-neutral-950 dark:text-white"
                     >
-                        <th class="pb-2.5 pr-4 font-medium">Counter (since boot)</th>
-                        <th class="pb-2.5 text-right font-medium">Value</th>
-                    </tr>
-                </thead>
-                <tbody class="divide-y divide-neutral-100 dark:divide-neutral-900">
-                    <tr v-for="row in botCounterRows" :key="row.label">
-                        <td class="py-2.5 pr-4 text-neutral-700 dark:text-neutral-300">
-                            {{ row.label }}
-                        </td>
-                        <td
-                            class="py-2.5 text-right font-medium tabular-nums text-neutral-950 dark:text-white"
-                        >
-                            {{ row.value }}
-                        </td>
-                    </tr>
-                </tbody>
-            </table>
-        </div>
+                        {{ row.value }}
+                    </td>
+                </tr>
+            </tbody>
+        </AdminTable>
 
         <div>
-            <h3 class="mb-2.5 text-[13px] font-medium text-neutral-500 dark:text-neutral-400">
+            <h3
+                class="text-micro border-b border-neutral-200 pb-2.5 text-neutral-500 dark:border-neutral-800 dark:text-neutral-400"
+            >
                 Recent runtime events (ring buffer)
             </h3>
             <AdminEmptyState
@@ -101,21 +105,25 @@ const recentBotEvents = computed(() => (props.botSecurity?.recent_events ?? []).
                 description="No security signals recorded since boot."
                 padding-class="py-8"
             />
-            <ul v-else class="divide-y divide-neutral-100 text-[13px] dark:divide-neutral-900">
+            <ul v-else class="divide-y divide-neutral-100 text-[13px]/5 dark:divide-neutral-900">
                 <li
                     v-for="(ev, idx) in recentBotEvents"
                     :key="`${ev.timestamp}-${idx}`"
-                    class="py-2.5"
+                    class="py-2.5 last:pb-0"
                 >
                     <div class="flex items-center justify-between gap-2">
-                        <span class="font-mono font-medium text-neutral-950 dark:text-white">
+                        <span class="font-id font-medium text-neutral-950 dark:text-white">
                             {{ ev.kind }}
                         </span>
-                        <span class="tabular-nums text-neutral-500 dark:text-neutral-400">
+                        <span
+                            class="whitespace-nowrap tabular-nums text-neutral-500 dark:text-neutral-400"
+                        >
                             {{ formatRelativeTime(ev.timestamp, snapshotNowMs) }}
                         </span>
                     </div>
-                    <p class="mt-0.5 truncate font-mono text-neutral-500 dark:text-neutral-400">
+                    <p
+                        class="font-id mt-0.5 truncate text-[12px]/4 text-neutral-500 dark:text-neutral-400"
+                    >
                         {{ [ev.target, ev.actor, ev.detail].filter(Boolean).join(" · ") }}
                     </p>
                 </li>

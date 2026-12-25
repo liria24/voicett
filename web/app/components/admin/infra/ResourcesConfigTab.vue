@@ -136,11 +136,11 @@ const healthcheckSummary = computed(() => {
             />
 
             <template v-else-if="core">
-                <dl v-if="core.service" class="space-y-2.5 text-[13px]">
+                <dl v-if="core.service" class="space-y-2.5 text-[13px]/5">
                     <div class="flex items-baseline justify-between gap-4">
                         <dt class="text-neutral-500 dark:text-neutral-400">Source</dt>
                         <dd
-                            class="truncate font-mono text-neutral-950 dark:text-white"
+                            class="font-id truncate text-neutral-950 dark:text-white"
                             :title="
                                 core.service.source_repo ?? core.service.source_image ?? undefined
                             "
@@ -161,7 +161,7 @@ const healthcheckSummary = computed(() => {
                     </div>
                     <div class="flex items-baseline justify-between gap-4">
                         <dt class="text-neutral-500 dark:text-neutral-400">Region</dt>
-                        <dd class="truncate font-mono text-neutral-950 dark:text-white">
+                        <dd class="font-id truncate text-neutral-950 dark:text-white">
                             {{
                                 core.service.configured_regions.length > 0
                                     ? core.service.configured_regions.join(", ")
@@ -177,7 +177,7 @@ const healthcheckSummary = computed(() => {
                     </div>
                     <div class="flex items-baseline justify-between gap-4">
                         <dt class="text-neutral-500 dark:text-neutral-400">Healthcheck</dt>
-                        <dd class="font-mono tabular-nums text-neutral-950 dark:text-white">
+                        <dd class="font-id whitespace-nowrap text-neutral-950 dark:text-white">
                             {{ healthcheckSummary }}
                         </dd>
                     </div>
@@ -215,27 +215,27 @@ const healthcheckSummary = computed(() => {
                         class="flex items-baseline justify-between gap-4"
                     >
                         <dt class="shrink-0 text-neutral-500 dark:text-neutral-400">Domains</dt>
-                        <dd class="truncate font-mono text-right text-neutral-950 dark:text-white">
+                        <dd class="font-id truncate text-right text-neutral-950 dark:text-white">
                             {{ core.service.domains.map((d) => d.domain).join(", ") }}
                         </dd>
                     </div>
                 </dl>
 
-                <p v-else class="text-[13px] text-neutral-500 dark:text-neutral-400">
+                <p v-else class="text-[13px]/5 text-neutral-500 dark:text-neutral-400">
                     {{ core.error ?? "Service configuration unavailable." }}
                 </p>
 
                 <!-- Persistent volume -->
-                <div class="mt-6 border-t border-neutral-100 pt-5 dark:border-neutral-900">
-                    <div class="mb-2 flex items-baseline justify-between gap-2">
-                        <h3 class="text-[14px] font-semibold text-neutral-950 dark:text-white">
+                <div class="mt-5 border-t border-neutral-100 pt-5 dark:border-neutral-900">
+                    <div class="flex items-baseline justify-between gap-2">
+                        <h3 class="text-[14px]/5 font-semibold text-neutral-950 dark:text-white">
                             Volume{{
                                 core.volume?.mount_path ? ` (${core.volume.mount_path})` : ""
                             }}
                         </h3>
                         <span
                             v-if="core.volume"
-                            class="text-[13px] font-medium tabular-nums"
+                            class="whitespace-nowrap text-[13px]/5 font-medium tabular-nums"
                             :class="
                                 core.volume.usage_ratio > 0.85
                                     ? 'text-amber-700 dark:text-amber-400'
@@ -248,11 +248,13 @@ const healthcheckSummary = computed(() => {
 
                     <template v-if="core.volume">
                         <p
-                            class="text-[20px] font-semibold leading-none tracking-tight tabular-nums text-neutral-950 dark:text-white"
+                            class="mt-3.5 text-[22px]/7 font-semibold tracking-tight tabular-nums text-neutral-950 dark:text-white"
                         >
-                            {{ formatNumber(core.volume.current_size_mb) }}
+                            <span class="text-trim">{{
+                                formatNumber(core.volume.current_size_mb)
+                            }}</span>
                             <span
-                                class="text-[13px] font-normal text-neutral-500 dark:text-neutral-400"
+                                class="ms-1 text-[13px]/5 font-normal text-neutral-500 dark:text-neutral-400"
                             >
                                 / {{ formatNumber(core.volume.size_mb) }} MB
                             </span>
@@ -264,12 +266,12 @@ const healthcheckSummary = computed(() => {
                             :max="100"
                             :color="core.volume.usage_ratio > 0.85 ? 'warning' : 'neutral'"
                             size="sm"
-                            class="mt-2.5"
+                            class="mt-3.5"
                             :ui="{ base: 'h-1.5 bg-neutral-100 dark:bg-neutral-900' }"
                         />
                         <p
                             v-if="core.volume.name || core.volume.region || core.volume.state"
-                            class="mt-2 text-[13px] text-neutral-500 dark:text-neutral-400"
+                            class="mt-2.5 text-[13px]/5 text-neutral-500 dark:text-neutral-400"
                         >
                             {{
                                 [core.volume.name, core.volume.region, core.volume.state]
@@ -278,19 +280,19 @@ const healthcheckSummary = computed(() => {
                             }}
                         </p>
                     </template>
-                    <p v-else class="text-[13px] text-neutral-500 dark:text-neutral-400">
+                    <p v-else class="mt-2 text-[13px]/5 text-neutral-500 dark:text-neutral-400">
                         {{ core.volume_error ?? "Volume not configured." }}
                     </p>
                 </div>
 
                 <!-- Environment variable keys only -->
-                <div class="mt-6 border-t border-neutral-100 pt-5 dark:border-neutral-900">
-                    <div class="mb-2 flex flex-wrap items-center justify-between gap-2">
-                        <h3 class="text-[14px] font-semibold text-neutral-950 dark:text-white">
+                <div class="mt-5 border-t border-neutral-100 pt-5 dark:border-neutral-900">
+                    <div class="mb-3 flex flex-wrap items-baseline justify-between gap-2">
+                        <h3 class="text-[14px]/5 font-semibold text-neutral-950 dark:text-white">
                             Environment variables
                         </h3>
                         <span
-                            class="text-[13px] tabular-nums text-neutral-500 dark:text-neutral-400"
+                            class="text-[13px]/5 tabular-nums text-neutral-500 dark:text-neutral-400"
                         >
                             {{
                                 core.env_keys.available
@@ -304,13 +306,13 @@ const healthcheckSummary = computed(() => {
                         <div v-if="core.env_keys.total_count > 8" class="mb-3">
                             <UInput
                                 v-model="envFilter"
-                                size="xs"
+                                size="sm"
                                 color="neutral"
                                 variant="outline"
                                 icon="i-ph-magnifying-glass"
                                 placeholder="Filter variable keys..."
                                 aria-label="Filter environment variable keys"
-                                class="w-full max-w-xs bg-white dark:bg-neutral-950"
+                                class="w-full max-w-xs"
                             />
                         </div>
 
@@ -319,32 +321,32 @@ const healthcheckSummary = computed(() => {
                             tabindex="0"
                             role="region"
                             aria-label="Environment variable keys"
-                            class="max-h-60 overflow-y-auto border-t border-neutral-100 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-neutral-900 dark:border-neutral-900 dark:focus-visible:ring-white"
+                            class="max-h-60 overflow-y-auto border-t border-neutral-100 focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-neutral-950 dark:border-neutral-900 dark:focus-visible:outline-white"
                         >
                             <ul class="divide-y divide-neutral-100 dark:divide-neutral-900">
                                 <li
                                     v-for="item in filteredEnvKeys"
                                     :key="item.key"
-                                    class="flex items-center justify-between gap-3 py-1.5 text-[13px]"
+                                    class="flex items-center justify-between gap-3 py-2 last:pb-0 text-[13px]/5"
                                 >
                                     <span
-                                        class="truncate font-mono text-neutral-900 dark:text-neutral-100"
+                                        class="font-id truncate text-neutral-900 dark:text-neutral-100"
                                     >
                                         {{ item.key }}
                                     </span>
                                     <span
-                                        class="shrink-0 text-[13px] text-neutral-500 dark:text-neutral-400"
+                                        class="shrink-0 whitespace-nowrap text-[13px]/5 text-neutral-500 dark:text-neutral-400"
                                     >
                                         {{ item.group }}
                                     </span>
                                 </li>
                             </ul>
                         </div>
-                        <p v-else class="text-[13px] text-neutral-500 dark:text-neutral-400">
+                        <p v-else class="text-[13px]/5 text-neutral-500 dark:text-neutral-400">
                             No variable keys match that filter.
                         </p>
                     </template>
-                    <p v-else class="text-[13px] text-neutral-500 dark:text-neutral-400">
+                    <p v-else class="text-[13px]/5 text-neutral-500 dark:text-neutral-400">
                         {{ core.env_keys.error ?? "Environment variable keys unavailable." }}
                     </p>
                 </div>
@@ -376,10 +378,10 @@ const healthcheckSummary = computed(() => {
             </div>
 
             <template v-if="web">
-                <dl class="space-y-2.5 text-[13px]">
+                <dl class="space-y-2.5 text-[13px]/5">
                     <div class="flex items-baseline justify-between gap-4">
                         <dt class="text-neutral-500 dark:text-neutral-400">Worker script</dt>
-                        <dd class="font-mono text-neutral-950 dark:text-white">
+                        <dd class="font-id whitespace-nowrap text-neutral-950 dark:text-white">
                             {{ web.script_name }}
                         </dd>
                     </div>
@@ -404,13 +406,13 @@ const healthcheckSummary = computed(() => {
                         class="flex items-baseline justify-between gap-4"
                     >
                         <dt class="text-neutral-500 dark:text-neutral-400">Compatibility</dt>
-                        <dd class="font-mono tabular-nums text-neutral-950 dark:text-white">
+                        <dd class="font-id whitespace-nowrap text-neutral-950 dark:text-white">
                             {{ web.compatibility_date }}
                         </dd>
                     </div>
                     <div class="flex items-baseline justify-between gap-4">
                         <dt class="text-neutral-500 dark:text-neutral-400">Cron schedule</dt>
-                        <dd class="font-mono tabular-nums text-neutral-950 dark:text-white">
+                        <dd class="font-id whitespace-nowrap text-neutral-950 dark:text-white">
                             {{
                                 web.cron_schedules.length > 0
                                     ? web.cron_schedules.join(", ")
@@ -423,7 +425,7 @@ const healthcheckSummary = computed(() => {
                         class="flex items-baseline justify-between gap-4"
                     >
                         <dt class="text-neutral-500 dark:text-neutral-400">CPU latency (month)</dt>
-                        <dd class="tabular-nums text-neutral-950 dark:text-white">
+                        <dd class="whitespace-nowrap tabular-nums text-neutral-950 dark:text-white">
                             p50 {{ web.worker_summary.cpu_p50_ms.toFixed(1) }} ms · p99
                             {{ web.worker_summary.cpu_p99_ms.toFixed(1) }} ms
                         </dd>
@@ -433,7 +435,7 @@ const healthcheckSummary = computed(() => {
                         class="flex items-baseline justify-between gap-4"
                     >
                         <dt class="text-neutral-500 dark:text-neutral-400">Requests (month)</dt>
-                        <dd class="tabular-nums text-neutral-950 dark:text-white">
+                        <dd class="whitespace-nowrap tabular-nums text-neutral-950 dark:text-white">
                             {{ formatCompactNumber(web.worker_summary.requests) }}
                             <span
                                 v-if="web.worker_summary.errors > 0"
@@ -447,20 +449,20 @@ const healthcheckSummary = computed(() => {
 
                 <p
                     v-if="web.settings_error"
-                    class="mt-3 text-[13px] text-neutral-500 dark:text-neutral-400"
+                    class="mt-3 text-[13px]/5 text-neutral-500 dark:text-neutral-400"
                 >
                     {{ web.settings_error }}
                 </p>
 
                 <!-- D1 Database -->
-                <div class="mt-6 border-t border-neutral-100 pt-5 dark:border-neutral-900">
-                    <div class="mb-2 flex items-baseline justify-between gap-2">
-                        <h3 class="text-[14px] font-semibold text-neutral-950 dark:text-white">
+                <div class="mt-5 border-t border-neutral-100 pt-5 dark:border-neutral-900">
+                    <div class="flex items-baseline justify-between gap-2">
+                        <h3 class="text-[14px]/5 font-semibold text-neutral-950 dark:text-white">
                             Database (D1)
                         </h3>
                         <span
                             v-if="web.d1"
-                            class="text-[13px] font-medium tabular-nums text-neutral-500 dark:text-neutral-400"
+                            class="whitespace-nowrap text-[13px]/5 font-medium tabular-nums text-neutral-500 dark:text-neutral-400"
                         >
                             {{ formatPercent(web.d1.usage_ratio, 2) }}
                         </span>
@@ -468,11 +470,13 @@ const healthcheckSummary = computed(() => {
 
                     <template v-if="web.d1">
                         <p
-                            class="text-[20px] font-semibold leading-none tracking-tight tabular-nums text-neutral-950 dark:text-white"
+                            class="mt-3.5 text-[22px]/7 font-semibold tracking-tight tabular-nums text-neutral-950 dark:text-white"
                         >
-                            {{ formatBytes(web.d1.database_size_bytes) }}
+                            <span class="text-trim">{{
+                                formatBytes(web.d1.database_size_bytes)
+                            }}</span>
                             <span
-                                class="text-[13px] font-normal text-neutral-500 dark:text-neutral-400"
+                                class="ms-1 text-[13px]/5 font-normal text-neutral-500 dark:text-neutral-400"
                             >
                                 / {{ formatBytes(web.d1.storage_limit_bytes) }}
                             </span>
@@ -482,17 +486,17 @@ const healthcheckSummary = computed(() => {
                             :max="100"
                             color="neutral"
                             size="sm"
-                            class="mt-2.5"
+                            class="mt-3.5"
                             :ui="{ base: 'h-1.5 bg-neutral-100 dark:bg-neutral-900' }"
                         />
                         <p
-                            class="mt-2 text-[13px] tabular-nums text-neutral-500 dark:text-neutral-400"
+                            class="mt-2.5 text-[13px]/5 tabular-nums text-neutral-500 dark:text-neutral-400"
                         >
                             {{ formatCompactNumber(web.d1.read_queries) }} reads ·
                             {{ formatCompactNumber(web.d1.write_queries) }} writes
                         </p>
                     </template>
-                    <p v-else class="text-[13px] text-neutral-500 dark:text-neutral-400">
+                    <p v-else class="mt-2 text-[13px]/5 text-neutral-500 dark:text-neutral-400">
                         {{
                             web.configured
                                 ? "D1 storage metrics unavailable."
@@ -504,14 +508,14 @@ const healthcheckSummary = computed(() => {
                 <!-- Bindings (when Workers Scripts Read is enabled) -->
                 <div
                     v-if="web.bindings.length > 0"
-                    class="mt-6 border-t border-neutral-100 pt-5 dark:border-neutral-900"
+                    class="mt-5 border-t border-neutral-100 pt-5 dark:border-neutral-900"
                 >
                     <div class="mb-2 flex items-baseline justify-between gap-2">
-                        <h3 class="text-[14px] font-semibold text-neutral-950 dark:text-white">
+                        <h3 class="text-[14px]/5 font-semibold text-neutral-950 dark:text-white">
                             Worker bindings
                         </h3>
                         <span
-                            class="text-[13px] tabular-nums text-neutral-500 dark:text-neutral-400"
+                            class="whitespace-nowrap text-[13px]/5 tabular-nums text-neutral-500 dark:text-neutral-400"
                         >
                             {{ formatNumber(web.bindings.length) }} bindings
                         </span>
@@ -520,9 +524,9 @@ const healthcheckSummary = computed(() => {
                         <li
                             v-for="binding in web.bindings"
                             :key="binding.name"
-                            class="flex items-center justify-between gap-3 py-1.5 text-[13px]"
+                            class="flex items-center justify-between gap-3 py-2 last:pb-0 text-[13px]/5"
                         >
-                            <span class="truncate font-mono text-neutral-900 dark:text-neutral-100">
+                            <span class="font-id truncate text-neutral-900 dark:text-neutral-100">
                                 {{ binding.name }}
                             </span>
                             <span class="shrink-0 truncate text-neutral-500 dark:text-neutral-400">
@@ -537,24 +541,24 @@ const healthcheckSummary = computed(() => {
                 </div>
 
                 <!-- Integrations -->
-                <div class="mt-6 border-t border-neutral-100 pt-5 dark:border-neutral-900">
-                    <h3 class="mb-2 text-[14px] font-semibold text-neutral-950 dark:text-white">
+                <div class="mt-5 border-t border-neutral-100 pt-5 dark:border-neutral-900">
+                    <h3 class="mb-2 text-[14px]/5 font-semibold text-neutral-950 dark:text-white">
                         Integrations
                     </h3>
                     <ul class="divide-y divide-neutral-100 dark:divide-neutral-900">
                         <li
                             v-for="item in web.integrations"
                             :key="item.id"
-                            class="flex items-center justify-between gap-3 py-1.5 text-[13px]"
+                            class="flex items-center justify-between gap-3 py-2 last:pb-0 text-[13px]/5"
                         >
                             <span class="text-neutral-700 dark:text-neutral-300">
                                 {{ item.label }}
                             </span>
                             <span
-                                class="inline-flex items-center gap-1.5 text-neutral-500 dark:text-neutral-400"
+                                class="inline-flex items-center gap-1.5 whitespace-nowrap text-neutral-500 dark:text-neutral-400"
                             >
                                 <span
-                                    class="h-1.5 w-1.5 rounded-full"
+                                    class="size-1.5 rounded-full"
                                     :class="
                                         item.configured
                                             ? 'bg-emerald-500'

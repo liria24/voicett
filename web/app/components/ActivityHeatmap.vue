@@ -529,15 +529,17 @@ const legendLevels: Array<0 | 1 | 2 | 3 | 4> = [0, 1, 2, 3, 4];
 
 <template>
     <section
-        class="rounded-xl border border-neutral-200 bg-white p-5 dark:border-neutral-800 dark:bg-neutral-950"
+        class="rounded-xl border border-neutral-200 bg-white p-4 sm:p-5 dark:border-neutral-800 dark:bg-neutral-950"
     >
         <div class="mb-4 flex flex-wrap items-baseline justify-between gap-2">
-            <h2 class="text-[14px] font-semibold text-neutral-950 dark:text-white">
+            <h2
+                class="whitespace-nowrap text-[14px]/5 font-semibold text-neutral-950 dark:text-white"
+            >
                 Daily activity
             </h2>
             <span
                 v-if="summaryLabel"
-                class="text-[13px] tabular-nums text-neutral-500 dark:text-neutral-400"
+                class="text-[13px]/5 tabular-nums text-neutral-500 dark:text-neutral-400"
             >
                 {{ summaryLabel }}
             </span>
@@ -572,7 +574,7 @@ const legendLevels: Array<0 | 1 | 2 | 3 | 4> = [0, 1, 2, 3, 4];
                     ref="svgRef"
                     :viewBox="`0 0 ${svgWidth} ${svgHeight}`"
                     tabindex="0"
-                    class="block h-auto w-full min-w-175 cursor-pointer select-none rounded-sm focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-neutral-900 dark:focus-visible:ring-white"
+                    class="block h-auto w-full min-w-175 cursor-pointer select-none rounded-sm focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-neutral-950 dark:focus-visible:outline-white"
                     role="img"
                     aria-label="Daily usage contribution heatmap. Use arrow keys or tap a day to inspect activity."
                     @pointerenter="onSvgPointerEnter"
@@ -638,7 +640,7 @@ const legendLevels: Array<0 | 1 | 2 | 3 | 4> = [0, 1, 2, 3, 4];
             <div
                 v-if="hoveredCell"
                 :style="tooltipStyle"
-                class="pointer-events-none absolute bottom-[calc(100%+8px)] z-20 min-w-43 rounded-lg border border-neutral-200 bg-white/95 px-3 py-2 text-[13px] shadow-sm backdrop-blur-sm dark:border-neutral-800 dark:bg-neutral-950/95"
+                class="pointer-events-none absolute bottom-[calc(100%+8px)] z-20 min-w-43 rounded-lg border border-neutral-200 bg-white/95 px-3 py-2 text-[13px]/5 shadow-md backdrop-blur-sm dark:border-neutral-800 dark:bg-neutral-950/95"
             >
                 <p class="font-medium tabular-nums text-neutral-950 dark:text-white">
                     {{ formatCalendarDayUtc(hoveredCell.day) }}
@@ -659,12 +661,12 @@ const legendLevels: Array<0 | 1 | 2 | 3 | 4> = [0, 1, 2, 3, 4];
             </div>
 
             <div
-                class="mt-2.5 flex flex-wrap items-center justify-between gap-2 text-[13px] text-neutral-500 dark:text-neutral-400"
+                class="mt-3 flex flex-wrap items-center justify-between gap-2 text-[13px]/5 text-neutral-500 dark:text-neutral-400"
             >
-                <span>{{ windowLabel }}</span>
+                <span class="text-trim">{{ windowLabel }}</span>
 
                 <div class="inline-flex items-center gap-1.5">
-                    <span>Less</span>
+                    <span class="text-trim">Less</span>
                     <svg width="74" height="12" viewBox="0 0 74 12" aria-hidden="true">
                         <rect
                             v-for="(lvl, idx) in legendLevels"
@@ -680,7 +682,7 @@ const legendLevels: Array<0 | 1 | 2 | 3 | 4> = [0, 1, 2, 3, 4];
                             stroke-width="1"
                         />
                     </svg>
-                    <span>More</span>
+                    <span class="text-trim">More</span>
                 </div>
             </div>
             <span class="sr-only" aria-live="polite">{{ srAnnouncement }}</span>

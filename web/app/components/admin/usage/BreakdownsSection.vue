@@ -147,13 +147,15 @@ const adoptionRates = computed(() => {
     <div v-if="overview || cacheSummary" class="mt-6 grid grid-cols-1 gap-6 md:grid-cols-2">
         <!-- Cache Hit (range-synced, elevated from removed top StatGrid) -->
         <section
-            class="flex flex-col rounded-xl border border-neutral-200 bg-white p-5 dark:border-neutral-800 dark:bg-neutral-950"
+            class="flex flex-col rounded-xl border border-neutral-200 bg-white p-4 sm:p-5 dark:border-neutral-800 dark:bg-neutral-950"
         >
             <div class="mb-4 flex items-baseline justify-between gap-2">
-                <h2 class="text-[14px] font-semibold text-neutral-950 dark:text-white">
+                <h2
+                    class="whitespace-nowrap text-[14px]/5 font-semibold text-neutral-950 dark:text-white"
+                >
                     Cache hit
                 </h2>
-                <span class="text-[13px] tabular-nums text-neutral-500 dark:text-neutral-400">
+                <span class="text-[13px]/5 tabular-nums text-neutral-500 dark:text-neutral-400">
                     {{ range }}
                 </span>
             </div>
@@ -175,11 +177,11 @@ const adoptionRates = computed(() => {
             <template v-else>
                 <div class="flex flex-wrap items-baseline justify-between gap-2">
                     <p
-                        class="text-[22px] font-semibold leading-none tracking-tight tabular-nums text-neutral-950 dark:text-white"
+                        class="text-trim text-[22px] font-semibold leading-none tracking-tight tabular-nums text-neutral-950 dark:text-white"
                     >
                         {{ formatPercent(cacheSummary.hitRate) }}
                     </p>
-                    <p class="text-[13px] tabular-nums text-neutral-500 dark:text-neutral-400">
+                    <p class="text-[13px]/5 tabular-nums text-neutral-500 dark:text-neutral-400">
                         {{ formatNumber(cacheSummary.requests) }} reqs<template
                             v-if="cacheSummary.errors > 0"
                         >
@@ -192,7 +194,7 @@ const adoptionRates = computed(() => {
                 </div>
 
                 <div
-                    class="mt-3.5 flex h-2 w-full overflow-hidden rounded-full bg-neutral-100 dark:bg-neutral-900"
+                    class="mt-4 flex h-2 w-full overflow-hidden rounded-full bg-neutral-100 dark:bg-neutral-900"
                 >
                     <UTooltip
                         v-for="row in cacheRows"
@@ -211,10 +213,10 @@ const adoptionRates = computed(() => {
                     <div
                         v-for="row in cacheRows"
                         :key="`row-${row.id}`"
-                        class="flex items-center justify-between gap-3 py-2 text-[13px] first:pt-0 last:pb-0"
+                        class="flex items-center justify-between gap-3 py-2 text-[13px]/5 whitespace-nowrap first:pt-0 last:pb-0"
                     >
                         <div class="flex min-w-0 items-center gap-2">
-                            <span class="h-2 w-2 shrink-0 rounded-full" :class="row.colorClass" />
+                            <span class="size-2 shrink-0 rounded-full" :class="row.colorClass" />
                             <span class="truncate text-neutral-700 dark:text-neutral-300">
                                 {{ row.label }}
                             </span>
@@ -223,32 +225,35 @@ const adoptionRates = computed(() => {
                             <span class="font-medium text-neutral-950 dark:text-white">
                                 {{ formatNumber(row.value) }}
                             </span>
-                            <span class="w-11 text-right text-neutral-500 dark:text-neutral-400">
+                            <span class="w-10 text-right text-neutral-500 dark:text-neutral-400">
                                 {{ row.pct.toFixed(0) }}%
                             </span>
                         </div>
                     </div>
                 </div>
 
-                <p
-                    v-if="cacheFootnote"
-                    class="mt-auto border-t border-neutral-100 pt-3 text-[13px] tabular-nums text-neutral-500 dark:border-neutral-900 dark:text-neutral-400"
-                >
-                    {{ cacheFootnote }}
-                </p>
+                <div v-if="cacheFootnote" class="mt-auto pt-4">
+                    <p
+                        class="border-t border-neutral-100 pt-3 text-[13px]/5 tabular-nums text-neutral-500 dark:border-neutral-900 dark:text-neutral-400"
+                    >
+                        {{ cacheFootnote }}
+                    </p>
+                </div>
             </template>
         </section>
 
         <!-- Feature adoption -->
         <section
             v-if="overview"
-            class="flex flex-col rounded-xl border border-neutral-200 bg-white p-5 dark:border-neutral-800 dark:bg-neutral-950"
+            class="flex flex-col rounded-xl border border-neutral-200 bg-white p-4 sm:p-5 dark:border-neutral-800 dark:bg-neutral-950"
         >
             <div class="mb-4 flex items-baseline justify-between gap-2">
-                <h2 class="text-[14px] font-semibold text-neutral-950 dark:text-white">
+                <h2
+                    class="whitespace-nowrap text-[14px]/5 font-semibold text-neutral-950 dark:text-white"
+                >
                     Feature adoption
                 </h2>
-                <span class="text-[13px] text-neutral-500 tabular-nums dark:text-neutral-400">
+                <span class="text-[13px]/5 text-neutral-500 tabular-nums dark:text-neutral-400">
                     {{ formatNumber(overview.store.configured_guilds) }} guilds · All time
                 </span>
             </div>
@@ -262,11 +267,11 @@ const adoptionRates = computed(() => {
 
             <div v-else class="space-y-3.5">
                 <div v-for="item in adoptionRates" :key="item.label">
-                    <div class="mb-1.5 flex items-baseline justify-between gap-2 text-[13px]">
+                    <div class="mb-1.5 flex items-baseline justify-between gap-2 text-[13px]/5">
                         <span class="text-neutral-700 dark:text-neutral-300">
                             {{ item.label }}
                         </span>
-                        <span class="tabular-nums">
+                        <span class="whitespace-nowrap tabular-nums">
                             <span class="font-medium text-neutral-950 dark:text-white">
                                 {{ formatPercent(item.ratio, 0) }}
                             </span>
@@ -312,15 +317,7 @@ const adoptionRates = computed(() => {
         <USkeleton class="h-44 rounded-xl" />
     </div>
 
-    <section
-        v-if="overview"
-        class="mt-6 rounded-xl border border-neutral-200 bg-white p-5 dark:border-neutral-800 dark:bg-neutral-950"
-    >
-        <div class="mb-4 flex items-baseline justify-between gap-2">
-            <h2 class="text-[14px] font-semibold text-neutral-950 dark:text-white">Top voices</h2>
-            <span class="text-[13px] text-neutral-500 dark:text-neutral-400">All time</span>
-        </div>
-
+    <AdminCard v-if="overview" title="Top voices" meta="All time" class="mt-6">
         <AdminEmptyState
             v-if="overview.store.popular_voices.length === 0"
             description="No voice preferences yet."
@@ -331,27 +328,29 @@ const adoptionRates = computed(() => {
             <li
                 v-for="(v, idx) in overview.store.popular_voices"
                 :key="`${v.provider}-${v.style_id ?? v.voice_id}-${idx}`"
-                class="flex items-center justify-between gap-4 border-b border-neutral-100 py-2.5 last:border-b-0 md:nth-last-[-n+2]:border-b-0 dark:border-neutral-900"
+                class="flex items-center justify-between gap-4 border-b border-neutral-100 py-2.5 first:pt-0 last:border-b-0 last:pb-0 md:nth-[-n+2]:pt-0 md:nth-last-[-n+2]:border-b-0 md:nth-last-[-n+2]:pb-0 dark:border-neutral-900"
             >
-                <div class="flex min-w-0 items-baseline gap-3">
+                <div class="flex min-w-0 items-baseline gap-2.5">
                     <span
-                        class="w-5 shrink-0 text-[13px] text-neutral-500 tabular-nums dark:text-neutral-400"
+                        class="w-4 shrink-0 text-[13px]/5 text-neutral-500 tabular-nums dark:text-neutral-400"
                     >
                         {{ idx + 1 }}
                     </span>
                     <span
-                        class="truncate text-[14px] font-medium text-neutral-950 dark:text-white"
+                        class="truncate text-[14px]/5 font-medium text-neutral-950 dark:text-white"
                         :title="v.label"
                     >
                         {{ v.label }}
                     </span>
-                    <span class="shrink-0 text-[13px] text-neutral-500 dark:text-neutral-400">
+                    <span
+                        class="shrink-0 whitespace-nowrap text-[13px]/5 text-neutral-500 dark:text-neutral-400"
+                    >
                         {{ formatProviderName(v.provider) }}
                     </span>
                 </div>
 
                 <UTooltip :text="`${v.manual_count} manual, ${v.auto_count} auto`">
-                    <span class="shrink-0 text-[13px] tabular-nums">
+                    <span class="shrink-0 whitespace-nowrap text-[13px]/5 tabular-nums">
                         <span class="font-medium text-neutral-950 dark:text-white">
                             {{ formatNumber(v.user_count) }}
                         </span>
@@ -362,5 +361,5 @@ const adoptionRates = computed(() => {
                 </UTooltip>
             </li>
         </ol>
-    </section>
+    </AdminCard>
 </template>

@@ -32,15 +32,17 @@ function pct(value: number): number {
 
 <template>
     <section
-        class="flex flex-col rounded-xl border border-neutral-200 bg-white p-5 dark:border-neutral-800 dark:bg-neutral-950"
+        class="flex flex-col rounded-xl border border-neutral-200 bg-white p-4 sm:p-5 dark:border-neutral-800 dark:bg-neutral-950"
     >
         <div class="mb-4 flex items-baseline justify-between gap-2">
-            <h2 class="text-[14px] font-semibold text-neutral-950 dark:text-white">
+            <h2
+                class="whitespace-nowrap text-[14px]/5 font-semibold text-neutral-950 dark:text-white"
+            >
                 {{ title }}
             </h2>
             <span
                 v-if="summary"
-                class="text-[13px] text-neutral-500 tabular-nums dark:text-neutral-400"
+                class="shrink-0 whitespace-nowrap text-[13px]/5 text-neutral-500 tabular-nums dark:text-neutral-400"
             >
                 {{ summary }}
             </span>
@@ -71,16 +73,16 @@ function pct(value: number): number {
                 <div
                     v-for="seg in segments"
                     :key="`row-${seg.id}`"
-                    class="flex items-center justify-between gap-3 py-2 text-[13px] first:pt-0 last:pb-0"
+                    class="flex items-center justify-between gap-3 py-2 text-[13px]/5 whitespace-nowrap first:pt-0 last:pb-0"
                 >
                     <div class="flex min-w-0 items-center gap-2">
-                        <span class="h-2 w-2 shrink-0 rounded-full" :class="seg.colorClass" />
+                        <span class="size-2 shrink-0 rounded-full" :class="seg.colorClass" />
                         <span class="truncate text-neutral-700 dark:text-neutral-300">
                             {{ seg.label }}
                         </span>
                         <span
                             v-if="seg.detail"
-                            class="text-neutral-500 tabular-nums dark:text-neutral-400"
+                            class="ms-1 text-neutral-500 tabular-nums dark:text-neutral-400"
                         >
                             {{ seg.detail }}
                         </span>
@@ -89,19 +91,20 @@ function pct(value: number): number {
                         <span class="font-medium text-neutral-950 dark:text-white">
                             {{ seg.displayValue ?? seg.value }}
                         </span>
-                        <span class="w-11 text-right text-neutral-500 dark:text-neutral-400">
+                        <span class="w-10 text-right text-neutral-500 dark:text-neutral-400">
                             {{ pct(seg.value).toFixed(0) }}%
                         </span>
                     </div>
                 </div>
             </div>
 
-            <p
-                v-if="footnote"
-                class="mt-auto border-t border-neutral-100 pt-3 text-[13px] text-neutral-500 tabular-nums dark:border-neutral-900 dark:text-neutral-400"
-            >
-                {{ footnote }}
-            </p>
+            <div v-if="footnote" class="mt-auto pt-4">
+                <p
+                    class="border-t border-neutral-100 pt-3 text-[13px]/5 text-neutral-500 tabular-nums dark:border-neutral-900 dark:text-neutral-400"
+                >
+                    {{ footnote }}
+                </p>
+            </div>
         </template>
     </section>
 </template>

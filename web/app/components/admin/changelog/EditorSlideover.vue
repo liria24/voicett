@@ -63,7 +63,7 @@ const bodyEn = ref("");
 const showEnglish = ref(false);
 const localError = ref<string | null>(null);
 
-const categoryOptions: readonly { label: string; value: ChangelogCategory }[] = [
+const categoryOptions: { label: string; value: ChangelogCategory }[] = [
     { label: "Feature", value: "feature" },
     { label: "Improvement", value: "improvement" },
     { label: "Fix", value: "fix" },
@@ -169,36 +169,35 @@ const canDelete = computed(() => props.entry !== null && props.entry.status !== 
         :title="isEdit ? 'Edit changelog entry' : 'New changelog entry'"
         description="Japanese fields are required; English fields are optional and fall back to Japanese."
         :ui="{
-            content:
-                'bg-white dark:bg-neutral-950 border-s border-neutral-200 dark:border-neutral-800 max-w-2xl',
-            header: 'border-b border-neutral-200 dark:border-neutral-800 px-5 py-4',
-            body: 'px-5 py-5 overflow-y-auto',
-            footer: 'border-t border-neutral-200 dark:border-neutral-800 px-5 py-3.5',
+            content: 'max-w-2xl',
         }"
     >
         <template #body>
             <div class="space-y-5">
-                <div
+                <UAlert
                     v-if="displayedError"
-                    role="alert"
-                    class="rounded-md border border-rose-200 bg-rose-50 px-3.5 py-2.5 text-[13px] text-rose-700 dark:border-rose-900/60 dark:bg-rose-950/40 dark:text-rose-300"
-                >
-                    {{ displayedError }}
-                </div>
+                    color="error"
+                    variant="subtle"
+                    icon="i-ph-warning-circle"
+                    :description="displayedError"
+                />
 
-                <div class="grid grid-cols-1 gap-4 sm:grid-cols-2">
+                <div class="grid grid-cols-1 gap-4 sm:grid-cols-[minmax(0,1fr)_10rem]">
                     <div>
                         <label
                             for="cl-slug"
-                            class="block text-[12px] font-medium text-neutral-700 dark:text-neutral-300"
+                            class="mb-1.5 block text-[13px]/5 font-medium text-neutral-700 dark:text-neutral-300"
                         >
-                            Slug <span class="text-neutral-400">(kebab-case)</span>
+                            Slug
+                            <span class="font-normal text-neutral-500 dark:text-neutral-400">
+                                (kebab-case)
+                            </span>
                         </label>
                         <UInput
                             id="cl-slug"
                             v-model="slug"
                             placeholder="2026-12-voice-streaming"
-                            class="mt-1 w-full font-mono"
+                            class="font-id w-full"
                             size="sm"
                         />
                     </div>
@@ -206,79 +205,73 @@ const canDelete = computed(() => props.entry !== null && props.entry.status !== 
                     <div>
                         <label
                             for="cl-version"
-                            class="block text-[12px] font-medium text-neutral-700 dark:text-neutral-300"
+                            class="mb-1.5 block text-[13px]/5 font-medium text-neutral-700 dark:text-neutral-300"
                         >
-                            Version <span class="text-neutral-400">(optional)</span>
+                            Version
+                            <span class="font-normal text-neutral-500 dark:text-neutral-400">
+                                (optional)
+                            </span>
                         </label>
                         <UInput
                             id="cl-version"
                             v-model="version"
                             placeholder="v1.0.0"
-                            class="mt-1 w-full font-mono"
+                            class="font-id w-full"
                             size="sm"
                         />
                     </div>
                 </div>
 
-                <div class="grid grid-cols-1 gap-4 sm:grid-cols-2 sm:items-center">
+                <div class="grid grid-cols-1 gap-4 sm:grid-cols-2 sm:items-end">
                     <div>
                         <label
                             for="cl-category"
-                            class="block text-[12px] font-medium text-neutral-700 dark:text-neutral-300"
+                            class="mb-1.5 block text-[13px]/5 font-medium text-neutral-700 dark:text-neutral-300"
                         >
                             Category
                         </label>
-                        <select
+                        <USelect
                             id="cl-category"
                             v-model="category"
-                            class="mt-1 block h-8 w-full rounded-md border border-neutral-300 bg-white px-2.5 text-[13px] text-neutral-950 focus:border-neutral-950 focus:outline-none dark:border-neutral-700 dark:bg-neutral-950 dark:text-white dark:focus:border-white"
-                        >
-                            <option
-                                v-for="opt in categoryOptions"
-                                :key="opt.value"
-                                :value="opt.value"
-                            >
-                                {{ opt.label }}
-                            </option>
-                        </select>
+                            :items="categoryOptions"
+                            value-key="value"
+                            label-key="label"
+                            color="neutral"
+                            variant="outline"
+                            size="sm"
+                            class="w-full"
+                        />
                     </div>
 
-                    <div class="pt-1 sm:pt-4">
-                        <label
-                            class="inline-flex cursor-pointer items-center gap-2.5 text-[13px] text-neutral-800 dark:text-neutral-200"
-                        >
-                            <input
-                                v-model="notifyOnJoin"
-                                type="checkbox"
-                                class="h-4 w-4 rounded border-neutral-300 accent-neutral-950 dark:border-neutral-700 dark:accent-white"
-                            />
-                            <span
-                                >Notify inside Discord
-                                <code class="font-mono text-[12px]">/join</code> panel</span
-                            >
-                        </label>
+                    <div class="flex min-h-8 items-center">
+                        <UCheckbox
+                            v-model="notifyOnJoin"
+                            label="Notify inside Discord /join panel"
+                        />
                     </div>
                 </div>
 
-                <div class="space-y-3.5 border-t border-neutral-200 pt-4 dark:border-neutral-800">
-                    <div class="flex items-center justify-between">
-                        <h3 class="text-[13px] font-semibold text-neutral-950 dark:text-white">
+                <div class="space-y-4 border-t border-neutral-200 pt-5 dark:border-neutral-800">
+                    <div class="flex items-baseline justify-between gap-2">
+                        <h3 class="text-[14px]/5 font-semibold text-neutral-950 dark:text-white">
                             Japanese (Required)
                         </h3>
-                        <span class="text-[11.5px] text-neutral-500 dark:text-neutral-400">
+                        <span class="text-[12px]/4 text-neutral-500 dark:text-neutral-400">
                             Primary copy for Discord &amp; /changelog
                         </span>
                     </div>
 
                     <div>
-                        <div class="flex items-center justify-between">
+                        <div class="mb-1.5 flex items-baseline justify-between gap-2">
                             <label
                                 for="cl-title-ja"
-                                class="block text-[12px] font-medium text-neutral-700 dark:text-neutral-300"
+                                class="block text-[13px]/5 font-medium text-neutral-700 dark:text-neutral-300"
                             >
                                 Title (JA)
                             </label>
-                            <span class="text-[11px] tabular-nums text-neutral-500">
+                            <span
+                                class="text-[12px]/4 tabular-nums text-neutral-500 dark:text-neutral-400"
+                            >
                                 {{ countCodePoints(titleJa) }} / 100
                             </span>
                         </div>
@@ -286,20 +279,22 @@ const canDelete = computed(() => props.entry !== null && props.entry.status !== 
                             id="cl-title-ja"
                             v-model="titleJa"
                             placeholder="読み上げの応答速度を改善しました"
-                            class="mt-1 w-full"
+                            class="w-full"
                             size="sm"
                         />
                     </div>
 
                     <div>
-                        <div class="flex items-center justify-between">
+                        <div class="mb-1.5 flex items-baseline justify-between gap-2">
                             <label
                                 for="cl-summary-ja"
-                                class="block text-[12px] font-medium text-neutral-700 dark:text-neutral-300"
+                                class="block text-[13px]/5 font-medium text-neutral-700 dark:text-neutral-300"
                             >
                                 Summary (JA)
                             </label>
-                            <span class="text-[11px] tabular-nums text-neutral-500">
+                            <span
+                                class="text-[12px]/4 tabular-nums text-neutral-500 dark:text-neutral-400"
+                            >
                                 {{ countCodePoints(summaryJa) }} / 500
                             </span>
                         </div>
@@ -308,20 +303,22 @@ const canDelete = computed(() => props.entry !== null && props.entry.status !== 
                             v-model="summaryJa"
                             :rows="3"
                             placeholder="Discord の /join お知らせと /changelog に表示される簡潔な要約（1〜3行推奨）"
-                            class="mt-1 w-full"
+                            class="w-full"
                             size="sm"
                         />
                     </div>
 
                     <div>
-                        <div class="flex items-center justify-between">
+                        <div class="mb-1.5 flex items-baseline justify-between gap-2">
                             <label
                                 for="cl-body-ja"
-                                class="block text-[12px] font-medium text-neutral-700 dark:text-neutral-300"
+                                class="block text-[13px]/5 font-medium text-neutral-700 dark:text-neutral-300"
                             >
                                 Details (JA, optional)
                             </label>
-                            <span class="text-[11px] tabular-nums text-neutral-500">
+                            <span
+                                class="text-[12px]/4 tabular-nums text-neutral-500 dark:text-neutral-400"
+                            >
                                 {{ countCodePoints(bodyJa) }} / 4000
                             </span>
                         </div>
@@ -330,34 +327,34 @@ const canDelete = computed(() => props.entry !== null && props.entry.status !== 
                             v-model="bodyJa"
                             :rows="4"
                             placeholder="Web の /changelog にのみ表示される詳しい補足（箇条書きは行頭に「- 」）"
-                            class="mt-1 w-full"
+                            class="w-full"
                             size="sm"
                         />
                     </div>
                 </div>
 
-                <div class="border-t border-neutral-200 pt-3.5 dark:border-neutral-800">
+                <div class="border-t border-neutral-200 pt-5 dark:border-neutral-800">
                     <button
                         type="button"
-                        class="flex w-full cursor-pointer items-center justify-between text-left text-[13px] font-medium text-neutral-700 hover:text-neutral-950 dark:text-neutral-300 dark:hover:text-white"
+                        class="flex w-full cursor-pointer select-none items-center justify-between rounded text-left text-[13px]/5 font-medium text-neutral-700 transition-colors hover:text-neutral-950 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-neutral-950 dark:text-neutral-300 dark:hover:text-white dark:focus-visible:outline-white"
                         :aria-expanded="showEnglish"
                         @click="showEnglish = !showEnglish"
                     >
                         <span>English translation (Optional)</span>
                         <UIcon
                             :name="showEnglish ? 'i-ph-caret-up' : 'i-ph-caret-down'"
-                            class="h-4 w-4 text-neutral-500"
+                            class="size-4 text-neutral-500 dark:text-neutral-400"
                         />
                     </button>
 
-                    <div v-if="showEnglish" class="mt-3.5 space-y-3.5">
-                        <p class="text-[12px] text-neutral-500 dark:text-neutral-400">
+                    <div v-if="showEnglish" class="mt-4 space-y-4">
+                        <p class="text-[12px]/4 text-pretty text-neutral-500 dark:text-neutral-400">
                             Leave blank to fall back cleanly to Japanese on English views.
                         </p>
                         <div>
                             <label
                                 for="cl-title-en"
-                                class="block text-[12px] font-medium text-neutral-700 dark:text-neutral-300"
+                                class="mb-1.5 block text-[13px]/5 font-medium text-neutral-700 dark:text-neutral-300"
                             >
                                 Title (EN)
                             </label>
@@ -365,14 +362,14 @@ const canDelete = computed(() => props.entry !== null && props.entry.status !== 
                                 id="cl-title-en"
                                 v-model="titleEn"
                                 placeholder="Faster speech playback response"
-                                class="mt-1 w-full"
+                                class="w-full"
                                 size="sm"
                             />
                         </div>
                         <div>
                             <label
                                 for="cl-summary-en"
-                                class="block text-[12px] font-medium text-neutral-700 dark:text-neutral-300"
+                                class="mb-1.5 block text-[13px]/5 font-medium text-neutral-700 dark:text-neutral-300"
                             >
                                 Summary (EN)
                             </label>
@@ -381,14 +378,14 @@ const canDelete = computed(() => props.entry !== null && props.entry.status !== 
                                 v-model="summaryEn"
                                 :rows="3"
                                 placeholder="Short English summary shown to English Discord & Web users."
-                                class="mt-1 w-full"
+                                class="w-full"
                                 size="sm"
                             />
                         </div>
                         <div>
                             <label
                                 for="cl-body-en"
-                                class="block text-[12px] font-medium text-neutral-700 dark:text-neutral-300"
+                                class="mb-1.5 block text-[13px]/5 font-medium text-neutral-700 dark:text-neutral-300"
                             >
                                 Details (EN, optional)
                             </label>
@@ -397,7 +394,7 @@ const canDelete = computed(() => props.entry !== null && props.entry.status !== 
                                 v-model="bodyEn"
                                 :rows="4"
                                 placeholder="Optional longer details for /changelog."
-                                class="mt-1 w-full"
+                                class="w-full"
                                 size="sm"
                             />
                         </div>

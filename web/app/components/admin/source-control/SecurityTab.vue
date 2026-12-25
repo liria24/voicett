@@ -37,7 +37,7 @@ const emit = defineEmits<{
 <template>
     <div
         v-if="scanners.length > 0"
-        class="mb-4 flex flex-wrap items-center gap-x-4 gap-y-1.5 border-b border-neutral-100 pb-3 text-[13px] text-neutral-600 dark:border-neutral-900 dark:text-neutral-300"
+        class="mb-3.5 flex flex-wrap items-center gap-x-4 gap-y-1.5 border-b border-neutral-100 pb-3.5 text-[13px]/5 text-neutral-600 dark:border-neutral-900 dark:text-neutral-300"
     >
         <UTooltip
             v-for="scanner in scanners"
@@ -46,8 +46,8 @@ const emit = defineEmits<{
                 scanner.detail ?? `${formatSecuritySource(scanner.source)}: ${scanner.count} open`
             "
         >
-            <span class="inline-flex items-center gap-1.5 tabular-nums">
-                <span class="h-1.5 w-1.5 rounded-full" :class="scannerDotClass(scanner.status)" />
+            <span class="inline-flex items-center gap-1.5 whitespace-nowrap tabular-nums">
+                <span class="size-1.5 rounded-full" :class="scannerDotClass(scanner.status)" />
                 <span>{{ formatSecuritySource(scanner.source) }}</span>
                 <span class="text-neutral-500 dark:text-neutral-400">
                     {{ scanner.status === "ok" ? scanner.count : "-" }}
@@ -85,16 +85,16 @@ const emit = defineEmits<{
         <li
             v-for="alert in alerts"
             :key="alert.id"
-            class="flex flex-col justify-between gap-2 py-3.5 first:pt-0.5 last:pb-0.5 sm:flex-row sm:items-start sm:gap-4"
+            class="flex flex-col justify-between gap-2 py-3.5 first:pt-0 last:pb-0 sm:flex-row sm:items-start sm:gap-4"
         >
             <div class="min-w-0 flex-1">
-                <div class="flex flex-wrap items-center gap-2">
+                <div class="flex flex-wrap items-baseline gap-2">
                     <span
-                        class="inline-flex shrink-0 items-center gap-1.5 text-[13px]"
+                        class="inline-flex shrink-0 items-center gap-1.5 whitespace-nowrap text-[13px]/5"
                         :class="severityTextClass(alert.severity)"
                     >
                         <span
-                            class="h-1.5 w-1.5 rounded-full"
+                            class="size-1.5 rounded-full"
                             :class="severityDotClass(alert.severity)"
                         />
                         <span>{{ formatSecuritySeverity(alert.severity) }}</span>
@@ -104,17 +104,17 @@ const emit = defineEmits<{
                         :href="alert.url"
                         target="_blank"
                         rel="noopener noreferrer"
-                        class="text-[14px] font-medium text-neutral-950 transition-colors duration-150 hover:underline dark:text-white"
+                        class="text-[14px]/5 font-medium text-neutral-950 underline decoration-neutral-300 underline-offset-3 transition-colors hover:decoration-neutral-950 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-neutral-950 dark:text-white dark:decoration-neutral-700 dark:hover:decoration-white dark:focus-visible:outline-white"
                     >
                         {{ alert.title }}
                     </a>
-                    <span v-else class="text-[14px] font-medium text-neutral-950 dark:text-white">
+                    <span v-else class="text-[14px]/5 font-medium text-neutral-950 dark:text-white">
                         {{ alert.title }}
                     </span>
                 </div>
 
                 <div
-                    class="mt-1 flex flex-wrap items-center gap-x-2 gap-y-0.5 text-[13px] tabular-nums text-neutral-500 dark:text-neutral-400"
+                    class="mt-1 flex flex-wrap items-center gap-x-2 gap-y-0.5 text-[13px]/5 tabular-nums text-neutral-500 dark:text-neutral-400"
                 >
                     <template v-if="isMultiRepoScope && alert.repo">
                         <span class="font-medium text-neutral-700 dark:text-neutral-300">
@@ -125,7 +125,7 @@ const emit = defineEmits<{
                     <span>{{ formatSecuritySource(alert.source) }}</span>
                     <template v-if="alert.package_name">
                         <span aria-hidden="true">·</span>
-                        <span class="font-mono text-neutral-700 dark:text-neutral-300">
+                        <span class="font-id text-neutral-700 dark:text-neutral-300">
                             {{ alert.package_name }}
                         </span>
                     </template>
@@ -134,17 +134,19 @@ const emit = defineEmits<{
                     </template>
                     <template v-if="alert.installed_version">
                         <span aria-hidden="true">·</span>
-                        <span>{{ alert.installed_version }}</span>
+                        <span class="font-id whitespace-nowrap">{{ alert.installed_version }}</span>
                     </template>
                     <template v-if="alert.fixed_version">
                         <span aria-hidden="true">→</span>
-                        <span class="font-medium text-emerald-700 dark:text-emerald-400">
+                        <span
+                            class="font-id whitespace-nowrap font-medium text-emerald-700 dark:text-emerald-400"
+                        >
                             fix {{ alert.fixed_version }}
                         </span>
                     </template>
                     <template v-if="alert.advisory_ids.length > 0">
                         <span aria-hidden="true">·</span>
-                        <span class="font-mono text-[12px]">
+                        <span class="font-id text-[12px]/4">
                             {{ alert.advisory_ids.slice(0, 2).join(", ") }}
                         </span>
                     </template>
@@ -153,7 +155,7 @@ const emit = defineEmits<{
 
             <span
                 v-if="alert.created_at"
-                class="shrink-0 text-[13px] tabular-nums text-neutral-500 dark:text-neutral-400"
+                class="shrink-0 whitespace-nowrap text-[13px]/5 tabular-nums text-neutral-500 dark:text-neutral-400"
             >
                 {{ formatRelativeTime(alert.created_at, snapshotNowMs) }}
             </span>

@@ -70,30 +70,33 @@ const AsyncChartCanvas = import.meta.client
         :class="
             embedded
                 ? ''
-                : 'rounded-xl border border-neutral-200 bg-white p-5 dark:border-neutral-800 dark:bg-neutral-950'
+                : 'rounded-xl border border-neutral-200 bg-white p-4 sm:p-5 dark:border-neutral-800 dark:bg-neutral-950'
         "
     >
         <div
             class="flex flex-wrap items-baseline justify-between gap-2"
             :class="embedded ? 'mb-3' : 'mb-4'"
         >
-            <div v-if="!embedded" class="flex items-baseline gap-2">
-                <h2 class="text-[14px] font-semibold text-neutral-950 dark:text-white">
+            <div v-if="!embedded" class="flex items-baseline gap-2 whitespace-nowrap">
+                <h2 class="text-[14px]/5 font-semibold text-neutral-950 dark:text-white">
                     {{ title }}
                 </h2>
-                <span v-if="subtitle" class="text-[13px] text-neutral-500 dark:text-neutral-400">
+                <span v-if="subtitle" class="text-[13px]/5 text-neutral-500 dark:text-neutral-400">
                     {{ subtitle }}
                 </span>
             </div>
-            <span v-else-if="subtitle" class="text-[13px] text-neutral-500 dark:text-neutral-400">
+            <span
+                v-else-if="subtitle"
+                class="whitespace-nowrap text-[13px]/5 text-neutral-500 dark:text-neutral-400"
+            >
                 {{ subtitle }}
             </span>
 
-            <div class="flex flex-wrap items-center gap-4 text-[13px]">
+            <div class="flex flex-wrap items-center gap-3.5 text-[13px]/5">
                 <span
                     v-for="s in series"
                     :key="s.id"
-                    class="inline-flex items-center gap-1.5 text-neutral-500 dark:text-neutral-400"
+                    class="inline-flex items-center gap-1.5 whitespace-nowrap text-neutral-500 dark:text-neutral-400"
                 >
                     <svg width="14" height="8" viewBox="0 0 14 8" aria-hidden="true">
                         <rect
@@ -114,12 +117,12 @@ const AsyncChartCanvas = import.meta.client
                             :stroke-dasharray="s.dashed ? '3 2' : undefined"
                         />
                     </svg>
-                    <span>{{ s.label }}</span>
+                    <span class="text-trim">{{ s.label }}</span>
                 </span>
 
                 <span
                     v-if="markerCount > 0"
-                    class="inline-flex items-center gap-1.5 tabular-nums text-neutral-500 dark:text-neutral-400"
+                    class="inline-flex items-center gap-1.5 whitespace-nowrap tabular-nums text-neutral-500 dark:text-neutral-400"
                 >
                     <svg width="10" height="12" viewBox="0 0 10 12" aria-hidden="true">
                         <line
@@ -132,7 +135,9 @@ const AsyncChartCanvas = import.meta.client
                             stroke-dasharray="2.5 2"
                         />
                     </svg>
-                    <span>{{ markerLegendLabel ?? "Deploy" }} ({{ markerCount }})</span>
+                    <span class="text-trim"
+                        >{{ markerLegendLabel ?? "Deploy" }} ({{ markerCount }})</span
+                    >
                 </span>
             </div>
         </div>

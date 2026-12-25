@@ -99,86 +99,74 @@ const runtimeRows = computed<RuntimeRow[]>(() => {
 
 <template>
     <div class="mt-6 grid grid-cols-1 gap-6 lg:grid-cols-3">
-        <section
-            class="rounded-xl border border-neutral-200 bg-white p-5 lg:col-span-2 dark:border-neutral-800 dark:bg-neutral-950"
+        <AdminCard
+            title="Runtime"
+            micro-subtitle="Subprocesses"
+            :meta="
+                rt
+                    ? rt.residency.single_engine_active
+                        ? 'Single-engine lock'
+                        : '384 MB limit'
+                    : undefined
+            "
+            class="lg:col-span-2"
         >
-            <div class="mb-4 flex items-baseline justify-between gap-2">
-                <h2 class="text-[14px] font-semibold text-neutral-950 dark:text-white">Runtime</h2>
-                <span class="text-[13px] text-neutral-500 dark:text-neutral-400">
-                    {{
-                        rt
-                            ? rt.residency.single_engine_active
-                                ? "Single-engine lock"
-                                : "384 MB limit"
-                            : "\u00A0"
-                    }}
-                </span>
-            </div>
-
-            <div class="overflow-x-auto">
-                <table class="w-full text-left text-[14px]">
-                    <thead>
-                        <tr
-                            class="border-b border-neutral-200 text-[13px] text-neutral-500 dark:border-neutral-800 dark:text-neutral-400"
-                        >
-                            <th class="pb-2.5 pr-4 font-medium">Process</th>
-                            <th class="pb-2.5 pr-4 font-medium">State</th>
-                            <th class="pb-2.5 text-right font-medium sm:pr-4">Memory</th>
-                            <th class="hidden pb-2.5 text-right font-medium sm:table-cell">
-                                Detail
-                            </th>
-                        </tr>
-                    </thead>
-                    <tbody class="divide-y divide-neutral-100 dark:divide-neutral-900">
-                        <tr v-for="row in runtimeRows" :key="row.name">
-                            <td class="py-3 pr-4">
-                                <p
-                                    class="whitespace-nowrap font-medium text-neutral-950 dark:text-white"
-                                >
-                                    {{ row.name }}
-                                </p>
-                                <p
-                                    class="mt-0.5 text-[13px] tabular-nums text-neutral-500 sm:hidden dark:text-neutral-400"
-                                >
-                                    {{ row.detail }}
-                                </p>
-                            </td>
-                            <td class="whitespace-nowrap py-3 pr-4 text-[13px]">
-                                <span class="inline-flex items-center gap-1.5">
-                                    <span
-                                        class="h-1.5 w-1.5 rounded-full"
-                                        :class="
-                                            row.active
-                                                ? 'bg-emerald-500'
-                                                : 'bg-neutral-300 dark:bg-neutral-700'
-                                        "
-                                    />
-                                    <span
-                                        :class="
-                                            row.active
-                                                ? 'text-neutral-950 dark:text-white'
-                                                : 'text-neutral-500 dark:text-neutral-400'
-                                        "
-                                    >
-                                        {{ row.state }}
-                                    </span>
-                                </span>
-                            </td>
-                            <td
-                                class="whitespace-nowrap py-3 text-right font-medium tabular-nums text-neutral-950 sm:pr-4 dark:text-white"
-                            >
-                                {{ row.memory }}
-                            </td>
-                            <td
-                                class="hidden whitespace-nowrap py-3 text-right text-[13px] tabular-nums text-neutral-500 sm:table-cell dark:text-neutral-400"
+            <AdminTable>
+                <thead>
+                    <tr>
+                        <th class="pr-4">Process</th>
+                        <th class="pr-4">State</th>
+                        <th class="text-right @lg:pr-4">Memory</th>
+                        <th class="hidden text-right @lg:table-cell">Detail</th>
+                    </tr>
+                </thead>
+                <tbody>
+                    <tr v-for="row in runtimeRows" :key="row.name">
+                        <td class="py-3 pr-4 whitespace-nowrap">
+                            <p class="font-medium text-neutral-950 dark:text-white">
+                                {{ row.name }}
+                            </p>
+                            <p
+                                class="mt-0.5 text-[12px]/4 tabular-nums text-neutral-500 @lg:hidden dark:text-neutral-400"
                             >
                                 {{ row.detail }}
-                            </td>
-                        </tr>
-                    </tbody>
-                </table>
-            </div>
-        </section>
+                            </p>
+                        </td>
+                        <td class="whitespace-nowrap py-3 pr-4 text-[13px]/5">
+                            <span class="inline-flex items-center gap-1.5">
+                                <span
+                                    class="size-1.5 shrink-0 rounded-full"
+                                    :class="
+                                        row.active
+                                            ? 'bg-emerald-500'
+                                            : 'bg-neutral-300 dark:bg-neutral-700'
+                                    "
+                                />
+                                <span
+                                    :class="
+                                        row.active
+                                            ? 'text-neutral-950 dark:text-white'
+                                            : 'text-neutral-500 dark:text-neutral-400'
+                                    "
+                                >
+                                    {{ row.state }}
+                                </span>
+                            </span>
+                        </td>
+                        <td
+                            class="whitespace-nowrap py-3 text-right font-medium tabular-nums text-neutral-950 @lg:pr-4 dark:text-white"
+                        >
+                            {{ row.memory }}
+                        </td>
+                        <td
+                            class="hidden whitespace-nowrap py-3 text-right text-[13px]/5 tabular-nums text-neutral-500 @lg:table-cell dark:text-neutral-400"
+                        >
+                            {{ row.detail }}
+                        </td>
+                    </tr>
+                </tbody>
+            </AdminTable>
+        </AdminCard>
 
         <BarDistribution
             v-if="overview"
@@ -187,23 +175,13 @@ const runtimeRows = computed<RuntimeRow[]>(() => {
             :footnote="`${formatNumber(overview.store.audio_cache.total_entries)} / ${formatNumber(overview.store.audio_cache.max_entries)} entries`"
             :segments="cacheSegments"
         />
-        <section
-            v-else
-            class="flex flex-col rounded-xl border border-neutral-200 bg-white p-5 dark:border-neutral-800 dark:bg-neutral-950"
-            aria-hidden="true"
-        >
-            <div class="mb-4 flex items-baseline justify-between">
-                <h2 class="text-[14px] font-semibold text-neutral-950 dark:text-white">
-                    Audio cache
-                </h2>
-                <span class="text-[13px] text-neutral-500 dark:text-neutral-400">-</span>
-            </div>
+        <AdminCard v-else title="Audio cache" meta="-" class="flex flex-col" aria-hidden="true">
             <USkeleton class="h-1.5 w-full rounded-full" />
             <div class="mt-4 flex-1 space-y-3">
                 <USkeleton class="h-4 w-full rounded" />
                 <USkeleton class="h-4 w-full rounded" />
                 <USkeleton class="h-4 w-full rounded" />
             </div>
-        </section>
+        </AdminCard>
     </div>
 </template>

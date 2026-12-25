@@ -42,15 +42,6 @@ watch(editorOpen, (open) => {
 });
 
 const { timeZone } = useAdminTimeZone();
-const tabElements = new Map<ChangelogFilter, HTMLButtonElement>();
-
-function setTabRef(id: ChangelogFilter, el: unknown): void {
-    if (el instanceof HTMLButtonElement) {
-        tabElements.set(id, el);
-    } else {
-        tabElements.delete(id);
-    }
-}
 
 const reqFetch = useRequestFetch();
 const { handleAuthFailure, handleFetchError } = useAdminAuth();
@@ -102,36 +93,24 @@ watch(initialChangelog, (next) => {
 
 const filterTask = useAbortableTask();
 
-const filterTabs = computed(() => [
-    { id: "all" as const, label: "All", count: data.value?.counts.total ?? null },
-    { id: "draft" as const, label: "Draft", count: data.value?.counts.draft ?? null },
-    { id: "published" as const, label: "Published", count: data.value?.counts.published ?? null },
-    { id: "archived" as const, label: "Archived", count: data.value?.counts.archived ?? null },
+const filterTabs = computed<Array<{ id: ChangelogFilter; label: string; count: string }>>(() => [
+    { id: "all", label: "All", count: data.value ? formatNumber(data.value.counts.total) : "-" },
+    {
+        id: "draft",
+        label: "Draft",
+        count: data.value ? formatNumber(data.value.counts.draft) : "-",
+    },
+    {
+        id: "published",
+        label: "Published",
+        count: data.value ? formatNumber(data.value.counts.published) : "-",
+    },
+    {
+        id: "archived",
+        label: "Archived",
+        count: data.value ? formatNumber(data.value.counts.archived) : "-",
+    },
 ]);
-
-function onTabKeyDown(event: KeyboardEvent, idx: number): void {
-    const tabs = filterTabs.value;
-    let nextIdx: number | null = null;
-    if (event.key === "ArrowRight") {
-        nextIdx = (idx + 1) % tabs.length;
-    } else if (event.key === "ArrowLeft") {
-        nextIdx = (idx - 1 + tabs.length) % tabs.length;
-    } else if (event.key === "Home") {
-        nextIdx = 0;
-    } else if (event.key === "End") {
-        nextIdx = tabs.length - 1;
-    }
-    if (nextIdx === null) {
-        return;
-    }
-    event.preventDefault();
-    const target = tabs[nextIdx];
-    if (!target) {
-        return;
-    }
-    tabElements.get(target.id)?.focus();
-    void loadChangelog(target.id);
-}
 
 async function loadChangelog(filter: ChangelogFilter, force = false): Promise<void> {
     stateRevision++;
@@ -468,6 +447,7 @@ function hasEnglishTranslation(item: AdminChangelogItem): boolean {
             v-if="errorMessage"
             color="error"
             variant="subtle"
+            icon="i-ph-warning-circle"
             :description="errorMessage"
             class="mb-6"
         />
@@ -476,7 +456,12 @@ function hasEnglishTranslation(item: AdminChangelogItem): boolean {
             v-if="bannerNotice"
             color="success"
             variant="subtle"
+            icon="i-ph-check-circle"
             :description="bannerNotice.text"
+            :ui="{
+                root: 'flex-col items-stretch gap-3 md:flex-row md:items-center md:justify-between md:gap-4',
+                actions: 'mt-0 ps-7 md:ps-0 shrink-0',
+            }"
             class="mb-6"
         >
             <template v-if="bannerNotice.url" #actions>
@@ -489,192 +474,163 @@ function hasEnglishTranslation(item: AdminChangelogItem): boolean {
                     size="xs"
                     trailing-icon="i-ph-arrow-up-right"
                     label="Open /changelog"
+                    class="bg-white dark:bg-neutral-950"
                 />
             </template>
         </UAlert>
 
-        <section
-            class="flex min-h-105 flex-col rounded-xl border border-neutral-200 bg-white dark:border-neutral-800 dark:bg-neutral-950"
+        <AdminTabbedCard
+            :model-value="selectedFilter"
+            :tabs="filterTabs"
+            label="Filter changelog status"
+            id-prefix="cl"
+            min-height-class="min-h-105"
+            @update:model-value="loadChangelog($event)"
         >
-            <div
-                class="flex flex-wrap items-center justify-between gap-3 border-b border-neutral-200 px-5 pt-3 dark:border-neutral-800"
-            >
-                <div
-                    role="tablist"
-                    aria-label="Filter changelog status"
-                    class="-mb-px flex items-center gap-5 overflow-x-auto"
-                >
-                    <button
-                        v-for="(tab, idx) in filterTabs"
-                        :id="`cl-tab-${tab.id}`"
-                        :key="tab.id"
-                        :ref="(el) => setTabRef(tab.id, el)"
-                        type="button"
-                        role="tab"
-                        :aria-selected="selectedFilter === tab.id"
-                        :aria-controls="`cl-panel-${tab.id}`"
-                        :tabindex="selectedFilter === tab.id ? 0 : -1"
-                        class="inline-flex shrink-0 cursor-pointer items-baseline gap-1.5 border-b-2 pt-1 pb-3 text-[14px] font-medium transition-colors duration-150 focus-visible:ring-2 focus-visible:ring-neutral-900 focus-visible:outline-none dark:focus-visible:ring-white"
-                        :class="
-                            selectedFilter === tab.id
-                                ? 'border-neutral-950 text-neutral-950 dark:border-white dark:text-white'
-                                : 'border-transparent text-neutral-500 hover:text-neutral-900 dark:text-neutral-400 dark:hover:text-neutral-100'
-                        "
-                        @click="loadChangelog(tab.id)"
-                        @keydown="onTabKeyDown($event, idx)"
-                    >
-                        <span>{{ tab.label }}</span>
-                        <span
-                            class="text-[13px] tabular-nums"
-                            :class="
-                                selectedFilter === tab.id
-                                    ? 'text-neutral-600 dark:text-neutral-300'
-                                    : 'text-neutral-500 dark:text-neutral-400'
-                            "
-                        >
-                            {{ tab.count !== null ? formatNumber(tab.count) : "-" }}
-                        </span>
-                    </button>
-                </div>
-
-                <span class="pb-2.5 text-[13px] text-neutral-500 dark:text-neutral-400">
+            <template #controls>
+                <span class="text-[13px]/5 text-neutral-500 @xl:pe-2 dark:text-neutral-400">
                     Japanese required · English optional
                 </span>
+            </template>
+
+            <div v-if="pending" class="space-y-3" aria-hidden="true">
+                <USkeleton class="h-24 w-full rounded-lg" />
+                <USkeleton class="h-24 w-full rounded-lg" />
             </div>
 
-            <div
-                :id="`cl-panel-${selectedFilter}`"
-                role="tabpanel"
-                :aria-labelledby="`cl-tab-${selectedFilter}`"
-                class="flex-1 p-5"
+            <AdminEmptyState
+                v-else-if="items.length === 0"
+                figure="drawer"
+                figure-label="No changelog entries"
+                :description="emptyMessage"
+                padding-class="py-12"
             >
-                <div v-if="pending" class="space-y-3" aria-hidden="true">
-                    <USkeleton class="h-24 w-full rounded-lg" />
-                    <USkeleton class="h-24 w-full rounded-lg" />
-                </div>
+                <template #actions>
+                    <UButton
+                        color="primary"
+                        variant="solid"
+                        size="sm"
+                        icon="i-ph-plus"
+                        label="New entry"
+                        @click="openNewEditor"
+                    />
+                </template>
+            </AdminEmptyState>
 
-                <AdminEmptyState
-                    v-else-if="items.length === 0"
-                    figure="drawer"
-                    figure-label="No changelog entries"
-                    :description="emptyMessage"
-                    padding-class="py-12"
-                />
-
-                <ul v-else class="divide-y divide-neutral-100 dark:divide-neutral-900">
-                    <li
-                        v-for="item in items"
-                        :key="item.id"
-                        class="flex flex-col justify-between gap-4 py-4 first:pt-0.5 last:pb-0.5 sm:flex-row sm:items-start"
-                    >
-                        <div class="min-w-0 flex-1">
-                            <div
-                                class="flex flex-wrap items-center gap-x-2 gap-y-1 text-[12.5px] text-neutral-500 dark:text-neutral-400"
+            <ul v-else class="divide-y divide-neutral-100 dark:divide-neutral-900">
+                <li
+                    v-for="item in items"
+                    :key="item.id"
+                    class="flex flex-col justify-between gap-4 py-4 first:pt-0 last:pb-0 sm:flex-row sm:items-start"
+                >
+                    <div class="min-w-0 flex-1">
+                        <div
+                            class="flex flex-wrap items-center gap-x-2 gap-y-1 text-[13px]/5 text-neutral-500 dark:text-neutral-400"
+                        >
+                            <span
+                                class="inline-flex items-center gap-1.5 font-medium capitalize text-neutral-950 dark:text-white"
                             >
                                 <span
-                                    class="inline-flex items-center gap-1.5 font-medium capitalize text-neutral-950 dark:text-white"
+                                    class="size-1.5 rounded-full"
+                                    :class="statusDotClass(item.status)"
+                                />
+                                <span>{{ item.status }}</span>
+                            </span>
+                            <span aria-hidden="true">·</span>
+                            <span class="text-neutral-700 dark:text-neutral-300">
+                                {{ formatCategory(item.category) }}
+                            </span>
+                            <template v-if="item.version">
+                                <span aria-hidden="true">·</span>
+                                <code
+                                    class="font-id text-[12px]/4 text-neutral-700 dark:text-neutral-300"
                                 >
-                                    <span
-                                        class="size-1.5 rounded-full"
-                                        :class="statusDotClass(item.status)"
-                                    />
-                                    <span>{{ item.status }}</span>
-                                </span>
+                                    {{ item.version }}
+                                </code>
+                            </template>
+                            <span aria-hidden="true">·</span>
+                            <code class="font-id text-[12px]/4">{{ item.slug }}</code>
+                            <template v-if="item.publish_seq > 0">
                                 <span aria-hidden="true">·</span>
-                                <span class="text-neutral-700 dark:text-neutral-300">
-                                    {{ formatCategory(item.category) }}
+                                <span class="font-id text-[12px]/4">
+                                    seq #{{ item.publish_seq }}
                                 </span>
-                                <template v-if="item.version">
-                                    <span aria-hidden="true">·</span>
-                                    <code
-                                        class="font-mono text-[12px] text-neutral-700 dark:text-neutral-300"
-                                    >
-                                        {{ item.version }}
-                                    </code>
-                                </template>
-                                <span aria-hidden="true">·</span>
-                                <code class="font-mono text-[12px]">{{ item.slug }}</code>
-                                <template v-if="item.publish_seq > 0">
-                                    <span aria-hidden="true">·</span>
-                                    <span class="font-mono text-[12px] tabular-nums">
-                                        seq #{{ item.publish_seq }}
-                                    </span>
-                                </template>
-                                <span aria-hidden="true">·</span>
-                                <span>
-                                    {{ item.notify_on_join ? "/join notice" : "Web/menu only" }}
-                                </span>
-                                <span aria-hidden="true">·</span>
-                                <span>
-                                    {{ hasEnglishTranslation(item) ? "JA + EN" : "JA only" }}
-                                </span>
-                            </div>
-
-                            <h3
-                                class="mt-1.5 text-[15px] font-semibold text-neutral-950 dark:text-white"
-                            >
-                                {{ item.title_ja }}
-                            </h3>
-                            <p
-                                v-if="item.title_en"
-                                class="mt-0.5 text-[13px] text-neutral-600 dark:text-neutral-400"
-                            >
-                                {{ item.title_en }}
-                            </p>
-
-                            <p
-                                class="mt-1.5 max-w-[68ch] whitespace-pre-line text-[13.5px] leading-relaxed text-neutral-700 dark:text-neutral-300"
-                            >
-                                {{ item.summary_ja }}
-                            </p>
-
-                            <p
-                                class="mt-2 text-[12px] tabular-nums text-neutral-500 dark:text-neutral-400"
-                            >
-                                <template v-if="item.published_at">
-                                    Published {{ formatDateTime(item.published_at, timeZone) }} ·
-                                </template>
-                                Updated {{ formatDateTime(item.updated_at, timeZone) }}
-                            </p>
+                            </template>
+                            <span aria-hidden="true">·</span>
+                            <span>
+                                {{ item.notify_on_join ? "/join notice" : "Web/menu only" }}
+                            </span>
+                            <span aria-hidden="true">·</span>
+                            <span>
+                                {{ hasEnglishTranslation(item) ? "JA + EN" : "JA only" }}
+                            </span>
                         </div>
 
-                        <div class="flex shrink-0 flex-wrap items-center gap-2">
-                            <UButton
-                                color="neutral"
-                                variant="outline"
-                                size="sm"
-                                icon="i-ph-pencil-simple"
-                                label="Edit"
-                                class="bg-white dark:bg-neutral-950"
-                                @click="openEditEditor(item)"
-                            />
+                        <h3
+                            class="mt-1.5 text-[16px]/6 font-semibold tracking-tight text-neutral-950 dark:text-white"
+                        >
+                            {{ item.title_ja }}
+                        </h3>
+                        <p
+                            v-if="item.title_en"
+                            class="mt-0.5 text-[13px]/5 text-neutral-600 dark:text-neutral-400"
+                        >
+                            {{ item.title_en }}
+                        </p>
 
-                            <UButton
-                                v-if="item.status !== 'published'"
-                                color="neutral"
-                                variant="outline"
-                                size="sm"
-                                icon="i-ph-paper-plane-tilt"
-                                label="Publish"
-                                :loading="updatingIds.has(item.id)"
-                                class="bg-white dark:bg-neutral-950"
-                                @click="setEntryStatus(item, 'published')"
-                            />
-                            <UButton
-                                v-else
-                                color="neutral"
-                                variant="outline"
-                                size="sm"
-                                icon="i-ph-archive"
-                                label="Archive"
-                                :loading="updatingIds.has(item.id)"
-                                class="bg-white dark:bg-neutral-950"
-                                @click="setEntryStatus(item, 'archived')"
-                            />
+                        <p
+                            class="mt-1.5 max-w-[65ch] whitespace-pre-line text-[14px] leading-relaxed text-neutral-700 dark:text-neutral-300"
+                        >
+                            {{ item.summary_ja }}
+                        </p>
 
-                            <template v-if="item.status !== 'published'">
+                        <p
+                            class="mt-2 text-[12px]/4 tabular-nums text-neutral-500 dark:text-neutral-400"
+                        >
+                            <template v-if="item.published_at">
+                                Published {{ formatDateTime(item.published_at, timeZone) }} ·
+                            </template>
+                            Updated {{ formatDateTime(item.updated_at, timeZone) }}
+                        </p>
+                    </div>
+
+                    <div class="flex shrink-0 flex-wrap items-center gap-2">
+                        <UButton
+                            color="neutral"
+                            variant="outline"
+                            size="sm"
+                            icon="i-ph-pencil-simple"
+                            label="Edit"
+                            class="bg-white dark:bg-neutral-950"
+                            @click="openEditEditor(item)"
+                        />
+
+                        <UButton
+                            v-if="item.status !== 'published'"
+                            color="neutral"
+                            variant="outline"
+                            size="sm"
+                            icon="i-ph-paper-plane-tilt"
+                            label="Publish"
+                            :loading="updatingIds.has(item.id)"
+                            class="bg-white dark:bg-neutral-950"
+                            @click="setEntryStatus(item, 'published')"
+                        />
+                        <UButton
+                            v-else
+                            color="neutral"
+                            variant="outline"
+                            size="sm"
+                            icon="i-ph-archive"
+                            label="Archive"
+                            :loading="updatingIds.has(item.id)"
+                            class="bg-white dark:bg-neutral-950"
+                            @click="setEntryStatus(item, 'archived')"
+                        />
+
+                        <template v-if="item.status !== 'published'">
+                            <template v-if="confirmDeleteId === item.id">
                                 <UButton
-                                    v-if="confirmDeleteId === item.id"
                                     color="error"
                                     variant="solid"
                                     size="sm"
@@ -683,21 +639,31 @@ function hasEnglishTranslation(item: AdminChangelogItem): boolean {
                                     @click="deleteEntry(item)"
                                 />
                                 <UButton
-                                    v-else
                                     color="neutral"
                                     variant="ghost"
                                     size="sm"
-                                    icon="i-ph-trash"
-                                    aria-label="Delete entry"
+                                    label="Keep"
                                     :disabled="updatingIds.has(item.id)"
-                                    @click="confirmDeleteId = item.id"
+                                    @click="confirmDeleteId = null"
                                 />
                             </template>
-                        </div>
-                    </li>
-                </ul>
-            </div>
-        </section>
+                            <UButton
+                                v-else
+                                color="neutral"
+                                variant="ghost"
+                                size="sm"
+                                square
+                                icon="i-ph-trash"
+                                aria-label="Delete entry"
+                                class="touch-target"
+                                :disabled="updatingIds.has(item.id)"
+                                @click="confirmDeleteId = item.id"
+                            />
+                        </template>
+                    </div>
+                </li>
+            </ul>
+        </AdminTabbedCard>
 
         <AdminChangelogEditorSlideover
             v-model:open="editorOpen"

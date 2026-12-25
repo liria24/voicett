@@ -44,25 +44,21 @@ const evidenceEntries = computed(() => formatIncidentEvidenceEntries(props.incid
         :title="displayTitle || 'Incident details'"
         :description="incident ? formatSecurityCategory(incident.category) : undefined"
         :ui="{
-            content:
-                'bg-white dark:bg-neutral-950 border-s border-neutral-200 dark:border-neutral-800 max-w-lg',
-            header: 'border-b border-neutral-200 dark:border-neutral-800 px-5 py-4',
-            body: 'px-5 py-5',
-            footer: 'border-t border-neutral-200 dark:border-neutral-800 px-5 py-3.5',
+            content: 'max-w-lg',
         }"
     >
         <template #header="{ close }">
             <div v-if="incident" class="flex w-full items-start justify-between gap-3">
                 <div class="min-w-0 flex-1">
                     <div
-                        class="flex flex-wrap items-center gap-x-2 gap-y-1 text-[13px] text-neutral-500 dark:text-neutral-400"
+                        class="flex flex-wrap items-center gap-x-2 gap-y-1 text-[13px]/5 text-neutral-500 dark:text-neutral-400"
                     >
                         <span
                             class="inline-flex items-center gap-1.5"
                             :class="securitySeverityTextClass(incident.severity)"
                         >
                             <span
-                                class="h-1.5 w-1.5 rounded-full"
+                                class="size-1.5 rounded-full"
                                 :class="securitySeverityDotClass(incident.severity)"
                             />
                             <span>{{ formatSecurityEventSeverity(incident.severity) }}</span>
@@ -70,10 +66,10 @@ const evidenceEntries = computed(() => formatIncidentEvidenceEntries(props.incid
                         <span aria-hidden="true">·</span>
                         <span>{{ formatSecurityCategory(incident.category) }}</span>
                         <span aria-hidden="true">·</span>
-                        <span class="tabular-nums">#{{ incident.id }}</span>
+                        <span class="font-id text-[12px]/4">#{{ incident.id }}</span>
                     </div>
                     <h2
-                        class="mt-1.5 text-[16px] font-semibold leading-snug tracking-[-0.01em] text-neutral-950 dark:text-white"
+                        class="mt-1.5 text-[16px]/6 font-semibold tracking-[-0.01em] text-balance text-neutral-950 dark:text-white"
                     >
                         {{ displayTitle }}
                     </h2>
@@ -85,19 +81,18 @@ const evidenceEntries = computed(() => formatIncidentEvidenceEntries(props.incid
                     size="sm"
                     square
                     aria-label="Close incident details"
+                    class="touch-target -me-2 -mt-1"
                     @click="close"
                 />
             </div>
         </template>
 
         <template #body>
-            <div v-if="incident" class="space-y-6">
+            <div v-if="incident" class="space-y-5">
                 <div>
-                    <h3 class="text-[13px] font-medium text-neutral-500 dark:text-neutral-400">
-                        Summary
-                    </h3>
+                    <h3 class="text-micro text-neutral-500 dark:text-neutral-400">Summary</h3>
                     <p
-                        class="mt-1.5 max-w-[65ch] text-[14px] leading-relaxed text-neutral-800 dark:text-neutral-200"
+                        class="mt-2 max-w-[65ch] text-[14px] leading-relaxed text-pretty text-neutral-800 dark:text-neutral-200"
                     >
                         {{ incident.description }}
                     </p>
@@ -107,28 +102,26 @@ const evidenceEntries = computed(() => formatIncidentEvidenceEntries(props.incid
                     v-if="evidenceEntries.length > 0"
                     class="border-t border-neutral-100 pt-5 dark:border-neutral-900"
                 >
-                    <h3 class="text-[13px] font-medium text-neutral-500 dark:text-neutral-400">
-                        Details
-                    </h3>
-                    <dl class="mt-3 space-y-3 text-[13px]">
+                    <h3 class="text-micro text-neutral-500 dark:text-neutral-400">Details</h3>
+                    <dl class="mt-3 space-y-3 text-[13px]/5">
                         <div
                             v-for="entry in evidenceEntries"
                             :key="entry.key"
-                            class="flex flex-col gap-0.5 sm:flex-row sm:items-baseline sm:justify-between sm:gap-4"
+                            class="flex flex-col gap-1 sm:flex-row sm:items-baseline sm:justify-between sm:gap-4"
                         >
                             <dt class="shrink-0 text-neutral-500 dark:text-neutral-400">
                                 {{ entry.label }}
                             </dt>
                             <dd
                                 class="min-w-0 wrap-break-word text-neutral-900 sm:text-right dark:text-neutral-100"
-                                :class="entry.mono ? 'font-mono' : undefined"
+                                :class="entry.mono ? 'font-id text-[12px]/5' : undefined"
                             >
                                 <a
                                     v-if="entry.href"
                                     :href="entry.href"
                                     target="_blank"
                                     rel="noopener noreferrer"
-                                    class="inline-flex max-w-full items-center gap-1 underline decoration-neutral-400 underline-offset-3 transition-colors duration-150 hover:decoration-neutral-950 dark:decoration-neutral-600 dark:hover:decoration-white"
+                                    class="inline-flex max-w-full items-center gap-1 underline decoration-neutral-300 underline-offset-3 transition-colors hover:decoration-neutral-950 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-neutral-950 dark:decoration-neutral-700 dark:hover:decoration-white dark:focus-visible:outline-white"
                                 >
                                     <span class="truncate">{{
                                         entry.linkLabel ?? entry.value
@@ -142,10 +135,8 @@ const evidenceEntries = computed(() => formatIncidentEvidenceEntries(props.incid
                 </div>
 
                 <div class="border-t border-neutral-100 pt-5 dark:border-neutral-900">
-                    <h3 class="text-[13px] font-medium text-neutral-500 dark:text-neutral-400">
-                        Timeline
-                    </h3>
-                    <dl class="mt-3 space-y-2.5 text-[13px] tabular-nums">
+                    <h3 class="text-micro text-neutral-500 dark:text-neutral-400">Timeline</h3>
+                    <dl class="mt-3 space-y-2.5 text-[13px]/5 tabular-nums">
                         <div class="flex items-baseline justify-between gap-4">
                             <dt class="text-neutral-500 dark:text-neutral-400">Status</dt>
                             <dd class="font-medium text-neutral-950 dark:text-white">
@@ -182,10 +173,10 @@ const evidenceEntries = computed(() => formatIncidentEvidenceEntries(props.incid
                                 {{ formatDateTime(incident.resolved_at, timeZone) }}
                             </dd>
                         </div>
-                        <div class="flex flex-col gap-0.5 pt-1">
+                        <div class="flex flex-col gap-1 pt-1">
                             <dt class="text-neutral-500 dark:text-neutral-400">Fingerprint</dt>
                             <dd
-                                class="wrap-break-word font-mono text-[12px] text-neutral-600 dark:text-neutral-400"
+                                class="font-id wrap-break-word text-[12px]/4 text-neutral-600 dark:text-neutral-400"
                             >
                                 {{ incident.fingerprint }}
                             </dd>
@@ -197,11 +188,11 @@ const evidenceEntries = computed(() => formatIncidentEvidenceEntries(props.incid
                     v-if="incident.resolution_note"
                     class="border-t border-neutral-100 pt-5 dark:border-neutral-900"
                 >
-                    <h3 class="text-[13px] font-medium text-neutral-500 dark:text-neutral-400">
+                    <h3 class="text-micro text-neutral-500 dark:text-neutral-400">
                         Resolution note
                     </h3>
                     <p
-                        class="mt-1.5 max-w-[65ch] text-[13px] leading-relaxed text-neutral-700 dark:text-neutral-300"
+                        class="mt-2 max-w-[65ch] text-[13px]/5 leading-relaxed text-pretty text-neutral-700 dark:text-neutral-300"
                     >
                         {{ incident.resolution_note }}
                     </p>

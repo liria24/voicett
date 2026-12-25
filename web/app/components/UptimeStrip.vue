@@ -302,34 +302,38 @@ const srAnnouncement = computed(() => {
 
 <template>
     <section
-        class="rounded-xl border border-neutral-200 bg-white p-5 dark:border-neutral-800 dark:bg-neutral-950"
+        class="rounded-xl border border-neutral-200 bg-white p-4 sm:p-5 dark:border-neutral-800 dark:bg-neutral-950"
     >
         <div class="mb-4 flex flex-wrap items-center justify-between gap-3">
             <div class="flex items-baseline gap-2.5">
-                <h2 class="text-[14px] font-semibold text-neutral-950 dark:text-white">Uptime</h2>
+                <h2
+                    class="whitespace-nowrap text-[14px]/5 font-semibold text-neutral-950 dark:text-white"
+                >
+                    Uptime
+                </h2>
                 <span
                     v-if="uptime?.has_data"
-                    class="text-[13px] font-medium tabular-nums text-neutral-600 dark:text-neutral-300"
+                    class="text-[13px]/5 font-medium tabular-nums text-neutral-600 dark:text-neutral-300"
                 >
                     {{ uptime.overall_pct.toFixed(2) }}%
                 </span>
             </div>
 
-            <div class="flex items-center gap-3">
+            <div class="flex items-center gap-3 sm:-my-1.5 sm:-me-1.5">
                 <div
-                    class="hidden items-center gap-3 text-[13px] text-neutral-500 sm:flex dark:text-neutral-400"
+                    class="hidden items-center gap-3 text-[13px]/5 text-neutral-500 sm:flex dark:text-neutral-400"
                 >
                     <span class="inline-flex items-center gap-1.5">
                         <span class="h-2.5 w-1 rounded-[1px] bg-emerald-500/85" />
-                        <span>Up</span>
+                        <span class="text-trim">Up</span>
                     </span>
                     <span class="inline-flex items-center gap-1.5">
                         <span class="h-2.5 w-1 rounded-[1px] bg-amber-500/90" />
-                        <span>Degraded</span>
+                        <span class="text-trim">Degraded</span>
                     </span>
                     <span class="inline-flex items-center gap-1.5">
                         <span class="h-2.5 w-1 rounded-[1px] bg-rose-500" />
-                        <span>Down</span>
+                        <span class="text-trim">Down</span>
                     </span>
                 </div>
 
@@ -352,7 +356,7 @@ const srAnnouncement = computed(() => {
             <div
                 ref="barsContainerRef"
                 tabindex="0"
-                class="group/bars flex h-8 cursor-pointer items-stretch rounded-sm focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-neutral-900 dark:focus-visible:ring-white"
+                class="group/bars flex h-8 cursor-pointer items-stretch rounded-sm focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-neutral-950 dark:focus-visible:outline-white"
                 :class="
                     props.window === '90d' ? 'gap-px sm:gap-0.5' : 'gap-px sm:gap-0.5 md:gap-0.75'
                 "
@@ -378,7 +382,7 @@ const srAnnouncement = computed(() => {
             <div
                 v-if="hoveredBucket"
                 :style="tooltipStyle"
-                class="pointer-events-none absolute bottom-[calc(100%+10px)] z-20 min-w-43 rounded-lg border border-neutral-200 bg-white/95 px-3 py-2 text-[13px] shadow-sm backdrop-blur-sm dark:border-neutral-800 dark:bg-neutral-950/95"
+                class="pointer-events-none absolute bottom-[calc(100%+10px)] z-20 min-w-43 rounded-lg border border-neutral-200 bg-white/95 px-3 py-2 text-[13px]/5 shadow-md backdrop-blur-sm dark:border-neutral-800 dark:bg-neutral-950/95"
             >
                 <p class="font-medium tabular-nums text-neutral-950 dark:text-white">
                     {{ bucketHeading(hoveredBucket) }}
@@ -412,13 +416,13 @@ const srAnnouncement = computed(() => {
         </div>
 
         <div
-            class="mt-2.5 flex items-center gap-3 text-[13px] text-neutral-500 tabular-nums dark:text-neutral-400"
+            class="mt-3 flex items-center gap-3 text-[13px]/5 text-neutral-500 tabular-nums dark:text-neutral-400"
         >
-            <span class="shrink-0">{{ startAxisLabel }}</span>
+            <span class="text-trim shrink-0">{{ startAxisLabel }}</span>
             <USeparator class="flex-1" />
-            <span class="shrink-0">{{ centerAxisSummary }}</span>
+            <span class="text-trim shrink-0">{{ centerAxisSummary }}</span>
             <USeparator class="hidden flex-1 sm:block" />
-            <span class="shrink-0">{{ endAxisLabel }}</span>
+            <span class="text-trim shrink-0">{{ endAxisLabel }}</span>
         </div>
     </section>
 </template>

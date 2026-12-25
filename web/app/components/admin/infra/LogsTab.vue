@@ -195,6 +195,20 @@ const hasActiveFilter = computed(() => {
     return false;
 });
 
+function clearAllFilters(): void {
+    if (props.logType === "runtime" && props.levelFilter !== "all") {
+        emit("update:levelFilter", "all");
+    }
+    if (props.logType === "http" && props.httpStatusFilter !== "all") {
+        emit("update:httpStatusFilter", "all");
+    }
+    if (props.serverFilter.trim()) {
+        emit("clearServerFilter");
+    } else if (props.searchQuery.trim()) {
+        emit("update:searchQuery", "");
+    }
+}
+
 onBeforeUnmount(() => {
     if (copyResetTimer !== null) {
         clearTimeout(copyResetTimer);
@@ -230,24 +244,23 @@ function formatDurationMs(ms: number | null): string {
 </script>
 
 <template>
-    <div v-if="scope === 'web'">
-        <AdminEmptyState
-            figure="terminal"
-            figure-label="Web logs unavailable"
-            description="Cloudflare Workers runtime logs are not enabled yet. Switch scope to Core to inspect Railway Runtime, Build, and HTTP logs."
-            padding-class="py-12"
-        />
-        <div class="-mt-6 flex justify-center pb-6">
+    <AdminEmptyState
+        v-if="scope === 'web'"
+        figure="terminal"
+        figure-label="Web logs unavailable"
+        description="Cloudflare Workers runtime logs are not enabled yet. Switch scope to Core to inspect Railway Runtime, Build, and HTTP logs."
+        padding-class="py-12"
+    >
+        <template #actions>
             <UButton
                 color="neutral"
                 variant="outline"
                 size="sm"
                 label="Switch to Core"
-                class="bg-white dark:bg-neutral-950"
                 @click="emit('switchToCore')"
             />
-        </div>
-    </div>
+        </template>
+    </AdminEmptyState>
 
     <AdminEmptyState
         v-else-if="!coreConfigured"
@@ -271,7 +284,7 @@ function formatDurationMs(ms: number | null): string {
                     variant="outline"
                     size="sm"
                     aria-label="Select deployment"
-                    class="w-full bg-white font-mono text-[13px] sm:w-60 dark:bg-neutral-950"
+                    class="font-id w-full text-[13px] sm:w-60"
                     @update:model-value="emit('selectDeployment', String($event))"
                 />
 
@@ -281,7 +294,7 @@ function formatDurationMs(ms: number | null): string {
                     :options="LOG_LEVEL_OPTIONS"
                     label="Filter log level"
                     breakpoint="md"
-                    select-class="w-28 bg-white dark:bg-neutral-950"
+                    select-class="w-28"
                     @update:model-value="emit('update:levelFilter', $event)"
                 />
 
@@ -291,7 +304,7 @@ function formatDurationMs(ms: number | null): string {
                     :options="HTTP_STATUS_OPTIONS"
                     label="Filter HTTP status"
                     breakpoint="md"
-                    select-class="w-28 bg-white dark:bg-neutral-950"
+                    select-class="w-28"
                     @update:model-value="emit('update:httpStatusFilter', $event)"
                 />
 
@@ -307,7 +320,7 @@ function formatDurationMs(ms: number | null): string {
                         icon="i-ph-magnifying-glass"
                         placeholder="Search or Enter to query..."
                         aria-label="Filter logs"
-                        class="w-full bg-white dark:bg-neutral-950"
+                        class="w-full"
                         @update:model-value="emit('update:searchQuery', String($event))"
                     />
                 </form>
@@ -329,23 +342,20 @@ function formatDurationMs(ms: number | null): string {
                         size="sm"
                         :disabled="!canLiveStream"
                         :aria-pressed="liveEnabled"
-                        :class="liveEnabled ? '' : 'bg-white dark:bg-neutral-950'"
                         @click="emit('toggleLive', !liveEnabled)"
                     >
                         <span
                             v-if="liveEnabled && streamMode === 'sse'"
-                            class="relative inline-flex h-2 w-2 shrink-0"
+                            class="relative inline-flex size-2 shrink-0"
                         >
                             <span
                                 class="voicett-status-ping absolute inline-flex h-full w-full rounded-full bg-emerald-400"
                             />
-                            <span
-                                class="relative inline-flex h-2 w-2 rounded-full bg-emerald-400"
-                            />
+                            <span class="relative inline-flex size-2 rounded-full bg-emerald-400" />
                         </span>
                         <span
                             v-else
-                            class="h-1.5 w-1.5 shrink-0 rounded-full"
+                            class="size-1.5 shrink-0 rounded-full"
                             :class="
                                 liveEnabled && streamMode === 'polling'
                                     ? 'bg-amber-400'
@@ -367,7 +377,7 @@ function formatDurationMs(ms: number | null): string {
                         square
                         aria-label="Reload logs"
                         :disabled="loading"
-                        class="bg-white dark:bg-neutral-950"
+                        class="touch-target"
                         :ui="{ leadingIcon: loading ? 'animate-spin' : '' }"
                         @click="emit('reload')"
                     />
@@ -378,16 +388,16 @@ function formatDurationMs(ms: number | null): string {
         <!-- Contextual status strip (polling fallback, active server filter, buffer cap) -->
         <div
             v-if="streamNotice || serverFilter || truncated"
-            class="flex flex-wrap items-center justify-between gap-2 text-[13px] text-neutral-500 dark:text-neutral-400"
+            class="flex flex-wrap items-center justify-between gap-2 text-[13px]/5 text-neutral-500 dark:text-neutral-400"
         >
             <div class="flex flex-wrap items-center gap-3">
                 <span v-if="streamNotice" class="inline-flex items-center gap-2">
-                    <span class="h-1.5 w-1.5 rounded-full bg-amber-500" />
+                    <span class="size-1.5 rounded-full bg-amber-500" />
                     <span>{{ streamNotice }}</span>
                     <button
                         v-if="streamMode === 'polling' && canLiveStream"
                         type="button"
-                        class="cursor-pointer font-medium text-neutral-900 underline underline-offset-2 dark:text-white"
+                        class="cursor-pointer rounded font-medium text-neutral-950 underline decoration-neutral-300 underline-offset-3 transition-colors hover:decoration-neutral-950 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-neutral-950 dark:text-white dark:decoration-neutral-700 dark:hover:decoration-white dark:focus-visible:outline-white"
                         @click="emit('retryLive')"
                     >
                         Retry live
@@ -396,12 +406,12 @@ function formatDurationMs(ms: number | null): string {
 
                 <span v-if="serverFilter" class="inline-flex items-center gap-1.5">
                     <span>Railway filter:</span>
-                    <span class="font-mono text-neutral-900 dark:text-neutral-100">
+                    <span class="font-id text-neutral-900 dark:text-neutral-100">
                         {{ serverFilter }}
                     </span>
                     <button
                         type="button"
-                        class="cursor-pointer underline underline-offset-2 hover:text-neutral-950 dark:hover:text-white"
+                        class="cursor-pointer rounded underline decoration-neutral-300 underline-offset-3 transition-colors hover:text-neutral-950 hover:decoration-neutral-950 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-neutral-950 dark:decoration-neutral-700 dark:hover:text-white dark:hover:decoration-white dark:focus-visible:outline-white"
                         @click="emit('clearServerFilter')"
                     >
                         Clear
@@ -409,10 +419,18 @@ function formatDurationMs(ms: number | null): string {
                 </span>
             </div>
 
-            <span v-if="truncated" class="tabular-nums">Latest 1,000 lines retained</span>
+            <span v-if="truncated" class="whitespace-nowrap tabular-nums">
+                Latest 1,000 lines retained
+            </span>
         </div>
 
-        <UAlert v-if="errorMessage" color="warning" variant="subtle" :description="errorMessage" />
+        <UAlert
+            v-if="errorMessage"
+            color="warning"
+            variant="subtle"
+            icon="i-ph-warning"
+            :description="errorMessage"
+        />
 
         <!-- Loading state -->
         <div
@@ -436,7 +454,17 @@ function formatDurationMs(ms: number | null): string {
                       : `No ${logType} logs recorded for this deployment.`
             "
             padding-class="py-12"
-        />
+        >
+            <template v-if="hasActiveFilter" #actions>
+                <UButton
+                    color="neutral"
+                    variant="outline"
+                    size="sm"
+                    label="Clear filters"
+                    @click="clearAllFilters"
+                />
+            </template>
+        </AdminEmptyState>
 
         <!-- Log viewport -->
         <div
@@ -448,7 +476,7 @@ function formatDurationMs(ms: number | null): string {
                 tabindex="0"
                 role="region"
                 aria-label="Deployment log output"
-                class="max-h-136 overflow-y-auto focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-neutral-900 dark:focus-visible:ring-white"
+                class="max-h-136 overflow-y-auto focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-neutral-950 dark:focus-visible:outline-white"
                 @scroll="handleScroll"
             >
                 <div
@@ -457,7 +485,7 @@ function formatDurationMs(ms: number | null): string {
                 >
                     <button
                         type="button"
-                        class="cursor-pointer text-[13px] font-medium text-neutral-600 transition-colors duration-150 hover:text-neutral-950 dark:text-neutral-400 dark:hover:text-white"
+                        class="cursor-pointer rounded text-[13px]/5 font-medium text-neutral-600 underline decoration-neutral-300 underline-offset-3 transition-colors hover:text-neutral-950 hover:decoration-neutral-950 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-neutral-950 dark:text-neutral-400 dark:decoration-neutral-700 dark:hover:text-white dark:hover:decoration-white dark:focus-visible:outline-white"
                         @click="showAllBuffered = true"
                     >
                         Show earlier {{ formatNumber(hiddenEarlierCount) }} lines
@@ -466,33 +494,29 @@ function formatDurationMs(ms: number | null): string {
 
                 <!-- HTTP logs table -->
                 <div v-if="logType === 'http'" class="overflow-x-auto">
-                    <table class="w-full text-left font-mono text-[13px]">
+                    <table class="font-id w-full text-left text-[13px]/5">
                         <thead
                             class="sticky top-0 z-10 border-b border-neutral-200 bg-neutral-50 text-neutral-500 dark:border-neutral-800 dark:bg-neutral-950 dark:text-neutral-400"
                         >
                             <tr>
-                                <th class="whitespace-nowrap px-3 py-2 font-sans font-medium">
+                                <th class="text-micro whitespace-nowrap px-3 py-2.5">
                                     Time ({{ timeZoneLabel }})
                                 </th>
-                                <th class="whitespace-nowrap px-2 py-2 font-sans font-medium">
-                                    Status
-                                </th>
-                                <th class="whitespace-nowrap px-2 py-2 font-sans font-medium">
-                                    Method
-                                </th>
-                                <th class="px-2 py-2 font-sans font-medium">Path</th>
+                                <th class="text-micro whitespace-nowrap px-2 py-2.5">Status</th>
+                                <th class="text-micro whitespace-nowrap px-2 py-2.5">Method</th>
+                                <th class="text-micro px-2 py-2.5">Path</th>
                                 <th
-                                    class="hidden whitespace-nowrap px-2 py-2 text-right font-sans font-medium sm:table-cell"
+                                    class="text-micro hidden whitespace-nowrap px-2 py-2.5 text-right sm:table-cell"
                                 >
                                     Duration
                                 </th>
                                 <th
-                                    class="hidden whitespace-nowrap px-2 py-2 text-right font-sans font-medium md:table-cell"
+                                    class="text-micro hidden whitespace-nowrap px-2 py-2.5 text-right md:table-cell"
                                 >
                                     Size
                                 </th>
                                 <th
-                                    class="hidden whitespace-nowrap px-3 py-2 text-right font-sans font-medium lg:table-cell"
+                                    class="text-micro hidden whitespace-nowrap px-3 py-2.5 text-right lg:table-cell"
                                 >
                                     Edge
                                 </th>
@@ -503,17 +527,17 @@ function formatDurationMs(ms: number | null): string {
                         >
                             <template v-for="row in visibleHttpEntries" :key="row.id">
                                 <tr
-                                    class="cursor-pointer transition-colors duration-150 hover:bg-neutral-50 dark:hover:bg-neutral-900/60"
+                                    class="cursor-pointer transition-colors hover:bg-neutral-50 dark:hover:bg-neutral-900/60"
                                     style="contain: layout style"
                                     @click="toggleExpanded(row.id)"
                                 >
                                     <td
-                                        class="whitespace-nowrap px-3 py-2 tabular-nums text-neutral-500 dark:text-neutral-400"
+                                        class="whitespace-nowrap px-3 py-2 text-neutral-500 dark:text-neutral-400"
                                     >
                                         {{ formatLogTimeMs(row.timestamp, timeZone) }}
                                     </td>
                                     <td
-                                        class="whitespace-nowrap px-2 py-2 font-semibold tabular-nums"
+                                        class="whitespace-nowrap px-2 py-2 font-semibold"
                                         :class="httpStatusTextClass(row.http_status)"
                                     >
                                         {{ row.http_status || "-" }}
@@ -528,19 +552,19 @@ function formatDurationMs(ms: number | null): string {
                                             type="button"
                                             :aria-expanded="expandedIds.has(row.id)"
                                             :title="row.path"
-                                            class="block w-full max-w-xs cursor-pointer truncate text-left text-neutral-950 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-neutral-900 dark:text-neutral-100 dark:focus-visible:ring-white"
+                                            class="block w-full max-w-xs cursor-pointer truncate rounded text-left text-neutral-950 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-neutral-950 dark:text-neutral-100 dark:focus-visible:outline-white"
                                             @click.stop="toggleExpanded(row.id)"
                                         >
                                             {{ row.path }}
                                         </button>
                                     </td>
                                     <td
-                                        class="hidden whitespace-nowrap px-2 py-2 text-right tabular-nums text-neutral-600 sm:table-cell dark:text-neutral-300"
+                                        class="hidden whitespace-nowrap px-2 py-2 text-right text-neutral-600 sm:table-cell dark:text-neutral-300"
                                     >
                                         {{ formatDurationMs(row.total_duration_ms) }}
                                     </td>
                                     <td
-                                        class="hidden whitespace-nowrap px-2 py-2 text-right tabular-nums text-neutral-500 md:table-cell dark:text-neutral-400"
+                                        class="hidden whitespace-nowrap px-2 py-2 text-right text-neutral-500 md:table-cell dark:text-neutral-400"
                                     >
                                         {{
                                             row.tx_bytes !== null ? formatBytes(row.tx_bytes) : "-"
@@ -556,7 +580,7 @@ function formatDurationMs(ms: number | null): string {
                                     v-if="expandedIds.has(row.id)"
                                     class="bg-neutral-50/90 dark:bg-neutral-900/50"
                                 >
-                                    <td colspan="7" class="px-4 py-3 font-mono text-[13px]">
+                                    <td colspan="7" class="font-id px-4 py-3 text-[13px]/5">
                                         <div
                                             class="flex flex-wrap items-start justify-between gap-3"
                                         >
@@ -570,7 +594,7 @@ function formatDurationMs(ms: number | null): string {
                                                         request_id:
                                                     </dt>
                                                     <dd
-                                                        class="ml-1.5 inline text-neutral-900 dark:text-neutral-100"
+                                                        class="ms-1.5 inline whitespace-nowrap text-neutral-900 dark:text-neutral-100"
                                                     >
                                                         {{ row.request_id }}
                                                     </dd>
@@ -582,7 +606,7 @@ function formatDurationMs(ms: number | null): string {
                                                         host:
                                                     </dt>
                                                     <dd
-                                                        class="ml-1.5 inline text-neutral-900 dark:text-neutral-100"
+                                                        class="ms-1.5 inline text-neutral-900 dark:text-neutral-100"
                                                     >
                                                         {{ row.host }}
                                                     </dd>
@@ -594,7 +618,7 @@ function formatDurationMs(ms: number | null): string {
                                                         upstream:
                                                     </dt>
                                                     <dd
-                                                        class="ml-1.5 inline text-neutral-900 dark:text-neutral-100"
+                                                        class="ms-1.5 inline whitespace-nowrap text-neutral-900 dark:text-neutral-100"
                                                     >
                                                         {{
                                                             formatDurationMs(
@@ -610,7 +634,7 @@ function formatDurationMs(ms: number | null): string {
                                                         src_ip:
                                                     </dt>
                                                     <dd
-                                                        class="ml-1.5 inline text-neutral-900 dark:text-neutral-100"
+                                                        class="ms-1.5 inline whitespace-nowrap text-neutral-900 dark:text-neutral-100"
                                                     >
                                                         {{ row.src_ip }}
                                                     </dd>
@@ -622,7 +646,7 @@ function formatDurationMs(ms: number | null): string {
                                                         user_agent:
                                                     </dt>
                                                     <dd
-                                                        class="ml-1.5 inline break-all text-neutral-900 dark:text-neutral-100"
+                                                        class="ms-1.5 inline break-all text-neutral-900 dark:text-neutral-100"
                                                     >
                                                         {{ row.client_ua }}
                                                     </dd>
@@ -637,7 +661,7 @@ function formatDurationMs(ms: number | null): string {
                                                         upstream_errors:
                                                     </dt>
                                                     <dd
-                                                        class="ml-1.5 inline break-all text-neutral-900 dark:text-neutral-100"
+                                                        class="ms-1.5 inline break-all text-neutral-900 dark:text-neutral-100"
                                                     >
                                                         {{ row.upstream_errors }}
                                                     </dd>
@@ -652,7 +676,7 @@ function formatDurationMs(ms: number | null): string {
                                                         details:
                                                     </dt>
                                                     <dd
-                                                        class="ml-1.5 inline break-all text-neutral-900 dark:text-neutral-100"
+                                                        class="ms-1.5 inline break-all text-neutral-900 dark:text-neutral-100"
                                                     >
                                                         {{ row.response_details }}
                                                     </dd>
@@ -662,10 +686,13 @@ function formatDurationMs(ms: number | null): string {
                                                 size="xs"
                                                 color="neutral"
                                                 variant="outline"
+                                                :icon="
+                                                    copiedId === row.id ? 'i-ph-check' : 'i-ph-copy'
+                                                "
                                                 :label="
                                                     copiedId === row.id ? 'Copied' : 'Copy JSON'
                                                 "
-                                                class="bg-white font-sans dark:bg-neutral-950"
+                                                class="font-sans"
                                                 @click.stop="copyEntryJson(row.id, row)"
                                             />
                                         </div>
@@ -689,12 +716,12 @@ function formatDurationMs(ms: number | null): string {
                         <button
                             type="button"
                             :aria-expanded="expandedIds.has(entry.id)"
-                            class="flex w-full cursor-pointer flex-col gap-0.5 px-3 py-2 text-left font-mono text-[13px] leading-5 transition-colors duration-150 hover:bg-neutral-50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-neutral-900 sm:grid sm:grid-cols-[6.5rem_2.5rem_minmax(0,1fr)] sm:items-baseline sm:gap-2.5 dark:hover:bg-neutral-900/60 dark:focus-visible:ring-white"
+                            class="font-id flex w-full cursor-pointer flex-col gap-0.5 px-3 py-2 text-left text-[13px]/5 transition-colors hover:bg-neutral-50 focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-neutral-950 sm:grid sm:grid-cols-[6.5rem_2.5rem_minmax(0,1fr)] sm:items-baseline sm:gap-2.5 dark:hover:bg-neutral-900/60 dark:focus-visible:outline-white"
                             @click="toggleExpanded(entry.id)"
                         >
                             <span class="flex items-baseline gap-2 whitespace-nowrap sm:contents">
                                 <span
-                                    class="whitespace-nowrap tabular-nums text-neutral-500 dark:text-neutral-400"
+                                    class="whitespace-nowrap text-neutral-500 dark:text-neutral-400"
                                 >
                                     {{ formatLogTimeMs(entry.timestamp, timeZone) }}
                                 </span>
@@ -713,13 +740,13 @@ function formatDurationMs(ms: number | null): string {
                                     <span
                                         v-for="attr in entry.attributes.slice(0, 3)"
                                         :key="attr.key"
-                                        class="ml-2 text-neutral-500 dark:text-neutral-400"
+                                        class="ms-2 text-neutral-500 dark:text-neutral-400"
                                     >
                                         {{ attr.key }}={{ attr.value }}
                                     </span>
                                     <span
                                         v-if="entry.attributes.length > 3"
-                                        class="ml-2 text-neutral-500 dark:text-neutral-400"
+                                        class="ms-2 text-neutral-500 dark:text-neutral-400"
                                     >
                                         +{{ entry.attributes.length - 3 }}
                                     </span>
@@ -729,7 +756,7 @@ function formatDurationMs(ms: number | null): string {
 
                         <div
                             v-if="expandedIds.has(entry.id)"
-                            class="border-t border-dashed border-neutral-200 bg-neutral-50/90 px-4 py-3 font-mono text-[13px] dark:border-neutral-800 dark:bg-neutral-900/50"
+                            class="font-id border-t border-dashed border-neutral-200 bg-neutral-50/90 px-4 py-3 text-[13px]/5 dark:border-neutral-800 dark:bg-neutral-900/50"
                         >
                             <div class="flex flex-wrap items-start justify-between gap-3">
                                 <dl class="min-w-0 flex-1 space-y-1">
@@ -767,8 +794,9 @@ function formatDurationMs(ms: number | null): string {
                                     size="xs"
                                     color="neutral"
                                     variant="outline"
+                                    :icon="copiedId === entry.id ? 'i-ph-check' : 'i-ph-copy'"
                                     :label="copiedId === entry.id ? 'Copied' : 'Copy JSON'"
-                                    class="shrink-0 bg-white font-sans dark:bg-neutral-950"
+                                    class="shrink-0 font-sans"
                                     @click.stop="copyEntryJson(entry.id, entry)"
                                 />
                             </div>
@@ -788,7 +816,7 @@ function formatDurationMs(ms: number | null): string {
                     variant="solid"
                     icon="i-ph-arrow-down"
                     label="Jump to latest"
-                    class="pointer-events-auto shadow-sm"
+                    class="pointer-events-auto shadow-md"
                     @click="scrollToBottom"
                 />
             </div>

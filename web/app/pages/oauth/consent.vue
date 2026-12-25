@@ -126,17 +126,21 @@ async function submitConsent(accept: boolean): Promise<void> {
 </script>
 
 <template>
-    <main class="min-h-dvh flex items-center justify-center px-5 py-10">
+    <main
+        class="flex min-h-dvh items-center justify-center bg-neutral-100 px-5 py-10 dark:bg-black"
+    >
         <div class="w-full max-w-100">
-            <div class="mb-7 flex items-center gap-2.5">
+            <div class="mb-6 flex items-center gap-2.5">
                 <BrandIcon size="sm" />
                 <span class="text-sm font-semibold tracking-tight text-(--ui-text-highlighted)">
                     voicett
                 </span>
-                <span class="text-xs text-(--ui-text-dimmed)">MCP</span>
+                <span class="text-micro text-trim text-(--ui-text-dimmed)">MCP</span>
             </div>
 
-            <div class="border border-(--ui-border) rounded-lg bg-(--ui-bg-elevated) p-6">
+            <div
+                class="rounded-xl border border-neutral-200 bg-white p-6 dark:border-neutral-800 dark:bg-neutral-950"
+            >
                 <template v-if="!hasSignedQuery">
                     <h1 class="text-base font-semibold tracking-tight text-(--ui-text-highlighted)">
                         Invalid authorization request
@@ -160,7 +164,7 @@ async function submitConsent(accept: boolean): Promise<void> {
                     <div class="flex items-center justify-between gap-3">
                         <div class="min-w-0">
                             <h1
-                                class="text-base font-semibold tracking-tight text-(--ui-text-highlighted) truncate"
+                                class="truncate text-base font-semibold tracking-tight text-(--ui-text-highlighted)"
                             >
                                 Authorize {{ loadingClient ? "client" : clientDisplayName }}
                             </h1>
@@ -178,7 +182,7 @@ async function submitConsent(accept: boolean): Promise<void> {
 
                     <div
                         v-if="clientInfo?.client_uri"
-                        class="mt-3 text-xs text-(--ui-text-dimmed) truncate"
+                        class="font-id mt-3 truncate text-xs text-(--ui-text-dimmed)"
                     >
                         {{ clientInfo.client_uri }}
                     </div>
@@ -188,17 +192,17 @@ async function submitConsent(accept: boolean): Promise<void> {
                     <div class="space-y-3 text-sm">
                         <div class="flex items-center justify-between gap-3">
                             <span class="text-(--ui-text-muted)">Account</span>
-                            <div class="flex items-center gap-2 min-w-0">
+                            <div class="flex min-w-0 items-center gap-2">
                                 <UAvatar :src="userImage" :alt="userDisplayName" size="2xs" />
-                                <span class="font-medium text-(--ui-text-highlighted) truncate">
+                                <span class="truncate font-medium text-(--ui-text-highlighted)">
                                     {{ userDisplayName }}
                                 </span>
                             </div>
                         </div>
 
                         <div class="flex items-start justify-between gap-3">
-                            <span class="text-(--ui-text-muted) shrink-0">Access</span>
-                            <div class="text-right text-xs text-(--ui-text-toned)">
+                            <span class="shrink-0 text-(--ui-text-muted)">Access</span>
+                            <div class="text-right text-xs/5 text-(--ui-text-toned)">
                                 Monitor overview, uptime, usage, Railway cost, and manage feedback
                                 and changelog entries.
                             </div>
@@ -208,12 +212,12 @@ async function submitConsent(accept: boolean): Promise<void> {
                             v-if="requestedScopes.length > 0"
                             class="flex items-start justify-between gap-3"
                         >
-                            <span class="text-(--ui-text-muted) shrink-0">Scopes</span>
-                            <div class="flex flex-wrap justify-end gap-1">
+                            <span class="shrink-0 text-(--ui-text-muted)">Scopes</span>
+                            <div class="flex flex-wrap justify-end gap-1.5">
                                 <span
                                     v-for="scope in requestedScopes"
                                     :key="scope"
-                                    class="px-1.5 py-0.5 text-xs font-mono rounded border border-(--ui-border) text-(--ui-text-toned)"
+                                    class="font-id text-trim rounded border border-neutral-200 px-1.5 py-1 text-[12px]/4 text-(--ui-text-toned) dark:border-neutral-800"
                                 >
                                     {{ scope }}
                                 </span>
@@ -225,6 +229,7 @@ async function submitConsent(accept: boolean): Promise<void> {
                         v-if="errorMessage"
                         color="error"
                         variant="subtle"
+                        icon="i-ph-warning-circle"
                         :description="errorMessage"
                         class="mt-4"
                     />

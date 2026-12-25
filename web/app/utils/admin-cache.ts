@@ -176,18 +176,31 @@ slotResetters.push(() => {
 });
 
 const inFlightRequests = new Map<string, Promise<unknown>>();
+const cacheRevision = ref(0);
+
+function bumpCacheRevision(): void {
+    if (isBrowser()) {
+        cacheRevision.value++;
+    }
+}
 
 export const adminClientCache = {
+    getRevision: (): number => cacheRevision.value,
+
     getOverview: overviewSlot.get,
     isOverviewFresh: overviewSlot.isFresh,
     setOverview(value: OverviewEnvelope): void {
         overviewSlot.set(value);
+        bumpCacheRevision();
     },
 
     getSeries: seriesSlot.get,
     isSeriesFresh: seriesSlot.isFresh,
     setSeries(range: TimeRange, value: AdminTimeSeriesResponse): void {
         seriesSlot.set(range, value);
+        if (range === "24h") {
+            bumpCacheRevision();
+        }
     },
 
     getGuilds: guildsSlot.get,
@@ -200,6 +213,7 @@ export const adminClientCache = {
     isUptimeFresh: uptimeSlot.isFresh,
     setUptime(window: UptimeWindow, value: AdminUptimeResponse): void {
         uptimeSlot.set(window, value);
+        bumpCacheRevision();
     },
 
     getDailyActivity: dailyActivitySlot.get,
@@ -362,6 +376,7 @@ export const adminClientCache = {
             resetSlot();
         }
         inFlightRequests.clear();
+        bumpCacheRevision();
     },
 };
 
