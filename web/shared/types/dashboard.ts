@@ -16,8 +16,16 @@ export interface OverviewEnvelope {
     overview: AdminOverviewResponse | null;
 }
 
+export type InviteCallbackCode =
+    | "added"
+    | "cancelled"
+    | "oauth_error"
+    | "session_expired"
+    | "missing_code";
+
 export interface InviteCallbackProps {
     status: "success" | "cancelled" | "error";
+    code?: InviteCallbackCode;
     heading: string;
     message: string;
     guildName?: string;

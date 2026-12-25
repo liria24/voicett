@@ -34,6 +34,7 @@ export default defineHandler(async (event): Promise<InviteCallbackProps> => {
     if (errorParam === "access_denied") {
         return {
             status: "cancelled",
+            code: "cancelled",
             heading: "Invite cancelled",
             message: "No changes were made.",
         };
@@ -41,6 +42,7 @@ export default defineHandler(async (event): Promise<InviteCallbackProps> => {
     if (errorParam.length > 0) {
         return {
             status: "error",
+            code: "oauth_error",
             heading: "Unable to add bot",
             message: "Authorization did not complete. Try again.",
         };
@@ -84,6 +86,7 @@ export default defineHandler(async (event): Promise<InviteCallbackProps> => {
         }
         return {
             status: "error",
+            code: "session_expired",
             heading: "Session expired",
             message: "Open the invite link again to continue.",
         };
@@ -96,6 +99,7 @@ export default defineHandler(async (event): Promise<InviteCallbackProps> => {
     if (!code) {
         return {
             status: "error",
+            code: "missing_code",
             heading: "Missing authorization code",
             message: "Discord returned an incomplete response. Try again.",
         };
@@ -108,6 +112,7 @@ export default defineHandler(async (event): Promise<InviteCallbackProps> => {
 
     return {
         status: "success",
+        code: "added",
         heading: guildName ? `Added to ${guildName}` : "Added to server",
         message: "Join a voice channel and run /join to start.",
         guildName,

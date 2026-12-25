@@ -41,6 +41,15 @@ export default defineNuxtConfig({
             styles: ["normal"],
             subsets: ["latin"],
         },
+        families: [
+            {
+                name: "Geist Mono",
+                weights: [400, 500, 600],
+                styles: ["normal"],
+                subsets: ["latin"],
+                fallbacks: ["Courier New", "Liberation Mono"],
+            },
+        ],
     },
 
     icon: {
@@ -74,6 +83,13 @@ export default defineNuxtConfig({
         "/oauth/**": {
             headers: {
                 "Cache-Control": "private, no-store",
+                "X-Robots-Tag": "noindex, nofollow",
+            },
+        },
+        "/invite/callback": {
+            headers: {
+                "Cache-Control": "no-store",
+                "Referrer-Policy": "no-referrer",
                 "X-Robots-Tag": "noindex, nofollow",
             },
         },
