@@ -195,7 +195,7 @@ func (s *VoicevoxSupervisor) ResolvedVVMTier() string {
 // BuildChildEnv constructs a strict allowlist environment slice from scratch (never inheriting os.Environ()).
 func (s *VoicevoxSupervisor) BuildChildEnv(forDumpSpeakers bool) []string {
 	cacheDir := s.ResolvedCacheDir()
-	extra := make([]string, 0, 28)
+	extra := make([]string, 0, 30)
 	extra = append(extra,
 		"VV_MODELS_DIR="+s.cfg.ModelsDir,
 		"VV_LAZY_VVM_TIER="+s.ResolvedVVMTier(),
@@ -245,6 +245,7 @@ func (s *VoicevoxSupervisor) BuildChildEnv(forDumpSpeakers bool) []string {
 			"VV_CORE_TALK_ONLY=true",
 			"VV_CORE_LAZY_JTALK=true",
 			"VV_CORE_PURGE_JTALK_ON_EMPTY=true",
+			"VV_CORE_JTALK_MADV_RANDOM=true",
 			"VV_CORE_DECODE_CHUNK_FRAMES=250",
 			"VV_CORE_PURGE_ALLOCATOR=true",
 			"VV_CORE_MMAP_VVM=true",
