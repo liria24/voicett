@@ -77,6 +77,12 @@ const primaryNavItems = computed<NavigationMenuItem[]>(() => [
         to: "/admin/source-control",
         active: currentPath.value === "/admin/source-control",
     },
+    {
+        label: "Infrastructure",
+        icon: "i-ph-hard-drives",
+        to: "/admin/infra",
+        active: currentPath.value === "/admin/infra",
+    },
 ]);
 
 const secondaryNavItems: NavigationMenuItem[] = [

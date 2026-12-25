@@ -17,6 +17,7 @@ const props = defineProps<{
     height?: number;
     aspectWidth?: number;
     loading?: boolean;
+    embedded?: boolean;
 }>();
 
 const chartWidth = computed(() => props.aspectWidth ?? 640);
@@ -64,11 +65,19 @@ const AsyncChartCanvas = import.meta.client
 </script>
 
 <template>
-    <section
-        class="rounded-xl border border-neutral-200 bg-white p-5 dark:border-neutral-800 dark:bg-neutral-950"
+    <component
+        :is="embedded ? 'div' : 'section'"
+        :class="
+            embedded
+                ? ''
+                : 'rounded-xl border border-neutral-200 bg-white p-5 dark:border-neutral-800 dark:bg-neutral-950'
+        "
     >
-        <div class="mb-4 flex flex-wrap items-baseline justify-between gap-2">
-            <div class="flex items-baseline gap-2">
+        <div
+            class="flex flex-wrap items-baseline justify-between gap-2"
+            :class="embedded ? 'mb-3' : 'mb-4'"
+        >
+            <div v-if="!embedded" class="flex items-baseline gap-2">
                 <h2 class="text-[14px] font-semibold text-neutral-950 dark:text-white">
                     {{ title }}
                 </h2>
@@ -76,6 +85,9 @@ const AsyncChartCanvas = import.meta.client
                     {{ subtitle }}
                 </span>
             </div>
+            <span v-else-if="subtitle" class="text-[13px] text-neutral-500 dark:text-neutral-400">
+                {{ subtitle }}
+            </span>
 
             <div class="flex flex-wrap items-center gap-4 text-[13px]">
                 <span
@@ -164,5 +176,5 @@ const AsyncChartCanvas = import.meta.client
                 </template>
             </ClientOnly>
         </div>
-    </section>
+    </component>
 </template>

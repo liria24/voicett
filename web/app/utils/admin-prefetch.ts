@@ -1,5 +1,6 @@
 import type { CloudflareCostSnapshot } from "~~/shared/types/cloudflare";
 import type { OverviewEnvelope } from "~~/shared/types/dashboard";
+import type { InfraSnapshot } from "~~/shared/types/infra";
 import type { RailwayCostSnapshot } from "~~/shared/types/railway";
 import type { AdminSecuritySnapshot } from "~~/shared/types/security";
 import type {
@@ -27,6 +28,7 @@ const SECURITY_TTL_MS = 15_000;
 const SECURITY_SUMMARY_TTL_MS = 60_000;
 const SC_SNAPSHOT_TTL_MS = 120_000;
 const SC_PACKAGES_TTL_MS = 10 * 60_000;
+const INFRA_TTL_MS = 120_000;
 
 interface NavigatorWithConnection extends Navigator {
     connection?: {
@@ -273,6 +275,33 @@ function prefetchSourceControl(): void {
     }
 }
 
+function prefetchInfra(): void {
+    if (!adminClientCache.isInfraFresh(INFRA_TTL_MS)) {
+        swallowPrefetchError(
+            adminClientCache.dedup("infra", async () => {
+                const data = await fetchJsonForPrefetch<InfraSnapshot>("/api/admin/infra");
+                if (data) {
+                    adminClientCache.setInfra(data);
+                }
+                return data;
+            }),
+        );
+    }
+    if (!adminClientCache.isRailwayFresh("1h", 60_000)) {
+        swallowPrefetchError(
+            adminClientCache.dedup("railway:1h", async () => {
+                const data = await fetchJsonForPrefetch<RailwayCostSnapshot>(
+                    "/api/admin/railway?range=1h&refresh=0",
+                );
+                if (data && data.range === "1h") {
+                    adminClientCache.setRailway("1h", data);
+                }
+                return data;
+            }),
+        );
+    }
+}
+
 export function prefetchAdminRoute(rawPath: string): void {
     if (typeof window === "undefined" || isSaveDataEnabled()) {
         return;
@@ -295,6 +324,9 @@ export function prefetchAdminRoute(rawPath: string): void {
             break;
         case "/admin/source-control":
             prefetchSourceControl();
+            break;
+        case "/admin/infra":
+            prefetchInfra();
             break;
     }
 }

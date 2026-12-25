@@ -80,6 +80,18 @@ function getClockTimeFormatter(timeZone?: string): Intl.DateTimeFormat {
     });
 }
 
+function getLogTimeMsFormatter(timeZone?: string): Intl.DateTimeFormat {
+    const tz = normalizeTimeZone(timeZone);
+    return getCachedFormatter(`logTimeMs:${tz}`, {
+        hour: "2-digit",
+        minute: "2-digit",
+        second: "2-digit",
+        fractionalSecondDigits: 3,
+        hour12: false,
+        timeZone: tz,
+    });
+}
+
 function getShortDateFormatter(timeZone?: string): Intl.DateTimeFormat {
     const tz = normalizeTimeZone(timeZone);
     return getCachedFormatter(`shortDate:${tz}`, {
@@ -198,6 +210,17 @@ export function formatClockTime(iso: string | undefined, timeZone?: string): str
         return "";
     }
     return getClockTimeFormatter(timeZone).format(d);
+}
+
+export function formatLogTimeMs(iso: string | undefined, timeZone?: string): string {
+    if (!iso) {
+        return "-";
+    }
+    const d = new Date(iso);
+    if (Number.isNaN(d.getTime())) {
+        return iso;
+    }
+    return getLogTimeMsFormatter(timeZone).format(d);
 }
 
 export function formatShortTime(
