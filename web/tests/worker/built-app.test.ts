@@ -64,6 +64,7 @@ describe.runIf(process.env.VOICETT_TEST_BUILT_WORKER === "true")("built Worker",
         expect(enHtml).toContain('content="index, follow"');
         expect(enHtml).toContain("All systems operational");
         expect(enHtml).not.toContain("boot-secret-id");
+        expect(enHtml).not.toContain("restart_count");
 
         const jaRes = await app.server.fetch("/uptime", {
             headers: { Accept: "text/html", "Accept-Language": "ja,en;q=0.5" },
@@ -71,7 +72,7 @@ describe.runIf(process.env.VOICETT_TEST_BUILT_WORKER === "true")("built Worker",
         expect(jaRes.status).toBe(200);
         const jaHtml = await jaRes.text();
         expect(jaHtml).toContain('lang="ja"');
-        expect(jaHtml).toContain("すべてのシステムが正常に稼働中");
+        expect(jaHtml).toContain("正常に稼働しています");
         expect(jaHtml).not.toContain("boot-secret-id");
 
         const cookieOverrideRes = await app.server.fetch("/uptime", {
@@ -84,7 +85,7 @@ describe.runIf(process.env.VOICETT_TEST_BUILT_WORKER === "true")("built Worker",
         expect(cookieOverrideRes.status).toBe(200);
         const cookieHtml = await cookieOverrideRes.text();
         expect(cookieHtml).toContain('lang="ja"');
-        expect(cookieHtml).toContain("すべてのシステムが正常に稼働中");
+        expect(cookieHtml).toContain("正常に稼働しています");
 
         const enAgainRes = await app.server.fetch("/uptime", {
             headers: { Accept: "text/html", "Accept-Language": "en-US" },
@@ -104,6 +105,7 @@ describe.runIf(process.env.VOICETT_TEST_BUILT_WORKER === "true")("built Worker",
         expect(body.uptime.has_data).toBe(true);
         expect(body.uptime.overall_pct).toBe(100);
         expect(JSON.stringify(body)).not.toContain("boot-secret-id");
+        expect(JSON.stringify(body)).not.toContain("restart_count");
     });
 
     test("keeps /login strictly English and noindex even with a Japanese locale cookie, and renders error.vue on 404", async () => {
@@ -124,6 +126,14 @@ describe.runIf(process.env.VOICETT_TEST_BUILT_WORKER === "true")("built Worker",
         const notFoundHtml = await notFoundRes.text();
         expect(notFoundHtml).toContain("Page not found");
         expect(notFoundHtml).toContain('content="noindex, nofollow"');
+
+        const callbackRes = await app.server.fetch("/invite/callback?error=access_denied", {
+            headers: { Accept: "text/html" },
+        });
+        expect(callbackRes.status).toBe(200);
+        expect(callbackRes.headers.get("cache-control")).toContain("no-store");
+        expect(callbackRes.headers.get("referrer-policy")).toBe("no-referrer");
+        expect(callbackRes.headers.get("x-robots-tag")).toBe("noindex, nofollow");
     });
 
     test("redirects / to /invite and seals OAuth state cookie with VITEHUB_SECRET", async () => {

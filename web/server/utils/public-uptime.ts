@@ -93,7 +93,6 @@ function sanitizeUptime(raw: AdminUptimeResponse): AdminUptimeResponse {
                 ? { degraded_minutes: b.degraded_minutes }
                 : {}),
             ...(typeof b.down_minutes === "number" ? { down_minutes: b.down_minutes } : {}),
-            ...(typeof b.restart_count === "number" ? { restart_count: b.restart_count } : {}),
         })),
     };
 }

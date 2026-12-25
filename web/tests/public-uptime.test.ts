@@ -120,7 +120,7 @@ describe("Public uptime backed by D1 monitor", () => {
         expect(pub.uptime?.overall_pct).toBe(100);
         expect(pub.uptime?.total_downtime_minutes).toBe(0);
         expect(pub.uptime?.buckets[71]?.status).toBe("operational");
-        expect(pub.uptime?.buckets[71]?.restart_count).toBe(0);
+        expect(pub.uptime?.buckets[71]?.restart_count).toBeUndefined();
     });
 
     test("reports live outage directly from D1 without stale warning and caches for 15s", async () => {

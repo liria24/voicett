@@ -116,62 +116,48 @@ body {
     }
 }
 
-/* End-user public page palette (distinct from monochrome /admin/** console). */
+/* End-user public page palette (Geist Mono, flat solid surfaces, zero cards/gradients). */
 .voicett-public {
-    --pub-canvas: #f4f7fb;
-    --pub-wash: rgba(13, 148, 136, 0.09);
-    --pub-surface: #ffffff;
-    --pub-surface-subtle: #edf2f8;
-    --pub-border: #dce5ef;
-    --pub-divider: #e4ecf4;
-    --pub-ink: #0f172a;
-    --pub-ink-muted: #475569;
-    --pub-accent: #0f766e;
-    --pub-accent-hover: #115e59;
-    --pub-accent-ink: #ffffff;
-    --pub-ring: #0d9488;
-    --pub-bar-empty: #dbe4ef;
+    --pub-canvas: #f7f7f5;
+    --pub-ink: #111214;
+    --pub-ink-muted: #585b62;
+    --pub-rule: #dfdfd9;
+    --pub-rule-strong: #111214;
+    --pub-ok: #00995e;
+    --pub-warn: #d07000;
+    --pub-warn-text: #b45309;
+    --pub-err: #e11d48;
+    --pub-err-text: #be123c;
+    --pub-bar-empty: #dcdcd6;
+    --pub-cta-bg: #111214;
+    --pub-cta-hover: #2c2f36;
+    --pub-cta-ink: #f7f7f5;
+    --pub-ring: #111214;
+    font-family:
+        "Geist Mono", ui-monospace, SFMono-Regular, Menlo, Consolas, "Hiragino Sans",
+        "Hiragino Kaku Gothic ProN", "BIZ UDPGothic", "Yu Gothic UI", "Meiryo", monospace;
     background-color: var(--pub-canvas);
-    background-image: radial-gradient(
-        ellipse 85% 340px at 50% 0%,
-        var(--pub-wash),
-        transparent 72%
-    );
     color: var(--pub-ink);
 }
 
 @media (prefers-color-scheme: dark) {
     .voicett-public {
-        --pub-canvas: #070c14;
-        --pub-wash: rgba(45, 212, 191, 0.12);
-        --pub-surface: #0e1624;
-        --pub-surface-subtle: #152136;
-        --pub-border: #1e2d44;
-        --pub-divider: #1a273c;
-        --pub-ink: #f1f5f9;
-        --pub-ink-muted: #94a3b8;
-        --pub-accent: #2dd4bf;
-        --pub-accent-hover: #5eead4;
-        --pub-accent-ink: #042f2e;
-        --pub-ring: #2dd4bf;
-        --pub-bar-empty: #1e293b;
+        --pub-canvas: #0b0c0e;
+        --pub-ink: #f3f3f0;
+        --pub-ink-muted: #9397a0;
+        --pub-rule: #212329;
+        --pub-rule-strong: #f3f3f0;
+        --pub-ok: #2ee59d;
+        --pub-warn: #fbbf24;
+        --pub-warn-text: #fbbf24;
+        --pub-err: #fb7185;
+        --pub-err-text: #fb7185;
+        --pub-bar-empty: #22252d;
+        --pub-cta-bg: #f3f3f0;
+        --pub-cta-hover: #d8d8d3;
+        --pub-cta-ink: #0b0c0e;
+        --pub-ring: #f3f3f0;
     }
-}
-
-@keyframes voicett-status-ping {
-    0% {
-        transform: scale(1);
-        opacity: 0.55;
-    }
-    75%,
-    100% {
-        transform: scale(2.1);
-        opacity: 0;
-    }
-}
-
-.voicett-status-ping {
-    animation: voicett-status-ping 2.4s cubic-bezier(0.22, 1, 0.36, 1) infinite;
 }
 
 @media (prefers-reduced-motion: reduce) {

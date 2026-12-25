@@ -1,0 +1,10 @@
+{
+  "hash": "6d25e71d31268645",
+  "source": "Join a voice channel and run /join to start.",
+  "text": "ボイスチャンネルに参加して /join を実行すると読み上げが始まります。",
+  "origin": "human",
+  "review": "edited",
+  "derived": "fresh",
+  "by": "voicett",
+  "updatedAt": "2026-12-25T02:50:52.627Z"
+}

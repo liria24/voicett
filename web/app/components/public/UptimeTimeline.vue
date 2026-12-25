@@ -1,69 +1,83 @@
 <script setup lang="ts">
 import { t } from "vite-hub/i18n";
-import type { CSSProperties } from "vue";
 import type {
     AdminUptimeBucket,
     AdminUptimeResponse,
+    PublicServiceStatus,
     UptimeStatus,
-    UptimeWindow,
 } from "~~/shared/types/voicett";
+
+const PLACEHOLDER_BAR_COUNT = 72;
 
 const props = defineProps<{
     uptime: AdminUptimeResponse | null;
-    window: UptimeWindow;
+    status: PublicServiceStatus | null;
     locale: string;
     loading?: boolean;
 }>();
 
-const emit = defineEmits<{
-    "update:window": [value: UptimeWindow];
-}>();
-
-const windowOptions = computed<readonly { value: UptimeWindow; label: string }[]>(() => [
-    { value: "72h", label: t`72h` },
-    { value: "30d", label: t`30d` },
-    { value: "90d", label: t`90d` },
-]);
-
 const activeIndex = ref<number | null>(null);
 const barsContainerRef = ref<HTMLElement | null>(null);
-let cachedBarsRect: { left: number; width: number } | null = null;
-let resizeObserver: ResizeObserver | null = null;
 
-function syncBarsRect(): { left: number; width: number } | null {
+function resolveIndexFromClientX(clientX: number): number | null {
+    const count = buckets.value.length;
     const el = barsContainerRef.value;
-    if (!el) {
-        cachedBarsRect = null;
+    if (count === 0 || !el) {
         return null;
     }
     const rect = el.getBoundingClientRect();
-    cachedBarsRect = rect.width > 0 ? { left: rect.left, width: rect.width } : null;
-    return cachedBarsRect;
+    if (rect.width <= 0) {
+        return null;
+    }
+    const ratio = (clientX - rect.left) / rect.width;
+    return Math.min(count - 1, Math.max(0, Math.floor(ratio * count)));
 }
 
-function onBarsPointerEnter(): void {
-    syncBarsRect();
+function onBarsPointerEnter(event: PointerEvent): void {
+    if (event.pointerType !== "touch") {
+        const idx = resolveIndexFromClientX(event.clientX);
+        if (idx !== null) {
+            activeIndex.value = idx;
+        }
+    }
 }
 
-function onBarsPointerLeave(): void {
-    activeIndex.value = null;
-    cachedBarsRect = null;
+function onBarsPointerDown(event: PointerEvent): void {
+    const idx = resolveIndexFromClientX(event.clientX);
+    if (idx === null) {
+        return;
+    }
+    if (event.pointerType === "touch" && activeIndex.value === idx) {
+        activeIndex.value = null;
+        return;
+    }
+    activeIndex.value = idx;
 }
 
 function onBarsPointerMove(event: PointerEvent): void {
-    const count = buckets.value.length;
-    if (count === 0) {
-        return;
-    }
-    const rect = cachedBarsRect ?? syncBarsRect();
-    if (!rect || rect.width <= 0) {
-        return;
-    }
-    const ratio = (event.clientX - rect.left) / rect.width;
-    const idx = Math.min(count - 1, Math.max(0, Math.floor(ratio * count)));
-    if (activeIndex.value !== idx) {
+    const idx = resolveIndexFromClientX(event.clientX);
+    if (idx !== null && activeIndex.value !== idx) {
         activeIndex.value = idx;
     }
+}
+
+function onBarsPointerLeave(event: PointerEvent): void {
+    if (event.pointerType === "touch") {
+        return;
+    }
+    activeIndex.value = null;
+}
+
+function onDocumentPointerDown(event: PointerEvent): void {
+    if (activeIndex.value === null) {
+        return;
+    }
+    const el = barsContainerRef.value;
+    const target = event.target;
+    if (el && target instanceof Node && el.contains(target)) {
+        return;
+    }
+    activeIndex.value = null;
 }
 
 function onBarsKeydown(event: KeyboardEvent): void {
@@ -94,62 +108,30 @@ function onBarsBlur(): void {
     activeIndex.value = null;
 }
 
-function bindResizeObserver(): void {
-    resizeObserver?.disconnect();
-    resizeObserver = null;
-    const el = barsContainerRef.value;
-    if (!el || typeof ResizeObserver === "undefined") {
-        return;
-    }
-    resizeObserver = new ResizeObserver(() => {
-        cachedBarsRect = null;
-    });
-    resizeObserver.observe(el);
-}
-
 onMounted(() => {
-    bindResizeObserver();
-});
-
-watch(barsContainerRef, () => {
-    cachedBarsRect = null;
-    bindResizeObserver();
+    window.addEventListener("pointerdown", onDocumentPointerDown, { passive: true });
 });
 
 onBeforeUnmount(() => {
-    resizeObserver?.disconnect();
-    resizeObserver = null;
+    window.removeEventListener("pointerdown", onDocumentPointerDown);
 });
 
+const buckets = computed(() => props.uptime?.buckets ?? []);
+
 watch(
-    () => props.window,
-    () => {
-        activeIndex.value = null;
-        cachedBarsRect = null;
+    () => buckets.value.length,
+    (len) => {
+        if (activeIndex.value !== null && activeIndex.value >= len) {
+            activeIndex.value = null;
+        }
     },
 );
-
-const buckets = computed(() => props.uptime?.buckets ?? []);
 
 const activeBucket = computed<AdminUptimeBucket | null>(() => {
     if (activeIndex.value === null) {
         return null;
     }
     return buckets.value[activeIndex.value] ?? null;
-});
-
-const tooltipStyle = computed<CSSProperties>(() => {
-    const count = buckets.value.length;
-    if (activeIndex.value === null || count === 0) {
-        return {};
-    }
-    const pct = ((activeIndex.value + 0.5) / count) * 100;
-    if (pct > 62) {
-        const rightPct = Math.min(82, Math.max(0, 100 - pct));
-        return { right: `${rightPct.toFixed(1)}%` };
-    }
-    const leftPct = Math.min(72, Math.max(0, pct));
-    return { left: `${leftPct.toFixed(1)}%` };
 });
 
 function formatLocalizedDuration(totalMinutes: number): string {
@@ -165,88 +147,66 @@ function formatLocalizedDuration(totalMinutes: number): string {
     return t`${hours}h ${mins}m`;
 }
 
-function formatUtcDay(isoDate: string): string {
-    const parsed = new Date(`${isoDate}T00:00:00Z`);
-    if (Number.isNaN(parsed.getTime())) {
-        return isoDate;
-    }
-    return new Intl.DateTimeFormat(props.locale, {
-        month: "short",
-        day: "numeric",
-        timeZone: "UTC",
-    }).format(parsed);
-}
+const utcDayFormatter = computed(
+    () =>
+        new Intl.DateTimeFormat(props.locale, {
+            month: "short",
+            day: "numeric",
+            timeZone: "UTC",
+        }),
+);
+
+const utcTimeFormatter = computed(
+    () =>
+        new Intl.DateTimeFormat(props.locale, {
+            hour: "2-digit",
+            minute: "2-digit",
+            hourCycle: "h23",
+            timeZone: "UTC",
+        }),
+);
 
 function formatUtcHourRange(startUnix: number, endUnix: number): string {
     const start = new Date(startUnix * 1000);
     const end = new Date(endUnix * 1000);
-    const dayStr = new Intl.DateTimeFormat(props.locale, {
-        month: "short",
-        day: "numeric",
-        timeZone: "UTC",
-    }).format(start);
-    const timeFmt = new Intl.DateTimeFormat(props.locale, {
-        hour: "2-digit",
-        minute: "2-digit",
-        hour12: false,
-        timeZone: "UTC",
-    });
-    return `${dayStr} ${timeFmt.format(start)}-${timeFmt.format(end)} UTC`;
+    const dayStr = utcDayFormatter.value.format(start);
+    return `${dayStr} ${utcTimeFormatter.value.format(start)}-${utcTimeFormatter.value.format(end)} UTC`;
 }
-
-const startAxisLabel = computed(() => {
-    if (props.window === "72h") {
-        return t`72 hours ago`;
-    }
-    if (props.window === "30d") {
-        return t`30 days ago`;
-    }
-    return t`90 days ago`;
-});
-
-const endAxisLabel = computed(() => (props.window === "72h" ? t`Now` : t`Today`));
-
-const centerAxisSummary = computed(() => {
-    if (!props.uptime || !props.uptime.has_data) {
-        return t`Collecting monitoring data`;
-    }
-    const pct = props.uptime.overall_pct.toFixed(2);
-    if (props.uptime.total_downtime_minutes <= 0) {
-        return t`${pct}% uptime`;
-    }
-    const down = formatLocalizedDuration(props.uptime.total_downtime_minutes);
-    return t`${pct}% uptime · ${down} down`;
-});
-
-const chartAriaLabel = computed(() => {
-    if (!props.uptime || !props.uptime.has_data) {
-        return t`Service uptime history. Collecting monitoring data.`;
-    }
-    const pct = props.uptime.overall_pct.toFixed(2);
-    return t`Service uptime history: ${pct}% overall availability. Use left and right arrow keys to inspect individual time periods.`;
-});
 
 function barColorClass(status: UptimeStatus): string {
     switch (status) {
         case "operational":
-            return "bg-emerald-500 dark:bg-emerald-400/90";
+            return "bg-(--pub-ok)";
         case "degraded":
-            return "bg-amber-500 dark:bg-amber-400";
+            return "bg-(--pub-warn)";
         case "down":
-            return "bg-rose-500 dark:bg-rose-400";
+            return "bg-(--pub-err)";
         default:
             return "bg-(--pub-bar-empty)";
     }
 }
 
-function statusDotClass(status: UptimeStatus): string {
+const overallSwatchClass = computed(() => {
+    switch (props.status) {
+        case "operational":
+            return "bg-(--pub-ok)";
+        case "degraded":
+            return "bg-(--pub-warn)";
+        case "outage":
+            return "bg-(--pub-err)";
+        default:
+            return "bg-(--pub-ink-muted)";
+    }
+});
+
+function bucketSwatchClass(status: UptimeStatus): string {
     switch (status) {
         case "operational":
-            return "bg-emerald-500 dark:bg-emerald-400";
+            return "bg-(--pub-ok)";
         case "degraded":
-            return "bg-amber-500 dark:bg-amber-400";
+            return "bg-(--pub-warn)";
         case "down":
-            return "bg-rose-500 dark:bg-rose-400";
+            return "bg-(--pub-err)";
         default:
             return "bg-(--pub-ink-muted)";
     }
@@ -265,60 +225,82 @@ function statusText(status: UptimeStatus): string {
     }
 }
 
-function bucketHeading(bucket: AdminUptimeBucket): string {
-    if (props.window === "72h") {
-        return formatUtcHourRange(bucket.start_unix, bucket.end_unix);
-    }
-    return formatUtcDay(bucket.label);
-}
-
-function bucketIncidentDetail(
-    bucket: AdminUptimeBucket,
+function formatIncidentSummary(
+    downMinutes: number,
+    degradedMinutes: number,
+    totalDowntimeMinutes: number,
 ): { text: string; toneClass: string } | null {
-    if (bucket.downtime_minutes <= 0) {
+    if (totalDowntimeMinutes <= 0 && downMinutes <= 0 && degradedMinutes <= 0) {
         return null;
     }
-    const downMins = bucket.down_minutes ?? 0;
-    const degMins = bucket.degraded_minutes ?? 0;
-    const restarts = bucket.restart_count ?? 0;
 
-    if (downMins > 0 && degMins > 0) {
-        const downText = formatLocalizedDuration(downMins);
-        const degText = formatLocalizedDuration(degMins);
+    if (downMinutes > 0 && degradedMinutes > 0) {
+        const downText = formatLocalizedDuration(downMinutes);
+        const degText = formatLocalizedDuration(degradedMinutes);
         return {
             text: t`${downText} outage · ${degText} degraded`,
-            toneClass: "text-rose-700 dark:text-rose-300",
+            toneClass: "text-(--pub-err-text)",
         };
     }
-    if (degMins > 0 && downMins === 0) {
-        const degText = formatLocalizedDuration(degMins);
-        if (restarts > 0) {
-            return {
-                text: t`${degText} degraded (${restarts} restarts)`,
-                toneClass: "text-amber-700 dark:text-amber-300",
-            };
-        }
+    if (degradedMinutes > 0 && downMinutes === 0) {
+        const degText = formatLocalizedDuration(degradedMinutes);
         return {
             text: t`${degText} degraded`,
-            toneClass: "text-amber-700 dark:text-amber-300",
+            toneClass: "text-(--pub-warn-text)",
         };
     }
-    const downtimeText = formatLocalizedDuration(bucket.downtime_minutes);
+    const downtimeText = formatLocalizedDuration(
+        downMinutes > 0 ? downMinutes : totalDowntimeMinutes,
+    );
     return {
         text: t`${downtimeText} downtime`,
-        toneClass: "text-rose-700 dark:text-rose-300",
+        toneClass: "text-(--pub-err-text)",
     };
 }
 
 const activeIncident = computed(() =>
-    activeBucket.value ? bucketIncidentDetail(activeBucket.value) : null,
+    activeBucket.value
+        ? formatIncidentSummary(
+              activeBucket.value.down_minutes ?? 0,
+              activeBucket.value.degraded_minutes ?? 0,
+              activeBucket.value.downtime_minutes,
+          )
+        : null,
 );
+
+const overallPctText = computed(() => {
+    if (!props.uptime?.has_data) {
+        return "-";
+    }
+    return `${props.uptime.overall_pct.toFixed(2)}%`;
+});
+
+const overallDowntimeSummary = computed<{ text: string; toneClass: string } | null>(() => {
+    if (!props.uptime?.has_data || props.uptime.total_downtime_minutes <= 0) {
+        return null;
+    }
+    let totalDown = 0;
+    let totalDegraded = 0;
+    for (const bucket of buckets.value) {
+        totalDown += bucket.down_minutes ?? 0;
+        totalDegraded += bucket.degraded_minutes ?? 0;
+    }
+    return formatIncidentSummary(totalDown, totalDegraded, props.uptime.total_downtime_minutes);
+});
+
+const chartAriaLabel = computed(() => {
+    if (!props.uptime?.has_data) {
+        return t`Service uptime history. Collecting monitoring data.`;
+    }
+    const pct = props.uptime.overall_pct.toFixed(2);
+    return t`Service uptime history: ${pct}% overall availability. Use left and right arrow keys to inspect individual time periods.`;
+});
 
 const activeLiveSummary = computed(() => {
     if (!activeBucket.value) {
         return "";
     }
-    const heading = bucketHeading(activeBucket.value);
+    const heading = formatUtcHourRange(activeBucket.value.start_unix, activeBucket.value.end_unix);
     const label = statusText(activeBucket.value.status);
     if (activeBucket.value.status === "no_data") {
         return `${heading}: ${label}`;
@@ -331,145 +313,108 @@ const activeLiveSummary = computed(() => {
 </script>
 
 <template>
-    <section
-        class="rounded-2xl border border-(--pub-border) bg-(--pub-surface) p-5 sm:p-6 shadow-xs"
-    >
-        <div class="mb-5 flex flex-wrap items-center justify-between gap-3">
-            <div class="flex items-baseline gap-3">
-                <h2 class="text-[16px] font-semibold tracking-[-0.01em] text-(--pub-ink)">
-                    {{ t`Uptime history` }}
-                </h2>
+    <section :aria-label="t`Uptime history`" class="border-t border-(--pub-rule) pt-4.5">
+        <div
+            class="mb-3 flex min-h-5.5 flex-wrap items-baseline justify-between gap-x-4 gap-y-1 text-[13px] tabular-nums"
+        >
+            <div
+                v-if="activeBucket"
+                class="inline-flex flex-wrap items-center gap-x-3 gap-y-1 text-(--pub-ink)"
+            >
                 <span
-                    v-if="uptime?.has_data"
-                    class="text-[14px] font-medium tabular-nums text-(--pub-accent)"
-                >
-                    {{ uptime.overall_pct.toFixed(2) }}%
+                    class="inline-block h-2 w-2 shrink-0"
+                    :class="bucketSwatchClass(activeBucket.status)"
+                    aria-hidden="true"
+                />
+                <span>
+                    {{ formatUtcHourRange(activeBucket.start_unix, activeBucket.end_unix) }}
+                </span>
+                <span>{{ statusText(activeBucket.status) }}</span>
+                <span v-if="activeBucket.status !== 'no_data'">
+                    {{ activeBucket.uptime_pct.toFixed(1) }}%
+                </span>
+                <span v-if="activeIncident" :class="activeIncident.toneClass">
+                    {{ activeIncident.text }}
                 </span>
             </div>
 
-            <div class="flex flex-wrap items-center gap-4">
-                <div class="hidden items-center gap-3.5 text-[13px] text-(--pub-ink-muted) sm:flex">
-                    <span class="inline-flex items-center gap-1.5">
-                        <span
-                            class="h-2.5 w-1.5 rounded-[2px] bg-emerald-500 dark:bg-emerald-400"
-                            aria-hidden="true"
-                        />
-                        <span>{{ t`Operational` }}</span>
-                    </span>
-                    <span class="inline-flex items-center gap-1.5">
-                        <span
-                            class="h-2.5 w-1.5 rounded-[2px] bg-amber-500 dark:bg-amber-400"
-                            aria-hidden="true"
-                        />
-                        <span>{{ t`Degraded` }}</span>
-                    </span>
-                    <span class="inline-flex items-center gap-1.5">
-                        <span
-                            class="h-2.5 w-1.5 rounded-[2px] bg-rose-500 dark:bg-rose-400"
-                            aria-hidden="true"
-                        />
-                        <span>{{ t`Outage` }}</span>
-                    </span>
-                </div>
+            <div v-else class="inline-flex items-center gap-2 text-(--pub-ink-muted)">
+                <span
+                    class="inline-block h-2 w-2 shrink-0"
+                    :class="overallSwatchClass"
+                    aria-hidden="true"
+                />
+                <span>
+                    {{ uptime?.has_data ? t`Past 72 hours` : t`Collecting monitoring data` }}
+                </span>
+            </div>
 
-                <div
-                    role="group"
-                    :aria-label="t`Timeframe`"
-                    class="inline-flex items-center rounded-lg border border-(--pub-border) bg-(--pub-surface-subtle) p-0.5"
+            <div
+                class="items-baseline gap-2.5 text-[14px] text-(--pub-ink)"
+                :class="activeBucket ? 'hidden sm:inline-flex' : 'inline-flex'"
+            >
+                <span
+                    v-if="overallDowntimeSummary"
+                    class="text-[13px]"
+                    :class="overallDowntimeSummary.toneClass"
                 >
-                    <button
-                        v-for="opt in windowOptions"
-                        :key="opt.value"
-                        type="button"
-                        :aria-pressed="props.window === opt.value"
-                        class="cursor-pointer rounded-md px-2.5 py-1 text-[13px] font-medium tabular-nums transition-colors duration-150 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-(--pub-ring)"
-                        :class="
-                            props.window === opt.value
-                                ? 'bg-(--pub-surface) text-(--pub-ink) shadow-xs'
-                                : 'text-(--pub-ink-muted) hover:text-(--pub-ink)'
-                        "
-                        @click="emit('update:window', opt.value)"
-                    >
-                        {{ opt.label }}
-                    </button>
-                </div>
+                    {{ overallDowntimeSummary.text }}
+                </span>
+                <span class="font-medium tracking-[-0.02em]">{{ overallPctText }}</span>
             </div>
         </div>
 
-        <USkeleton
+        <div
             v-if="loading && buckets.length === 0"
-            class="h-10 w-full rounded-lg"
+            class="h-11 w-full animate-pulse bg-(--pub-bar-empty) sm:h-13"
             aria-hidden="true"
         />
 
-        <div v-else class="relative" @pointerleave="onBarsPointerLeave">
+        <div
+            v-else-if="buckets.length === 0"
+            class="flex h-11 items-stretch gap-0.5 sm:h-13"
+            aria-hidden="true"
+        >
             <div
-                ref="barsContainerRef"
-                tabindex="0"
-                class="flex h-10 items-stretch rounded-md focus-visible:outline-2 focus-visible:outline-offset-4 focus-visible:outline-(--pub-ring)"
-                :class="
-                    props.window === '90d' ? 'gap-px sm:gap-0.5' : 'gap-px sm:gap-0.5 md:gap-0.75'
-                "
-                role="img"
-                :aria-label="chartAriaLabel"
-                @pointerenter="onBarsPointerEnter"
-                @pointermove="onBarsPointerMove"
-                @keydown="onBarsKeydown"
-                @blur="onBarsBlur"
-            >
-                <div
-                    v-for="(bucket, idx) in buckets"
-                    :key="bucket.start_unix"
-                    class="flex-1 cursor-default rounded-[2px] transition-opacity duration-150"
-                    :class="[
-                        barColorClass(bucket.status),
-                        activeIndex !== null && activeIndex !== idx ? 'opacity-30' : '',
-                    ]"
-                />
-            </div>
-
-            <p class="sr-only" aria-live="polite">{{ activeLiveSummary }}</p>
-
-            <div
-                v-if="activeBucket"
-                :style="tooltipStyle"
-                class="pointer-events-none absolute bottom-[calc(100%+10px)] z-20 min-w-48 rounded-xl border border-(--pub-border) bg-(--pub-surface)/95 px-3.5 py-2.5 text-[13px] shadow-md backdrop-blur-sm"
-            >
-                <p class="font-medium tabular-nums text-(--pub-ink)">
-                    {{ bucketHeading(activeBucket) }}
-                </p>
-                <div class="mt-1 flex items-center justify-between gap-4 tabular-nums">
-                    <span class="inline-flex items-center gap-1.5 text-(--pub-ink-muted)">
-                        <span
-                            class="h-2 w-2 shrink-0 rounded-full"
-                            :class="statusDotClass(activeBucket.status)"
-                            aria-hidden="true"
-                        />
-                        <span>{{ statusText(activeBucket.status) }}</span>
-                    </span>
-                    <span
-                        v-if="activeBucket.status !== 'no_data'"
-                        class="font-medium text-(--pub-ink)"
-                    >
-                        {{ activeBucket.uptime_pct.toFixed(1) }}%
-                    </span>
-                </div>
-                <p
-                    v-if="activeIncident"
-                    class="mt-1 tabular-nums"
-                    :class="activeIncident.toneClass"
-                >
-                    {{ activeIncident.text }}
-                </p>
-            </div>
+                v-for="idx in PLACEHOLDER_BAR_COUNT"
+                :key="idx"
+                class="flex-1 bg-(--pub-bar-empty)"
+            />
         </div>
 
-        <div class="mt-3 flex items-center gap-3 text-[13px] text-(--pub-ink-muted) tabular-nums">
-            <span class="shrink-0">{{ startAxisLabel }}</span>
-            <span class="h-px flex-1 bg-(--pub-divider)" aria-hidden="true" />
-            <span class="shrink-0">{{ centerAxisSummary }}</span>
-            <span class="hidden h-px flex-1 bg-(--pub-divider) sm:block" aria-hidden="true" />
-            <span class="shrink-0">{{ endAxisLabel }}</span>
+        <div
+            v-else
+            ref="barsContainerRef"
+            tabindex="0"
+            class="flex h-11 touch-pan-y items-stretch gap-0.5 focus-visible:outline-2 focus-visible:outline-offset-4 focus-visible:outline-(--pub-ring) sm:h-13"
+            role="img"
+            :aria-label="chartAriaLabel"
+            @pointerenter="onBarsPointerEnter"
+            @pointerdown="onBarsPointerDown"
+            @pointermove="onBarsPointerMove"
+            @pointerleave="onBarsPointerLeave"
+            @pointercancel="activeIndex = null"
+            @keydown="onBarsKeydown"
+            @blur="onBarsBlur"
+        >
+            <div
+                v-for="(bucket, idx) in buckets"
+                :key="bucket.start_unix"
+                class="flex-1 cursor-default transition-opacity duration-120"
+                :class="[
+                    barColorClass(bucket.status),
+                    activeBucket !== null && activeIndex !== idx ? 'opacity-20' : '',
+                ]"
+            />
+        </div>
+
+        <p class="sr-only" aria-live="polite">{{ activeLiveSummary }}</p>
+
+        <div
+            class="mt-2.5 flex items-center justify-between text-[13px] tabular-nums text-(--pub-ink-muted)"
+        >
+            <span>{{ t`72 hours ago` }}</span>
+            <span>{{ t`Now` }}</span>
         </div>
     </section>
 </template>
