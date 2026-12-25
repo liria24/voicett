@@ -7,6 +7,9 @@ definePageMeta({
 });
 
 const { locale } = useLocale();
+const isPreview = useState<boolean>("voicett-preview-mode", () =>
+    import.meta.server ? useRequestEvent()?.res.headers.get("x-voicett-preview") === "1" : false,
+);
 
 useHead({
     title: () => t`更新履歴 - voicett`,
@@ -19,7 +22,10 @@ useHead({
             content: () =>
                 t`Discord読み上げBot「voicett」の新機能・改善・不具合修正のお知らせ一覧です。`,
         },
-        { name: "robots", content: "index, follow" },
+        {
+            name: "robots",
+            content: () => (isPreview.value ? "noindex, nofollow" : "index, follow"),
+        },
     ],
 });
 
@@ -96,9 +102,7 @@ const filteredItems = computed(() => {
                     <p
                         class="mt-3.5 max-w-[54ch] text-[15px] leading-[1.65] text-(--pub-ink-muted)"
                     >
-                        {{
-                            t`voicett の新機能・改善・不具合修正をお届けします。重要なアップデートは /join 時にもお知らせします。`
-                        }}
+                        {{ t`voicett の新機能・改善・不具合修正をお届けします。` }}
                     </p>
 
                     <div
@@ -184,9 +188,7 @@ const filteredItems = computed(() => {
                             {{ t`まだ公開された更新履歴はありません` }}
                         </p>
                         <p class="mt-2 max-w-[52ch]">
-                            {{
-                                t`一般提供の開始にあわせて、新機能や改善のお知らせをこちらに掲載していきます。`
-                            }}
+                            {{ t`新機能や改善のお知らせをこちらに掲載していきます。` }}
                         </p>
                     </div>
 

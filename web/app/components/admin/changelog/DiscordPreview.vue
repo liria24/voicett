@@ -2,6 +2,8 @@
 import type { ChangelogCategory } from "~~/shared/types/voicett";
 import { countCodePoints, truncateCodePoints } from "~~/shared/utils/changelog-text";
 
+import type { SegmentedOption } from "~/components/SegmentedControl.vue";
+
 const props = defineProps<{
     category: ChangelogCategory;
     version: string;
@@ -20,6 +22,14 @@ const hasFullEn = computed(
 const hasAnyEn = computed(
     () => props.titleEn.trim().length > 0 || props.summaryEn.trim().length > 0,
 );
+
+const localeOptions = computed<readonly SegmentedOption<"ja" | "en">[]>(() => [
+    { value: "ja", label: "JA" },
+    {
+        value: "en",
+        label: hasFullEn.value ? "EN" : hasAnyEn.value ? "EN · partial" : "EN",
+    },
+]);
 
 const categoryDisplay = computed(() => {
     const isEn = previewLocale.value === "en";
@@ -95,34 +105,12 @@ const todayLabel = computed(() => {
                 </span>
             </div>
 
-            <div
-                class="inline-flex items-center rounded-md border border-neutral-200 bg-white p-0.5 text-[11px]/4 dark:border-neutral-800 dark:bg-neutral-950"
-            >
-                <button
-                    type="button"
-                    class="text-trim cursor-pointer select-none rounded px-2 py-0.5 font-medium tracking-[0.02em] transition-colors focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-neutral-950 dark:focus-visible:outline-white"
-                    :class="
-                        previewLocale === 'ja'
-                            ? 'bg-neutral-900 text-white dark:bg-white dark:text-neutral-950'
-                            : 'text-neutral-500 hover:text-neutral-900 dark:text-neutral-400 dark:hover:text-white'
-                    "
-                    @click="previewLocale = 'ja'"
-                >
-                    JA
-                </button>
-                <button
-                    type="button"
-                    class="text-trim cursor-pointer select-none rounded px-2 py-0.5 font-medium tracking-[0.02em] transition-colors focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-neutral-950 dark:focus-visible:outline-white"
-                    :class="
-                        previewLocale === 'en'
-                            ? 'bg-neutral-900 text-white dark:bg-white dark:text-neutral-950'
-                            : 'text-neutral-500 hover:text-neutral-900 dark:text-neutral-400 dark:hover:text-white'
-                    "
-                    @click="previewLocale = 'en'"
-                >
-                    EN{{ hasFullEn ? "" : hasAnyEn ? " (partial)" : " (fallback)" }}
-                </button>
-            </div>
+            <SegmentedControl
+                v-model="previewLocale"
+                :options="localeOptions"
+                label="Preview locale"
+                size="xs"
+            />
         </div>
 
         <div

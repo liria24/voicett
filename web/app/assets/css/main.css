@@ -80,8 +80,8 @@
 
 body {
     font-family:
-        "Inter", "Hiragino Sans", "Hiragino Kaku Gothic ProN", "Yu Gothic UI", "Meiryo",
-        -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+        "Inter", "Noto Sans JP", "Hiragino Sans", "Hiragino Kaku Gothic ProN", "Yu Gothic UI",
+        "Meiryo", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
     background-color: var(--ui-bg);
     color: var(--ui-text);
     font-variant-ligatures: common-ligatures contextual;
@@ -215,8 +215,9 @@ body {
     --pub-cta-ink: #f7f7f5;
     --pub-ring: #111214;
     font-family:
-        "Geist Mono", ui-monospace, SFMono-Regular, Menlo, Consolas, "Hiragino Sans",
-        "Hiragino Kaku Gothic ProN", "BIZ UDPGothic", "Yu Gothic UI", "Meiryo", monospace;
+        "Geist Mono", "Noto Sans JP", ui-monospace, SFMono-Regular, Menlo, Consolas,
+        "Hiragino Sans", "Hiragino Kaku Gothic ProN", "BIZ UDPGothic", "Yu Gothic UI", "Meiryo",
+        monospace;
     background-color: var(--pub-canvas);
     color: var(--pub-ink);
 }
@@ -314,7 +315,9 @@ body {
 }
 
 .voicett-feedback-markdown .comark-content :where(code):not(pre code) {
-    font-family: "Geist Mono", ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+    font-family:
+        "Geist Mono", "Noto Sans JP", ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas,
+        monospace;
     font-size: 0.8125rem;
     font-variant-numeric: slashed-zero tabular-nums;
     background: var(--ui-bg-muted);
@@ -330,7 +333,9 @@ body {
     border-radius: 0.5rem;
     background: var(--ui-bg-muted);
     padding: 0.625rem 0.75rem;
-    font-family: "Geist Mono", ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+    font-family:
+        "Geist Mono", "Noto Sans JP", ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas,
+        monospace;
     font-size: 0.8125rem;
     line-height: 1.55;
 }

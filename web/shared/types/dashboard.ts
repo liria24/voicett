@@ -55,6 +55,8 @@ export interface ChartVerticalMarker {
 export interface SegmentedOption<V extends string = string> {
     value: V;
     label: string;
+    count?: number | string | null;
+    dotClass?: string;
 }
 
 export interface AdminNavBadgesResponse {

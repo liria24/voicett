@@ -2,7 +2,6 @@
 import type { CloudflareCostSnapshot } from "~~/shared/types/cloudflare";
 import type { OverviewEnvelope } from "~~/shared/types/dashboard";
 import type { RailwayCostSnapshot } from "~~/shared/types/railway";
-import type { AdminSecuritySnapshot } from "~~/shared/types/security";
 import type {
     AdminTimeSeriesResponse,
     AdminUptimeResponse,
@@ -21,7 +20,6 @@ import { buildContiguousTelemetryGrid } from "~~/shared/utils/timeseries-grid";
 import type { ChartSeries } from "~/components/LineChart.vue";
 import type { StackedBarSeries } from "~/components/StackedBarChart.vue";
 import { adminClientCache, useAutoRefreshState } from "~/utils/admin-cache";
-import { normalizeIncidentTitle } from "~/utils/security-styles";
 
 definePageMeta({
     auth: "user",
@@ -34,7 +32,6 @@ useHead({
 const POLL_INTERVAL_MS = 30_000;
 const OVERVIEW_CACHE_TTL_MS = 30_000;
 const RAILWAY_POLL_THROTTLE_MS = 120_000;
-const SECURITY_POLL_THROTTLE_MS = 60_000;
 const UPTIME_CACHE_TTL_MS = 30_000;
 
 interface OverviewInitialPayload {
@@ -42,7 +39,6 @@ interface OverviewInitialPayload {
     series: AdminTimeSeriesResponse | null;
     uptime: AdminUptimeResponse | null;
     uptimeWindow: UptimeWindow;
-    security: AdminSecuritySnapshot | null;
     failedCount: number;
 }
 
@@ -74,7 +70,7 @@ const { data: initialData, pending: initialPending } = await useAsyncData<Overvi
             }
             return null;
         };
-        const [ov, ts, up, sec] = await Promise.all([
+        const [ov, ts, up] = await Promise.all([
             adminClientCache.isOverviewFresh(OVERVIEW_CACHE_TTL_MS)
                 ? Promise.resolve(adminClientCache.getOverview())
                 : adminClientCache
@@ -98,22 +94,12 @@ const { data: initialData, pending: initialPending } = await useAsyncData<Overvi
                           }),
                       )
                       .catch(onErr),
-            adminClientCache.isSecuritySummaryFresh(SECURITY_POLL_THROTTLE_MS)
-                ? Promise.resolve(adminClientCache.getSecuritySummary())
-                : adminClientCache
-                      .dedup("security:summary", () =>
-                          reqFetch<AdminSecuritySnapshot>("/api/admin/security", {
-                              query: { summary: "1", status: "active", limit: "5" },
-                          }),
-                      )
-                      .catch(onErr),
         ]);
         return {
             overview: ov,
             series: ts,
             uptime: up,
             uptimeWindow: activeWindow,
-            security: sec,
             failedCount,
         };
     },
@@ -133,11 +119,7 @@ const railway = shallowRef<RailwayCostSnapshot | null>(adminClientCache.getRailw
 const cloudflare = shallowRef<CloudflareCostSnapshot | null>(
     adminClientCache.getCloudflareSummary(),
 );
-const securitySummary = shallowRef<AdminSecuritySnapshot | null>(
-    initialData.value?.security ?? adminClientCache.getSecuritySummary(),
-);
 const { timeZone, timeZoneLabel } = useAdminTimeZone();
-const { syncSecurityIncidentCounts } = useAdminNavBadges();
 
 function applyInitialOverviewPayload(payload: OverviewInitialPayload | null | undefined): void {
     if (!payload) {
@@ -149,9 +131,6 @@ function applyInitialOverviewPayload(payload: OverviewInitialPayload | null | un
         }
         if (payload.series) {
             series.value = payload.series;
-        }
-        if (payload.security) {
-            securitySummary.value = payload.security;
         }
         if (payload.failedCount > 0 && !payload.overview && !envelope.value && import.meta.client) {
             refreshError.value = "Failed to load overview metrics. Try again shortly.";
@@ -180,14 +159,6 @@ function applyInitialOverviewPayload(payload: OverviewInitialPayload | null | un
             payload.uptime,
             () => adminClientCache.isUptimeFresh(targetWindow, UPTIME_CACHE_TTL_MS),
             (v) => adminClientCache.setUptime(targetWindow, v),
-        );
-    }
-    if (payload.security) {
-        syncSecurityIncidentCounts(payload.security.counts);
-        seedClientCache(
-            payload.security,
-            () => adminClientCache.isSecuritySummaryFresh(SECURITY_POLL_THROTTLE_MS),
-            (v) => adminClientCache.setSecuritySummary(v),
         );
     }
 }
@@ -255,18 +226,13 @@ async function refreshAll(manual = false): Promise<void> {
         manual || !adminClientCache.isRailwaySummaryFresh(RAILWAY_POLL_THROTTLE_MS);
     const shouldFetchCloudflare =
         manual || !adminClientCache.isCloudflareSummaryFresh(RAILWAY_POLL_THROTTLE_MS);
-    const shouldFetchSecurity =
-        manual ||
-        (!deferCoreToInitial &&
-            !adminClientCache.isSecuritySummaryFresh(SECURITY_POLL_THROTTLE_MS));
 
     if (
         !shouldFetchOverview &&
         !shouldFetchSeries &&
         !shouldFetchUptime &&
         !shouldFetchRailway &&
-        !shouldFetchCloudflare &&
-        !shouldFetchSecurity
+        !shouldFetchCloudflare
     ) {
         return;
     }
@@ -278,7 +244,7 @@ async function refreshAll(manual = false): Promise<void> {
         }
         refreshError.value = null;
         try {
-            const [ovRes, tsRes, upRes, rwRes, cfRes, secRes] = await Promise.all([
+            const [ovRes, tsRes, upRes, rwRes, cfRes] = await Promise.all([
                 shouldFetchOverview
                     ? fetch(`/api/admin/overview${manual ? "?refresh=1" : ""}`, { signal })
                     : Promise.resolve(null),
@@ -294,14 +260,9 @@ async function refreshAll(manual = false): Promise<void> {
                 shouldFetchCloudflare
                     ? fetch(`/api/admin/cloudflare?range=24h&metrics=0${refreshParam}`, { signal })
                     : Promise.resolve(null),
-                shouldFetchSecurity
-                    ? fetch(`/api/admin/security?summary=1&status=active&limit=5${refreshParam}`, {
-                          signal,
-                      })
-                    : Promise.resolve(null),
             ]);
 
-            for (const res of [ovRes, tsRes, upRes, rwRes, cfRes, secRes]) {
+            for (const res of [ovRes, tsRes, upRes, rwRes, cfRes]) {
                 if (res && handleAuthFailure(res)) {
                     return;
                 }
@@ -364,15 +325,6 @@ async function refreshAll(manual = false): Promise<void> {
                 if (isCurrent()) {
                     cloudflare.value = data;
                     adminClientCache.setCloudflareSummary(data);
-                }
-            }
-
-            if (secRes && secRes.ok) {
-                const data = (await secRes.json()) as AdminSecuritySnapshot;
-                if (isCurrent()) {
-                    securitySummary.value = data;
-                    adminClientCache.setSecuritySummary(data);
-                    syncSecurityIncidentCounts(data.counts);
                 }
             }
 
@@ -504,7 +456,31 @@ const monthlyDetail = computed(() => {
 });
 
 const grid24h = computed(() => buildContiguousTelemetryGrid(series.value, "24h", timeZone.value));
-const chartSubtitle = computed(() => `24h · ${timeZoneLabel.value}`);
+
+const requestsChartSubtitle = computed(() => {
+    const base = `24h · ${timeZoneLabel.value}`;
+    if (!grid24h.value.hasData) {
+        return base;
+    }
+    const total = grid24h.value.slots.reduce((sum, s) => sum + s.requests, 0);
+    return total > 0 ? `${base} · ${formatNumber(total)} total` : base;
+});
+
+const memoryChartSubtitle = computed(() => {
+    const base = `24h · ${timeZoneLabel.value}`;
+    if (!grid24h.value.hasData) {
+        return base;
+    }
+    let peak = 0;
+    for (const s of grid24h.value.slots) {
+        for (const v of [s.peakParentRssMb, s.peakVoicevoxRssMb, s.peakOjtRssMb]) {
+            if (typeof v === "number" && v > peak) {
+                peak = v;
+            }
+        }
+    }
+    return peak > 0 ? `${base} · Peak ${Math.round(peak)} MB` : base;
+});
 
 const requestChartSeries = computed<StackedBarSeries[]>(() => [
     {
@@ -549,20 +525,6 @@ const rssChartSeries = computed<ChartSeries[]>(() => [
     },
 ]);
 
-const openSecurityHighPlus = computed(
-    () =>
-        (securitySummary.value?.counts.open_critical ?? 0) +
-        (securitySummary.value?.counts.open_high ?? 0),
-);
-const topOpenIncident = computed(() => securitySummary.value?.incidents[0] ?? null);
-const topIncidentLink = computed(() =>
-    topOpenIncident.value
-        ? `/admin/security?incident=${topOpenIncident.value.id}`
-        : "/admin/security",
-);
-const overviewPending = computed(
-    () => (initialPending.value || refreshTask.loading.value) && envelope.value === null,
-);
 const seriesPending = computed(
     () => (initialPending.value || refreshTask.loading.value) && series.value === null,
 );
@@ -602,36 +564,6 @@ const uptimePending = computed(
             :description="refreshError"
             class="mb-6"
         />
-
-        <UAlert
-            v-if="openSecurityHighPlus > 0"
-            color="warning"
-            variant="subtle"
-            icon="i-ph-shield-warning"
-            :title="`${openSecurityHighPlus} open critical/high security incident${openSecurityHighPlus > 1 ? 's' : ''}`"
-            :description="
-                topOpenIncident
-                    ? normalizeIncidentTitle(topOpenIncident)
-                    : 'Review active security incidents and audit events.'
-            "
-            :ui="{
-                root: 'flex-col items-stretch gap-3 md:flex-row md:items-center md:justify-between md:gap-4',
-                description: 'md:truncate',
-                actions: 'mt-0 ps-7 md:ps-0 shrink-0',
-            }"
-            class="mb-6"
-        >
-            <template #actions>
-                <UButton
-                    :to="topIncidentLink"
-                    color="neutral"
-                    variant="outline"
-                    size="xs"
-                    label="Review incidents"
-                    class="bg-white dark:bg-neutral-950"
-                />
-            </template>
-        </UAlert>
 
         <StatGrid :cols="4">
             <StatCard
@@ -686,12 +618,10 @@ const uptimePending = computed(
             />
         </div>
 
-        <AdminOverviewRuntimeSection :overview="ov" />
-
         <div class="mt-6 grid grid-cols-1 gap-6 lg:grid-cols-2">
             <StackedBarChart
                 title="Requests"
-                :subtitle="chartSubtitle"
+                :subtitle="requestsChartSubtitle"
                 :labels="grid24h.labels"
                 :tooltip-labels="grid24h.tooltipLabels"
                 :series="requestChartSeries"
@@ -700,7 +630,7 @@ const uptimePending = computed(
             />
             <LineChart
                 title="Peak memory"
-                :subtitle="chartSubtitle"
+                :subtitle="memoryChartSubtitle"
                 :labels="grid24h.labels"
                 :tooltip-labels="grid24h.tooltipLabels"
                 :series="rssChartSeries"
@@ -709,6 +639,8 @@ const uptimePending = computed(
                 :loading="seriesPending"
             />
         </div>
+
+        <AdminOverviewRuntimeSection :overview="ov" />
 
         <AdminOverviewActiveSessionsTable :overview="ov" />
     </AdminPanel>

@@ -13,7 +13,7 @@ const props = withDefaults(
     {
         breakpoint: "sm",
         icon: undefined,
-        selectClass: "w-[136px] bg-white dark:bg-neutral-950",
+        selectClass: "w-34",
     },
 );
 

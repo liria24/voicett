@@ -9,6 +9,7 @@ import {
     DEFAULT_WRANGLER_CONFIG,
     hasConfiguredD1Migrations,
     resolveD1MigrationPlan,
+    resolvePreviewD1Config,
     resolveWranglerCommand,
 } from "../scripts/d1-migrate";
 
@@ -41,6 +42,75 @@ describe("d1-migrate script", () => {
 
         const explicitEnv = resolveD1MigrationPlan({ D1_MIGRATE_REMOTE: "1" });
         expect(explicitEnv?.target).toBe("production");
+    });
+
+    test("resolves isolated preview D1 migrations only off main and refuses production DB reuse", () => {
+        expect(resolveD1MigrationPlan({ WORKERS_CI_BRANCH: "main" }, ["--preview"])).toBeNull();
+        const previewPlan = resolveD1MigrationPlan({ WORKERS_CI_BRANCH: "feat/ui" }, ["--preview"]);
+        expect(previewPlan?.target).toBe("preview");
+
+        const dir = mkdtempSync(path.join(tmpdir(), "voicett-d1-preview-"));
+        try {
+            const configRel = ".output/server/wrangler.json";
+            const serverDir = path.join(dir, ".output/server");
+            const migrationsDir = path.join(serverDir, "migrations");
+            mkdirSync(migrationsDir, { recursive: true });
+            writeFileSync(
+                path.join(serverDir, "wrangler.json"),
+                JSON.stringify({
+                    name: "voicett-web",
+                    d1_databases: [
+                        {
+                            binding: "DB",
+                            database_id: "prod-uuid",
+                            database_name: "voicett-web",
+                            migrations_dir: "./migrations",
+                        },
+                    ],
+                    previews: {
+                        d1_databases: [
+                            {
+                                binding: "DB",
+                                database_id: "preview-uuid",
+                                database_name: "voicett-web-preview",
+                                migrations_dir: "./migrations",
+                            },
+                        ],
+                    },
+                }),
+            );
+            const resolved = resolvePreviewD1Config(configRel, dir);
+            expect(resolved?.database.database_id).toBe("preview-uuid");
+            expect(resolved?.database.database_name).toBe("voicett-web-preview");
+
+            writeFileSync(
+                path.join(serverDir, "wrangler.json"),
+                JSON.stringify({
+                    name: "voicett-web",
+                    d1_databases: [
+                        {
+                            binding: "DB",
+                            database_id: "prod-uuid",
+                            database_name: "voicett-web",
+                            migrations_dir: "./migrations",
+                        },
+                    ],
+                    previews: {
+                        d1_databases: [
+                            {
+                                binding: "DB",
+                                database_id: "prod-uuid",
+                                database_name: "voicett-web",
+                                migrations_dir: "./migrations",
+                            },
+                        ],
+                    },
+                }),
+            );
+            expect(() => resolvePreviewD1Config(configRel, dir)).toThrow(/Refusing preview/);
+        } finally {
+            rmSync(dir, { recursive: true, force: true });
+        }
     });
 
     test("checks generated wrangler.json for DB binding and existing migrations_dir", () => {

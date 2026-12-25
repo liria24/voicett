@@ -32,7 +32,7 @@ const hasCustomLayout = computed(() => Boolean(props.figure || props.retryLabel 
 <template>
     <div
         v-if="hasCustomLayout"
-        class="mx-auto flex max-w-sm flex-col items-center justify-center gap-3 text-center"
+        class="mx-auto flex w-full max-w-sm flex-1 flex-col items-center justify-center gap-3 text-center"
         :class="props.paddingClass"
     >
         <div v-if="props.figure" class="w-full max-w-42" aria-hidden="true">
@@ -72,7 +72,7 @@ const hasCustomLayout = computed(() => Boolean(props.figure || props.retryLabel 
         variant="naked"
         :description="props.description"
         :ui="{
-            root: ['p-0 sm:p-0 lg:p-0', props.paddingClass],
+            root: ['flex-1 justify-center p-0 sm:p-0 lg:p-0', props.paddingClass],
             description: 'text-[13px]/5 text-pretty text-neutral-500 dark:text-neutral-400',
         }"
     />

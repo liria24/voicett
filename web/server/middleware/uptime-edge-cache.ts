@@ -4,8 +4,10 @@ import { defineHandler } from "vite-hub/server";
 import { PUBLIC_I18N_CONFIG } from "../../shared/constants/i18n";
 import { changelogHtmlCacheUrl, getEdgeCache, uptimeHtmlCacheUrl } from "../utils/edge-cache";
 import { cancelResponseBody } from "../utils/http-client";
+import { isPreviewRequest } from "../utils/preview-access";
 import { isCacheableChangelogHtmlUrl } from "../utils/public-changelog";
 import { isCacheableUptimeHtmlUrl } from "../utils/public-uptime";
+import { getRuntimeEnv } from "../utils/runtime-env";
 
 const DEFAULT_UPTIME_CLIENT_CC = "public, max-age=30, s-maxage=60, stale-while-revalidate=300";
 const DEFAULT_CHANGELOG_CLIENT_CC = "public, max-age=60, s-maxage=300, stale-while-revalidate=600";
@@ -42,6 +44,9 @@ function detectCacheablePublicHtmlRoute(req: PublicHtmlRequestLike): PublicHtmlR
  * strictly isolated.
  */
 export default defineHandler(async (event) => {
+    if (isPreviewRequest(getRuntimeEnv(event), event.req.url)) {
+        return;
+    }
     const kind = detectCacheablePublicHtmlRoute(event.req);
     if (!kind) {
         return;

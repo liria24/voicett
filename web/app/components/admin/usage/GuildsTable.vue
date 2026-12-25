@@ -153,7 +153,7 @@ const sortableColumns: ReadonlyArray<{ key: GuildSortKey; label: string; isLast?
 </script>
 
 <template>
-    <AdminCard title="Guilds" :subtitle="headerSummary" stack-actions-below-sm class="mt-6">
+    <AdminCard title="Guilds" :subtitle="headerSummary" stack-actions-below-sm class="mt-6 flex-1">
         <template #actions>
             <UInput
                 v-model="searchQuery"
@@ -183,7 +183,6 @@ const sortableColumns: ReadonlyArray<{ key: GuildSortKey; label: string; isLast?
                     variant="outline"
                     size="sm"
                     label="Clear filter"
-                    class="bg-white dark:bg-neutral-950"
                     @click="searchQuery = ''"
                 />
             </template>

@@ -427,7 +427,6 @@ const filterTabs = computed<Array<{ id: FeedbackFilter; label: string; count: st
                     size="xs"
                     trailing-icon="i-ph-arrow-up-right"
                     label="Open on GitHub"
-                    class="bg-white dark:bg-neutral-950"
                 />
             </template>
         </UAlert>
@@ -437,7 +436,7 @@ const filterTabs = computed<Array<{ id: FeedbackFilter; label: string; count: st
             :tabs="filterTabs"
             label="Filter feedback status"
             id-prefix="fb"
-            min-height-class="min-h-105"
+            class="flex-1"
             @update:model-value="loadFeedback($event)"
         >
             <template #controls>

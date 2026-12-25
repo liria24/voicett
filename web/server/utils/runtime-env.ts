@@ -55,8 +55,13 @@ export function getRuntimeEnv(eventOrRequest?: object): EnvRecord {
 
     setDefined(out, "VOICETT_OIDC", getOidcTokenBinding(eventOrRequest));
     setDefined(out, "NODE_ENV", s.nodeEnv);
+    setDefined(out, "VOICETT_ENV", s.voicettEnv);
     setDefined(out, "PUBLIC_BASE_URL", s.publicBaseUrl);
     setDefined(out, "OWNER_USER_IDS", s.ownerUserIds);
+
+    setDefined(out, "CF_ACCESS_TEAM_DOMAIN", s.preview.accessTeamDomain);
+    setDefined(out, "CF_ACCESS_PREVIEW_AUD", s.preview.accessAud);
+    setDefined(out, "CF_ACCESS_PREVIEW_ALLOWED_EMAILS", s.preview.allowedEmails);
 
     setDefined(out, "VOICETT_API_BASE_URL", s.voicett.apiBaseUrl);
     setDefined(out, "OIDC_AUDIENCE", s.voicett.oidcAudience);

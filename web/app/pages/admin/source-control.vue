@@ -142,8 +142,7 @@ const adminTabs = computed<AdminTabItem<WorkspaceTab>[]>(() =>
             :tabs="adminTabs"
             label="Source Control views"
             id-prefix="sc"
-            min-height-class="min-h-105"
-            class="mt-6"
+            class="mt-6 flex-1"
         >
             <template #controls>
                 <SegmentedControl

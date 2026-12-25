@@ -219,7 +219,6 @@ const evidenceEntries = computed(() => formatIncidentEvidenceEntries(props.incid
                     size="sm"
                     label="Acknowledge"
                     :loading="busy"
-                    class="bg-white dark:bg-neutral-950"
                     @click="emit('updateIncident', incident, 'acknowledged')"
                 />
                 <UButton
@@ -239,7 +238,6 @@ const evidenceEntries = computed(() => formatIncidentEvidenceEntries(props.incid
                     icon="i-ph-arrow-counter-clockwise"
                     label="Reopen"
                     :loading="busy"
-                    class="bg-white dark:bg-neutral-950"
                     @click="emit('updateIncident', incident, 'open')"
                 />
             </div>

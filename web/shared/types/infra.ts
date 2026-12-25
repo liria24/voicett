@@ -6,7 +6,7 @@ import type {
 } from "./cloudflare";
 
 export type InfraScope = "all" | "core" | "web";
-export type InfraWorkspaceTab = "resources" | "logs" | "deployments";
+export type InfraWorkspaceTab = "topology" | "logs" | "deployments";
 export type InfraLogType = "runtime" | "build" | "http";
 export type InfraLogLevel = "error" | "warn" | "info" | "debug";
 export type InfraHttpStatusClass = "all" | "2xx" | "3xx" | "4xx" | "5xx";

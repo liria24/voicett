@@ -13,8 +13,12 @@ const { signIn, loggedIn, ready, refresh } = useUserSession();
 
 const loading = ref(false);
 const devLoading = ref(false);
+const previewLoading = ref(false);
 const devAuthAvailable = ref(false);
 const clientError = ref<string | null>(null);
+const previewAuthAvailable = useState<boolean>("voicett-preview-auth", () =>
+    import.meta.server ? useRequestEvent()?.res.headers.get("x-voicett-preview") === "1" : false,
+);
 
 const hasOAuthQuery = computed(
     () => typeof route.query.sig === "string" && route.query.sig.length > 0,
@@ -103,6 +107,30 @@ async function signInWithDevOwner(): Promise<void> {
     }
 }
 
+async function signInWithCloudflareAccess(): Promise<void> {
+    if (!previewAuthAvailable.value) {
+        return;
+    }
+    previewLoading.value = true;
+    clientError.value = null;
+    try {
+        const res = await fetch("/api/preview/session", {
+            method: "POST",
+            credentials: "same-origin",
+        });
+        if (!res.ok) {
+            clientError.value = "Preview Cloudflare Access sign-in failed.";
+            previewLoading.value = false;
+            return;
+        }
+        await refresh();
+        await navigateTo(safeRedirectTarget.value, { replace: true });
+    } catch {
+        clientError.value = "Preview Cloudflare Access sign-in failed.";
+        previewLoading.value = false;
+    }
+}
+
 async function signInWithDiscord(): Promise<void> {
     loading.value = true;
     clientError.value = null;
@@ -140,7 +168,13 @@ async function signInWithDiscord(): Promise<void> {
                     </h1>
                 </div>
                 <p class="mt-2 text-[14px]/5 text-neutral-500 dark:text-neutral-400">
-                    {{ hasOAuthQuery ? "Authorize MCP client" : "Owner console" }}
+                    {{
+                        previewAuthAvailable
+                            ? "Preview console · Isolated D1"
+                            : hasOAuthQuery
+                              ? "Authorize MCP client"
+                              : "Owner console"
+                    }}
                 </p>
 
                 <UAlert
@@ -153,6 +187,21 @@ async function signInWithDiscord(): Promise<void> {
                 />
 
                 <UButton
+                    v-if="previewAuthAvailable"
+                    color="primary"
+                    variant="solid"
+                    size="lg"
+                    block
+                    icon="i-ph-shield-check"
+                    :loading="previewLoading"
+                    :disabled="loading || devLoading"
+                    label="Continue with Cloudflare Access"
+                    class="mt-7 h-10 justify-center text-[14px]"
+                    @click="signInWithCloudflareAccess"
+                />
+
+                <UButton
+                    v-else
                     color="primary"
                     variant="solid"
                     size="lg"

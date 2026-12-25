@@ -34,7 +34,7 @@ const hasActions = computed(() => Boolean(slots.actions));
 
 <template>
     <section
-        class="@container rounded-xl border border-neutral-200 bg-white dark:border-neutral-800 dark:bg-neutral-950"
+        class="@container flex flex-col rounded-xl border border-neutral-200 bg-white dark:border-neutral-800 dark:bg-neutral-950"
         :class="props.flushBody ? 'overflow-hidden' : 'p-4 sm:p-5'"
     >
         <div
@@ -49,18 +49,21 @@ const hasActions = computed(() => Boolean(slots.actions));
                 props.flushBody ? 'px-4 pt-4 sm:px-5 sm:pt-5' : '',
             ]"
         >
-            <div class="flex min-w-0 items-baseline gap-2">
+            <div
+                class="flex min-w-0"
+                :class="props.microSubtitle ? 'items-center gap-2.5' : 'items-baseline gap-2'"
+            >
                 <slot name="title">
                     <h2
                         v-if="props.title"
-                        class="whitespace-nowrap text-[14px]/5 font-semibold text-neutral-950 dark:text-white"
+                        class="text-trim whitespace-nowrap text-[14px]/5 font-semibold text-neutral-950 dark:text-white"
                     >
                         {{ props.title }}
                     </h2>
                 </slot>
                 <span
                     v-if="props.microSubtitle"
-                    class="text-micro whitespace-nowrap text-neutral-500 dark:text-neutral-400"
+                    class="text-micro text-trim whitespace-nowrap text-neutral-500 dark:text-neutral-400"
                 >
                     {{ props.microSubtitle }}
                 </span>

@@ -59,7 +59,6 @@ const recentBotEvents = computed(() => (props.botSecurity?.recent_events ?? []).
                 icon="i-ph-arrows-clockwise"
                 label="Retry"
                 :loading="loading"
-                class="bg-white dark:bg-neutral-950"
                 @click="emit('retry')"
             />
         </template>

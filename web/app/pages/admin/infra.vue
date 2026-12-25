@@ -1,10 +1,7 @@
 <script setup lang="ts">
+import type { SegmentedOption } from "~~/shared/types/dashboard";
 import type { InfraLogType, InfraWorkspaceTab } from "~~/shared/types/infra";
 import { formatNumber } from "~~/shared/utils/format";
-
-import type { AdminTabItem } from "~/components/AdminTabbedCard.vue";
-import { INFRA_SCOPE_OPTIONS } from "~/composables/useInfraData";
-import { LOG_TYPE_OPTIONS } from "~/composables/useInfraLogs";
 
 definePageMeta({
     auth: "user",
@@ -15,11 +12,10 @@ useHead({
 });
 
 const {
-    selectedScope,
+    deploymentsFilter,
     activeTab,
     loadStripOpen,
     setLoadStripOpen,
-    toggleScopeCard,
     timeZone,
     timeZoneLabel,
     errorMessage,
@@ -36,6 +32,7 @@ const {
     chartMarkers1h,
     loadSummary1h,
     unifiedDeployments,
+    totalDeploymentsCount,
     refreshAll,
     refreshMetrics1h,
 } = useInfraData();
@@ -53,7 +50,6 @@ const {
     serverFilter,
     filteredEntries,
     filteredHttpEntries,
-    totalVisibleCount,
     truncated,
     snapshotLoaded,
     loading: logsLoading,
@@ -77,29 +73,24 @@ const {
     },
 });
 
-const adminTabs = computed<AdminTabItem<InfraWorkspaceTab>[]>(() => [
+const viewOptions = computed<readonly SegmentedOption<InfraWorkspaceTab>[]>(() => [
     {
-        id: "resources",
-        label: "Resources & config",
-        count: null,
+        value: "topology",
+        label: "Topology",
     },
     {
-        id: "logs",
+        value: "logs",
         label: "Logs",
-        count: snapshotLoaded.value ? formatNumber(totalVisibleCount.value) : null,
         dotClass: liveEnabled.value && streamMode.value === "sse" ? "bg-emerald-500" : undefined,
     },
     {
-        id: "deployments",
+        value: "deployments",
         label: "Deployments",
-        count: core.value || web.value ? formatNumber(unifiedDeployments.value.length) : null,
+        count: core.value || web.value ? formatNumber(totalDeploymentsCount.value) : null,
     },
 ]);
 
 function handleInspectLogs(deploymentId: string, nextType: InfraLogType): void {
-    if (selectedScope.value === "web") {
-        selectedScope.value = "all";
-    }
     activeTab.value = "logs";
     selectDeployment(deploymentId, nextType);
 }
@@ -123,143 +114,109 @@ function handleRefresh(): void {
         title="Infrastructure"
         :loading="loading || logsLoading"
         :last-updated="lastUpdated"
+        :flush="true"
         @refresh="handleRefresh"
     >
         <template #controls>
             <ResponsiveSegmentedControl
-                v-model="selectedScope"
-                :options="INFRA_SCOPE_OPTIONS"
-                label="Platform scope"
+                v-model="activeTab"
+                :options="viewOptions"
+                label="Infrastructure views"
                 breakpoint="sm"
-                select-class="w-28"
+                select-class="w-36"
             />
         </template>
 
-        <UAlert
-            v-if="errorMessage"
-            color="error"
-            variant="subtle"
-            icon="i-ph-warning-circle"
-            :description="errorMessage"
-            class="mb-6"
-        />
+        <div
+            v-if="errorMessage || (core?.configured && core.error)"
+            class="border-b border-neutral-200 px-4 py-3 sm:px-6 dark:border-neutral-800"
+        >
+            <UAlert
+                v-if="errorMessage"
+                color="error"
+                variant="subtle"
+                icon="i-ph-warning-circle"
+                :description="errorMessage"
+            />
+            <UAlert
+                v-else-if="core?.configured && core.error"
+                color="warning"
+                variant="subtle"
+                icon="i-ph-warning"
+                title="Partial Core infrastructure data."
+                :description="core.error"
+            />
+        </div>
 
-        <UAlert
-            v-else-if="core?.configured && core.error"
-            color="warning"
-            variant="subtle"
-            icon="i-ph-warning"
-            title="Partial Core infrastructure data."
-            :description="core.error"
-            class="mb-6"
-        />
-
-        <AdminInfraPlatformHealthStrip
+        <AdminInfraTopologyView
+            v-if="activeTab === 'topology'"
             :core="core"
             :web="web"
-            :selected-scope="selectedScope"
             :pending="infraPending"
-            :error-message="errorMessage"
             :snapshot-now-ms="snapshotNowMs"
-            @select-platform="toggleScopeCard($event)"
-        />
-
-        <!-- Persistent Collapsible 1h Core Load Strip (stays mounted across tab switches) -->
-        <AdminInfraLoadChartStrip
-            v-if="showLoadStrip"
-            :open="loadStripOpen"
             :time-zone-label="timeZoneLabel"
-            :labels="chartLabels1h"
-            :series="chartSeries1h"
-            :markers="chartMarkers1h"
-            :loading="chartPending1h"
-            :live-synced="liveEnabled && (streamMode === 'sse' || streamMode === 'polling')"
-            :summary="loadSummary1h"
-            @update:open="setLoadStripOpen($event)"
+            :core-load-labels="chartLabels1h"
+            :core-load-series="chartSeries1h"
+            :core-load-markers="chartMarkers1h"
+            :core-load-loading="chartPending1h"
+            :core-load-summary="loadSummary1h"
+            @inspect-logs="handleInspectLogs"
         />
 
-        <!-- Unified Tabbed Workspace -->
-        <AdminTabbedCard
-            v-model="activeTab"
-            :tabs="adminTabs"
-            label="Infrastructure views"
-            id-prefix="infra"
-            min-height-class="min-h-105"
-            class="mt-6"
-        >
-            <template #controls>
-                <SegmentedControl
-                    v-if="activeTab === 'logs'"
-                    :model-value="logType"
-                    :options="LOG_TYPE_OPTIONS"
-                    label="Log stream channel"
-                    @update:model-value="selectLogType($event)"
-                />
-                <span
-                    v-else-if="activeTab === 'resources'"
-                    class="px-1 text-[13px]/5 text-neutral-500 dark:text-neutral-400"
-                >
-                    Read-only · Env values hidden
-                </span>
-                <span v-else class="px-1 text-[13px]/5 text-neutral-500 dark:text-neutral-400">
-                    Core &amp; Web releases
-                </span>
-            </template>
+        <AdminInfraLogsTab
+            v-else-if="activeTab === 'logs'"
+            :core-configured="core === null || core.configured"
+            :infra-pending="infraPending"
+            :deployments="coreDeployments"
+            :latest-deployment-id="coreLatestDeployment?.id ?? null"
+            :selected-deployment-id="selectedDeploymentId"
+            :log-type="logType"
+            :level-filter="levelFilter"
+            :http-status-filter="httpStatusFilter"
+            :search-query="searchQuery"
+            :server-filter="serverFilter"
+            :entries="filteredEntries"
+            :http-entries="filteredHttpEntries"
+            :truncated="truncated"
+            :loading="logsLoading"
+            :snapshot-loaded="snapshotLoaded"
+            :error-message="logsError"
+            :stream-notice="streamNotice"
+            :live-enabled="liveEnabled"
+            :stream-mode="streamMode"
+            :can-live-stream="canLiveStream"
+            :time-zone="timeZone"
+            :time-zone-label="timeZoneLabel"
+            :snapshot-now-ms="snapshotNowMs"
+            :show-load-strip="showLoadStrip"
+            :load-strip-open="loadStripOpen"
+            :load-labels="chartLabels1h"
+            :load-series="chartSeries1h"
+            :load-markers="chartMarkers1h"
+            :load-loading="chartPending1h"
+            :load-summary="loadSummary1h"
+            @update:log-type="selectLogType($event)"
+            @update:level-filter="levelFilter = $event"
+            @update:http-status-filter="httpStatusFilter = $event"
+            @update:search-query="searchQuery = $event"
+            @update:load-strip-open="setLoadStripOpen($event)"
+            @select-deployment="selectDeployment($event)"
+            @apply-server-filter="applyServerFilter"
+            @clear-server-filter="handleClearServerFilter"
+            @toggle-live="setLiveEnabled($event)"
+            @retry-live="retryLiveStream"
+        />
 
-            <AdminInfraResourcesConfigTab
-                v-if="activeTab === 'resources'"
-                :core="core"
-                :web="web"
-                :selected-scope="selectedScope"
-                :pending="infraPending"
-            />
-
-            <AdminInfraLogsTab
-                v-else-if="activeTab === 'logs'"
-                :scope="selectedScope"
-                :core-configured="core === null || core.configured"
-                :infra-pending="infraPending"
-                :deployments="coreDeployments"
-                :latest-deployment-id="coreLatestDeployment?.id ?? null"
-                :selected-deployment-id="selectedDeploymentId"
-                :log-type="logType"
-                :level-filter="levelFilter"
-                :http-status-filter="httpStatusFilter"
-                :search-query="searchQuery"
-                :server-filter="serverFilter"
-                :entries="filteredEntries"
-                :http-entries="filteredHttpEntries"
-                :truncated="truncated"
-                :loading="logsLoading"
-                :snapshot-loaded="snapshotLoaded"
-                :error-message="logsError"
-                :stream-notice="streamNotice"
-                :live-enabled="liveEnabled"
-                :stream-mode="streamMode"
-                :can-live-stream="canLiveStream"
-                :time-zone="timeZone"
-                :time-zone-label="timeZoneLabel"
-                :snapshot-now-ms="snapshotNowMs"
-                @update:level-filter="levelFilter = $event"
-                @update:http-status-filter="httpStatusFilter = $event"
-                @update:search-query="searchQuery = $event"
-                @select-deployment="selectDeployment($event)"
-                @apply-server-filter="applyServerFilter"
-                @clear-server-filter="handleClearServerFilter"
-                @toggle-live="setLiveEnabled($event)"
-                @retry-live="retryLiveStream"
-                @reload="loadSnapshot()"
-                @switch-to-core="selectedScope = 'core'"
-            />
-
-            <AdminInfraDeploymentsTab
-                v-else
-                :deployments="unifiedDeployments"
-                :pending="infraPending"
-                :time-zone="timeZone"
-                :snapshot-now-ms="snapshotNowMs"
-                @inspect-logs="handleInspectLogs"
-            />
-        </AdminTabbedCard>
+        <AdminInfraDeploymentsTab
+            v-else
+            :deployments="unifiedDeployments"
+            :total-count="totalDeploymentsCount"
+            :filter="deploymentsFilter"
+            :pending="infraPending"
+            :time-zone="timeZone"
+            :snapshot-now-ms="snapshotNowMs"
+            @update:filter="deploymentsFilter = $event"
+            @inspect-logs="handleInspectLogs"
+        />
     </AdminPanel>
 </template>

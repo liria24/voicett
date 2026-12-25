@@ -50,14 +50,14 @@ export interface InfraWorkspaceTabItem {
 }
 
 export function useInfraData() {
-    const selectedScope = ref<InfraScope>("all");
-    const activeTab = ref<InfraWorkspaceTab>("resources");
+    const deploymentsFilter = ref<InfraScope>("all");
+    const activeTab = ref<InfraWorkspaceTab>("topology");
     // Persist collapse preference in a cookie so SSR and client hydration agree with zero CLS.
     const loadStripCookie = useCookie<string>(LOAD_STRIP_COOKIE_KEY, {
-        default: () => "1",
+        default: () => "0",
         sameSite: "lax",
     });
-    const loadStripOpen = computed<boolean>(() => loadStripCookie.value !== "0");
+    const loadStripOpen = computed<boolean>(() => loadStripCookie.value === "1");
     const errorMessage = ref<string | null>(null);
 
     const { handleAuthFailure, handleFetchError } = useAdminAuth();
@@ -73,10 +73,6 @@ export function useInfraData() {
 
     function setLoadStripOpen(next: boolean): void {
         loadStripCookie.value = next ? "1" : "0";
-    }
-
-    function toggleScopeCard(target: "core" | "web"): void {
-        selectedScope.value = selectedScope.value === target ? "all" : target;
     }
 
     async function loadInitial(): Promise<void> {
@@ -326,7 +322,7 @@ export function useInfraData() {
 
     const unifiedDeployments = computed<UnifiedDeploymentRow[]>(() => {
         const rows: UnifiedDeploymentRow[] = [];
-        if (selectedScope.value !== "web") {
+        if (deploymentsFilter.value !== "web") {
             for (const dep of core.value?.deployments ?? []) {
                 const metaParts: string[] = [];
                 if (dep.branch) {
@@ -355,7 +351,7 @@ export function useInfraData() {
                 });
             }
         }
-        if (selectedScope.value !== "core") {
+        if (deploymentsFilter.value !== "core") {
             const webDeps = web.value?.deployments ?? [];
             webDeps.forEach((dep, idx) => {
                 const triggerLabel = formatCloudflareTrigger(dep.triggered_by);
@@ -402,16 +398,17 @@ export function useInfraData() {
             (railway1h.value === null || railway1h.value.metrics.length === 0),
     );
 
-    const showLoadStrip = computed(
-        () => selectedScope.value !== "web" && (core.value === null || core.value.configured),
+    const totalDeploymentsCount = computed(
+        () => (core.value?.deployments.length ?? 0) + (web.value?.deployments.length ?? 0),
     );
 
+    const showLoadStrip = computed(() => core.value === null || core.value.configured);
+
     return {
-        selectedScope,
+        deploymentsFilter,
         activeTab,
         loadStripOpen,
         setLoadStripOpen,
-        toggleScopeCard,
         timeZone,
         timeZoneLabel,
         errorMessage,
@@ -430,6 +427,7 @@ export function useInfraData() {
         chartMarkers1h,
         loadSummary1h,
         unifiedDeployments,
+        totalDeploymentsCount,
         refreshAll,
         refreshMetrics1h,
     };

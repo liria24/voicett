@@ -43,7 +43,7 @@ const ticks = computed<readonly { on: boolean; tall: boolean }[] | null>(() => {
             </span>
         </div>
 
-        <div class="mt-3.5 flex items-center gap-2">
+        <div class="mt-3 flex items-center gap-2">
             <span
                 v-if="statusDot"
                 class="size-2 shrink-0 rounded-full"
@@ -63,7 +63,7 @@ const ticks = computed<readonly { on: boolean; tall: boolean }[] | null>(() => {
 
         <div
             v-if="ticks"
-            class="mt-3.5 flex h-5 items-center gap-0.5"
+            class="mt-3 flex h-4 items-center gap-0.5"
             :title="detail"
             :aria-label="detail"
             role="img"
@@ -82,7 +82,7 @@ const ticks = computed<readonly { on: boolean; tall: boolean }[] | null>(() => {
         </div>
         <p
             v-else
-            class="mt-3.5 min-h-5 truncate text-[13px]/5 text-neutral-500 tabular-nums dark:text-neutral-400"
+            class="mt-2.5 min-h-4 truncate text-[13px]/4 text-neutral-500 tabular-nums dark:text-neutral-400"
             :title="detail"
         >
             {{ detail || "\u00A0" }}
@@ -102,7 +102,7 @@ const ticks = computed<readonly { on: boolean; tall: boolean }[] | null>(() => {
             </span>
         </div>
 
-        <div class="mt-3.5 flex items-center gap-2">
+        <div class="mt-3 flex items-center gap-2">
             <span
                 v-if="statusDot"
                 class="size-2 shrink-0 rounded-full"
@@ -122,7 +122,7 @@ const ticks = computed<readonly { on: boolean; tall: boolean }[] | null>(() => {
 
         <div
             v-if="ticks"
-            class="mt-3.5 flex h-5 items-center gap-0.5"
+            class="mt-3 flex h-4 items-center gap-0.5"
             :title="detail"
             :aria-label="detail"
             role="img"
@@ -141,7 +141,7 @@ const ticks = computed<readonly { on: boolean; tall: boolean }[] | null>(() => {
         </div>
         <p
             v-else
-            class="mt-3.5 min-h-5 truncate text-[13px]/5 text-neutral-500 tabular-nums dark:text-neutral-400"
+            class="mt-2.5 min-h-4 truncate text-[13px]/4 text-neutral-500 tabular-nums dark:text-neutral-400"
             :title="detail"
         >
             {{ detail || "\u00A0" }}

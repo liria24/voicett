@@ -10,7 +10,6 @@ import type {
 } from "~~/shared/types/voicett";
 import { formatDateTime, formatNumber } from "~~/shared/utils/format";
 
-import type { ChangelogEditorSubmitPayload } from "~/components/admin/changelog/EditorSlideover.vue";
 import { adminClientCache } from "~/utils/admin-cache";
 
 definePageMeta({
@@ -25,24 +24,19 @@ const CHANGELOG_CACHE_TTL_MS = 15_000;
 
 const selectedFilter = ref<ChangelogFilter>("all");
 const errorMessage = ref<string | null>(null);
-const bannerNotice = ref<{ text: string; url?: string } | null>(null);
+const flashNotice = useState<{ text: string; url?: string } | null>(
+    "admin-changelog-notice",
+    () => null,
+);
+const bannerNotice = ref<{ text: string; url?: string } | null>(flashNotice.value);
+if (flashNotice.value) {
+    flashNotice.value = null;
+}
+
 const updatingIds = useBusySet<number>();
-
-const editorOpen = ref(false);
-const editorEntry = ref<AdminChangelogItem | null>(null);
-const editorSubmitting = ref(false);
-const editorError = ref<string | null>(null);
 const confirmDeleteId = ref<number | null>(null);
-let editorGeneration = 0;
-
-watch(editorOpen, (open) => {
-    if (!open) {
-        editorGeneration++;
-    }
-});
 
 const { timeZone } = useAdminTimeZone();
-
 const reqFetch = useRequestFetch();
 const { handleAuthFailure, handleFetchError } = useAdminAuth();
 let stateRevision = 0;
@@ -154,22 +148,6 @@ async function loadChangelog(filter: ChangelogFilter, force = false): Promise<vo
     });
 }
 
-function openNewEditor(): void {
-    editorGeneration++;
-    editorEntry.value = null;
-    editorSubmitting.value = false;
-    editorError.value = null;
-    editorOpen.value = true;
-}
-
-function openEditEditor(item: AdminChangelogItem): void {
-    editorGeneration++;
-    editorEntry.value = item;
-    editorSubmitting.value = false;
-    editorError.value = null;
-    editorOpen.value = true;
-}
-
 function applyMutationResult(result: AdminChangelogMutationResponse): void {
     stateRevision++;
     filterTask.abort();
@@ -198,59 +176,6 @@ function applyMutationResult(result: AdminChangelogMutationResponse): void {
     };
     data.value = snapshot;
     adminClientCache.setChangelog(filter, snapshot);
-}
-
-async function handleEditorSubmit(payload: ChangelogEditorSubmitPayload): Promise<void> {
-    if (editorSubmitting.value) {
-        return;
-    }
-    const myGen = editorGeneration;
-    editorSubmitting.value = true;
-    editorError.value = null;
-    bannerNotice.value = null;
-
-    const isUpdate = typeof payload.id === "number";
-    try {
-        const res = await fetch("/api/admin/changelog", {
-            method: isUpdate ? "PATCH" : "POST",
-            headers: { "Content-Type": "application/json" },
-            body: JSON.stringify(payload),
-        });
-        if (handleAuthFailure(res)) {
-            return;
-        }
-        if (!res.ok) {
-            const errBody = (await res.json().catch(() => null)) as { message?: string } | null;
-            if (myGen === editorGeneration) {
-                editorError.value = errBody?.message ?? "Failed to save changelog entry.";
-            }
-            return;
-        }
-        const saved = (await res.json()) as AdminChangelogMutationResponse;
-        applyMutationResult(saved);
-        if (myGen === editorGeneration) {
-            editorOpen.value = false;
-        }
-        bannerNotice.value =
-            saved.item.status === "published"
-                ? {
-                      text: `Published "${saved.item.slug}" and refreshed public /changelog caches.`,
-                      url: `/changelog#entry-${saved.item.slug}`,
-                  }
-                : {
-                      text: isUpdate
-                          ? `Saved changes to "${saved.item.slug}".`
-                          : `Created draft "${saved.item.slug}".`,
-                  };
-    } catch {
-        if (myGen === editorGeneration) {
-            editorError.value = "Failed to save changelog entry. Check your connection.";
-        }
-    } finally {
-        if (myGen === editorGeneration) {
-            editorSubmitting.value = false;
-        }
-    }
 }
 
 async function setEntryStatus(
@@ -293,22 +218,12 @@ async function setEntryStatus(
 }
 
 async function deleteEntry(item: AdminChangelogItem): Promise<void> {
-    const surfaceDeleteError = (msg: string): void => {
-        if (editorOpen.value && editorEntry.value?.id === item.id) {
-            editorError.value = msg;
-        } else {
-            errorMessage.value = msg;
-        }
-    };
     if (item.status === "published") {
-        surfaceDeleteError("Archive a published entry before deleting it.");
+        errorMessage.value = "Archive a published entry before deleting it.";
         return;
     }
     await updatingIds.run(item.id, async () => {
         errorMessage.value = null;
-        if (editorOpen.value && editorEntry.value?.id === item.id) {
-            editorError.value = null;
-        }
         bannerNotice.value = null;
         confirmDeleteId.value = null;
         try {
@@ -322,16 +237,13 @@ async function deleteEntry(item: AdminChangelogItem): Promise<void> {
             }
             if (!res.ok) {
                 const errBody = (await res.json().catch(() => null)) as { message?: string } | null;
-                surfaceDeleteError(errBody?.message ?? "Failed to delete changelog entry.");
+                errorMessage.value = errBody?.message ?? "Failed to delete changelog entry.";
                 return;
             }
             const deleted = (await res.json()) as AdminChangelogDeleteResponse;
             stateRevision++;
             filterTask.abort();
             adminClientCache.clearChangelog();
-            if (editorEntry.value?.id === item.id) {
-                editorOpen.value = false;
-            }
             const current = data.value;
             if (current && current.status === selectedFilter.value) {
                 const snapshot: AdminChangelogListResponse = {
@@ -347,7 +259,7 @@ async function deleteEntry(item: AdminChangelogItem): Promise<void> {
             }
             bannerNotice.value = { text: `Deleted "${item.slug}".` };
         } catch {
-            surfaceDeleteError("Failed to delete changelog entry.");
+            errorMessage.value = "Failed to delete changelog entry.";
         }
     });
 }
@@ -431,15 +343,14 @@ function hasEnglishTranslation(item: AdminChangelogItem): boolean {
                 size="sm"
                 trailing-icon="i-ph-arrow-up-right"
                 label="Public page"
-                class="bg-white dark:bg-neutral-950"
             />
             <UButton
+                to="/admin/changelog/new"
                 color="primary"
                 variant="solid"
                 size="sm"
                 icon="i-ph-plus"
                 label="New entry"
-                @click="openNewEditor"
             />
         </template>
 
@@ -474,7 +385,6 @@ function hasEnglishTranslation(item: AdminChangelogItem): boolean {
                     size="xs"
                     trailing-icon="i-ph-arrow-up-right"
                     label="Open /changelog"
-                    class="bg-white dark:bg-neutral-950"
                 />
             </template>
         </UAlert>
@@ -484,7 +394,7 @@ function hasEnglishTranslation(item: AdminChangelogItem): boolean {
             :tabs="filterTabs"
             label="Filter changelog status"
             id-prefix="cl"
-            min-height-class="min-h-105"
+            class="flex-1"
             @update:model-value="loadChangelog($event)"
         >
             <template #controls>
@@ -507,12 +417,12 @@ function hasEnglishTranslation(item: AdminChangelogItem): boolean {
             >
                 <template #actions>
                     <UButton
+                        to="/admin/changelog/new"
                         color="primary"
                         variant="solid"
                         size="sm"
                         icon="i-ph-plus"
                         label="New entry"
-                        @click="openNewEditor"
                     />
                 </template>
             </AdminEmptyState>
@@ -596,13 +506,12 @@ function hasEnglishTranslation(item: AdminChangelogItem): boolean {
 
                     <div class="flex shrink-0 flex-wrap items-center gap-2">
                         <UButton
+                            :to="`/admin/changelog/${item.id}`"
                             color="neutral"
                             variant="outline"
                             size="sm"
                             icon="i-ph-pencil-simple"
                             label="Edit"
-                            class="bg-white dark:bg-neutral-950"
-                            @click="openEditEditor(item)"
                         />
 
                         <UButton
@@ -613,7 +522,6 @@ function hasEnglishTranslation(item: AdminChangelogItem): boolean {
                             icon="i-ph-paper-plane-tilt"
                             label="Publish"
                             :loading="updatingIds.has(item.id)"
-                            class="bg-white dark:bg-neutral-950"
                             @click="setEntryStatus(item, 'published')"
                         />
                         <UButton
@@ -624,7 +532,6 @@ function hasEnglishTranslation(item: AdminChangelogItem): boolean {
                             icon="i-ph-archive"
                             label="Archive"
                             :loading="updatingIds.has(item.id)"
-                            class="bg-white dark:bg-neutral-950"
                             @click="setEntryStatus(item, 'archived')"
                         />
 
@@ -664,15 +571,5 @@ function hasEnglishTranslation(item: AdminChangelogItem): boolean {
                 </li>
             </ul>
         </AdminTabbedCard>
-
-        <AdminChangelogEditorSlideover
-            v-model:open="editorOpen"
-            :entry="editorEntry"
-            :submitting="editorSubmitting"
-            :deleting="editorEntry ? updatingIds.has(editorEntry.id) : false"
-            :error-message="editorError"
-            @submit="handleEditorSubmit"
-            @delete="deleteEntry"
-        />
     </AdminPanel>
 </template>

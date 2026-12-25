@@ -27,6 +27,12 @@ export default defineNuxtConfig({
             link: [
                 { rel: "icon", type: "image/png", sizes: "32x32", href: "/favicon-32.png" },
                 { rel: "apple-touch-icon", sizes: "180x180", href: "/apple-touch-icon.png" },
+                { rel: "preconnect", href: "https://fonts.googleapis.com" },
+                { rel: "preconnect", href: "https://fonts.gstatic.com", crossorigin: "" },
+                {
+                    rel: "stylesheet",
+                    href: "https://fonts.googleapis.com/css2?family=Noto+Sans+JP:wght@400..700&display=swap",
+                },
             ],
         },
     },
@@ -48,6 +54,10 @@ export default defineNuxtConfig({
                 styles: ["normal"],
                 subsets: ["latin"],
                 fallbacks: ["Courier New", "Liberation Mono"],
+            },
+            {
+                name: "Noto Sans JP",
+                provider: "none",
             },
         ],
     },
@@ -163,6 +173,7 @@ export default defineNuxtConfig({
             wrangler: {
                 name: "voicett-web",
                 compatibility_date: "2026-12-24",
+                preview_urls: true,
                 placement: {
                     mode: "smart",
                 },
@@ -176,6 +187,25 @@ export default defineNuxtConfig({
                         alg: "ES256",
                     },
                 ],
+                previews: {
+                    placement: {
+                        mode: "smart",
+                    },
+                    vars: {
+                        VOICETT_ENV: "preview",
+                        CF_ACCESS_TEAM_DOMAIN: "liria.cloudflareaccess.com",
+                        CF_ACCESS_PREVIEW_AUD:
+                            "76db0af8a53b965bc5b67a1312b425ded4d1ada3c4c9ee35a1880b7baacfbf9a",
+                    },
+                    d1_databases: [
+                        {
+                            binding: "DB",
+                            database_id: "39d12079-81f2-4824-a38e-3e9c7f7ab8c8",
+                            database_name: "voicett-web-preview",
+                            migrations_dir: ".vitehub/database/migrations/DB",
+                        },
+                    ],
+                },
             },
         },
     },

@@ -148,7 +148,9 @@ function buildNavGroups(collapsed: boolean): SidebarNavGroups {
                 label: "Changelog",
                 icon: "i-ph-megaphone",
                 to: "/admin/changelog",
-                active: currentPath.value === "/admin/changelog",
+                active:
+                    currentPath.value === "/admin/changelog" ||
+                    currentPath.value.startsWith("/admin/changelog/"),
             },
             securityItem,
         ],
@@ -510,7 +512,7 @@ onBeforeUnmount(() => {
                         variant="outline"
                         size="xs"
                         square
-                        class="touch-target hidden bg-white text-neutral-500 hover:text-neutral-950 lg:inline-flex dark:bg-neutral-950 dark:text-neutral-400 dark:hover:text-white"
+                        class="touch-target hidden text-neutral-500 hover:text-neutral-950 lg:inline-flex dark:text-neutral-400 dark:hover:text-white"
                     />
                 </div>
             </template>
@@ -713,7 +715,7 @@ onBeforeUnmount(() => {
                             variant="outline"
                             size="xs"
                             square
-                            class="touch-target hidden bg-white text-neutral-500 hover:text-neutral-950 lg:inline-flex dark:bg-neutral-950 dark:text-neutral-400 dark:hover:text-white"
+                            class="touch-target hidden text-neutral-500 hover:text-neutral-950 lg:inline-flex dark:text-neutral-400 dark:hover:text-white"
                         />
 
                         <UTooltip
