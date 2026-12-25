@@ -161,7 +161,6 @@ function toggleRawView(item: AdminFeedbackItem): void {
                     icon="i-ph-github-logo"
                     trailing-icon="i-ph-arrow-up-right"
                     :label="`Issue #${item.linked_issue.issue_number}`"
-                    class="bg-white dark:bg-neutral-950"
                 />
                 <UTooltip
                     v-else
@@ -175,7 +174,6 @@ function toggleRawView(item: AdminFeedbackItem): void {
                         icon="i-ph-git-branch"
                         label="Create issue"
                         :disabled="!issueCreationEnabled"
-                        class="bg-white dark:bg-neutral-950"
                         @click="emit('createIssue', item)"
                     />
                 </UTooltip>
@@ -187,7 +185,6 @@ function toggleRawView(item: AdminFeedbackItem): void {
                     :icon="item.status === 'open' ? 'i-ph-check' : 'i-ph-arrow-counter-clockwise'"
                     :label="item.status === 'open' ? 'Resolve' : 'Reopen'"
                     :loading="updatingIds.has(item.id)"
-                    class="bg-white dark:bg-neutral-950"
                     @click="emit('toggleStatus', item)"
                 />
             </div>

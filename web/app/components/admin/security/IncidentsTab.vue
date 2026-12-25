@@ -37,17 +37,17 @@ const emit = defineEmits<{
         padding-class="py-12"
     />
 
-    <ul v-else class="-my-2.5 divide-y divide-neutral-100 dark:divide-neutral-900">
+    <ul v-else class="divide-y divide-neutral-100 dark:divide-neutral-900">
         <li
             v-for="item in incidents"
             :key="item.id"
-            class="py-1 [content-visibility:auto] [contain-intrinsic-size:64px]"
+            class="[content-visibility:auto] [contain-intrinsic-size:68px]"
         >
             <button
                 type="button"
-                class="group -mx-2.5 flex w-[calc(100%+1.25rem)] cursor-pointer items-center justify-between gap-4 rounded-lg px-2.5 py-2.5 text-left transition-colors hover:bg-neutral-100/80 focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-neutral-950 dark:hover:bg-neutral-900/80 dark:focus-visible:outline-white"
+                class="group flex w-full cursor-pointer items-center justify-between gap-4 px-4 py-3.5 text-left transition-colors hover:bg-neutral-50 focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-neutral-950 sm:px-5 dark:hover:bg-neutral-900/70 dark:focus-visible:outline-white"
                 :class="
-                    selectedId === item.id ? 'bg-neutral-100/90 dark:bg-neutral-900/90' : undefined
+                    selectedId === item.id ? 'bg-neutral-100/80 dark:bg-neutral-900' : undefined
                 "
                 @click="emit('select', item)"
             >

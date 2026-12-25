@@ -19,7 +19,6 @@ const {
     activeTab,
     loadStripOpen,
     setLoadStripOpen,
-    toggleScopeCard,
     timeZone,
     timeZoneLabel,
     errorMessage,
@@ -79,8 +78,8 @@ const {
 
 const adminTabs = computed<AdminTabItem<InfraWorkspaceTab>[]>(() => [
     {
-        id: "resources",
-        label: "Resources & config",
+        id: "topology",
+        label: "Topology",
         count: null,
     },
     {
@@ -154,17 +153,7 @@ function handleRefresh(): void {
             class="mb-6"
         />
 
-        <AdminInfraPlatformHealthStrip
-            :core="core"
-            :web="web"
-            :selected-scope="selectedScope"
-            :pending="infraPending"
-            :error-message="errorMessage"
-            :snapshot-now-ms="snapshotNowMs"
-            @select-platform="toggleScopeCard($event)"
-        />
-
-        <!-- Persistent Collapsible 1h Core Load Strip (stays mounted across tab switches) -->
+        <!-- Persistent Collapsible 1h Core Load Strip (collapsed by default so Topology leads) -->
         <AdminInfraLoadChartStrip
             v-if="showLoadStrip"
             :open="loadStripOpen"
@@ -175,6 +164,7 @@ function handleRefresh(): void {
             :loading="chartPending1h"
             :live-synced="liveEnabled && (streamMode === 'sse' || streamMode === 'polling')"
             :summary="loadSummary1h"
+            class="mb-6"
             @update:open="setLoadStripOpen($event)"
         />
 
@@ -184,7 +174,8 @@ function handleRefresh(): void {
             :tabs="adminTabs"
             label="Infrastructure views"
             id-prefix="infra"
-            class="mt-6 flex-1"
+            :body-class="activeTab === 'topology' ? 'p-0' : 'p-4 sm:p-5'"
+            class="flex-1"
         >
             <template #controls>
                 <SegmentedControl
@@ -195,7 +186,7 @@ function handleRefresh(): void {
                     @update:model-value="selectLogType($event)"
                 />
                 <span
-                    v-else-if="activeTab === 'resources'"
+                    v-else-if="activeTab === 'topology'"
                     class="px-1 text-[13px]/5 text-neutral-500 dark:text-neutral-400"
                 >
                     Read-only · Env values hidden
@@ -205,12 +196,14 @@ function handleRefresh(): void {
                 </span>
             </template>
 
-            <AdminInfraResourcesConfigTab
-                v-if="activeTab === 'resources'"
+            <AdminInfraTopologyView
+                v-if="activeTab === 'topology'"
                 :core="core"
                 :web="web"
                 :selected-scope="selectedScope"
                 :pending="infraPending"
+                :snapshot-now-ms="snapshotNowMs"
+                @inspect-logs="handleInspectLogs"
             />
 
             <AdminInfraLogsTab

@@ -27,6 +27,8 @@
         "@lucasmarkes/hairline": "^0.5.1",
         "@nuxt/ui": "^4.13.3",
         "@tanstack/charts": "^1.6.1",
+        "@ui-sdk/core": "^0.1.0-beta.26",
+        "@ui-sdk/vue": "^0.1.0-beta.26",
         "@vite-hub/auth": "0.17.1",
         "@vite-hub/database": "0.17.1",
         "@vite-hub/forge": "0.17.1",

@@ -168,6 +168,12 @@ body {
     padding-bottom: 0;
 }
 
+/* Subtle monochrome dot-grid backdrop for Infrastructure Topology canvas. */
+.voicett-topology-canvas {
+    background-image: radial-gradient(circle, var(--ui-border) 1px, transparent 1px);
+    background-size: 20px 20px;
+}
+
 /* @lucasmarkes/hairline monochrome tokens matched to Admin Console card & canvas surfaces. */
 .voicett-hairline {
     --hairline-plate: #ffffff;

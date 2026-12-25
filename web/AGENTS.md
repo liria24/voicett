@@ -14,7 +14,7 @@
 今後の管理画面機能追加でもデザイン言語を一貫維持するため、以下を標準ルールとします。
 
 - **サーフェスとカラー規律**: 外周キャンバス（`#F5F5F5` / `#000000`）と浮いた角丸シート（`#FFFFFF` / `#0A0A0A`）の純モノクローム構成を維持します。色付き要素は状態ドット・稼働バー（`UptimeStrip`）・アラートアイコン・高重要度バッジ・既存チャートのセマンティック系列に限定し、アラート背景やサイドバー等の UI クロームへ色味を付けません。
-- **Nuxt UI 一元設定の優先**: `UButton` / `UInput` / `UTextarea` / `USelect` / `UAlert` / `UModal` / `USlideover` / `UAvatar` / `UTooltip` / `UCheckbox` / `UEmpty` の余白・サイズ・フォーカス・オーバーレイは `app/app.config.ts` を単一ソースとします。ページ側での個別 `:ui` 上書きや不要なアニメーション追加を避けてください。
+- **Nuxt UI 一元設定と UI SDK 併用方針**: `UButton` / `UInput` / `UTextarea` / `USelect` / `UAlert` / `UModal` / `USlideover` / `UAvatar` / `UTooltip` / `UCheckbox` / `UEmpty` の余白・サイズ・フォーカス・オーバーレイは `app/app.config.ts` を単一ソースとします。ページ側での個別 `:ui` / 背景色上書きや不要なアニメーション追加を避けてください。Nuxt UI で提供されないヘッドレスプリミティブやカスタムインタラクション（`SegmentedControl`, `AdminTabbedCard`, `AdminCommandPalette`, 折りたたみ、Infrastructure トポロジキャンバス等）は `@ui-sdk/core` / `@ui-sdk/vue` を明示サブパス import で採用します。
 - **共通プリミティブの利用**: 新規セクションやワークスペースは手組みせず、以下を組み合わせて構築します。
   - `AdminPanel`: ページ枠・`h-14` トップバー・更新コントロール
   - `AdminCard`: `@container` 対応カード（`p-4 sm:p-5`、右側コントロール付きヘッダの `-my-1.5 -me-1.5` 光学補正を自動適用）

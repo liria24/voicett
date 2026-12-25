@@ -304,24 +304,24 @@ const srAnnouncement = computed(() => {
     <section
         class="rounded-xl border border-neutral-200 bg-white p-4 sm:p-5 dark:border-neutral-800 dark:bg-neutral-950"
     >
-        <div class="mb-4 flex flex-wrap items-center justify-between gap-3">
-            <div class="flex items-baseline gap-2.5">
+        <div class="mb-3.5 flex flex-wrap items-center justify-between gap-3">
+            <div class="flex items-center gap-2.5">
                 <h2
-                    class="whitespace-nowrap text-[14px]/5 font-semibold text-neutral-950 dark:text-white"
+                    class="text-trim whitespace-nowrap text-[14px]/5 font-semibold text-neutral-950 dark:text-white"
                 >
                     Uptime
                 </h2>
                 <span
                     v-if="uptime?.has_data"
-                    class="text-[13px]/5 font-medium tabular-nums text-neutral-600 dark:text-neutral-300"
+                    class="text-trim text-[13px]/5 font-medium tabular-nums text-neutral-600 dark:text-neutral-300"
                 >
                     {{ uptime.overall_pct.toFixed(2) }}%
                 </span>
             </div>
 
-            <div class="flex items-center gap-3 sm:-my-1.5 sm:-me-1.5">
+            <div class="flex items-center gap-3">
                 <div
-                    class="hidden items-center gap-3 text-[13px]/5 text-neutral-500 sm:flex dark:text-neutral-400"
+                    class="hidden items-center gap-3 text-[12px]/4 text-neutral-500 sm:flex dark:text-neutral-400"
                 >
                     <span class="inline-flex items-center gap-1.5">
                         <span class="h-2.5 w-1 rounded-[1px] bg-emerald-500/85" />
@@ -341,6 +341,7 @@ const srAnnouncement = computed(() => {
                     :model-value="props.window"
                     :options="windowOptions"
                     label="Uptime window"
+                    size="xs"
                     @update:model-value="emit('update:window', $event)"
                 />
             </div>
@@ -416,7 +417,7 @@ const srAnnouncement = computed(() => {
         </div>
 
         <div
-            class="mt-3 flex items-center gap-3 text-[13px]/5 text-neutral-500 tabular-nums dark:text-neutral-400"
+            class="mt-3 flex items-center gap-3 text-[12px]/4 text-neutral-500 tabular-nums dark:text-neutral-400"
         >
             <span class="text-trim shrink-0">{{ startAxisLabel }}</span>
             <USeparator class="flex-1" />

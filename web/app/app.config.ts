@@ -29,6 +29,9 @@ export default defineAppConfig({
             },
         },
         button: {
+            slots: {
+                base: "rounded-lg",
+            },
             variants: {
                 size: {
                     xs: {
@@ -40,6 +43,11 @@ export default defineAppConfig({
                 },
             },
             compoundVariants: [
+                {
+                    color: "neutral",
+                    variant: "outline",
+                    class: "bg-neutral-100/80 text-neutral-900 ring-1 ring-inset ring-neutral-200/90 hover:bg-neutral-200/70 active:bg-neutral-200/80 disabled:bg-neutral-100/60 aria-disabled:bg-neutral-100/60 dark:bg-neutral-900 dark:text-neutral-100 dark:ring-neutral-800 dark:hover:bg-neutral-800/90 dark:active:bg-neutral-800 dark:disabled:bg-neutral-900/60 dark:aria-disabled:bg-neutral-900/60",
+                },
                 { size: "xs", square: true, class: "size-7 p-0 justify-center" },
                 { size: "sm", square: true, class: "size-8 p-0 justify-center" },
                 // Optical icon-side padding trim
@@ -60,6 +68,9 @@ export default defineAppConfig({
             ],
         },
         input: {
+            slots: {
+                base: "rounded-lg",
+            },
             variants: {
                 size: {
                     sm: {
@@ -68,21 +79,25 @@ export default defineAppConfig({
                 },
                 variant: {
                     outline:
-                        "text-highlighted bg-neutral-50/80 ring ring-inset ring-accented focus:bg-white dark:bg-neutral-900/70 dark:focus:bg-neutral-950",
+                        "text-highlighted bg-neutral-100/70 ring-1 ring-inset ring-neutral-200/90 focus:bg-white dark:bg-neutral-900 dark:ring-neutral-800 dark:focus:bg-neutral-950",
                 },
             },
             compoundVariants: [{ fixed: false, size: "sm", class: "md:text-[13px]/4" }],
         },
         textarea: {
+            slots: {
+                base: "rounded-lg",
+            },
             variants: {
                 variant: {
                     outline:
-                        "text-highlighted bg-neutral-50/80 ring ring-inset ring-accented focus:bg-white dark:bg-neutral-900/70 dark:focus:bg-neutral-950",
+                        "text-highlighted bg-neutral-100/70 ring-1 ring-inset ring-neutral-200/90 focus:bg-white dark:bg-neutral-900 dark:ring-neutral-800 dark:focus:bg-neutral-950",
                 },
             },
         },
         select: {
             slots: {
+                base: "rounded-lg",
                 content: "shadow-md ring-1 ring-neutral-200 dark:ring-neutral-800",
             },
             variants: {
@@ -94,7 +109,7 @@ export default defineAppConfig({
                 },
                 variant: {
                     outline:
-                        "text-highlighted bg-neutral-50/80 ring ring-inset ring-accented hover:bg-neutral-100/80 disabled:bg-default dark:bg-neutral-900/70 dark:hover:bg-neutral-900",
+                        "text-highlighted bg-neutral-100/80 ring-1 ring-inset ring-neutral-200/90 hover:bg-neutral-200/70 disabled:bg-neutral-100/60 dark:bg-neutral-900 dark:ring-neutral-800 dark:hover:bg-neutral-800/90",
                 },
             },
             compoundVariants: [{ fixed: false, size: "sm", class: "md:text-[13px]/4" }],

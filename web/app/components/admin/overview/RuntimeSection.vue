@@ -98,7 +98,7 @@ const runtimeRows = computed<RuntimeRow[]>(() => {
 </script>
 
 <template>
-    <div class="mt-6 grid grid-cols-1 gap-6 lg:grid-cols-3">
+    <div class="mt-6 grid grid-cols-1 gap-6 lg:grid-cols-2">
         <AdminCard
             title="Runtime"
             micro-subtitle="Subprocesses"
@@ -109,63 +109,60 @@ const runtimeRows = computed<RuntimeRow[]>(() => {
                         : '384 MB limit'
                     : undefined
             "
-            class="lg:col-span-2"
         >
-            <AdminTable>
-                <thead>
-                    <tr>
-                        <th class="pr-4">Process</th>
-                        <th class="pr-4">State</th>
-                        <th class="text-right @lg:pr-4">Memory</th>
-                        <th class="hidden text-right @lg:table-cell">Detail</th>
-                    </tr>
-                </thead>
-                <tbody>
-                    <tr v-for="row in runtimeRows" :key="row.name">
-                        <td class="py-3 pr-4 whitespace-nowrap">
-                            <p class="font-medium text-neutral-950 dark:text-white">
-                                {{ row.name }}
-                            </p>
-                            <p
-                                class="mt-0.5 text-[12px]/4 tabular-nums text-neutral-500 @lg:hidden dark:text-neutral-400"
+            <ul class="divide-y divide-neutral-100 dark:divide-neutral-900">
+                <li
+                    v-for="row in runtimeRows"
+                    :key="row.name"
+                    class="flex items-center justify-between gap-3 py-2.5 first:pt-0 last:pb-0"
+                >
+                    <div class="min-w-0 flex-1">
+                        <div class="flex items-center gap-2">
+                            <span
+                                class="size-1.5 shrink-0 rounded-full"
+                                :class="
+                                    row.active
+                                        ? 'bg-emerald-500'
+                                        : 'bg-neutral-300 dark:bg-neutral-700'
+                                "
+                                aria-hidden="true"
+                            />
+                            <span
+                                class="truncate text-[13px]/5 font-medium text-neutral-950 dark:text-white"
                             >
-                                {{ row.detail }}
-                            </p>
-                        </td>
-                        <td class="whitespace-nowrap py-3 pr-4 text-[13px]/5">
-                            <span class="inline-flex items-center gap-1.5">
-                                <span
-                                    class="size-1.5 shrink-0 rounded-full"
-                                    :class="
-                                        row.active
-                                            ? 'bg-emerald-500'
-                                            : 'bg-neutral-300 dark:bg-neutral-700'
-                                    "
-                                />
-                                <span
-                                    :class="
-                                        row.active
-                                            ? 'text-neutral-950 dark:text-white'
-                                            : 'text-neutral-500 dark:text-neutral-400'
-                                    "
-                                >
-                                    {{ row.state }}
-                                </span>
+                                {{ row.name }}
                             </span>
-                        </td>
-                        <td
-                            class="whitespace-nowrap py-3 text-right font-medium tabular-nums text-neutral-950 @lg:pr-4 dark:text-white"
-                        >
-                            {{ row.memory }}
-                        </td>
-                        <td
-                            class="hidden whitespace-nowrap py-3 text-right text-[13px]/5 tabular-nums text-neutral-500 @lg:table-cell dark:text-neutral-400"
+                            <span
+                                class="shrink-0 text-[12px]/4"
+                                :class="
+                                    row.active
+                                        ? 'text-neutral-700 dark:text-neutral-300'
+                                        : 'text-neutral-500 dark:text-neutral-400'
+                                "
+                            >
+                                {{ row.state }}
+                            </span>
+                        </div>
+                        <p
+                            v-if="row.detail !== '-'"
+                            class="mt-0.5 truncate ps-3.5 text-[12px]/4 tabular-nums text-neutral-500 dark:text-neutral-400"
                         >
                             {{ row.detail }}
-                        </td>
-                    </tr>
-                </tbody>
-            </AdminTable>
+                        </p>
+                    </div>
+
+                    <span
+                        class="shrink-0 whitespace-nowrap text-[13px]/5 font-medium tabular-nums"
+                        :class="
+                            row.memory === '-'
+                                ? 'text-neutral-400 dark:text-neutral-600'
+                                : 'text-neutral-950 dark:text-white'
+                        "
+                    >
+                        {{ row.memory }}
+                    </span>
+                </li>
+            </ul>
         </AdminCard>
 
         <BarDistribution

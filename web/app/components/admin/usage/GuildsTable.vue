@@ -183,7 +183,6 @@ const sortableColumns: ReadonlyArray<{ key: GuildSortKey; label: string; isLast?
                     variant="outline"
                     size="sm"
                     label="Clear filter"
-                    class="bg-white dark:bg-neutral-950"
                     @click="searchQuery = ''"
                 />
             </template>

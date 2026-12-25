@@ -543,7 +543,7 @@ const workspaceTabs = computed<
                     icon="i-ph-bell-ringing"
                     aria-label="Test alert"
                     :loading="sendingTest"
-                    class="touch-target bg-white max-sm:size-8 max-sm:justify-center max-sm:px-0 dark:bg-neutral-950"
+                    class="touch-target max-sm:size-8 max-sm:justify-center max-sm:px-0"
                     @click="sendTestWebhook"
                 >
                     <span class="hidden sm:inline">Test alert</span>
@@ -612,6 +612,11 @@ const workspaceTabs = computed<
             :tabs="workspaceTabs"
             label="Security views"
             id-prefix="sec"
+            :body-class="
+                selectedTab === 'incidents' && incidents.length > 0 && !pending
+                    ? 'p-0'
+                    : 'p-4 sm:p-5'
+            "
             class="mt-6 flex-1"
         >
             <template #controls>
@@ -621,7 +626,7 @@ const workspaceTabs = computed<
                     :options="filterOptions"
                     label="Filter incident status"
                     breakpoint="md"
-                    select-class="w-36 bg-white dark:bg-neutral-950"
+                    select-class="w-36"
                     @update:model-value="loadSecurity($event, false)"
                 />
                 <span

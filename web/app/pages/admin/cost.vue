@@ -64,7 +64,7 @@ const {
                 label="Time range"
                 breakpoint="sm"
                 icon="i-ph-clock"
-                select-class="w-26 bg-white tabular-nums dark:bg-neutral-950"
+                select-class="w-26 tabular-nums"
                 @update:model-value="selectRange($event)"
                 @hover="handleRangeHover($event)"
             />

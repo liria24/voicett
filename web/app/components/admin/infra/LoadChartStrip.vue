@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { Collapsible, CollapsiblePanel, CollapsibleTrigger } from "@ui-sdk/vue/collapsible";
 import type { ChartSeries, ChartVerticalMarker } from "~~/shared/types/dashboard";
 import { formatNumber } from "~~/shared/utils/format";
 
@@ -41,26 +42,26 @@ const summaryText = computed(() => {
 </script>
 
 <template>
-    <section
-        class="mt-6 rounded-xl border border-neutral-200 bg-white dark:border-neutral-800 dark:bg-neutral-950"
+    <Collapsible
+        :open="props.open"
         aria-label="Core CPU and memory load over the last hour"
+        class="rounded-xl border border-neutral-200 bg-white dark:border-neutral-800 dark:bg-neutral-950"
+        @update:open="emit('update:open', $event)"
     >
         <div
             class="flex flex-wrap items-center justify-between gap-x-4 gap-y-1.5 px-4 py-3.5 sm:px-5"
         >
-            <button
-                type="button"
-                :aria-expanded="open"
-                class="flex min-w-0 cursor-pointer flex-wrap items-center gap-x-2.5 gap-y-0.5 rounded text-left focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-neutral-950 dark:focus-visible:outline-white"
-                @click="emit('update:open', !open)"
+            <CollapsibleTrigger
+                class="group flex min-w-0 cursor-pointer flex-wrap items-center gap-x-2.5 gap-y-0.5 rounded text-left focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-neutral-950 dark:focus-visible:outline-white"
             >
                 <span class="inline-flex shrink-0 items-center gap-2 whitespace-nowrap">
                     <UIcon
                         name="i-ph-caret-down"
-                        class="size-4 shrink-0 text-neutral-500 dark:text-neutral-400"
-                        :class="open ? 'rotate-0' : '-rotate-90'"
+                        class="size-4 shrink-0 -rotate-90 text-neutral-500 group-data-open:rotate-0 dark:text-neutral-400"
                     />
-                    <span class="text-[14px]/5 font-semibold text-neutral-950 dark:text-white">
+                    <span
+                        class="text-trim text-[14px]/5 font-semibold text-neutral-950 dark:text-white"
+                    >
                         Core load (1h)
                     </span>
                     <span
@@ -79,7 +80,7 @@ const summaryText = computed(() => {
                 >
                     {{ summaryText }}
                 </span>
-            </button>
+            </CollapsibleTrigger>
 
             <ULink
                 to="/admin/cost"
@@ -90,8 +91,7 @@ const summaryText = computed(() => {
             </ULink>
         </div>
 
-        <div
-            v-if="open"
+        <CollapsiblePanel
             class="border-t border-neutral-100 px-4 py-4 sm:px-5 sm:pb-5 sm:pt-4 dark:border-neutral-900"
         >
             <LineChart
@@ -108,6 +108,6 @@ const summaryText = computed(() => {
                 :loading="loading"
                 embedded
             />
-        </div>
-    </section>
+        </CollapsiblePanel>
+    </Collapsible>
 </template>

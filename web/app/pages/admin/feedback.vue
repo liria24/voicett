@@ -427,7 +427,6 @@ const filterTabs = computed<Array<{ id: FeedbackFilter; label: string; count: st
                     size="xs"
                     trailing-icon="i-ph-arrow-up-right"
                     label="Open on GitHub"
-                    class="bg-white dark:bg-neutral-950"
                 />
             </template>
         </UAlert>

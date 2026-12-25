@@ -8,6 +8,7 @@ const props = defineProps<{
     lastUpdated?: string;
     showAutoRefresh?: boolean;
     autoRefresh?: boolean;
+    hideRefresh?: boolean;
 }>();
 
 const emit = defineEmits<{
@@ -97,7 +98,8 @@ onBeforeUnmount(() => {
                     }"
                 >
                     <template #title>
-                        <div class="flex min-w-0 items-baseline gap-2.5">
+                        <div class="flex min-w-0 items-center gap-3.5">
+                            <slot name="title-prefix" />
                             <h1
                                 class="truncate text-[17px]/6 font-semibold tracking-tight text-neutral-950 sm:text-[18px]/6 dark:text-white"
                             >
@@ -105,7 +107,7 @@ onBeforeUnmount(() => {
                             </h1>
                             <span
                                 v-if="headerMeta"
-                                class="text-micro hidden shrink-0 whitespace-nowrap tabular-nums text-neutral-500 sm:inline dark:text-neutral-400"
+                                class="text-micro text-trim hidden shrink-0 whitespace-nowrap tabular-nums text-neutral-500 sm:inline dark:text-neutral-400"
                             >
                                 {{ headerMeta }}
                             </span>
@@ -125,12 +127,12 @@ onBeforeUnmount(() => {
                         >
                             <UButton
                                 color="neutral"
-                                :variant="props.autoRefresh ? 'outline' : 'ghost'"
+                                variant="outline"
                                 size="sm"
                                 :aria-pressed="props.autoRefresh"
                                 :class="
                                     props.autoRefresh
-                                        ? 'bg-white dark:bg-neutral-950'
+                                        ? undefined
                                         : 'text-neutral-500 dark:text-neutral-400'
                                 "
                                 @click="emit('update:autoRefresh', !props.autoRefresh)"
@@ -147,7 +149,7 @@ onBeforeUnmount(() => {
                             </UButton>
                         </UTooltip>
 
-                        <UTooltip :text="refreshTooltip">
+                        <UTooltip v-if="!props.hideRefresh" :text="refreshTooltip">
                             <UButton
                                 icon="i-ph-arrows-clockwise"
                                 color="neutral"
@@ -156,7 +158,7 @@ onBeforeUnmount(() => {
                                 square
                                 aria-label="Refresh"
                                 :disabled="props.loading"
-                                class="touch-target bg-white dark:bg-neutral-950"
+                                class="touch-target"
                                 :ui="{ leadingIcon: props.loading ? 'animate-spin' : '' }"
                                 @click="emit('refresh')"
                             />
