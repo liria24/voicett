@@ -1,9 +1,19 @@
+import type { CloudflareMetricPoint } from "../types/cloudflare";
 import type { RailwayMetricPoint } from "../types/railway";
 
 export interface MergedDualSeries {
     timestamps: number[];
     leftValues: Array<number | null>;
     rightValues: Array<number | null>;
+}
+
+export interface AlignedCloudflareSeries {
+    timestamps: number[];
+    requests: Array<number | null>;
+    errors: Array<number | null>;
+    cpuP50Ms: Array<number | null>;
+    cpuP99Ms: Array<number | null>;
+    hasP99: boolean;
 }
 
 export interface TimelineEventInput {
@@ -121,6 +131,70 @@ export function mergeDualMetricSeries(
     }
 
     return { timestamps, leftValues, rightValues };
+}
+
+/**
+ * Aligns Cloudflare Workers metric points onto a sorted timestamp axis, inserting
+ * `null` gap sentinels across discontinuities (> 2.5x median cadence) while keeping
+ * requests, errors, CPU P50, and optional CPU P99 strictly index-aligned.
+ */
+export function alignCloudflareMetricSeries(
+    points: readonly CloudflareMetricPoint[],
+): AlignedCloudflareSeries {
+    if (points.length === 0) {
+        return {
+            timestamps: [],
+            requests: [],
+            errors: [],
+            cpuP50Ms: [],
+            cpuP99Ms: [],
+            hasP99: false,
+        };
+    }
+
+    const byTs = new Map<number, CloudflareMetricPoint>();
+    for (const p of points) {
+        if (Number.isFinite(p.ts) && p.ts > 0) {
+            byTs.set(p.ts, p);
+        }
+    }
+    const rawTimestamps = Array.from(byTs.keys()).sort((a, b) => a - b);
+    const medianStep = computeMedianPositiveStep(rawTimestamps);
+    const gapThreshold = medianStep !== null ? Math.max(medianStep * 2.5, 180) : null;
+
+    const timestamps: number[] = [];
+    const requests: Array<number | null> = [];
+    const errors: Array<number | null> = [];
+    const cpuP50Ms: Array<number | null> = [];
+    const cpuP99Ms: Array<number | null> = [];
+    let hasP99 = false;
+
+    for (let i = 0; i < rawTimestamps.length; i++) {
+        const ts = rawTimestamps[i]!;
+        if (i > 0 && gapThreshold !== null) {
+            const prevTs = rawTimestamps[i - 1]!;
+            if (ts - prevTs > gapThreshold) {
+                timestamps.push(Math.floor((prevTs + ts) / 2));
+                requests.push(null);
+                errors.push(null);
+                cpuP50Ms.push(null);
+                cpuP99Ms.push(null);
+            }
+        }
+        const pt = byTs.get(ts)!;
+        timestamps.push(ts);
+        requests.push(Number.isFinite(pt.requests) ? pt.requests : 0);
+        errors.push(Number.isFinite(pt.errors) ? pt.errors : 0);
+        cpuP50Ms.push(Number.isFinite(pt.cpu_p50_ms) ? pt.cpu_p50_ms : 0);
+        if (typeof pt.cpu_p99_ms === "number" && Number.isFinite(pt.cpu_p99_ms)) {
+            hasP99 = true;
+            cpuP99Ms.push(pt.cpu_p99_ms);
+        } else {
+            cpuP99Ms.push(null);
+        }
+    }
+
+    return { timestamps, requests, errors, cpuP50Ms, cpuP99Ms, hasP99 };
 }
 
 /**

@@ -516,11 +516,13 @@ export function parseCloudflareWorkersSeries(
             }
             const sum = isRecord(row.sum) ? row.sum : null;
             const quantiles = isRecord(row.quantiles) ? row.quantiles : null;
+            const p99Us = quantiles ? readOptionalNonNegNum(quantiles.cpuTimeP99) : undefined;
             metrics.push({
                 ts: Math.floor(parsedMs / 1000),
                 requests: sum ? readNum(sum.requests) : 0,
                 errors: sum ? readNum(sum.errors) : 0,
                 cpu_p50_ms: quantiles ? roundMs(readNum(quantiles.cpuTimeP50)) : 0,
+                ...(p99Us !== undefined ? { cpu_p99_ms: roundMs(p99Us) } : {}),
             });
         }
         metrics.sort((a, b) => a.ts - b.ts);

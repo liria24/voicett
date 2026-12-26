@@ -1,5 +1,7 @@
 <script setup lang="ts">
+import type { ChartKpiItem, ChartReferenceLine, ChartTooltipNote } from "~~/shared/types/dashboard";
 import type { RailwayCostSnapshot } from "~~/shared/types/railway";
+import type { CoreCostDriver } from "~~/shared/utils/cost-summary";
 import {
     formatDateTime,
     formatDeploymentStatus,
@@ -10,18 +12,34 @@ import {
 } from "~~/shared/utils/format";
 
 import type { ChartSeries, ChartVerticalMarker } from "~/components/LineChart.vue";
+import { CORE_CHART_MODE_OPTIONS } from "~/composables/useCostData";
+import type { CoreChartMode } from "~/composables/useCostData";
 
 const props = defineProps<{
     core: RailwayCostSnapshot | null;
     timeZone: string;
-    timeZoneLabel: string;
     sectionMeta: string;
     deploymentHealthy: boolean;
     pending: boolean;
     chartPending: boolean;
+    costDrivers: { totalUsd: number; drivers: readonly CoreCostDriver[] };
+    chartMode: CoreChartMode;
+    chartTitle: string;
+    chartSubtitle: string;
     chartLabels: string[];
+    chartTooltipLabels: string[];
     chartSeries: ChartSeries[];
+    chartLeftAxisLabel: string;
+    chartRightAxisLabel?: string;
+    chartLeftAxisPrefix?: string;
+    chartKpis: readonly ChartKpiItem[];
+    chartReferenceLines: readonly ChartReferenceLine[];
+    chartTooltipFootnotes: readonly (readonly ChartTooltipNote[] | null)[];
     deployMarkers: ChartVerticalMarker[];
+}>();
+
+const emit = defineEmits<{
+    "update:chartMode": [value: CoreChartMode];
 }>();
 
 function formatUsageValue(value: number): string {
@@ -88,6 +106,61 @@ const creditProgressColor = computed<"neutral" | "warning" | "error">(() => {
                 />
 
                 <template v-else>
+                    <div
+                        v-if="costDrivers.drivers.length > 0"
+                        class="mb-4 border-b border-neutral-100 pb-4 dark:border-neutral-900"
+                    >
+                        <div class="mb-2 flex flex-wrap items-baseline justify-between gap-2">
+                            <span
+                                class="text-micro text-trim text-neutral-500 dark:text-neutral-400"
+                            >
+                                Metered cost drivers
+                            </span>
+                            <span
+                                class="text-[12px]/4 tabular-nums text-neutral-500 dark:text-neutral-400"
+                            >
+                                {{ formatUsd(costDrivers.totalUsd) }}/mo est.
+                            </span>
+                        </div>
+                        <div
+                            class="flex h-1.5 w-full gap-0.5 overflow-hidden rounded-full bg-neutral-100 dark:bg-neutral-900"
+                        >
+                            <UTooltip
+                                v-for="driver in costDrivers.drivers"
+                                :key="driver.measurement"
+                                :text="`${driver.label}: ${formatUsd(driver.estimatedUsd)}/mo (${driver.shareLabel})`"
+                            >
+                                <div
+                                    class="h-full first:rounded-s-full last:rounded-e-full"
+                                    :style="{
+                                        width: `${Math.max(1.5, driver.shareRatio * 100).toFixed(2)}%`,
+                                        backgroundColor: driver.color,
+                                    }"
+                                />
+                            </UTooltip>
+                        </div>
+                        <div
+                            class="mt-2.5 flex flex-wrap items-center gap-x-4 gap-y-1 text-[12px]/4 tabular-nums text-neutral-500 dark:text-neutral-400"
+                        >
+                            <span
+                                v-for="driver in costDrivers.drivers"
+                                :key="`lbl-${driver.measurement}`"
+                                class="inline-flex items-center gap-1.5 whitespace-nowrap"
+                            >
+                                <span
+                                    class="size-1.5 shrink-0 rounded-full"
+                                    :style="{ backgroundColor: driver.color }"
+                                    aria-hidden="true"
+                                />
+                                <span>{{ driver.label }}</span>
+                                <span class="font-medium text-neutral-950 dark:text-white">
+                                    {{ formatUsd(driver.estimatedUsd) }}
+                                </span>
+                                <span>({{ driver.shareLabel }})</span>
+                            </span>
+                        </div>
+                    </div>
+
                     <AdminTable>
                         <thead>
                             <tr>
@@ -330,18 +403,37 @@ const creditProgressColor = computed<"neutral" | "warning" | "error">(() => {
 
         <div class="mt-6">
             <LineChart
-                title="CPU & Memory"
-                :subtitle="timeZoneLabel"
+                :title="chartTitle"
+                :subtitle="chartSubtitle"
                 :labels="chartLabels"
+                :tooltip-labels="chartTooltipLabels"
                 :series="chartSeries"
-                unit="vCPU"
-                right-unit="GB"
+                :unit="chartMode === 'cost' ? '/mo' : 'vCPU'"
+                :right-unit="chartRightAxisLabel"
+                :left-axis-label="chartLeftAxisLabel"
+                :right-axis-label="chartRightAxisLabel"
+                :left-axis-prefix="chartLeftAxisPrefix"
+                :compact-ticks="true"
+                :kpis="chartKpis"
+                :expected-kpis="4"
+                :reference-lines="chartReferenceLines"
+                :tooltip-footnotes="chartTooltipFootnotes"
                 :markers="deployMarkers"
                 marker-legend-label="Deploy"
                 :aspect-width="1040"
                 :height="240"
                 :loading="chartPending"
-            />
+            >
+                <template #controls>
+                    <SegmentedControl
+                        :model-value="chartMode"
+                        :options="CORE_CHART_MODE_OPTIONS"
+                        label="Core chart view"
+                        size="xs"
+                        @update:model-value="emit('update:chartMode', $event)"
+                    />
+                </template>
+            </LineChart>
         </div>
     </div>
 </template>

@@ -1,6 +1,9 @@
 <script setup lang="ts">
 import type { CSSProperties } from "vue";
+import type { ChartKpiItem, SegmentedOption } from "~~/shared/types/dashboard";
 import type { AdminDailyActivityResponse, DailyActivityItem } from "~~/shared/types/voicett";
+import { activityMetricValue, computeActivityHeatmapStats } from "~~/shared/utils/chart-insights";
+import type { ActivityHeatmapMetric } from "~~/shared/utils/chart-insights";
 import {
     formatAudioMs,
     formatCalendarDayUtc,
@@ -34,6 +37,13 @@ const cellGap = 3;
 const step = cellSize + cellGap;
 const leftPad = 32;
 const topPad = 20;
+
+const selectedMetric = ref<ActivityHeatmapMetric>("requests");
+const metricOptions: readonly SegmentedOption<ActivityHeatmapMetric>[] = [
+    { value: "requests", label: "Requests" },
+    { value: "vc", label: "VC time" },
+    { value: "guilds", label: "Guilds" },
+];
 
 const hoveredCell = ref<HeatmapCell | null>(null);
 const pinnedCell = ref<HeatmapCell | null>(null);
@@ -153,14 +163,14 @@ function isoDayUtc(d: Date): string {
     return d.toISOString().slice(0, 10);
 }
 
-function intensityLevel(requests: number, maxRequests: number): 0 | 1 | 2 | 3 | 4 {
-    if (requests <= 0) {
+function intensityLevel(value: number, maxValue: number): 0 | 1 | 2 | 3 | 4 {
+    if (value <= 0) {
         return 0;
     }
-    if (maxRequests <= 4) {
-        return Math.min(4, Math.max(1, requests)) as 1 | 2 | 3 | 4;
+    if (maxValue <= 4) {
+        return Math.min(4, Math.max(1, Math.round(value))) as 1 | 2 | 3 | 4;
     }
-    const ratio = Math.sqrt(requests / maxRequests);
+    const ratio = Math.sqrt(value / maxValue);
     if (ratio <= 0.28) {
         return 1;
     }
@@ -211,6 +221,79 @@ const windowLabel = computed(() => {
     return `Past ${days} ${days === 1 ? "day" : "days"} (UTC)`;
 });
 
+const stats = computed(() => computeActivityHeatmapStats(props.activity, selectedMetric.value));
+
+function formatShortDayUtc(dayIso: string): string {
+    const full = formatCalendarDayUtc(dayIso);
+    const commaIdx = full.indexOf(",");
+    return commaIdx > 0 ? full.slice(0, commaIdx) : dayIso.slice(5);
+}
+
+const heatmapKpis = computed<ChartKpiItem[]>(() => {
+    if (!props.activity) {
+        return [];
+    }
+    const s = stats.value;
+    const peak = s.peakDay;
+    let peakValueText = "-";
+    if (peak && s.maxMetricValue > 0) {
+        if (selectedMetric.value === "vc") {
+            peakValueText = formatDurationSeconds(peak.active_vc_seconds);
+        } else if (selectedMetric.value === "guilds") {
+            peakValueText = `${formatNumber(peak.active_guilds)} ${peak.active_guilds === 1 ? "guild" : "guilds"}`;
+        } else {
+            peakValueText = `${formatNumber(peak.requests)} reqs`;
+        }
+    }
+
+    const vcValueText =
+        s.totalVcSeconds <= 0
+            ? "-"
+            : s.totalVcSeconds >= 24 * 3600
+              ? `${formatNumber(Math.floor(s.totalVcSeconds / 3600))}h`
+              : formatDurationSeconds(s.totalVcSeconds);
+
+    const items: ChartKpiItem[] = [
+        {
+            id: "total",
+            label: totalDays.value >= 364 ? "Total (52w)" : `Total (${totalDays.value}d)`,
+            value: formatNumber(s.totalRequests),
+            sub: "reqs",
+        },
+        {
+            id: "daily_avg",
+            label: "Daily avg",
+            value: s.activeDays > 0 ? formatNumber(s.dailyAvgRequests) : "-",
+            sub: s.activeDays > 0 ? "/ active day" : undefined,
+        },
+        {
+            id: "peak_day",
+            label: "Peak day",
+            value: peakValueText,
+            sub: peak && s.maxMetricValue > 0 ? formatShortDayUtc(peak.day) : undefined,
+        },
+        {
+            id: "vc_time",
+            label: "VC time",
+            value: vcValueText,
+            sub:
+                s.totalAudioMs > 0
+                    ? `${formatAudioMs(s.totalAudioMs)} audio`
+                    : `${formatNumber(s.activeDays)} active days`,
+        },
+    ];
+    if (s.totalErrors > 0) {
+        items.push({
+            id: "errors",
+            label: "Errors",
+            value: formatNumber(s.totalErrors),
+            dotColor: "var(--chart-err)",
+            tone: "error",
+        });
+    }
+    return items;
+});
+
 const calendarData = computed(() => {
     const itemsMap = new Map<string, DailyActivityItem>();
     for (const item of props.activity?.items ?? []) {
@@ -238,7 +321,12 @@ const calendarData = computed(() => {
     const endUtc = new Date(todayUtc);
     endUtc.setUTCDate(endUtc.getUTCDate() + (6 - endUtc.getUTCDay()));
 
-    const maxRequests = props.activity?.max_requests ?? 0;
+    const metric = selectedMetric.value;
+    const maxMetric =
+        metric === "requests"
+            ? Math.max(stats.value.maxMetricValue, props.activity?.max_requests ?? 0)
+            : stats.value.maxMetricValue;
+
     const cells: HeatmapCell[] = [];
     const cellLookup = new Map<string, HeatmapCell>();
     const monthLabels: Array<{ col: number; label: string }> = [];
@@ -268,17 +356,27 @@ const calendarData = computed(() => {
 
             const rec = itemsMap.get(dayStr);
             const requests = rec?.requests ?? 0;
+            const activeVcSeconds = rec?.active_vc_seconds ?? 0;
+            const activeGuilds = rec?.active_guilds ?? 0;
+            const metricVal = activityMetricValue(
+                {
+                    requests,
+                    active_vc_seconds: activeVcSeconds,
+                    active_guilds: activeGuilds,
+                },
+                metric,
+            );
             const cell: HeatmapCell = {
                 day: dayStr,
                 col,
                 row,
-                level: inFuture ? 0 : intensityLevel(requests, maxRequests),
+                level: inFuture ? 0 : intensityLevel(metricVal, maxMetric),
                 requests,
                 cacheHits: rec?.cache_hits ?? 0,
                 errors: rec?.errors ?? 0,
                 audioMsSum: rec?.audio_ms_sum ?? 0,
-                activeVcSeconds: rec?.active_vc_seconds ?? 0,
-                activeGuilds: rec?.active_guilds ?? 0,
+                activeVcSeconds,
+                activeGuilds,
                 inFuture,
             };
             cells.push(cell);
@@ -475,33 +573,45 @@ const tooltipStyle = computed<CSSProperties>(() => {
         : { left: `${Math.min(70, Math.max(1, fallbackPct + 1.5)).toFixed(1)}%` };
 });
 
-const summaryLabel = computed(() => {
+const subtitleLabel = computed(() => {
     if (!props.activity) {
         return "";
     }
-    const reqs = formatNumber(props.activity.total_requests);
-    const active = formatNumber(props.activity.active_days);
-    return `${reqs} requests · ${active} active days`;
+    return `${formatNumber(props.activity.active_days)} active days`;
 });
 
-const hoveredCellDetail = computed(() => {
-    const cell = hoveredCell.value;
-    if (!cell) {
+const hoveredHasActivity = computed(() => {
+    const c = hoveredCell.value;
+    if (!c) {
+        return false;
+    }
+    return c.requests > 0 || c.activeVcSeconds > 0 || c.activeGuilds > 0 || c.errors > 0;
+});
+
+const hoveredVcAudioLabel = computed(() => {
+    const c = hoveredCell.value;
+    if (!c) {
         return "";
     }
     const parts: string[] = [];
-    if (cell.activeGuilds > 0) {
-        parts.push(`${cell.activeGuilds} ${cell.activeGuilds === 1 ? "guild" : "guilds"}`);
+    if (c.activeVcSeconds > 0) {
+        parts.push(formatDurationSeconds(c.activeVcSeconds));
     }
-    if (cell.audioMsSum > 0) {
-        parts.push(`${formatAudioMs(cell.audioMsSum)} audio`);
-    } else if (cell.activeVcSeconds > 0) {
-        parts.push(`${formatDurationSeconds(cell.activeVcSeconds)} VC`);
+    if (c.audioMsSum > 0) {
+        parts.push(formatAudioMs(c.audioMsSum));
     }
-    if (cell.requests > 0) {
-        parts.push(`${formatPercent(cell.cacheHits / cell.requests, 0)} cache`);
+    return parts.join(" / ");
+});
+
+const hoveredVcAudioTitle = computed(() => {
+    const c = hoveredCell.value;
+    if (!c) {
+        return "";
     }
-    return parts.join(" · ");
+    if (c.activeVcSeconds > 0 && c.audioMsSum > 0) {
+        return "VC / Audio";
+    }
+    return c.activeVcSeconds > 0 ? "VC time" : "Audio";
 });
 
 const srAnnouncement = computed(() => {
@@ -509,13 +619,26 @@ const srAnnouncement = computed(() => {
     if (!cell) {
         return "";
     }
-    const reqText =
-        cell.requests > 0
-            ? `${formatNumber(cell.requests)} ${cell.requests === 1 ? "request" : "requests"}`
-            : "No requests";
-    return hoveredCellDetail.value
-        ? `${formatCalendarDayUtc(cell.day)}: ${reqText} (${hoveredCellDetail.value})`
-        : `${formatCalendarDayUtc(cell.day)}: ${reqText}`;
+    if (!hoveredHasActivity.value) {
+        return `${formatCalendarDayUtc(cell.day)}: No activity`;
+    }
+    const parts: string[] = [];
+    if (cell.requests > 0) {
+        parts.push(
+            `${formatNumber(cell.requests)} ${cell.requests === 1 ? "request" : "requests"}`,
+            `${formatPercent(cell.cacheHits / cell.requests, 0)} cache`,
+        );
+    }
+    if (cell.activeVcSeconds > 0) {
+        parts.push(`${formatDurationSeconds(cell.activeVcSeconds)} VC`);
+    }
+    if (cell.activeGuilds > 0) {
+        parts.push(`${cell.activeGuilds} ${cell.activeGuilds === 1 ? "guild" : "guilds"}`);
+    }
+    if (cell.errors > 0) {
+        parts.push(`${cell.errors} ${cell.errors === 1 ? "error" : "errors"}`);
+    }
+    return `${formatCalendarDayUtc(cell.day)}: ${parts.join(", ")}`;
 });
 
 const weekdayLabels: Array<{ row: number; label: string }> = [
@@ -531,19 +654,34 @@ const legendLevels: Array<0 | 1 | 2 | 3 | 4> = [0, 1, 2, 3, 4];
     <section
         class="rounded-xl border border-neutral-200 bg-white p-4 sm:p-5 dark:border-neutral-800 dark:bg-neutral-950"
     >
-        <div class="mb-4 flex flex-wrap items-baseline justify-between gap-2">
-            <h2
-                class="whitespace-nowrap text-[14px]/5 font-semibold text-neutral-950 dark:text-white"
-            >
-                Daily activity
-            </h2>
-            <span
-                v-if="summaryLabel"
-                class="text-[13px]/5 tabular-nums text-neutral-500 dark:text-neutral-400"
-            >
-                {{ summaryLabel }}
-            </span>
+        <div class="mb-3 flex flex-wrap items-center justify-between gap-2">
+            <div class="flex flex-wrap items-baseline gap-2 whitespace-nowrap">
+                <h2 class="text-[14px]/5 font-semibold text-neutral-950 dark:text-white">
+                    Daily activity
+                </h2>
+                <span
+                    v-if="subtitleLabel"
+                    class="text-[13px]/5 tabular-nums text-neutral-500 dark:text-neutral-400"
+                >
+                    {{ subtitleLabel }}
+                </span>
+            </div>
+
+            <div class="-my-1 -me-1 shrink-0">
+                <SegmentedControl
+                    v-model="selectedMetric"
+                    :options="metricOptions"
+                    label="Activity heatmap metric"
+                    size="xs"
+                />
+            </div>
         </div>
+
+        <ChartKpiStrip
+            :items="heatmapKpis"
+            :loading="Boolean(loading) && !activity"
+            :skeleton-count="4"
+        />
 
         <div v-if="loading && !activity" aria-hidden="true">
             <USkeleton
@@ -640,24 +778,57 @@ const legendLevels: Array<0 | 1 | 2 | 3 | 4> = [0, 1, 2, 3, 4];
             <div
                 v-if="hoveredCell"
                 :style="tooltipStyle"
-                class="pointer-events-none absolute bottom-[calc(100%+8px)] z-20 min-w-43 rounded-lg border border-neutral-200 bg-white/95 px-3 py-2 text-[13px]/5 shadow-md backdrop-blur-sm dark:border-neutral-800 dark:bg-neutral-950/95"
+                class="pointer-events-none absolute bottom-[calc(100%+8px)] z-20 min-w-48 rounded-lg border border-neutral-200 bg-white/95 px-3 py-2 text-[13px]/5 shadow-md backdrop-blur-sm dark:border-neutral-800 dark:bg-neutral-950/95"
             >
-                <p class="font-medium tabular-nums text-neutral-950 dark:text-white">
-                    {{ formatCalendarDayUtc(hoveredCell.day) }}
+                <p class="mb-1.5 font-medium tabular-nums text-neutral-950 dark:text-white">
+                    {{ formatCalendarDayUtc(hoveredCell.day) }} (UTC)
                 </p>
-                <p class="mt-0.5 tabular-nums text-neutral-700 dark:text-neutral-200">
-                    {{
-                        hoveredCell.requests > 0
-                            ? `${formatNumber(hoveredCell.requests)} ${hoveredCell.requests === 1 ? "request" : "requests"}`
-                            : "No requests"
-                    }}
+                <p v-if="!hoveredHasActivity" class="text-neutral-500 dark:text-neutral-400">
+                    No activity
                 </p>
-                <p
-                    v-if="hoveredCellDetail"
-                    class="mt-0.5 tabular-nums text-neutral-500 dark:text-neutral-400"
-                >
-                    {{ hoveredCellDetail }}
-                </p>
+                <div v-else class="space-y-0.5 text-[12px]/5 tabular-nums">
+                    <div class="flex items-center justify-between gap-4">
+                        <span class="text-neutral-500 dark:text-neutral-400">Requests</span>
+                        <span class="font-medium text-neutral-950 dark:text-white">
+                            {{ formatNumber(hoveredCell.requests) }}
+                        </span>
+                    </div>
+                    <div
+                        v-if="hoveredCell.requests > 0"
+                        class="flex items-center justify-between gap-4"
+                    >
+                        <span class="text-neutral-500 dark:text-neutral-400">Cache hit</span>
+                        <span class="font-medium text-neutral-950 dark:text-white">
+                            {{ formatPercent(hoveredCell.cacheHits / hoveredCell.requests, 0) }}
+                        </span>
+                    </div>
+                    <div v-if="hoveredVcAudioLabel" class="flex items-center justify-between gap-4">
+                        <span class="text-neutral-500 dark:text-neutral-400">
+                            {{ hoveredVcAudioTitle }}
+                        </span>
+                        <span class="font-medium text-neutral-950 dark:text-white">
+                            {{ hoveredVcAudioLabel }}
+                        </span>
+                    </div>
+                    <div
+                        v-if="hoveredCell.activeGuilds > 0"
+                        class="flex items-center justify-between gap-4"
+                    >
+                        <span class="text-neutral-500 dark:text-neutral-400">Active guilds</span>
+                        <span class="font-medium text-neutral-950 dark:text-white">
+                            {{ formatNumber(hoveredCell.activeGuilds) }}
+                        </span>
+                    </div>
+                    <div
+                        v-if="hoveredCell.errors > 0"
+                        class="flex items-center justify-between gap-4"
+                    >
+                        <span class="text-neutral-500 dark:text-neutral-400">Errors</span>
+                        <span class="font-medium text-rose-600 dark:text-rose-400">
+                            {{ formatNumber(hoveredCell.errors) }}
+                        </span>
+                    </div>
+                </div>
             </div>
 
             <div

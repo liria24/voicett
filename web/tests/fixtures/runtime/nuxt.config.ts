@@ -27,7 +27,8 @@ export default defineNuxtConfig({
         },
         {
             path: `${root}app/components`,
-            pattern: "{AdminCard,BrandIcon,ResponsiveSegmentedControl,SegmentedControl}.vue",
+            pattern:
+                "{ActivityHeatmap,AdminCard,AdminEmptyState,BrandIcon,ChartKpiStrip,LineChart,ResponsiveSegmentedControl,SegmentedControl,StackedBarChart}.vue",
         },
     ],
     imports: {

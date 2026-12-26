@@ -19,6 +19,8 @@ export interface TelemetryGridSlot {
     openjtalkRequests: number;
     p50Ms: number | null;
     p95Ms: number | null;
+    rtf: number | null;
+    peakActiveVcs: number;
     peakParentRssMb: number | null;
     peakVoicevoxRssMb: number | null;
     peakOjtRssMb: number | null;
@@ -44,6 +46,9 @@ interface SlotAccum {
     p50Weight: number;
     p95Max: number;
     hasLatency: boolean;
+    rtfWeightedSum: number;
+    rtfWeight: number;
+    peakActiveVcs: number;
     peakParentRssMb: number | null;
     peakVoicevoxRssMb: number | null;
     peakOjtRssMb: number | null;
@@ -73,6 +78,9 @@ function createAccum(): SlotAccum {
         p50Weight: 0,
         p95Max: 0,
         hasLatency: false,
+        rtfWeightedSum: 0,
+        rtfWeight: 0,
+        peakActiveVcs: 0,
         peakParentRssMb: null,
         peakVoicevoxRssMb: null,
         peakOjtRssMb: null,
@@ -113,6 +121,15 @@ function accumulateBucket(acc: SlotAccum, b: TelemetryTimeBucket): void {
         acc.p95Max = Math.max(acc.p95Max, b.p95_ms);
         acc.hasLatency = true;
     }
+    if (Number.isFinite(b.rtf) && b.rtf > 0) {
+        const synth = b.requests - b.cache_hits - b.errors;
+        const rtfW = synth > 0 ? synth : b.requests > 0 ? b.requests : 1;
+        acc.rtfWeightedSum += b.rtf * rtfW;
+        acc.rtfWeight += rtfW;
+    }
+    if (b.peak_active_vcs > acc.peakActiveVcs) {
+        acc.peakActiveVcs = b.peak_active_vcs;
+    }
     acc.peakParentRssMb = maxNullable(acc.peakParentRssMb, b.peak_parent_rss_mb);
     acc.peakVoicevoxRssMb = maxNullable(acc.peakVoicevoxRssMb, b.peak_voicevox_rss_mb);
     acc.peakOjtRssMb = maxNullable(acc.peakOjtRssMb, b.peak_ojt_rss_mb);
@@ -136,6 +153,11 @@ function finalizeSlot(startUnix: number, stepSeconds: number, acc: SlotAccum): T
                 ? Math.round(acc.p50WeightedSum / acc.p50Weight)
                 : null,
         p95Ms: acc.hasLatency && acc.p95Max > 0 ? acc.p95Max : null,
+        rtf:
+            acc.rtfWeight > 0
+                ? Math.round((acc.rtfWeightedSum / acc.rtfWeight) * 1000) / 1000
+                : null,
+        peakActiveVcs: acc.peakActiveVcs,
         peakParentRssMb: acc.peakParentRssMb,
         peakVoicevoxRssMb: acc.peakVoicevoxRssMb,
         peakOjtRssMb: acc.peakOjtRssMb,

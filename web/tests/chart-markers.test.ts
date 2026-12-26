@@ -1,6 +1,10 @@
 import { describe, expect, test } from "vitest";
 
-import { mergeDualMetricSeries, projectEventsToChartMarkers } from "../shared/utils/chart-markers";
+import {
+    alignCloudflareMetricSeries,
+    mergeDualMetricSeries,
+    projectEventsToChartMarkers,
+} from "../shared/utils/chart-markers";
 
 describe("Dual-axis chart series merging & deploy vertical markers", () => {
     test("merges differing timestamp arrays and carries forward missing values", () => {
@@ -98,5 +102,31 @@ describe("Dual-axis chart series merging & deploy vertical markers", () => {
         expect(markers[0]?.x).toBe(0.5);
         expect(markers[1]?.id).toBe("quarter-third");
         expect(markers[1]?.x).toBe(2.25);
+    });
+
+    test("alignCloudflareMetricSeries preserves errors/P99 and inserts null sentinels across gaps", () => {
+        const aligned = alignCloudflareMetricSeries([
+            { ts: 1000, requests: 10, errors: 0, cpu_p50_ms: 1.2, cpu_p99_ms: 6.4 },
+            { ts: 1300, requests: 15, errors: 1, cpu_p50_ms: 1.4, cpu_p99_ms: 7.1 },
+            { ts: 5000, requests: 22, errors: 0, cpu_p50_ms: 1.8, cpu_p99_ms: 9.0 },
+            { ts: 5300, requests: 18, errors: 2, cpu_p50_ms: 1.5, cpu_p99_ms: 8.2 },
+        ]);
+
+        expect(aligned.hasP99).toBe(true);
+        expect(aligned.timestamps).toEqual([1000, 1300, 3150, 5000, 5300]);
+        expect(aligned.requests).toEqual([10, 15, null, 22, 18]);
+        expect(aligned.errors).toEqual([0, 1, null, 0, 2]);
+        expect(aligned.cpuP50Ms).toEqual([1.2, 1.4, null, 1.8, 1.5]);
+        expect(aligned.cpuP99Ms).toEqual([6.4, 7.1, null, 9.0, 8.2]);
+
+        // Handles unsorted input, invalid timestamps, and partial cpu_p99_ms cleanly.
+        const partial = alignCloudflareMetricSeries([
+            { ts: 2000, requests: 8, errors: 0, cpu_p50_ms: 2.0 },
+            { ts: -5, requests: 99, errors: 9, cpu_p50_ms: 5.0, cpu_p99_ms: 20 },
+            { ts: 1000, requests: 4, errors: 0, cpu_p50_ms: 1.0, cpu_p99_ms: 5.5 },
+        ]);
+        expect(partial.hasP99).toBe(true);
+        expect(partial.timestamps).toEqual([1000, 2000]);
+        expect(partial.cpuP99Ms).toEqual([5.5, null]);
     });
 });

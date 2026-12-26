@@ -4,9 +4,16 @@ import type { ChartCurve, ChartLinearGradient, ChartPoint } from "@tanstack/char
 import { crosshair } from "@tanstack/charts/crosshair";
 import { dot } from "@tanstack/charts/dot";
 import { decorative } from "@tanstack/charts/mark/decorative";
-import { ruleX } from "@tanstack/charts/rule";
+import { ruleX, ruleY } from "@tanstack/charts/rule";
 import { scaleLinear } from "@tanstack/charts/scales/linear";
 import { scaleOrdinal } from "@tanstack/charts/scales/ordinal";
+import { text as textMark } from "@tanstack/charts/text";
+import type {
+    ChartKpiTone,
+    ChartPointHighlight,
+    ChartReferenceLine,
+    ChartTooltipNote,
+} from "~~/shared/types/dashboard";
 import {
     areaTopOpacity,
     computeNiceMax,
@@ -32,8 +39,13 @@ const props = defineProps<{
     series: ChartSeries[];
     unit?: string;
     rightUnit?: string;
+    leftAxisPrefix?: string;
+    compactTicks?: boolean;
     emptyValueLabel?: string;
     markers?: ChartVerticalMarker[];
+    referenceLines?: readonly ChartReferenceLine[];
+    pointHighlights?: readonly ChartPointHighlight[];
+    tooltipFootnotes?: readonly (readonly ChartTooltipNote[] | null)[];
     aspectRatio: number;
 }>();
 
@@ -69,8 +81,17 @@ const monotoneCurve = computed<ChartCurve>(() => ({
     },
 }));
 
-const leftSeries = computed(() => props.series.filter((s) => s.yAxis !== "right"));
-const rightSeries = computed(() => props.series.filter((s) => s.yAxis === "right"));
+const rawLeftSeries = computed(() => props.series.filter((s) => s.yAxis !== "right"));
+const rawRightSeries = computed(() => props.series.filter((s) => s.yAxis === "right"));
+// If the user hides all left-axis series via legend toggle, promote remaining right-axis series
+// onto the primary left `y` scale so gridlines and ticks always render cleanly.
+const promotedRightToLeft = computed(
+    () => rawLeftSeries.value.length === 0 && rawRightSeries.value.length > 0,
+);
+const leftSeries = computed(() =>
+    promotedRightToLeft.value ? rawRightSeries.value : rawLeftSeries.value,
+);
+const rightSeries = computed(() => (promotedRightToLeft.value ? [] : rawRightSeries.value));
 const hasRightAxis = computed(() => rightSeries.value.length > 0);
 
 const leftMaxValue = computed(() =>
@@ -112,6 +133,7 @@ const chartDefinition = computed(() => {
     const count = props.labels.length;
     const isSinglePoint = count === 1;
     const xDomain: [number, number] = isSinglePoint ? [-0.5, 0.5] : [0, Math.max(1, count - 1)];
+    const xEnd = isSinglePoint ? 0.5 : Math.max(1, count - 1);
     const yMax = leftMaxValue.value;
     const y2Max = rightMaxValue.value;
     const seriesIds = props.series.map((s) => s.id);
@@ -207,7 +229,7 @@ const chartDefinition = computed(() => {
                 color: "seriesId",
                 yScale,
                 curve: activeCurve,
-                strokeWidth: 1.75,
+                strokeWidth: s.dashed ? 1.5 : 1.75,
                 strokeDasharray: s.dashed ? "4 3" : undefined,
                 lineCap: "round",
                 lineJoin: "round",
@@ -235,6 +257,94 @@ const chartDefinition = computed(() => {
             ];
         });
         return { areas, lines, dots };
+    }
+
+    function buildReferenceMarks<YScale extends "y2" | undefined = undefined>(
+        axis: "left" | "right",
+        axisMax: number,
+        yScale?: YScale,
+    ) {
+        const refs = (props.referenceLines ?? []).filter((r) => {
+            const targetAxis = r.yAxis ?? "left";
+            return (
+                targetAxis === axis && Number.isFinite(r.value) && r.value > 0 && r.value <= axisMax
+            );
+        });
+        return refs.flatMap((ref) => {
+            const color = ref.color ?? "var(--chart-2)";
+            const rule = decorative(
+                ruleY([ref], {
+                    id: `ref-${ref.id}`,
+                    y: "value",
+                    yScale,
+                    stroke: color,
+                    strokeOpacity: 0.55,
+                    strokeWidth: 1,
+                    strokeDasharray: "3 3",
+                }),
+            );
+            if (!ref.label) {
+                return [rule];
+            }
+            const labelTextColor = ref.labelColor ?? "var(--ui-text-toned)";
+            const dy = ref.value / axisMax > 0.85 ? 11 : -5;
+            const label = decorative(
+                textMark([{ x: xEnd, y: ref.value, label: ref.label }], {
+                    id: `ref-label-${ref.id}`,
+                    x: "x",
+                    y: "y",
+                    text: "label",
+                    yScale,
+                    anchor: "end",
+                    dy,
+                    fontSize: 10,
+                    fill: labelTextColor,
+                }),
+            );
+            return [rule, label];
+        });
+    }
+
+    function buildHighlightMarks<YScale extends "y2" | undefined = undefined>(
+        axis: "left" | "right",
+        yScale?: YScale,
+    ) {
+        const xMax = Math.max(0, count - 1);
+        const byColor = new Map<string, ChartPointHighlight[]>();
+        for (const h of props.pointHighlights ?? []) {
+            const targetAxis = h.yAxis ?? "left";
+            if (
+                targetAxis !== axis ||
+                !Number.isFinite(h.x) ||
+                !Number.isFinite(h.y) ||
+                h.x < 0 ||
+                h.x > xMax ||
+                h.y < 0
+            ) {
+                continue;
+            }
+            const bucket = byColor.get(h.color);
+            if (bucket) {
+                bucket.push(h);
+            } else {
+                byColor.set(h.color, [h]);
+            }
+        }
+        return Array.from(byColor.entries()).map(([color, pts], idx) =>
+            decorative(
+                dot(pts, {
+                    id: `highlight-${axis}-${idx}`,
+                    key: "id",
+                    x: "x",
+                    y: "y",
+                    yScale,
+                    r: 4,
+                    fill: color,
+                    stroke: "var(--chart-ring)",
+                    strokeWidth: 1.5,
+                }),
+            ),
+        );
     }
 
     const deployRuleMarks =
@@ -283,6 +393,31 @@ const chartDefinition = computed(() => {
         },
     };
 
+    const yTickOpts = {
+        prefix: props.leftAxisPrefix,
+        compact: props.compactTicks,
+    };
+    const leftTicks = computeYAxisTicks(yMax);
+    const rightTicks = hasRightAxis.value ? computeYAxisTicks(y2Max) : [];
+
+    let maxLeftChars = 1;
+    for (const tick of leftTicks) {
+        const len = formatYAxisTick(tick, yMax, yTickOpts).length;
+        if (len > maxLeftChars) {
+            maxLeftChars = len;
+        }
+    }
+    const leftMargin = Math.max(42, Math.ceil(maxLeftChars * 7.5) + 14);
+
+    let maxRightChars = 1;
+    for (const tick of rightTicks) {
+        const len = formatYAxisTick(tick, y2Max, { compact: props.compactTicks }).length;
+        if (len > maxRightChars) {
+            maxRightChars = len;
+        }
+    }
+    const rightMargin = hasRightAxis.value ? Math.max(46, Math.ceil(maxRightChars * 7.5) + 14) : 20;
+
     const yScaleConfig = {
         scale: scaleLinear().domain([0, yMax]),
         grid: {
@@ -293,10 +428,10 @@ const chartDefinition = computed(() => {
         axis: {
             line: false as const,
             ticks: {
-                values: computeYAxisTicks(yMax),
+                values: leftTicks,
                 line: false as const,
                 padding: 8,
-                format: (v: number) => formatYAxisTick(v, yMax),
+                format: (v: number) => formatYAxisTick(v, yMax, yTickOpts),
             },
             tickLabels: {
                 fontSize: 12,
@@ -326,16 +461,24 @@ const chartDefinition = computed(() => {
     if (hasRightAxis.value) {
         const left = buildAxisMarks(leftSeries.value);
         const right = buildAxisMarks(rightSeries.value, "y2");
+        const leftRefs = buildReferenceMarks("left", yMax);
+        const rightRefs = buildReferenceMarks("right", y2Max, "y2");
+        const leftHighlights = buildHighlightMarks("left");
+        const rightHighlights = buildHighlightMarks("right", "y2");
         return defineChart({
             ...commonConfig,
             marks: [
                 ...left.areas,
                 ...right.areas,
                 ...deployRuleMarks,
+                ...leftRefs,
+                ...rightRefs,
                 ...left.lines,
                 ...right.lines,
                 ...left.dots,
                 ...right.dots,
+                ...leftHighlights,
+                ...rightHighlights,
                 crosshairMark,
             ],
             scales: {
@@ -349,10 +492,11 @@ const chartDefinition = computed(() => {
                     axis: {
                         line: false as const,
                         ticks: {
-                            values: computeYAxisTicks(y2Max),
+                            values: rightTicks,
                             line: false as const,
                             padding: 8,
-                            format: (v: number) => formatYAxisTick(v, y2Max),
+                            format: (v: number) =>
+                                formatYAxisTick(v, y2Max, { compact: props.compactTicks }),
                         },
                         tickLabels: {
                             fontSize: 12,
@@ -360,25 +504,30 @@ const chartDefinition = computed(() => {
                     },
                 },
             },
-            margin: { top: 10, right: 44, bottom: 28, left: 40 },
+            margin: { top: 10, right: rightMargin, bottom: 28, left: leftMargin },
         });
     }
 
+    const singleAxis: "left" | "right" = promotedRightToLeft.value ? "right" : "left";
     const single = buildAxisMarks(props.series);
+    const singleRefs = buildReferenceMarks(singleAxis, yMax);
+    const singleHighlights = buildHighlightMarks(singleAxis);
     return defineChart({
         ...commonConfig,
         marks: [
             ...single.areas,
             ...deployRuleMarks,
+            ...singleRefs,
             ...single.lines,
             ...single.dots,
+            ...singleHighlights,
             crosshairMark,
         ],
         scales: {
             x: xScaleConfig,
             y: yScaleConfig,
         },
-        margin: { top: 10, right: 20, bottom: 28, left: 40 },
+        margin: { top: 10, right: 20, bottom: 28, left: leftMargin },
     });
 });
 
@@ -386,24 +535,29 @@ interface TooltipRowDisplay {
     id: string;
     label: string;
     color: string;
+    dashed?: boolean;
     value: string;
 }
 
 interface TooltipDisplay {
     title: string;
     rows: TooltipRowDisplay[];
+    footnotes: readonly ChartTooltipNote[];
     nearbyMarkers: readonly ChartVerticalMarker[];
     pointCount: number;
 }
 
 const EMPTY_MARKERS: readonly ChartVerticalMarker[] = [];
+const EMPTY_NOTES: readonly ChartTooltipNote[] = [];
 
 const resolvedSeriesMeta = computed(() =>
     props.series.map((item) => ({
         id: item.id,
         label: item.label,
         color: item.color,
+        dashed: item.dashed,
         unit: item.unit ?? (item.yAxis === "right" ? props.rightUnit : props.unit),
+        unitPrefix: item.unitPrefix,
     })),
 );
 
@@ -458,11 +612,25 @@ const nearbyMarkersByIndex = computed<Map<number, ChartVerticalMarker[]>>(() => 
 const tooltipCache = computed<Map<number, TooltipDisplay>>(() => {
     void props.labels;
     void props.tooltipLabels;
+    void props.tooltipFootnotes;
     void resolvedSeriesMeta.value;
     void nearbyMarkersByIndex.value;
     void props.series;
     return new Map<number, TooltipDisplay>();
 });
+
+function noteToneClass(tone: ChartKpiTone | undefined): string {
+    switch (tone) {
+        case "error":
+            return "font-medium text-rose-600 dark:text-rose-400";
+        case "warn":
+            return "font-medium text-amber-700 dark:text-amber-400";
+        case "ok":
+            return "font-medium text-emerald-700 dark:text-emerald-400";
+        default:
+            return "text-neutral-600 dark:text-neutral-300";
+    }
+}
 
 function buildTooltipDisplay(points: readonly ChartPoint<unknown>[]): TooltipDisplay {
     const first = points[0];
@@ -494,14 +662,18 @@ function buildTooltipDisplay(points: readonly ChartPoint<unknown>[]): TooltipDis
                 id: meta.id,
                 label: meta.label,
                 color: meta.color,
-                value: formatPointValue(value, meta.unit ?? props.unit),
+                dashed: meta.dashed,
+                value: formatPointValue(value, meta.unit, meta.unitPrefix),
             });
         }
     }
 
+    const rawNotes = xIdx >= 0 ? (props.tooltipFootnotes?.[xIdx] ?? EMPTY_NOTES) : EMPTY_NOTES;
+
     const display: TooltipDisplay = {
         title,
         rows,
+        footnotes: rawNotes,
         nearbyMarkers:
             xIdx >= 0 ? (nearbyMarkersByIndex.value.get(xIdx) ?? EMPTY_MARKERS) : EMPTY_MARKERS,
         pointCount: points.length,
@@ -525,7 +697,7 @@ function buildTooltipDisplay(points: readonly ChartPoint<unknown>[]): TooltipDis
         :ui="{
             root: 'select-none tabular-nums',
             tooltip:
-                'min-w-41 rounded-lg border border-neutral-200 bg-white/95 px-3 py-2 text-[13px]/5 shadow-md backdrop-blur-sm ring-0 dark:border-neutral-800 dark:bg-neutral-950/95',
+                'min-w-44 rounded-lg border border-neutral-200 bg-white/95 px-3 py-2 text-[13px]/5 shadow-md backdrop-blur-sm ring-0 dark:border-neutral-800 dark:bg-neutral-950/95',
         }"
     >
         <template #tooltip="{ points }">
@@ -549,8 +721,16 @@ function buildTooltipDisplay(points: readonly ChartPoint<unknown>[]): TooltipDis
                             class="inline-flex items-center gap-1.5 text-neutral-500 dark:text-neutral-400"
                         >
                             <span
-                                class="h-1.5 w-1.5 shrink-0 rounded-full"
+                                v-if="row.dashed"
+                                class="w-2.5 shrink-0 border-t-[1.5px] border-dashed"
+                                :style="{ borderColor: row.color }"
+                                aria-hidden="true"
+                            />
+                            <span
+                                v-else
+                                class="size-1.5 shrink-0 rounded-full"
                                 :style="{ backgroundColor: row.color }"
+                                aria-hidden="true"
                             />
                             <span>{{ row.label }}</span>
                         </span>
@@ -558,6 +738,32 @@ function buildTooltipDisplay(points: readonly ChartPoint<unknown>[]): TooltipDis
                             {{ row.value }}
                         </span>
                     </div>
+                </div>
+                <div
+                    v-if="tip.footnotes.length > 0"
+                    class="mt-2 space-y-1 border-t border-neutral-100 pt-1.5 text-[12px]/4 tabular-nums dark:border-neutral-900"
+                >
+                    <template v-for="(note, nIdx) in tip.footnotes" :key="`note-${nIdx}`">
+                        <div v-if="note.label" class="flex items-center justify-between gap-3">
+                            <span
+                                class="inline-flex items-center gap-1.5 text-neutral-500 dark:text-neutral-400"
+                            >
+                                <span
+                                    v-if="note.dotColor"
+                                    class="size-1.5 shrink-0 rounded-full"
+                                    :style="{ backgroundColor: note.dotColor }"
+                                    aria-hidden="true"
+                                />
+                                <span>{{ note.label }}</span>
+                            </span>
+                            <span :class="noteToneClass(note.tone)">
+                                {{ note.value }}
+                            </span>
+                        </div>
+                        <p v-else :class="noteToneClass(note.tone)">
+                            {{ note.value }}
+                        </p>
+                    </template>
                 </div>
                 <div
                     v-if="tip.nearbyMarkers.length > 0"

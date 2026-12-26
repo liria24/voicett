@@ -13,8 +13,8 @@ useHead({
 
 const {
     selectedRange,
+    coreChartMode,
     timeZone,
-    timeZoneLabel,
     errorMessage,
     loading,
     lastUpdated,
@@ -33,11 +33,27 @@ const {
     coreSectionMeta,
     webSectionMeta,
     coreDeploymentHealthy,
+    coreCostDrivers,
+    coreChartTitle,
+    coreChartSubtitle,
     coreChartLabels,
+    coreChartTooltipLabels,
     coreChartSeries,
+    coreChartLeftAxisLabel,
+    coreChartRightAxisLabel,
+    coreChartLeftAxisPrefix,
+    coreChartKpis,
+    coreChartReferenceLines,
+    coreChartTooltipFootnotes,
     coreDeployMarkers,
+    webChartSubtitle,
     webChartLabels,
+    webChartTooltipLabels,
     webChartSeries,
+    webChartKpis,
+    webErrorHighlights,
+    webExtraLegendBadge,
+    webChartTooltipFootnotes,
     webDeployMarkers,
     corePending,
     coreChartPending,
@@ -131,27 +147,42 @@ const {
         </StatGrid>
 
         <AdminCostCoreCostSection
+            v-model:chart-mode="coreChartMode"
             :core="core"
             :time-zone="timeZone"
-            :time-zone-label="timeZoneLabel"
             :section-meta="coreSectionMeta"
             :deployment-healthy="coreDeploymentHealthy"
             :pending="corePending"
             :chart-pending="coreChartPending"
+            :cost-drivers="coreCostDrivers"
+            :chart-title="coreChartTitle"
+            :chart-subtitle="coreChartSubtitle"
             :chart-labels="coreChartLabels"
+            :chart-tooltip-labels="coreChartTooltipLabels"
             :chart-series="coreChartSeries"
+            :chart-left-axis-label="coreChartLeftAxisLabel"
+            :chart-right-axis-label="coreChartRightAxisLabel"
+            :chart-left-axis-prefix="coreChartLeftAxisPrefix"
+            :chart-kpis="coreChartKpis"
+            :chart-reference-lines="coreChartReferenceLines"
+            :chart-tooltip-footnotes="coreChartTooltipFootnotes"
             :deploy-markers="coreDeployMarkers"
         />
 
         <AdminCostWebCostSection
             :web="web"
             :time-zone="timeZone"
-            :time-zone-label="timeZoneLabel"
             :section-meta="webSectionMeta"
             :pending="webPending"
             :chart-pending="webChartPending"
+            :chart-subtitle="webChartSubtitle"
             :chart-labels="webChartLabels"
+            :chart-tooltip-labels="webChartTooltipLabels"
             :chart-series="webChartSeries"
+            :chart-kpis="webChartKpis"
+            :error-highlights="webErrorHighlights"
+            :extra-legend-badge="webExtraLegendBadge"
+            :chart-tooltip-footnotes="webChartTooltipFootnotes"
             :deploy-markers="webDeployMarkers"
         />
     </AdminPanel>

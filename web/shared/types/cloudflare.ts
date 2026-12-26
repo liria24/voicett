@@ -17,6 +17,7 @@ export interface CloudflareMetricPoint {
     requests: number;
     errors: number;
     cpu_p50_ms: number;
+    cpu_p99_ms?: number;
 }
 
 export interface CloudflareDeploymentInfo {

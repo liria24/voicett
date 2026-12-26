@@ -1,6 +1,27 @@
 import type { CloudflareCostSnapshot } from "../types/cloudflare";
-import type { RailwayCostSnapshot } from "../types/railway";
+import type { RailwayCostBreakdownItem, RailwayCostSnapshot } from "../types/railway";
 import { formatUsd } from "./format";
+
+export const RAILWAY_MONTHLY_USD_PER_VCPU = 20;
+export const RAILWAY_MONTHLY_USD_PER_GB = 10;
+export const RAILWAY_MONTHLY_USD_PER_VOLUME_GB = 0.15;
+
+export interface CoreCostDriver {
+    measurement: string;
+    label: string;
+    estimatedUsd: number;
+    shareRatio: number;
+    sharePct: number;
+    shareLabel: string;
+    color: string;
+}
+
+const CORE_DRIVER_COLORS: Readonly<Record<string, string>> = {
+    MEMORY_USAGE_GB: "var(--chart-secondary)",
+    CPU_USAGE: "var(--chart-1)",
+    DISK_USAGE_GB: "var(--chart-2)",
+    NETWORK_TX_GB: "var(--chart-3)",
+};
 
 export type MetricStatusDot = "online" | "warn" | "error" | "idle";
 
@@ -201,4 +222,51 @@ export function computeQuotaPeakSummary(
         detail: detailParts.join(" · "),
         statusDot: quotaStatusDot(peak.ratio),
     };
+}
+
+export function computeCoreCostDrivers(breakdown: readonly RailwayCostBreakdownItem[]): {
+    totalUsd: number;
+    drivers: CoreCostDriver[];
+} {
+    const positive = breakdown.filter(
+        (row) => Number.isFinite(row.estimated_usd) && row.estimated_usd > 0,
+    );
+    const totalUsd = positive.reduce((sum, row) => sum + row.estimated_usd, 0);
+    if (totalUsd <= 0) {
+        return { totalUsd: 0, drivers: [] };
+    }
+    const sorted = [...positive].sort((a, b) => b.estimated_usd - a.estimated_usd);
+    const rawPcts = sorted.map((row) => (row.estimated_usd / totalUsd) * 100);
+    // Use largest-remainder allocation for >= 0.5% drivers so displayed integer shares sum cleanly to 100%,
+    // while flagging tiny positive contributors (< 0.5%) as "<1%".
+    const floored = rawPcts.map((p) => (p < 0.5 ? 0 : Math.floor(p)));
+    const allocatedSum = floored.reduce((acc, n) => acc + n, 0);
+    const remainderOrder = rawPcts
+        .map((p, idx) => ({ idx, frac: p < 0.5 ? -1 : p - Math.floor(p) }))
+        .filter((entry) => entry.frac >= 0)
+        .sort((a, b) => b.frac - a.frac);
+    let remaining = Math.max(0, 100 - allocatedSum);
+    for (const entry of remainderOrder) {
+        if (remaining <= 0) {
+            break;
+        }
+        floored[entry.idx] = (floored[entry.idx] ?? 0) + 1;
+        remaining--;
+    }
+
+    const drivers: CoreCostDriver[] = sorted.map((row, idx) => {
+        const shareRatio = row.estimated_usd / totalUsd;
+        const sharePct = floored[idx] ?? 0;
+        const shareLabel = shareRatio > 0 && sharePct === 0 ? "<1%" : `${sharePct}%`;
+        return {
+            measurement: row.measurement,
+            label: row.label,
+            estimatedUsd: row.estimated_usd,
+            shareRatio,
+            sharePct,
+            shareLabel,
+            color: CORE_DRIVER_COLORS[row.measurement] ?? "var(--chart-3)",
+        };
+    });
+    return { totalUsd, drivers };
 }
