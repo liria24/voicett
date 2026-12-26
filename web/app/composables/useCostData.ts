@@ -25,6 +25,7 @@ import {
     computeBurnPaceSummary,
     computeCoreCostDrivers,
     computeQuotaPeakSummary,
+    countRecentDeployments,
     formatQuotaPercent,
 } from "~~/shared/utils/cost-summary";
 import type { MetricStatusDot } from "~~/shared/utils/cost-summary";
@@ -635,33 +636,37 @@ export function useCostData() {
 
     const coreCostDrivers = computed(() => computeCoreCostDrivers(core.value?.breakdown ?? []));
 
-    const coreDeployMarkers = computed<ChartVerticalMarker[]>(() => {
+    const coreLiveDeployments = computed(() => {
         const list =
             core.value?.deployments ??
             (core.value?.latest_deployment ? [core.value.latest_deployment] : []);
-        const liveDeploys = list.filter(
-            (d) => !NON_LIVE_RAILWAY_DEPLOY_STATUSES.has(d.status.toUpperCase()),
-        );
-        return projectEventsToChartMarkers(
+        return list.filter((d) => !NON_LIVE_RAILWAY_DEPLOY_STATUSES.has(d.status.toUpperCase()));
+    });
+
+    const coreRecentDeploys30d = computed(() =>
+        countRecentDeployments(
+            coreLiveDeployments.value,
+            core.value?.fetched_at ?? core.value?.latest_deployment?.created_at,
+        ),
+    );
+
+    const coreDeployMarkers = computed<ChartVerticalMarker[]>(() =>
+        projectEventsToChartMarkers(
             mergedCoreMetrics.value.timestamps,
-            liveDeploys.map((d) => ({
+            coreLiveDeployments.value.map((d) => ({
                 id: d.id,
                 createdAt: d.created_at,
                 label: "Deployed",
                 detail: formatDateTime(d.created_at, timeZone.value),
             })),
-        );
-    });
+        ),
+    );
 
     const coreChartTitle = computed(() =>
         coreChartMode.value === "cost" ? "Estimated compute pace" : "CPU & Memory",
     );
 
-    const coreChartLeftAxisLabel = computed(() =>
-        coreChartMode.value === "cost" ? "$/mo" : "vCPU",
-    );
-
-    const coreChartRightAxisLabel = computed(() =>
+    const coreChartRightUnit = computed(() =>
         coreChartMode.value === "cost" ? undefined : coreInsights.value.memoryUnit,
     );
 
@@ -730,17 +735,16 @@ export function useCostData() {
             return [];
         }
         if (coreChartMode.value === "cost") {
-            const items: ChartKpiItem[] = [
+            return [
                 {
                     id: "avg_pace",
                     label: "Avg run-rate",
                     value: ins.avgTotalUsdMo !== null ? `${formatUsd(ins.avgTotalUsdMo)}/mo` : "-",
-                },
-                {
-                    id: "peak_pace",
-                    label: "Peak pace",
-                    value:
-                        ins.peakTotalUsdMo !== null ? `${formatUsd(ins.peakTotalUsdMo)}/mo` : "-",
+                    sub:
+                        ins.peakTotalUsdMo !== null
+                            ? `peak ${formatUsd(ins.peakTotalUsdMo)}`
+                            : undefined,
+                    dotColor: "var(--chart-1)",
                 },
                 {
                     id: "mem_cost",
@@ -754,10 +758,9 @@ export function useCostData() {
                     label: "CPU cost",
                     value: ins.avgCpuUsdMo !== null ? `${formatUsd(ins.avgCpuUsdMo)}/mo` : "-",
                     sub: ins.cpuCostSharePct !== null ? `(${ins.cpuCostSharePct}%)` : undefined,
-                    dotColor: "var(--chart-1)",
+                    dotColor: "var(--chart-2)",
                 },
             ];
-            return items;
         }
         const items: ChartKpiItem[] = [
             {
@@ -784,19 +787,12 @@ export function useCostData() {
         if (ins.avgTotalUsdMo !== null) {
             items.push({
                 id: "window_pace",
-                label: "Window compute pace",
+                label: "Est. compute pace",
                 value: `~${formatUsd(ins.avgTotalUsdMo)}/mo`,
                 sub:
                     ins.memCostSharePct !== null && ins.cpuCostSharePct !== null
                         ? `(${ins.memCostSharePct}% Mem · ${ins.cpuCostSharePct}% CPU)`
                         : undefined,
-            });
-        }
-        if (coreDeployMarkers.value.length > 0) {
-            items.push({
-                id: "deploys",
-                label: "Deploys",
-                value: formatNumber(coreDeployMarkers.value.length),
             });
         }
         return items;
@@ -937,13 +933,21 @@ export function useCostData() {
         if (!ins.hasData) {
             return [];
         }
-        const items: ChartKpiItem[] = [
+        const tailPeakMs = ins.hasP99 ? ins.peakCpuP99Ms : ins.peakCpuP50Ms;
+        return [
             {
                 id: "requests",
                 label: "Requests",
                 value: formatCompactNumber(ins.totalRequests),
                 sub: `Peak ${formatNumber(ins.peakRequests)}${ins.slotUnitSuffix}`,
                 dotColor: "var(--chart-1)",
+            },
+            {
+                id: "cpu_p50",
+                label: ins.hasP99 ? "CPU P50 / P99" : "CPU P50 avg / peak",
+                value: ins.avgCpuP50Ms !== null ? `${ins.avgCpuP50Ms.toFixed(1)} ms` : "-",
+                sub: tailPeakMs !== null ? `/ ${tailPeakMs.toFixed(1)} ms peak` : undefined,
+                dotColor: "var(--chart-secondary)",
             },
             {
                 id: "errors",
@@ -953,25 +957,7 @@ export function useCostData() {
                 dotColor: ins.totalErrors > 0 ? "var(--chart-err)" : "var(--chart-hit)",
                 tone: ins.totalErrors > 0 ? "error" : "default",
             },
-            {
-                id: "cpu_p50",
-                label: "CPU P50 avg",
-                value: ins.avgCpuP50Ms !== null ? `${ins.avgCpuP50Ms.toFixed(1)} ms` : "-",
-                dotColor: "var(--chart-secondary)",
-            },
-            {
-                id: "cpu_tail",
-                label: ins.hasP99 ? "CPU P99 peak" : "CPU P50 peak",
-                value: ins.hasP99
-                    ? ins.peakCpuP99Ms !== null
-                        ? `${ins.peakCpuP99Ms.toFixed(1)} ms`
-                        : "-"
-                    : ins.peakCpuP50Ms !== null
-                      ? `${ins.peakCpuP50Ms.toFixed(1)} ms`
-                      : "-",
-            },
         ];
-        return items;
     });
 
     const webErrorHighlights = computed<ChartPointHighlight[]>(() => {
@@ -1029,18 +1015,30 @@ export function useCostData() {
         },
     );
 
-    const webDeployMarkers = computed<ChartVerticalMarker[]>(() => {
-        const list = web.value?.deployments ?? [];
-        return projectEventsToChartMarkers(
+    const webDeploymentsList = computed(
+        () =>
+            web.value?.deployments ??
+            (web.value?.latest_deployment ? [web.value.latest_deployment] : []),
+    );
+
+    const webRecentDeploys30d = computed(() =>
+        countRecentDeployments(
+            webDeploymentsList.value,
+            web.value?.fetched_at ?? web.value?.latest_deployment?.created_at,
+        ),
+    );
+
+    const webDeployMarkers = computed<ChartVerticalMarker[]>(() =>
+        projectEventsToChartMarkers(
             webChartTimestamps.value,
-            list.map((d) => ({
+            webDeploymentsList.value.map((d) => ({
                 id: d.id,
                 createdAt: d.created_at,
                 label: d.triggered_by === "secret" ? "Secret updated" : "Deployed",
                 detail: formatDateTime(d.created_at, timeZone.value),
             })),
-        );
-    });
+        ),
+    );
 
     const coreDeploymentHealthy = computed(
         () => core.value?.latest_deployment?.status.toUpperCase() === "SUCCESS",
@@ -1125,19 +1123,20 @@ export function useCostData() {
         coreSectionMeta,
         webSectionMeta,
         coreDeploymentHealthy,
+        coreRecentDeploys30d,
         coreCostDrivers,
         coreChartTitle,
         coreChartSubtitle,
         coreChartLabels,
         coreChartTooltipLabels,
         coreChartSeries,
-        coreChartLeftAxisLabel,
-        coreChartRightAxisLabel,
+        coreChartRightUnit,
         coreChartLeftAxisPrefix,
         coreChartKpis,
         coreChartReferenceLines,
         coreChartTooltipFootnotes,
         coreDeployMarkers,
+        webRecentDeploys30d,
         webChartSubtitle,
         webChartLabels,
         webChartTooltipLabels,

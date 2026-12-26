@@ -6,6 +6,7 @@ import {
     computeBurnPaceSummary,
     computeCoreCostDrivers,
     computeQuotaPeakSummary,
+    countRecentDeployments,
 } from "../shared/utils/cost-summary";
 
 function makeCore(overrides: Partial<RailwayCostSnapshot> = {}): RailwayCostSnapshot {
@@ -286,5 +287,28 @@ describe("cost-summary", () => {
             },
         ]);
         expect(tieSmall.drivers.every((d) => d.shareLabel !== "0%")).toBe(true);
+    });
+
+    test("countRecentDeployments anchors to snapshot timestamp, respects 30d boundary and clock skew, and ignores invalid dates", () => {
+        const refIso = "2026-12-27T00:00:00Z";
+        const deploys = [
+            // Exactly 30d prior -> included
+            { created_at: "2026-11-27T00:00:00Z" },
+            // 1s outside 30d window -> excluded
+            { created_at: "2026-11-26T23:59:59Z" },
+            // Slight positive clock skew (30s ahead) -> included
+            { created_at: "2026-12-27T00:00:30Z" },
+            // Far future timestamp (>60s ahead) -> excluded
+            { created_at: "2026-12-27T00:05:00Z" },
+            // Invalid timestamp -> excluded
+            { created_at: "not-a-date" },
+            // Normal recent deploy -> included
+            { created_at: "2026-12-20T12:00:00Z" },
+        ];
+
+        expect(countRecentDeployments(deploys, refIso)).toBe(3);
+        expect(countRecentDeployments([], refIso)).toBe(0);
+        expect(countRecentDeployments(deploys, undefined)).toBe(0);
+        expect(countRecentDeployments(deploys, "invalid")).toBe(0);
     });
 });

@@ -504,7 +504,7 @@ const chartDefinition = computed(() => {
                     },
                 },
             },
-            margin: { top: 10, right: rightMargin, bottom: 28, left: leftMargin },
+            margin: { top: 14, right: rightMargin, bottom: 28, left: leftMargin },
         });
     }
 
@@ -527,7 +527,7 @@ const chartDefinition = computed(() => {
             x: xScaleConfig,
             y: yScaleConfig,
         },
-        margin: { top: 10, right: 20, bottom: 28, left: leftMargin },
+        margin: { top: 14, right: 20, bottom: 28, left: leftMargin },
     });
 });
 
@@ -622,7 +622,7 @@ const tooltipCache = computed<Map<number, TooltipDisplay>>(() => {
 function noteToneClass(tone: ChartKpiTone | undefined): string {
     switch (tone) {
         case "error":
-            return "font-medium text-rose-600 dark:text-rose-400";
+            return "font-medium text-rose-700 dark:text-rose-400";
         case "warn":
             return "font-medium text-amber-700 dark:text-amber-400";
         case "ok":

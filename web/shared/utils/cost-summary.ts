@@ -270,3 +270,34 @@ export function computeCoreCostDrivers(breakdown: readonly RailwayCostBreakdownI
     });
     return { totalUsd, drivers };
 }
+
+const MS_PER_DAY = 86_400_000;
+const CLOCK_SKEW_TOLERANCE_MS = 60_000;
+
+/**
+ * Counts deployments whose `created_at` falls within the trailing `windowDays`
+ * ending at `referenceIso` (anchored to snapshot timestamps for SSR/hydration determinism).
+ */
+export function countRecentDeployments(
+    deploys: readonly { created_at: string }[],
+    referenceIso: string | undefined,
+    windowDays = 30,
+): number {
+    if (deploys.length === 0 || !referenceIso || !Number.isFinite(windowDays) || windowDays <= 0) {
+        return 0;
+    }
+    const refMs = Date.parse(referenceIso);
+    if (!Number.isFinite(refMs)) {
+        return 0;
+    }
+    const cutoff = refMs - windowDays * MS_PER_DAY;
+    const upper = refMs + CLOCK_SKEW_TOLERANCE_MS;
+    let count = 0;
+    for (const d of deploys) {
+        const ts = Date.parse(d.created_at);
+        if (Number.isFinite(ts) && ts >= cutoff && ts <= upper) {
+            count++;
+        }
+    }
+    return count;
+}

@@ -22,7 +22,7 @@ const showSkeleton = computed(
 function valueToneClass(tone: ChartKpiTone | undefined): string {
     switch (tone) {
         case "error":
-            return "text-rose-600 dark:text-rose-400";
+            return "text-rose-700 dark:text-rose-400";
         case "warn":
             return "text-amber-700 dark:text-amber-400";
         case "ok":
@@ -36,24 +36,20 @@ function valueToneClass(tone: ChartKpiTone | undefined): string {
 <template>
     <div
         v-if="props.items.length > 0 || showSkeleton"
-        class="flex flex-wrap items-baseline gap-x-6 gap-y-2.5 border-y border-neutral-100 py-2.5 dark:border-neutral-900"
-        :class="props.embedded ? 'mb-2.5' : 'mb-3'"
+        class="flex flex-wrap items-baseline gap-x-7 gap-y-2.5 border-t border-neutral-100 pt-3 pb-1 dark:border-neutral-900"
+        :class="props.embedded ? 'mb-2' : 'mb-2.5'"
         :aria-hidden="showSkeleton ? 'true' : undefined"
     >
         <template v-if="showSkeleton">
-            <div
-                v-for="idx in props.skeletonCount"
-                :key="`sk-${idx}`"
-                class="flex flex-col gap-1.5"
-            >
-                <USkeleton class="h-3 w-14 rounded-xs" />
-                <USkeleton class="h-4.5 w-20 rounded-xs" />
+            <div v-for="idx in props.skeletonCount" :key="`sk-${idx}`" class="flex flex-col gap-1">
+                <USkeleton class="h-3.5 w-18 rounded-xs" />
+                <USkeleton class="h-4.5 w-24 rounded-xs" />
             </div>
         </template>
         <template v-else>
-            <div v-for="item in props.items" :key="item.id" class="flex min-w-0 flex-col gap-1">
+            <div v-for="item in props.items" :key="item.id" class="flex min-w-0 flex-col gap-0.5">
                 <span
-                    class="text-micro text-trim whitespace-nowrap text-neutral-500 dark:text-neutral-400"
+                    class="whitespace-nowrap text-[12px]/4 text-neutral-500 dark:text-neutral-400"
                 >
                     {{ item.label }}
                 </span>
