@@ -33,19 +33,20 @@ const {
     coreSectionMeta,
     webSectionMeta,
     coreDeploymentHealthy,
+    coreRecentDeploys30d,
     coreCostDrivers,
     coreChartTitle,
     coreChartSubtitle,
     coreChartLabels,
     coreChartTooltipLabels,
     coreChartSeries,
-    coreChartLeftAxisLabel,
-    coreChartRightAxisLabel,
+    coreChartRightUnit,
     coreChartLeftAxisPrefix,
     coreChartKpis,
     coreChartReferenceLines,
     coreChartTooltipFootnotes,
     coreDeployMarkers,
+    webRecentDeploys30d,
     webChartSubtitle,
     webChartLabels,
     webChartTooltipLabels,
@@ -152,6 +153,7 @@ const {
             :time-zone="timeZone"
             :section-meta="coreSectionMeta"
             :deployment-healthy="coreDeploymentHealthy"
+            :recent-deploys-30d="coreRecentDeploys30d"
             :pending="corePending"
             :chart-pending="coreChartPending"
             :cost-drivers="coreCostDrivers"
@@ -160,8 +162,7 @@ const {
             :chart-labels="coreChartLabels"
             :chart-tooltip-labels="coreChartTooltipLabels"
             :chart-series="coreChartSeries"
-            :chart-left-axis-label="coreChartLeftAxisLabel"
-            :chart-right-axis-label="coreChartRightAxisLabel"
+            :chart-right-unit="coreChartRightUnit"
             :chart-left-axis-prefix="coreChartLeftAxisPrefix"
             :chart-kpis="coreChartKpis"
             :chart-reference-lines="coreChartReferenceLines"
@@ -173,6 +174,7 @@ const {
             :web="web"
             :time-zone="timeZone"
             :section-meta="webSectionMeta"
+            :recent-deploys-30d="webRecentDeploys30d"
             :pending="webPending"
             :chart-pending="webChartPending"
             :chart-subtitle="webChartSubtitle"

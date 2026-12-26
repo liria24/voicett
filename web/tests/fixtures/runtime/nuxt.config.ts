@@ -26,6 +26,11 @@ export default defineNuxtConfig({
             prefix: "AdminSettings",
         },
         {
+            path: `${root}app/components/admin/usage`,
+            pattern: "BreakdownsSection.vue",
+            prefix: "AdminUsage",
+        },
+        {
             path: `${root}app/components`,
             pattern:
                 "{ActivityHeatmap,AdminCard,AdminEmptyState,BrandIcon,ChartKpiStrip,LineChart,ResponsiveSegmentedControl,SegmentedControl,StackedBarChart}.vue",

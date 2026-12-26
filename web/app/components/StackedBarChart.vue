@@ -41,7 +41,6 @@ const props = withDefaults(
         tooltipLabels?: string[];
         series: StackedBarSeries[];
         unit?: string;
-        yAxisLabel?: string;
         emptyValueLabel?: string;
         kpis?: readonly ChartKpiItem[];
         expectedKpis?: number;
@@ -58,7 +57,6 @@ const props = withDefaults(
         subtitle: undefined,
         tooltipLabels: undefined,
         unit: undefined,
-        yAxisLabel: undefined,
         emptyValueLabel: undefined,
         kpis: undefined,
         expectedKpis: 0,
@@ -154,7 +152,7 @@ const chartHeight = computed(() => props.height ?? 196);
 const renderedSize = shallowRef<{ width: number; height: number } | null>(null);
 const svgWidth = computed(() => renderedSize.value?.width ?? chartWidth.value);
 const svgHeight = computed(() => renderedSize.value?.height ?? chartHeight.value);
-const marginTop = 10;
+const marginTop = 14;
 const marginRight = 16;
 const marginBottom = 26;
 
@@ -473,7 +471,7 @@ onBeforeUnmount(() => {
 function noteToneClass(tone: ChartKpiTone | undefined): string {
     switch (tone) {
         case "error":
-            return "font-medium text-rose-600 dark:text-rose-400";
+            return "font-medium text-rose-700 dark:text-rose-400";
         case "warn":
             return "font-medium text-amber-700 dark:text-amber-400";
         case "ok":
@@ -638,7 +636,7 @@ const srAnnouncement = computed(() => {
 
         <div
             v-if="showLegendInSubRow"
-            class="mb-2.5 flex flex-wrap items-center gap-x-3.5 gap-y-1 text-[12px]/4"
+            class="mt-2 mb-3 flex flex-wrap items-center gap-x-4 gap-y-1.5 text-[12px]/4"
         >
             <template v-for="s in series" :key="`sub-${s.id}`">
                 <button
@@ -697,19 +695,6 @@ const srAnnouncement = computed(() => {
                     aria-hidden="true"
                 />
                 <span class="text-trim">Error slot</span>
-            </span>
-        </div>
-
-        <div
-            v-if="yAxisLabel && (loading || labels.length > 0)"
-            class="mb-0.5 flex items-center justify-between"
-            :class="loading && labels.length === 0 ? 'opacity-0' : ''"
-            :aria-hidden="loading && labels.length === 0 ? 'true' : undefined"
-        >
-            <span
-                class="text-micro text-trim whitespace-nowrap text-neutral-500 dark:text-neutral-400"
-            >
-                {{ yAxisLabel }}
             </span>
         </div>
 

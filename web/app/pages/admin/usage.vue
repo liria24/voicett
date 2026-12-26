@@ -447,17 +447,13 @@ const requestsChartKpis = computed<ChartKpiItem[]>(() => {
             id: "total",
             label: "Total",
             value: formatNumber(s.totalRequests),
+            sub: s.totalRequests > 0 ? `${formatPercent(s.cacheHitRate)} cache` : undefined,
         },
         {
             id: "peak",
             label: "Peak",
             value: s.peakRequests > 0 ? `${formatNumber(s.peakRequests)}${s.slotUnitSuffix}` : "-",
             sub: s.peakRequests > 0 && s.peakSlotLabel ? s.peakSlotLabel : undefined,
-        },
-        {
-            id: "cache",
-            label: "Cache hit",
-            value: s.totalRequests > 0 ? formatPercent(s.cacheHitRate) : "-",
         },
         {
             id: "vcs",
@@ -508,13 +504,13 @@ const requestsTooltipFootnotes = computed<readonly (readonly ChartTooltipNote[] 
 const latencySeries = computed<ChartSeries[]>(() => [
     {
         id: "p95",
-        label: "P95",
+        label: "P95 (ms)",
         color: "var(--chart-1)",
         values: telemetryGrid.value.slots.map((s) => s.p95Ms),
     },
     {
         id: "p50",
-        label: "P50",
+        label: "P50 (ms)",
         color: "var(--chart-2)",
         values: telemetryGrid.value.slots.map((s) => s.p50Ms),
         dashed: true,
@@ -548,6 +544,7 @@ const latencyChartKpis = computed<ChartKpiItem[]>(() => {
             id: "p50",
             label: "Weighted P50",
             value: s.weightedP50Ms !== null ? `${formatNumber(s.weightedP50Ms)} ms` : "-",
+            sub: s.synthesized > 0 ? `${formatNumber(s.synthesized)} synth` : undefined,
         },
         {
             id: "p95",
@@ -561,11 +558,6 @@ const latencyChartKpis = computed<ChartKpiItem[]>(() => {
             value: s.weightedRtf !== null ? `${s.weightedRtf.toFixed(2)}x` : "-",
             dotColor: rtfDot,
             tone: rtfTone,
-        },
-        {
-            id: "synth",
-            label: "Syntheses",
-            value: formatNumber(s.synthesized),
         },
     ];
 });
@@ -691,9 +683,8 @@ const guildsPending = computed(
                 :labels="telemetryGrid.labels"
                 :tooltip-labels="telemetryGrid.tooltipLabels"
                 :series="requestsChartSeries"
-                y-axis-label="reqs"
                 :kpis="requestsChartKpis"
-                :expected-kpis="4"
+                :expected-kpis="3"
                 :show-percent-in-tooltip="true"
                 :show-legend-share="true"
                 :error-counts="requestsErrorCounts"
@@ -717,10 +708,9 @@ const guildsPending = computed(
                 :tooltip-labels="telemetryGrid.tooltipLabels"
                 :series="latencySeries"
                 unit="ms"
-                left-axis-label="ms"
                 :compact-ticks="true"
                 :kpis="latencyChartKpis"
-                :expected-kpis="4"
+                :expected-kpis="3"
                 :reference-lines="latencyReferenceLines"
                 :tooltip-footnotes="latencyTooltipFootnotes"
                 empty-value-label="No syntheses"

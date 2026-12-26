@@ -257,14 +257,8 @@ const heatmapKpis = computed<ChartKpiItem[]>(() => {
         {
             id: "total",
             label: totalDays.value >= 364 ? "Total (52w)" : `Total (${totalDays.value}d)`,
-            value: formatNumber(s.totalRequests),
-            sub: "reqs",
-        },
-        {
-            id: "daily_avg",
-            label: "Daily avg",
-            value: s.activeDays > 0 ? formatNumber(s.dailyAvgRequests) : "-",
-            sub: s.activeDays > 0 ? "/ active day" : undefined,
+            value: `${formatNumber(s.totalRequests)} reqs`,
+            sub: s.activeDays > 0 ? `${formatNumber(s.dailyAvgRequests)} / active day` : undefined,
         },
         {
             id: "peak_day",
@@ -680,7 +674,7 @@ const legendLevels: Array<0 | 1 | 2 | 3 | 4> = [0, 1, 2, 3, 4];
         <ChartKpiStrip
             :items="heatmapKpis"
             :loading="Boolean(loading) && !activity"
-            :skeleton-count="4"
+            :skeleton-count="3"
         />
 
         <div v-if="loading && !activity" aria-hidden="true">
@@ -824,7 +818,7 @@ const legendLevels: Array<0 | 1 | 2 | 3 | 4> = [0, 1, 2, 3, 4];
                         class="flex items-center justify-between gap-4"
                     >
                         <span class="text-neutral-500 dark:text-neutral-400">Errors</span>
-                        <span class="font-medium text-rose-600 dark:text-rose-400">
+                        <span class="font-medium text-rose-700 dark:text-rose-400">
                             {{ formatNumber(hoveredCell.errors) }}
                         </span>
                     </div>
