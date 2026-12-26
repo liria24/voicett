@@ -149,3 +149,54 @@ func TestSecureRuntimeDirRejectsSymlink(t *testing.T) {
 		t.Fatalf("expected mode 0700 on realDir, got %#o", perm)
 	}
 }
+
+func TestPrepareRuntimeDirsPreservesDataTraverseAndDecouplesTmp(t *testing.T) {
+	base := t.TempDir()
+	dataDir := filepath.Join(base, "data")
+	if err := os.MkdirAll(dataDir, 0o710); err != nil {
+		t.Fatalf("mkdir data: %v", err)
+	}
+	if err := os.Chmod(dataDir, 0o710); err != nil {
+		t.Fatalf("chmod data: %v", err)
+	}
+	sockPath := filepath.Join(base, "run", "voicevox", "voicevox.sock")
+	cacheDir := filepath.Join(dataDir, "voicevox", "models")
+	tmpDir := filepath.Join(base, "cache", "voicevox", "tmp")
+
+	drop := os.Geteuid() == 0
+	if err := prepareRuntimeDirs(sockPath, cacheDir, tmpDir, drop); err != nil {
+		t.Fatalf("prepareRuntimeDirs: %v", err)
+	}
+
+	// /data must retain its 0710 traverse-only mode (never loosened to 0755/0770).
+	dataInfo, err := os.Stat(dataDir)
+	if err != nil {
+		t.Fatalf("stat dataDir: %v", err)
+	}
+	if perm := dataInfo.Mode().Perm(); perm != 0o710 {
+		t.Fatalf("expected dataDir mode preserved at 0710, got %#o", perm)
+	}
+
+	wantDirMode := os.FileMode(0o700)
+	if drop {
+		wantDirMode = 0o770
+	}
+	for _, d := range []string{filepath.Dir(sockPath), cacheDir, tmpDir} {
+		fi, err := os.Stat(d)
+		if err != nil {
+			t.Fatalf("stat %s: %v", d, err)
+		}
+		if perm := fi.Mode().Perm(); perm != wantDirMode {
+			t.Fatalf("expected mode %#o on %s, got %#o", wantDirMode, d, perm)
+		}
+		if drop {
+			st, ok := fi.Sys().(*syscall.Stat_t)
+			if !ok {
+				t.Fatalf("expected *syscall.Stat_t for %s", d)
+			}
+			if int(st.Uid) != VoicevoxUID || int(st.Gid) != VoicevoxGID {
+				t.Fatalf("expected %s owned by %d:%d, got %d:%d", d, VoicevoxUID, VoicevoxGID, st.Uid, st.Gid)
+			}
+		}
+	}
+}

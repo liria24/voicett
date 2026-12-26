@@ -289,9 +289,20 @@ func (r *Router) resolveCacheOrRoute(ctx context.Context, req SynthesisRequest) 
 	}
 
 	// For streaming providers with non-100% guild volume:
-	//   - <= maxCanonicalVolumeStreamRunes (24): share canonical vol100 cache & rescale (zero TTFB penalty).
-	//   - > 24 runes (or boosted): stream directly at target volume without tandem Opus re-encoding.
-	directVolStream := isStreamProv && needsRescale && runeCount > maxCanonicalVolumeStreamRunes
+	//   1. Canonical vol100 cache was already checked above (cross-guild sharing via rescale).
+	//   2. Check exact-volume cache so repeat phrases in non-100% guilds hit in ~3-12 ms.
+	//   3. On miss, stream directly at target volume (low TTFB, no tandem Opus re-encode)
+	//      and persist under the exact-volume cache key.
+	directVolStream := isStreamProv && needsRescale
+	exactCacheKey := cacheKey
+	exactTextHash := textHash
+	if directVolStream {
+		exactCacheKey, exactTextHash = CacheKeyV3(norm)
+		if exactBlob, exactOK := r.lookupCache(ctx, exactCacheKey, now); exactOK {
+			r.telemetry.RecordForGuild(guildID, norm.Provider, true, nil, r.nowFn().Sub(start).Milliseconds(), nil, exactBlob)
+			return exactBlob, resolvedRoute{start: start}, true, nil
+		}
+	}
 
 	route := resolvedRoute{
 		norm:         norm,
@@ -314,8 +325,10 @@ func (r *Router) resolveCacheOrRoute(ctx context.Context, req SynthesisRequest) 
 		route.rescaleAfter = false
 	case directVolStream:
 		route.synthReq = norm
-		route.flightKey = fmt.Sprintf("direct|%s|spd%.2f|vol%d", cacheKey, route.synthReq.SpeedScale, route.synthReq.VolumePercent)
-		route.shouldCache = false
+		route.cacheKey = exactCacheKey
+		route.textHash = exactTextHash
+		route.flightKey = fmt.Sprintf("direct|%s|spd%.2f|vol%d", exactCacheKey, route.synthReq.SpeedScale, route.synthReq.VolumePercent)
+		route.shouldCache = r.store != nil && runeCount <= maxCacheableChunkRunes
 		route.rescaleAfter = false
 	default:
 		route.synthReq = lookupReq
@@ -497,6 +510,7 @@ func (r *Router) runStreamFlight(route resolvedRoute, f *streamFlight) {
 
 	sink := &SynthesisMetrics{}
 	synthCtx := withMetricsSink(f.ctx, sink)
+	synthCtx = withStreamPrebufferSetter(synthCtx, f.setPrebufferTarget)
 
 	var err error
 	if sp, ok := route.provider.(StreamingSpeechProvider); ok {

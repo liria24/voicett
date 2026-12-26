@@ -108,6 +108,7 @@ type udsProcessSpec struct {
 	defaultSockDir      string
 	defaultSockFile     string
 	cacheDirFn          func() string
+	tmpDirFn            func() string
 	stopGrace           time.Duration
 	startupTimeout      time.Duration
 	healthPollInterval  time.Duration

@@ -230,6 +230,13 @@ type v1TTSRequest struct {
 	Stream          bool    `json:"stream,omitempty"`
 }
 
+func (c *VoicevoxClient) activeInFlight() int {
+	c.activityMu.Lock()
+	n := c.inFlight
+	c.activityMu.Unlock()
+	return n
+}
+
 func (c *VoicevoxClient) beginActivity() func() {
 	c.activityMu.Lock()
 	c.inFlight++
@@ -544,6 +551,26 @@ func (c *VoicevoxClient) postV1TTSStream(ctx context.Context, norm SynthesisRequ
 		Stream:          true,
 	}
 
+	setPrebuffer := streamPrebufferSetterFromContext(ctx)
+	var onHeader func(http.Header)
+	if setPrebuffer != nil {
+		onHeader = func(h http.Header) {
+			raw := strings.TrimSpace(h.Get("X-VV-First-Slice-Synth-Ms"))
+			if raw == "" {
+				return
+			}
+			firstSliceMs, parseErr := strconv.ParseInt(raw, 10, 64)
+			if parseErr != nil || firstSliceMs < 0 {
+				return
+			}
+			target := streamPrebufferFastFrames
+			if firstSliceMs > adaptivePrebufferSlowSliceMs || c.activeInFlight() >= 2 {
+				target = streamPrebufferSafeFrames
+			}
+			setPrebuffer(target)
+		}
+	}
+
 	hdr, trailer, emittedAny, err := postUDSTTSStream(
 		reqCtx,
 		c.httpClient,
@@ -552,6 +579,7 @@ func (c *VoicevoxClient) postV1TTSStream(ctx context.Context, norm SynthesisRequ
 		payload,
 		"application/x-opus-le32, application/x-length-prefixed-opus, application/x-opus-framed",
 		c.applyAuth,
+		onHeader,
 		onFrame,
 	)
 	if hdr != nil {
@@ -599,6 +627,12 @@ func populateVoicevoxMetrics(sink *SynthesisMetrics, h, tr http.Header) {
 	sink.SynthMs = parseHeaderInt64(h, tr, "X-VV-Synth-Ms")
 	sink.OpusMs = parseHeaderInt64(h, tr, "X-VV-Opus-Ms")
 	sink.AudioMs = parseHeaderInt64(h, tr, "X-VV-Audio-Ms")
+	if raw := strings.TrimSpace(headerOrTrailer(h, tr, "X-VV-First-Slice-Synth-Ms")); raw != "" {
+		if v, err := strconv.ParseInt(raw, 10, 64); err == nil && v >= 0 {
+			sink.FirstSliceSynthMs = v
+			sink.FirstSliceSynthKnown = true
+		}
+	}
 	if hit := strings.TrimSpace(headerOrTrailer(h, tr, "X-VV-Slot-Hit")); hit == "1" || hit == "0" {
 		sink.SlotHit = hit == "1"
 		sink.SlotHitKnown = true

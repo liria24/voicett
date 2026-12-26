@@ -68,7 +68,7 @@ This repository and its container image bundle or integrate the following third-
 - Library: `discord/libdave` (`v1.3.0`)
 - License: MIT License (with BoringSSL / OpenSSL third-party terms as published upstream)
 
-## VOICEVOX (`ghcr.io/liry24/voicevox-go:0.6.2-minimal`)
+## VOICEVOX (`ghcr.io/liry24/voicevox-go:0.6.3-minimal`)
 
 - Bundled via multi-stage OCI copy inside the `voicett` container image and spawned only on demand as an unprivileged child process (`UID 10001`) over a UNIX domain socket.
 - Bundled artifacts:

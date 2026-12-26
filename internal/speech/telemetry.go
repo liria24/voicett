@@ -30,6 +30,7 @@ var latencyBucketBoundsMs = [latencyBucketCount]int64{
 
 type metricsSinkKey struct{}
 type telemetryGuildIDKey struct{}
+type streamPrebufferSetterKey struct{}
 
 // WithTelemetryGuildID attaches a guild ID to ctx for privacy-safe daily usage counting
 // without altering SynthesisRequest or CacheKeyV3 cross-guild cache sharing.
@@ -53,19 +54,36 @@ func TelemetryGuildIDFromContext(ctx context.Context) string {
 // SynthesisMetrics collects per-request timing/slot metadata from speech providers
 // (e.g. X-VV-* headers from voicevox-go) without allocating when telemetry is absent.
 type SynthesisMetrics struct {
-	LoadMs       int64
-	QueryMs      int64
-	SynthMs      int64
-	OpusMs       int64
-	AudioMs      int64
-	SemWaitMs    int64
-	SpawnMs      int64
-	TTFBMs       int64
-	TTFBKnown    bool
-	Streamed     bool
-	SlotHit      bool
-	SlotHitKnown bool
-	ModelID      string
+	LoadMs               int64
+	QueryMs              int64
+	SynthMs              int64
+	OpusMs               int64
+	AudioMs              int64
+	SemWaitMs            int64
+	SpawnMs              int64
+	FirstSliceSynthMs    int64
+	FirstSliceSynthKnown bool
+	TTFBMs               int64
+	TTFBKnown            bool
+	Streamed             bool
+	SlotHit              bool
+	SlotHitKnown         bool
+	ModelID              string
+}
+
+func withStreamPrebufferSetter(ctx context.Context, fn func(int)) context.Context {
+	if fn == nil {
+		return ctx
+	}
+	return context.WithValue(ctx, streamPrebufferSetterKey{}, fn)
+}
+
+func streamPrebufferSetterFromContext(ctx context.Context) func(int) {
+	if ctx == nil {
+		return nil
+	}
+	fn, _ := ctx.Value(streamPrebufferSetterKey{}).(func(int))
+	return fn
 }
 
 func withMetricsSink(ctx context.Context, sink *SynthesisMetrics) context.Context {

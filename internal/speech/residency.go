@@ -13,8 +13,8 @@ import (
 
 const (
 	// DefaultRecentVVMWindow bounds the sliding window of distinct VOICEVOX models counted for MaxSlots.
-	// Exceeds BaseIdleTTL (90s) + IdleExitTTL (15s) so active models never expire from tracking prematurely.
-	DefaultRecentVVMWindow = 3 * time.Minute
+	// Exceeds BaseIdleTTL (600s) + IdleExitTTL (15s) so active models never expire from tracking prematurely.
+	DefaultRecentVVMWindow = 12 * time.Minute
 	// DefaultDemoteDelay delays tier/slot demotions to avoid thrashing across brief VC reconnects.
 	DefaultDemoteDelay = 20 * time.Second
 	// DefaultParentReserveMB is reserved for the parent Go process when GOMEMLIMIT is unset.
@@ -232,12 +232,12 @@ func (c *ResidencyController) computePolicyLocked(activeVCs int, recentVVMs int)
 		}
 	case activeVCs <= 2:
 		tier = TierEco
-		// Allow MaxSlots=2 from the start in TierEco (BaseSlots=1, BurstIdleTTL=20s):
-		// single-speaker VCs consume 0 extra RAM (slot 2 stays empty), while 2-speaker
-		// alternation avoids first-switch eviction+reload thrashing before RecordVoicevoxModel runs.
+		// Allow MaxSlots=5 from the start in TierEco (BaseSlots=1, BaseTTL=600s, BurstTTL=300s):
+		// single-speaker VCs consume 0 extra RAM (unused slots stay empty), while multi-speaker
+		// conversations keep up to 5 VVMs resident without eviction/reload thrashing.
 		policy = VoicevoxPoolPolicy{
 			BaseSlots:           1,
-			MaxSlots:            2,
+			MaxSlots:            DefaultVoicevoxMaxSlots,
 			BaseIdleTTLSeconds:  DefaultVoicevoxBaseIdleTTL.Seconds(),
 			BurstIdleTTLSeconds: DefaultVoicevoxBurstIdleTTL.Seconds(),
 			MinDwellTTLSeconds:  DefaultVoicevoxMinDwellTTL.Seconds(),
@@ -247,13 +247,15 @@ func (c *ResidencyController) computePolicyLocked(activeVCs int, recentVVMs int)
 		}
 	case activeVCs <= 7:
 		tier = TierWarm
+		// Strictly monotonic relative to TierEco so promoting 2 -> 3 VCs never triggers
+		// downward slot/TTL/RSS inversion evictions.
 		policy = VoicevoxPoolPolicy{
 			BaseSlots:           2,
-			MaxSlots:            clampInt(recentVVMs, 2, 4),
-			BaseIdleTTLSeconds:  120,
-			BurstIdleTTLSeconds: 45,
+			MaxSlots:            clampInt(recentVVMs, DefaultVoicevoxMaxSlots, 6),
+			BaseIdleTTLSeconds:  DefaultVoicevoxBaseIdleTTL.Seconds(),
+			BurstIdleTTLSeconds: DefaultVoicevoxBurstIdleTTL.Seconds(),
 			MinDwellTTLSeconds:  20,
-			MaxRSSMB:            480,
+			MaxRSSMB:            max(c.baseMaxRSSMB, 720),
 			PurgeOnEvict:        true,
 			FreeOSMemOnIdle:     true,
 		}
@@ -261,11 +263,11 @@ func (c *ResidencyController) computePolicyLocked(activeVCs int, recentVVMs int)
 		tier = TierScale
 		policy = VoicevoxPoolPolicy{
 			BaseSlots:           2,
-			MaxSlots:            clampInt(recentVVMs, 3, 6),
-			BaseIdleTTLSeconds:  150,
-			BurstIdleTTLSeconds: 50,
+			MaxSlots:            clampInt(recentVVMs, DefaultVoicevoxMaxSlots, 6),
+			BaseIdleTTLSeconds:  DefaultVoicevoxBaseIdleTTL.Seconds(),
+			BurstIdleTTLSeconds: DefaultVoicevoxBurstIdleTTL.Seconds(),
 			MinDwellTTLSeconds:  20,
-			MaxRSSMB:            640,
+			MaxRSSMB:            max(c.baseMaxRSSMB, 768),
 			PurgeOnEvict:        true,
 			FreeOSMemOnIdle:     false,
 		}

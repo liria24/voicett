@@ -108,10 +108,13 @@ func OpenWithOptions(ctx context.Context, dataDir string, opts ...OpenOption) (*
 	if err != nil {
 		return nil, fmt.Errorf("store: resolve dataDir: %w", err)
 	}
-	if err := os.MkdirAll(absDir, 0o700); err != nil {
+	// Use 0710 (root:root, group traverse-only) so the unprivileged voicevox-go child
+	// (UID 10001, GID 0) can traverse into <dataDir>/voicevox/models without being able
+	// to list <dataDir> or read 0600 SQLite/handoff files.
+	if err := os.MkdirAll(absDir, 0o710); err != nil {
 		return nil, fmt.Errorf("store: mkdir %s: %w", absDir, err)
 	}
-	_ = os.Chmod(absDir, 0o700)
+	_ = os.Chmod(absDir, 0o710)
 
 	mainPath := filepath.Join(absDir, "voicett.db")
 	cachePath := filepath.Join(absDir, "audio_cache.db")

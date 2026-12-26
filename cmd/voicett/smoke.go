@@ -357,12 +357,22 @@ func runSmoke() error {
 	envCheck := "skipped (EACCES)"
 	if child.EnvironReadable {
 		envCheck = "verified"
+		var vvTmpDir, vvCacheDir string
 		for _, kv := range child.Environ {
 			for _, forbidden := range []string{"DISCORD_TOKEN=", "TELEMETRY_BEARER_TOKEN=", "VOICEVOX_API_KEY="} {
 				if strings.HasPrefix(kv, forbidden) {
 					return fmt.Errorf("secret leaked to voicevox-go environ: %s", forbidden)
 				}
 			}
+			if v, ok := strings.CutPrefix(kv, "TMPDIR="); ok {
+				vvTmpDir = v
+			}
+			if v, ok := strings.CutPrefix(kv, "VV_LAZY_CACHE_DIR="); ok {
+				vvCacheDir = v
+			}
+		}
+		if vvTmpDir != "" && vvCacheDir != "" && vvTmpDir == vvCacheDir {
+			return fmt.Errorf("expected voicevox-go TMPDIR decoupled from VV_LAZY_CACHE_DIR, both=%q", vvTmpDir)
 		}
 	}
 	fmt.Printf("smoke: voicevox OK (%d opus bytes, pid=%d, uid=%d, allocator=%s, max_slots=%d, base_idle_ttl=%.0fs, env=%s)\n",

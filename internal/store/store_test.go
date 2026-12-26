@@ -461,8 +461,8 @@ func TestStoreRestrictivePermissions(t *testing.T) {
 	if err != nil {
 		t.Fatalf("stat dataDir: %v", err)
 	}
-	if perm := di.Mode().Perm(); perm != 0o700 {
-		t.Fatalf("expected dataDir mode 0700, got %#o", perm)
+	if perm := di.Mode().Perm(); perm != 0o710 {
+		t.Fatalf("expected dataDir mode 0710, got %#o", perm)
 	}
 	for _, name := range []string{"voicett.db", "audio_cache.db"} {
 		fi, err := os.Stat(filepath.Join(dir, name))
