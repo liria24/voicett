@@ -34,7 +34,7 @@ import type { CloudflareRangeSpec } from "./cloudflare-calc";
 
 const CLOUDFLARE_GRAPHQL_ENDPOINT = "https://api.cloudflare.com/client/v4/graphql";
 const CLOUDFLARE_API_BASE = "https://api.cloudflare.com/client/v4";
-const CLOUDFLARE_CACHE_PREFIX = "/__internal-cache/cloudflare-cost-v3";
+const CLOUDFLARE_CACHE_PREFIX = "/__internal-cache/cloudflare-cost-v4";
 const DEFAULT_SCRIPT_NAME = "voicett-web";
 const CLOUDFLARE_TIMEOUT_MS = 8_000;
 const CLOUDFLARE_CACHE_TTL_MS = 120_000;
@@ -174,7 +174,7 @@ query WebCostMetrics(
       ) {
         dimensions { ${spec.dimension} }
         sum { requests errors }
-        quantiles { cpuTimeP50 }
+        quantiles { cpuTimeP50 cpuTimeP99 }
       }
       d1Analytics: d1AnalyticsAdaptiveGroups(
         limit: 100
@@ -252,7 +252,7 @@ query WebWorkersSeries(
       ) {
         dimensions { ${spec.dimension} }
         sum { requests errors }
-        quantiles { cpuTimeP50 }
+        quantiles { cpuTimeP50 cpuTimeP99 }
       }
     }
   }

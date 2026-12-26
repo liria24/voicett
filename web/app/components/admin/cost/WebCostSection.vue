@@ -1,5 +1,10 @@
 <script setup lang="ts">
 import type { CloudflareCostSnapshot } from "~~/shared/types/cloudflare";
+import type {
+    ChartKpiItem,
+    ChartPointHighlight,
+    ChartTooltipNote,
+} from "~~/shared/types/dashboard";
 import {
     formatBytes,
     formatCompactNumber,
@@ -13,12 +18,17 @@ import type { ChartSeries, ChartVerticalMarker } from "~/components/LineChart.vu
 const props = defineProps<{
     web: CloudflareCostSnapshot | null;
     timeZone: string;
-    timeZoneLabel: string;
     sectionMeta: string;
     pending: boolean;
     chartPending: boolean;
+    chartSubtitle: string;
     chartLabels: string[];
+    chartTooltipLabels: string[];
     chartSeries: ChartSeries[];
+    chartKpis: readonly ChartKpiItem[];
+    errorHighlights: readonly ChartPointHighlight[];
+    extraLegendBadge: { label: string; dotColor: string; yAxis?: "left" | "right" } | null;
+    chartTooltipFootnotes: readonly (readonly ChartTooltipNote[] | null)[];
     deployMarkers: ChartVerticalMarker[];
 }>();
 
@@ -264,11 +274,20 @@ function formatTriggerLabel(raw: string | undefined): string {
             <div class="mt-6">
                 <LineChart
                     title="Requests & CPU"
-                    :subtitle="timeZoneLabel"
+                    :subtitle="chartSubtitle"
                     :labels="chartLabels"
+                    :tooltip-labels="chartTooltipLabels"
                     :series="chartSeries"
                     unit="reqs"
                     right-unit="ms"
+                    left-axis-label="reqs"
+                    right-axis-label="ms"
+                    :compact-ticks="true"
+                    :kpis="chartKpis"
+                    :expected-kpis="4"
+                    :point-highlights="errorHighlights"
+                    :extra-legend-badge="extraLegendBadge"
+                    :tooltip-footnotes="chartTooltipFootnotes"
                     :markers="deployMarkers"
                     marker-legend-label="Deploy"
                     :aspect-width="1040"

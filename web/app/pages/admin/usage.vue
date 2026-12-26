@@ -1,11 +1,18 @@
 <script setup lang="ts">
-import type { OverviewEnvelope } from "~~/shared/types/dashboard";
+import type {
+    ChartKpiItem,
+    ChartReferenceLine,
+    ChartTooltipNote,
+    OverviewEnvelope,
+} from "~~/shared/types/dashboard";
 import type {
     AdminDailyActivityResponse,
     AdminGuildsResponse,
     AdminTimeSeriesResponse,
     TimeRange,
 } from "~~/shared/types/voicett";
+import { computeUsageRangeSummary } from "~~/shared/utils/chart-insights";
+import { formatNumber, formatPercent } from "~~/shared/utils/format";
 import { buildContiguousTelemetryGrid } from "~~/shared/utils/timeseries-grid";
 
 import type { UsageCacheSummary } from "~/components/admin/usage/BreakdownsSection.vue";
@@ -34,6 +41,7 @@ interface UsageInitialPayload {
 }
 
 const selectedRange = ref<TimeRange>("7d");
+const requestsChartMode = ref<"engine" | "outcome">("engine");
 const errorMessage = ref<string | null>(null);
 const { timeZone, timeZoneLabel } = useAdminTimeZone();
 
@@ -41,6 +49,11 @@ const rangeOptions: readonly SegmentedOption<TimeRange>[] = [
     { value: "24h", label: "24h" },
     { value: "7d", label: "7d" },
     { value: "30d", label: "30d" },
+];
+
+const requestsModeOptions: readonly SegmentedOption<"engine" | "outcome">[] = [
+    { value: "engine", label: "Engine" },
+    { value: "outcome", label: "Outcome" },
 ];
 
 const reqFetch = useRequestFetch();
@@ -363,28 +376,134 @@ const telemetryGrid = computed(() =>
     buildContiguousTelemetryGrid(series.value, selectedRange.value, timeZone.value),
 );
 
+const usageSummary = computed(() =>
+    computeUsageRangeSummary(telemetryGrid.value, selectedRange.value),
+);
+
 const chartSubtitle = computed(() => `${selectedRange.value} · ${timeZoneLabel.value}`);
 
-const providerVolumeSeries = computed<StackedBarSeries[]>(() => [
-    {
-        id: "voicevox",
-        label: "VOICEVOX",
-        color: "var(--chart-1)",
-        values: telemetryGrid.value.slots.map((s) => s.voicevoxRequests),
-    },
-    {
-        id: "chibi",
-        label: "Chibi-TTS",
-        color: "var(--chart-2)",
-        values: telemetryGrid.value.slots.map((s) => s.chibiRequests),
-    },
-    {
-        id: "openjtalk",
-        label: "Open JTalk",
-        color: "var(--chart-3)",
-        values: telemetryGrid.value.slots.map((s) => s.openjtalkRequests),
-    },
-]);
+const requestsChartTitle = computed(() =>
+    requestsChartMode.value === "engine" ? "Requests by engine" : "Requests by outcome",
+);
+
+const requestsChartSeries = computed<StackedBarSeries[]>(() => {
+    if (requestsChartMode.value === "outcome") {
+        return [
+            {
+                id: "cache_hits",
+                label: "Cache hit",
+                color: "var(--chart-hit)",
+                values: telemetryGrid.value.slots.map((s) => s.cacheHits),
+            },
+            {
+                id: "synthesized",
+                label: "Synthesized",
+                color: "var(--chart-1)",
+                values: telemetryGrid.value.slots.map((s) => s.synthesizedRequests),
+            },
+            {
+                id: "errors",
+                label: "Errors",
+                color: "var(--chart-err)",
+                values: telemetryGrid.value.slots.map((s) => s.errors),
+            },
+        ];
+    }
+    return [
+        {
+            id: "voicevox",
+            label: "VOICEVOX",
+            color: "var(--chart-1)",
+            values: telemetryGrid.value.slots.map((s) => s.voicevoxRequests),
+        },
+        {
+            id: "chibi",
+            label: "Chibi-TTS",
+            color: "var(--chart-2)",
+            values: telemetryGrid.value.slots.map((s) => s.chibiRequests),
+        },
+        {
+            id: "openjtalk",
+            label: "Open JTalk",
+            color: "var(--chart-3)",
+            values: telemetryGrid.value.slots.map((s) => s.openjtalkRequests),
+        },
+    ];
+});
+
+const requestsErrorCounts = computed<readonly number[] | undefined>(() =>
+    requestsChartMode.value === "engine"
+        ? telemetryGrid.value.slots.map((s) => s.errors)
+        : undefined,
+);
+
+const requestsChartKpis = computed<ChartKpiItem[]>(() => {
+    if (!telemetryGrid.value.hasData) {
+        return [];
+    }
+    const s = usageSummary.value;
+    const items: ChartKpiItem[] = [
+        {
+            id: "total",
+            label: "Total",
+            value: formatNumber(s.totalRequests),
+        },
+        {
+            id: "peak",
+            label: "Peak",
+            value: s.peakRequests > 0 ? `${formatNumber(s.peakRequests)}${s.slotUnitSuffix}` : "-",
+            sub: s.peakRequests > 0 && s.peakSlotLabel ? s.peakSlotLabel : undefined,
+        },
+        {
+            id: "cache",
+            label: "Cache hit",
+            value: s.totalRequests > 0 ? formatPercent(s.cacheHitRate) : "-",
+        },
+        {
+            id: "vcs",
+            label: "Peak VCs",
+            value: formatNumber(s.peakActiveVcs),
+        },
+    ];
+    if (s.errors > 0) {
+        items.push({
+            id: "errors",
+            label: "Errors",
+            value: formatNumber(s.errors),
+            sub: `(${formatPercent(s.errorRate)})`,
+            dotColor: "var(--chart-err)",
+            tone: "error",
+        });
+    }
+    return items;
+});
+
+const requestsTooltipFootnotes = computed<readonly (readonly ChartTooltipNote[] | null)[]>(() =>
+    telemetryGrid.value.slots.map((slot) => {
+        if (slot.requests <= 0) {
+            return null;
+        }
+        const notes: ChartTooltipNote[] = [];
+        if (requestsChartMode.value === "engine") {
+            notes.push({
+                label: "Cache",
+                value: formatPercent(slot.cacheHits / slot.requests, 0),
+            });
+        }
+        if (slot.peakActiveVcs > 0) {
+            notes.push({
+                value: `${slot.peakActiveVcs} ${slot.peakActiveVcs === 1 ? "VC" : "VCs"}`,
+            });
+        }
+        if (requestsChartMode.value === "engine" && slot.errors > 0) {
+            notes.push({
+                value: `${formatNumber(slot.errors)} err`,
+                tone: "error",
+            });
+        }
+        return notes.length > 0 ? notes : null;
+    }),
+);
 
 const latencySeries = computed<ChartSeries[]>(() => [
     {
@@ -401,6 +520,89 @@ const latencySeries = computed<ChartSeries[]>(() => [
         dashed: true,
     },
 ]);
+
+const latencyChartKpis = computed<ChartKpiItem[]>(() => {
+    if (!telemetryGrid.value.hasData) {
+        return [];
+    }
+    const s = usageSummary.value;
+    const rtfDot =
+        s.weightedRtf === null
+            ? undefined
+            : s.weightedRtf >= 1
+              ? "var(--chart-err)"
+              : s.weightedRtf >= 0.8
+                ? "var(--chart-warn)"
+                : "var(--chart-hit)";
+    const rtfTone =
+        s.weightedRtf === null
+            ? "default"
+            : s.weightedRtf >= 1
+              ? "error"
+              : s.weightedRtf >= 0.8
+                ? "warn"
+                : "default";
+
+    return [
+        {
+            id: "p50",
+            label: "Weighted P50",
+            value: s.weightedP50Ms !== null ? `${formatNumber(s.weightedP50Ms)} ms` : "-",
+        },
+        {
+            id: "p95",
+            label: "Peak P95",
+            value: s.peakP95Ms !== null ? `${formatNumber(s.peakP95Ms)} ms` : "-",
+            sub: s.peakP95SlotLabel ?? undefined,
+        },
+        {
+            id: "rtf",
+            label: "Avg RTF",
+            value: s.weightedRtf !== null ? `${s.weightedRtf.toFixed(2)}x` : "-",
+            dotColor: rtfDot,
+            tone: rtfTone,
+        },
+        {
+            id: "synth",
+            label: "Syntheses",
+            value: formatNumber(s.synthesized),
+        },
+    ];
+});
+
+const latencyReferenceLines = computed<ChartReferenceLine[]>(() => {
+    const p50 = usageSummary.value.weightedP50Ms;
+    if (p50 === null || p50 <= 0) {
+        return [];
+    }
+    return [
+        {
+            id: "avg-p50",
+            value: p50,
+            label: `avg P50 ${formatNumber(p50)} ms`,
+            color: "var(--chart-2)",
+        },
+    ];
+});
+
+const latencyTooltipFootnotes = computed<readonly (readonly ChartTooltipNote[] | null)[]>(() =>
+    telemetryGrid.value.slots.map((slot) => {
+        if (slot.p50Ms === null && slot.p95Ms === null) {
+            return null;
+        }
+        const parts: string[] = [];
+        if (slot.synthesizedRequests > 0) {
+            parts.push(`${formatNumber(slot.synthesizedRequests)} synth`);
+        }
+        if (slot.rtf !== null && slot.rtf > 0) {
+            parts.push(`RTF ${slot.rtf.toFixed(2)}x`);
+        }
+        if (slot.peakActiveVcs > 0) {
+            parts.push(`${slot.peakActiveVcs} ${slot.peakActiveVcs === 1 ? "VC" : "VCs"}`);
+        }
+        return parts.length > 0 ? [{ value: parts.join(" · ") }] : null;
+    }),
+);
 
 const rangeCacheSummary = computed<UsageCacheSummary | null>(() => {
     const rawBuckets = series.value?.buckets;
@@ -484,14 +686,30 @@ const guildsPending = computed(
 
         <div class="mt-6 grid grid-cols-1 gap-6 lg:grid-cols-2">
             <StackedBarChart
-                title="Requests by engine"
+                :title="requestsChartTitle"
                 :subtitle="chartSubtitle"
                 :labels="telemetryGrid.labels"
                 :tooltip-labels="telemetryGrid.tooltipLabels"
-                :series="providerVolumeSeries"
+                :series="requestsChartSeries"
+                y-axis-label="reqs"
+                :kpis="requestsChartKpis"
+                :expected-kpis="4"
+                :show-percent-in-tooltip="true"
+                :show-legend-share="true"
+                :error-counts="requestsErrorCounts"
+                :tooltip-footnotes="requestsTooltipFootnotes"
                 empty-value-label="No requests"
                 :loading="seriesPending"
-            />
+            >
+                <template #controls>
+                    <SegmentedControl
+                        v-model="requestsChartMode"
+                        :options="requestsModeOptions"
+                        label="Requests breakdown view"
+                        size="xs"
+                    />
+                </template>
+            </StackedBarChart>
             <LineChart
                 title="Synthesis latency"
                 :subtitle="chartSubtitle"
@@ -499,6 +717,12 @@ const guildsPending = computed(
                 :tooltip-labels="telemetryGrid.tooltipLabels"
                 :series="latencySeries"
                 unit="ms"
+                left-axis-label="ms"
+                :compact-ticks="true"
+                :kpis="latencyChartKpis"
+                :expected-kpis="4"
+                :reference-lines="latencyReferenceLines"
+                :tooltip-footnotes="latencyTooltipFootnotes"
                 empty-value-label="No syntheses"
                 :loading="seriesPending"
             />

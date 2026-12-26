@@ -6,6 +6,11 @@ import type {
     RailwayMetricSeries,
     RailwayVolumeStatus,
 } from "../../../shared/types/railway";
+import {
+    RAILWAY_MONTHLY_USD_PER_GB,
+    RAILWAY_MONTHLY_USD_PER_VCPU,
+    RAILWAY_MONTHLY_USD_PER_VOLUME_GB,
+} from "../../../shared/utils/cost-summary";
 import { isRecord } from "../env";
 
 export const ROLLING_RUN_RATE_WINDOW_MS = 7 * 24 * 3600 * 1000;
@@ -29,9 +34,21 @@ export const METRIC_MEASUREMENTS = ["CPU_USAGE", "MEMORY_USAGE_GB"] as const;
 // 30-day baseline = 43,200 minutes
 const MINUTES_PER_30D_MONTH = 30 * 24 * 60;
 const RAILWAY_UNIT_META: Record<string, { label: string; unit: string; usdPerUnit: number }> = {
-    CPU_USAGE: { label: "vCPU", unit: "vCPU·min", usdPerUnit: 20 / MINUTES_PER_30D_MONTH },
-    MEMORY_USAGE_GB: { label: "Memory", unit: "GB·min", usdPerUnit: 10 / MINUTES_PER_30D_MONTH },
-    DISK_USAGE_GB: { label: "Volume", unit: "GB·min", usdPerUnit: 0.15 / MINUTES_PER_30D_MONTH },
+    CPU_USAGE: {
+        label: "vCPU",
+        unit: "vCPU·min",
+        usdPerUnit: RAILWAY_MONTHLY_USD_PER_VCPU / MINUTES_PER_30D_MONTH,
+    },
+    MEMORY_USAGE_GB: {
+        label: "Memory",
+        unit: "GB·min",
+        usdPerUnit: RAILWAY_MONTHLY_USD_PER_GB / MINUTES_PER_30D_MONTH,
+    },
+    DISK_USAGE_GB: {
+        label: "Volume",
+        unit: "GB·min",
+        usdPerUnit: RAILWAY_MONTHLY_USD_PER_VOLUME_GB / MINUTES_PER_30D_MONTH,
+    },
     NETWORK_TX_GB: { label: "Network egress", unit: "GB", usdPerUnit: 0.05 },
     NETWORK_RX_GB: { label: "Network ingress", unit: "GB", usdPerUnit: 0 },
 };

@@ -42,12 +42,12 @@ function createCloudflareMockFetch(): {
                                         {
                                             dimensions: { datetimeHour: "2026-12-23T12:00:00Z" },
                                             sum: { requests: 410, errors: 0 },
-                                            quantiles: { cpuTimeP50: 3_800 },
+                                            quantiles: { cpuTimeP50: 3_800, cpuTimeP99: 14_200 },
                                         },
                                         {
                                             dimensions: { datetimeHour: "2026-12-23T13:00:00Z" },
                                             sum: { requests: 520, errors: 1 },
-                                            quantiles: { cpuTimeP50: 5_200 },
+                                            quantiles: { cpuTimeP50: 5_200, cpuTimeP99: 21_500 },
                                         },
                                     ],
                                     d1Analytics: [
@@ -146,6 +146,8 @@ describe("Cloudflare Web cost & metrics client", () => {
         expect(snap1.d1?.rows_read).toBe(17_750);
         expect(snap1.metrics.length).toBe(2);
         expect(snap1.metrics[0]?.cpu_p50_ms).toBe(3.8);
+        expect(snap1.metrics[0]?.cpu_p99_ms).toBe(14.2);
+        expect(snap1.metrics[1]?.cpu_p99_ms).toBe(21.5);
         expect(snap1.deployments.length).toBe(2);
         expect(snap1.latest_deployment?.id).toBe("cf-dep-1");
         expect(snap1.latest_deployment?.triggered_by).toBe("deployment");

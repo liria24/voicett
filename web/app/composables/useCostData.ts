@@ -1,17 +1,40 @@
 import type { CloudflareCostSnapshot } from "~~/shared/types/cloudflare";
-import type { ChartSeries, ChartVerticalMarker, SegmentedOption } from "~~/shared/types/dashboard";
+import type {
+    ChartKpiItem,
+    ChartPointHighlight,
+    ChartReferenceLine,
+    ChartSeries,
+    ChartTooltipNote,
+    ChartVerticalMarker,
+    SegmentedOption,
+} from "~~/shared/types/dashboard";
 import { COST_RANGES } from "~~/shared/types/railway";
 import type { CostRange, RailwayCostSnapshot } from "~~/shared/types/railway";
-import { mergeDualMetricSeries, projectEventsToChartMarkers } from "~~/shared/utils/chart-markers";
+import { formatPointValue } from "~~/shared/utils/chart-format";
+import {
+    computeCoreChartInsights,
+    computeWebChartInsights,
+    formatMemoryAmountFromGb,
+} from "~~/shared/utils/chart-insights";
+import {
+    alignCloudflareMetricSeries,
+    mergeDualMetricSeries,
+    projectEventsToChartMarkers,
+} from "~~/shared/utils/chart-markers";
 import {
     computeBurnPaceSummary,
+    computeCoreCostDrivers,
     computeQuotaPeakSummary,
     formatQuotaPercent,
 } from "~~/shared/utils/cost-summary";
 import type { MetricStatusDot } from "~~/shared/utils/cost-summary";
 import {
+    formatCalendarDayUtc,
+    formatCompactNumber,
     formatCycleRange,
     formatDateTime,
+    formatNumber,
+    formatPercent,
     formatRailwayPlan,
     formatRunRateWindow,
     formatShortTime,
@@ -29,6 +52,8 @@ const NON_LIVE_RAILWAY_DEPLOY_STATUSES = new Set([
     "WAITING",
 ]);
 
+export type CoreChartMode = "resource" | "cost";
+
 export const COST_RANGE_OPTIONS: readonly SegmentedOption<CostRange>[] = [
     { value: "1h", label: "1h" },
     { value: "6h", label: "6h" },
@@ -36,6 +61,11 @@ export const COST_RANGE_OPTIONS: readonly SegmentedOption<CostRange>[] = [
     { value: "3d", label: "3d" },
     { value: "7d", label: "7d" },
     { value: "30d", label: "30d" },
+];
+
+export const CORE_CHART_MODE_OPTIONS: readonly SegmentedOption<CoreChartMode>[] = [
+    { value: "resource", label: "CPU & Memory" },
+    { value: "cost", label: "Est. $/mo pace" },
 ];
 
 interface PrefetchResult {
@@ -65,6 +95,7 @@ function buildInitialRangeMap<T>(
 
 export function useCostData() {
     const selectedRange = ref<CostRange>("24h");
+    const coreChartMode = ref<CoreChartMode>("resource");
     const errorMessage = ref<string | null>(null);
     const { handleAuthFailure, handleFetchError } = useAdminAuth();
     const { timeZone, timeZoneLabel } = useAdminTimeZone();
@@ -584,30 +615,25 @@ export function useCostData() {
         ),
     );
 
+    const coreChartSubtitle = computed(() => `${selectedRange.value} · ${timeZoneLabel.value}`);
+
     const coreChartLabels = computed(() =>
         mergedCoreMetrics.value.timestamps.map((ts) =>
             formatShortTime(ts, selectedRange.value, timeZone.value),
         ),
     );
 
-    const coreChartSeries = computed<ChartSeries[]>(() => [
-        {
-            id: "cpu",
-            label: "CPU (vCPU)",
-            color: "var(--chart-1)",
-            values: mergedCoreMetrics.value.leftValues,
-            yAxis: "left",
-            unit: "vCPU",
-        },
-        {
-            id: "memory",
-            label: "Memory (GB)",
-            color: "var(--chart-secondary)",
-            values: mergedCoreMetrics.value.rightValues,
-            yAxis: "right",
-            unit: "GB",
-        },
-    ]);
+    const coreChartTooltipLabels = computed(() =>
+        mergedCoreMetrics.value.timestamps.map((ts) =>
+            formatDateTime(new Date(ts * 1000).toISOString(), timeZone.value),
+        ),
+    );
+
+    const coreInsights = computed(() =>
+        computeCoreChartInsights(mergedCoreMetrics.value, core.value?.billing?.cycle_days ?? 30),
+    );
+
+    const coreCostDrivers = computed(() => computeCoreCostDrivers(core.value?.breakdown ?? []));
 
     const coreDeployMarkers = computed<ChartVerticalMarker[]>(() => {
         const list =
@@ -627,38 +653,381 @@ export function useCostData() {
         );
     });
 
-    const mergedWebMetrics = computed(() => {
-        const pts = activeWebRange.value?.metrics ?? [];
-        return mergeDualMetricSeries(
-            pts.map((p) => ({ ts: p.ts, value: p.requests })),
-            pts.map((p) => ({ ts: p.ts, value: p.cpu_p50_ms })),
-        );
+    const coreChartTitle = computed(() =>
+        coreChartMode.value === "cost" ? "Estimated compute pace" : "CPU & Memory",
+    );
+
+    const coreChartLeftAxisLabel = computed(() =>
+        coreChartMode.value === "cost" ? "$/mo" : "vCPU",
+    );
+
+    const coreChartRightAxisLabel = computed(() =>
+        coreChartMode.value === "cost" ? undefined : coreInsights.value.memoryUnit,
+    );
+
+    const coreChartLeftAxisPrefix = computed(() =>
+        coreChartMode.value === "cost" ? "$" : undefined,
+    );
+
+    const coreChartSeries = computed<ChartSeries[]>(() => {
+        const ins = coreInsights.value;
+        if (coreChartMode.value === "cost") {
+            return [
+                {
+                    id: "total_usd",
+                    label: "Total ($/mo)",
+                    color: "var(--chart-1)",
+                    values: ins.totalUsdMoValues,
+                    yAxis: "left",
+                    unit: "/mo",
+                    unitPrefix: "$",
+                },
+                {
+                    id: "mem_usd",
+                    label: "Memory ($/mo)",
+                    color: "var(--chart-secondary)",
+                    values: ins.memUsdMoValues,
+                    yAxis: "left",
+                    unit: "/mo",
+                    unitPrefix: "$",
+                },
+                {
+                    id: "cpu_usd",
+                    label: "CPU ($/mo)",
+                    color: "var(--chart-2)",
+                    values: ins.cpuUsdMoValues,
+                    yAxis: "left",
+                    unit: "/mo",
+                    unitPrefix: "$",
+                    dashed: true,
+                    fill: false,
+                },
+            ];
+        }
+        return [
+            {
+                id: "cpu",
+                label: "CPU (vCPU)",
+                color: "var(--chart-1)",
+                values: mergedCoreMetrics.value.leftValues,
+                yAxis: "left",
+                unit: "vCPU",
+            },
+            {
+                id: "memory",
+                label: `Memory (${ins.memoryUnit})`,
+                color: "var(--chart-secondary)",
+                values: ins.memoryDisplayValues,
+                yAxis: "right",
+                unit: ins.memoryUnit,
+            },
+        ];
     });
 
-    const webChartTimestamps = computed(() => mergedWebMetrics.value.timestamps);
+    const coreChartKpis = computed<ChartKpiItem[]>(() => {
+        const ins = coreInsights.value;
+        if (!ins.hasData) {
+            return [];
+        }
+        if (coreChartMode.value === "cost") {
+            const items: ChartKpiItem[] = [
+                {
+                    id: "avg_pace",
+                    label: "Avg run-rate",
+                    value: ins.avgTotalUsdMo !== null ? `${formatUsd(ins.avgTotalUsdMo)}/mo` : "-",
+                },
+                {
+                    id: "peak_pace",
+                    label: "Peak pace",
+                    value:
+                        ins.peakTotalUsdMo !== null ? `${formatUsd(ins.peakTotalUsdMo)}/mo` : "-",
+                },
+                {
+                    id: "mem_cost",
+                    label: "Memory cost",
+                    value: ins.avgMemUsdMo !== null ? `${formatUsd(ins.avgMemUsdMo)}/mo` : "-",
+                    sub: ins.memCostSharePct !== null ? `(${ins.memCostSharePct}%)` : undefined,
+                    dotColor: "var(--chart-secondary)",
+                },
+                {
+                    id: "cpu_cost",
+                    label: "CPU cost",
+                    value: ins.avgCpuUsdMo !== null ? `${formatUsd(ins.avgCpuUsdMo)}/mo` : "-",
+                    sub: ins.cpuCostSharePct !== null ? `(${ins.cpuCostSharePct}%)` : undefined,
+                    dotColor: "var(--chart-1)",
+                },
+            ];
+            return items;
+        }
+        const items: ChartKpiItem[] = [
+            {
+                id: "cpu_avg",
+                label: "CPU avg / peak",
+                value: ins.avgCpu !== null ? formatPointValue(ins.avgCpu) : "-",
+                sub: ins.peakCpu !== null ? `/ ${formatPointValue(ins.peakCpu, "vCPU")}` : "vCPU",
+                dotColor: "var(--chart-1)",
+            },
+            {
+                id: "mem_avg",
+                label: "Memory avg / peak",
+                value:
+                    ins.avgMemGb !== null
+                        ? formatMemoryAmountFromGb(ins.avgMemGb, ins.memoryUnit)
+                        : "-",
+                sub:
+                    ins.peakMemGb !== null
+                        ? `/ ${formatMemoryAmountFromGb(ins.peakMemGb, ins.memoryUnit)}`
+                        : undefined,
+                dotColor: "var(--chart-secondary)",
+            },
+        ];
+        if (ins.avgTotalUsdMo !== null) {
+            items.push({
+                id: "window_pace",
+                label: "Window compute pace",
+                value: `~${formatUsd(ins.avgTotalUsdMo)}/mo`,
+                sub:
+                    ins.memCostSharePct !== null && ins.cpuCostSharePct !== null
+                        ? `(${ins.memCostSharePct}% Mem · ${ins.cpuCostSharePct}% CPU)`
+                        : undefined,
+            });
+        }
+        if (coreDeployMarkers.value.length > 0) {
+            items.push({
+                id: "deploys",
+                label: "Deploys",
+                value: formatNumber(coreDeployMarkers.value.length),
+            });
+        }
+        return items;
+    });
+
+    const coreChartReferenceLines = computed<ChartReferenceLine[]>(() => {
+        if (coreChartMode.value !== "cost") {
+            return [];
+        }
+        const credit = core.value?.billing?.included_credit_usd ?? null;
+        if (typeof credit !== "number" || !Number.isFinite(credit) || credit <= 0) {
+            return [];
+        }
+        return [
+            {
+                id: "included-credit",
+                value: credit,
+                label: `${formatUsd(credit)} included credit pace`,
+                color: "var(--chart-warn)",
+                labelColor: "var(--chart-warn-text)",
+            },
+        ];
+    });
+
+    const coreChartTooltipFootnotes = computed<readonly (readonly ChartTooltipNote[] | null)[]>(
+        () => {
+            const ins = coreInsights.value;
+            const len = mergedCoreMetrics.value.timestamps.length;
+            const out: Array<readonly ChartTooltipNote[] | null> = [];
+            for (let i = 0; i < len; i++) {
+                const cpu = mergedCoreMetrics.value.leftValues[i] ?? null;
+                const memGb = mergedCoreMetrics.value.rightValues[i] ?? null;
+                const cpuUsd = ins.cpuUsdMoValues[i] ?? null;
+                const memUsd = ins.memUsdMoValues[i] ?? null;
+                const totalUsd = ins.totalUsdMoValues[i] ?? null;
+                if (coreChartMode.value === "cost") {
+                    const parts: string[] = [];
+                    if (cpu !== null) {
+                        parts.push(`CPU ${formatPointValue(cpu, "vCPU")}`);
+                    }
+                    if (memGb !== null) {
+                        parts.push(`Mem ${formatMemoryAmountFromGb(memGb, ins.memoryUnit)}`);
+                    }
+                    out.push(parts.length > 0 ? [{ value: parts.join(" · ") }] : null);
+                } else {
+                    if (totalUsd === null) {
+                        out.push(null);
+                    } else {
+                        const split: string[] = [];
+                        if (memUsd !== null) {
+                            split.push(`Mem ${formatUsd(memUsd)}`);
+                        }
+                        if (cpuUsd !== null) {
+                            split.push(`CPU ${formatUsd(cpuUsd)}`);
+                        }
+                        const suffix = split.length > 0 ? ` (${split.join(" · ")})` : "";
+                        out.push([
+                            {
+                                value: `Est. pace ~${formatUsd(totalUsd)}/mo${suffix}`,
+                            },
+                        ]);
+                    }
+                }
+            }
+            return out;
+        },
+    );
+
+    const alignedWebMetrics = computed(() =>
+        alignCloudflareMetricSeries(activeWebRange.value?.metrics ?? []),
+    );
+
+    const webInsights = computed(() =>
+        computeWebChartInsights(alignedWebMetrics.value, selectedRange.value),
+    );
+
+    const webChartSubtitle = computed(() =>
+        selectedRange.value === "30d"
+            ? "30d · UTC"
+            : `${selectedRange.value} · ${timeZoneLabel.value}`,
+    );
+    const webChartTimestamps = computed(() => alignedWebMetrics.value.timestamps);
     const webChartLabels = computed(() =>
         webChartTimestamps.value.map((ts) =>
-            formatShortTime(ts, selectedRange.value, timeZone.value),
+            formatShortTime(
+                ts,
+                selectedRange.value,
+                selectedRange.value === "30d" ? "UTC" : timeZone.value,
+            ),
         ),
     );
-    const webChartSeries = computed<ChartSeries[]>(() => [
-        {
-            id: "requests",
-            label: "Requests",
-            color: "var(--chart-1)",
-            values: mergedWebMetrics.value.leftValues,
-            yAxis: "left",
-            unit: "reqs",
+    const webChartTooltipLabels = computed(() =>
+        webChartTimestamps.value.map((ts) => {
+            const iso = new Date(ts * 1000).toISOString();
+            if (selectedRange.value === "30d") {
+                return `${formatCalendarDayUtc(iso.slice(0, 10))} (UTC)`;
+            }
+            return formatDateTime(iso, timeZone.value);
+        }),
+    );
+
+    const webChartSeries = computed<ChartSeries[]>(() => {
+        const seriesList: ChartSeries[] = [
+            {
+                id: "requests",
+                label: "Requests",
+                color: "var(--chart-1)",
+                values: alignedWebMetrics.value.requests,
+                yAxis: "left",
+                unit: "reqs",
+            },
+            {
+                id: "cpu_p50",
+                label: "CPU P50 (ms)",
+                color: "var(--chart-secondary)",
+                values: alignedWebMetrics.value.cpuP50Ms,
+                yAxis: "right",
+                unit: "ms",
+            },
+        ];
+        if (webInsights.value.hasP99) {
+            seriesList.push({
+                id: "cpu_p99",
+                label: "CPU P99 (ms)",
+                color: "var(--chart-secondary)",
+                values: alignedWebMetrics.value.cpuP99Ms,
+                yAxis: "right",
+                unit: "ms",
+                dashed: true,
+                fill: false,
+            });
+        }
+        return seriesList;
+    });
+
+    const webChartKpis = computed<ChartKpiItem[]>(() => {
+        const ins = webInsights.value;
+        if (!ins.hasData) {
+            return [];
+        }
+        const items: ChartKpiItem[] = [
+            {
+                id: "requests",
+                label: "Requests",
+                value: formatCompactNumber(ins.totalRequests),
+                sub: `Peak ${formatNumber(ins.peakRequests)}${ins.slotUnitSuffix}`,
+                dotColor: "var(--chart-1)",
+            },
+            {
+                id: "errors",
+                label: "Errors",
+                value: formatNumber(ins.totalErrors),
+                sub: ins.totalRequests > 0 ? `(${formatPercent(ins.errorRate, 2)})` : undefined,
+                dotColor: ins.totalErrors > 0 ? "var(--chart-err)" : "var(--chart-hit)",
+                tone: ins.totalErrors > 0 ? "error" : "default",
+            },
+            {
+                id: "cpu_p50",
+                label: "CPU P50 avg",
+                value: ins.avgCpuP50Ms !== null ? `${ins.avgCpuP50Ms.toFixed(1)} ms` : "-",
+                dotColor: "var(--chart-secondary)",
+            },
+            {
+                id: "cpu_tail",
+                label: ins.hasP99 ? "CPU P99 peak" : "CPU P50 peak",
+                value: ins.hasP99
+                    ? ins.peakCpuP99Ms !== null
+                        ? `${ins.peakCpuP99Ms.toFixed(1)} ms`
+                        : "-"
+                    : ins.peakCpuP50Ms !== null
+                      ? `${ins.peakCpuP50Ms.toFixed(1)} ms`
+                      : "-",
+            },
+        ];
+        return items;
+    });
+
+    const webErrorHighlights = computed<ChartPointHighlight[]>(() => {
+        const out: ChartPointHighlight[] = [];
+        const errs = alignedWebMetrics.value.errors;
+        const reqs = alignedWebMetrics.value.requests;
+        for (let i = 0; i < errs.length; i++) {
+            const err = errs[i];
+            if (typeof err === "number" && err > 0) {
+                const req = reqs[i];
+                out.push({
+                    id: `web-err-${i}`,
+                    x: i,
+                    y: typeof req === "number" && Number.isFinite(req) ? req : 0,
+                    color: "var(--chart-err)",
+                    yAxis: "left",
+                });
+            }
+        }
+        return out;
+    });
+
+    const webExtraLegendBadge = computed(() => {
+        const totalErrors = webInsights.value.totalErrors;
+        if (totalErrors <= 0) {
+            return null;
+        }
+        return {
+            label: `Errors (${formatNumber(totalErrors)})`,
+            dotColor: "var(--chart-err)",
+            yAxis: "left" as const,
+        };
+    });
+
+    const webChartTooltipFootnotes = computed<readonly (readonly ChartTooltipNote[] | null)[]>(
+        () => {
+            const errs = alignedWebMetrics.value.errors;
+            const reqs = alignedWebMetrics.value.requests;
+            return errs.map((err, i) => {
+                if (typeof err !== "number" || err <= 0) {
+                    return null;
+                }
+                const req = reqs[i] ?? 0;
+                const rateText =
+                    typeof req === "number" && req > 0 ? ` (${formatPercent(err / req, 2)})` : "";
+                return [
+                    {
+                        label: "Errors",
+                        value: `${formatNumber(err)}${rateText}`,
+                        dotColor: "var(--chart-err)",
+                        tone: "error",
+                    },
+                ];
+            });
         },
-        {
-            id: "cpu_p50",
-            label: "CPU P50 (ms)",
-            color: "var(--chart-secondary)",
-            values: mergedWebMetrics.value.rightValues,
-            yAxis: "right",
-            unit: "ms",
-        },
-    ]);
+    );
 
     const webDeployMarkers = computed<ChartVerticalMarker[]>(() => {
         const list = web.value?.deployments ?? [];
@@ -735,6 +1104,7 @@ export function useCostData() {
 
     return {
         selectedRange,
+        coreChartMode,
         timeZone,
         timeZoneLabel,
         errorMessage,
@@ -755,11 +1125,27 @@ export function useCostData() {
         coreSectionMeta,
         webSectionMeta,
         coreDeploymentHealthy,
+        coreCostDrivers,
+        coreChartTitle,
+        coreChartSubtitle,
         coreChartLabels,
+        coreChartTooltipLabels,
         coreChartSeries,
+        coreChartLeftAxisLabel,
+        coreChartRightAxisLabel,
+        coreChartLeftAxisPrefix,
+        coreChartKpis,
+        coreChartReferenceLines,
+        coreChartTooltipFootnotes,
         coreDeployMarkers,
+        webChartSubtitle,
         webChartLabels,
+        webChartTooltipLabels,
         webChartSeries,
+        webChartKpis,
+        webErrorHighlights,
+        webExtraLegendBadge,
+        webChartTooltipFootnotes,
         webDeployMarkers,
         corePending,
         coreChartPending,

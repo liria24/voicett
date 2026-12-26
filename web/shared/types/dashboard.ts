@@ -34,6 +34,41 @@ export interface InviteCallbackProps {
     discordServerUrl?: string;
 }
 
+export type ChartKpiTone = "default" | "ok" | "warn" | "error";
+
+export interface ChartKpiItem {
+    id: string;
+    label: string;
+    value: string;
+    sub?: string;
+    dotColor?: string;
+    tone?: ChartKpiTone;
+}
+
+export interface ChartReferenceLine {
+    id: string;
+    value: number;
+    label?: string;
+    color?: string;
+    labelColor?: string;
+    yAxis?: "left" | "right";
+}
+
+export interface ChartPointHighlight {
+    id: string;
+    x: number;
+    y: number;
+    color: string;
+    yAxis?: "left" | "right";
+}
+
+export interface ChartTooltipNote {
+    label?: string;
+    value: string;
+    dotColor?: string;
+    tone?: ChartKpiTone;
+}
+
 export interface ChartSeries {
     id: string;
     label: string;
@@ -43,6 +78,8 @@ export interface ChartSeries {
     dashed?: boolean;
     yAxis?: "left" | "right";
     unit?: string;
+    unitPrefix?: string;
+    legendDetail?: string;
 }
 
 export interface ChartVerticalMarker {

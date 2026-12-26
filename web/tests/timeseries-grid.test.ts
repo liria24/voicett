@@ -109,8 +109,10 @@ describe("buildContiguousTelemetryGrid", () => {
             errors: 0, // weight = 10
             voicevox_requests: 10,
             chibi_requests: 2,
+            rtf: 0.1,
             p50_ms: 100,
             p95_ms: 200,
+            peak_active_vcs: 1,
             peak_parent_rss_mb: 30,
         });
         const h13 = makeBucket({
@@ -120,8 +122,10 @@ describe("buildContiguousTelemetryGrid", () => {
             errors: 0, // weight = 30
             voicevox_requests: 20,
             chibi_requests: 12,
+            rtf: 0.3,
             p50_ms: 200,
             p95_ms: 420,
+            peak_active_vcs: 3,
             peak_parent_rss_mb: 44,
         });
         const resp: AdminTimeSeriesResponse = {
@@ -139,6 +143,9 @@ describe("buildContiguousTelemetryGrid", () => {
         // Weighted average P50 = (100*10 + 200*30) / 40 = 175
         expect(last.p50Ms).toBe(175);
         expect(last.p95Ms).toBe(420);
+        // Weighted average RTF = (0.1*10 + 0.3*30) / 40 = 0.25
+        expect(last.rtf).toBe(0.25);
+        expect(last.peakActiveVcs).toBe(3);
         expect(last.peakParentRssMb).toBe(44);
 
         // Prior idle slot has 0 requests and null latency

@@ -2,7 +2,11 @@ import { describe, expect, test } from "vitest";
 
 import type { CloudflareCostSnapshot } from "../shared/types/cloudflare";
 import type { RailwayCostSnapshot } from "../shared/types/railway";
-import { computeBurnPaceSummary, computeQuotaPeakSummary } from "../shared/utils/cost-summary";
+import {
+    computeBurnPaceSummary,
+    computeCoreCostDrivers,
+    computeQuotaPeakSummary,
+} from "../shared/utils/cost-summary";
 
 function makeCore(overrides: Partial<RailwayCostSnapshot> = {}): RailwayCostSnapshot {
     return {
@@ -176,5 +180,111 @@ describe("cost-summary", () => {
         expect(webBottleneck?.valueText).toBe("88%");
         expect(webBottleneck?.meta).toBe("D1 writes");
         expect(webBottleneck?.statusDot).toBe("warn");
+    });
+
+    test("computeCoreCostDrivers sorts metered resources by cost and omits zero-spend rows", () => {
+        const result = computeCoreCostDrivers([
+            {
+                measurement: "CPU_USAGE",
+                label: "vCPU",
+                estimated_usd: 0.6,
+                current_value: 100,
+                unit: "vCPU·min",
+            },
+            {
+                measurement: "MEMORY_USAGE_GB",
+                label: "Memory",
+                estimated_usd: 1.8,
+                current_value: 500,
+                unit: "GB·min",
+            },
+            {
+                measurement: "NETWORK_TX_GB",
+                label: "Network egress",
+                estimated_usd: 0,
+                current_value: 0,
+                unit: "GB",
+            },
+        ]);
+
+        expect(result.totalUsd).toBeCloseTo(2.4, 6);
+        expect(result.drivers.length).toBe(2);
+        expect(result.drivers[0]?.measurement).toBe("MEMORY_USAGE_GB");
+        expect(result.drivers[0]?.sharePct).toBe(75);
+        expect(result.drivers[0]?.shareLabel).toBe("75%");
+        expect(result.drivers[0]?.color).toBe("var(--chart-secondary)");
+        expect(result.drivers[1]?.measurement).toBe("CPU_USAGE");
+        expect(result.drivers[1]?.sharePct).toBe(25);
+
+        // Largest-remainder rounding sums 3 equal drivers cleanly to 100%,
+        // and tiny positive drivers (< 0.5%) display "<1%" instead of "0%".
+        const threeWay = computeCoreCostDrivers([
+            {
+                measurement: "MEMORY_USAGE_GB",
+                label: "Memory",
+                estimated_usd: 1,
+                current_value: 1,
+                unit: "GB·min",
+            },
+            {
+                measurement: "CPU_USAGE",
+                label: "vCPU",
+                estimated_usd: 1,
+                current_value: 1,
+                unit: "vCPU·min",
+            },
+            {
+                measurement: "DISK_USAGE_GB",
+                label: "Volume",
+                estimated_usd: 1,
+                current_value: 1,
+                unit: "GB·min",
+            },
+        ]);
+        expect(threeWay.drivers.reduce((s, d) => s + d.sharePct, 0)).toBe(100);
+
+        const withTiny = computeCoreCostDrivers([
+            {
+                measurement: "MEMORY_USAGE_GB",
+                label: "Memory",
+                estimated_usd: 4.0,
+                current_value: 1,
+                unit: "GB·min",
+            },
+            {
+                measurement: "NETWORK_TX_GB",
+                label: "Network egress",
+                estimated_usd: 0.01,
+                current_value: 0.2,
+                unit: "GB",
+            },
+        ]);
+        expect(withTiny.drivers[1]?.shareLabel).toBe("<1%");
+
+        // Tie-break around 0.6% never renders "0%" for positive drivers.
+        const tieSmall = computeCoreCostDrivers([
+            {
+                measurement: "MEMORY_USAGE_GB",
+                label: "Memory",
+                estimated_usd: 98.8,
+                current_value: 1,
+                unit: "GB·min",
+            },
+            {
+                measurement: "CPU_USAGE",
+                label: "vCPU",
+                estimated_usd: 0.6,
+                current_value: 1,
+                unit: "vCPU·min",
+            },
+            {
+                measurement: "DISK_USAGE_GB",
+                label: "Volume",
+                estimated_usd: 0.6,
+                current_value: 1,
+                unit: "GB·min",
+            },
+        ]);
+        expect(tieSmall.drivers.every((d) => d.shareLabel !== "0%")).toBe(true);
     });
 });

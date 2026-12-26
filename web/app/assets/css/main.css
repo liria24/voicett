@@ -27,6 +27,8 @@
     --chart-secondary: #2563eb;
     --chart-deploy: #a3a3a3;
     --chart-hit: #10b981;
+    --chart-warn: #d97706;
+    --chart-warn-text: #b45309;
     --chart-err: #e11d48;
     --chart-ring: #ffffff;
     --heat-0: #f4f4f5;
@@ -67,6 +69,8 @@
         --chart-secondary: #60a5fa;
         --chart-deploy: #525252;
         --chart-hit: #34d399;
+        --chart-warn: #fbbf24;
+        --chart-warn-text: #fbbf24;
         --chart-err: #fb7185;
         --chart-ring: #0a0a0a;
         --heat-0: #141414;

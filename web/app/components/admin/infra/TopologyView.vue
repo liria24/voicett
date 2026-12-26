@@ -584,6 +584,7 @@ const filteredEnvKeys = computed(() => {
                         right-unit="GB"
                         :markers="coreLoadMarkers ?? []"
                         marker-legend-label="Deploy"
+                        :interactive-legend="false"
                         :aspect-width="296"
                         :height="112"
                         :loading="Boolean(coreLoadLoading)"
