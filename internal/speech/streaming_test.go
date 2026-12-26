@@ -965,7 +965,8 @@ func TestRouterStreamingHybridVolumeAndPrivacySafeSlowLog(t *testing.T) {
 	}, prov)
 	defer router.Shutdown(ctx)
 
-	// Short phrase (<= 24 runes) with VolumePercent=80 -> canonical vol100 + rescale + cached!
+	// Non-100% streaming miss streams directly at vol80 (low TTFB, 0 rescaler calls)
+	// AND persists under the exact-volume cache key for instant repeat hits.
 	shortReq := SynthesisRequest{Provider: ProviderVoicevox, StyleID: 3, Text: "おはよう", VolumePercent: 80}
 	s1, hit1, err := router.SynthesizeStream(ctx, shortReq)
 	if err != nil || hit1 {
@@ -974,23 +975,52 @@ func TestRouterStreamingHybridVolumeAndPrivacySafeSlowLog(t *testing.T) {
 	if err := s1.WaitPrebuffer(ctx, 1); err != nil {
 		t.Fatalf("short WaitPrebuffer: %v", err)
 	}
+	<-s1.UpstreamDone()
 	s1.Close()
 
 	mu.Lock()
-	if len(seenReqs) != 1 || seenReqs[0].VolumePercent != DefaultVolumePercent {
+	if len(seenReqs) != 1 || seenReqs[0].VolumePercent != 80 {
 		mu.Unlock()
-		t.Fatalf("expected short <=24-rune vol80 to synthesize canonical vol100, got %+v", seenReqs)
+		t.Fatalf("expected vol80 miss to stream directly at vol80, got %+v", seenReqs)
 	}
 	mu.Unlock()
 	rescaler.mu.Lock()
 	rescaleCalls1 := len(rescaler.ratios)
 	rescaler.mu.Unlock()
-	if rescaleCalls1 != 1 {
-		t.Fatalf("expected 1 rescaler call for short vol80, got %d", rescaleCalls1)
+	if rescaleCalls1 != 0 {
+		t.Fatalf("expected 0 rescaler calls on direct vol80 miss, got %d", rescaleCalls1)
+	}
+	// Repeat request hits exact-volume cache without invoking provider or rescaler.
+	s1Hit, hit1Repeat, err := router.SynthesizeStream(ctx, shortReq)
+	if err != nil || !hit1Repeat {
+		t.Fatalf("expected repeat vol80 exact-volume cache hit, got hit=%v err=%v", hit1Repeat, err)
+	}
+	s1Hit.Close()
+
+	// Pre-populated canonical vol100 entry is still reused via fast rescale for vol80 guilds.
+	canonReq := SynthesisRequest{Provider: ProviderVoicevox, StyleID: 3, Text: "こんにちは", VolumePercent: 100}
+	sCanon, hitCanon, err := router.SynthesizeStream(ctx, canonReq)
+	if err != nil || hitCanon {
+		t.Fatalf("canonical vol100 seed failed: hit=%v err=%v", hitCanon, err)
+	}
+	<-sCanon.UpstreamDone()
+	sCanon.Close()
+
+	canonVol80 := SynthesisRequest{Provider: ProviderVoicevox, StyleID: 3, Text: "こんにちは", VolumePercent: 80}
+	sCanonHit, hitCanonVol80, err := router.SynthesizeStream(ctx, canonVol80)
+	if err != nil || !hitCanonVol80 {
+		t.Fatalf("expected cross-guild canonical vol100 cache hit for vol80, got hit=%v err=%v", hitCanonVol80, err)
+	}
+	sCanonHit.Close()
+	rescaler.mu.Lock()
+	rescaleCallsAfterCanon := len(rescaler.ratios)
+	rescaler.mu.Unlock()
+	if rescaleCallsAfterCanon != 1 {
+		t.Fatalf("expected 1 rescaler call on cross-guild canonical hit, got %d", rescaleCallsAfterCanon)
 	}
 
-	// Long sentence (> 24 runes) with VolumePercent=80 -> direct vol80 streaming, 0 rescaler calls, not cached!
-	secretText := "これは秘密の長い発話本文なのでログに絶対出してはいけない二十五文字以上の文章です"
+	// Long sentence (> maxCacheableChunkRunes = 70 runes) with VolumePercent=80 -> direct vol80 streaming, 0 extra rescaler calls, not cached!
+	secretText := "これは秘密の長い発話本文なのでログに絶対出してはいけない七十一文字以上の非常に長いテスト用メッセージとして音声合成キャッシュ上限を超えることを検証する文章です"
 	longReq := SynthesisRequest{Provider: ProviderVoicevox, StyleID: 3, Text: secretText, VolumePercent: 80}
 	s2, hit2, err := router.SynthesizeStream(ctx, longReq)
 	if err != nil || hit2 {
@@ -1003,20 +1033,20 @@ func TestRouterStreamingHybridVolumeAndPrivacySafeSlowLog(t *testing.T) {
 	s2.Close()
 
 	mu.Lock()
-	if len(seenReqs) != 2 || seenReqs[1].VolumePercent != 80 {
+	if len(seenReqs) != 3 || seenReqs[2].VolumePercent != 80 {
 		mu.Unlock()
-		t.Fatalf("expected >24-rune vol80 to stream directly at vol80, got %+v", seenReqs)
+		t.Fatalf("expected >70-rune vol80 to stream directly at vol80, got %+v", seenReqs)
 	}
 	mu.Unlock()
 	rescaler.mu.Lock()
 	rescaleCalls2 := len(rescaler.ratios)
 	rescaler.mu.Unlock()
 	if rescaleCalls2 != 1 {
-		t.Fatalf("expected NO rescaler call for >24-rune direct stream, got %d", rescaleCalls2)
+		t.Fatalf("expected NO rescaler call for >70-rune direct stream, got %d", rescaleCalls2)
 	}
 	longKey, _ := CacheKeyV3(longReq)
 	if cached, cErr := st.GetAudioCache(ctx, longKey, clock()); cErr != nil || cached != nil {
-		t.Fatalf("expected >24-rune direct vol80 stream NOT cached, got entry=%+v err=%v", cached, cErr)
+		t.Fatalf("expected >70-rune direct vol80 stream NOT cached, got entry=%+v err=%v", cached, cErr)
 	}
 
 	// Verify slow synthesis log emits on high TTFB without leaking utterance text!
@@ -1236,13 +1266,168 @@ func TestResidencyMonotonicTTLsAndWindowInvariant(t *testing.T) {
 		t.Fatalf("BaseIdleTTL must be monotonically non-decreasing across tiers: sleep=%.0f eco=%.0f warm=%.0f scale=%.0f",
 			sleepPolicy.BaseIdleTTLSeconds, ecoPolicy.BaseIdleTTLSeconds, warmPolicy.BaseIdleTTLSeconds, scalePolicy.BaseIdleTTLSeconds)
 	}
-	if ecoPolicy.MaxSlots != 2 {
-		t.Fatalf("expected TierEco initial MaxSlots=2 for 1 VC to prevent 2-speaker eviction thrashing, got %d", ecoPolicy.MaxSlots)
+	if !(sleepPolicy.MaxSlots <= ecoPolicy.MaxSlots &&
+		ecoPolicy.MaxSlots <= warmPolicy.MaxSlots &&
+		warmPolicy.MaxSlots <= scalePolicy.MaxSlots) {
+		t.Fatalf("MaxSlots must be monotonically non-decreasing across tiers: sleep=%d eco=%d warm=%d scale=%d",
+			sleepPolicy.MaxSlots, ecoPolicy.MaxSlots, warmPolicy.MaxSlots, scalePolicy.MaxSlots)
+	}
+	if !(sleepPolicy.MaxRSSMB <= ecoPolicy.MaxRSSMB &&
+		ecoPolicy.MaxRSSMB <= warmPolicy.MaxRSSMB &&
+		warmPolicy.MaxRSSMB <= scalePolicy.MaxRSSMB) {
+		t.Fatalf("MaxRSSMB must be monotonically non-decreasing across tiers: sleep=%d eco=%d warm=%d scale=%d",
+			sleepPolicy.MaxRSSMB, ecoPolicy.MaxRSSMB, warmPolicy.MaxRSSMB, scalePolicy.MaxRSSMB)
+	}
+	if ecoPolicy.MaxSlots != DefaultVoicevoxMaxSlots {
+		t.Fatalf("expected TierEco initial MaxSlots=%d, got %d", DefaultVoicevoxMaxSlots, ecoPolicy.MaxSlots)
 	}
 	minWindow := DefaultVoicevoxBaseIdleTTL + DefaultVoicevoxIdleTTL
 	if DefaultRecentVVMWindow <= minWindow {
 		t.Fatalf("DefaultRecentVVMWindow (%s) must exceed BaseIdleTTL+IdleExitTTL (%s)", DefaultRecentVVMWindow, minWindow)
 	}
+}
+
+func TestVoicevoxAdaptivePrebufferViaFirstSliceHeaderAndConcurrency(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+
+	runCase := func(t *testing.T, headerVal string, simulateConcurrent bool, wantTarget int) {
+		t.Helper()
+		frames70 := makeDistinctLE32OpusFrames(70)
+		// Batch 1 = 24 frames, Batch 2 = 24 frames (cum 48), Batch 3 = 17 frames (cum 65), Batch 4 = 5 frames (cum 70).
+		allowBatch2 := make(chan struct{})
+		allowBatch3 := make(chan struct{})
+		allowBatch4 := make(chan struct{})
+		batch1Sent := make(chan struct{})
+		batch2Sent := make(chan struct{})
+
+		writeFrames := func(w http.ResponseWriter, fl http.Flusher, batch [][]byte) {
+			var lenBuf [4]byte
+			for _, pkt := range batch {
+				binary.LittleEndian.PutUint32(lenBuf[:], uint32(len(pkt)))
+				_, _ = w.Write(lenBuf[:])
+				_, _ = w.Write(pkt)
+			}
+			fl.Flush()
+		}
+
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/x-opus-le32")
+			w.Header().Set("Trailer", "X-VV-Audio-Ms")
+			if headerVal != "" {
+				w.Header().Set("X-VV-First-Slice-Synth-Ms", headerVal)
+			}
+			w.WriteHeader(http.StatusOK)
+			fl := w.(http.Flusher)
+
+			writeFrames(w, fl, frames70[:24])
+			close(batch1Sent)
+
+			<-allowBatch2
+			writeFrames(w, fl, frames70[24:48])
+			close(batch2Sent)
+
+			<-allowBatch3
+			writeFrames(w, fl, frames70[48:65])
+
+			<-allowBatch4
+			writeFrames(w, fl, frames70[65:])
+			w.Header().Set("X-VV-Audio-Ms", "1400")
+		}))
+		defer srv.Close()
+
+		vv := NewVoicevoxClient(srv.URL, nil, nil, nil, WithVoicevoxMaxConcurrency(2))
+		var endExtra func()
+		if simulateConcurrent {
+			endExtra = vv.beginActivity()
+			defer endExtra()
+		}
+
+		router := NewRouter(nil, nil, nil, vv)
+		defer router.Shutdown(ctx)
+
+		stream, hit, err := router.SynthesizeStream(ctx, SynthesisRequest{
+			Provider:      ProviderVoicevox,
+			StyleID:       3,
+			Text:          "動的プリバッファ検証",
+			SpeedScale:    1.0,
+			VolumePercent: 100,
+		})
+		if err != nil || hit {
+			t.Fatalf("SynthesizeStream: hit=%v err=%v", hit, err)
+		}
+		defer stream.Close()
+
+		waitDone := make(chan error, 1)
+		go func() {
+			waitDone <- stream.WaitPrebuffer(ctx, streamPrebufferFrames)
+		}()
+
+		<-batch1Sent
+		if wantTarget == 24 {
+			select {
+			case err := <-waitDone:
+				if err != nil {
+					t.Fatalf("WaitPrebuffer failed at 24 frames: %v", err)
+				}
+			case <-time.After(time.Second):
+				t.Fatal("expected WaitPrebuffer to commit at 24 frames")
+			}
+			close(allowBatch2)
+			close(allowBatch3)
+			close(allowBatch4)
+			<-stream.UpstreamDone()
+			return
+		}
+
+		// Must NOT commit at 24 frames when target is 48 or 65.
+		select {
+		case err := <-waitDone:
+			t.Fatalf("WaitPrebuffer committed prematurely at 24 frames (want %d): err=%v", wantTarget, err)
+		case <-time.After(60 * time.Millisecond):
+		}
+
+		close(allowBatch2)
+		<-batch2Sent
+		if wantTarget == 48 {
+			select {
+			case err := <-waitDone:
+				if err != nil {
+					t.Fatalf("WaitPrebuffer failed at 48 frames: %v", err)
+				}
+			case <-time.After(time.Second):
+				t.Fatal("expected WaitPrebuffer to commit at 48 frames")
+			}
+			close(allowBatch3)
+			close(allowBatch4)
+			<-stream.UpstreamDone()
+			return
+		}
+
+		// Must NOT commit at 48 frames when header is absent (fallback 65).
+		select {
+		case err := <-waitDone:
+			t.Fatalf("WaitPrebuffer committed prematurely at 48 frames (want 65): err=%v", err)
+		case <-time.After(60 * time.Millisecond):
+		}
+
+		close(allowBatch3)
+		select {
+		case err := <-waitDone:
+			if err != nil {
+				t.Fatalf("WaitPrebuffer failed at 65 frames: %v", err)
+			}
+		case <-time.After(time.Second):
+			t.Fatal("expected WaitPrebuffer to commit at 65 frames")
+		}
+		close(allowBatch4)
+		<-stream.UpstreamDone()
+	}
+
+	t.Run("fast_single_24", func(t *testing.T) { runCase(t, "180", false, 24) })
+	t.Run("slow_slice_48", func(t *testing.T) { runCase(t, "420", false, 48) })
+	t.Run("concurrent_inflight_48", func(t *testing.T) { runCase(t, "180", true, 48) })
+	t.Run("missing_header_fallback_65", func(t *testing.T) { runCase(t, "", false, 65) })
 }
 
 // 9. Neon XHigh audit regressions: C1 (AfterFunc race), H1 (non-100% volume pre-commit drain),

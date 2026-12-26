@@ -23,16 +23,19 @@ const (
 	// maxCacheableChunkRunes skips caching long one-off sentences (> 70 runes) to avoid
 	// SQLite write/WAL/Window churn for ultra-low-repeat utterances.
 	maxCacheableChunkRunes = 70
-	// maxCanonicalVolumeStreamRunes caps cross-guild canonical vol100 rescaling for non-100%
-	// guilds when streaming is available. Short reusable phrases (<= 24 runes, <= ~2.4s audio)
-	// still share canonical vol100 cache entries with zero TTFB penalty, while longer utterances
-	// stream directly at target volume without tandem Opus re-encoding.
-	maxCanonicalVolumeStreamRunes = 24
-	// streamPrebufferFrames waits for ~1.3s of buffered Opus audio (or upstream EOF) before
-	// committing playback. Against voicevox-go's 38f (~0.41s) + 188f (~2.01s) slicing, short
-	// utterances commit immediately on Slice 0 EOF while long utterances commit on Slice 0+1
-	// (~2.4s buffered), preventing post-Slice-0 underruns up to RTF 0.65.
+	// streamPrebufferFastFrames commits playback after 480 ms (exact 24 Opus frames matching
+	// voicevox-go's 45-frame Slice 0) when X-VV-First-Slice-Synth-Ms <= 300 ms and concurrency < 2.
+	streamPrebufferFastFrames = 24
+	// streamPrebufferSafeFrames raises prebuffer to 960 ms (48 Opus frames) when the host is
+	// under heavy shared CPU load (X-VV-First-Slice-Synth-Ms > 300 ms) or when concurrent
+	// VOICEVOX synthesis requests are active, preventing mid-utterance underruns.
+	streamPrebufferSafeFrames = 48
+	// streamPrebufferFrames is the fallback prebuffer target (~1.3 s, exact 65 Opus frames matching
+	// voicevox-go's 45+78=123-frame Slice 0+1) used when X-VV-First-Slice-Synth-Ms is absent.
 	streamPrebufferFrames = 65
+	// adaptivePrebufferSlowSliceMs is the pure Slice 0 synthesis threshold above which adaptive
+	// prebuffering switches from streamPrebufferFastFrames (24) to streamPrebufferSafeFrames (48).
+	adaptivePrebufferSlowSliceMs int64 = 300
 	// maxCacheableOpusBytes bounds the largest individual Opus blob admitted to audio_cache.db.
 	maxCacheableOpusBytes = 32 * 1024
 

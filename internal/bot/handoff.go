@@ -109,7 +109,7 @@ func WriteHandoffState(dataDir string, state HandoffState) error {
 	if state.SavedAt.IsZero() {
 		state.SavedAt = time.Now().UTC()
 	}
-	if err := os.MkdirAll(dataDir, 0o700); err != nil {
+	if err := os.MkdirAll(dataDir, 0o710); err != nil {
 		return fmt.Errorf("handoff: mkdir %s: %w", dataDir, err)
 	}
 

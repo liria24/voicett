@@ -27,15 +27,17 @@ const (
 	DefaultVoicevoxModelsDir           = "/var/lib/voicevox/models"
 	DefaultVoicevoxVVMTier             = "commercial"
 	DefaultVoicevoxIdleTTL             = 15 * time.Second
-	DefaultVoicevoxBaseIdleTTL         = 90 * time.Second
-	DefaultVoicevoxBurstIdleTTL        = 20 * time.Second
+	DefaultVoicevoxBaseIdleTTL         = 600 * time.Second
+	DefaultVoicevoxBurstIdleTTL        = 300 * time.Second
 	DefaultVoicevoxMinDwellTTL         = 15 * time.Second
 	DefaultVoicevoxUnclaimedPrewarmTTL = 15 * time.Second
 	DefaultVoicevoxStopGrace           = 3 * time.Second
-	DefaultVoicevoxLazyCacheMaxMB      = 512
-	DefaultVoicevoxMaxRSSMB            = 368
-	DefaultVoicevoxThreads             = 2
-	DefaultVoicevoxMaxConcurrency      = 1
+	DefaultVoicevoxLazyCacheMaxMB      = 384
+	DefaultVoicevoxMaxRSSMB            = 640
+	DefaultVoicevoxThreads             = 6
+	MaxVoicevoxThreads                 = 8
+	DefaultVoicevoxMaxConcurrency      = 2
+	DefaultVoicevoxMaxSlots            = 5
 	DefaultEmbeddedHTTPTimeout         = 70 * time.Second
 
 	defaultDumpSpeakersMaxBytes = 4 * 1024 * 1024
@@ -127,7 +129,7 @@ func NewVoicevoxSupervisor(cfg VoicevoxSupervisorConfig, logger *slog.Logger) *V
 	if cfg.MaxRSSMB <= 0 {
 		cfg.MaxRSSMB = DefaultVoicevoxMaxRSSMB
 	}
-	if cfg.Threads < 1 || cfg.Threads > 4 {
+	if cfg.Threads < 1 || cfg.Threads > MaxVoicevoxThreads {
 		cfg.Threads = DefaultVoicevoxThreads
 	}
 	if cfg.IdleTTL <= 0 {
@@ -149,6 +151,7 @@ func NewVoicevoxSupervisor(cfg VoicevoxSupervisorConfig, logger *slog.Logger) *V
 		defaultSockDir:      "voicevox",
 		defaultSockFile:     "voicevox.sock",
 		cacheDirFn:          s.ResolvedCacheDir,
+		tmpDirFn:            s.ResolvedTmpDir,
 		stopGrace:           cfg.StopGrace,
 		startupTimeout:      cfg.StartupTimeout,
 		healthPollInterval:  cfg.HealthPollInterval,
@@ -180,6 +183,16 @@ func (s *VoicevoxSupervisor) ResolvedCacheDir() string {
 	return filepath.Join(os.TempDir(), fmt.Sprintf("bots-voicevox-%d", euid), "cache", "models")
 }
 
+// ResolvedTmpDir returns an ephemeral temporary directory decoupled from persistent LazyCacheDir
+// so child process temp files never land on the persistent /data volume.
+func (s *VoicevoxSupervisor) ResolvedTmpDir() string {
+	euid := s.cfg.euidFn()
+	if euid == 0 {
+		return "/var/cache/voicevox/tmp"
+	}
+	return filepath.Join(os.TempDir(), fmt.Sprintf("bots-voicevox-%d", euid), "tmp")
+}
+
 // ResolvedVVMTier returns the normalized VV_LAZY_VVM_TIER passed to voicevox-go.
 func (s *VoicevoxSupervisor) ResolvedVVMTier() string {
 	if !s.cfg.VVMTierSet && strings.TrimSpace(s.cfg.VVMTier) == "" {
@@ -202,7 +215,7 @@ func (s *VoicevoxSupervisor) BuildChildEnv(forDumpSpeakers bool) []string {
 		"VV_LOG_LEVEL="+slogLevelName(s.cfg.LogLevel),
 	)
 	opts := workerEnvOptions{
-		tmpDir:       cacheDir,
+		tmpDir:       s.ResolvedTmpDir(),
 		skipJemalloc: true,
 		testEnv:      s.cfg.testEnv,
 	}
@@ -213,7 +226,7 @@ func (s *VoicevoxSupervisor) BuildChildEnv(forDumpSpeakers bool) []string {
 		opts.goGC = "50"
 
 		threads := s.cfg.Threads
-		if threads < 1 || threads > 4 {
+		if threads < 1 || threads > MaxVoicevoxThreads {
 			threads = DefaultVoicevoxThreads
 		}
 		globalThreads := threads
@@ -234,13 +247,14 @@ func (s *VoicevoxSupervisor) BuildChildEnv(forDumpSpeakers bool) []string {
 			"VV_ACQUIRE_WAIT_TIMEOUT=6s",
 			"VV_CPU_NUM_THREADS="+strconv.Itoa(threads),
 			"VV_BASE_SLOTS=1",
-			"VV_MAX_SLOTS=2",
+			"VV_MAX_SLOTS="+strconv.Itoa(DefaultVoicevoxMaxSlots),
 			"VV_BASE_IDLE_TTL="+DefaultVoicevoxBaseIdleTTL.String(),
 			"VV_BURST_IDLE_TTL="+DefaultVoicevoxBurstIdleTTL.String(),
 			"VV_MIN_DWELL_TTL="+DefaultVoicevoxMinDwellTTL.String(),
 			"VV_UNCLAIMED_PREWARM_TTL="+DefaultVoicevoxUnclaimedPrewarmTTL.String(),
 			"VV_MAX_RSS_MB="+strconv.Itoa(s.cfg.MaxRSSMB),
 			"VV_CORE_ORT_ARENA=shared",
+			"VV_CORE_ORT_OPT_LEVEL=2",
 			"VV_CORE_GLOBAL_THREADS="+strconv.Itoa(globalThreads),
 			"VV_CORE_TALK_ONLY=true",
 			"VV_CORE_LAZY_JTALK=true",
@@ -315,7 +329,8 @@ func (s *VoicevoxSupervisor) BinaryFingerprint() (string, error) {
 func (s *VoicevoxSupervisor) DumpSpeakers(ctx context.Context) ([]Style, error) {
 	sockPath := s.ResolvedSocketPath()
 	cacheDir := s.ResolvedCacheDir()
-	if err := prepareRuntimeDirs(sockPath, cacheDir, s.shouldDropPrivileges()); err != nil {
+	tmpDir := s.ResolvedTmpDir()
+	if err := prepareRuntimeDirs(sockPath, cacheDir, tmpDir, s.shouldDropPrivileges()); err != nil {
 		return nil, fmt.Errorf("prepare voicevox runtime dirs: %w", err)
 	}
 

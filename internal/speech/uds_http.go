@@ -172,6 +172,7 @@ func postUDSTTSStream(
 	payload any,
 	accept string,
 	applyAuth func(*http.Request),
+	onHeader func(http.Header),
 	onFrame func(pkt []byte) error,
 ) (http.Header, http.Header, bool, error) {
 	bodyBytes, err := json.Marshal(payload)
@@ -208,6 +209,9 @@ func postUDSTTSStream(
 
 	if resp.ContentLength > maxSynthesisOpusBytes {
 		return resp.Header, resp.Trailer, false, errOpusBodyTooLarge
+	}
+	if onHeader != nil {
+		onHeader(resp.Header)
 	}
 
 	ct := strings.ToLower(resp.Header.Get("Content-Type"))

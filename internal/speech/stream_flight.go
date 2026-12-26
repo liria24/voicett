@@ -135,6 +135,7 @@ type streamFlight struct {
 	finished          atomic.Bool
 	canceledByWaiters atomic.Bool
 	prebufferReached  atomic.Bool
+	prebufferTarget   atomic.Int32
 	ttfbMs            atomic.Int64
 	lastProgressNano  atomic.Int64
 
@@ -161,6 +162,37 @@ func newStreamFlight(ctx context.Context, cancel context.CancelFunc, runeCount i
 	return f
 }
 
+func (f *streamFlight) setPrebufferTarget(target int) {
+	if target <= 0 {
+		return
+	}
+	f.prebufferTarget.Store(int32(target))
+	f.mu.Lock()
+	frames := f.frames
+	var ch chan struct{}
+	if !f.doneClosed {
+		ch = f.notifyCh
+		f.notifyCh = make(chan struct{})
+	}
+	f.mu.Unlock()
+	if ch != nil {
+		close(ch)
+	}
+	if frames >= target && f.prebufferReached.CompareAndSwap(false, true) {
+		f.ttfbMs.Store(max(f.nowFn().Sub(f.start).Milliseconds(), 0))
+	}
+}
+
+func (f *streamFlight) effectivePrebufferTarget(fallback int) int {
+	if t := int(f.prebufferTarget.Load()); t > 0 {
+		if fallback > 0 && fallback < t {
+			return fallback
+		}
+		return t
+	}
+	return fallback
+}
+
 func (f *streamFlight) appendFrame(pkt []byte) error {
 	if len(pkt) == 0 || len(pkt) > maxOpusPacketBytes {
 		return errors.New("speech: invalid opus frame length")
@@ -185,7 +217,8 @@ func (f *streamFlight) appendFrame(pkt []byte) error {
 
 	close(ch)
 
-	if frames >= streamPrebufferFrames && f.prebufferReached.CompareAndSwap(false, true) {
+	target := f.effectivePrebufferTarget(streamPrebufferFrames)
+	if frames >= target && f.prebufferReached.CompareAndSwap(false, true) {
 		f.ttfbMs.Store(max(now.Sub(f.start).Milliseconds(), 0))
 	}
 	return nil
@@ -374,7 +407,8 @@ func (r *flightStreamReader) WaitPrebuffer(ctx context.Context, minFrames int) e
 			r.recordFollowerOutcome(nil, rawSnap, 0)
 			return nil
 		}
-		if frames >= minFrames {
+		effMin := f.effectivePrebufferTarget(minFrames)
+		if frames >= effMin {
 			// Defer follower telemetry until stream completion/error/Close so mid-stream failures
 			// and actual played/streamed audio duration are recorded accurately.
 			r.mu.Lock()

@@ -1,6 +1,7 @@
 package main
 
 import (
+	"path/filepath"
 	"testing"
 	"time"
 
@@ -57,6 +58,10 @@ func TestLoadConfigVoicevoxModeAndDefaults(t *testing.T) {
 	}
 	if cfg.VoicevoxMaxConcurrency != speech.DefaultVoicevoxMaxConcurrency {
 		t.Fatalf("expected %d voicevox max concurrency, got %d", speech.DefaultVoicevoxMaxConcurrency, cfg.VoicevoxMaxConcurrency)
+	}
+	wantLazyDir := filepath.Join(cfg.DataDir, "voicevox", "models")
+	if cfg.VoicevoxLazyCacheDir != wantLazyDir {
+		t.Fatalf("expected default VoicevoxLazyCacheDir=%q, got %q", wantLazyDir, cfg.VoicevoxLazyCacheDir)
 	}
 	if cfg.ChibiIdleTTL != speech.DefaultChibiIdleTTL || cfg.ChibiStopGrace != speech.DefaultChibiStopGrace {
 		t.Fatalf("expected chibi idle=%s grace=%s, got idle=%s grace=%s",
@@ -155,9 +160,13 @@ func TestLoadConfigValidationErrors(t *testing.T) {
 	if _, err := LoadConfig(); err == nil {
 		t.Fatal("expected VOICEVOX_THREADS=0 rejected")
 	}
-	t.Setenv("VOICEVOX_THREADS", "5")
+	t.Setenv("VOICEVOX_THREADS", "9")
 	if _, err := LoadConfig(); err == nil {
-		t.Fatal("expected VOICEVOX_THREADS=5 rejected")
+		t.Fatal("expected VOICEVOX_THREADS=9 rejected")
+	}
+	t.Setenv("VOICEVOX_THREADS", "8")
+	if cfg, err := LoadConfig(); err != nil || cfg.VoicevoxThreads != 8 {
+		t.Fatalf("expected VOICEVOX_THREADS=8 accepted, got threads=%d err=%v", cfg.VoicevoxThreads, err)
 	}
 	t.Setenv("VOICEVOX_THREADS", "1")
 	t.Setenv("VOICEVOX_MAX_CONCURRENCY", "0")

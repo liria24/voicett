@@ -19,12 +19,12 @@ func currentEUID() int {
 	return 1000
 }
 
-func prepareRuntimeDirs(sockPath, cacheDir string, _ bool) error {
+func prepareRuntimeDirs(sockPath, cacheDir, tmpDir string, _ bool) error {
 	var sockDir string
 	if sockPath != "" {
 		sockDir = filepath.Dir(sockPath)
 	}
-	for _, dir := range []string{sockDir, cacheDir} {
+	for _, dir := range []string{sockDir, cacheDir, tmpDir} {
 		if dir == "" {
 			continue
 		}

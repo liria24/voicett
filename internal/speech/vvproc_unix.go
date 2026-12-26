@@ -20,12 +20,12 @@ func currentEUID() int {
 	return os.Geteuid()
 }
 
-func prepareRuntimeDirs(sockPath, cacheDir string, dropPrivileges bool) error {
+func prepareRuntimeDirs(sockPath, cacheDir, tmpDir string, dropPrivileges bool) error {
 	var sockDir string
 	if sockPath != "" {
 		sockDir = filepath.Dir(sockPath)
 	}
-	dirs := []string{sockDir, cacheDir}
+	dirs := []string{sockDir, cacheDir, tmpDir}
 	for _, dir := range dirs {
 		if dir == "" {
 			continue

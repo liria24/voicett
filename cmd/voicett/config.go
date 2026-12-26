@@ -6,6 +6,7 @@ import (
 	"log/slog"
 	"net/url"
 	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"time"
@@ -123,7 +124,7 @@ func LoadConfig() (AppConfig, error) {
 		return AppConfig{}, err
 	}
 
-	vvThreads, err := parseIntRangeEnv("VOICEVOX_THREADS", speech.DefaultVoicevoxThreads, 1, 4)
+	vvThreads, err := parseIntRangeEnv("VOICEVOX_THREADS", speech.DefaultVoicevoxThreads, 1, speech.MaxVoicevoxThreads)
 	if err != nil {
 		return AppConfig{}, err
 	}
@@ -203,9 +204,15 @@ func LoadConfig() (AppConfig, error) {
 		return AppConfig{}, err
 	}
 
+	dataDir := envOr("DATA_DIR", "./data")
+	vvLazyCacheDir := strings.TrimSpace(os.Getenv("VOICEVOX_LAZY_CACHE_DIR"))
+	if vvLazyCacheDir == "" && dataDir != "" {
+		vvLazyCacheDir = filepath.Join(dataDir, "voicevox", "models")
+	}
+
 	return AppConfig{
 		HTTPAddr:               port,
-		DataDir:                envOr("DATA_DIR", "./data"),
+		DataDir:                dataDir,
 		PublicBaseURL:          strings.TrimRight(publicBaseURL, "/"),
 		TelemetryBearerToken:   strings.TrimSpace(os.Getenv("TELEMETRY_BEARER_TOKEN")),
 		OIDCIssuer:             oidcIssuer,
@@ -224,7 +231,7 @@ func LoadConfig() (AppConfig, error) {
 		VoicevoxModelsDir:      envOr("VOICEVOX_MODELS_DIR", speech.DefaultVoicevoxModelsDir),
 		VoicevoxVVMTier:        vvTier,
 		VoicevoxVVMTierSet:     vvTierSet,
-		VoicevoxLazyCacheDir:   strings.TrimSpace(os.Getenv("VOICEVOX_LAZY_CACHE_DIR")),
+		VoicevoxLazyCacheDir:   vvLazyCacheDir,
 		VoicevoxVVMBaseURL:     strings.TrimSpace(os.Getenv("VOICEVOX_VVM_BASE_URL")),
 		VoicevoxMaxRSSMB:       vvMaxRSSMB,
 		VoicevoxThreads:        vvThreads,

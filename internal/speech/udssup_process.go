@@ -231,7 +231,11 @@ func (s *udsProcessSupervisor) spawnProcess(gen uint64) (*managedProcess, error)
 	if s.spec.cacheDirFn != nil {
 		cacheDir = s.spec.cacheDirFn()
 	}
-	if err := prepareRuntimeDirs(sockPath, cacheDir, s.shouldDropPrivileges()); err != nil {
+	tmpDir := ""
+	if s.spec.tmpDirFn != nil {
+		tmpDir = s.spec.tmpDirFn()
+	}
+	if err := prepareRuntimeDirs(sockPath, cacheDir, tmpDir, s.shouldDropPrivileges()); err != nil {
 		return nil, fmt.Errorf("prepare %s runtime dirs: %w", s.spec.defaultSockDir, err)
 	}
 
