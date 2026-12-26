@@ -285,13 +285,14 @@ func (f *streamFlight) snapshotResult() ([]byte, error) {
 // flightStreamReader reads frames from a shared streamFlight starting at offset 0 and guarantees
 // waiter release on Close() or context cancellation via context.AfterFunc.
 type flightStreamReader struct {
-	router    *Router
-	flightKey string
-	flight    *streamFlight
-	joined    bool
-	guildID   string
-	provider  string
-	start     time.Time
+	router            *Router
+	flightKey         string
+	flight            *streamFlight
+	joined            bool
+	externalTelemetry bool
+	guildID           string
+	provider          string
+	start             time.Time
 
 	closeOnce sync.Once
 	closed    atomic.Bool
@@ -404,6 +405,12 @@ func (r *flightStreamReader) WaitPrebuffer(ctx context.Context, minFrames int) e
 				r.recordFollowerOutcome(emptyErr, nil, 0)
 				return emptyErr
 			}
+			if r.externalTelemetry {
+				r.mu.Lock()
+				r.committed = true
+				r.mu.Unlock()
+				return nil
+			}
 			r.recordFollowerOutcome(nil, rawSnap, 0)
 			return nil
 		}
@@ -471,7 +478,7 @@ func (r *flightStreamReader) TryNextFrame() ([]byte, bool, error) {
 		return nil, false, nil
 	}
 
-	shouldLog := r.joined && !r.followerLogged
+	shouldLog := r.joined && !r.followerLogged && !r.externalTelemetry
 	framesRead := r.framesRead
 	if shouldLog {
 		r.followerLogged = true
@@ -521,7 +528,7 @@ func (r *flightStreamReader) Close() {
 		r.mu.Lock()
 		stop := r.stopAfterFunc
 		r.stopAfterFunc = nil
-		shouldLog := r.joined && r.committed && !r.followerLogged
+		shouldLog := r.joined && r.committed && !r.followerLogged && !r.externalTelemetry
 		framesRead := r.framesRead
 		if shouldLog {
 			r.followerLogged = true
@@ -769,3 +776,246 @@ func (s *rescaledFlightStream) Close() {
 }
 
 var _ OpusStream = (*rescaledFlightStream)(nil)
+
+// streamingRescaleStream wraps an OpusStream (a live canonical vol100 streamFlight reader
+// or a cached readyOpusStream) and rescales Opus packets frame-by-frame inside TryNextFrame(),
+// eliminating full-utterance wait latency while preserving 100% cross-guild canonical vol100
+// synthesis and cache sharing and accurate leader/follower telemetry.
+type streamingRescaleStream struct {
+	inner              OpusStream
+	flightReader       *flightStreamReader
+	onLeaderRescaleErr func(error)
+
+	closeOnce       sync.Once
+	closed          atomic.Bool
+	committed       atomic.Bool
+	leaderErrLogged atomic.Bool
+
+	mu            sync.Mutex
+	stopAfterFunc func() bool
+	rescaler      OpusFrameRescaler
+	pending       [][]byte
+	framesEmitted int
+	flushed       bool
+	rescaleErr    error
+}
+
+func newStreamingRescaleStream(
+	ctx context.Context,
+	inner OpusStream,
+	rescaler OpusFrameRescaler,
+	onLeaderRescaleErr func(error),
+) *streamingRescaleStream {
+	rd, _ := inner.(*flightStreamReader)
+	if rd != nil {
+		rd.externalTelemetry = true
+	}
+	s := &streamingRescaleStream{
+		inner:              inner,
+		flightReader:       rd,
+		onLeaderRescaleErr: onLeaderRescaleErr,
+		rescaler:           rescaler,
+	}
+	if ctx != nil && ctx.Done() != nil {
+		stop := context.AfterFunc(ctx, s.Close)
+		s.mu.Lock()
+		if s.closed.Load() {
+			s.mu.Unlock()
+			stop()
+		} else {
+			s.stopAfterFunc = stop
+			s.mu.Unlock()
+		}
+	}
+	return s
+}
+
+func (s *streamingRescaleStream) reportRescaleError(err error) {
+	if err == nil {
+		return
+	}
+	if s.flightReader != nil && s.flightReader.joined {
+		s.flightReader.recordFollowerOutcome(err, nil, 0)
+		return
+	}
+	if s.onLeaderRescaleErr != nil && s.leaderErrLogged.CompareAndSwap(false, true) {
+		s.onLeaderRescaleErr(err)
+	}
+}
+
+func (s *streamingRescaleStream) WaitPrebuffer(ctx context.Context, minFrames int) error {
+	if s.closed.Load() {
+		return context.Canceled
+	}
+	err := s.inner.WaitPrebuffer(ctx, minFrames)
+	if err == nil {
+		s.committed.Store(true)
+	}
+	return err
+}
+
+func (s *streamingRescaleStream) TryNextFrame() ([]byte, bool, error) {
+	if s.closed.Load() {
+		return nil, false, io.EOF
+	}
+	s.mu.Lock()
+	if s.closed.Load() {
+		s.mu.Unlock()
+		return nil, false, io.EOF
+	}
+	if len(s.pending) > 0 {
+		pkt := s.pending[0]
+		s.pending[0] = nil
+		s.pending = s.pending[1:]
+		s.framesEmitted++
+		s.mu.Unlock()
+		return pkt, true, nil
+	}
+	if s.rescaleErr != nil {
+		err := s.rescaleErr
+		s.mu.Unlock()
+		return nil, false, err
+	}
+	if s.flushed {
+		s.mu.Unlock()
+		return nil, false, io.EOF
+	}
+
+	for {
+		rawPkt, ok, err := s.inner.TryNextFrame()
+		if !ok {
+			if errors.Is(err, io.EOF) {
+				s.flushed = true
+				var (
+					flushedPkt []byte
+					fErr       error
+				)
+				rescaler := s.rescaler
+				s.rescaler = nil
+				if rescaler != nil {
+					flushedPkt, fErr = rescaler.Flush()
+				}
+				if fErr != nil {
+					s.rescaleErr = fErr
+					s.mu.Unlock()
+					if rescaler != nil {
+						rescaler.Close()
+					}
+					s.reportRescaleError(fErr)
+					return nil, false, fErr
+				}
+				if len(flushedPkt) > 0 {
+					s.framesEmitted++
+				}
+				emitted := s.framesEmitted
+				s.mu.Unlock()
+				if rescaler != nil {
+					rescaler.Close()
+				}
+				if s.flightReader != nil && s.flightReader.joined {
+					s.flightReader.recordFollowerOutcome(nil, nil, int64(emitted*opusFrameDurationMs))
+				}
+				if len(flushedPkt) > 0 {
+					return flushedPkt, true, nil
+				}
+				return nil, false, io.EOF
+			}
+			if err != nil {
+				s.rescaleErr = err
+				rescaler := s.rescaler
+				s.rescaler = nil
+				s.mu.Unlock()
+				if rescaler != nil {
+					rescaler.Close()
+				}
+				if s.flightReader != nil && s.flightReader.joined {
+					s.flightReader.recordFollowerOutcome(err, nil, 0)
+				}
+				return nil, false, err
+			}
+			s.mu.Unlock()
+			return nil, false, nil
+		}
+
+		if s.rescaler == nil {
+			s.mu.Unlock()
+			return nil, false, io.EOF
+		}
+		outPkts, rErr := s.rescaler.RescaleFrame(rawPkt)
+		if rErr != nil {
+			s.rescaleErr = rErr
+			rescaler := s.rescaler
+			s.rescaler = nil
+			s.mu.Unlock()
+			if rescaler != nil {
+				rescaler.Close()
+			}
+			s.reportRescaleError(rErr)
+			return nil, false, rErr
+		}
+		if len(outPkts) > 0 {
+			if len(outPkts) > 1 {
+				s.pending = append(s.pending, outPkts[1:]...)
+			}
+			s.framesEmitted++
+			s.mu.Unlock()
+			return outPkts[0], true, nil
+		}
+	}
+}
+
+func (s *streamingRescaleStream) UpstreamDone() <-chan struct{} {
+	return s.inner.UpstreamDone()
+}
+
+func (s *streamingRescaleStream) UpstreamErr() error {
+	s.mu.Lock()
+	rErr := s.rescaleErr
+	s.mu.Unlock()
+	if rErr != nil {
+		return rErr
+	}
+	return s.inner.UpstreamErr()
+}
+
+func (s *streamingRescaleStream) TotalFrames() (int, bool) {
+	return s.inner.TotalFrames()
+}
+
+func (s *streamingRescaleStream) LastUpstreamProgressUnixNano() int64 {
+	return s.inner.LastUpstreamProgressUnixNano()
+}
+
+func (s *streamingRescaleStream) Close() {
+	s.closeOnce.Do(func() {
+		s.closed.Store(true)
+		s.mu.Lock()
+		stop := s.stopAfterFunc
+		s.stopAfterFunc = nil
+		s.pending = nil
+		rescaler := s.rescaler
+		s.rescaler = nil
+		emitted := s.framesEmitted
+		rescaleErr := s.rescaleErr
+		s.mu.Unlock()
+
+		if stop != nil {
+			stop()
+		}
+		if rescaler != nil {
+			rescaler.Close()
+		}
+		if s.flightReader != nil && s.flightReader.joined && s.committed.Load() {
+			if rescaleErr != nil {
+				s.flightReader.recordFollowerOutcome(rescaleErr, nil, 0)
+			} else if upErr := s.flightReader.UpstreamErr(); upErr != nil {
+				s.flightReader.recordFollowerOutcome(upErr, nil, 0)
+			} else {
+				s.flightReader.recordFollowerOutcome(nil, nil, int64(emitted*opusFrameDurationMs))
+			}
+		}
+		s.inner.Close()
+	})
+}
+
+var _ OpusStream = (*streamingRescaleStream)(nil)

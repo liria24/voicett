@@ -6,6 +6,7 @@ import (
 	"bytes"
 	"encoding/binary"
 	"math"
+	"sync"
 	"testing"
 )
 
@@ -326,5 +327,271 @@ func TestCGOOpusOutputCapacityTrimmedAndHugeGainClamped(t *testing.T) {
 	}
 	if cap(rescaledFull) > len(rescaledFull)*3/2 && cap(rescaledFull)-len(rescaledFull) > 4096 {
 		t.Fatalf("expected trimmed rescaled opus capacity, got len=%d cap=%d", len(rescaledFull), cap(rescaledFull))
+	}
+}
+
+func runFrameRescalerOverLE32(t *testing.T, fr OpusFrameRescaler, blob []byte) []byte {
+	t.Helper()
+	var out []byte
+	var lenBuf [4]byte
+	for pos := 0; pos < len(blob); {
+		pktLen := int(binary.LittleEndian.Uint32(blob[pos : pos+4]))
+		pos += 4
+		pkts, err := fr.RescaleFrame(blob[pos : pos+pktLen])
+		if err != nil {
+			t.Fatalf("RescaleFrame: %v", err)
+		}
+		for _, p := range pkts {
+			binary.LittleEndian.PutUint32(lenBuf[:], uint32(len(p)))
+			out = append(out, lenBuf[:]...)
+			out = append(out, p...)
+		}
+		pos += pktLen
+	}
+	if last, err := fr.Flush(); err != nil {
+		t.Fatalf("Flush: %v", err)
+	} else if len(last) > 0 {
+		binary.LittleEndian.PutUint32(lenBuf[:], uint32(len(last)))
+		out = append(out, lenBuf[:]...)
+		out = append(out, last...)
+	}
+	return out
+}
+
+func TestCGOStreamingOpusFrameRescalerParityAndLifecycle(t *testing.T) {
+	enc := NewOpusEncoder().(*cgoOpusEncoder)
+	defer func() { _ = enc.Close() }()
+
+	if _, ok := any(enc).(StreamingOpusRescaler); !ok {
+		t.Fatal("expected *cgoOpusEncoder to implement StreamingOpusRescaler")
+	}
+	if _, ok := any(enc).(StreamingOpusRescaler48k); !ok {
+		t.Fatal("expected *cgoOpusEncoder to implement StreamingOpusRescaler48k")
+	}
+
+	// Reject invalid gains.
+	for _, bad := range []float64{-0.1, math.NaN(), math.Inf(1)} {
+		if _, err := enc.NewFrameRescaler24kMono(bad); err == nil {
+			t.Fatalf("expected error for invalid 24k gain %v", bad)
+		}
+		if _, err := enc.NewFrameRescaler48kMono(bad); err == nil {
+			t.Fatalf("expected error for invalid 48k gain %v", bad)
+		}
+	}
+
+	// 1. 24 kHz mono exact bit-for-bit parity against RescaleOpus24kMono.
+	wave24 := make([]float32, 10*opusFrameSamples24k)
+	for i := range wave24 {
+		wave24[i] = float32(0.4 * math.Sin(2*math.Pi*440*float64(i)/float64(chibiOpusSampleRate)))
+	}
+	blob24, err := enc.EncodeFloat32_24kMono(wave24, 1.0)
+	if err != nil {
+		t.Fatalf("EncodeFloat32_24kMono: %v", err)
+	}
+	for _, gain := range []float64{0.0, 0.5, 1.0, 1.5} {
+		want, err := enc.RescaleOpus24kMono(blob24, gain)
+		if err != nil {
+			t.Fatalf("batch 24k gain=%v: %v", gain, err)
+		}
+		fr, err := enc.NewFrameRescaler24kMono(gain)
+		if err != nil {
+			t.Fatalf("NewFrameRescaler24kMono(%v): %v", gain, err)
+		}
+		got := runFrameRescalerOverLE32(t, fr, blob24)
+		fr.Close()
+		fr.Close() // idempotent
+		if !bytes.Equal(got, want) {
+			t.Fatalf("24k streaming vs batch mismatch for gain=%v: got=%dB want=%dB", gain, len(got), len(want))
+		}
+	}
+
+	// 2. 48 kHz mono exact bit-for-bit parity against RescaleOpus48kMono.
+	pcm48 := make([]byte, 6*opusFrameSamplesPerChannel*2)
+	for i := 0; i < 6*opusFrameSamplesPerChannel; i++ {
+		s := int16(12000 * math.Sin(2*math.Pi*440*float64(i)/float64(ExpectedSampleRate)))
+		binary.LittleEndian.PutUint16(pcm48[i*2:], uint16(s))
+	}
+	blob48, err := enc.EncodePCM48kMono(pcm48)
+	if err != nil {
+		t.Fatalf("EncodePCM48kMono: %v", err)
+	}
+	for _, gain := range []float64{0.0, 0.75, 1.0, 1.4} {
+		want, err := enc.RescaleOpus48kMono(blob48, gain)
+		if err != nil {
+			t.Fatalf("batch 48k gain=%v: %v", gain, err)
+		}
+		fr, err := enc.NewFrameRescaler48kMono(gain)
+		if err != nil {
+			t.Fatalf("NewFrameRescaler48kMono(%v): %v", gain, err)
+		}
+		got := runFrameRescalerOverLE32(t, fr, blob48)
+		fr.Close()
+		if !bytes.Equal(got, want) {
+			t.Fatalf("48k streaming vs batch mismatch for gain=%v: got=%dB want=%dB", gain, len(got), len(want))
+		}
+	}
+
+	// 3. Multi-duration packets (10ms + 40ms + 60ms + trailing 10ms) exercise accBuf accumulation,
+	// multi-frame output (len(outPkts) > 1), and non-empty flush_opus_mono_acc with bit-for-bit parity.
+	makeSinePCM16 := func(sr, n int) []int16 {
+		pcm := make([]int16, n)
+		for i := range pcm {
+			pcm[i] = int16(10000 * math.Sin(2*math.Pi*440*float64(i)/float64(sr)))
+		}
+		return pcm
+	}
+	var mixed24 []byte
+	for _, durSamples := range []int{240, 960, 1440, 240} { // 10ms, 40ms, 60ms, 10ms -> total 120ms + flush check
+		part, pErr := enc.encodePCMMonoPacketWithFrameSamples(chibiOpusSampleRate, durSamples, makeSinePCM16(chibiOpusSampleRate, durSamples))
+		if pErr != nil {
+			t.Fatalf("encode 24k dur=%d: %v", durSamples, pErr)
+		}
+		mixed24 = append(mixed24, part...)
+	}
+	// Add one final trailing 10ms packet so total = 130ms (6 full 20ms frames + 10ms acc flushed!).
+	tail10, err := enc.encodePCMMonoPacketWithFrameSamples(chibiOpusSampleRate, 240, makeSinePCM16(chibiOpusSampleRate, 240))
+	if err != nil {
+		t.Fatalf("encode 24k tail10: %v", err)
+	}
+	mixed24 = append(mixed24, tail10...)
+
+	wantMixed, err := enc.RescaleOpus24kMono(mixed24, 0.65)
+	if err != nil {
+		t.Fatalf("batch RescaleOpus24kMono(mixed24): %v", err)
+	}
+	frMixed, err := enc.NewFrameRescaler24kMono(0.65)
+	if err != nil {
+		t.Fatalf("NewFrameRescaler24kMono(0.65): %v", err)
+	}
+	var sawZeroOut, sawMultiOut, sawFlushOut bool
+	var gotMixed []byte
+	var lenBuf [4]byte
+	for pos := 0; pos < len(mixed24); {
+		pLen := int(binary.LittleEndian.Uint32(mixed24[pos : pos+4]))
+		pos += 4
+		pkts, rErr := frMixed.RescaleFrame(mixed24[pos : pos+pLen])
+		if rErr != nil {
+			t.Fatalf("RescaleFrame(mixed24): %v", rErr)
+		}
+		if len(pkts) == 0 {
+			sawZeroOut = true
+		}
+		if len(pkts) > 1 {
+			sawMultiOut = true
+		}
+		for _, p := range pkts {
+			binary.LittleEndian.PutUint32(lenBuf[:], uint32(len(p)))
+			gotMixed = append(gotMixed, lenBuf[:]...)
+			gotMixed = append(gotMixed, p...)
+		}
+		pos += pLen
+	}
+	if last, fErr := frMixed.Flush(); fErr != nil {
+		t.Fatalf("Flush(mixed24): %v", fErr)
+	} else if len(last) > 0 {
+		sawFlushOut = true
+		binary.LittleEndian.PutUint32(lenBuf[:], uint32(len(last)))
+		gotMixed = append(gotMixed, lenBuf[:]...)
+		gotMixed = append(gotMixed, last...)
+	}
+	frMixed.Close()
+	if !sawZeroOut || !sawMultiOut || !sawFlushOut {
+		t.Fatalf("expected accBuf 0-out, multi-out, and Flush exercised: zero=%v multi=%v flush=%v", sawZeroOut, sawMultiOut, sawFlushOut)
+	}
+	if !bytes.Equal(gotMixed, wantMixed) {
+		t.Fatalf("mixed-duration 24k streaming vs batch mismatch: got=%dB want=%dB", len(gotMixed), len(wantMixed))
+	}
+
+	// 4. Invalid inputs, corrupt Opus payload, huge gain clamp, -Inf rejection, and closed error semantics.
+	if _, err := enc.NewFrameRescaler24kMono(math.Inf(-1)); err == nil {
+		t.Fatal("expected error for -Inf gain")
+	}
+	frHuge, err := enc.NewFrameRescaler24kMono(1e30)
+	if err != nil {
+		t.Fatalf("NewFrameRescaler24kMono(1e30): %v", err)
+	}
+	if gotHuge := runFrameRescalerOverLE32(t, frHuge, blob24); countLE32OpusFrames(t, gotHuge) != 10 {
+		t.Fatalf("expected 10 frames after huge gain clamp, got %d", countLE32OpusFrames(t, gotHuge))
+	}
+	frHuge.Close()
+
+	frErrCheck, err := enc.NewFrameRescaler24kMono(0.75)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := frErrCheck.RescaleFrame(nil); err == nil {
+		t.Fatal("expected error for empty packet")
+	}
+	if _, err := frErrCheck.RescaleFrame(make([]byte, maxOpusPacketBytes+1)); err == nil {
+		t.Fatal("expected error for oversized packet")
+	}
+	if _, err := frErrCheck.RescaleFrame([]byte{0xFF, 0xFF, 0xFF}); err == nil {
+		t.Fatal("expected opus_decode error for corrupt Opus packet")
+	}
+	frErrCheck.Close()
+	if _, err := frErrCheck.RescaleFrame([]byte{0x01, 0x02}); err != errOpusFrameRescalerClosed {
+		t.Fatalf("expected errOpusFrameRescalerClosed after Close, got %v", err)
+	}
+	if last, err := frErrCheck.Flush(); err != nil || last != nil {
+		t.Fatalf("expected nil, nil from Flush after Close, got len=%d err=%v", len(last), err)
+	}
+
+	// 5. Concurrent RescaleFrame + Flush + Close race safety (no C UAF under -race).
+	pktLen := int(binary.LittleEndian.Uint32(blob24[:4]))
+	samplePkt := append([]byte(nil), blob24[4:4+pktLen]...)
+	for range 16 {
+		fr, err := enc.NewFrameRescaler24kMono(0.75)
+		if err != nil {
+			t.Fatalf("NewFrameRescaler24kMono race: %v", err)
+		}
+		var wg sync.WaitGroup
+		wg.Add(3)
+		go func() {
+			defer wg.Done()
+			for range 10 {
+				if _, rErr := fr.RescaleFrame(samplePkt); rErr != nil {
+					return
+				}
+			}
+		}()
+		go func() {
+			defer wg.Done()
+			_, _ = fr.Flush()
+		}()
+		go func() {
+			defer wg.Done()
+			fr.Close()
+		}()
+		wg.Wait()
+		fr.Close()
+	}
+
+	// 6. Pooled instances are reused, drained cleanly, and closing owner while a rescaler is open is safe.
+	if len(enc.dec24kPool) != 1 || len(enc.mono24kPool) != 1 {
+		t.Fatalf("expected 1 pooled 24k dec/enc, got dec=%d enc=%d", len(enc.dec24kPool), len(enc.mono24kPool))
+	}
+	if len(enc.dec48kPool) != 1 || len(enc.monoPool) != 1 {
+		t.Fatalf("expected 1 pooled 48k dec/enc, got dec=%d enc=%d", len(enc.dec48kPool), len(enc.monoPool))
+	}
+	enc.DrainIdle()
+	if len(enc.dec24kPool) != 0 || len(enc.mono24kPool) != 0 || len(enc.dec48kPool) != 0 || len(enc.monoPool) != 0 {
+		t.Fatalf("expected all pools empty after DrainIdle")
+	}
+
+	enc2 := NewOpusEncoder().(*cgoOpusEncoder)
+	openFR, err := enc2.NewFrameRescaler24kMono(0.5)
+	if err != nil {
+		t.Fatalf("enc2.NewFrameRescaler24kMono: %v", err)
+	}
+	if err := enc2.Close(); err != nil {
+		t.Fatalf("enc2.Close while rescaler open: %v", err)
+	}
+	// Open rescaler can still finish and cleanly destroy its C handles on Close without returning to closed pool.
+	if _, err := openFR.RescaleFrame(samplePkt); err != nil {
+		t.Fatalf("openFR.RescaleFrame after owner Close: %v", err)
+	}
+	openFR.Close()
+	if len(enc2.dec24kPool) != 0 || len(enc2.mono24kPool) != 0 {
+		t.Fatalf("expected closed owner pools to remain empty, got dec=%d enc=%d", len(enc2.dec24kPool), len(enc2.mono24kPool))
 	}
 }

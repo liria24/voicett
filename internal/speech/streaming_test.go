@@ -6,6 +6,7 @@ import (
 	"encoding/binary"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"log/slog"
 	"net/http"
@@ -1462,13 +1463,6 @@ func TestStreamingAuditRegressions(t *testing.T) {
 
 	t.Run("H1_non100_volume_pre_commit_drain_cancels_and_requeues", func(t *testing.T) {
 		ctx := context.Background()
-		st, err := store.Open(ctx, t.TempDir())
-		if err != nil {
-			t.Fatal(err)
-		}
-		defer st.Close(ctx)
-
-		tel := NewTelemetryCollector(TelemetryCollectorConfig{Store: st})
 		synthStarted := make(chan struct{})
 		synthCanceled := make(chan struct{})
 
@@ -1482,59 +1476,89 @@ func TestStreamingAuditRegressions(t *testing.T) {
 			},
 		}
 
-		rescaler := &mockOpusRescaler{}
-		router := NewRouter(st, nil, []RouterOption{
-			WithRouterTelemetry(tel),
-			WithRouterOpusRescaler(rescaler),
-		}, prov)
-		defer router.Shutdown(ctx)
+		// Verify BOTH rescaledFlightStream (non-streaming provider + batch rescaler) AND
+		// streamingRescaleStream (streaming provider + streaming rescaler) cancel and requeue cleanly.
+		runDrainCase := func(t *testing.T, guildID snowflake.ID, prov SpeechProvider, rescaler OpusRescaler) {
+			t.Helper()
+			tSt, err := store.Open(ctx, t.TempDir())
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer tSt.Close(ctx)
+			tTel := NewTelemetryCollector(TelemetryCollectorConfig{Store: tSt})
+			router := NewRouter(tSt, nil, []RouterOption{
+				WithRouterTelemetry(tTel),
+				WithRouterOpusRescaler(rescaler),
+			}, prov)
+			defer router.Shutdown(ctx)
 
-		p := NewPipeline(router, nil)
-		p.silenceFn = func() time.Duration { return 0 }
-		p.drainTailFn = func() time.Duration { return 0 }
+			p := NewPipeline(router, nil)
+			p.silenceFn = func() time.Duration { return 0 }
+			p.drainTailFn = func() time.Duration { return 0 }
 
-		conn := &handoffFakeVoiceConn{}
-		mgr := &handoffVoiceMgr{factory: func(snowflake.ID) voice.Conn { return conn }}
-		p.SetVoiceManager(mgr, snowflake.ID(999))
+			conn := &handoffFakeVoiceConn{}
+			mgr := &handoffVoiceMgr{factory: func(snowflake.ID) voice.Conn { return conn }}
+			p.SetVoiceManager(mgr, snowflake.ID(999))
 
-		guildID := snowflake.ID(760)
-		ready := make(chan error, 1)
-		_ = p.Join(ctx, guildID, 761, 762, map[snowflake.ID]struct{}{42: {}}, func(err error) { ready <- err })
-		<-ready
+			ready := make(chan error, 1)
+			_ = p.Join(ctx, guildID, guildID+1, guildID+2, map[snowflake.ID]struct{}{42: {}}, func(err error) { ready <- err })
+			<-ready
 
-		// <= 24 runes with VolumePercent=80 -> hits route.rescaleAfter=true path!
-		_, _ = p.EnqueueTextWithMessageID(guildID, 762, 8601, "おはよう", SynthesisRequest{
-			Provider:      ProviderVoicevox,
-			StyleID:       3,
-			VolumePercent: 80,
-		}, nil, 90, true)
-		<-synthStarted
+			_, _ = p.EnqueueTextWithMessageID(guildID, guildID+2, 8601, "おはよう", SynthesisRequest{
+				Provider:      prov.Name(),
+				StyleID:       3,
+				VoiceID:       "mio",
+				VolumePercent: 80,
+			}, nil, 90, true)
+			<-synthStarted
 
-		p.BeginDrain()
-		select {
-		case <-synthCanceled:
-		case <-time.After(time.Second):
-			t.Fatal("H1 regression: BeginDrain did not cancel route.rescaleAfter synthesis")
+			p.BeginDrain()
+			select {
+			case <-synthCanceled:
+			case <-time.After(time.Second):
+				t.Fatal("H1 regression: BeginDrain did not cancel non-100% synthesis")
+			}
+
+			wCtx, wCancel := context.WithTimeout(ctx, 2*time.Second)
+			defer wCancel()
+			if err := p.WaitDrain(wCtx); err != nil {
+				t.Fatalf("WaitDrain: %v", err)
+			}
+
+			snaps := p.SnapshotForHandoff()
+			if len(snaps) != 1 || len(snaps[0].PendingUtterances) != 1 || snaps[0].PendingUtterances[0].MessageID != 8601 {
+				t.Fatalf("expected unstarted vol80 task requeued for handoff, got %+v", snaps)
+			}
+			telSnap, err := tTel.Snapshot(ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if telSnap.CurrentWindow.Errors != 0 {
+				t.Fatalf("expected 0 telemetry errors on pre-commit vol80 drain, got %+v", telSnap.CurrentWindow)
+			}
+			p.ShutdownForHandoff(ctx)
 		}
 
-		wCtx, wCancel := context.WithTimeout(ctx, 2*time.Second)
-		defer wCancel()
-		if err := p.WaitDrain(wCtx); err != nil {
-			t.Fatalf("WaitDrain: %v", err)
+		// Case A: streamingRescaleStream (VOICEVOX streaming provider + StreamingOpusRescaler).
+		sResc := &mockStreamingOpusRescaler{}
+		runDrainCase(t, snowflake.ID(760), prov, sResc)
+		if open := sResc.openHandles.Load(); open != 0 {
+			t.Fatalf("H1 regression: streamingRescaleStream leaked rescaler handle on BeginDrain: open=%d", open)
 		}
 
-		snaps := p.SnapshotForHandoff()
-		if len(snaps) != 1 || len(snaps[0].PendingUtterances) != 1 || snaps[0].PendingUtterances[0].MessageID != 8601 {
-			t.Fatalf("expected unstarted vol80 task requeued for handoff, got %+v", snaps)
+		// Case B: rescaledFlightStream (Chibi non-streaming provider + batch rescaler).
+		synthStarted = make(chan struct{})
+		synthCanceled = make(chan struct{})
+		rawProv := &callbackProvider{
+			name: ProviderChibi,
+			fn: func(sCtx context.Context, _ SynthesisRequest) ([]byte, error) {
+				close(synthStarted)
+				<-sCtx.Done()
+				close(synthCanceled)
+				return nil, sCtx.Err()
+			},
 		}
-		telSnap, err := tel.Snapshot(ctx)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if telSnap.CurrentWindow.Errors != 0 {
-			t.Fatalf("expected 0 telemetry errors on pre-commit vol80 drain, got %+v", telSnap.CurrentWindow)
-		}
-		p.ShutdownForHandoff(ctx)
+		runDrainCase(t, snowflake.ID(770), rawProv, &mockOpusRescaler{})
 	})
 
 	t.Run("H2_default_timeout_and_fallback_direct_deadline", func(t *testing.T) {
@@ -1891,5 +1915,770 @@ func TestStreamingAuditRegressions(t *testing.T) {
 		if _, err := vv.SynthesizeRaw(context.Background(), SynthesisRequest{StyleID: 3, Text: "テスト"}); !errors.Is(err, io.ErrUnexpectedEOF) {
 			t.Fatalf("L4 regression: expected io.ErrUnexpectedEOF from postUDSTTS on missing trailer, got %v", err)
 		}
+	})
+}
+
+type mockStreamingOpusRescaler struct {
+	mu              sync.Mutex
+	batchCalls24k   int
+	batchCalls48k   int
+	streamCalls24k  int
+	streamCalls48k  int
+	openHandles     atomic.Int32
+	batchErr        error
+	initErr         error
+	frameErrOnIndex int // 1-indexed; 0 = no error
+	frameErr        error
+	flushErr        error
+	zeroOutOnIndex  int  // 1-indexed; emits 0 packets (simulates <20ms packet accumulation)
+	splitEveryFrame bool // emits 2 packets per input packet
+	emitFlushPkt    bool // emits 1 extra packet on Flush
+}
+
+type mockFrameRescalerHandle struct {
+	parent *mockStreamingOpusRescaler
+	tag    byte
+	calls  int
+	closed atomic.Bool
+}
+
+func (m *mockStreamingOpusRescaler) xorLE32(blob []byte, gainRatio float64) ([]byte, error) {
+	m.mu.Lock()
+	bErr := m.batchErr
+	m.mu.Unlock()
+	if bErr != nil {
+		return nil, bErr
+	}
+	tag := byte(int(gainRatio * 100))
+	out := make([]byte, len(blob))
+	copy(out, blob)
+	for pos := 0; pos+4 <= len(out); {
+		n := int(binary.LittleEndian.Uint32(out[pos : pos+4]))
+		pos += 4
+		if pos+n > len(out) {
+			break
+		}
+		if n > 0 {
+			out[pos] ^= tag
+		}
+		pos += n
+	}
+	return out, nil
+}
+
+func (m *mockStreamingOpusRescaler) RescaleOpus24kMono(blob []byte, gainRatio float64) ([]byte, error) {
+	m.mu.Lock()
+	m.batchCalls24k++
+	m.mu.Unlock()
+	return m.xorLE32(blob, gainRatio)
+}
+
+func (m *mockStreamingOpusRescaler) RescaleOpus48kMono(blob []byte, gainRatio float64) ([]byte, error) {
+	m.mu.Lock()
+	m.batchCalls48k++
+	m.mu.Unlock()
+	return m.xorLE32(blob, gainRatio)
+}
+
+func (m *mockStreamingOpusRescaler) counts() (batch24, batch48, stream24, stream48 int) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.batchCalls24k, m.batchCalls48k, m.streamCalls24k, m.streamCalls48k
+}
+
+func (m *mockStreamingOpusRescaler) newHandle(gainRatio float64, is48k bool) (OpusFrameRescaler, error) {
+	m.mu.Lock()
+	if is48k {
+		m.streamCalls48k++
+	} else {
+		m.streamCalls24k++
+	}
+	initErr := m.initErr
+	m.mu.Unlock()
+	if initErr != nil {
+		return nil, initErr
+	}
+	m.openHandles.Add(1)
+	return &mockFrameRescalerHandle{
+		parent: m,
+		tag:    byte(int(gainRatio * 100)),
+	}, nil
+}
+
+func (m *mockStreamingOpusRescaler) NewFrameRescaler24kMono(gainRatio float64) (OpusFrameRescaler, error) {
+	return m.newHandle(gainRatio, false)
+}
+
+func (m *mockStreamingOpusRescaler) NewFrameRescaler48kMono(gainRatio float64) (OpusFrameRescaler, error) {
+	return m.newHandle(gainRatio, true)
+}
+
+func (h *mockFrameRescalerHandle) RescaleFrame(pkt []byte) ([][]byte, error) {
+	if h.closed.Load() {
+		return nil, errors.New("mock frame rescaler closed")
+	}
+	h.calls++
+	h.parent.mu.Lock()
+	errIdx := h.parent.frameErrOnIndex
+	errVal := h.parent.frameErr
+	zeroIdx := h.parent.zeroOutOnIndex
+	split := h.parent.splitEveryFrame
+	h.parent.mu.Unlock()
+	if errIdx > 0 && h.calls == errIdx {
+		return nil, errVal
+	}
+	if zeroIdx > 0 && h.calls == zeroIdx {
+		return nil, nil
+	}
+	cp := make([]byte, len(pkt))
+	copy(cp, pkt)
+	if len(cp) > 0 {
+		cp[0] ^= h.tag
+	}
+	if split {
+		cp2 := make([]byte, len(cp))
+		copy(cp2, cp)
+		if len(cp2) > 0 {
+			cp2[len(cp2)-1] ^= 0x55
+		}
+		return [][]byte{cp, cp2}, nil
+	}
+	return [][]byte{cp}, nil
+}
+
+func (h *mockFrameRescalerHandle) Flush() ([]byte, error) {
+	if h.closed.Load() {
+		return nil, nil
+	}
+	h.parent.mu.Lock()
+	fErr := h.parent.flushErr
+	emit := h.parent.emitFlushPkt
+	h.parent.mu.Unlock()
+	if fErr != nil {
+		return nil, fErr
+	}
+	if !emit {
+		return nil, nil
+	}
+	return []byte{0xFE, h.tag}, nil
+}
+
+func (h *mockFrameRescalerHandle) Close() {
+	if h.closed.CompareAndSwap(false, true) {
+		h.parent.openHandles.Add(-1)
+	}
+}
+
+func drainOpusStream(t *testing.T, st OpusStream) ([][]byte, error) {
+	t.Helper()
+	var out [][]byte
+	for {
+		fr, ok, err := st.TryNextFrame()
+		if ok {
+			out = append(out, fr)
+			continue
+		}
+		if errors.Is(err, io.EOF) {
+			return out, nil
+		}
+		if err != nil {
+			return out, err
+		}
+		select {
+		case <-st.UpstreamDone():
+		case <-time.After(5 * time.Millisecond):
+		}
+	}
+}
+
+func TestRouterStreamingCanonicalVolumeFullSharingAndLowLatency(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+
+	t.Run("vol75_miss_commits_before_eof_and_shares_vol100_cache_bidirectionally", func(t *testing.T) {
+		st, err := store.Open(ctx, t.TempDir())
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer st.Close(ctx)
+
+		rescaler := &mockStreamingOpusRescaler{}
+		batch1Done := make(chan struct{})
+		releaseTail := make(chan struct{})
+		var seenReqs []SynthesisRequest
+		var mu sync.Mutex
+		frames6 := makeDistinctLE32OpusFrames(6)
+
+		prov := &controlledStreamProvider{
+			name: ProviderVoicevox,
+			onStream: func(_ context.Context, req SynthesisRequest, onFrame func([]byte) error) error {
+				mu.Lock()
+				seenReqs = append(seenReqs, req)
+				mu.Unlock()
+				for _, f := range frames6[:3] {
+					if err := onFrame(f); err != nil {
+						return err
+					}
+				}
+				close(batch1Done)
+				<-releaseTail
+				for _, f := range frames6[3:] {
+					if err := onFrame(f); err != nil {
+						return err
+					}
+				}
+				return nil
+			},
+		}
+
+		router := NewRouter(st, nil, []RouterOption{
+			WithRouterOpusRescaler(rescaler),
+			WithSyncCacheWrites(),
+		}, prov)
+		defer router.Shutdown(ctx)
+
+		// 1. vol=75% miss synthesizes canonical vol=100% AND commits at 3 frames BEFORE upstream EOF!
+		s75, hit75, err := router.SynthesizeStream(ctx, SynthesisRequest{
+			Provider: ProviderVoicevox, StyleID: 3, Text: "音量共有ストリーミングテスト", VolumePercent: 75,
+		})
+		if err != nil || hit75 {
+			t.Fatalf("vol75 miss: hit=%v err=%v", hit75, err)
+		}
+		<-batch1Done
+		if err := s75.WaitPrebuffer(ctx, 3); err != nil {
+			t.Fatalf("vol75 WaitPrebuffer must commit before upstream EOF: %v", err)
+		}
+		select {
+		case <-s75.UpstreamDone():
+			t.Fatal("expected upstream still running when vol75 WaitPrebuffer committed")
+		default:
+		}
+		close(releaseTail)
+		got75, err := drainOpusStream(t, s75)
+		s75.Close()
+		if err != nil || len(got75) != 6 {
+			t.Fatalf("vol75 frames=%d err=%v, want 6", len(got75), err)
+		}
+		if got75[0][0] != (frames6[0][0] ^ 75) {
+			t.Fatalf("expected frame 0 rescaled with vol75 tag, got %#x want %#x", got75[0][0], frames6[0][0]^75)
+		}
+		mu.Lock()
+		if len(seenReqs) != 1 || seenReqs[0].VolumePercent != DefaultVolumePercent {
+			mu.Unlock()
+			t.Fatalf("expected canonical vol100 backend request, got %+v", seenReqs)
+		}
+		mu.Unlock()
+
+		// 2. Subsequent vol=100% guild gets instant cache hit populated by the vol=75% guild!
+		s100, hit100, err := router.SynthesizeStream(ctx, SynthesisRequest{
+			Provider: ProviderVoicevox, StyleID: 3, Text: "音量共有ストリーミングテスト", VolumePercent: 100,
+		})
+		if err != nil || !hit100 {
+			t.Fatalf("expected vol100 hit from vol75-populated canonical cache: hit=%v err=%v", hit100, err)
+		}
+		got100, err := drainOpusStream(t, s100)
+		s100.Close()
+		if err != nil || len(got100) != 6 || !bytes.Equal(got100[0], frames6[0]) {
+			t.Fatalf("vol100 cached playback mismatch: len=%d err=%v", len(got100), err)
+		}
+
+		// 3. Subsequent vol=130% guild gets instant batch-rescaled cache hit (0 synth calls, 0 pinned streaming handles)!
+		s130, hit130, err := router.SynthesizeStream(ctx, SynthesisRequest{
+			Provider: ProviderVoicevox, StyleID: 3, Text: "音量共有ストリーミングテスト", VolumePercent: 130,
+		})
+		if err != nil || !hit130 {
+			t.Fatalf("expected vol130 hit from canonical cache: hit=%v err=%v", hit130, err)
+		}
+		got130, err := drainOpusStream(t, s130)
+		s130.Close()
+		if err != nil || len(got130) != 6 || got130[0][0] != (frames6[0][0]^130) {
+			t.Fatalf("vol130 cached stream mismatch: len=%d err=%v", len(got130), err)
+		}
+
+		b24, _, s24, _ := rescaler.counts()
+		if b24 != 1 || s24 != 1 {
+			t.Fatalf("expected 1 batch rescale (vol130 cache hit) and 1 streaming rescaler (vol75 miss), got batch=%d stream=%d", b24, s24)
+		}
+		if open := rescaler.openHandles.Load(); open != 0 {
+			t.Fatalf("rescaler handle leak detected: open=%d", open)
+		}
+		mu.Lock()
+		totalSynth := len(seenReqs)
+		mu.Unlock()
+		if totalSynth != 1 {
+			t.Fatalf("expected exactly 1 backend synthesis across vol75/vol100/vol130, got %d", totalSynth)
+		}
+	})
+
+	t.Run("concurrent_vol75_vol100_vol125_coalesce_single_flight", func(t *testing.T) {
+		rescaler := &mockStreamingOpusRescaler{}
+		started := make(chan struct{})
+		release := make(chan struct{})
+		var calls atomic.Int32
+		frames4 := makeDistinctLE32OpusFrames(4)
+
+		prov := &controlledStreamProvider{
+			name: ProviderVoicevox,
+			onStream: func(_ context.Context, req SynthesisRequest, onFrame func([]byte) error) error {
+				calls.Add(1)
+				if req.VolumePercent != DefaultVolumePercent {
+					return fmt.Errorf("unexpected non-canonical volume %d", req.VolumePercent)
+				}
+				for _, f := range frames4[:2] {
+					_ = onFrame(f)
+				}
+				close(started)
+				<-release
+				for _, f := range frames4[2:] {
+					_ = onFrame(f)
+				}
+				return nil
+			},
+		}
+
+		router := NewRouter(nil, nil, []RouterOption{WithRouterOpusRescaler(rescaler)}, prov)
+		defer router.Shutdown(ctx)
+
+		s75, j75, err := router.SynthesizeStream(ctx, SynthesisRequest{Provider: ProviderVoicevox, StyleID: 3, Text: "同時発話", VolumePercent: 75})
+		if err != nil || j75 {
+			t.Fatalf("leader vol75: joined=%v err=%v", j75, err)
+		}
+		<-started
+		s100, j100, err := router.SynthesizeStream(ctx, SynthesisRequest{Provider: ProviderVoicevox, StyleID: 3, Text: "同時発話", VolumePercent: 100})
+		if err != nil || !j100 {
+			t.Fatalf("follower vol100 expected joined=true, got joined=%v err=%v", j100, err)
+		}
+		s125, j125, err := router.SynthesizeStream(ctx, SynthesisRequest{Provider: ProviderVoicevox, StyleID: 3, Text: "同時発話", VolumePercent: 125})
+		if err != nil || !j125 {
+			t.Fatalf("follower vol125 expected joined=true, got joined=%v err=%v", j125, err)
+		}
+
+		// All 3 commit BEFORE upstream finishes!
+		for _, st := range []OpusStream{s75, s100, s125} {
+			if err := st.WaitPrebuffer(ctx, 2); err != nil {
+				t.Fatalf("WaitPrebuffer failed: %v", err)
+			}
+		}
+		close(release)
+
+		f75, err1 := drainOpusStream(t, s75)
+		f100, err2 := drainOpusStream(t, s100)
+		f125, err3 := drainOpusStream(t, s125)
+		s75.Close()
+		s100.Close()
+		s125.Close()
+
+		if err1 != nil || err2 != nil || err3 != nil || len(f75) != 4 || len(f100) != 4 || len(f125) != 4 {
+			t.Fatalf("unexpected drain results: errs=(%v,%v,%v) lens=(%d,%d,%d)", err1, err2, err3, len(f75), len(f100), len(f125))
+		}
+		if bytes.Equal(f75[0], f100[0]) || bytes.Equal(f125[0], f100[0]) || bytes.Equal(f75[0], f125[0]) {
+			t.Fatal("expected distinct volume outputs across vol75, vol100, and vol125")
+		}
+		if got := calls.Load(); got != 1 {
+			t.Fatalf("expected 1 coalesced synthesis across 3 volumes, got %d", got)
+		}
+		if open := rescaler.openHandles.Load(); open != 0 {
+			t.Fatalf("rescaler handle leak detected: open=%d", open)
+		}
+	})
+
+	t.Run("corrupt_cached_vol100_blob_falls_back_to_direct_synthesis", func(t *testing.T) {
+		st, err := store.Open(ctx, t.TempDir())
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer st.Close(ctx)
+
+		// Seed a corrupt canonical vol100 entry in audio_cache.db.
+		canonReq := NormalizeRequest(SynthesisRequest{Provider: ProviderVoicevox, StyleID: 3, Text: "破損キャッシュテスト", VolumePercent: 100})
+		canonKey, canonHash := CacheKeyV3(canonReq)
+		if err := st.PutAudioCache(ctx, store.AudioCacheEntry{
+			CacheKey: canonKey,
+			Provider: ProviderVoicevox,
+			TextHash: canonHash,
+			OpusBlob: encodeLE32Frames([][]byte{{0xFF, 0xFF, 0xFF}}),
+		}, DefaultTTSCacheMaxBytes); err != nil {
+			t.Fatal(err)
+		}
+
+		// Batch rescale fails on the corrupt cached blob -> Router must fall back cleanly to direct synthesis!
+		rescaler := &mockStreamingOpusRescaler{batchErr: errors.New("corrupt opus payload")}
+		var directVol int
+		prov := &controlledStreamProvider{
+			name: ProviderVoicevox,
+			onStream: func(_ context.Context, req SynthesisRequest, onFrame func([]byte) error) error {
+				directVol = req.VolumePercent
+				return onFrame([]byte{0x42, 0x43})
+			},
+		}
+		router := NewRouter(st, nil, []RouterOption{
+			WithRouterOpusRescaler(rescaler),
+			WithSyncCacheWrites(),
+		}, prov)
+		defer router.Shutdown(ctx)
+
+		s75, hit75, err := router.SynthesizeStream(ctx, SynthesisRequest{
+			Provider: ProviderVoicevox, StyleID: 3, Text: "破損キャッシュテスト", VolumePercent: 75,
+		})
+		if err != nil || hit75 {
+			t.Fatalf("expected fallback miss on corrupt cache hit, got hit=%v err=%v", hit75, err)
+		}
+		got, err := drainOpusStream(t, s75)
+		s75.Close()
+		if err != nil || len(got) != 1 || directVol != 75 {
+			t.Fatalf("expected direct vol75 fallback playback after corrupt cache, got len=%d vol=%d err=%v", len(got), directVol, err)
+		}
+		if open := rescaler.openHandles.Load(); open != 0 {
+			t.Fatalf("rescaler handle leak: open=%d", open)
+		}
+	})
+
+	t.Run("midstream_rescale_and_flush_errors_record_follower_and_leader_telemetry", func(t *testing.T) {
+		frames3 := makeDistinctLE32OpusFrames(3)
+
+		// 1. Coalesced follower RescaleFrame failure must record Errors=1, CacheHits=0 (NOT false success).
+		telF := NewTelemetryCollector(TelemetryCollectorConfig{})
+		rescF := &mockStreamingOpusRescaler{frameErrOnIndex: 2, frameErr: errors.New("follower decode err")}
+		startedF := make(chan struct{})
+		releaseF := make(chan struct{})
+		provF := &controlledStreamProvider{
+			name: ProviderVoicevox,
+			onStream: func(_ context.Context, _ SynthesisRequest, onFrame func([]byte) error) error {
+				_ = onFrame(frames3[0])
+				close(startedF)
+				<-releaseF
+				_ = onFrame(frames3[1])
+				_ = onFrame(frames3[2])
+				return nil
+			},
+		}
+		routerF := NewRouter(nil, nil, []RouterOption{
+			WithRouterTelemetry(telF),
+			WithRouterOpusRescaler(rescF),
+		}, provF)
+		defer routerF.Shutdown(ctx)
+
+		sLead, _, err := routerF.SynthesizeStream(WithTelemetryGuildID(ctx, "1"), SynthesisRequest{Provider: ProviderVoicevox, StyleID: 3, Text: "テレメトリ検証", VolumePercent: 100})
+		if err != nil {
+			t.Fatal(err)
+		}
+		<-startedF
+		sFoll, joined, err := routerF.SynthesizeStream(WithTelemetryGuildID(ctx, "2"), SynthesisRequest{Provider: ProviderVoicevox, StyleID: 3, Text: "テレメトリ検証", VolumePercent: 75})
+		if err != nil || !joined {
+			t.Fatalf("expected joined follower, got joined=%v err=%v", joined, err)
+		}
+		close(releaseF)
+		if err := sFoll.WaitPrebuffer(ctx, 1); err != nil {
+			t.Fatal(err)
+		}
+		_, fErr := drainOpusStream(t, sFoll)
+		sFoll.Close()
+		_, _ = drainOpusStream(t, sLead)
+		sLead.Close()
+		<-sLead.UpstreamDone()
+		if fErr == nil {
+			t.Fatal("expected follower RescaleFrame error")
+		}
+		snapF, err := telF.Snapshot(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		vvF := snapF.CurrentWindow.Providers[ProviderVoicevox]
+		if vvF.Errors != 1 || vvF.CacheHits != 0 {
+			t.Fatalf("H2 regression: follower rescale failure must record Errors=1 CacheHits=0, got %+v", vvF)
+		}
+
+		// 2. Coalesced follower Flush() failure must ALSO record Errors=1, CacheHits=0.
+		telFl := NewTelemetryCollector(TelemetryCollectorConfig{})
+		rescFl := &mockStreamingOpusRescaler{flushErr: errors.New("follower flush err")}
+		startedFl := make(chan struct{})
+		releaseFl := make(chan struct{})
+		provFl := &controlledStreamProvider{
+			name: ProviderVoicevox,
+			onStream: func(_ context.Context, _ SynthesisRequest, onFrame func([]byte) error) error {
+				_ = onFrame(frames3[0])
+				close(startedFl)
+				<-releaseFl
+				return nil
+			},
+		}
+		routerFl := NewRouter(nil, nil, []RouterOption{
+			WithRouterTelemetry(telFl),
+			WithRouterOpusRescaler(rescFl),
+		}, provFl)
+		defer routerFl.Shutdown(ctx)
+
+		sL2, _, _ := routerFl.SynthesizeStream(WithTelemetryGuildID(ctx, "1"), SynthesisRequest{Provider: ProviderVoicevox, StyleID: 3, Text: "フラッシュ検証", VolumePercent: 100})
+		<-startedFl
+		sF2, j2, _ := routerFl.SynthesizeStream(WithTelemetryGuildID(ctx, "2"), SynthesisRequest{Provider: ProviderVoicevox, StyleID: 3, Text: "フラッシュ検証", VolumePercent: 75})
+		if !j2 {
+			t.Fatal("expected joined=true")
+		}
+		close(releaseFl)
+		_ = sF2.WaitPrebuffer(ctx, 1)
+		_, flErr := drainOpusStream(t, sF2)
+		sF2.Close()
+		_, _ = drainOpusStream(t, sL2)
+		sL2.Close()
+		<-sL2.UpstreamDone()
+		if flErr == nil {
+			t.Fatal("expected follower Flush error")
+		}
+		snapFl, _ := telFl.Snapshot(ctx)
+		vvFl := snapFl.CurrentWindow.Providers[ProviderVoicevox]
+		if vvFl.Errors != 1 || vvFl.CacheHits != 0 {
+			t.Fatalf("H2 regression: follower flush failure must record Errors=1 CacheHits=0, got %+v", vvFl)
+		}
+
+		// 3. Sole leader RescaleFrame failure must record Errors=1 (not masked as benign cancel).
+		telL := NewTelemetryCollector(TelemetryCollectorConfig{})
+		rescL := &mockStreamingOpusRescaler{frameErrOnIndex: 1, frameErr: errors.New("leader decode err")}
+		provL := &controlledStreamProvider{
+			name: ProviderVoicevox,
+			onStream: func(_ context.Context, _ SynthesisRequest, onFrame func([]byte) error) error {
+				for _, f := range frames3 {
+					_ = onFrame(f)
+				}
+				return nil
+			},
+		}
+		routerL := NewRouter(nil, nil, []RouterOption{
+			WithRouterTelemetry(telL),
+			WithRouterOpusRescaler(rescL),
+		}, provL)
+		defer routerL.Shutdown(ctx)
+
+		sOnly, _, err := routerL.SynthesizeStream(WithTelemetryGuildID(ctx, "9"), SynthesisRequest{Provider: ProviderVoicevox, StyleID: 3, Text: "単独リーダー検証", VolumePercent: 75})
+		if err != nil {
+			t.Fatal(err)
+		}
+		_ = sOnly.WaitPrebuffer(ctx, 1)
+		_, lErr := drainOpusStream(t, sOnly)
+		sOnly.Close()
+		<-sOnly.UpstreamDone()
+		if lErr == nil {
+			t.Fatal("expected leader RescaleFrame error")
+		}
+		snapL, _ := telL.Snapshot(ctx)
+		vvL := snapL.CurrentWindow.Providers[ProviderVoicevox]
+		if vvL.Errors != 1 {
+			t.Fatalf("H2 regression: sole leader rescale failure must record Errors=1, got %+v", vvL)
+		}
+		if rescF.openHandles.Load() != 0 || rescFl.openHandles.Load() != 0 || rescL.openHandles.Load() != 0 {
+			t.Fatal("rescaler handle leak after rescale/flush errors")
+		}
+	})
+
+	t.Run("nonstreaming_openjtalk_and_boosted_vol75_behavior", func(t *testing.T) {
+		st, err := store.Open(ctx, t.TempDir())
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer st.Close(ctx)
+
+		rescaler := &mockStreamingOpusRescaler{}
+		ojtProv := &blockingRawProvider{name: ProviderOpenJTalk}
+		var vvReqs []SynthesisRequest
+		var vvMu sync.Mutex
+		vvProv := &controlledStreamProvider{
+			name: ProviderVoicevox,
+			onStream: func(_ context.Context, req SynthesisRequest, onFrame func([]byte) error) error {
+				vvMu.Lock()
+				vvReqs = append(vvReqs, req)
+				vvMu.Unlock()
+				return onFrame([]byte{0x09, 0x0A})
+			},
+		}
+		router := NewRouter(st, nil, []RouterOption{
+			WithRouterOpusRescaler(rescaler),
+			WithSyncCacheWrites(),
+		}, ojtProv, vvProv)
+		defer router.Shutdown(ctx)
+
+		// Open JTalk (!isStreamProv) miss uses rescaledFlightStream (batch rescale, 0 streaming handles pinned).
+		sOJT, hitOJT, err := router.SynthesizeStream(ctx, SynthesisRequest{Provider: ProviderOpenJTalk, VoiceID: "mei_normal", Text: "おはよう", VolumePercent: 60})
+		if err != nil || hitOJT {
+			t.Fatalf("ojt vol60 miss: hit=%v err=%v", hitOJT, err)
+		}
+		if err := sOJT.WaitPrebuffer(ctx, 1); err != nil {
+			t.Fatalf("ojt WaitPrebuffer: %v", err)
+		}
+		gotOJT, err := drainOpusStream(t, sOJT)
+		sOJT.Close()
+		if err != nil || len(gotOJT) == 0 {
+			t.Fatalf("ojt drain: len=%d err=%v", len(gotOJT), err)
+		}
+		_, b48, _, s48 := rescaler.counts()
+		if b48 != 1 || s48 != 0 {
+			t.Fatalf("M1: expected Open JTalk non-streaming miss to use batch rescale (1) and 0 streaming handles, got batch=%d stream=%d", b48, s48)
+		}
+
+		// Boosted >=21 runes + vol=75% bypasses canonical cache and streams directly without pinning rescaler.
+		boostText := "これはバースト加速が適用される二十一文字以上の発話テスト文章です"
+		sBoost, hitBoost, err := router.SynthesizeStream(ctx, SynthesisRequest{
+			Provider: ProviderVoicevox, StyleID: 3, Text: boostText, VolumePercent: 75, SpeedBoostMultiplier: 1.3,
+		})
+		if err != nil || hitBoost {
+			t.Fatalf("boosted vol75: hit=%v err=%v", hitBoost, err)
+		}
+		_, err = drainOpusStream(t, sBoost)
+		sBoost.Close()
+		if err != nil {
+			t.Fatalf("boosted drain: %v", err)
+		}
+		vvMu.Lock()
+		if len(vvReqs) != 1 || vvReqs[0].VolumePercent != 75 || vvReqs[0].SpeedScale <= 1.0 {
+			vvMu.Unlock()
+			t.Fatalf("expected boosted vol75 direct synthesis, got %+v", vvReqs)
+		}
+		vvMu.Unlock()
+		if open := rescaler.openHandles.Load(); open != 0 {
+			t.Fatalf("rescaler handle leak: open=%d", open)
+		}
+	})
+
+	t.Run("underrun_after_zero_output_and_concurrent_close_cancel_race", func(t *testing.T) {
+		// 1. Temporary underrun after 0-output RescaleFrame returns (nil, false, nil) without stalling.
+		rescaler := &mockStreamingOpusRescaler{zeroOutOnIndex: 1}
+		f1Sent := make(chan struct{})
+		releaseF2 := make(chan struct{})
+		prov := &controlledStreamProvider{
+			name: ProviderVoicevox,
+			onStream: func(_ context.Context, _ SynthesisRequest, onFrame func([]byte) error) error {
+				_ = onFrame([]byte{0x01, 0x02})
+				close(f1Sent)
+				<-releaseF2
+				return onFrame([]byte{0x03, 0x04})
+			},
+		}
+		router := NewRouter(nil, nil, []RouterOption{WithRouterOpusRescaler(rescaler)}, prov)
+		defer router.Shutdown(ctx)
+
+		s, _, err := router.SynthesizeStream(ctx, SynthesisRequest{Provider: ProviderVoicevox, StyleID: 3, Text: "アンダーラン", VolumePercent: 75})
+		if err != nil {
+			t.Fatal(err)
+		}
+		<-f1Sent
+		if err := s.WaitPrebuffer(ctx, 1); err != nil {
+			t.Fatal(err)
+		}
+		// Frame 1 produces 0 output packets -> loops to inner -> inner temporarily empty -> returns (nil, false, nil).
+		pkt, ok, err := s.TryNextFrame()
+		if ok || err != nil || pkt != nil {
+			t.Fatalf("expected temporary underrun (nil, false, nil), got pkt=%v ok=%v err=%v", pkt, ok, err)
+		}
+		close(releaseF2)
+		got, err := drainOpusStream(t, s)
+		s.Close()
+		if err != nil || len(got) != 1 {
+			t.Fatalf("expected 1 frame after release, got len=%d err=%v", len(got), err)
+		}
+
+		// 2. Concurrent TryNextFrame + Close + ctx cancel race test under -race (0 leaks).
+		rawBlob := encodeLE32Frames(makeDistinctLE32OpusFrames(20))
+		raceResc := &mockStreamingOpusRescaler{}
+		for range 32 {
+			rCtx, rCancel := context.WithCancel(ctx)
+			fr, err := raceResc.NewFrameRescaler24kMono(0.75)
+			if err != nil {
+				t.Fatal(err)
+			}
+			rs := newStreamingRescaleStream(rCtx, newReadyOpusStream(rawBlob, time.Now()), fr, nil)
+			var wg sync.WaitGroup
+			wg.Add(3)
+			go func() {
+				defer wg.Done()
+				for range 25 {
+					_, ok, tErr := rs.TryNextFrame()
+					if !ok && tErr != nil {
+						return
+					}
+				}
+			}()
+			go func() {
+				defer wg.Done()
+				rCancel()
+			}()
+			go func() {
+				defer wg.Done()
+				rs.Close()
+			}()
+			wg.Wait()
+			rs.Close()
+		}
+		if open := raceResc.openHandles.Load(); open != 0 {
+			t.Fatalf("race test leaked rescaler handles: open=%d", open)
+		}
+	})
+
+	t.Run("rescaler_init_error_falls_back_to_direct_volume_stream", func(t *testing.T) {
+		rescaler := &mockStreamingOpusRescaler{initErr: errors.New("decoder alloc failed")}
+		var seenVol int
+		prov := &controlledStreamProvider{
+			name: ProviderVoicevox,
+			onStream: func(_ context.Context, req SynthesisRequest, onFrame func([]byte) error) error {
+				seenVol = req.VolumePercent
+				return onFrame([]byte{0x11, 0x22})
+			},
+		}
+		router := NewRouter(nil, nil, []RouterOption{WithRouterOpusRescaler(rescaler)}, prov)
+		defer router.Shutdown(ctx)
+
+		st, hit, err := router.SynthesizeStream(ctx, SynthesisRequest{Provider: ProviderVoicevox, StyleID: 3, Text: "フォールバック", VolumePercent: 80})
+		if err != nil || hit {
+			t.Fatalf("expected direct fallback success: hit=%v err=%v", hit, err)
+		}
+		frames, err := drainOpusStream(t, st)
+		st.Close()
+		if err != nil || len(frames) != 1 || seenVol != 80 {
+			t.Fatalf("expected direct vol80 fallback (1 frame), got frames=%d vol=%d err=%v", len(frames), seenVol, err)
+		}
+		if open := rescaler.openHandles.Load(); open != 0 {
+			t.Fatalf("rescaler handle leak detected: open=%d", open)
+		}
+	})
+
+	t.Run("multiframe_flush_and_midstream_rescale_error", func(t *testing.T) {
+		// 1. Multi-frame output (2 packets per input packet) + final Flush packet on EOF.
+		rescaler := &mockStreamingOpusRescaler{splitEveryFrame: true, emitFlushPkt: true}
+		rawBlob := encodeLE32Frames(makeDistinctLE32OpusFrames(3))
+		fr, err := rescaler.NewFrameRescaler24kMono(0.75)
+		if err != nil {
+			t.Fatal(err)
+		}
+		s := newStreamingRescaleStream(ctx, newReadyOpusStream(rawBlob, time.Now()), fr, nil)
+		got, err := drainOpusStream(t, s)
+		s.Close()
+		if err != nil || len(got) != 7 {
+			t.Fatalf("expected 3*2+1=7 packets from split+flush, got %d err=%v", len(got), err)
+		}
+		if got[6][0] != 0xFE {
+			t.Fatalf("expected final flush marker 0xFE, got %#x", got[6][0])
+		}
+		if open := rescaler.openHandles.Load(); open != 0 {
+			t.Fatalf("expected handle closed after EOF flush, open=%d", open)
+		}
+
+		// 2. Mid-stream RescaleFrame error propagates cleanly and closes handle immediately.
+		errRescaler := &mockStreamingOpusRescaler{frameErrOnIndex: 2, frameErr: errors.New("corrupt opus packet")}
+		fr2, err := errRescaler.NewFrameRescaler24kMono(0.75)
+		if err != nil {
+			t.Fatal(err)
+		}
+		s2 := newStreamingRescaleStream(ctx, newReadyOpusStream(rawBlob, time.Now()), fr2, nil)
+		got2, err2 := drainOpusStream(t, s2)
+		if err2 == nil || !strings.Contains(err2.Error(), "corrupt opus packet") {
+			t.Fatalf("expected corrupt opus packet error, got err=%v", err2)
+		}
+		if len(got2) != 1 {
+			t.Fatalf("expected 1 frame emitted before frame 2 error, got %d", len(got2))
+		}
+		if s2.UpstreamErr() == nil {
+			t.Fatal("expected UpstreamErr() to surface rescale error")
+		}
+		if open := errRescaler.openHandles.Load(); open != 0 {
+			t.Fatalf("expected handle closed immediately on mid-stream rescale error, open=%d", open)
+		}
+		s2.Close()
 	})
 }

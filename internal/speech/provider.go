@@ -74,6 +74,27 @@ type OpusRescaler48k interface {
 	RescaleOpus48kMono(blob []byte, gainRatio float64) ([]byte, error)
 }
 
+// OpusFrameRescaler progressively decodes, scales, and re-encodes individual raw Opus
+// packets while preserving codec state across frames. Callers must call Close() to release
+// any underlying native decoder/encoder resources.
+type OpusFrameRescaler interface {
+	RescaleFrame(pkt []byte) ([][]byte, error)
+	Flush() ([]byte, error)
+	Close()
+}
+
+// StreamingOpusRescaler creates stateful per-stream 24 kHz mono OpusFrameRescaler instances
+// so non-100% volume guilds share canonical vol100 synthesis and cache without waiting for
+// full utterance synthesis completion.
+type StreamingOpusRescaler interface {
+	NewFrameRescaler24kMono(gainRatio float64) (OpusFrameRescaler, error)
+}
+
+// StreamingOpusRescaler48k extends StreamingOpusRescaler for 48 kHz mono Opus streams.
+type StreamingOpusRescaler48k interface {
+	NewFrameRescaler48kMono(gainRatio float64) (OpusFrameRescaler, error)
+}
+
 // IdleDrainable is implemented by pooled native resources (such as libopus pools) that can
 // destroy idle C allocations on 0-VC idle transitions without permanently closing the pool.
 type IdleDrainable interface {
