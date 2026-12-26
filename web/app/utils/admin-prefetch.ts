@@ -12,6 +12,7 @@ import type {
     AdminDailyActivityResponse,
     AdminFeedbackListResponse,
     AdminGuildsResponse,
+    AdminPresenceResponse,
     AdminTimeSeriesResponse,
     AdminUptimeResponse,
 } from "~~/shared/types/voicett";
@@ -31,6 +32,7 @@ const SECURITY_SUMMARY_TTL_MS = 60_000;
 const SC_SNAPSHOT_TTL_MS = 120_000;
 const SC_PACKAGES_TTL_MS = 10 * 60_000;
 const INFRA_TTL_MS = 120_000;
+const PRESENCE_TTL_MS = 15_000;
 
 interface NavigatorWithConnection extends Navigator {
     connection?: {
@@ -320,6 +322,21 @@ function prefetchInfra(): void {
     }
 }
 
+function prefetchSettings(): void {
+    if (!adminClientCache.isPresenceFresh(PRESENCE_TTL_MS)) {
+        swallowPrefetchError(
+            adminClientCache.dedup("presence", async () => {
+                const data =
+                    await fetchJsonForPrefetch<AdminPresenceResponse>("/api/admin/presence");
+                if (data) {
+                    adminClientCache.setPresence(data);
+                }
+                return data;
+            }),
+        );
+    }
+}
+
 export function prefetchAdminRoute(rawPath: string): void {
     if (typeof window === "undefined" || isSaveDataEnabled()) {
         return;
@@ -348,6 +365,9 @@ export function prefetchAdminRoute(rawPath: string): void {
             break;
         case "/admin/infra":
             prefetchInfra();
+            break;
+        case "/admin/settings":
+            prefetchSettings();
             break;
     }
 }

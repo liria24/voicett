@@ -73,6 +73,7 @@ describe.runIf(process.env.VOICETT_TEST_BUILT_WORKER === "true")("built Worker",
             "/api/admin/activity",
             "/api/admin/feedback",
             "/api/admin/changelog",
+            "/api/admin/presence",
             "/api/admin/railway",
             "/api/admin/cloudflare",
             "/api/admin/source-control",
@@ -84,6 +85,10 @@ describe.runIf(process.env.VOICETT_TEST_BUILT_WORKER === "true")("built Worker",
         for (const path of paths) {
             const res = await app.server.fetch(path);
             expect(res.status, path).toBe(401);
+        }
+        for (const method of ["PUT", "DELETE"] as const) {
+            const res = await app.server.fetch("/api/admin/presence", { method });
+            expect(res.status, `${method} /api/admin/presence`).toBe(401);
         }
     });
 

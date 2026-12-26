@@ -78,6 +78,7 @@ type HandoffState struct {
 	StageChannels       []HandoffStageChannel `json:"stage_channels,omitempty"`
 	GuildMetas          []GuildMeta           `json:"guild_metas,omitempty"`
 	ProcessedMessageIDs []snowflake.ID        `json:"processed_message_ids,omitempty"`
+	PresencePending     bool                  `json:"presence_pending,omitempty"`
 }
 
 // CanResume reports whether h holds valid, non-stale Gateway RESUME credentials at now.

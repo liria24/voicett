@@ -167,6 +167,12 @@ function buildNavGroups(collapsed: boolean): SidebarNavGroups {
                 to: "/admin/infra",
                 active: currentPath.value === "/admin/infra",
             },
+            {
+                label: "Settings",
+                icon: "i-ph-sliders-horizontal",
+                to: "/admin/settings",
+                active: currentPath.value === "/admin/settings",
+            },
         ],
     };
 }
@@ -244,6 +250,14 @@ const commandPaletteItems: readonly CommandPaletteItem[] = [
         icon: "i-ph-hard-drives",
         to: "/admin/infra",
         keywords: "railway cloudflare logs deployments env d1 volume",
+    },
+    {
+        id: "settings",
+        label: "Settings",
+        group: "System",
+        icon: "i-ph-sliders-horizontal",
+        to: "/admin/settings",
+        keywords: "bot status presence activity online idle dnd custom message config",
     },
     {
         id: "public-status",

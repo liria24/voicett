@@ -137,12 +137,46 @@ export interface UsageTotals30d {
     active_vc_seconds: number;
 }
 
+export type BotOnlineStatus = "online" | "idle" | "dnd" | "invisible";
+export type BotActivityType =
+    | "none"
+    | "custom"
+    | "playing"
+    | "listening"
+    | "watching"
+    | "competing";
+
+export interface BotPresenceConfig {
+    status: BotOnlineStatus;
+    activity_type: BotActivityType;
+    activity_text: string;
+}
+
+export interface BotPresenceUpdatePayload {
+    status: BotOnlineStatus;
+    activity_type: BotActivityType;
+    activity_text: string;
+}
+
+export interface AdminPresenceResponse {
+    timestamp: string;
+    presence: BotPresenceConfig;
+    default_presence: BotPresenceConfig;
+    is_default: boolean;
+    discord_connected: boolean;
+    applied_live: boolean;
+    pending_sync: boolean;
+    live_warning?: string;
+    updated_at?: string;
+}
+
 export interface AdminOverviewResponse {
     timestamp: string;
     started_at: string;
     uptime_seconds: number;
     discord_connected: boolean;
     application_id?: string;
+    bot_presence?: BotPresenceConfig;
     total_guilds: number;
     active_guilds_24h: number;
     active_guilds_7d: number;

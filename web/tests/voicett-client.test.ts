@@ -9,7 +9,10 @@ import {
     fetchVoicettChangelog,
     fetchVoicettFeedback,
     fetchVoicettOverviewEnvelope,
+    fetchVoicettPresence,
     fetchVoicettTimeSeries,
+    normalizeBotActivityType,
+    normalizeBotOnlineStatus,
     normalizeChangelogCategory,
     normalizeChangelogFilter,
     normalizeChangelogStatus,
@@ -17,8 +20,10 @@ import {
     normalizeTimeRange,
     normalizeUptimeWindow,
     resetVoicettCacheForTest,
+    resetVoicettPresence,
     updateVoicettChangelog,
     updateVoicettFeedbackStatus,
+    updateVoicettPresence,
     upsertVoicettChangelogBySlug,
 } from "../server/utils/voicett-client";
 import type { FetchLike } from "../server/utils/voicett-client";
@@ -516,5 +521,113 @@ describe("voicett OIDC client", () => {
         expect(requests).toContain("PUT /v1/admin/changelog/slug/2026-12-note");
         expect(requests).toContain("PATCH /v1/admin/changelog/1");
         expect(requests).toContain("DELETE /v1/admin/changelog/1");
+    });
+
+    test("normalizes presence enums and invalidates presence + overview caches on PUT/DELETE", async () => {
+        expect(normalizeBotOnlineStatus("DND")).toBe("dnd");
+        expect(normalizeBotOnlineStatus("invisible")).toBe("invisible");
+        expect(normalizeBotOnlineStatus("offline")).toBeNull();
+        expect(normalizeBotActivityType("Listening")).toBe("listening");
+        expect(normalizeBotActivityType("none")).toBe("none");
+        expect(normalizeBotActivityType("streaming")).toBeNull();
+
+        const requests: string[] = [];
+        let presenceRev = 0;
+        let overviewRev = 0;
+        const mockFetch: FetchLike = async (input, init) => {
+            const url = new URL(String(input));
+            const method = init?.method ?? "GET";
+            requests.push(`${method} ${url.pathname}`);
+            if (method === "GET" && url.pathname === "/v1/admin/presence") {
+                presenceRev++;
+                return new Response(
+                    JSON.stringify({
+                        timestamp: "2026-12-26T00:00:00Z",
+                        presence: {
+                            status: "online",
+                            activity_type: "custom",
+                            activity_text: `rev-${presenceRev}`,
+                        },
+                        default_presence: {
+                            status: "online",
+                            activity_type: "custom",
+                            activity_text: "Let me in with /join",
+                        },
+                        is_default: presenceRev === 1,
+                        discord_connected: true,
+                        applied_live: true,
+                        pending_sync: false,
+                    }),
+                    { status: 200 },
+                );
+            }
+            if (method === "GET" && url.pathname === "/v1/admin/overview") {
+                overviewRev++;
+                return new Response(
+                    JSON.stringify({
+                        timestamp: "2026-12-26T00:00:00Z",
+                        started_at: "2026-12-26T00:00:00Z",
+                        uptime_seconds: overviewRev,
+                        discord_connected: true,
+                        total_guilds: 1,
+                        active_guilds_24h: 1,
+                        active_guilds_7d: 1,
+                        chibi_loaded: false,
+                        audio_cache_max_bytes: 1000,
+                        telemetry: {},
+                        active_sessions: [],
+                        store: {},
+                    }),
+                    { status: 200 },
+                );
+            }
+            return new Response(
+                JSON.stringify({
+                    timestamp: "2026-12-26T00:00:00Z",
+                    presence: {
+                        status: method === "DELETE" ? "online" : "idle",
+                        activity_type: method === "DELETE" ? "custom" : "playing",
+                        activity_text: method === "DELETE" ? "Let me in with /join" : "VOICEVOX",
+                    },
+                    default_presence: {
+                        status: "online",
+                        activity_type: "custom",
+                        activity_text: "Let me in with /join",
+                    },
+                    is_default: method === "DELETE",
+                    discord_connected: true,
+                    applied_live: true,
+                    pending_sync: false,
+                }),
+                { status: 200 },
+            );
+        };
+
+        const env: EnvRecord = {
+            VOICETT_API_BASE_URL: "https://api.voicett.liria.me",
+            VOICETT_OIDC: { getToken: async () => "jwt" },
+        };
+
+        await fetchVoicettPresence(env, { fetchImpl: mockFetch, token: "jwt" });
+        await fetchVoicettPresence(env, { fetchImpl: mockFetch, token: "jwt" });
+        await fetchVoicettOverviewEnvelope(env, { fetchImpl: mockFetch, token: "jwt" });
+        expect(requests.filter((r) => r === "GET /v1/admin/presence").length).toBe(1);
+        expect(requests.filter((r) => r === "GET /v1/admin/overview").length).toBe(1);
+
+        await updateVoicettPresence(
+            env,
+            { status: "idle", activity_type: "playing", activity_text: "VOICEVOX" },
+            { fetchImpl: mockFetch, token: "jwt" },
+        );
+        await fetchVoicettPresence(env, { fetchImpl: mockFetch, token: "jwt" });
+        await fetchVoicettOverviewEnvelope(env, { fetchImpl: mockFetch, token: "jwt" });
+        expect(requests.filter((r) => r === "GET /v1/admin/presence").length).toBe(2);
+        expect(requests.filter((r) => r === "GET /v1/admin/overview").length).toBe(2);
+
+        await resetVoicettPresence(env, { fetchImpl: mockFetch, token: "jwt" });
+        await fetchVoicettPresence(env, { fetchImpl: mockFetch, token: "jwt" });
+        expect(requests).toContain("PUT /v1/admin/presence");
+        expect(requests).toContain("DELETE /v1/admin/presence");
+        expect(requests.filter((r) => r === "GET /v1/admin/presence").length).toBe(3);
     });
 });

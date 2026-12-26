@@ -9,11 +9,13 @@ const props = withDefaults(
         breakpoint?: "sm" | "md";
         icon?: string;
         selectClass?: string;
+        disabled?: boolean;
     }>(),
     {
         breakpoint: "sm",
         icon: undefined,
         selectClass: "w-34",
+        disabled: false,
     },
 );
 
@@ -48,6 +50,7 @@ const mobileClass = computed(() => (props.breakpoint === "md" ? "md:hidden" : "s
             :model-value="props.modelValue"
             :options="props.options"
             :label="props.label"
+            :disabled="props.disabled"
             @update:model-value="emit('update:modelValue', $event)"
             @hover="emit('hover', $event)"
         />
@@ -59,6 +62,7 @@ const mobileClass = computed(() => (props.breakpoint === "md" ? "md:hidden" : "s
             value-key="value"
             label-key="label"
             :icon="props.icon"
+            :disabled="props.disabled"
             color="neutral"
             variant="outline"
             size="sm"

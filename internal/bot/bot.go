@@ -21,7 +21,7 @@ import (
 )
 
 const (
-	defaultStatusMessage = "Let me in with /join"
+	defaultStatusMessage = store.DefaultBotPresenceActivityText
 	prewarmCallTimeout   = 60 * time.Second
 	autoReconnectMaxAgeS = 120
 
@@ -155,6 +155,16 @@ type Bot struct {
 	guildChangelogGen  uint64
 	guildChangelogSeen map[string]guildChangelogCursor
 	changelogWG        sync.WaitGroup
+	presenceSendMu     sync.Mutex
+	presenceMu         sync.Mutex
+	presenceLoaded     bool
+	initialPresenceSet bool
+	initialPresence    store.BotPresence
+	presence           store.BotPresence
+	presenceGen        uint64
+	presenceUpdates    []time.Time
+	presencePending    atomic.Bool
+	applyPresenceFn    func(context.Context, store.BotPresence) (bool, error)
 	activeSessMu       sync.Mutex
 	voiceSearchMu      sync.RWMutex
 	voiceSearchSynced  bool

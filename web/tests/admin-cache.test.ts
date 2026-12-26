@@ -14,6 +14,7 @@ import type {
     AdminDailyActivityResponse,
     AdminFeedbackListResponse,
     AdminGuildsResponse,
+    AdminPresenceResponse,
     AdminTimeSeriesResponse,
     AdminUptimeResponse,
 } from "../shared/types/voicett";
@@ -190,6 +191,23 @@ describe("adminClientCache.clearAll and dedup (WB-M21)", () => {
             known_origins: [],
             bot_security: null,
         } satisfies AdminSecuritySnapshot);
+        adminClientCache.setPresence({
+            timestamp: "2026-12-26T00:00:00Z",
+            presence: {
+                status: "online",
+                activity_type: "custom",
+                activity_text: "Let me in with /join",
+            },
+            default_presence: {
+                status: "online",
+                activity_type: "custom",
+                activity_text: "Let me in with /join",
+            },
+            is_default: true,
+            discord_connected: true,
+            applied_live: true,
+            pending_sync: false,
+        } satisfies AdminPresenceResponse);
 
         expect(adminClientCache.getOverview()).not.toBeNull();
         expect(adminClientCache.getSelectedUptimeWindow()).toBe("90d");
@@ -211,6 +229,7 @@ describe("adminClientCache.clearAll and dedup (WB-M21)", () => {
         expect(adminClientCache.getSourceControlPackages()).toBeNull();
         expect(adminClientCache.getSecurity("active")).toBeNull();
         expect(adminClientCache.getSecuritySummary()).toBeNull();
+        expect(adminClientCache.getPresence()).toBeNull();
         expect(adminClientCache.getSelectedUptimeWindow()).toBe("72h");
     });
 

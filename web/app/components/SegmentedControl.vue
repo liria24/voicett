@@ -14,10 +14,12 @@ const props = withDefaults(
         label: string;
         size?: "sm" | "xs";
         variant?: "pill" | "text";
+        disabled?: boolean;
     }>(),
     {
         size: "sm",
         variant: "pill",
+        disabled: false,
     },
 );
 
@@ -27,7 +29,7 @@ const emit = defineEmits<{
 }>();
 
 function handleValueChange(next: string | null): void {
-    if (next === null || next === props.modelValue) {
+    if (props.disabled || next === null || next === props.modelValue) {
         return;
     }
     const matched = props.options.find((opt) => opt.value === next);
@@ -40,20 +42,23 @@ function handleValueChange(next: string | null): void {
 <template>
     <UiSegmentedControl
         :value="props.modelValue"
+        :disabled="props.disabled"
         :aria-label="props.label"
-        :class="
+        :class="[
             props.variant === 'text'
                 ? 'inline-flex items-center gap-2.5'
                 : props.size === 'xs'
                   ? 'inline-flex h-6 items-center gap-0.5 rounded-md bg-neutral-100/80 p-0.5 ring-1 ring-inset ring-neutral-200/80 dark:bg-neutral-900/80 dark:ring-neutral-800'
-                  : 'inline-flex h-8 items-center gap-0.5 rounded-lg bg-neutral-100 p-0.5 ring-1 ring-inset ring-neutral-200/80 dark:bg-neutral-900 dark:ring-neutral-800'
-        "
+                  : 'inline-flex h-8 items-center gap-0.5 rounded-lg bg-neutral-100 p-0.5 ring-1 ring-inset ring-neutral-200/80 dark:bg-neutral-900 dark:ring-neutral-800',
+            props.disabled ? 'pointer-events-none opacity-60' : undefined,
+        ]"
         @update:value="handleValueChange"
     >
         <UiSegmentedControlItem
             v-for="opt in props.options"
             :key="opt.value"
             :value="opt.value"
+            :disabled="props.disabled"
             :class="
                 props.variant === 'text'
                     ? 'touch-target relative inline-flex cursor-pointer items-center justify-center gap-1.5 rounded-xs text-[12px]/4 font-medium whitespace-nowrap tabular-nums text-neutral-500 transition-colors hover:text-neutral-950 focus-visible:outline-2 focus-visible:outline-offset-4 focus-visible:outline-neutral-950 data-checked:font-semibold data-checked:text-neutral-950 dark:text-neutral-400 dark:hover:text-white dark:focus-visible:outline-white dark:data-checked:text-white'

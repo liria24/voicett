@@ -205,6 +205,37 @@ func runServer() error {
 		}
 		return res, nil
 	})
+	mapPresenceErr := func(err error) error {
+		switch {
+		case errors.Is(err, bot.ErrPresenceBadRequest):
+			return cleanServerError{sentinel: server.ErrBadRequest, message: err.Error()}
+		case errors.Is(err, bot.ErrPresenceRateLimited):
+			return cleanServerError{sentinel: server.ErrTooManyRequests, message: err.Error()}
+		default:
+			return err
+		}
+	}
+	httpMod.SetAdminPresenceGetProvider(func(ctx context.Context) (any, error) {
+		return voiceBot.AdminGetPresence(ctx)
+	})
+	httpMod.SetAdminPresenceUpdateProvider(func(ctx context.Context, raw []byte) (any, error) {
+		var req bot.AdminPresenceUpdateRequest
+		if err := json.Unmarshal(raw, &req); err != nil {
+			return nil, cleanServerError{sentinel: server.ErrBadRequest, message: "invalid JSON payload"}
+		}
+		res, err := voiceBot.AdminUpdatePresence(ctx, req)
+		if err != nil {
+			return nil, mapPresenceErr(err)
+		}
+		return res, nil
+	})
+	httpMod.SetAdminPresenceResetProvider(func(ctx context.Context) (any, error) {
+		res, err := voiceBot.AdminResetPresence(ctx)
+		if err != nil {
+			return nil, mapPresenceErr(err)
+		}
+		return res, nil
+	})
 	if secTracker := voiceBot.SecurityTracker(); secTracker != nil {
 		secTracker.SetBootID(httpMod.BootID())
 		httpMod.SetSecurityTracker(secTracker)

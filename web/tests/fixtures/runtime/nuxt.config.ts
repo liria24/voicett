@@ -21,6 +21,14 @@ export default defineNuxtConfig({
             pattern: "Markdown.client.vue",
             prefix: "AdminFeedback",
         },
+        {
+            path: `${root}app/components/admin/settings`,
+            prefix: "AdminSettings",
+        },
+        {
+            path: `${root}app/components`,
+            pattern: "{AdminCard,BrandIcon,ResponsiveSegmentedControl,SegmentedControl}.vue",
+        },
     ],
     imports: {
         presets: [{ from: "vite-hub/auth/vue", imports: ["useUserSession"] }],

@@ -48,6 +48,7 @@ type AdminOverviewResponse struct {
 	UptimeSeconds      int64                    `json:"uptime_seconds"`
 	DiscordConnected   bool                     `json:"discord_connected"`
 	ApplicationID      string                   `json:"application_id,omitempty"`
+	BotPresence        *BotPresencePayload      `json:"bot_presence,omitempty"`
 	TotalGuilds        int                      `json:"total_guilds"`
 	ActiveGuilds24h    int                      `json:"active_guilds_24h"`
 	ActiveGuilds7d     int                      `json:"active_guilds_7d"`
@@ -175,6 +176,7 @@ func (b *Bot) AdminOverviewSnapshot(ctx context.Context) (AdminOverviewResponse,
 		UptimeSeconds:    max(int64(0), int64(now.Sub(b.startedAt.UTC()).Seconds())),
 		DiscordConnected: discordConnected,
 		ApplicationID:    appIDStr,
+		BotPresence:      b.currentPresencePayload(ctx),
 		TotalGuilds:      totalGuilds,
 		ActiveGuilds24h:  activityOverview.ActiveGuilds24h,
 		ActiveGuilds7d:   activityOverview.ActiveGuilds7d,
