@@ -18,13 +18,21 @@ import (
 
 func (b *Bot) onReady(e *events.Ready) {
 	b.logger.Info("tts logged in", slog.String("user", e.User.Tag()))
-	b.pipeline.SetVoiceManager(e.Client().VoiceManager, e.User.ID)
+	client := e.Client()
+	b.pipeline.SetVoiceManager(client.VoiceManager, e.User.ID)
 	b.handleHandoffReadyFallback()
+
+	if b.shouldSyncPresenceOnReady() {
+		go func() {
+			ctx, cancel := context.WithTimeout(context.Background(), presenceSendTimeout)
+			defer cancel()
+			b.syncPendingPresence(ctx, client, true)
+		}()
+	}
 
 	if b.appSynced.Load() {
 		return
 	}
-	client := e.Client()
 	go func() {
 		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 		defer cancel()

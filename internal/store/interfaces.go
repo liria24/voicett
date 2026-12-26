@@ -73,10 +73,18 @@ type ChangelogStore interface {
 	RollbackGuildChangelogSeen(ctx context.Context, guildID string, expectedSeq int64, prevSeq int64, prevExisted bool, now time.Time) error
 }
 
+// PresenceStore abstracts voicett.db bot presence persistence.
+type PresenceStore interface {
+	GetBotPresence(ctx context.Context) (BotPresence, error)
+	UpsertBotPresence(ctx context.Context, input BotPresenceInput, now time.Time) (BotPresence, error)
+	ResetBotPresence(ctx context.Context) error
+}
+
 var (
 	_ AudioCacheStore = (*Store)(nil)
 	_ ConfigStore     = (*Store)(nil)
 	_ TelemetryStore  = (*Store)(nil)
 	_ FeedbackStore   = (*Store)(nil)
 	_ ChangelogStore  = (*Store)(nil)
+	_ PresenceStore   = (*Store)(nil)
 )

@@ -194,6 +194,18 @@ var mainMigrations = []migration{
 				SELECT DISTINCT guild_id, 0, strftime('%s', 'now') FROM guild_usage_daily;`,
 		},
 	},
+	{
+		version: 6,
+		stmts: []string{
+			`CREATE TABLE IF NOT EXISTS bot_presence (
+				id INTEGER PRIMARY KEY CHECK (id = 1),
+				status TEXT NOT NULL DEFAULT 'online',
+				activity_type TEXT NOT NULL DEFAULT 'custom',
+				activity_text TEXT NOT NULL DEFAULT '',
+				updated_at INTEGER NOT NULL
+			);`,
+		},
+	},
 }
 
 var audioCacheMigrations = []migration{

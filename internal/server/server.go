@@ -35,6 +35,8 @@ var (
 	ErrNotFound = errors.New("not found")
 	// ErrConflict maps resource conflicts (e.g. duplicate slug) to HTTP 409.
 	ErrConflict = errors.New("conflict")
+	// ErrTooManyRequests maps rate-limit errors to HTTP 429.
+	ErrTooManyRequests = errors.New("too many requests")
 )
 
 // HealthProvider supplies current module statuses for GET /health.
@@ -84,6 +86,9 @@ type Server struct {
 	adminChangelogUpsertSlugFn atomic.Pointer[func(context.Context, string, []byte) (any, error)]
 	adminChangelogUpdateFn     atomic.Pointer[func(context.Context, int64, []byte) (any, error)]
 	adminChangelogDeleteFn     atomic.Pointer[func(context.Context, int64) (any, error)]
+	adminPresenceGetFn         atomic.Pointer[func(context.Context) (any, error)]
+	adminPresenceUpdateFn      atomic.Pointer[func(context.Context, []byte) (any, error)]
+	adminPresenceResetFn       atomic.Pointer[func(context.Context) (any, error)]
 	adminSecurityFn            atomic.Pointer[func(context.Context) (any, error)]
 	secTracker                 atomic.Pointer[security.Tracker]
 	lastAuthWarnNs             atomic.Int64
@@ -215,6 +220,33 @@ func (s *Server) SetAdminChangelogDeleteProvider(fn func(context.Context, int64)
 	s.adminChangelogDeleteFn.Store(&fn)
 }
 
+// SetAdminPresenceGetProvider registers the handler backing GET /v1/admin/presence.
+func (s *Server) SetAdminPresenceGetProvider(fn func(context.Context) (any, error)) {
+	if fn == nil {
+		s.adminPresenceGetFn.Store(nil)
+		return
+	}
+	s.adminPresenceGetFn.Store(&fn)
+}
+
+// SetAdminPresenceUpdateProvider registers the handler backing PUT /v1/admin/presence.
+func (s *Server) SetAdminPresenceUpdateProvider(fn func(context.Context, []byte) (any, error)) {
+	if fn == nil {
+		s.adminPresenceUpdateFn.Store(nil)
+		return
+	}
+	s.adminPresenceUpdateFn.Store(&fn)
+}
+
+// SetAdminPresenceResetProvider registers the handler backing DELETE /v1/admin/presence.
+func (s *Server) SetAdminPresenceResetProvider(fn func(context.Context) (any, error)) {
+	if fn == nil {
+		s.adminPresenceResetFn.Store(nil)
+		return
+	}
+	s.adminPresenceResetFn.Store(&fn)
+}
+
 // SetAdminSecurityProvider registers the handler backing GET /v1/admin/security.
 func (s *Server) SetAdminSecurityProvider(fn func(context.Context) (any, error)) {
 	if fn == nil {
@@ -310,6 +342,9 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("PUT /v1/admin/changelog/slug/{slug}", s.handleAdminChangelogUpsertBySlug)
 	mux.HandleFunc("PATCH /v1/admin/changelog/{id}", s.handleAdminChangelogUpdate)
 	mux.HandleFunc("DELETE /v1/admin/changelog/{id}", s.handleAdminChangelogDelete)
+	mux.HandleFunc("GET /v1/admin/presence", s.handleAdminPresenceGet)
+	mux.HandleFunc("PUT /v1/admin/presence", s.handleAdminPresenceUpdate)
+	mux.HandleFunc("DELETE /v1/admin/presence", s.handleAdminPresenceReset)
 	mux.HandleFunc("GET /v1/admin/security", s.handleAdminSecurity)
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.RequestURI != "*" {

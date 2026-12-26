@@ -193,7 +193,10 @@ func (s *Server) handleAdminFeedbackUpdate(w http.ResponseWriter, r *http.Reques
 	writeJSONForRequest(w, r, http.StatusOK, res, false)
 }
 
-const maxChangelogBodyBytes = 64 * 1024
+const (
+	maxChangelogBodyBytes = 64 * 1024
+	maxPresenceBodyBytes  = 4 * 1024
+)
 
 func (s *Server) readBoundedJSONBody(w http.ResponseWriter, r *http.Request, maxBytes int64) ([]byte, bool) {
 	body, err := io.ReadAll(io.LimitReader(r.Body, maxBytes+1))
@@ -220,6 +223,9 @@ func (s *Server) writeAdminMutationError(w http.ResponseWriter, action string, e
 		writeJSONError(w, http.StatusNotFound, "not_found", "resource not found")
 	case errors.Is(err, ErrConflict):
 		writeJSONError(w, http.StatusConflict, "conflict", "resource already exists")
+	case errors.Is(err, ErrTooManyRequests):
+		w.Header().Set("Retry-After", "20")
+		writeJSONError(w, http.StatusTooManyRequests, "rate_limited", err.Error())
 	default:
 		s.logger.Error(action+" failed", slog.Any("err", err))
 		writeJSONError(w, http.StatusInternalServerError, "admin_error", fallbackMsg)
@@ -374,6 +380,68 @@ func (s *Server) handleAdminSecurity(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.serveCachedAdminJSON(w, r, "security", adminSnapTTL, "failed to read security snapshot", *fnPtr)
+}
+
+func (s *Server) handleAdminPresenceGet(w http.ResponseWriter, r *http.Request) {
+	if !s.authenticateAdminOIDC(w, r) {
+		return
+	}
+	fnPtr := s.adminPresenceGetFn.Load()
+	if fnPtr == nil || *fnPtr == nil {
+		writeJSONError(w, http.StatusServiceUnavailable, "admin_unavailable", "admin presence provider is not configured")
+		return
+	}
+	s.serveCachedAdminJSON(w, r, "presence", adminSnapTTL, "failed to load bot presence", *fnPtr)
+}
+
+func (s *Server) handleAdminPresenceUpdate(w http.ResponseWriter, r *http.Request) {
+	if !s.authenticateAdminOIDC(w, r) {
+		return
+	}
+	if s.isDraining() {
+		writeJSONError(w, http.StatusServiceUnavailable, "draining", "server is draining for deployment")
+		return
+	}
+	fnPtr := s.adminPresenceUpdateFn.Load()
+	if fnPtr == nil || *fnPtr == nil {
+		writeJSONError(w, http.StatusServiceUnavailable, "admin_unavailable", "admin presence update provider is not configured")
+		return
+	}
+	body, ok := s.readBoundedJSONBody(w, r, maxPresenceBodyBytes)
+	if !ok {
+		return
+	}
+	res, err := (*fnPtr)(r.Context(), body)
+	if err != nil {
+		s.writeAdminMutationError(w, "admin presence update", err, "failed to update bot presence")
+		return
+	}
+	s.invalidateSnapCachePrefix("presence")
+	s.invalidateSnapCachePrefix("overview")
+	writeJSONForRequest(w, r, http.StatusOK, res, false)
+}
+
+func (s *Server) handleAdminPresenceReset(w http.ResponseWriter, r *http.Request) {
+	if !s.authenticateAdminOIDC(w, r) {
+		return
+	}
+	if s.isDraining() {
+		writeJSONError(w, http.StatusServiceUnavailable, "draining", "server is draining for deployment")
+		return
+	}
+	fnPtr := s.adminPresenceResetFn.Load()
+	if fnPtr == nil || *fnPtr == nil {
+		writeJSONError(w, http.StatusServiceUnavailable, "admin_unavailable", "admin presence reset provider is not configured")
+		return
+	}
+	res, err := (*fnPtr)(r.Context())
+	if err != nil {
+		s.writeAdminMutationError(w, "admin presence reset", err, "failed to reset bot presence")
+		return
+	}
+	s.invalidateSnapCachePrefix("presence")
+	s.invalidateSnapCachePrefix("overview")
+	writeJSONForRequest(w, r, http.StatusOK, res, false)
 }
 
 func (s *Server) invalidateSnapCachePrefix(prefix string) {

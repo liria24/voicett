@@ -42,6 +42,9 @@ func (b *Bot) prepareHandoffRestore(client *bot.Client, h *HandoffState) {
 
 	b.guildMeta.Seed(h.GuildMetas)
 	b.msgDedup.Seed(h.ProcessedMessageIDs)
+	if h.PresencePending {
+		b.presencePending.Store(true)
+	}
 
 	for _, vs := range h.CachedVoiceStates {
 		if vs.GuildID == 0 || vs.UserID == 0 || vs.ChannelID == 0 {
@@ -404,5 +407,6 @@ func (b *Bot) buildHandoffState(client *bot.Client, lastAcceptedSeq int) (Handof
 		StageChannels:       stageChs,
 		GuildMetas:          guildMetas,
 		ProcessedMessageIDs: b.msgDedup.Snapshot(),
+		PresencePending:     b.presencePending.Load(),
 	}, true
 }

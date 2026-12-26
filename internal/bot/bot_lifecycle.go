@@ -117,6 +117,7 @@ func (b *Bot) Start(ctx context.Context) error {
 		)
 	}
 
+	initialPresence := b.loadInitialPresence(bootCtx)
 	gwOpts := []gateway.ConfigOpt{
 		gateway.WithCompression(gateway.CompressionZlibPayload),
 		gateway.WithIntents(
@@ -125,10 +126,7 @@ func (b *Bot) Start(ctx context.Context) error {
 			gateway.IntentGuildMessages,
 			gateway.IntentMessageContent,
 		),
-		gateway.WithPresenceOpts(
-			gateway.WithCustomActivity(defaultStatusMessage),
-			gateway.WithOnlineStatus(discord.OnlineStatusOnline),
-		),
+		gateway.WithPresenceOpts(buildGatewayPresenceOpts(initialPresence)...),
 	}
 	if resuming {
 		gwOpts = append(gwOpts,

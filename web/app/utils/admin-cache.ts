@@ -13,6 +13,7 @@ import type {
     AdminDailyActivityResponse,
     AdminFeedbackListResponse,
     AdminGuildsResponse,
+    AdminPresenceResponse,
     AdminTimeSeriesResponse,
     AdminUptimeResponse,
     ChangelogFilter,
@@ -169,6 +170,7 @@ const sourceControlPackagesSlot = createCacheSlot<SourceControlPackagesSnapshot>
 const securitySummarySlot = createCacheSlot<AdminSecuritySnapshot>();
 const securitySlot = createKeyedCacheSlot<SecurityIncidentStatusFilter, AdminSecuritySnapshot>();
 const infraSlot = createCacheSlot<InfraSnapshot>();
+const presenceSlot = createCacheSlot<AdminPresenceResponse>();
 
 let selectedUptimeWindow: UptimeWindow = "72h";
 slotResetters.push(() => {
@@ -191,6 +193,10 @@ export const adminClientCache = {
     isOverviewFresh: overviewSlot.isFresh,
     setOverview(value: OverviewEnvelope): void {
         overviewSlot.set(value);
+        bumpCacheRevision();
+    },
+    clearOverview(): void {
+        overviewSlot.clear();
         bumpCacheRevision();
     },
 
@@ -366,6 +372,13 @@ export const adminClientCache = {
         infraSlot.set(value);
     },
     clearInfra: infraSlot.clear,
+
+    getPresence: presenceSlot.get,
+    isPresenceFresh: presenceSlot.isFresh,
+    setPresence(value: AdminPresenceResponse): void {
+        presenceSlot.set(value);
+    },
+    clearPresence: presenceSlot.clear,
 
     /**
      * Clears all registered admin cache slots and in-flight dedup entries (e.g. on sign-out)

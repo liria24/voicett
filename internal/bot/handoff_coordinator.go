@@ -7,6 +7,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/disgoorg/disgo/bot"
 	"github.com/disgoorg/disgo/events"
 	"github.com/disgoorg/snowflake/v2"
 )
@@ -223,7 +224,19 @@ func (c *handoffCoordinator) setSavedAt(t time.Time) {
 	c.mu.Unlock()
 }
 
-func (b *Bot) onResumed(_ *events.Resumed) {
+func (b *Bot) onResumed(e *events.Resumed) {
+	if !b.shuttingDown.Load() && b.presencePending.Load() {
+		var client *bot.Client
+		if e != nil {
+			client = e.Client()
+		}
+		go func() {
+			ctx, cancel := context.WithTimeout(context.Background(), presenceSendTimeout)
+			defer cancel()
+			b.syncPendingPresence(ctx, client, false)
+		}()
+	}
+
 	wasPending, aborted, gen, guildIDs := b.handoff.ClaimResumed(b.shuttingDown.Load())
 	if !wasPending {
 		b.logger.Info("tts gateway resumed")

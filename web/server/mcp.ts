@@ -21,6 +21,7 @@ const MCP_WRITE_TOOLS = new Set([
     "upsert_changelog",
     "set_changelog_status",
     "delete_changelog",
+    "set_bot_presence",
 ]);
 
 export interface VoicettMcpCaller {

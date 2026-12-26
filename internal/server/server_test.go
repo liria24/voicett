@@ -891,3 +891,138 @@ func TestAdminChangelogEndpointsAuthDrainingAndCacheInvalidation(t *testing.T) {
 		t.Fatalf("expected 503 while draining, got %d", recDrain.Code)
 	}
 }
+
+func TestAdminPresenceEndpointsAuthDrainingRateLimitAndCacheInvalidation(t *testing.T) {
+	var draining atomic.Bool
+	srv := NewServer(Config{
+		OIDCVerifier: stubVerifier{validToken: "oidc-jwt"},
+		HealthMetaProvider: func() HealthMeta {
+			return HealthMeta{Draining: draining.Load()}
+		},
+	}, nil, nil)
+
+	var presenceCalls atomic.Int32
+	var overviewCalls atomic.Int32
+	srv.SetAdminPresenceGetProvider(func(_ context.Context) (any, error) {
+		n := presenceCalls.Add(1)
+		return map[string]any{"rev": n}, nil
+	})
+	srv.SetAdminOverviewProvider(func(_ context.Context) (any, error) {
+		n := overviewCalls.Add(1)
+		return map[string]any{"rev": n}, nil
+	})
+	srv.SetAdminPresenceUpdateProvider(func(_ context.Context, body []byte) (any, error) {
+		if strings.Contains(string(body), "limit") {
+			return nil, ErrTooManyRequests
+		}
+		if strings.Contains(string(body), "bad") {
+			return nil, ErrBadRequest
+		}
+		return map[string]any{"updated": true}, nil
+	})
+	srv.SetAdminPresenceResetProvider(func(_ context.Context) (any, error) {
+		return map[string]any{"reset": true}, nil
+	})
+
+	// Unauthenticated rejected with 401.
+	recNoAuth := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(recNoAuth, httptest.NewRequest(http.MethodGet, "/v1/admin/presence", nil))
+	if recNoAuth.Code != http.StatusUnauthorized {
+		t.Fatalf("expected 401 without OIDC token, got %d", recNoAuth.Code)
+	}
+
+	getRev := func(path string) int {
+		req := httptest.NewRequest(http.MethodGet, path, nil)
+		req.Header.Set("Authorization", "Bearer oidc-jwt")
+		rec := httptest.NewRecorder()
+		srv.Handler().ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("GET %s: expected 200, got %d", path, rec.Code)
+		}
+		var out struct {
+			Rev int `json:"rev"`
+		}
+		_ = json.Unmarshal(rec.Body.Bytes(), &out)
+		return out.Rev
+	}
+
+	if r1 := getRev("/v1/admin/presence"); r1 != 1 {
+		t.Fatalf("expected presence rev=1, got %d", r1)
+	}
+	if rCached := getRev("/v1/admin/presence"); rCached != 1 {
+		t.Fatalf("expected cached presence rev=1, got %d", rCached)
+	}
+	if o1 := getRev("/v1/admin/overview"); o1 != 1 {
+		t.Fatalf("expected overview rev=1, got %d", o1)
+	}
+
+	// PUT invalid JSON -> 400, provider ErrBadRequest -> 400, ErrTooManyRequests -> 429.
+	reqBadJSON := httptest.NewRequest(http.MethodPut, "/v1/admin/presence", strings.NewReader(`{not-json`))
+	reqBadJSON.Header.Set("Authorization", "Bearer oidc-jwt")
+	recBadJSON := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(recBadJSON, reqBadJSON)
+	if recBadJSON.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 on invalid JSON, got %d", recBadJSON.Code)
+	}
+
+	reqBadReq := httptest.NewRequest(http.MethodPut, "/v1/admin/presence", strings.NewReader(`{"status":"bad"}`))
+	reqBadReq.Header.Set("Authorization", "Bearer oidc-jwt")
+	recBadReq := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(recBadReq, reqBadReq)
+	if recBadReq.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 on ErrBadRequest, got %d", recBadReq.Code)
+	}
+
+	reqLimit := httptest.NewRequest(http.MethodPut, "/v1/admin/presence", strings.NewReader(`{"status":"limit"}`))
+	reqLimit.Header.Set("Authorization", "Bearer oidc-jwt")
+	recLimit := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(recLimit, reqLimit)
+	if recLimit.Code != http.StatusTooManyRequests {
+		t.Fatalf("expected 429 on ErrTooManyRequests, got %d", recLimit.Code)
+	}
+	if recLimit.Header().Get("Retry-After") != "20" {
+		t.Fatalf("expected Retry-After=20 on 429, got %q", recLimit.Header().Get("Retry-After"))
+	}
+
+	// Valid PUT invalidates both presence and overview snapshot caches.
+	reqPut := httptest.NewRequest(http.MethodPut, "/v1/admin/presence", strings.NewReader(`{"status":"idle"}`))
+	reqPut.Header.Set("Authorization", "Bearer oidc-jwt")
+	recPut := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(recPut, reqPut)
+	if recPut.Code != http.StatusOK {
+		t.Fatalf("expected 200 on valid PUT, got %d", recPut.Code)
+	}
+	if rAfterPut := getRev("/v1/admin/presence"); rAfterPut != 2 {
+		t.Fatalf("expected invalidated presence rev=2, got %d", rAfterPut)
+	}
+	if oAfterPut := getRev("/v1/admin/overview"); oAfterPut != 2 {
+		t.Fatalf("expected invalidated overview rev=2, got %d", oAfterPut)
+	}
+
+	// Valid DELETE invalidates both presence and overview snapshot caches.
+	reqDel := httptest.NewRequest(http.MethodDelete, "/v1/admin/presence", nil)
+	reqDel.Header.Set("Authorization", "Bearer oidc-jwt")
+	recDel := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(recDel, reqDel)
+	if recDel.Code != http.StatusOK {
+		t.Fatalf("expected 200 on DELETE, got %d", recDel.Code)
+	}
+	if rAfterDel := getRev("/v1/admin/presence"); rAfterDel != 3 {
+		t.Fatalf("expected invalidated presence rev=3, got %d", rAfterDel)
+	}
+	if oAfterDel := getRev("/v1/admin/overview"); oAfterDel != 3 {
+		t.Fatalf("expected invalidated overview rev=3, got %d", oAfterDel)
+	}
+
+	// Draining returns 503 for PUT and DELETE.
+	draining.Store(true)
+	for _, method := range []string{http.MethodPut, http.MethodDelete} {
+		req := httptest.NewRequest(method, "/v1/admin/presence", strings.NewReader(`{"status":"online"}`))
+		req.Header.Set("Authorization", "Bearer oidc-jwt")
+		rec := httptest.NewRecorder()
+		srv.Handler().ServeHTTP(rec, req)
+		if rec.Code != http.StatusServiceUnavailable {
+			t.Fatalf("%s while draining: expected 503, got %d", method, rec.Code)
+		}
+	}
+}

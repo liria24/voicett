@@ -10,7 +10,11 @@ import type {
     AdminGuildsResponse,
     AdminOwnersResponse,
     AdminOverviewResponse,
+    AdminPresenceResponse,
     AdminTimeSeriesResponse,
+    BotActivityType,
+    BotOnlineStatus,
+    BotPresenceUpdatePayload,
     ChangelogCategory,
     ChangelogFilter,
     ChangelogPatchPayload,
@@ -410,6 +414,59 @@ export async function deleteVoicettChangelog(
     return data;
 }
 
+export async function fetchVoicettPresence(
+    env: EnvRecord,
+    opts?: VoicettRequestOptions,
+): Promise<AdminPresenceResponse> {
+    const resolved = opts ?? {};
+    return cachedVoicettRead(env, "presence", resolved, async (previous) => {
+        const { data, etag } = await requestVoicettJson<AdminPresenceResponse>(
+            env,
+            "/v1/admin/presence",
+            {
+                authenticated: true,
+                fetchImpl: resolved.fetchImpl,
+                token: resolved.token,
+                ifNoneMatch: previous?.etag,
+                cachedValue: previous?.value,
+            },
+        );
+        return { value: data, etag };
+    });
+}
+
+export async function updateVoicettPresence(
+    env: EnvRecord,
+    payload: BotPresenceUpdatePayload,
+    opts?: VoicettRequestOptions,
+): Promise<AdminPresenceResponse> {
+    const { data } = await requestVoicettJson<AdminPresenceResponse>(env, "/v1/admin/presence", {
+        method: "PUT",
+        body: payload,
+        authenticated: true,
+        fetchImpl: opts?.fetchImpl,
+        token: opts?.token,
+    });
+    invalidateVoicettReadPrefix(env, "presence");
+    invalidateVoicettReadPrefix(env, "overview");
+    return data;
+}
+
+export async function resetVoicettPresence(
+    env: EnvRecord,
+    opts?: VoicettRequestOptions,
+): Promise<AdminPresenceResponse> {
+    const { data } = await requestVoicettJson<AdminPresenceResponse>(env, "/v1/admin/presence", {
+        method: "DELETE",
+        authenticated: true,
+        fetchImpl: opts?.fetchImpl,
+        token: opts?.token,
+    });
+    invalidateVoicettReadPrefix(env, "presence");
+    invalidateVoicettReadPrefix(env, "overview");
+    return data;
+}
+
 export function normalizeTimeRange(raw: string | undefined): TimeRange {
     switch ((raw ?? "").trim().toLowerCase()) {
         case "7d":
@@ -479,6 +536,40 @@ export function normalizeChangelogStatus(raw: string | undefined): ChangelogStat
             return "published";
         case "archived":
             return "archived";
+        default:
+            return null;
+    }
+}
+
+export function normalizeBotOnlineStatus(raw: string | undefined): BotOnlineStatus | null {
+    switch ((raw ?? "").trim().toLowerCase()) {
+        case "online":
+            return "online";
+        case "idle":
+            return "idle";
+        case "dnd":
+            return "dnd";
+        case "invisible":
+            return "invisible";
+        default:
+            return null;
+    }
+}
+
+export function normalizeBotActivityType(raw: string | undefined): BotActivityType | null {
+    switch ((raw ?? "").trim().toLowerCase()) {
+        case "none":
+            return "none";
+        case "custom":
+            return "custom";
+        case "playing":
+            return "playing";
+        case "listening":
+            return "listening";
+        case "watching":
+            return "watching";
+        case "competing":
+            return "competing";
         default:
             return null;
     }
