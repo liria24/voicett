@@ -404,6 +404,138 @@ body {
     text-decoration-color: var(--ui-text-highlighted);
 }
 
+/* Scoped editorial prose styles for pre-parsed Comark AST on public /changelog. */
+.voicett-public-markdown {
+    max-width: 65ch;
+    font-size: 0.875rem;
+    line-height: 1.75;
+    color: var(--pub-ink);
+    overflow-wrap: anywhere;
+}
+
+.voicett-public-markdown > * {
+    margin-block: 0;
+}
+
+.voicett-public-markdown > * + * {
+    margin-block-start: 0.75em;
+}
+
+.voicett-public-markdown :where(h3, h4, h5) {
+    margin-block-start: 1.35em;
+    font-size: 0.875rem;
+    line-height: 1.45;
+    letter-spacing: -0.015em;
+    color: var(--pub-ink);
+}
+
+.voicett-public-markdown h3 {
+    font-weight: 600;
+}
+
+.voicett-public-markdown :where(h4, h5) {
+    font-weight: 500;
+    color: var(--pub-ink-muted);
+}
+
+.voicett-public-markdown > :first-child {
+    margin-block-start: 0;
+}
+
+.voicett-public-markdown :where(ul, ol) {
+    padding-inline-start: 1.35rem;
+}
+
+.voicett-public-markdown ul {
+    list-style-type: disc;
+}
+
+.voicett-public-markdown ol {
+    list-style-type: decimal;
+}
+
+.voicett-public-markdown li + li {
+    margin-block-start: 0.35em;
+}
+
+.voicett-public-markdown :where(code):not(pre code) {
+    font-size: 0.8125rem;
+    font-variant-numeric: slashed-zero tabular-nums;
+    border: 1px solid var(--pub-rule);
+    padding: 0.05em 0.32em;
+}
+
+.voicett-public-markdown pre {
+    max-width: 100%;
+    overflow-x: auto;
+    border: 1px solid var(--pub-rule);
+    padding: 0.65rem 0.85rem;
+    font-size: 0.8125rem;
+    line-height: 1.6;
+}
+
+.voicett-public-markdown pre:focus-visible,
+.voicett-public-markdown .voicett-pub-table-wrap:focus-visible {
+    outline: 2px solid var(--pub-ring);
+    outline-offset: 2px;
+}
+
+.voicett-public-markdown pre code {
+    border: 0;
+    padding: 0;
+    font-size: inherit;
+}
+
+.voicett-public-markdown .voicett-pub-table-wrap {
+    max-width: 100%;
+    overflow-x: auto;
+}
+
+.voicett-public-markdown :where(table) {
+    border-collapse: collapse;
+    font-size: 0.8125rem;
+}
+
+.voicett-public-markdown :where(th, td) {
+    border: 1px solid var(--pub-rule);
+    padding: 0.4rem 0.65rem;
+    text-align: left;
+}
+
+.voicett-public-markdown :where(th) {
+    font-weight: 600;
+    color: var(--pub-ink);
+}
+
+.voicett-public-markdown :where(hr) {
+    border: 0;
+    border-top: 1px solid var(--pub-rule);
+    margin-block: 1.15em;
+}
+
+.voicett-public-markdown :where(blockquote) {
+    border-inline-start: 2px solid var(--pub-rule-strong);
+    color: var(--pub-ink-muted);
+    padding-inline-start: 0.9rem;
+}
+
+.voicett-public-markdown :where(a) {
+    color: var(--pub-ink);
+    text-decoration: underline;
+    text-decoration-color: var(--pub-rule-strong);
+    text-underline-offset: 0.22em;
+    transition: opacity 150ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.voicett-public-markdown :where(a):hover {
+    opacity: 0.72;
+}
+
+.voicett-public-markdown :where(a):focus-visible {
+    outline: 2px solid var(--pub-ring);
+    outline-offset: 2px;
+}
+
 @media (prefers-reduced-motion: reduce) {
     *,
     *::before,

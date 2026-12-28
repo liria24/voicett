@@ -3,9 +3,10 @@ package store
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"fmt"
-	"regexp"
+	"net/url"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -21,42 +22,67 @@ const (
 	ChangelogStatusPublished = "published"
 	ChangelogStatusArchived  = "archived"
 
-	MaxChangelogSlugRunes    = 80
 	MaxChangelogVersionRunes = 32
 	MaxChangelogTitleRunes   = 100
-	MaxChangelogSummaryRunes = 500
-	MaxChangelogBodyRunes    = 4000
+	MaxChangelogBodyRunes    = 12000
+	MaxChangelogGitRefRunes  = 128
 )
 
 var (
 	// ErrChangelogInvalidInput indicates a validation error in changelog fields.
 	ErrChangelogInvalidInput = errors.New("invalid changelog input")
-	// ErrChangelogSlugConflict indicates another changelog entry already uses the requested slug.
-	ErrChangelogSlugConflict = errors.New("changelog slug already exists")
+	// ErrChangelogSlugConflict indicates another changelog entry already uses the requested version/slug.
+	ErrChangelogSlugConflict = errors.New("changelog version already exists")
 	// ErrChangelogPublishedDelete prevents hard-deleting a currently published changelog entry.
 	ErrChangelogPublishedDelete = errors.New("cannot delete a published changelog entry; archive it first")
-
-	changelogSlugPattern = regexp.MustCompile(`^[a-z0-9]+(?:-[a-z0-9]+)*$`)
+	// ErrChangelogAlreadyPublished prevents automated draft upserts from overwriting an already published release.
+	ErrChangelogAlreadyPublished = errors.New("changelog version is already published")
 )
 
 // ChangelogEntry represents one release note / changelog item stored in voicett.db.
+// Slug and Version are always identical Pride Versioning identifiers (e.g. "v1.0.0").
 type ChangelogEntry struct {
-	ID           int64
-	Slug         string
-	Version      string
-	Category     string
-	Status       string
-	NotifyOnJoin bool
-	PublishSeq   int64
-	TitleJA      string
-	SummaryJA    string
-	BodyJA       string
-	TitleEN      string
-	SummaryEN    string
-	BodyEN       string
-	PublishedAt  *time.Time
-	CreatedAt    time.Time
-	UpdatedAt    time.Time
+	ID                int64
+	Slug              string
+	Version           string
+	Categories        []string
+	Status            string
+	NotifyOnJoin      bool
+	PublishSeq        int64
+	TitleJA           string
+	BodyJA            string
+	TitleEN           string
+	BodyEN            string
+	GitFromRef        string
+	GitToSHA          string
+	GitHubReleaseID   int64
+	GitHubReleaseURL  string
+	ReviewChannelID   string
+	ReviewMessageID   string
+	AnnounceChannelID string
+	AnnounceMessageID string
+	ExternalSyncedAt  *time.Time
+	PublishedAt       *time.Time
+	CreatedAt         time.Time
+	UpdatedAt         time.Time
+}
+
+// PrimaryCategory returns the first category tag or "feature" as fallback.
+func (e ChangelogEntry) PrimaryCategory() string {
+	if len(e.Categories) > 0 && e.Categories[0] != "" {
+		return e.Categories[0]
+	}
+	return ChangelogCategoryFeature
+}
+
+// LeadJA extracts the first plain-text lead paragraph from BodyJA.
+func (e ChangelogEntry) LeadJA() string {
+	return ExtractChangelogLeadParagraph(e.BodyJA)
+}
+
+// LeadEN extracts the first plain-text lead paragraph from BodyEN.
+func (e ChangelogEntry) LeadEN() string {
+	return ExtractChangelogLeadParagraph(e.BodyEN)
 }
 
 // ChangelogCounts reports draft, published, archived, and total entry counts.
@@ -69,63 +95,78 @@ type ChangelogCounts struct {
 
 // ChangelogUpsertInput carries fields for creating a changelog entry.
 type ChangelogUpsertInput struct {
-	Slug         string
-	Version      string
-	Category     string
-	Status       string
-	NotifyOnJoin *bool
-	TitleJA      string
-	SummaryJA    string
-	BodyJA       string
-	TitleEN      string
-	SummaryEN    string
-	BodyEN       string
+	Slug              string
+	Version           string
+	Categories        []string
+	Status            string
+	NotifyOnJoin      *bool
+	TitleJA           string
+	BodyJA            string
+	TitleEN           string
+	BodyEN            string
+	GitFromRef        string
+	GitToSHA          string
+	GitHubReleaseID   int64
+	GitHubReleaseURL  string
+	ReviewChannelID   string
+	ReviewMessageID   string
+	AnnounceChannelID string
+	AnnounceMessageID string
 }
 
-// ChangelogSlugUpsertInput carries fields for idempotent slug upsert (PUT).
+// ChangelogSlugUpsertInput carries fields for idempotent version/slug upsert (PUT).
 // On create, nil optional fields use standard defaults; on update, nil optional fields
 // preserve the existing entry's values while explicit empty strings clear them.
 type ChangelogSlugUpsertInput struct {
-	Version      *string
-	Category     *string
-	Status       *string
-	NotifyOnJoin *bool
-	TitleJA      string
-	SummaryJA    string
-	BodyJA       *string
-	TitleEN      *string
-	SummaryEN    *string
-	BodyEN       *string
+	Categories        *[]string
+	Status            *string
+	NotifyOnJoin      *bool
+	TitleJA           string
+	BodyJA            string
+	TitleEN           *string
+	BodyEN            *string
+	GitFromRef        *string
+	GitToSHA          *string
+	RejectIfPublished bool
 }
 
 // ChangelogPatchInput carries optional fields for partial updates to an existing entry.
 type ChangelogPatchInput struct {
-	Slug         *string
-	Version      *string
-	Category     *string
-	Status       *string
-	NotifyOnJoin *bool
-	TitleJA      *string
-	SummaryJA    *string
-	BodyJA       *string
-	TitleEN      *string
-	SummaryEN    *string
-	BodyEN       *string
+	Slug              *string
+	Version           *string
+	Categories        *[]string
+	Status            *string
+	NotifyOnJoin      *bool
+	TitleJA           *string
+	BodyJA            *string
+	TitleEN           *string
+	BodyEN            *string
+	GitFromRef        *string
+	GitToSHA          *string
+	GitHubReleaseID   *int64
+	GitHubReleaseURL  *string
+	ReviewChannelID   *string
+	ReviewMessageID   *string
+	AnnounceChannelID *string
+	AnnounceMessageID *string
+	ExternalSyncedAt  *time.Time
+	RequireStatus     string
 }
 
-// NormalizeChangelogSlug validates and normalizes a changelog slug to lowercase ASCII kebab-case.
-func NormalizeChangelogSlug(raw string) (string, bool) {
-	s := strings.ToLower(strings.TrimSpace(raw))
-	if s == "" || utf8.RuneCountInString(s) > MaxChangelogSlugRunes {
-		return "", false
-	}
-	if !changelogSlugPattern.MatchString(s) {
-		return "", false
-	}
-	return s, true
+// ChangelogSyncMetaPatch updates external synchronization metadata without modifying content fields.
+type ChangelogSyncMetaPatch struct {
+	GitFromRef        *string
+	GitToSHA          *string
+	GitHubReleaseID   *int64
+	GitHubReleaseURL  *string
+	ReviewChannelID   *string
+	ReviewMessageID   *string
+	AnnounceChannelID *string
+	AnnounceMessageID *string
+	ExternalSyncedAt  *time.Time
 }
 
-// NormalizeChangelogCategory validates a changelog category.
+// NormalizeChangelogCategory validates a single changelog category.
 func NormalizeChangelogCategory(raw string) (string, bool) {
 	switch strings.ToLower(strings.TrimSpace(raw)) {
 	case ChangelogCategoryFeature:
@@ -183,23 +224,85 @@ func sanitizeMultilineText(raw string) string {
 	return strings.TrimSpace(cleaned)
 }
 
+func validateOptionalGitSHA(raw string) (string, error) {
+	v := strings.ToLower(strings.TrimSpace(raw))
+	if v == "" {
+		return "", nil
+	}
+	if !gitSHAPattern.MatchString(v) {
+		return "", fmt.Errorf("%w: git_to_sha must be a 7..40 character hex commit hash", ErrChangelogInvalidInput)
+	}
+	return v, nil
+}
+
+func validateOptionalHTTPSURL(raw, field string) (string, error) {
+	v := strings.TrimSpace(raw)
+	if v == "" {
+		return "", nil
+	}
+	u, err := url.Parse(v)
+	if err != nil || u.Scheme != "https" || u.Host == "" || u.User != nil {
+		return "", fmt.Errorf("%w: %s must be a valid https URL", ErrChangelogInvalidInput, field)
+	}
+	return u.String(), nil
+}
+
+func validateChangelogSnowflake(raw, field string) (string, error) {
+	v := strings.TrimSpace(raw)
+	if v == "" {
+		return "", nil
+	}
+	if !snowflakeDigitsPattern.MatchString(v) {
+		return "", fmt.Errorf("%w: %s must be a valid Discord ID", ErrChangelogInvalidInput, field)
+	}
+	return v, nil
+}
+
+func resolveUnifiedVersion(version, slug string) (string, error) {
+	vRaw := strings.TrimSpace(version)
+	sRaw := strings.TrimSpace(slug)
+	if vRaw == "" && sRaw == "" {
+		return "", fmt.Errorf("%w: version is required (format vX.Y.Z)", ErrChangelogInvalidInput)
+	}
+	var (
+		normV string
+		normS string
+		ok    bool
+	)
+	if vRaw != "" {
+		normV, ok = NormalizeChangelogVersion(vRaw)
+		if !ok {
+			return "", fmt.Errorf("%w: version must follow Pride Versioning vX.Y.Z (e.g. v1.0.0)", ErrChangelogInvalidInput)
+		}
+	}
+	if sRaw != "" {
+		normS, ok = NormalizeChangelogVersion(sRaw)
+		if !ok {
+			return "", fmt.Errorf("%w: slug must match Pride Versioning vX.Y.Z (e.g. v1.0.0)", ErrChangelogInvalidInput)
+		}
+	}
+	if normV != "" && normS != "" && normV != normS {
+		return "", fmt.Errorf("%w: slug (%s) must match version (%s)", ErrChangelogInvalidInput, normS, normV)
+	}
+	if normV != "" {
+		return normV, nil
+	}
+	return normS, nil
+}
+
 func validateChangelogFields(ent *ChangelogEntry) error {
-	slug, ok := NormalizeChangelogSlug(ent.Slug)
-	if !ok {
-		return fmt.Errorf("%w: slug must be 1..%d lowercase alphanumeric/hyphen characters", ErrChangelogInvalidInput, MaxChangelogSlugRunes)
+	unified, err := resolveUnifiedVersion(ent.Version, ent.Slug)
+	if err != nil {
+		return err
 	}
-	ent.Slug = slug
+	ent.Slug = unified
+	ent.Version = unified
 
-	ent.Version = sanitizeSingleLineText(ent.Version)
-	if utf8.RuneCountInString(ent.Version) > MaxChangelogVersionRunes {
-		return fmt.Errorf("%w: version exceeds %d characters", ErrChangelogInvalidInput, MaxChangelogVersionRunes)
-	}
-
-	cat, ok := NormalizeChangelogCategory(ent.Category)
+	cats, ok := NormalizeChangelogCategories(ent.Categories)
 	if !ok {
-		return fmt.Errorf("%w: invalid category %q", ErrChangelogInvalidInput, ent.Category)
+		return fmt.Errorf("%w: categories must contain 1..4 valid values (feature, improvement, fix, announcement)", ErrChangelogInvalidInput)
 	}
-	ent.Category = cat
+	ent.Categories = cats
 
 	st, ok := NormalizeChangelogStatus(ent.Status)
 	if !ok {
@@ -211,63 +314,125 @@ func validateChangelogFields(ent *ChangelogEntry) error {
 	if ent.TitleJA == "" || utf8.RuneCountInString(ent.TitleJA) > MaxChangelogTitleRunes {
 		return fmt.Errorf("%w: title_ja is required and must be at most %d characters", ErrChangelogInvalidInput, MaxChangelogTitleRunes)
 	}
-	ent.SummaryJA = sanitizeMultilineText(ent.SummaryJA)
-	if ent.SummaryJA == "" || utf8.RuneCountInString(ent.SummaryJA) > MaxChangelogSummaryRunes {
-		return fmt.Errorf("%w: summary_ja is required and must be at most %d characters", ErrChangelogInvalidInput, MaxChangelogSummaryRunes)
-	}
 	ent.BodyJA = sanitizeMultilineText(ent.BodyJA)
-	if utf8.RuneCountInString(ent.BodyJA) > MaxChangelogBodyRunes {
-		return fmt.Errorf("%w: body_ja must be at most %d characters", ErrChangelogInvalidInput, MaxChangelogBodyRunes)
+	if ent.BodyJA == "" || utf8.RuneCountInString(ent.BodyJA) > MaxChangelogBodyRunes {
+		return fmt.Errorf("%w: body_ja is required and must be at most %d characters", ErrChangelogInvalidInput, MaxChangelogBodyRunes)
 	}
 
 	ent.TitleEN = sanitizeSingleLineText(ent.TitleEN)
 	if utf8.RuneCountInString(ent.TitleEN) > MaxChangelogTitleRunes {
 		return fmt.Errorf("%w: title_en must be at most %d characters", ErrChangelogInvalidInput, MaxChangelogTitleRunes)
 	}
-	ent.SummaryEN = sanitizeMultilineText(ent.SummaryEN)
-	if utf8.RuneCountInString(ent.SummaryEN) > MaxChangelogSummaryRunes {
-		return fmt.Errorf("%w: summary_en must be at most %d characters", ErrChangelogInvalidInput, MaxChangelogSummaryRunes)
-	}
 	ent.BodyEN = sanitizeMultilineText(ent.BodyEN)
 	if utf8.RuneCountInString(ent.BodyEN) > MaxChangelogBodyRunes {
 		return fmt.Errorf("%w: body_en must be at most %d characters", ErrChangelogInvalidInput, MaxChangelogBodyRunes)
 	}
+
+	ent.GitFromRef = sanitizeSingleLineText(ent.GitFromRef)
+	if utf8.RuneCountInString(ent.GitFromRef) > MaxChangelogGitRefRunes {
+		return fmt.Errorf("%w: git_from_ref exceeds %d characters", ErrChangelogInvalidInput, MaxChangelogGitRefRunes)
+	}
+	if ent.GitToSHA, err = validateOptionalGitSHA(ent.GitToSHA); err != nil {
+		return err
+	}
+	if ent.GitHubReleaseID < 0 {
+		return fmt.Errorf("%w: github_release_id must be non-negative", ErrChangelogInvalidInput)
+	}
+	if ent.GitHubReleaseURL, err = validateOptionalHTTPSURL(ent.GitHubReleaseURL, "github_release_url"); err != nil {
+		return err
+	}
+	if ent.ReviewChannelID, err = validateChangelogSnowflake(ent.ReviewChannelID, "review_channel_id"); err != nil {
+		return err
+	}
+	if ent.ReviewMessageID, err = validateChangelogSnowflake(ent.ReviewMessageID, "review_message_id"); err != nil {
+		return err
+	}
+	if ent.AnnounceChannelID, err = validateChangelogSnowflake(ent.AnnounceChannelID, "announce_channel_id"); err != nil {
+		return err
+	}
+	if ent.AnnounceMessageID, err = validateChangelogSnowflake(ent.AnnounceMessageID, "announce_message_id"); err != nil {
+		return err
+	}
 	return nil
 }
 
-const changelogSelectCols = `id, slug, version, category, status, notify_on_join, publish_seq,
-	title_ja, summary_ja, body_ja, title_en, summary_en, body_en,
-	published_at, created_at, updated_at`
+func encodeCategoriesJSON(cats []string) string {
+	raw, err := json.Marshal(cats)
+	if err != nil {
+		return `["feature"]`
+	}
+	return string(raw)
+}
+
+func decodeCategoriesJSON(rawJSON, fallbackCategory string) []string {
+	var parsed []string
+	if strings.TrimSpace(rawJSON) != "" {
+		if err := json.Unmarshal([]byte(rawJSON), &parsed); err == nil {
+			if norm, ok := NormalizeChangelogCategories(parsed); ok {
+				return norm
+			}
+		}
+	}
+	if norm, ok := NormalizeChangelogCategory(fallbackCategory); ok {
+		return []string{norm}
+	}
+	return []string{ChangelogCategoryFeature}
+}
+
+const changelogSelectCols = `id, slug, version, category, categories_json, status, notify_on_join, publish_seq,
+	title_ja, body_ja, title_en, body_en,
+	git_from_ref, git_to_sha, github_release_id, github_release_url,
+	review_channel_id, review_message_id, announce_channel_id, announce_message_id,
+	external_synced_at, published_at, created_at, updated_at`
 
 func scanChangelogRow(scanner interface{ Scan(dest ...any) error }) (ChangelogEntry, error) {
 	var (
-		ent          ChangelogEntry
-		notifyInt    int
-		publishedSec sql.NullInt64
-		createdSec   int64
-		updatedSec   int64
+		ent            ChangelogEntry
+		fallbackCat    string
+		categoriesJSON string
+		notifyInt      int
+		externalSec    sql.NullInt64
+		publishedSec   sql.NullInt64
+		createdSec     int64
+		updatedSec     int64
 	)
 	if err := scanner.Scan(
 		&ent.ID,
 		&ent.Slug,
 		&ent.Version,
-		&ent.Category,
+		&fallbackCat,
+		&categoriesJSON,
 		&ent.Status,
 		&notifyInt,
 		&ent.PublishSeq,
 		&ent.TitleJA,
-		&ent.SummaryJA,
 		&ent.BodyJA,
 		&ent.TitleEN,
-		&ent.SummaryEN,
 		&ent.BodyEN,
+		&ent.GitFromRef,
+		&ent.GitToSHA,
+		&ent.GitHubReleaseID,
+		&ent.GitHubReleaseURL,
+		&ent.ReviewChannelID,
+		&ent.ReviewMessageID,
+		&ent.AnnounceChannelID,
+		&ent.AnnounceMessageID,
+		&externalSec,
 		&publishedSec,
 		&createdSec,
 		&updatedSec,
 	); err != nil {
 		return ChangelogEntry{}, err
 	}
+	ent.Categories = decodeCategoriesJSON(categoriesJSON, fallbackCat)
+	if ent.Version == "" {
+		ent.Version = ent.Slug
+	}
 	ent.NotifyOnJoin = notifyInt != 0
+	if externalSec.Valid {
+		t := time.Unix(externalSec.Int64, 0).UTC()
+		ent.ExternalSyncedAt = &t
+	}
 	if publishedSec.Valid {
 		t := time.Unix(publishedSec.Int64, 0).UTC()
 		ent.PublishedAt = &t
@@ -425,9 +590,9 @@ func (s *Store) GetChangelogByID(ctx context.Context, id int64) (*ChangelogEntry
 	return &ent, nil
 }
 
-// GetChangelogBySlug fetches one changelog entry by slug, returning nil when not found.
+// GetChangelogBySlug fetches one changelog entry by version/slug, returning nil when not found.
 func (s *Store) GetChangelogBySlug(ctx context.Context, slug string) (*ChangelogEntry, error) {
-	norm, ok := NormalizeChangelogSlug(slug)
+	norm, ok := NormalizeChangelogVersion(slug)
 	if !ok {
 		return nil, nil
 	}
@@ -443,9 +608,9 @@ func (s *Store) GetChangelogBySlug(ctx context.Context, slug string) (*Changelog
 }
 
 func buildEntryFromUpsert(input ChangelogUpsertInput) ChangelogEntry {
-	cat := strings.TrimSpace(input.Category)
-	if cat == "" {
-		cat = ChangelogCategoryFeature
+	cats := input.Categories
+	if len(cats) == 0 {
+		cats = []string{ChangelogCategoryFeature}
 	}
 	st := strings.TrimSpace(input.Status)
 	if st == "" {
@@ -456,17 +621,23 @@ func buildEntryFromUpsert(input ChangelogUpsertInput) ChangelogEntry {
 		notify = *input.NotifyOnJoin
 	}
 	return ChangelogEntry{
-		Slug:         input.Slug,
-		Version:      input.Version,
-		Category:     cat,
-		Status:       st,
-		NotifyOnJoin: notify,
-		TitleJA:      input.TitleJA,
-		SummaryJA:    input.SummaryJA,
-		BodyJA:       input.BodyJA,
-		TitleEN:      input.TitleEN,
-		SummaryEN:    input.SummaryEN,
-		BodyEN:       input.BodyEN,
+		Slug:              input.Slug,
+		Version:           input.Version,
+		Categories:        cats,
+		Status:            st,
+		NotifyOnJoin:      notify,
+		TitleJA:           input.TitleJA,
+		BodyJA:            input.BodyJA,
+		TitleEN:           input.TitleEN,
+		BodyEN:            input.BodyEN,
+		GitFromRef:        input.GitFromRef,
+		GitToSHA:          input.GitToSHA,
+		GitHubReleaseID:   input.GitHubReleaseID,
+		GitHubReleaseURL:  input.GitHubReleaseURL,
+		ReviewChannelID:   input.ReviewChannelID,
+		ReviewMessageID:   input.ReviewMessageID,
+		AnnounceChannelID: input.AnnounceChannelID,
+		AnnounceMessageID: input.AnnounceMessageID,
 	}
 }
 
@@ -500,15 +671,19 @@ func (s *Store) CreateChangelog(ctx context.Context, input ChangelogUpsertInput,
 		}
 		row := tx.QueryRowContext(ctx, `
 			INSERT INTO changelog_entries (
-				slug, version, category, status, notify_on_join, publish_seq,
+				slug, version, category, categories_json, status, notify_on_join, publish_seq,
 				title_ja, summary_ja, body_ja, title_en, summary_en, body_en,
-				published_at, created_at, updated_at
-			) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+				git_from_ref, git_to_sha, github_release_id, github_release_url,
+				review_channel_id, review_message_id, announce_channel_id, announce_message_id,
+				external_synced_at, published_at, created_at, updated_at
+			) VALUES (?, ?, ?, ?, ?, ?, ?, ?, '', ?, ?, '', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 			RETURNING `+changelogSelectCols+`;
 		`,
-			ent.Slug, ent.Version, ent.Category, ent.Status, boolToInt(ent.NotifyOnJoin), publishSeq,
-			ent.TitleJA, ent.SummaryJA, ent.BodyJA, ent.TitleEN, ent.SummaryEN, ent.BodyEN,
-			publishedArg, nowUnix, nowUnix,
+			ent.Slug, ent.Version, ent.PrimaryCategory(), encodeCategoriesJSON(ent.Categories), ent.Status, boolToInt(ent.NotifyOnJoin), publishSeq,
+			ent.TitleJA, ent.BodyJA, ent.TitleEN, ent.BodyEN,
+			ent.GitFromRef, ent.GitToSHA, ent.GitHubReleaseID, ent.GitHubReleaseURL,
+			ent.ReviewChannelID, ent.ReviewMessageID, ent.AnnounceChannelID, ent.AnnounceMessageID,
+			nil, publishedArg, nowUnix, nowUnix,
 		)
 		scanned, scanErr := scanChangelogRow(row)
 		if scanErr != nil {
@@ -526,13 +701,13 @@ func (s *Store) CreateChangelog(ctx context.Context, input ChangelogUpsertInput,
 	return created, nil
 }
 
-// UpsertChangelogBySlug creates or updates a changelog entry keyed by slug (idempotent for MCP).
-// Returns (entry, created, err). Existing publish_seq / published_at and omitted optional fields
+// UpsertChangelogBySlug creates or updates a changelog entry keyed by version/slug (idempotent for AI drafts & MCP).
+// Returns (entry, created, prevStatus, err). Existing publish_seq / published_at and omitted optional fields
 // are preserved across updates; explicit empty strings clear optional text fields.
-func (s *Store) UpsertChangelogBySlug(ctx context.Context, slug string, input ChangelogSlugUpsertInput, now time.Time) (ChangelogEntry, bool, error) {
-	normSlug, ok := NormalizeChangelogSlug(slug)
+func (s *Store) UpsertChangelogBySlug(ctx context.Context, slug string, input ChangelogSlugUpsertInput, now time.Time) (ChangelogEntry, bool, string, error) {
+	normVer, ok := NormalizeChangelogVersion(slug)
 	if !ok {
-		return ChangelogEntry{}, false, fmt.Errorf("%w: slug must be 1..%d lowercase alphanumeric/hyphen characters", ErrChangelogInvalidInput, MaxChangelogSlugRunes)
+		return ChangelogEntry{}, false, "", fmt.Errorf("%w: version must follow Pride Versioning vX.Y.Z (e.g. v1.0.0)", ErrChangelogInvalidInput)
 	}
 	if now.IsZero() {
 		now = time.Now().UTC()
@@ -542,39 +717,38 @@ func (s *Store) UpsertChangelogBySlug(ctx context.Context, slug string, input Ch
 	nowUnix := now.Unix()
 
 	var (
-		result  ChangelogEntry
-		created bool
+		result     ChangelogEntry
+		created    bool
+		prevStatus string
 	)
 	err := withImmediateTx(ctx, s.MainWriter(), func(tx *sql.Tx) error {
-		row := tx.QueryRowContext(ctx, `SELECT `+changelogSelectCols+` FROM changelog_entries WHERE slug = ?;`, normSlug)
+		row := tx.QueryRowContext(ctx, `SELECT `+changelogSelectCols+` FROM changelog_entries WHERE slug = ?;`, normVer)
 		existing, findErr := scanChangelogRow(row)
 		if errors.Is(findErr, sql.ErrNoRows) {
 			createIn := ChangelogUpsertInput{
-				Slug:         normSlug,
+				Slug:         normVer,
+				Version:      normVer,
 				NotifyOnJoin: input.NotifyOnJoin,
 				TitleJA:      input.TitleJA,
-				SummaryJA:    input.SummaryJA,
+				BodyJA:       input.BodyJA,
 			}
-			if input.Version != nil {
-				createIn.Version = *input.Version
-			}
-			if input.Category != nil {
-				createIn.Category = *input.Category
+			if input.Categories != nil {
+				createIn.Categories = *input.Categories
 			}
 			if input.Status != nil {
 				createIn.Status = *input.Status
 			}
-			if input.BodyJA != nil {
-				createIn.BodyJA = *input.BodyJA
-			}
 			if input.TitleEN != nil {
 				createIn.TitleEN = *input.TitleEN
 			}
-			if input.SummaryEN != nil {
-				createIn.SummaryEN = *input.SummaryEN
-			}
 			if input.BodyEN != nil {
 				createIn.BodyEN = *input.BodyEN
+			}
+			if input.GitFromRef != nil {
+				createIn.GitFromRef = *input.GitFromRef
+			}
+			if input.GitToSHA != nil {
+				createIn.GitToSHA = *input.GitToSHA
 			}
 			ent := buildEntryFromUpsert(createIn)
 			if err := validateChangelogFields(&ent); err != nil {
@@ -595,14 +769,17 @@ func (s *Store) UpsertChangelogBySlug(ctx context.Context, slug string, input Ch
 			}
 			insRow := tx.QueryRowContext(ctx, `
 				INSERT INTO changelog_entries (
-					slug, version, category, status, notify_on_join, publish_seq,
+					slug, version, category, categories_json, status, notify_on_join, publish_seq,
 					title_ja, summary_ja, body_ja, title_en, summary_en, body_en,
-					published_at, created_at, updated_at
-				) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+					git_from_ref, git_to_sha, github_release_id, github_release_url,
+					review_channel_id, review_message_id, announce_channel_id, announce_message_id,
+					external_synced_at, published_at, created_at, updated_at
+				) VALUES (?, ?, ?, ?, ?, ?, ?, ?, '', ?, ?, '', ?, ?, ?, 0, '', '', '', '', '', NULL, ?, ?, ?)
 				RETURNING `+changelogSelectCols+`;
 			`,
-				ent.Slug, ent.Version, ent.Category, ent.Status, boolToInt(ent.NotifyOnJoin), publishSeq,
-				ent.TitleJA, ent.SummaryJA, ent.BodyJA, ent.TitleEN, ent.SummaryEN, ent.BodyEN,
+				ent.Slug, ent.Version, ent.PrimaryCategory(), encodeCategoriesJSON(ent.Categories), ent.Status, boolToInt(ent.NotifyOnJoin), publishSeq,
+				ent.TitleJA, ent.BodyJA, ent.TitleEN, ent.BodyEN,
+				ent.GitFromRef, ent.GitToSHA,
 				publishedArg, nowUnix, nowUnix,
 			)
 			scanned, scanErr := scanChangelogRow(insRow)
@@ -617,15 +794,16 @@ func (s *Store) UpsertChangelogBySlug(ctx context.Context, slug string, input Ch
 			return fmt.Errorf("upsert lookup changelog: %w", findErr)
 		}
 
-		// Preserve existing optional fields when nil; apply provided values otherwise.
+		if input.RejectIfPublished && existing.Status == ChangelogStatusPublished {
+			return ErrChangelogAlreadyPublished
+		}
+		prevStatus = existing.Status
+
 		cur := existing
 		cur.TitleJA = input.TitleJA
-		cur.SummaryJA = input.SummaryJA
-		if input.Version != nil {
-			cur.Version = *input.Version
-		}
-		if input.Category != nil && strings.TrimSpace(*input.Category) != "" {
-			cur.Category = *input.Category
+		cur.BodyJA = input.BodyJA
+		if input.Categories != nil && len(*input.Categories) > 0 {
+			cur.Categories = *input.Categories
 		}
 		if input.Status != nil && strings.TrimSpace(*input.Status) != "" {
 			cur.Status = *input.Status
@@ -633,17 +811,17 @@ func (s *Store) UpsertChangelogBySlug(ctx context.Context, slug string, input Ch
 		if input.NotifyOnJoin != nil {
 			cur.NotifyOnJoin = *input.NotifyOnJoin
 		}
-		if input.BodyJA != nil {
-			cur.BodyJA = *input.BodyJA
-		}
 		if input.TitleEN != nil {
 			cur.TitleEN = *input.TitleEN
 		}
-		if input.SummaryEN != nil {
-			cur.SummaryEN = *input.SummaryEN
-		}
 		if input.BodyEN != nil {
 			cur.BodyEN = *input.BodyEN
+		}
+		if input.GitFromRef != nil {
+			cur.GitFromRef = *input.GitFromRef
+		}
+		if input.GitToSHA != nil {
+			cur.GitToSHA = *input.GitToSHA
 		}
 		if err := validateChangelogFields(&cur); err != nil {
 			return err
@@ -667,15 +845,15 @@ func (s *Store) UpsertChangelogBySlug(ctx context.Context, slug string, input Ch
 
 		updRow := tx.QueryRowContext(ctx, `
 			UPDATE changelog_entries
-			SET version = ?, category = ?, status = ?, notify_on_join = ?, publish_seq = ?,
-			    title_ja = ?, summary_ja = ?, body_ja = ?, title_en = ?, summary_en = ?, body_en = ?,
-			    published_at = ?, updated_at = ?
+			SET version = ?, category = ?, categories_json = ?, status = ?, notify_on_join = ?, publish_seq = ?,
+			    title_ja = ?, summary_ja = '', body_ja = ?, title_en = ?, summary_en = '', body_en = ?,
+			    git_from_ref = ?, git_to_sha = ?, published_at = ?, updated_at = ?
 			WHERE id = ?
 			RETURNING `+changelogSelectCols+`;
 		`,
-			cur.Version, cur.Category, cur.Status, boolToInt(cur.NotifyOnJoin), publishSeq,
-			cur.TitleJA, cur.SummaryJA, cur.BodyJA, cur.TitleEN, cur.SummaryEN, cur.BodyEN,
-			publishedArg, nowUnix, existing.ID,
+			cur.Version, cur.PrimaryCategory(), encodeCategoriesJSON(cur.Categories), cur.Status, boolToInt(cur.NotifyOnJoin), publishSeq,
+			cur.TitleJA, cur.BodyJA, cur.TitleEN, cur.BodyEN,
+			cur.GitFromRef, cur.GitToSHA, publishedArg, nowUnix, existing.ID,
 		)
 		scanned, scanErr := scanChangelogRow(updRow)
 		if scanErr != nil {
@@ -686,33 +864,40 @@ func (s *Store) UpsertChangelogBySlug(ctx context.Context, slug string, input Ch
 		return nil
 	})
 	if err != nil {
-		return ChangelogEntry{}, false, err
+		return ChangelogEntry{}, false, "", err
 	}
-	return result, created, nil
+	return result, created, prevStatus, nil
 }
 
 func isChangelogPatchEmpty(patch ChangelogPatchInput) bool {
 	return patch.Slug == nil &&
 		patch.Version == nil &&
-		patch.Category == nil &&
+		patch.Categories == nil &&
 		patch.Status == nil &&
 		patch.NotifyOnJoin == nil &&
 		patch.TitleJA == nil &&
-		patch.SummaryJA == nil &&
 		patch.BodyJA == nil &&
 		patch.TitleEN == nil &&
-		patch.SummaryEN == nil &&
-		patch.BodyEN == nil
+		patch.BodyEN == nil &&
+		patch.GitFromRef == nil &&
+		patch.GitToSHA == nil &&
+		patch.GitHubReleaseID == nil &&
+		patch.GitHubReleaseURL == nil &&
+		patch.ReviewChannelID == nil &&
+		patch.ReviewMessageID == nil &&
+		patch.AnnounceChannelID == nil &&
+		patch.AnnounceMessageID == nil &&
+		patch.ExternalSyncedAt == nil
 }
 
 // UpdateChangelog applies partial updates to an existing changelog entry by ID.
-// Returns nil when no matching ID exists.
-func (s *Store) UpdateChangelog(ctx context.Context, id int64, patch ChangelogPatchInput, now time.Time) (*ChangelogEntry, error) {
+// Returns (updated, prevStatus, err). Returns (nil, "", nil) when no matching ID exists.
+func (s *Store) UpdateChangelog(ctx context.Context, id int64, patch ChangelogPatchInput, now time.Time) (*ChangelogEntry, string, error) {
 	if id <= 0 {
-		return nil, nil
+		return nil, "", nil
 	}
 	if isChangelogPatchEmpty(patch) {
-		return nil, fmt.Errorf("%w: at least one field must be provided", ErrChangelogInvalidInput)
+		return nil, "", fmt.Errorf("%w: at least one field must be provided", ErrChangelogInvalidInput)
 	}
 	if now.IsZero() {
 		now = time.Now().UTC()
@@ -721,6 +906,155 @@ func (s *Store) UpdateChangelog(ctx context.Context, id int64, patch ChangelogPa
 	}
 	nowUnix := now.Unix()
 
+	var (
+		updated    ChangelogEntry
+		prevStatus string
+		found      bool
+	)
+	err := withImmediateTx(ctx, s.MainWriter(), func(tx *sql.Tx) error {
+		row := tx.QueryRowContext(ctx, `SELECT `+changelogSelectCols+` FROM changelog_entries WHERE id = ?;`, id)
+		cur, findErr := scanChangelogRow(row)
+		if errors.Is(findErr, sql.ErrNoRows) {
+			return nil
+		}
+		if findErr != nil {
+			return fmt.Errorf("load changelog for update: %w", findErr)
+		}
+		prevStatus = cur.Status
+		if patch.RequireStatus != "" && cur.Status != patch.RequireStatus {
+			if cur.Status == ChangelogStatusPublished {
+				return ErrChangelogAlreadyPublished
+			}
+			return fmt.Errorf("%w: entry status is %q, expected %q", ErrChangelogInvalidInput, cur.Status, patch.RequireStatus)
+		}
+
+		// Keep Slug and Version unified when either is patched.
+		if patch.Version != nil && patch.Slug != nil {
+			cur.Version = *patch.Version
+			cur.Slug = *patch.Slug
+		} else if patch.Version != nil {
+			cur.Version = *patch.Version
+			cur.Slug = *patch.Version
+		} else if patch.Slug != nil {
+			cur.Slug = *patch.Slug
+			cur.Version = *patch.Slug
+		}
+		if patch.Categories != nil {
+			cur.Categories = *patch.Categories
+		}
+		if patch.Status != nil {
+			cur.Status = *patch.Status
+		}
+		if patch.NotifyOnJoin != nil {
+			cur.NotifyOnJoin = *patch.NotifyOnJoin
+		}
+		if patch.TitleJA != nil {
+			cur.TitleJA = *patch.TitleJA
+		}
+		if patch.BodyJA != nil {
+			cur.BodyJA = *patch.BodyJA
+		}
+		if patch.TitleEN != nil {
+			cur.TitleEN = *patch.TitleEN
+		}
+		if patch.BodyEN != nil {
+			cur.BodyEN = *patch.BodyEN
+		}
+		if patch.GitFromRef != nil {
+			cur.GitFromRef = *patch.GitFromRef
+		}
+		if patch.GitToSHA != nil {
+			cur.GitToSHA = *patch.GitToSHA
+		}
+		if patch.GitHubReleaseID != nil {
+			cur.GitHubReleaseID = *patch.GitHubReleaseID
+		}
+		if patch.GitHubReleaseURL != nil {
+			cur.GitHubReleaseURL = *patch.GitHubReleaseURL
+		}
+		if patch.ReviewChannelID != nil {
+			cur.ReviewChannelID = *patch.ReviewChannelID
+		}
+		if patch.ReviewMessageID != nil {
+			cur.ReviewMessageID = *patch.ReviewMessageID
+		}
+		if patch.AnnounceChannelID != nil {
+			cur.AnnounceChannelID = *patch.AnnounceChannelID
+		}
+		if patch.AnnounceMessageID != nil {
+			cur.AnnounceMessageID = *patch.AnnounceMessageID
+		}
+		if patch.ExternalSyncedAt != nil {
+			t := patch.ExternalSyncedAt.UTC()
+			cur.ExternalSyncedAt = &t
+		}
+
+		if err := validateChangelogFields(&cur); err != nil {
+			return err
+		}
+
+		publishSeq := cur.PublishSeq
+		var publishedArg any
+		if cur.PublishedAt != nil {
+			publishedArg = cur.PublishedAt.Unix()
+		}
+		if cur.Status == ChangelogStatusPublished && publishSeq == 0 {
+			seq, seqErr := nextPublishSeqTx(ctx, tx)
+			if seqErr != nil {
+				return seqErr
+			}
+			publishSeq = seq
+			if publishedArg == nil {
+				publishedArg = nowUnix
+			}
+		}
+
+		var externalSyncedArg any
+		if cur.ExternalSyncedAt != nil && !cur.ExternalSyncedAt.IsZero() {
+			externalSyncedArg = cur.ExternalSyncedAt.Unix()
+		}
+
+		updRow := tx.QueryRowContext(ctx, `
+			UPDATE changelog_entries
+			SET slug = ?, version = ?, category = ?, categories_json = ?, status = ?, notify_on_join = ?, publish_seq = ?,
+			    title_ja = ?, summary_ja = '', body_ja = ?, title_en = ?, summary_en = '', body_en = ?,
+			    git_from_ref = ?, git_to_sha = ?, github_release_id = ?, github_release_url = ?,
+			    review_channel_id = ?, review_message_id = ?, announce_channel_id = ?, announce_message_id = ?,
+			    external_synced_at = ?, published_at = ?, updated_at = ?
+			WHERE id = ?
+			RETURNING `+changelogSelectCols+`;
+		`,
+			cur.Slug, cur.Version, cur.PrimaryCategory(), encodeCategoriesJSON(cur.Categories), cur.Status, boolToInt(cur.NotifyOnJoin), publishSeq,
+			cur.TitleJA, cur.BodyJA, cur.TitleEN, cur.BodyEN,
+			cur.GitFromRef, cur.GitToSHA, cur.GitHubReleaseID, cur.GitHubReleaseURL,
+			cur.ReviewChannelID, cur.ReviewMessageID, cur.AnnounceChannelID, cur.AnnounceMessageID,
+			externalSyncedArg, publishedArg, nowUnix, id,
+		)
+		scanned, scanErr := scanChangelogRow(updRow)
+		if scanErr != nil {
+			if isUniqueConstraintErr(scanErr) {
+				return ErrChangelogSlugConflict
+			}
+			return fmt.Errorf("update changelog: %w", scanErr)
+		}
+		updated = scanned
+		found = true
+		return nil
+	})
+	if err != nil {
+		return nil, "", err
+	}
+	if !found {
+		return nil, "", nil
+	}
+	return &updated, prevStatus, nil
+}
+
+// PatchChangelogSyncMeta updates external sync metadata columns without altering content or updated_at.
+func (s *Store) PatchChangelogSyncMeta(ctx context.Context, id int64, patch ChangelogSyncMetaPatch) (*ChangelogEntry, error) {
+	if id <= 0 {
+		return nil, nil
+	}
 	var (
 		updated ChangelogEntry
 		found   bool
@@ -732,81 +1066,60 @@ func (s *Store) UpdateChangelog(ctx context.Context, id int64, patch ChangelogPa
 			return nil
 		}
 		if findErr != nil {
-			return fmt.Errorf("load changelog for update: %w", findErr)
+			return fmt.Errorf("load changelog for sync meta patch: %w", findErr)
 		}
 
-		if patch.Slug != nil {
-			cur.Slug = *patch.Slug
+		if patch.GitFromRef != nil {
+			cur.GitFromRef = *patch.GitFromRef
 		}
-		if patch.Version != nil {
-			cur.Version = *patch.Version
+		if patch.GitToSHA != nil {
+			cur.GitToSHA = *patch.GitToSHA
 		}
-		if patch.Category != nil {
-			cur.Category = *patch.Category
+		if patch.GitHubReleaseID != nil {
+			cur.GitHubReleaseID = *patch.GitHubReleaseID
 		}
-		if patch.Status != nil {
-			cur.Status = *patch.Status
+		if patch.GitHubReleaseURL != nil {
+			cur.GitHubReleaseURL = *patch.GitHubReleaseURL
 		}
-		if patch.NotifyOnJoin != nil {
-			cur.NotifyOnJoin = *patch.NotifyOnJoin
+		if patch.ReviewChannelID != nil {
+			cur.ReviewChannelID = *patch.ReviewChannelID
 		}
-		if patch.TitleJA != nil {
-			cur.TitleJA = *patch.TitleJA
+		if patch.ReviewMessageID != nil {
+			cur.ReviewMessageID = *patch.ReviewMessageID
 		}
-		if patch.SummaryJA != nil {
-			cur.SummaryJA = *patch.SummaryJA
+		if patch.AnnounceChannelID != nil {
+			cur.AnnounceChannelID = *patch.AnnounceChannelID
 		}
-		if patch.BodyJA != nil {
-			cur.BodyJA = *patch.BodyJA
+		if patch.AnnounceMessageID != nil {
+			cur.AnnounceMessageID = *patch.AnnounceMessageID
 		}
-		if patch.TitleEN != nil {
-			cur.TitleEN = *patch.TitleEN
+		if patch.ExternalSyncedAt != nil {
+			t := patch.ExternalSyncedAt.UTC()
+			cur.ExternalSyncedAt = &t
 		}
-		if patch.SummaryEN != nil {
-			cur.SummaryEN = *patch.SummaryEN
-		}
-		if patch.BodyEN != nil {
-			cur.BodyEN = *patch.BodyEN
-		}
-
 		if err := validateChangelogFields(&cur); err != nil {
 			return err
 		}
 
-		publishSeq := cur.PublishSeq
-		var publishedArg any
-		if cur.PublishedAt != nil {
-			publishedArg = cur.PublishedAt.Unix()
+		var externalSyncedArg any
+		if cur.ExternalSyncedAt != nil && !cur.ExternalSyncedAt.IsZero() {
+			externalSyncedArg = cur.ExternalSyncedAt.Unix()
 		}
-		if cur.Status == ChangelogStatusPublished && publishSeq == 0 {
-			seq, seqErr := nextPublishSeqTx(ctx, tx)
-			if seqErr != nil {
-				return seqErr
-			}
-			publishSeq = seq
-			if publishedArg == nil {
-				publishedArg = nowUnix
-			}
-		}
-
 		updRow := tx.QueryRowContext(ctx, `
 			UPDATE changelog_entries
-			SET slug = ?, version = ?, category = ?, status = ?, notify_on_join = ?, publish_seq = ?,
-			    title_ja = ?, summary_ja = ?, body_ja = ?, title_en = ?, summary_en = ?, body_en = ?,
-			    published_at = ?, updated_at = ?
+			SET git_from_ref = ?, git_to_sha = ?, github_release_id = ?, github_release_url = ?,
+			    review_channel_id = ?, review_message_id = ?, announce_channel_id = ?, announce_message_id = ?,
+			    external_synced_at = ?
 			WHERE id = ?
 			RETURNING `+changelogSelectCols+`;
 		`,
-			cur.Slug, cur.Version, cur.Category, cur.Status, boolToInt(cur.NotifyOnJoin), publishSeq,
-			cur.TitleJA, cur.SummaryJA, cur.BodyJA, cur.TitleEN, cur.SummaryEN, cur.BodyEN,
-			publishedArg, nowUnix, id,
+			cur.GitFromRef, cur.GitToSHA, cur.GitHubReleaseID, cur.GitHubReleaseURL,
+			cur.ReviewChannelID, cur.ReviewMessageID, cur.AnnounceChannelID, cur.AnnounceMessageID,
+			externalSyncedArg, id,
 		)
 		scanned, scanErr := scanChangelogRow(updRow)
 		if scanErr != nil {
-			if isUniqueConstraintErr(scanErr) {
-				return ErrChangelogSlugConflict
-			}
-			return fmt.Errorf("update changelog: %w", scanErr)
+			return fmt.Errorf("patch changelog sync meta: %w", scanErr)
 		}
 		updated = scanned
 		found = true

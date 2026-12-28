@@ -1,6 +1,7 @@
 import { defineMcpTool, McpToolError } from "vite-hub/mcp";
 import { z } from "zod";
 
+import { syncPublishedChangelogToGitHubAndPersist } from "../../utils/changelog-publish-sync";
 import { refreshAndPurgePublicChangelogCaches } from "../../utils/public-changelog";
 import { getRuntimeEnv } from "../../utils/runtime-env";
 import { updateVoicettChangelog, VoicettApiError } from "../../utils/voicett-client";
@@ -8,7 +9,7 @@ import { updateVoicettChangelog, VoicettApiError } from "../../utils/voicett-cli
 export default defineMcpTool({
     title: "Set Changelog Status",
     description:
-        "Transition a changelog entry by numeric ID between draft, published, and archived. Publishing assigns a monotonic publish_seq on first publish and immediately refreshes public /changelog caches.",
+        "Transition a changelog entry by numeric ID between draft, published, and archived. Publishing assigns a monotonic publish_seq on first publish, posts to the official Discord announcement channel, refreshes public /changelog & Atom caches, and creates the GitHub Release.",
     input: z.object({
         id: z.number().int().positive().describe("Numeric changelog ID from list_changelog."),
         status: z.enum(["draft", "published", "archived"]).describe("Target lifecycle status."),
@@ -24,6 +25,15 @@ export default defineMcpTool({
         try {
             const res = await updateVoicettChangelog(env, id, { status });
             await refreshAndPurgePublicChangelogCaches(env);
+            if (res.transitioned_to_published === true) {
+                const gh = await syncPublishedChangelogToGitHubAndPersist(env, res.item);
+                return {
+                    ...res,
+                    item: gh.item,
+                    github_synced: gh.githubSynced,
+                    ...(gh.githubWarning ? { github_warning: gh.githubWarning } : {}),
+                };
+            }
             return res;
         } catch (cause) {
             if (cause instanceof VoicettApiError) {

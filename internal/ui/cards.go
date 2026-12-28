@@ -9,6 +9,7 @@ import (
 	"github.com/liria24/voicett/internal/appemoji"
 	"github.com/liria24/voicett/internal/i18n"
 	"github.com/liria24/voicett/internal/speech"
+	"github.com/liria24/voicett/internal/store"
 	"github.com/liria24/voicett/internal/textutil"
 )
 
@@ -81,37 +82,89 @@ func BuildHelpMessage(loc i18n.Locale, avatarURL string) discord.MessageCreate {
 	return discord.NewMessageCreateV2(BuildHelpComponents(loc, avatarURL)...).WithEphemeral(true)
 }
 
-func formatChangelogEntryBlock(loc i18n.Locale, ent ChangelogEntryView, maxSummaryRunes int) string {
+func formatChangelogCategories(loc i18n.Locale, categories []string) (primaryEmoji string, labels string) {
+	if len(categories) == 0 {
+		return FormatChangelogCategory(loc, "feature")
+	}
+	sep := "・"
+	if loc == i18n.LocaleEN {
+		sep = " / "
+	}
+	parts := make([]string, 0, len(categories))
+	for i, cat := range categories {
+		emoji, lbl := FormatChangelogCategory(loc, cat)
+		if i == 0 {
+			primaryEmoji = emoji
+		}
+		parts = append(parts, lbl)
+	}
+	return primaryEmoji, strings.Join(parts, sep)
+}
+
+func formatChangelogEntryBlock(loc i18n.Locale, ent ChangelogEntryView, maxLeadRunes int) string {
 	m := i18n.Catalog(loc)
-	emoji, catLabel := FormatChangelogCategory(loc, ent.Category)
+	emoji, catLabel := formatChangelogCategories(loc, ent.Categories)
 	title := textutil.TruncateRunes(strings.TrimSpace(ent.Title), 100)
 	if ent.FallbackToJA && m.ChangelogFallbackJaSuffix != "" {
 		title += m.ChangelogFallbackJaSuffix
 	}
 	metaParts := make([]string, 0, 3)
-	metaParts = append(metaParts, catLabel)
 	if strings.TrimSpace(ent.Version) != "" {
 		metaParts = append(metaParts, "`"+strings.TrimSpace(ent.Version)+"`")
 	}
+	metaParts = append(metaParts, catLabel)
 	if !ent.PublishedAt.IsZero() {
 		metaParts = append(metaParts, ent.PublishedAt.UTC().Format(m.ChangelogDateLayout))
 	}
-	summary := textutil.TruncateRunes(strings.TrimSpace(ent.Summary), maxSummaryRunes)
+	lead := textutil.TruncateRunes(strings.TrimSpace(ent.Lead), maxLeadRunes)
 	var b strings.Builder
 	fmt.Fprintf(&b, "%s **%s** (%s)", emoji, title, strings.Join(metaParts, " · "))
-	if summary != "" {
+	if lead != "" {
 		b.WriteByte('\n')
-		b.WriteString(summary)
+		b.WriteString(lead)
 	}
 	return b.String()
 }
 
-func buildJoinChangelogContainer(loc i18n.Locale, notice *JoinChangelogNotice) discord.ContainerComponent {
+func sanitizePlainCollapsibleText(raw string, maxRunes int) string {
+	cleaned := strings.NewReplacer("\r\n", " ", "\n", " ", "\r", " ", "\t", " ").Replace(raw)
+	cleaned = store.StripInlineMarkdown(cleaned)
+	cleaned = strings.Join(strings.Fields(cleaned), " ")
+	return textutil.TruncateRunes(cleaned, maxRunes)
+}
+
+func buildJoinChangelogCollapsibleItem(loc i18n.Locale, notice *JoinChangelogNotice) discord.CollapsibleItem {
 	m := i18n.Catalog(loc)
 	entries := notice.Entries
 	if len(entries) > JoinChangelogMaxItems {
 		entries = entries[:JoinChangelogMaxItems]
 	}
+	totalUnread := len(entries) + max(0, notice.OverflowCount)
+
+	var label string
+	if totalUnread == 1 {
+		label = m.ChangelogCollapsibleLabelOne
+	} else {
+		label = fmt.Sprintf(m.ChangelogCollapsibleLabelFmt, totalUnread)
+	}
+	label = sanitizePlainCollapsibleText(label, 100)
+
+	// Plain-text collapsible description previewing the latest unread release (<= 100 runes, no Markdown).
+	first := entries[0]
+	headline := strings.TrimSpace(first.Title)
+	if ver := strings.TrimSpace(first.Version); ver != "" {
+		headline = ver + " " + headline
+	}
+	if first.FallbackToJA && m.ChangelogFallbackJaSuffix != "" {
+		headline += m.ChangelogFallbackJaSuffix
+	}
+	var desc string
+	if totalUnread > 1 {
+		desc = fmt.Sprintf(m.ChangelogCollapsibleDescMoreFmt, textutil.TruncateRunes(headline, 72), totalUnread-1)
+	} else {
+		desc = headline
+	}
+	desc = sanitizePlainCollapsibleText(desc, 100)
 
 	var body strings.Builder
 	for i, ent := range entries {
@@ -136,12 +189,11 @@ func buildJoinChangelogContainer(loc i18n.Locale, notice *JoinChangelogNotice) d
 		rowButtons = append(rowButtons, discord.NewLinkButton(m.ChangelogBtnWeb, strings.TrimSpace(notice.ChangelogURL)))
 	}
 
-	return discord.NewContainer(
-		discord.NewTextDisplay(m.ChangelogNoticeTitle),
+	return discord.NewCollapsibleItem(
+		label,
 		discord.NewTextDisplay(body.String()),
-		discord.NewSmallSeparator(),
 		discord.NewActionRow(rowButtons...),
-	).WithAccentColor(UpdateAccentColor)
+	).WithDescription(desc).WithExpanded(false)
 }
 
 func BuildJoinPanelComponents(loc i18n.Locale, vcID, textChID snowflake.ID, cfg GuildSettingsView, avatarURL string, notice *JoinChangelogNotice) []discord.LayoutComponent {
@@ -150,7 +202,7 @@ func BuildJoinPanelComponents(loc i18n.Locale, vcID, textChID snowflake.ID, cfg 
 	if cfg.ReadVCMembersOnly {
 		vcOnlyNote = m.JoinPanelVCOnlyNote
 	}
-	items := make([]discord.ContainerSubComponent, 0, 5)
+	items := make([]discord.ContainerSubComponent, 0, 7)
 	items = append(items, headerBlock(
 		avatarURL,
 		discord.NewTextDisplay(m.JoinPanelTitle),
@@ -190,12 +242,15 @@ func BuildJoinPanelComponents(loc i18n.Locale, vcID, textChID snowflake.ID, cfg 
 			),
 		),
 	)
-	out := make([]discord.LayoutComponent, 0, 2)
-	out = append(out, discord.NewContainer(items...).WithAccentColor(AccentColor))
 	if notice != nil && len(notice.Entries) > 0 {
-		out = append(out, buildJoinChangelogContainer(loc, notice))
+		items = append(items,
+			discord.NewSmallSeparator(),
+			discord.NewCollapsible(buildJoinChangelogCollapsibleItem(loc, notice)),
+		)
 	}
-	return out
+	return []discord.LayoutComponent{
+		discord.NewContainer(items...).WithAccentColor(AccentColor),
+	}
 }
 
 func BuildChangelogCard(loc i18n.Locale, entries []ChangelogEntryView, page int, changelogURL string) []discord.LayoutComponent {

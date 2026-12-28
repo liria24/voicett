@@ -11,6 +11,10 @@ const isPreview = useState<boolean>("voicett-preview-mode", () =>
     import.meta.server ? useRequestEvent()?.res.headers.get("x-voicett-preview") === "1" : false,
 );
 
+const atomHref = computed(() =>
+    locale.value.toLowerCase().startsWith("en") ? "/changelog.en.xml" : "/changelog.xml",
+);
+
 useHead({
     title: () => t`更新履歴 - voicett`,
     htmlAttrs: {
@@ -25,6 +29,22 @@ useHead({
         {
             name: "robots",
             content: () => (isPreview.value ? "noindex, nofollow" : "index, follow"),
+        },
+    ],
+    link: [
+        {
+            rel: "alternate",
+            type: "application/atom+xml",
+            href: "/changelog.xml",
+            hreflang: "ja",
+            title: "voicett 更新履歴 (Atom)",
+        },
+        {
+            rel: "alternate",
+            type: "application/atom+xml",
+            href: "/changelog.en.xml",
+            hreflang: "en",
+            title: "voicett Changelog (Atom)",
         },
     ],
 });
@@ -76,7 +96,9 @@ const filteredItems = computed(() => {
     if (selectedCategory.value === "all") {
         return allItems.value;
     }
-    return allItems.value.filter((item) => item.category === selectedCategory.value);
+    return allItems.value.filter((item) =>
+        item.categories.includes(selectedCategory.value as ChangelogCategory),
+    );
 });
 </script>
 
@@ -143,7 +165,7 @@ const filteredItems = computed(() => {
                         class="mt-4 inline-flex items-center gap-2 text-[13px] text-(--pub-warn-text)"
                     >
                         <span
-                            class="inline-block h-2 w-2 shrink-0 bg-(--pub-warn)"
+                            class="inline-block size-2 shrink-0 bg-(--pub-warn)"
                             aria-hidden="true"
                         />
                         <span>
@@ -210,15 +232,24 @@ const filteredItems = computed(() => {
                 </section>
 
                 <footer
-                    class="mt-10 flex items-baseline justify-between border-t border-(--pub-rule) pt-4 text-[13px] text-(--pub-ink-muted)"
+                    class="mt-10 flex flex-wrap items-baseline justify-between gap-4 border-t border-(--pub-rule) pt-4 text-[13px] text-(--pub-ink-muted)"
                 >
                     <span>voicett</span>
-                    <a
-                        href="/uptime"
-                        class="border-b border-transparent pb-0.5 transition-colors duration-150 hover:border-(--pub-rule-strong) hover:text-(--pub-ink) focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-(--pub-ring)"
-                    >
-                        {{ t`稼働状況を見る` }}
-                    </a>
+                    <div class="flex items-baseline gap-5">
+                        <a
+                            :href="atomHref"
+                            type="application/atom+xml"
+                            class="border-b border-transparent pb-0.5 transition-colors duration-150 hover:border-(--pub-rule-strong) hover:text-(--pub-ink) focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-(--pub-ring)"
+                        >
+                            Atom
+                        </a>
+                        <a
+                            href="/uptime"
+                            class="border-b border-transparent pb-0.5 transition-colors duration-150 hover:border-(--pub-rule-strong) hover:text-(--pub-ink) focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-(--pub-ring)"
+                        >
+                            {{ t`稼働状況を見る` }}
+                        </a>
+                    </div>
                 </footer>
             </main>
         </div>

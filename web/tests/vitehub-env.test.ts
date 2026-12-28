@@ -26,6 +26,12 @@ describe("ViteHub native Server Env (appEnv) and public URL resolution", () => {
                 "-----BEGIN PRIVATE KEY-----\nabc\n-----END PRIVATE KEY-----",
             FORGES_GITHUB_INSTALLATION_ID: "987654",
             SECURITY_WEBHOOK_URL: "https://discord.com/api/webhooks/1/secret",
+            GITHUB_ACTIONS_OIDC_AUDIENCE: "https://voicett.liria.me/api/internal/changelog",
+            GITHUB_ACTIONS_ALLOWED_REPO: "liria24/voicett",
+            GITHUB_ACTIONS_WORKFLOW_REF:
+                "liria24/voicett/.github/workflows/changelog-draft.yml@refs/heads/main",
+            BOT_SYNC_PUBLIC_KEY:
+                "-----BEGIN PUBLIC KEY-----\nMFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAE\n-----END PUBLIC KEY-----",
         };
 
         runWithCloudflareEnv(scopedEnv, () => {
@@ -75,6 +81,16 @@ describe("ViteHub native Server Env (appEnv) and public URL resolution", () => {
             expect(readEnvString(projected, "FORGES_GITHUB_APP_ID")).toBe("123456");
             expect(readEnvString(projected, "SECURITY_WEBHOOK_URL")).toBe(
                 "https://discord.com/api/webhooks/1/secret",
+            );
+            expect(readEnvString(projected, "GITHUB_ACTIONS_OIDC_AUDIENCE")).toBe(
+                "https://voicett.liria.me/api/internal/changelog",
+            );
+            expect(readEnvString(projected, "GITHUB_ACTIONS_ALLOWED_REPO")).toBe("liria24/voicett");
+            expect(readEnvString(projected, "GITHUB_ACTIONS_WORKFLOW_REF")).toBe(
+                "liria24/voicett/.github/workflows/changelog-draft.yml@refs/heads/main",
+            );
+            expect(readEnvString(projected, "BOT_SYNC_PUBLIC_KEY")).toBe(
+                "-----BEGIN PUBLIC KEY-----\nMFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAE\n-----END PUBLIC KEY-----",
             );
         });
     });

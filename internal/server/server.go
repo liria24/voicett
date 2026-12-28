@@ -70,32 +70,38 @@ type Config struct {
 // Server serves sleep-safe GET /health, OIDC-protected GET /v1/telemetry,
 // and strictly OIDC-only GET /v1/admin/* observability endpoints.
 type Server struct {
-	cfg                        Config
-	bootID                     string
-	healthFn                   HealthProvider
-	telemetryFn                atomic.Pointer[func(context.Context) (any, error)]
-	adminOwnersFn              atomic.Pointer[func(context.Context) (any, error)]
-	adminOverviewFn            atomic.Pointer[func(context.Context) (any, error)]
-	adminTimeSeriesFn          atomic.Pointer[func(context.Context, string) (any, error)]
-	adminGuildsFn              atomic.Pointer[func(context.Context, string, int) (any, error)]
-	adminActivityFn            atomic.Pointer[func(context.Context, int) (any, error)]
-	adminFeedbackListFn        atomic.Pointer[func(context.Context, string, int) (any, error)]
-	adminFeedbackUpdateFn      atomic.Pointer[func(context.Context, int64, string) (any, error)]
-	adminChangelogListFn       atomic.Pointer[func(context.Context, string, int) (any, error)]
-	adminChangelogCreateFn     atomic.Pointer[func(context.Context, []byte) (any, error)]
-	adminChangelogUpsertSlugFn atomic.Pointer[func(context.Context, string, []byte) (any, error)]
-	adminChangelogUpdateFn     atomic.Pointer[func(context.Context, int64, []byte) (any, error)]
-	adminChangelogDeleteFn     atomic.Pointer[func(context.Context, int64) (any, error)]
-	adminPresenceGetFn         atomic.Pointer[func(context.Context) (any, error)]
-	adminPresenceUpdateFn      atomic.Pointer[func(context.Context, []byte) (any, error)]
-	adminPresenceResetFn       atomic.Pointer[func(context.Context) (any, error)]
-	adminFlagsListFn           atomic.Pointer[func(context.Context) (any, error)]
-	adminFlagsUpdateFn         atomic.Pointer[func(context.Context, string, []byte) (any, error)]
-	adminFlagsResetFn          atomic.Pointer[func(context.Context, string) (any, error)]
-	adminSecurityFn            atomic.Pointer[func(context.Context) (any, error)]
-	secTracker                 atomic.Pointer[security.Tracker]
-	lastAuthWarnNs             atomic.Int64
-	logger                     *slog.Logger
+	cfg                             Config
+	bootID                          string
+	healthFn                        HealthProvider
+	telemetryFn                     atomic.Pointer[func(context.Context) (any, error)]
+	adminOwnersFn                   atomic.Pointer[func(context.Context) (any, error)]
+	adminOverviewFn                 atomic.Pointer[func(context.Context) (any, error)]
+	adminTimeSeriesFn               atomic.Pointer[func(context.Context, string) (any, error)]
+	adminGuildsFn                   atomic.Pointer[func(context.Context, string, int) (any, error)]
+	adminActivityFn                 atomic.Pointer[func(context.Context, int) (any, error)]
+	adminFeedbackListFn             atomic.Pointer[func(context.Context, string, int) (any, error)]
+	adminFeedbackUpdateFn           atomic.Pointer[func(context.Context, int64, string) (any, error)]
+	adminChangelogListFn            atomic.Pointer[func(context.Context, string, int) (any, error)]
+	adminChangelogCreateFn          atomic.Pointer[func(context.Context, []byte) (any, error)]
+	adminChangelogUpsertSlugFn      atomic.Pointer[func(context.Context, string, []byte) (any, error)]
+	adminChangelogUpdateFn          atomic.Pointer[func(context.Context, int64, []byte) (any, error)]
+	adminChangelogSyncDiscordFn     atomic.Pointer[func(context.Context, int64) (any, error)]
+	adminChangelogDraftFailureFn    atomic.Pointer[func(context.Context, []byte) (any, error)]
+	adminChangelogDeleteFn          atomic.Pointer[func(context.Context, int64) (any, error)]
+	adminOfficialServerGetFn        atomic.Pointer[func(context.Context, string, string) (any, error)]
+	adminOfficialServerUpdateFn     atomic.Pointer[func(context.Context, string, []byte) (any, error)]
+	adminOfficialServerResetFn      atomic.Pointer[func(context.Context, string) (any, error)]
+	adminOfficialServerTestReviewFn atomic.Pointer[func(context.Context) (any, error)]
+	adminPresenceGetFn              atomic.Pointer[func(context.Context) (any, error)]
+	adminPresenceUpdateFn           atomic.Pointer[func(context.Context, []byte) (any, error)]
+	adminPresenceResetFn            atomic.Pointer[func(context.Context) (any, error)]
+	adminFlagsListFn                atomic.Pointer[func(context.Context) (any, error)]
+	adminFlagsUpdateFn              atomic.Pointer[func(context.Context, string, []byte) (any, error)]
+	adminFlagsResetFn               atomic.Pointer[func(context.Context, string) (any, error)]
+	adminSecurityFn                 atomic.Pointer[func(context.Context) (any, error)]
+	secTracker                      atomic.Pointer[security.Tracker]
+	lastAuthWarnNs                  atomic.Int64
+	logger                          *slog.Logger
 
 	snapMu         sync.RWMutex
 	snapCache      map[string]cachedJSONPayload
@@ -214,6 +220,24 @@ func (s *Server) SetAdminChangelogUpdateProvider(fn func(context.Context, int64,
 	s.adminChangelogUpdateFn.Store(&fn)
 }
 
+// SetAdminChangelogSyncDiscordProvider registers the handler backing POST /v1/admin/changelog/{id}/sync-discord.
+func (s *Server) SetAdminChangelogSyncDiscordProvider(fn func(context.Context, int64) (any, error)) {
+	if fn == nil {
+		s.adminChangelogSyncDiscordFn.Store(nil)
+		return
+	}
+	s.adminChangelogSyncDiscordFn.Store(&fn)
+}
+
+// SetAdminChangelogDraftFailureProvider registers the handler backing POST /v1/admin/changelog/notify-draft-failure.
+func (s *Server) SetAdminChangelogDraftFailureProvider(fn func(context.Context, []byte) (any, error)) {
+	if fn == nil {
+		s.adminChangelogDraftFailureFn.Store(nil)
+		return
+	}
+	s.adminChangelogDraftFailureFn.Store(&fn)
+}
+
 // SetAdminChangelogDeleteProvider registers the handler backing DELETE /v1/admin/changelog/{id}.
 func (s *Server) SetAdminChangelogDeleteProvider(fn func(context.Context, int64) (any, error)) {
 	if fn == nil {
@@ -221,6 +245,42 @@ func (s *Server) SetAdminChangelogDeleteProvider(fn func(context.Context, int64)
 		return
 	}
 	s.adminChangelogDeleteFn.Store(&fn)
+}
+
+// SetAdminOfficialServerGetProvider registers the handler backing GET /v1/admin/official-server.
+func (s *Server) SetAdminOfficialServerGetProvider(fn func(context.Context, string, string) (any, error)) {
+	if fn == nil {
+		s.adminOfficialServerGetFn.Store(nil)
+		return
+	}
+	s.adminOfficialServerGetFn.Store(&fn)
+}
+
+// SetAdminOfficialServerUpdateProvider registers the handler backing PUT /v1/admin/official-server.
+func (s *Server) SetAdminOfficialServerUpdateProvider(fn func(context.Context, string, []byte) (any, error)) {
+	if fn == nil {
+		s.adminOfficialServerUpdateFn.Store(nil)
+		return
+	}
+	s.adminOfficialServerUpdateFn.Store(&fn)
+}
+
+// SetAdminOfficialServerResetProvider registers the handler backing DELETE /v1/admin/official-server.
+func (s *Server) SetAdminOfficialServerResetProvider(fn func(context.Context, string) (any, error)) {
+	if fn == nil {
+		s.adminOfficialServerResetFn.Store(nil)
+		return
+	}
+	s.adminOfficialServerResetFn.Store(&fn)
+}
+
+// SetAdminOfficialServerTestReviewProvider registers the handler backing POST /v1/admin/official-server/test-review.
+func (s *Server) SetAdminOfficialServerTestReviewProvider(fn func(context.Context) (any, error)) {
+	if fn == nil {
+		s.adminOfficialServerTestReviewFn.Store(nil)
+		return
+	}
+	s.adminOfficialServerTestReviewFn.Store(&fn)
 }
 
 // SetAdminPresenceGetProvider registers the handler backing GET /v1/admin/presence.
@@ -370,8 +430,14 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /v1/admin/changelog", s.handleAdminChangelogList)
 	mux.HandleFunc("POST /v1/admin/changelog", s.handleAdminChangelogCreate)
 	mux.HandleFunc("PUT /v1/admin/changelog/slug/{slug}", s.handleAdminChangelogUpsertBySlug)
+	mux.HandleFunc("POST /v1/admin/changelog/notify-draft-failure", s.handleAdminChangelogDraftFailure)
 	mux.HandleFunc("PATCH /v1/admin/changelog/{id}", s.handleAdminChangelogUpdate)
+	mux.HandleFunc("POST /v1/admin/changelog/{id}/sync-discord", s.handleAdminChangelogSyncDiscord)
 	mux.HandleFunc("DELETE /v1/admin/changelog/{id}", s.handleAdminChangelogDelete)
+	mux.HandleFunc("GET /v1/admin/official-server", s.handleAdminOfficialServerGet)
+	mux.HandleFunc("PUT /v1/admin/official-server", s.handleAdminOfficialServerUpdate)
+	mux.HandleFunc("DELETE /v1/admin/official-server", s.handleAdminOfficialServerReset)
+	mux.HandleFunc("POST /v1/admin/official-server/test-review", s.handleAdminOfficialServerTestReview)
 	mux.HandleFunc("GET /v1/admin/presence", s.handleAdminPresenceGet)
 	mux.HandleFunc("PUT /v1/admin/presence", s.handleAdminPresenceUpdate)
 	mux.HandleFunc("DELETE /v1/admin/presence", s.handleAdminPresenceReset)

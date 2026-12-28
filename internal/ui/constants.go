@@ -3,11 +3,13 @@ package ui
 import "time"
 
 const (
-	AccentColor       = 0x22C55E
-	UpdateAccentColor = 0x0EA5E9
-	MutedAccentColor  = 0x64748B
-	DictPageSize      = 8
-	ChangelogPageSize = 5
+	AccentColor        = 0x22C55E
+	UpdateAccentColor  = 0x0EA5E9
+	WarningAccentColor = 0xF59E0B
+	DangerAccentColor  = 0xEF4444
+	MutedAccentColor   = 0x64748B
+	DictPageSize       = 8
+	ChangelogPageSize  = 5
 
 	// JoinChangelogMaxItems caps how many unread updates are shown inline in the /join panel.
 	JoinChangelogMaxItems = 3
@@ -22,7 +24,11 @@ const (
 	CustomIDJoinNoticeChangelog = "voicett:join:notice_changelog"
 	CustomIDJoinOpenHelp        = "voicett:join:open_help"
 
-	CustomIDChangelogPagePrefix = "voicett:changelog:page:"
+	CustomIDChangelogPagePrefix           = "voicett:changelog:page:"
+	CustomIDChangelogTranslatePrefix      = "voicett:changelog:translate:"
+	CustomIDChangelogReviewPublishPrefix  = "voicett:changelog:review_publish:"
+	CustomIDChangelogConfirmPublishPrefix = "voicett:changelog:confirm_publish:"
+	CustomIDChangelogCancelPublishPrefix  = "voicett:changelog:cancel_publish:"
 
 	CustomIDVoiceSelect         = "voicett:voice:select"
 	CustomIDVoiceSelectSpeaker  = "voicett:voice:select_speaker"
@@ -80,11 +86,19 @@ type DictEntryView struct {
 type ChangelogEntryView struct {
 	Slug         string
 	Version      string
-	Category     string
+	Categories   []string
 	Title        string
-	Summary      string
+	Lead         string
 	FallbackToJA bool
 	PublishedAt  time.Time
+}
+
+// PrimaryCategory returns the entry's first category or "feature".
+func (v ChangelogEntryView) PrimaryCategory() string {
+	if len(v.Categories) > 0 && v.Categories[0] != "" {
+		return v.Categories[0]
+	}
+	return "feature"
 }
 
 // JoinChangelogNotice carries unread release notes attached to the /join control panel.

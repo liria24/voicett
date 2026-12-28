@@ -1,13 +1,22 @@
 <script setup lang="ts">
 import type {
     AdminChangelogDeleteResponse,
+    AdminChangelogGenerateResponse,
     AdminChangelogItem,
     AdminChangelogListResponse,
     AdminChangelogMutationResponse,
+    AdminChangelogResyncResponse,
+    AdminChangelogRunsResponse,
     ChangelogCategory,
     ChangelogFilter,
     ChangelogStatus,
+    ChangelogWorkflowRun,
 } from "~~/shared/types/voicett";
+import {
+    extractChangelogLeadParagraph,
+    normalizeChangelogVersion,
+    suggestNextPrideVersions,
+} from "~~/shared/utils/changelog-text";
 import { formatDateTime, formatNumber } from "~~/shared/utils/format";
 
 import { adminClientCache } from "~/utils/admin-cache";
@@ -22,19 +31,35 @@ useHead({
 
 const CHANGELOG_CACHE_TTL_MS = 15_000;
 
+interface ChangelogNotice {
+    text: string;
+    url?: string;
+    urlLabel?: string;
+    tone?: "success" | "warning";
+}
+
 const selectedFilter = ref<ChangelogFilter>("all");
 const errorMessage = ref<string | null>(null);
-const flashNotice = useState<{ text: string; url?: string } | null>(
-    "admin-changelog-notice",
-    () => null,
-);
-const bannerNotice = ref<{ text: string; url?: string } | null>(flashNotice.value);
+const flashNotice = useState<ChangelogNotice | null>("admin-changelog-notice", () => null);
+const bannerNotice = ref<ChangelogNotice | null>(flashNotice.value);
 if (flashNotice.value) {
     flashNotice.value = null;
 }
 
 const updatingIds = useBusySet<number>();
+const resyncingIds = useBusySet<number>();
 const confirmDeleteId = ref<number | null>(null);
+
+// AI Draft generation modal + recent workflow runs (client-side only to keep SSR fast)
+const generateModalOpen = ref(false);
+const generateVersion = ref("v1.0.0");
+const generateFromRef = ref("");
+const generateNotes = ref("");
+const generating = ref(false);
+const generateError = ref<string | null>(null);
+
+const runsData = shallowRef<AdminChangelogRunsResponse | null>(null);
+const runsTask = useAbortableTask();
 
 const { timeZone } = useAdminTimeZone();
 const reqFetch = useRequestFetch();
@@ -106,6 +131,129 @@ const filterTabs = computed<Array<{ id: ChangelogFilter; label: string; count: s
     },
 ]);
 
+const latestPublishedVersion = computed<string | null>(() => {
+    const allCached = adminClientCache.getChangelog("all")?.items ?? data.value?.items ?? [];
+    for (const item of allCached) {
+        if (item.status === "published" && item.version) {
+            return item.version;
+        }
+    }
+    for (const item of allCached) {
+        if (item.version) {
+            return item.version;
+        }
+    }
+    return null;
+});
+
+const suggestedVersions = computed(() => suggestNextPrideVersions(latestPublishedVersion.value));
+
+function openGenerateModal(prefillVersion?: string): void {
+    generateError.value = null;
+    generateVersion.value = prefillVersion ?? suggestedVersions.value.patch;
+    generateFromRef.value = "";
+    generateNotes.value = "";
+    generateModalOpen.value = true;
+}
+
+async function loadWorkflowRuns(): Promise<void> {
+    await runsTask.run(async ({ signal, isCurrent }) => {
+        try {
+            const res = await fetch("/api/admin/changelog/runs?limit=5", { signal });
+            if (handleAuthFailure(res) || !isCurrent() || !res.ok) {
+                return;
+            }
+            const json = (await res.json()) as AdminChangelogRunsResponse;
+            if (isCurrent()) {
+                runsData.value = json;
+            }
+        } catch {
+            // Non-blocking auxiliary status strip; ignore transient network errors.
+        }
+    });
+}
+
+const highlightedRun = computed<ChangelogWorkflowRun | null>(() => {
+    const runs = runsData.value?.runs ?? [];
+    if (runs.length === 0) {
+        return null;
+    }
+    const active = runs.find(
+        (r) => r.status === "queued" || r.status === "in_progress" || r.status === "requested",
+    );
+    if (active) {
+        return active;
+    }
+    const latest = runs[0];
+    if (
+        latest &&
+        latest.conclusion &&
+        latest.conclusion !== "success" &&
+        latest.conclusion !== "skipped"
+    ) {
+        return latest;
+    }
+    return null;
+});
+
+const highlightedRunActive = computed(() => {
+    const r = highlightedRun.value;
+    return Boolean(
+        r && (r.status === "queued" || r.status === "in_progress" || r.status === "requested"),
+    );
+});
+
+async function handleGenerateSubmit(): Promise<void> {
+    if (generating.value) {
+        return;
+    }
+    generateError.value = null;
+    const normalized = normalizeChangelogVersion(generateVersion.value);
+    if (!normalized) {
+        generateError.value = "Version must follow Pride Versioning (e.g. v1.0.0).";
+        return;
+    }
+    generating.value = true;
+    try {
+        const res = await fetch("/api/admin/changelog/generate", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({
+                version: normalized,
+                ...(generateFromRef.value.trim() ? { from_ref: generateFromRef.value.trim() } : {}),
+                ...(generateNotes.value.trim() ? { notes: generateNotes.value.trim() } : {}),
+            }),
+        });
+        if (handleAuthFailure(res)) {
+            return;
+        }
+        if (!res.ok) {
+            const errBody = (await res.json().catch(() => null)) as {
+                message?: string;
+                data?: { message?: string };
+            } | null;
+            generateError.value =
+                errBody?.data?.message ||
+                errBody?.message ||
+                "Unable to start GitHub Actions draft workflow.";
+            return;
+        }
+        const dispatched = (await res.json()) as AdminChangelogGenerateResponse;
+        generateModalOpen.value = false;
+        bannerNotice.value = {
+            text: `Started draft generation workflow for ${dispatched.version}. Once Gemini finishes, the draft will appear here and in your review channel.`,
+            url: dispatched.actions_url,
+            urlLabel: "Open Actions",
+            tone: "success",
+        };
+        void loadWorkflowRuns();
+    } catch {
+        generateError.value = "Unable to start draft workflow. Check your connection.";
+    } finally {
+        generating.value = false;
+    }
+}
+
 async function loadChangelog(filter: ChangelogFilter, force = false): Promise<void> {
     stateRevision++;
     selectedFilter.value = filter;
@@ -148,7 +296,11 @@ async function loadChangelog(filter: ChangelogFilter, force = false): Promise<vo
     });
 }
 
-function applyMutationResult(result: AdminChangelogMutationResponse): void {
+function applyUpdatedItem(
+    item: AdminChangelogItem,
+    timestamp: string,
+    counts?: AdminChangelogListResponse["counts"],
+): void {
     stateRevision++;
     filterTask.abort();
     adminClientCache.clearChangelog();
@@ -158,24 +310,35 @@ function applyMutationResult(result: AdminChangelogMutationResponse): void {
         void loadChangelog(filter, true);
         return;
     }
-    const matches = filter === "all" || result.item.status === filter;
-    const exists = current.items.some((e) => e.id === result.item.id);
+    const matches = filter === "all" || item.status === filter;
+    const exists = current.items.some((e) => e.id === item.id);
     let nextItems: AdminChangelogItem[];
     if (matches) {
         nextItems = exists
-            ? current.items.map((e) => (e.id === result.item.id ? result.item : e))
-            : [result.item, ...current.items];
+            ? current.items.map((e) => (e.id === item.id ? item : e))
+            : [item, ...current.items];
     } else {
-        nextItems = current.items.filter((e) => e.id !== result.item.id);
+        nextItems = current.items.filter((e) => e.id !== item.id);
     }
     const snapshot: AdminChangelogListResponse = {
         ...current,
-        timestamp: result.timestamp,
-        counts: result.counts,
+        timestamp,
+        counts: counts ?? current.counts,
         items: nextItems,
     };
     data.value = snapshot;
     adminClientCache.setChangelog(filter, snapshot);
+}
+
+function composeWarnings(discordWarning?: string, githubWarning?: string): string {
+    const parts: string[] = [];
+    if (discordWarning) {
+        parts.push(`Discord: ${discordWarning}`);
+    }
+    if (githubWarning) {
+        parts.push(`GitHub: ${githubWarning}`);
+    }
+    return parts.join(" ");
 }
 
 async function setEntryStatus(
@@ -201,18 +364,63 @@ async function setEntryStatus(
                 return;
             }
             const updated = (await res.json()) as AdminChangelogMutationResponse;
-            applyMutationResult(updated);
-            bannerNotice.value =
-                nextStatus === "published"
-                    ? {
-                          text: `Published "${updated.item.slug}" and refreshed public /changelog caches.`,
-                          url: `/changelog#entry-${updated.item.slug}`,
-                      }
-                    : {
-                          text: `Moved "${updated.item.slug}" to ${nextStatus}.`,
-                      };
+            applyUpdatedItem(updated.item, updated.timestamp, updated.counts);
+            const warnings = composeWarnings(updated.discord_warning, updated.github_warning);
+            if (nextStatus === "published") {
+                bannerNotice.value = {
+                    text: warnings
+                        ? `Published ${updated.item.version} to Web and Atom, with external sync notice: ${warnings}`
+                        : `Published ${updated.item.version} across Web, Atom, Discord, and GitHub.`,
+                    url: `/changelog#${updated.item.version}`,
+                    urlLabel: "Open /changelog",
+                    tone: warnings ? "warning" : "success",
+                };
+            } else {
+                bannerNotice.value = {
+                    text: `Moved ${updated.item.version} to ${nextStatus}.`,
+                    tone: "success",
+                };
+            }
         } catch {
             errorMessage.value = "Failed to update changelog status.";
+        }
+    });
+}
+
+async function resyncExternal(item: AdminChangelogItem): Promise<void> {
+    await resyncingIds.run(item.id, async () => {
+        errorMessage.value = null;
+        bannerNotice.value = null;
+        try {
+            const res = await fetch("/api/admin/changelog/resync", {
+                method: "POST",
+                headers: { "Content-Type": "application/json" },
+                body: JSON.stringify({ id: item.id }),
+            });
+            if (handleAuthFailure(res)) {
+                return;
+            }
+            if (!res.ok) {
+                const errBody = (await res.json().catch(() => null)) as { message?: string } | null;
+                errorMessage.value =
+                    errBody?.message ?? "Failed to resync changelog entry externally.";
+                return;
+            }
+            const result = (await res.json()) as AdminChangelogResyncResponse;
+            applyUpdatedItem(result.item, result.timestamp);
+            const warnings = composeWarnings(result.discord_warning, result.github_warning);
+            bannerNotice.value = {
+                text: warnings
+                    ? `Resynced ${result.item.version} with warnings: ${warnings}`
+                    : `Resynced ${result.item.version} to Discord #announcements, GitHub Release, and Web caches.`,
+                url: result.item.github_release_url || `/changelog#${result.item.version}`,
+                urlLabel: result.item.github_release_url
+                    ? "Open GitHub Release"
+                    : "Open /changelog",
+                tone: warnings ? "warning" : "success",
+            };
+        } catch {
+            errorMessage.value = "Failed to resync changelog entry externally.";
         }
     });
 }
@@ -257,11 +465,15 @@ async function deleteEntry(item: AdminChangelogItem): Promise<void> {
             } else {
                 void loadChangelog(selectedFilter.value, true);
             }
-            bannerNotice.value = { text: `Deleted "${item.slug}".` };
+            bannerNotice.value = { text: `Deleted ${item.version}.`, tone: "success" };
         } catch {
             errorMessage.value = "Failed to delete changelog entry.";
         }
     });
+}
+
+async function handlePanelRefresh(): Promise<void> {
+    await Promise.all([loadChangelog(selectedFilter.value, true), loadWorkflowRuns()]);
 }
 
 onMounted(() => {
@@ -272,6 +484,7 @@ onMounted(() => {
     ) {
         void loadChangelog(selectedFilter.value, false);
     }
+    void loadWorkflowRuns();
 });
 
 const items = computed(() => data.value?.items ?? []);
@@ -288,7 +501,7 @@ const emptyMessage = computed(() => {
         case "archived":
             return "No archived changelog entries.";
         default:
-            return "No changelog entries yet. Create one here or draft via MCP.";
+            return "No changelog entries yet. Generate a draft with Gemini or create one manually.";
     }
 });
 
@@ -305,6 +518,13 @@ function formatCategory(category: ChangelogCategory): string {
     }
 }
 
+function formatCategories(categories: ChangelogCategory[]): string {
+    if (!categories || categories.length === 0) {
+        return "Feature";
+    }
+    return categories.map(formatCategory).join(" / ");
+}
+
 function statusDotClass(status: ChangelogStatus): string {
     switch (status) {
         case "published":
@@ -317,11 +537,11 @@ function statusDotClass(status: ChangelogStatus): string {
 }
 
 function hasEnglishTranslation(item: AdminChangelogItem): boolean {
-    return (
-        item.title_en.trim().length > 0 ||
-        item.summary_en.trim().length > 0 ||
-        item.body_en.trim().length > 0
-    );
+    return item.title_en.trim().length > 0 || item.body_en.trim().length > 0;
+}
+
+function leadPreview(item: AdminChangelogItem): string {
+    return extractChangelogLeadParagraph(item.body_ja) || item.body_ja;
 }
 </script>
 
@@ -329,9 +549,9 @@ function hasEnglishTranslation(item: AdminChangelogItem): boolean {
     <AdminPanel
         id="changelog"
         title="Changelog"
-        :loading="initialPending || filterTask.loading.value"
+        :loading="initialPending || filterTask.loading.value || runsTask.loading.value"
         :last-updated="data?.timestamp"
-        @refresh="loadChangelog(selectedFilter, true)"
+        @refresh="handlePanelRefresh"
     >
         <template #controls>
             <UButton
@@ -343,6 +563,14 @@ function hasEnglishTranslation(item: AdminChangelogItem): boolean {
                 size="sm"
                 trailing-icon="i-ph-arrow-up-right"
                 label="Public page"
+            />
+            <UButton
+                color="neutral"
+                variant="outline"
+                size="sm"
+                icon="i-ph-sparkle"
+                label="Generate draft"
+                @click="openGenerateModal()"
             />
             <UButton
                 to="/admin/changelog/new"
@@ -365,9 +593,9 @@ function hasEnglishTranslation(item: AdminChangelogItem): boolean {
 
         <UAlert
             v-if="bannerNotice"
-            color="success"
+            :color="bannerNotice.tone === 'warning' ? 'warning' : 'success'"
             variant="subtle"
-            icon="i-ph-check-circle"
+            :icon="bannerNotice.tone === 'warning' ? 'i-ph-warning' : 'i-ph-check-circle'"
             :description="bannerNotice.text"
             :ui="{
                 root: 'flex-col items-stretch gap-3 md:flex-row md:items-center md:justify-between md:gap-4',
@@ -384,8 +612,54 @@ function hasEnglishTranslation(item: AdminChangelogItem): boolean {
                     variant="outline"
                     size="xs"
                     trailing-icon="i-ph-arrow-up-right"
-                    label="Open /changelog"
+                    :label="bannerNotice.urlLabel ?? 'Open /changelog'"
                 />
+            </template>
+        </UAlert>
+
+        <UAlert
+            v-if="highlightedRun"
+            :color="highlightedRunActive ? 'warning' : 'error'"
+            variant="subtle"
+            :icon="highlightedRunActive ? 'i-ph-spinner-gap' : 'i-ph-warning-circle'"
+            :title="
+                highlightedRunActive
+                    ? `Draft generation in progress (#${highlightedRun.run_number})`
+                    : `Draft generation failed (#${highlightedRun.run_number})`
+            "
+            :description="
+                highlightedRunActive
+                    ? `${highlightedRun.display_title} · started ${formatDateTime(highlightedRun.created_at, timeZone)}`
+                    : `${highlightedRun.display_title} (${highlightedRun.conclusion}) · ${formatDateTime(highlightedRun.updated_at, timeZone)}. No fallback draft was created.`
+            "
+            :ui="{
+                root: 'flex-col items-stretch gap-3 md:flex-row md:items-center md:justify-between md:gap-4',
+                actions: 'mt-0 ps-7 md:ps-0 shrink-0',
+            }"
+            class="mb-6"
+        >
+            <template #actions>
+                <div class="flex flex-wrap items-center gap-2">
+                    <UButton
+                        :to="highlightedRun.html_url"
+                        target="_blank"
+                        external
+                        color="neutral"
+                        variant="outline"
+                        size="xs"
+                        trailing-icon="i-ph-arrow-up-right"
+                        label="Actions log"
+                    />
+                    <UButton
+                        v-if="!highlightedRunActive"
+                        color="primary"
+                        variant="solid"
+                        size="xs"
+                        icon="i-ph-arrow-counter-clockwise"
+                        label="Retry"
+                        @click="openGenerateModal()"
+                    />
+                </div>
             </template>
         </UAlert>
 
@@ -399,7 +673,7 @@ function hasEnglishTranslation(item: AdminChangelogItem): boolean {
         >
             <template #controls>
                 <span class="text-[13px]/5 text-neutral-500 @xl:pe-2 dark:text-neutral-400">
-                    Japanese required · English optional
+                    Pride Versioning · Markdown SSOT
                 </span>
             </template>
 
@@ -416,14 +690,24 @@ function hasEnglishTranslation(item: AdminChangelogItem): boolean {
                 padding-class="py-12"
             >
                 <template #actions>
-                    <UButton
-                        to="/admin/changelog/new"
-                        color="primary"
-                        variant="solid"
-                        size="sm"
-                        icon="i-ph-plus"
-                        label="New entry"
-                    />
+                    <div class="flex flex-wrap items-center justify-center gap-2">
+                        <UButton
+                            color="neutral"
+                            variant="outline"
+                            size="sm"
+                            icon="i-ph-sparkle"
+                            label="Generate draft"
+                            @click="openGenerateModal()"
+                        />
+                        <UButton
+                            to="/admin/changelog/new"
+                            color="primary"
+                            variant="solid"
+                            size="sm"
+                            icon="i-ph-plus"
+                            label="New entry"
+                        />
+                    </div>
                 </template>
             </AdminEmptyState>
 
@@ -447,19 +731,15 @@ function hasEnglishTranslation(item: AdminChangelogItem): boolean {
                                 <span>{{ item.status }}</span>
                             </span>
                             <span aria-hidden="true">·</span>
-                            <span class="text-neutral-700 dark:text-neutral-300">
-                                {{ formatCategory(item.category) }}
-                            </span>
-                            <template v-if="item.version">
-                                <span aria-hidden="true">·</span>
-                                <code
-                                    class="font-id text-[12px]/4 text-neutral-700 dark:text-neutral-300"
-                                >
-                                    {{ item.version }}
-                                </code>
-                            </template>
+                            <code
+                                class="font-id text-[12px]/4 font-medium text-neutral-900 dark:text-neutral-100"
+                            >
+                                {{ item.version }}
+                            </code>
                             <span aria-hidden="true">·</span>
-                            <code class="font-id text-[12px]/4">{{ item.slug }}</code>
+                            <span class="text-neutral-700 dark:text-neutral-300">
+                                {{ formatCategories(item.categories) }}
+                            </span>
                             <template v-if="item.publish_seq > 0">
                                 <span aria-hidden="true">·</span>
                                 <span class="font-id text-[12px]/4">
@@ -468,7 +748,7 @@ function hasEnglishTranslation(item: AdminChangelogItem): boolean {
                             </template>
                             <span aria-hidden="true">·</span>
                             <span>
-                                {{ item.notify_on_join ? "/join notice" : "Web/menu only" }}
+                                {{ item.notify_on_join ? "/join notice" : "Web & menu only" }}
                             </span>
                             <span aria-hidden="true">·</span>
                             <span>
@@ -489,19 +769,41 @@ function hasEnglishTranslation(item: AdminChangelogItem): boolean {
                         </p>
 
                         <p
-                            class="mt-1.5 max-w-[65ch] whitespace-pre-line text-[14px] leading-relaxed text-neutral-700 dark:text-neutral-300"
+                            class="mt-1.5 max-w-[65ch] line-clamp-2 text-[14px] leading-relaxed text-neutral-700 dark:text-neutral-300"
                         >
-                            {{ item.summary_ja }}
+                            {{ leadPreview(item) }}
                         </p>
 
-                        <p
-                            class="mt-2 text-[12px]/4 tabular-nums text-neutral-500 dark:text-neutral-400"
+                        <div
+                            class="mt-2 flex flex-wrap items-center gap-x-2 gap-y-1 text-[12px]/4 tabular-nums text-neutral-500 dark:text-neutral-400"
                         >
-                            <template v-if="item.published_at">
-                                Published {{ formatDateTime(item.published_at, timeZone) }} ·
+                            <span v-if="item.published_at">
+                                Published {{ formatDateTime(item.published_at, timeZone) }}
+                            </span>
+                            <span v-if="item.published_at" aria-hidden="true">·</span>
+                            <span>Updated {{ formatDateTime(item.updated_at, timeZone) }}</span>
+                            <template v-if="item.announce_message_id">
+                                <span aria-hidden="true">·</span>
+                                <span>Discord posted</span>
                             </template>
-                            Updated {{ formatDateTime(item.updated_at, timeZone) }}
-                        </p>
+                            <template v-if="item.github_release_url">
+                                <span aria-hidden="true">·</span>
+                                <a
+                                    :href="item.github_release_url"
+                                    target="_blank"
+                                    rel="noopener noreferrer"
+                                    class="text-neutral-700 underline-offset-2 hover:underline dark:text-neutral-300"
+                                >
+                                    GitHub Release ↗
+                                </a>
+                            </template>
+                            <template v-if="item.external_synced_at">
+                                <span aria-hidden="true">·</span>
+                                <span>
+                                    Synced {{ formatDateTime(item.external_synced_at, timeZone) }}
+                                </span>
+                            </template>
+                        </div>
                     </div>
 
                     <div class="flex shrink-0 flex-wrap items-center gap-2">
@@ -512,6 +814,18 @@ function hasEnglishTranslation(item: AdminChangelogItem): boolean {
                             size="sm"
                             icon="i-ph-pencil-simple"
                             label="Edit"
+                        />
+
+                        <UButton
+                            v-if="item.status === 'published'"
+                            color="neutral"
+                            variant="outline"
+                            size="sm"
+                            icon="i-ph-arrows-clockwise"
+                            label="Resync external"
+                            :loading="resyncingIds.has(item.id)"
+                            :disabled="updatingIds.has(item.id)"
+                            @click="resyncExternal(item)"
                         />
 
                         <UButton
@@ -532,6 +846,7 @@ function hasEnglishTranslation(item: AdminChangelogItem): boolean {
                             icon="i-ph-archive"
                             label="Archive"
                             :loading="updatingIds.has(item.id)"
+                            :disabled="resyncingIds.has(item.id)"
                             @click="setEntryStatus(item, 'archived')"
                         />
 
@@ -571,5 +886,142 @@ function hasEnglishTranslation(item: AdminChangelogItem): boolean {
                 </li>
             </ul>
         </AdminTabbedCard>
+
+        <UModal
+            v-model:open="generateModalOpen"
+            title="Generate changelog draft"
+            description="Dispatches the GitHub Actions workflow using Gemini to draft bilingual release notes from commits and PRs since the previous tag."
+            :ui="{ content: 'max-w-lg' }"
+        >
+            <template #body>
+                <form
+                    id="generate-changelog-form"
+                    class="space-y-4"
+                    @submit.prevent="handleGenerateSubmit"
+                >
+                    <UAlert
+                        v-if="generateError"
+                        color="error"
+                        variant="subtle"
+                        icon="i-ph-warning-circle"
+                        :description="generateError"
+                    />
+
+                    <div>
+                        <div class="mb-1.5 flex flex-wrap items-baseline justify-between gap-2">
+                            <label
+                                for="gen-version"
+                                class="block text-[13px]/5 font-medium text-neutral-700 dark:text-neutral-300"
+                            >
+                                Target version
+                            </label>
+                            <div
+                                v-if="!suggestedVersions.initial"
+                                class="flex items-center gap-2 text-[12px]/4"
+                            >
+                                <span class="text-neutral-500 dark:text-neutral-400">
+                                    Pride bump:
+                                </span>
+                                <button
+                                    type="button"
+                                    class="font-id cursor-pointer text-neutral-700 underline-offset-2 hover:underline dark:text-neutral-300"
+                                    @click="generateVersion = suggestedVersions.patch"
+                                >
+                                    Patch ({{ suggestedVersions.patch }})
+                                </button>
+                                <button
+                                    type="button"
+                                    class="font-id cursor-pointer text-neutral-700 underline-offset-2 hover:underline dark:text-neutral-300"
+                                    @click="generateVersion = suggestedVersions.minor"
+                                >
+                                    Minor ({{ suggestedVersions.minor }})
+                                </button>
+                                <button
+                                    type="button"
+                                    class="font-id cursor-pointer text-neutral-700 underline-offset-2 hover:underline dark:text-neutral-300"
+                                    @click="generateVersion = suggestedVersions.major"
+                                >
+                                    Major ({{ suggestedVersions.major }})
+                                </button>
+                            </div>
+                        </div>
+                        <UInput
+                            id="gen-version"
+                            v-model="generateVersion"
+                            placeholder="v1.0.0"
+                            class="font-id w-full"
+                            size="sm"
+                        />
+                    </div>
+
+                    <div>
+                        <label
+                            for="gen-from-ref"
+                            class="mb-1.5 block text-[13px]/5 font-medium text-neutral-700 dark:text-neutral-300"
+                        >
+                            From Git ref
+                            <span class="font-normal text-neutral-500 dark:text-neutral-400">
+                                (optional, defaults to latest v* tag)
+                            </span>
+                        </label>
+                        <UInput
+                            id="gen-from-ref"
+                            v-model="generateFromRef"
+                            placeholder="Leave blank for automatic range"
+                            class="font-id w-full"
+                            size="sm"
+                        />
+                    </div>
+
+                    <div>
+                        <label
+                            for="gen-notes"
+                            class="mb-1.5 block text-[13px]/5 font-medium text-neutral-700 dark:text-neutral-300"
+                        >
+                            Operator hints
+                            <span class="font-normal text-neutral-500 dark:text-neutral-400">
+                                (optional)
+                            </span>
+                        </label>
+                        <UTextarea
+                            id="gen-notes"
+                            v-model="generateNotes"
+                            :rows="3"
+                            placeholder="Highlight specific changes or tone notes for the draft..."
+                            class="w-full"
+                            size="sm"
+                        />
+                    </div>
+
+                    <p class="text-[12px]/4 text-neutral-500 dark:text-neutral-400">
+                        If Gemini is unavailable, the workflow fails cleanly without saving a
+                        fallback draft and sends an alert to your official review channel.
+                    </p>
+                </form>
+            </template>
+
+            <template #footer>
+                <div class="flex w-full justify-end gap-2">
+                    <UButton
+                        color="neutral"
+                        variant="outline"
+                        size="sm"
+                        label="Cancel"
+                        :disabled="generating"
+                        @click="generateModalOpen = false"
+                    />
+                    <UButton
+                        type="submit"
+                        form="generate-changelog-form"
+                        color="primary"
+                        variant="solid"
+                        size="sm"
+                        icon="i-ph-sparkle"
+                        label="Start generation"
+                        :loading="generating"
+                    />
+                </div>
+            </template>
+        </UModal>
     </AdminPanel>
 </template>

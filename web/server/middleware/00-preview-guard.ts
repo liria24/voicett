@@ -29,6 +29,7 @@ function isBlockedInPreview(pathname: string): boolean {
         normalized.startsWith("/oauth/") ||
         normalized.startsWith("/api/auth/oauth2/") ||
         normalized.startsWith("/api/invite/") ||
+        normalized.startsWith("/api/internal/") ||
         normalized === "/.well-known/oauth-authorization-server" ||
         normalized === "/.well-known/oauth-protected-resource" ||
         normalized.startsWith("/.well-known/oauth-protected-resource/")

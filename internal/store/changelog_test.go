@@ -3,9 +3,78 @@ package store
 import (
 	"context"
 	"errors"
+	"reflect"
 	"testing"
 	"time"
 )
+
+func TestChangelogVersionNormalizationAndLeadExtraction(t *testing.T) {
+	t.Parallel()
+
+	for _, tc := range []struct {
+		in   string
+		want string
+		ok   bool
+	}{
+		{"v1.0.0", "v1.0.0", true},
+		{"V2.10.3", "v2.10.3", true},
+		{"1.2.3", "v1.2.3", true},
+		{"v0.1.0", "v0.1.0", true},
+		{"", "", false},
+		{"v1.0", "", false},
+		{"v01.0.0", "", false},
+		{"v1.0.0-rc.1", "", false},
+		{"release-1", "", false},
+		{"../v1.0.0", "", false},
+	} {
+		got, ok := NormalizeChangelogVersion(tc.in)
+		if ok != tc.ok || got != tc.want {
+			t.Fatalf("NormalizeChangelogVersion(%q) = (%q, %v), want (%q, %v)", tc.in, got, ok, tc.want, tc.ok)
+		}
+	}
+
+	cats, ok := NormalizeChangelogCategories([]string{"Fix", "feature", "fix", "IMPROVEMENT"})
+	if !ok || !reflect.DeepEqual(cats, []string{"fix", "feature", "improvement"}) {
+		t.Fatalf("NormalizeChangelogCategories unexpected: %v (%v)", cats, ok)
+	}
+	if _, ok := NormalizeChangelogCategories(nil); ok {
+		t.Fatal("expected empty categories rejected")
+	}
+	if _, ok := NormalizeChangelogCategories([]string{"unknown"}); ok {
+		t.Fatal("expected unknown category rejected")
+	}
+
+	for _, tc := range []struct {
+		name string
+		md   string
+		want string
+	}{
+		{
+			name: "standard lead paragraph with inline markdown",
+			md:   "読み上げの応答速度を**大幅に改善**し、[`/voice`](https://voicett.liria.me) の操作を見直しました。\n\n## 主な変更\n- 詳細 1\n",
+			want: "読み上げの応答速度を大幅に改善し、/voice の操作を見直しました。",
+		},
+		{
+			name: "skips thematic break and h1 before lead",
+			md:   "---\n# v1.0.0\n\nInitial public release with _natural_ speech and `open_jtalk` presets.\n\n## Highlights\n- Item",
+			want: "Initial public release with natural speech and open_jtalk presets.",
+		},
+		{
+			name: "multi-line first paragraph collapsed cleanly",
+			md:   "First line of lead\nsecond line continues.\n\n- bullet",
+			want: "First line of lead second line continues.",
+		},
+		{
+			name: "fallback when starting directly with heading and bullet",
+			md:   "## Fixes\n```txt\nignored\n```\n- Fixed **audio cutoff** on reconnect.",
+			want: "Fixed audio cutoff on reconnect.",
+		},
+	} {
+		if got := ExtractChangelogLeadParagraph(tc.md); got != tc.want {
+			t.Fatalf("%s: ExtractChangelogLeadParagraph = %q, want %q", tc.name, got, tc.want)
+		}
+	}
+}
 
 func TestChangelogCRUDPublishSeqAndGuildState(t *testing.T) {
 	t.Parallel()
@@ -18,40 +87,55 @@ func TestChangelogCRUDPublishSeqAndGuildState(t *testing.T) {
 
 	base := time.Date(2026, 12, 25, 12, 0, 0, 0, time.UTC)
 
-	// 1. Draft created first (ID=1) has publish_seq=0.
+	// 1. Draft created first (ID=1) has publish_seq=0 and unified slug == version.
 	d1, err := st.CreateChangelog(ctx, ChangelogUpsertInput{
-		Slug:      "draft-first",
-		Category:  ChangelogCategoryFeature,
-		Status:    ChangelogStatusDraft,
-		TitleJA:   "先作り下書き",
-		SummaryJA: "後で公開予定の新機能です。",
+		Version:    "1.1.0",
+		Categories: []string{ChangelogCategoryFeature, ChangelogCategoryImprovement},
+		Status:     ChangelogStatusDraft,
+		TitleJA:    "先作り下書き",
+		BodyJA:     "後で公開予定の新機能です。\n\n## 詳細\n- 箇条書き",
 	}, base)
 	if err != nil {
 		t.Fatalf("CreateChangelog draft: %v", err)
 	}
-	if d1.PublishSeq != 0 || d1.PublishedAt != nil || !d1.NotifyOnJoin {
+	if d1.Slug != "v1.1.0" || d1.Version != "v1.1.0" || d1.PublishSeq != 0 || d1.PublishedAt != nil || !d1.NotifyOnJoin {
 		t.Fatalf("unexpected draft state: %+v", d1)
 	}
+	if !reflect.DeepEqual(d1.Categories, []string{ChangelogCategoryFeature, ChangelogCategoryImprovement}) {
+		t.Fatalf("unexpected categories: %+v", d1.Categories)
+	}
+	if d1.LeadJA() != "後で公開予定の新機能です。" {
+		t.Fatalf("unexpected LeadJA: %q", d1.LeadJA())
+	}
 
-	// Duplicate slug fails CreateChangelog with ErrChangelogSlugConflict.
+	// Duplicate version fails CreateChangelog with ErrChangelogSlugConflict.
 	if _, err := st.CreateChangelog(ctx, ChangelogUpsertInput{
-		Slug:      "draft-first",
-		TitleJA:   "重複",
-		SummaryJA: "重複",
+		Version: "v1.1.0",
+		TitleJA: "重複",
+		BodyJA:  "重複本文",
 	}, base); !errors.Is(err, ErrChangelogSlugConflict) {
 		t.Fatalf("expected ErrChangelogSlugConflict, got %v", err)
 	}
 
+	// Mismatched slug and version fails validation.
+	if _, err := st.CreateChangelog(ctx, ChangelogUpsertInput{
+		Slug:    "v1.2.0",
+		Version: "v1.3.0",
+		TitleJA: "不一致",
+		BodyJA:  "本文",
+	}, base); !errors.Is(err, ErrChangelogInvalidInput) {
+		t.Fatalf("expected ErrChangelogInvalidInput on slug/version mismatch, got %v", err)
+	}
+
 	// 2. Second entry published immediately gets publish_seq=1.
 	p1, err := st.CreateChangelog(ctx, ChangelogUpsertInput{
-		Slug:      "release-1",
-		Version:   "v1.0.0",
-		Category:  ChangelogCategoryAnnouncement,
-		Status:    ChangelogStatusPublished,
-		TitleJA:   "一般提供開始",
-		SummaryJA: "voicett の一般提供を開始しました。",
-		TitleEN:   "General Availability",
-		SummaryEN: "voicett is now generally available.",
+		Version:    "v1.0.0",
+		Categories: []string{ChangelogCategoryAnnouncement},
+		Status:     ChangelogStatusPublished,
+		TitleJA:    "正式公開",
+		BodyJA:     "voicett を正式公開しました。",
+		TitleEN:    "General Availability",
+		BodyEN:     "voicett is now generally available.",
 	}, base.Add(time.Minute))
 	if err != nil {
 		t.Fatalf("CreateChangelog published: %v", err)
@@ -60,32 +144,62 @@ func TestChangelogCRUDPublishSeqAndGuildState(t *testing.T) {
 		t.Fatalf("expected publish_seq=1 and published_at, got %+v", p1)
 	}
 
-	// 3. Publishing the earlier draft later assigns publish_seq=2 (monotonic > 1).
+	// 3. Publishing the earlier draft later assigns publish_seq=2 (monotonic > 1) and returns prevStatus=draft atomically.
 	pubStatus := ChangelogStatusPublished
-	d1Pub, err := st.UpdateChangelog(ctx, d1.ID, ChangelogPatchInput{Status: &pubStatus}, base.Add(2*time.Minute))
-	if err != nil || d1Pub == nil {
-		t.Fatalf("UpdateChangelog publish draft: %v", err)
+	d1Pub, prevSt, err := st.UpdateChangelog(ctx, d1.ID, ChangelogPatchInput{
+		Status:        &pubStatus,
+		RequireStatus: ChangelogStatusDraft,
+	}, base.Add(2*time.Minute))
+	if err != nil || d1Pub == nil || prevSt != ChangelogStatusDraft {
+		t.Fatalf("UpdateChangelog publish draft: prev=%q err=%v", prevSt, err)
 	}
 	if d1Pub.PublishSeq != 2 || d1Pub.PublishedAt == nil {
 		t.Fatalf("expected publish_seq=2 for later-published draft, got %+v", d1Pub)
 	}
+	// A second concurrent draft->published transition fails atomically with ErrChangelogAlreadyPublished.
+	if _, _, err := st.UpdateChangelog(ctx, d1.ID, ChangelogPatchInput{
+		Status:        &pubStatus,
+		RequireStatus: ChangelogStatusDraft,
+	}, base.Add(130*time.Second)); !errors.Is(err, ErrChangelogAlreadyPublished) {
+		t.Fatalf("expected ErrChangelogAlreadyPublished on duplicate draft->published transition, got %v", err)
+	}
 
-	// 4. Editing a published entry preserves publish_seq=2 (no duplicate notification).
+	// 4. PatchChangelogSyncMeta persists external sync metadata without touching publish_seq or updated_at.
+	relID := int64(99001)
+	relURL := "https://github.com/liria24/voicett/releases/tag/v1.1.0"
+	annCh := "123456789012345678"
+	annMsg := "987654321098765432"
+	syncAt := base.Add(150 * time.Second)
+	d1Synced, err := st.PatchChangelogSyncMeta(ctx, d1.ID, ChangelogSyncMetaPatch{
+		GitHubReleaseID:   &relID,
+		GitHubReleaseURL:  &relURL,
+		AnnounceChannelID: &annCh,
+		AnnounceMessageID: &annMsg,
+		ExternalSyncedAt:  &syncAt,
+	})
+	if err != nil || d1Synced == nil {
+		t.Fatalf("PatchChangelogSyncMeta: %v", err)
+	}
+	if d1Synced.GitHubReleaseID != relID || d1Synced.GitHubReleaseURL != relURL || d1Synced.AnnounceMessageID != annMsg || d1Synced.ExternalSyncedAt == nil || !d1Synced.UpdatedAt.Equal(d1Pub.UpdatedAt) {
+		t.Fatalf("unexpected sync meta state: %+v", d1Synced)
+	}
+
+	// 5. Editing a published entry preserves publish_seq=2 (no duplicate notification).
 	newTitle := "先作り下書き（修正版）"
-	d1Edited, err := st.UpdateChangelog(ctx, d1.ID, ChangelogPatchInput{TitleJA: &newTitle}, base.Add(3*time.Minute))
-	if err != nil || d1Edited == nil {
-		t.Fatalf("UpdateChangelog edit: %v", err)
+	d1Edited, editPrev, err := st.UpdateChangelog(ctx, d1.ID, ChangelogPatchInput{TitleJA: &newTitle}, base.Add(3*time.Minute))
+	if err != nil || d1Edited == nil || editPrev != ChangelogStatusPublished {
+		t.Fatalf("UpdateChangelog edit: prev=%q err=%v", editPrev, err)
 	}
 	if d1Edited.PublishSeq != 2 || d1Edited.TitleJA != newTitle {
 		t.Fatalf("expected publish_seq preserved at 2, got %+v", d1Edited)
 	}
 
-	// 5. Published entry cannot be hard-deleted until archived.
+	// 6. Published entry cannot be hard-deleted until archived.
 	if _, err := st.DeleteChangelog(ctx, d1.ID); !errors.Is(err, ErrChangelogPublishedDelete) {
 		t.Fatalf("expected ErrChangelogPublishedDelete, got %v", err)
 	}
 	archStatus := ChangelogStatusArchived
-	if _, err := st.UpdateChangelog(ctx, d1.ID, ChangelogPatchInput{Status: &archStatus}, base.Add(4*time.Minute)); err != nil {
+	if _, _, err := st.UpdateChangelog(ctx, d1.ID, ChangelogPatchInput{Status: &archStatus}, base.Add(4*time.Minute)); err != nil {
 		t.Fatalf("archive entry: %v", err)
 	}
 	deleted, err := st.DeleteChangelog(ctx, d1.ID)
@@ -93,39 +207,48 @@ func TestChangelogCRUDPublishSeqAndGuildState(t *testing.T) {
 		t.Fatalf("expected archived entry deleted, got deleted=%v err=%v", deleted, err)
 	}
 
-	// 6. UpsertChangelogBySlug is idempotent, strictly monotonic across deletions, and preserves omitted fields on update.
+	// 7. UpsertChangelogBySlug is idempotent, strictly monotonic across deletions, and protects published versions when requested.
 	strPtr := func(s string) *string { return &s }
+	catsFix := []string{ChangelogCategoryFix, ChangelogCategoryImprovement}
 	notifyFalse := false
-	u1, created, err := st.UpsertChangelogBySlug(ctx, "quiet-fix", ChangelogSlugUpsertInput{
-		Version:      strPtr("v1.0.1"),
-		Category:     strPtr(ChangelogCategoryFix),
+	u1, created, u1Prev, err := st.UpsertChangelogBySlug(ctx, "v1.0.1", ChangelogSlugUpsertInput{
+		Categories:   &catsFix,
 		Status:       strPtr(ChangelogStatusDraft),
 		NotifyOnJoin: &notifyFalse,
 		TitleJA:      "細かい修正",
-		SummaryJA:    "軽微な不具合を修正しました。",
-		BodyJA:       strPtr("詳細な補足"),
+		BodyJA:       "軽微な不具合を修正しました。\n\n- 詳細",
 		TitleEN:      strPtr("Minor Fix"),
-		SummaryEN:    strPtr("Fixed minor issues."),
+		BodyEN:       strPtr("Fixed minor issues."),
+		GitFromRef:   strPtr("v1.0.0"),
+		GitToSHA:     strPtr("abc1234def5678"),
 	}, base.Add(5*time.Minute))
-	if err != nil || !created || u1.NotifyOnJoin || u1.Version != "v1.0.1" {
-		t.Fatalf("first upsert failed: entry=%+v created=%v err=%v", u1, created, err)
+	if err != nil || !created || u1Prev != "" || u1.NotifyOnJoin || u1.Version != "v1.0.1" || u1.GitToSHA != "abc1234def5678" {
+		t.Fatalf("first upsert failed: entry=%+v created=%v prev=%q err=%v", u1, created, u1Prev, err)
 	}
-	// Partial update omitting Version, Category, BodyJA, TitleEN, SummaryEN preserves them,
-	// and publishing assigns publish_seq=3 (never reusing deleted publish_seq=2!).
-	u2, created2, err := st.UpsertChangelogBySlug(ctx, "quiet-fix", ChangelogSlugUpsertInput{
-		Status:    strPtr(ChangelogStatusPublished),
-		TitleJA:   "細かい修正 v2",
-		SummaryJA: "軽微な不具合を修正しました（追記）。",
+
+	u2, created2, u2Prev, err := st.UpsertChangelogBySlug(ctx, "v1.0.1", ChangelogSlugUpsertInput{
+		Status:  strPtr(ChangelogStatusPublished),
+		TitleJA: "細かい修正 v2",
+		BodyJA:  "軽微な不具合を修正しました（追記）。",
 	}, base.Add(6*time.Minute))
-	if err != nil || created2 || u2.ID != u1.ID || u2.PublishSeq != 3 {
-		t.Fatalf("second upsert failed (expected publish_seq=3): entry=%+v created=%v err=%v", u2, created2, err)
+	if err != nil || created2 || u2Prev != ChangelogStatusDraft || u2.ID != u1.ID || u2.PublishSeq != 3 {
+		t.Fatalf("second upsert failed (expected publish_seq=3): entry=%+v created=%v prev=%q err=%v", u2, created2, u2Prev, err)
 	}
-	if u2.Version != "v1.0.1" || u2.Category != ChangelogCategoryFix || u2.BodyJA != "詳細な補足" || u2.TitleEN != "Minor Fix" || u2.SummaryEN != "Fixed minor issues." || u2.NotifyOnJoin {
+	if !reflect.DeepEqual(u2.Categories, catsFix) || u2.TitleEN != "Minor Fix" || u2.BodyEN != "Fixed minor issues." || u2.NotifyOnJoin {
 		t.Fatalf("partial slug upsert must preserve omitted optional fields, got %+v", u2)
 	}
 
+	// RejectIfPublished blocks AI draft overwrite of an already-published version.
+	if _, _, _, err := st.UpsertChangelogBySlug(ctx, "v1.0.1", ChangelogSlugUpsertInput{
+		TitleJA:           "上書き試行",
+		BodyJA:            "本文",
+		RejectIfPublished: true,
+	}, base.Add(7*time.Minute)); !errors.Is(err, ErrChangelogAlreadyPublished) {
+		t.Fatalf("expected ErrChangelogAlreadyPublished, got %v", err)
+	}
+
 	// Empty patch is rejected with ErrChangelogInvalidInput.
-	if _, err := st.UpdateChangelog(ctx, u2.ID, ChangelogPatchInput{}, base.Add(7*time.Minute)); !errors.Is(err, ErrChangelogInvalidInput) {
+	if _, _, err := st.UpdateChangelog(ctx, u2.ID, ChangelogPatchInput{}, base.Add(7*time.Minute)); !errors.Is(err, ErrChangelogInvalidInput) {
 		t.Fatalf("expected ErrChangelogInvalidInput for empty patch, got %v", err)
 	}
 
@@ -133,11 +256,11 @@ func TestChangelogCRUDPublishSeqAndGuildState(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(published) != 2 || published[0].Slug != "quiet-fix" || published[1].Slug != "release-1" {
+	if len(published) != 2 || published[0].Slug != "v1.0.1" || published[1].Slug != "v1.0.0" {
 		t.Fatalf("unexpected published ordering: %+v", published)
 	}
 
-	// 7. Guild changelog read cursor: absent -> monotonic upsert -> safe rollback.
+	// 8. Guild changelog read cursor: absent -> monotonic upsert -> safe rollback.
 	seq, exists, err := st.GetGuildChangelogSeen(ctx, "g1")
 	if err != nil || exists || seq != 0 {
 		t.Fatalf("expected absent cursor, got seq=%d exists=%v err=%v", seq, exists, err)
@@ -145,7 +268,6 @@ func TestChangelogCRUDPublishSeqAndGuildState(t *testing.T) {
 	if err := st.UpsertGuildChangelogSeen(ctx, "g1", 2, base); err != nil {
 		t.Fatal(err)
 	}
-	// Monotonic: trying to write 1 must NOT move cursor backward.
 	if err := st.UpsertGuildChangelogSeen(ctx, "g1", 1, base.Add(time.Second)); err != nil {
 		t.Fatal(err)
 	}
@@ -153,7 +275,6 @@ func TestChangelogCRUDPublishSeqAndGuildState(t *testing.T) {
 	if err != nil || !exists || seq != 2 {
 		t.Fatalf("expected cursor=2, got seq=%d exists=%v err=%v", seq, exists, err)
 	}
-	// Rollback when expected matches deletes newly inserted row.
 	if err := st.RollbackGuildChangelogSeen(ctx, "g1", 2, 0, false, base.Add(2*time.Second)); err != nil {
 		t.Fatal(err)
 	}
@@ -162,7 +283,34 @@ func TestChangelogCRUDPublishSeqAndGuildState(t *testing.T) {
 		t.Fatalf("expected cursor rolled back to absent, got exists=%v err=%v", exists, err)
 	}
 
-	// 8. GuildSettings.Locale persistence.
+	// 9. OfficialServerSettings CRUD.
+	defOS, err := st.GetOfficialServerSettings(ctx)
+	if err != nil || defOS.Configured() || !defOS.AutoCrosspost {
+		t.Fatalf("expected unconfigured default official server settings, got %+v err=%v", defOS, err)
+	}
+	autoFalse := false
+	savedOS, err := st.UpsertOfficialServerSettings(ctx, OfficialServerSettingsInput{
+		GuildID:           "111111111111111111",
+		ReviewChannelID:   "222222222222222222",
+		AnnounceChannelID: "333333333333333333",
+		AutoCrosspost:     &autoFalse,
+	}, base)
+	if err != nil || !savedOS.Configured() || savedOS.AutoCrosspost || savedOS.ReviewChannelID != "222222222222222222" {
+		t.Fatalf("UpsertOfficialServerSettings unexpected: %+v err=%v", savedOS, err)
+	}
+	loadedOS, err := st.GetOfficialServerSettings(ctx)
+	if err != nil || loadedOS.GuildID != savedOS.GuildID || loadedOS.AnnounceChannelID != savedOS.AnnounceChannelID || loadedOS.AutoCrosspost {
+		t.Fatalf("GetOfficialServerSettings reload mismatch: %+v err=%v", loadedOS, err)
+	}
+	if err := st.ClearOfficialServerSettings(ctx); err != nil {
+		t.Fatal(err)
+	}
+	clearedOS, err := st.GetOfficialServerSettings(ctx)
+	if err != nil || clearedOS.Configured() {
+		t.Fatalf("expected cleared official server settings, got %+v err=%v", clearedOS, err)
+	}
+
+	// 10. GuildSettings.Locale persistence.
 	gs, err := st.GetGuildSettings(ctx, "g-loc")
 	if err != nil || gs.Locale != "" {
 		t.Fatalf("expected default empty locale, got %+v err=%v", gs, err)

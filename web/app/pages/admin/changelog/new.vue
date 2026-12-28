@@ -13,12 +13,16 @@ useHead({
     title: "New changelog entry - voicett",
 });
 
+interface ChangelogNotice {
+    text: string;
+    url?: string;
+    urlLabel?: string;
+    tone?: "success" | "warning";
+}
+
 const router = useRouter();
 const { handleAuthFailure } = useAdminAuth();
-const flashNotice = useState<{ text: string; url?: string } | null>(
-    "admin-changelog-notice",
-    () => null,
-);
+const flashNotice = useState<ChangelogNotice | null>("admin-changelog-notice", () => null);
 
 const formRef = ref<{
     submitStatus: (status: "draft" | "published" | "archived") => void;
@@ -32,6 +36,16 @@ const isDirty = ref(false);
 const leaveModalOpen = ref(false);
 const pendingDestination = ref<RouteLocationRaw | null>(null);
 let bypassLeaveGuard = false;
+
+const latestVersion = computed<string | null>(() => {
+    const cached = adminClientCache.getChangelog("all")?.items ?? [];
+    for (const item of cached) {
+        if (item.status === "published" && item.version) {
+            return item.version;
+        }
+    }
+    return cached[0]?.version ?? null;
+});
 
 function onBeforeUnload(event: BeforeUnloadEvent): void {
     if (!isDirty.value || bypassLeaveGuard) {
@@ -93,14 +107,25 @@ async function handleSubmit(payload: ChangelogEditorSubmitPayload): Promise<void
         formRef.value?.markSaved();
         isDirty.value = false;
         bypassLeaveGuard = true;
+        const warnings = [
+            saved.discord_warning ? `Discord: ${saved.discord_warning}` : "",
+            saved.github_warning ? `GitHub: ${saved.github_warning}` : "",
+        ]
+            .filter(Boolean)
+            .join(" ");
         flashNotice.value =
             saved.item.status === "published"
                 ? {
-                      text: `Published "${saved.item.slug}" and refreshed public /changelog caches.`,
-                      url: `/changelog#entry-${saved.item.slug}`,
+                      text: warnings
+                          ? `Published ${saved.item.version} to Web and Atom, with external sync notice: ${warnings}`
+                          : `Published ${saved.item.version} across Web, Atom, Discord, and GitHub.`,
+                      url: `/changelog#${saved.item.version}`,
+                      urlLabel: "Open /changelog",
+                      tone: warnings ? "warning" : "success",
                   }
                 : {
-                      text: `Created draft "${saved.item.slug}".`,
+                      text: `Created draft ${saved.item.version}.`,
+                      tone: "success",
                   };
         await router.push("/admin/changelog");
     } catch {
@@ -145,6 +170,7 @@ async function handleSubmit(payload: ChangelogEditorSubmitPayload): Promise<void
 
         <AdminChangelogEditorForm
             ref="formRef"
+            :latest-version="latestVersion"
             :submitting="submitting"
             :error-message="errorMessage"
             :enable-draft-persistence="true"

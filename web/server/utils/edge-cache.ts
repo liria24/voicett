@@ -22,7 +22,8 @@ export function resolveEdgeCacheOrigin(): string {
 export const DEFAULT_EDGE_CACHE_ORIGIN = resolveEdgeCacheOrigin();
 
 export const UPTIME_HTML_CACHE_PREFIX = `${DEFAULT_EDGE_CACHE_ORIGIN}/__internal-cache/uptime-html-v4`;
-export const CHANGELOG_HTML_CACHE_PREFIX = `${DEFAULT_EDGE_CACHE_ORIGIN}/__internal-cache/changelog-html-v1`;
+export const CHANGELOG_HTML_CACHE_PREFIX = `${DEFAULT_EDGE_CACHE_ORIGIN}/__internal-cache/changelog-html-v2`;
+export const CHANGELOG_FEED_CACHE_PREFIX = `${DEFAULT_EDGE_CACHE_ORIGIN}/__internal-cache/changelog-feed-v1`;
 
 /**
  * Builds the locale-partitioned synthetic Cloudflare Edge Cache URL for `/uptime` SSR HTML
@@ -39,6 +40,14 @@ export function uptimeHtmlCacheUrl(locale: string): string {
 export function changelogHtmlCacheUrl(locale: string): string {
     const normalized = locale.trim().toLowerCase() || "ja";
     return `${CHANGELOG_HTML_CACHE_PREFIX}/${encodeURIComponent(normalized)}`;
+}
+
+/**
+ * Builds the locale-partitioned synthetic Cloudflare Edge Cache URL for `/changelog(.en).xml` Atom feeds.
+ */
+export function changelogFeedCacheUrl(locale: string): string {
+    const normalized = locale.trim().toLowerCase() || "ja";
+    return `${CHANGELOG_FEED_CACHE_PREFIX}/${encodeURIComponent(normalized)}`;
 }
 
 interface WorkerCacheStorage {

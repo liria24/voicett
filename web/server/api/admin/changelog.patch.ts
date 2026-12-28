@@ -5,6 +5,7 @@ import {
     readJsonObjectBody,
     requirePositiveSafeInt,
 } from "../../utils/admin-api";
+import { syncPublishedChangelogToGitHubAndPersist } from "../../utils/changelog-publish-sync";
 import {
     checkChangelogDlp,
     mapChangelogUpstreamError,
@@ -29,14 +30,7 @@ export default defineAdminApiHandler(
             source: "admin_api",
             slugOrId: `#${id}`,
             actorId: owner.discordId,
-            fields: [
-                patch.title_ja,
-                patch.summary_ja,
-                patch.body_ja,
-                patch.title_en,
-                patch.summary_en,
-                patch.body_en,
-            ],
+            fields: [patch.title_ja, patch.body_ja, patch.title_en, patch.body_en],
         });
         if (dlpHits.length > 0) {
             throw new HTTPError({
@@ -53,6 +47,18 @@ export default defineAdminApiHandler(
         try {
             const res = await updateVoicettChangelog(env, id, patch);
             await refreshAndPurgePublicChangelogCaches(env);
+
+            // Auto-sync GitHub Release only on initial publish transition (never auto-overwrite on
+            // post-publish edits; explicit retries/overwrites go through POST /api/admin/changelog/resync).
+            if (res.transitioned_to_published === true) {
+                const gh = await syncPublishedChangelogToGitHubAndPersist(env, res.item);
+                return {
+                    ...res,
+                    item: gh.item,
+                    github_synced: gh.githubSynced,
+                    ...(gh.githubWarning ? { github_warning: gh.githubWarning } : {}),
+                };
+            }
             return res;
         } catch (err) {
             mapChangelogUpstreamError(err, "update");

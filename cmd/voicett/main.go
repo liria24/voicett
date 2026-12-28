@@ -198,10 +198,66 @@ func runServer() error {
 		}
 		return res, nil
 	})
+	httpMod.SetAdminChangelogSyncDiscordProvider(func(ctx context.Context, id int64) (any, error) {
+		res, err := voiceBot.AdminSyncChangelogDiscord(ctx, id)
+		if err != nil {
+			return nil, mapChangelogErr(err)
+		}
+		return res, nil
+	})
+	httpMod.SetAdminChangelogDraftFailureProvider(func(ctx context.Context, raw []byte) (any, error) {
+		var req bot.AdminChangelogDraftFailureRequest
+		if err := json.Unmarshal(raw, &req); err != nil {
+			return nil, cleanServerError{sentinel: server.ErrBadRequest, message: "invalid JSON payload"}
+		}
+		res, err := voiceBot.AdminNotifyChangelogDraftFailure(ctx, req)
+		if err != nil {
+			return nil, mapChangelogErr(err)
+		}
+		return res, nil
+	})
 	httpMod.SetAdminChangelogDeleteProvider(func(ctx context.Context, id int64) (any, error) {
 		res, err := voiceBot.AdminDeleteChangelog(ctx, id)
 		if err != nil {
 			return nil, mapChangelogErr(err)
+		}
+		return res, nil
+	})
+	mapOfficialServerErr := func(err error) error {
+		switch {
+		case errors.Is(err, bot.ErrOfficialServerBadRequest):
+			return cleanServerError{sentinel: server.ErrBadRequest, message: err.Error()}
+		case errors.Is(err, bot.ErrOfficialServerUnavailable):
+			return cleanServerError{sentinel: server.ErrBadRequest, message: err.Error()}
+		default:
+			return err
+		}
+	}
+	httpMod.SetAdminOfficialServerGetProvider(func(ctx context.Context, userID, inspectGuildID string) (any, error) {
+		return voiceBot.AdminGetOfficialServer(ctx, userID, inspectGuildID)
+	})
+	httpMod.SetAdminOfficialServerUpdateProvider(func(ctx context.Context, userID string, raw []byte) (any, error) {
+		var req bot.AdminOfficialServerUpdateRequest
+		if err := json.Unmarshal(raw, &req); err != nil {
+			return nil, cleanServerError{sentinel: server.ErrBadRequest, message: "invalid JSON payload"}
+		}
+		res, err := voiceBot.AdminUpdateOfficialServer(ctx, userID, req)
+		if err != nil {
+			return nil, mapOfficialServerErr(err)
+		}
+		return res, nil
+	})
+	httpMod.SetAdminOfficialServerResetProvider(func(ctx context.Context, userID string) (any, error) {
+		res, err := voiceBot.AdminResetOfficialServer(ctx, userID)
+		if err != nil {
+			return nil, mapOfficialServerErr(err)
+		}
+		return res, nil
+	})
+	httpMod.SetAdminOfficialServerTestReviewProvider(func(ctx context.Context) (any, error) {
+		res, err := voiceBot.AdminTestOfficialReviewChannel(ctx)
+		if err != nil {
+			return nil, mapOfficialServerErr(err)
 		}
 		return res, nil
 	})

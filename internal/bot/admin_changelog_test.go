@@ -2,13 +2,25 @@ package bot
 
 import (
 	"context"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
+	"crypto/sha256"
+	"crypto/x509"
+	"encoding/base64"
 	"encoding/json"
+	"encoding/pem"
 	"errors"
+	"math/big"
+	"net/http"
+	"net/http/httptest"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/disgoorg/disgo/discord"
+	"github.com/disgoorg/snowflake/v2"
 	"github.com/liria24/voicett/internal/i18n"
 	"github.com/liria24/voicett/internal/store"
 	ttsui "github.com/liria24/voicett/internal/ui"
@@ -38,14 +50,13 @@ func TestJoinChangelogNoticeLifecycleAndRollback(t *testing.T) {
 
 	// Publish initial entry (publish_seq = 1).
 	if _, err := b.AdminCreateChangelog(ctx, AdminChangelogUpsertRequest{
-		Slug:      "ga-launch",
-		Version:   "v1.0.0",
-		Category:  store.ChangelogCategoryAnnouncement,
-		Status:    store.ChangelogStatusPublished,
-		TitleJA:   "一般提供開始",
-		SummaryJA: "voicett を一般公開しました。",
-		TitleEN:   "General Availability",
-		SummaryEN: "voicett is now publicly available.",
+		Version:    "v1.0.0",
+		Categories: []string{store.ChangelogCategoryAnnouncement},
+		Status:     store.ChangelogStatusPublished,
+		TitleJA:    "正式公開",
+		BodyJA:     "voicett を正式公開しました。\n\n## ハイライト\n- 読み上げ機能",
+		TitleEN:    "General Availability",
+		BodyEN:     "voicett is now publicly available.\n\n## Highlights\n- TTS reading",
 	}); err != nil {
 		t.Fatalf("AdminCreateChangelog: %v", err)
 	}
@@ -60,7 +71,6 @@ func TestJoinChangelogNoticeLifecycleAndRollback(t *testing.T) {
 	}
 	planFirst.commit()
 
-	// Wait briefly for async persistence to land.
 	deadline := time.Now().Add(2 * time.Second)
 	for time.Now().Before(deadline) {
 		seq, exists, _ := st.GetGuildChangelogSeen(ctx, "g-new")
@@ -74,39 +84,39 @@ func TestJoinChangelogNoticeLifecycleAndRollback(t *testing.T) {
 	}
 
 	// 2. Publish 5 new entries: 4 notify_on_join=true and 1 notify_on_join=false.
-	//    One of the notify entries intentionally omits English to verify JA fallback.
 	if _, err := b.AdminCreateChangelog(ctx, AdminChangelogUpsertRequest{
-		Slug:         "quiet-bugfix",
-		Category:     store.ChangelogCategoryFix,
+		Version:      "v1.0.1",
+		Categories:   []string{store.ChangelogCategoryFix},
 		Status:       store.ChangelogStatusPublished,
 		NotifyOnJoin: boolPtr(false),
 		TitleJA:      "サイレント修正",
-		SummaryJA:    "一覧のみ表示",
+		BodyJA:       "一覧のみ表示される軽微な修正です。",
 	}); err != nil {
 		t.Fatal(err)
 	}
-	for i := 1; i <= 4; i++ {
+	versions := []string{"v1.1.0", "v1.2.0", "v1.3.0", "v1.4.0"}
+	for i, ver := range versions {
 		titleEN := ""
-		summaryEN := ""
-		if i != 4 {
-			titleEN = "English Feature"
-			summaryEN = "English summary"
+		bodyEN := ""
+		if i != 3 {
+			titleEN = "English Feature " + ver
+			bodyEN = "English lead paragraph for " + ver + ".\n\n## Details\n- Item"
 		}
 		if _, err := b.AdminCreateChangelog(ctx, AdminChangelogUpsertRequest{
-			Slug:         "update-" + string(rune('a'+i-1)),
-			Category:     store.ChangelogCategoryFeature,
+			Version:      ver,
+			Categories:   []string{store.ChangelogCategoryFeature, store.ChangelogCategoryImprovement},
 			Status:       store.ChangelogStatusPublished,
 			NotifyOnJoin: boolPtr(true),
-			TitleJA:      "アップデート " + string(rune('A'+i-1)),
-			SummaryJA:    "新機能を追加しました。",
+			TitleJA:      "アップデート " + ver,
+			BodyJA:       "新機能を追加しました。\n\n- 詳細",
 			TitleEN:      titleEN,
-			SummaryEN:    summaryEN,
+			BodyEN:       bodyEN,
 		}); err != nil {
 			t.Fatal(err)
 		}
 	}
 
-	// 3. Second /join on existing guild: shows at most 3 notify_on_join items + overflow=1, excludes quiet-bugfix.
+	// 3. Second /join on existing guild: shows at most 3 notify_on_join items + overflow=1, excludes v1.0.1.
 	planSecond := b.prepareJoinChangelogNotice(ctx, "g-new", i18n.LocaleEN)
 	if planSecond.notice == nil {
 		t.Fatal("expected unread changelog notice on second /join")
@@ -120,16 +130,16 @@ func TestJoinChangelogNoticeLifecycleAndRollback(t *testing.T) {
 	if planSecond.notice.ChangelogURL != "https://voicett.liria.me/changelog" {
 		t.Fatalf("unexpected ChangelogURL: %q", planSecond.notice.ChangelogURL)
 	}
-	// Newest entry (update-d) had no EN text -> falls back to JA with FallbackToJA=true.
-	if planSecond.notice.Entries[0].Slug != "update-d" || !planSecond.notice.Entries[0].FallbackToJA || planSecond.notice.Entries[0].Title != "アップデート D" {
+	// Newest entry (v1.4.0) omitted English -> falls back to JA with extracted lead paragraph.
+	if planSecond.notice.Entries[0].Version != "v1.4.0" || !planSecond.notice.Entries[0].FallbackToJA || planSecond.notice.Entries[0].Lead != "新機能を追加しました。" {
 		t.Fatalf("expected newest entry to fallback cleanly to JA, got %+v", planSecond.notice.Entries[0])
 	}
-	// Second newest (update-c) has EN text -> uses EN with FallbackToJA=false.
-	if planSecond.notice.Entries[1].Slug != "update-c" || planSecond.notice.Entries[1].FallbackToJA || planSecond.notice.Entries[1].Title != "English Feature" {
-		t.Fatalf("expected EN localization on update-c, got %+v", planSecond.notice.Entries[1])
+	// Second newest (v1.3.0) has EN text -> uses EN lead paragraph.
+	if planSecond.notice.Entries[1].Version != "v1.3.0" || planSecond.notice.Entries[1].FallbackToJA || planSecond.notice.Entries[1].Lead != "English lead paragraph for v1.3.0." {
+		t.Fatalf("expected EN localization on v1.3.0, got %+v", planSecond.notice.Entries[1])
 	}
 
-	// Commit then simulate async VC open failure rollback -> notice must reappear on retry!
+	// Commit then simulate async VC open failure rollback -> notice must reappear on retry.
 	planSecond.commit()
 	planDuring := b.prepareJoinChangelogNotice(ctx, "g-new", i18n.LocaleJA)
 	if planDuring.notice != nil {
@@ -170,25 +180,36 @@ func TestAdminChangelogUpsertIdempotencyAndErrors(t *testing.T) {
 	b := NewBot(Config{}, st, nil, nil)
 	defer func() { _ = b.Shutdown(ctx) }()
 
-	// Idempotent slug upsert: first creates draft, second updates same ID while preserving omitted fields.
 	strPtr := func(s string) *string { return &s }
-	r1, err := b.AdminUpsertChangelogBySlug(ctx, "voice-tuning", AdminChangelogSlugUpsertRequest{
-		Version:   strPtr("v1.1.0"),
-		Category:  strPtr(store.ChangelogCategoryImprovement),
-		TitleJA:   "音質調整",
-		SummaryJA: "初稿",
-		TitleEN:   strPtr("Voice Tuning"),
+	cats := []string{store.ChangelogCategoryImprovement, store.ChangelogCategoryFix}
+	r1, err := b.AdminUpsertChangelogBySlug(ctx, "v1.1.0", AdminChangelogSlugUpsertRequest{
+		Categories: &cats,
+		TitleJA:    "音質調整",
+		BodyJA:     "読み上げの音質を調整しました。",
+		TitleEN:    strPtr("Voice Tuning"),
+		BodyEN:     strPtr("Tuned reading clarity."),
+		GitFromRef: strPtr("v1.0.0"),
+		GitToSHA:   strPtr("1234567abcdef"),
 	})
-	if err != nil || !r1.Created || r1.Item.Status != store.ChangelogStatusDraft || r1.Item.Version != "v1.1.0" {
+	if err != nil || !r1.Created || r1.Item.Status != store.ChangelogStatusDraft || r1.Item.Version != "v1.1.0" || r1.Item.Slug != "v1.1.0" {
 		t.Fatalf("first upsert unexpected: res=%+v err=%v", r1, err)
 	}
-	r2, err := b.AdminUpsertChangelogBySlug(ctx, "voice-tuning", AdminChangelogSlugUpsertRequest{
-		Status:    strPtr(store.ChangelogStatusPublished),
-		TitleJA:   "音質を改善しました",
-		SummaryJA: "公開版",
+	r2, err := b.AdminUpsertChangelogBySlug(ctx, "v1.1.0", AdminChangelogSlugUpsertRequest{
+		Status:  strPtr(store.ChangelogStatusPublished),
+		TitleJA: "音質を改善しました",
+		BodyJA:  "公開版の本文です。",
 	})
-	if err != nil || r2.Created || r2.Item.ID != r1.Item.ID || r2.Item.PublishSeq != 1 || r2.Item.Version != "v1.1.0" || r2.Item.Category != store.ChangelogCategoryImprovement || r2.Item.TitleEN != "Voice Tuning" {
+	if err != nil || r2.Created || r2.Item.ID != r1.Item.ID || r2.Item.PublishSeq != 1 || !reflect.DeepEqual(r2.Item.Categories, cats) || r2.Item.TitleEN != "Voice Tuning" {
 		t.Fatalf("second upsert unexpected: res=%+v err=%v", r2, err)
+	}
+
+	// Automated AI draft upsert must reject overwriting an already-published version.
+	if _, err := b.AdminUpsertChangelogBySlug(ctx, "v1.1.0", AdminChangelogSlugUpsertRequest{
+		TitleJA:           "上書き試行",
+		BodyJA:            "本文",
+		RejectIfPublished: true,
+	}); !errors.Is(err, ErrChangelogConflict) {
+		t.Fatalf("expected ErrChangelogConflict with RejectIfPublished, got %v", err)
 	}
 
 	// Verify publicChangelogURL rejects malformed/credentialed URLs safely.
@@ -200,9 +221,9 @@ func TestAdminChangelogUpsertIdempotencyAndErrors(t *testing.T) {
 		_ = badBot.Shutdown(ctx)
 	}
 
-	// Verify join panel JSON contains distinct custom_ids for overflow menu and notice button.
+	// Verify Plan C /join panel keeps distinct custom_ids for overflow menu and collapsible notice button.
 	notice := &ttsui.JoinChangelogNotice{
-		Entries:       []ttsui.ChangelogEntryView{{Slug: "voice-tuning", Category: store.ChangelogCategoryImprovement, Title: "音質改善", Summary: "改善しました"}},
+		Entries:       []ttsui.ChangelogEntryView{{Slug: "v1.1.0", Version: "v1.1.0", Categories: cats, Title: "音質改善", Lead: "改善しました"}},
 		OverflowCount: 1,
 		ChangelogURL:  "https://voicett.liria.me/changelog",
 	}
@@ -219,11 +240,11 @@ func TestAdminChangelogUpsertIdempotencyAndErrors(t *testing.T) {
 		t.Fatalf("expected ErrChangelogBadRequest deleting published entry, got %v", err)
 	}
 
-	// Duplicate slug on create maps to ErrChangelogConflict.
+	// Duplicate version on create maps to ErrChangelogConflict.
 	if _, err := b.AdminCreateChangelog(ctx, AdminChangelogUpsertRequest{
-		Slug:      "voice-tuning",
-		TitleJA:   "重複",
-		SummaryJA: "重複",
+		Version: "v1.1.0",
+		TitleJA: "重複",
+		BodyJA:  "重複本文",
 	}); !errors.Is(err, ErrChangelogConflict) {
 		t.Fatalf("expected ErrChangelogConflict, got %v", err)
 	}
@@ -247,13 +268,127 @@ func TestAdminChangelogUpsertIdempotencyAndErrors(t *testing.T) {
 	if !sawSettingsLang {
 		t.Fatal("expected /settings to expose language option")
 	}
+}
 
-	// Verify join panel JSON contains changelog button and overflow item.
-	rawPanel, err := json.Marshal(ttsui.BuildJoinPanelComponents(i18n.LocaleJA, 1, 2, ttsui.GuildSettingsView{VolumePercent: 100, SpeedScale: 1.0}, "", nil))
+func TestES256WebSyncSignerAndPostPublishCall(t *testing.T) {
+	t.Parallel()
+	priv, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(string(rawPanel), ttsui.CustomIDJoinOpenChangelog) {
-		t.Fatalf("expected join panel overflow menu to contain %s", ttsui.CustomIDJoinOpenChangelog)
+	der, err := x509.MarshalPKCS8PrivateKey(priv)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pemStr := string(pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: der}))
+
+	var receivedAuth string
+	var receivedBody webPostPublishRequest
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/api/internal/changelog/post-publish" {
+			http.NotFound(w, r)
+			return
+		}
+		receivedAuth = r.Header.Get("Authorization")
+		_ = json.NewDecoder(r.Body).Decode(&receivedBody)
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"ok":true,"github_release_url":"https://github.com/liria24/voicett/releases/tag/v1.0.0"}`))
+	}))
+	defer srv.Close()
+
+	b := NewBot(Config{
+		PublicBaseURL:            srv.URL,
+		WebSyncSigningPrivateKey: pemStr,
+	}, nil, nil, nil)
+	defer func() { _ = b.Shutdown(context.Background()) }()
+
+	res := b.notifyWebPostPublish(context.Background(), 42, "v1.0.0", "discord:123")
+	if !res.OK || res.GitHubReleaseURL != "https://github.com/liria24/voicett/releases/tag/v1.0.0" {
+		t.Fatalf("unexpected web post-publish result: %+v", res)
+	}
+	if receivedBody.EntryID != 42 || receivedBody.Version != "v1.0.0" || receivedBody.TriggeredBy != "discord:123" {
+		t.Fatalf("unexpected request payload: %+v", receivedBody)
+	}
+	token := strings.TrimPrefix(receivedAuth, "Bearer ")
+	parts := strings.Split(token, ".")
+	if len(parts) != 3 {
+		t.Fatalf("expected 3-part JWT, got %q", receivedAuth)
+	}
+	sigBytes, err := base64.RawURLEncoding.DecodeString(parts[2])
+	if err != nil || len(sigBytes) != 64 {
+		t.Fatalf("expected 64-byte raw ES256 signature, got len=%d err=%v", len(sigBytes), err)
+	}
+	digest := sha256.Sum256([]byte(parts[0] + "." + parts[1]))
+	rInt := new(big.Int).SetBytes(sigBytes[:32])
+	sInt := new(big.Int).SetBytes(sigBytes[32:])
+	if !ecdsa.Verify(&priv.PublicKey, digest[:], rInt, sInt) {
+		t.Fatal("ES256 signature failed public key verification")
+	}
+}
+
+func TestOfficialServerChannelPermissionsAndCRUD(t *testing.T) {
+	t.Parallel()
+	guildID := snowflake.ID(100000000000000001)
+	botID := snowflake.ID(200000000000000002)
+	ownerID := snowflake.ID(300000000000000003)
+	roleMember := snowflake.ID(400000000000000004)
+
+	roles := []discord.Role{
+		{ID: guildID, Permissions: discord.PermissionViewChannel | discord.PermissionSendMessages},
+		{ID: roleMember, Permissions: 0},
+	}
+	// @everyone denied SendMessages, member explicitly allowed SendMessages -> allowed!
+	perms := computeMemberChannelPermissions(guildID, botID, []snowflake.ID{roleMember}, roles, discord.PermissionOverwrites{
+		discord.RolePermissionOverwrite{RoleID: guildID, Deny: discord.PermissionSendMessages},
+		discord.MemberPermissionOverwrite{UserID: botID, Allow: discord.PermissionSendMessages},
+	})
+	if !perms.Has(discord.PermissionViewChannel) || !perms.Has(discord.PermissionSendMessages) {
+		t.Fatalf("expected member allow overwrite to grant SendMessages, got %v", perms)
+	}
+	// Missing ViewChannel clears all channel permissions.
+	hidden := computeMemberChannelPermissions(guildID, botID, []snowflake.ID{roleMember}, roles, discord.PermissionOverwrites{
+		discord.RolePermissionOverwrite{RoleID: guildID, Deny: discord.PermissionViewChannel},
+	})
+	if hidden.Has(discord.PermissionSendMessages) {
+		t.Fatalf("expected missing ViewChannel to deny SendMessages, got %v", hidden)
+	}
+
+	ctx := context.Background()
+	st, err := store.Open(ctx, t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close(ctx)
+
+	b := NewBot(Config{}, st, nil, nil)
+	defer func() { _ = b.Shutdown(ctx) }()
+	b.guildMeta.Seed([]GuildMeta{{
+		ID:          guildID,
+		Name:        "voicett Official",
+		MemberCount: 128,
+		OwnerID:     ownerID,
+	}})
+
+	initial, err := b.AdminGetOfficialServer(ctx, ownerID.String(), "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if initial.Configured || len(initial.EligibleGuilds) != 1 || initial.EligibleGuilds[0].PermissionRole != "owner" {
+		t.Fatalf("expected 1 owner-eligible guild, got %+v", initial)
+	}
+
+	updated, err := b.AdminUpdateOfficialServer(ctx, ownerID.String(), AdminOfficialServerUpdateRequest{
+		GuildID:           guildID.String(),
+		ReviewChannelID:   "555555555555555555",
+		AnnounceChannelID: "666666666666666666",
+		AutoCrosspost:     boolPtr(true),
+	})
+	if err != nil || !updated.Configured || updated.Settings.ReviewChannelID != "555555555555555555" {
+		t.Fatalf("AdminUpdateOfficialServer unexpected: %+v err=%v", updated, err)
+	}
+
+	reset, err := b.AdminResetOfficialServer(ctx, ownerID.String())
+	if err != nil || reset.Configured {
+		t.Fatalf("AdminResetOfficialServer unexpected: %+v err=%v", reset, err)
 	}
 }

@@ -149,6 +149,26 @@ export const appEnv = defineEnv({
                 source: env.source("FORGES_GITHUB_READ_ONLY"),
             }),
         },
+        githubActionsOidc: {
+            audience: env({
+                optional: true,
+                source: env.source("GITHUB_ACTIONS_OIDC_AUDIENCE"),
+            }),
+            allowedRepo: env({
+                optional: true,
+                source: env.source("GITHUB_ACTIONS_ALLOWED_REPO"),
+            }),
+            workflowRef: env({
+                optional: true,
+                source: env.source("GITHUB_ACTIONS_WORKFLOW_REF"),
+            }),
+        },
+        botSync: {
+            publicKey: env({
+                optional: true,
+                source: env.source("BOT_SYNC_PUBLIC_KEY"),
+            }),
+        },
         security: {
             webhookUrl: env({
                 optional: true,
