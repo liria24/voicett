@@ -499,7 +499,7 @@ func TestVoicevoxStreamingMidStreamAbortTrailerAndRetrySemantics(t *testing.T) {
 		defer srv.Close()
 
 		gate := NewWakeupGate(srv.URL, nil)
-		vv := NewVoicevoxClient(srv.URL, gate, st, nil)
+		vv := NewVoicevoxClient(srv.URL, gate, nil)
 		router := NewRouter(st, nil, []RouterOption{WithSyncCacheWrites()}, vv)
 		defer router.Shutdown(ctx)
 
@@ -579,7 +579,7 @@ func TestVoicevoxStreamingMidStreamAbortTrailerAndRetrySemantics(t *testing.T) {
 		})
 		hc := &http.Client{Transport: rt}
 		gate := NewWakeupGate("http://127.0.0.1:1", nil, WithWakeupHTTPClient(hc))
-		vv := NewVoicevoxClient("http://127.0.0.1:1", gate, st, nil, WithVoicevoxHTTPClient(hc))
+		vv := NewVoicevoxClient("http://127.0.0.1:1", gate, nil, WithVoicevoxHTTPClient(hc))
 		router := NewRouter(st, nil, []RouterOption{WithSyncCacheWrites()}, vv)
 		defer router.Shutdown(ctx)
 
@@ -621,7 +621,7 @@ func TestVoicevoxStreamingMidStreamAbortTrailerAndRetrySemantics(t *testing.T) {
 		defer srv.Close()
 
 		gate := NewWakeupGate(srv.URL, nil, WithWakeupBackoff(5*time.Millisecond, 10*time.Millisecond, time.Second))
-		vv := NewVoicevoxClient(srv.URL, gate, nil, nil)
+		vv := NewVoicevoxClient(srv.URL, gate, nil)
 
 		var gotFrames int
 		if err := vv.SynthesizeStream(ctx, SynthesisRequest{StyleID: 3, Text: "リトライ成功"}, func([]byte) error {
@@ -1337,7 +1337,7 @@ func TestVoicevoxAdaptivePrebufferViaFirstSliceHeaderAndConcurrency(t *testing.T
 		}))
 		defer srv.Close()
 
-		vv := NewVoicevoxClient(srv.URL, nil, nil, nil, WithVoicevoxMaxConcurrency(2))
+		vv := NewVoicevoxClient(srv.URL, nil, nil, WithVoicevoxMaxConcurrency(2))
 		var endExtra func()
 		if simulateConcurrent {
 			endExtra = vv.beginActivity()
@@ -1911,7 +1911,7 @@ func TestStreamingAuditRegressions(t *testing.T) {
 			}, nil
 		})
 		hc := &http.Client{Transport: rt}
-		vv := NewVoicevoxClient("http://127.0.0.1:1", nil, nil, nil, WithVoicevoxHTTPClient(hc))
+		vv := NewVoicevoxClient("http://127.0.0.1:1", nil, nil, WithVoicevoxHTTPClient(hc))
 		if _, err := vv.SynthesizeRaw(context.Background(), SynthesisRequest{StyleID: 3, Text: "テスト"}); !errors.Is(err, io.ErrUnexpectedEOF) {
 			t.Fatalf("L4 regression: expected io.ErrUnexpectedEOF from postUDSTTS on missing trailer, got %v", err)
 		}

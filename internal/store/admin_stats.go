@@ -234,62 +234,6 @@ func (s *Store) QueryAudioCacheStats(ctx context.Context) (AudioCacheStats, erro
 	return cs, nil
 }
 
-// ListGuildAdminRecords returns per-guild settings, dictionary count, and user pref count.
-func (s *Store) ListGuildAdminRecords(ctx context.Context) (map[string]GuildAdminRecord, error) {
-	out := make(map[string]GuildAdminRecord)
-
-	rows, err := s.main.reader.QueryContext(ctx, `SELECT
-		guild_id, default_provider, auto_assign_voice, read_vc_members_only,
-		allow_member_dict, auto_read_text_in_voice, updated_at
-		FROM guild_settings;`)
-	if err != nil {
-		return nil, fmt.Errorf("list guild_settings: %w", err)
-	}
-	settingsList, err := collectRows(rows, func(r *sql.Rows) (GuildAdminRecord, error) {
-		var (
-			rec        GuildAdminRecord
-			autoAssign int
-			vcOnly     int
-			allowDict  int
-			autoRead   int
-			updatedAt  int64
-		)
-		if err := r.Scan(&rec.GuildID, &rec.DefaultProvider, &autoAssign, &vcOnly, &allowDict, &autoRead, &updatedAt); err != nil {
-			return GuildAdminRecord{}, err
-		}
-		rec.AutoAssignVoice = autoAssign != 0
-		rec.ReadVCMembersOnly = vcOnly != 0
-		rec.AllowMemberDict = allowDict != 0
-		rec.AutoReadTextInVoice = autoRead != 0
-		rec.UpdatedAt = time.Unix(updatedAt, 0).UTC()
-		return rec, nil
-	})
-	if err != nil {
-		return nil, err
-	}
-	for _, rec := range settingsList {
-		out[rec.GuildID] = rec
-	}
-
-	dictRows, err := s.main.reader.QueryContext(ctx, `SELECT guild_id, COUNT(*) FROM dict_entries GROUP BY guild_id;`)
-	if err != nil {
-		return nil, fmt.Errorf("count dict_entries by guild: %w", err)
-	}
-	if err := mergeGuildCounts(dictRows, out, func(rec *GuildAdminRecord, cnt int64) { rec.DictCount = cnt }); err != nil {
-		return nil, err
-	}
-
-	prefRows, err := s.main.reader.QueryContext(ctx, `SELECT guild_id, COUNT(*) FROM user_prefs WHERE guild_id != '' GROUP BY guild_id;`)
-	if err != nil {
-		return nil, fmt.Errorf("count user_prefs by guild: %w", err)
-	}
-	if err := mergeGuildCounts(prefRows, out, func(rec *GuildAdminRecord, cnt int64) { rec.UserPrefCount = cnt }); err != nil {
-		return nil, err
-	}
-
-	return out, nil
-}
-
 // ListKnownGuildIDs returns the union of guild IDs present in guild_settings, dict_entries,
 // or user_prefs without loading full settings/count aggregates for every guild.
 func (s *Store) ListKnownGuildIDs(ctx context.Context) ([]string, error) {

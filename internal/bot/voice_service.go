@@ -14,16 +14,6 @@ import (
 
 var errStoreUnavailable = errors.New("store unavailable")
 
-// VoicePrefStore is the minimal subset of Store needed for voice preference resolution.
-type VoicePrefStore interface {
-	GetGuildSettings(ctx context.Context, guildID string) (store.GuildSettings, error)
-	GetUserPref(ctx context.Context, guildID, userID string) (*store.UserPref, error)
-	ResolveUserPref(ctx context.Context, guildID, userID string) (*store.UserPref, error)
-	ListGuildUserPrefs(ctx context.Context, guildID string) ([]store.UserPref, error)
-	InsertUserPrefIfAbsent(ctx context.Context, pref store.UserPref) (bool, error)
-	UpsertUserPref(ctx context.Context, pref store.UserPref) error
-}
-
 // applyUserProviderSwitch resets voice/style to targetProvider defaults, normalizes pitch
 // onto the target provider's native scale, and clears AlphaScale when leaving Open JTalk.
 func applyUserProviderSwitch(prefGuildID, userID string, current speech.SynthesisRequest, targetProvider string) store.UserPref {
@@ -102,13 +92,9 @@ func (b *Bot) listDictEntries(ctx context.Context, guildID string) ([]store.Dict
 	return b.store.ListDictEntries(ctx, guildID)
 }
 
-// resolveEditableUserScope selects the target preference scope for user voice/engine edits.
+// resolveEditableUserScopeLocale selects the target preference scope for user voice/engine edits.
 // Users currently using a guild override or a per-guild auto-assigned voice save to the current
 // guild so editing an auto-assigned voice never silently overwrites other servers' global settings.
-func resolveEditableUserScope(source, guildID string) (prefGuildID, scopeKey, scopeLabel string) {
-	return resolveEditableUserScopeLocale(i18n.LocaleJA, source, guildID)
-}
-
 func resolveEditableUserScopeLocale(loc i18n.Locale, source, guildID string) (prefGuildID, scopeKey, scopeLabel string) {
 	m := i18n.Catalog(loc)
 	if source == "guild_override" || source == "guild_auto_assigned" {

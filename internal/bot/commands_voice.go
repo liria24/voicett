@@ -225,10 +225,6 @@ func (b *Bot) patchUserVoiceLocale(ctx context.Context, loc i18n.Locale, guildID
 	return updatedReq, guildCfg, newSource, notice, nil
 }
 
-func (b *Bot) resetUserVoicePref(ctx context.Context, guildID, userID, scope string) (string, error) {
-	return b.resetUserVoicePrefLocale(ctx, i18n.LocaleJA, guildID, userID, scope)
-}
-
 func (b *Bot) resetUserVoicePrefLocale(ctx context.Context, loc i18n.Locale, guildID, userID, scope string) (string, error) {
 	m := i18n.Catalog(loc)
 	if err := b.requireStore(); err != nil {

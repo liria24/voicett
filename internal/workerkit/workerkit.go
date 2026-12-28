@@ -279,19 +279,6 @@ func (l *Lifecycle) StopIdleTimer() {
 	l.mu.Unlock()
 }
 
-// ShouldIdleExit reports whether the worker is idle and past its idle TTL.
-func (l *Lifecycle) ShouldIdleExit() bool {
-	if l.idleTTL <= 0 {
-		return false
-	}
-	l.mu.Lock()
-	defer l.mu.Unlock()
-	if l.inFlight > 0 {
-		return false
-	}
-	return l.nowFn().Sub(l.lastActivity) >= l.idleTTL
-}
-
 // HandleHealth serves GET /health for UDS workers.
 func HandleHealth(lc *Lifecycle, w http.ResponseWriter, _ *http.Request) {
 	w.Header().Set("Content-Type", "application/json")

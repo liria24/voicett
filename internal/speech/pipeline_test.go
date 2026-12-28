@@ -109,7 +109,7 @@ func TestPipelineRejoinCancelsStaleOpenAndForcedMoveEmptyUnload(t *testing.T) {
 	_ = pSkip.Join(ctx, guildID, vc1, tc1, map[snowflake.ID]struct{}{500: {}}, func(err error) { rSkip <- err })
 	<-connSkip.openCh
 	<-rSkip
-	if _, err := pSkip.EnqueueText(guildID, tc1, "テスト", SynthesisRequest{Provider: ProviderOpenJTalk, VoiceID: "mei_normal"}, nil, 90, true); err != nil {
+	if _, err := pSkip.EnqueueTextWithMessageID(guildID, tc1, 0, "テスト", SynthesisRequest{Provider: ProviderOpenJTalk, VoiceID: "mei_normal"}, nil, 90, true); err != nil {
 		t.Fatalf("EnqueueText: %v", err)
 	}
 	<-bs.started
@@ -212,7 +212,7 @@ func TestPipelineDisconnectClosesWorkerUDPAndGatewayBeforeConnClose(t *testing.T
 		t.Fatalf("Join ready: %v", err)
 	}
 
-	if _, err := p.EnqueueText(1, 100, "切断テスト", SynthesisRequest{Provider: ProviderOpenJTalk, VoiceID: "mei_normal"}, nil, 90, true); err != nil {
+	if _, err := p.EnqueueTextWithMessageID(1, 100, 0, "切断テスト", SynthesisRequest{Provider: ProviderOpenJTalk, VoiceID: "mei_normal"}, nil, 90, true); err != nil {
 		t.Fatalf("EnqueueText: %v", err)
 	}
 	select {
@@ -628,10 +628,10 @@ func TestPipelineSkipCurrentPreservesQueueAndSkipClearsAll(t *testing.T) {
 	<-ready
 
 	req := SynthesisRequest{Provider: ProviderOpenJTalk, VoiceID: DefaultOpenJTalkVoiceID}
-	if _, err := p.EnqueueText(guildID, tcID, "first", req, nil, 90, true); err != nil {
+	if _, err := p.EnqueueTextWithMessageID(guildID, tcID, 0, "first", req, nil, 90, true); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := p.EnqueueText(guildID, tcID, "second", req, nil, 90, true); err != nil {
+	if _, err := p.EnqueueTextWithMessageID(guildID, tcID, 0, "second", req, nil, 90, true); err != nil {
 		t.Fatal(err)
 	}
 
@@ -651,10 +651,10 @@ func TestPipelineSkipCurrentPreservesQueueAndSkipClearsAll(t *testing.T) {
 	}
 
 	// Verify Skip clears pending queue.
-	if _, err := p.EnqueueText(guildID, tcID, "clear1", req, nil, 90, true); err != nil {
+	if _, err := p.EnqueueTextWithMessageID(guildID, tcID, 0, "clear1", req, nil, 90, true); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := p.EnqueueText(guildID, tcID, "clear2", req, nil, 90, true); err != nil {
+	if _, err := p.EnqueueTextWithMessageID(guildID, tcID, 0, "clear2", req, nil, 90, true); err != nil {
 		t.Fatal(err)
 	}
 	select {

@@ -328,7 +328,6 @@ var messagesEN = Messages{
 	ProfileErrNoChanges:       "No changes were entered or selected.",
 	ProfileErrNickLen:         "Nickname must be at most 32 characters.",
 	ProfileErrBioLen:          "Bio must be at most 190 characters.",
-	ProfileErrCombinedSize:    "Combined avatar and banner size must be 8MB or less.",
 	ProfileErrImageSize:       "Image size must be 8MB or less.",
 	ProfileErrAttachNoURL:     "Could not read the uploaded image URL.",
 	ProfileErrAttachBadURL:    "The uploaded image URL is invalid.",

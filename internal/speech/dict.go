@@ -1,13 +1,11 @@
 package speech
 
 import (
-	"cmp"
 	"context"
 	"errors"
 	"fmt"
 	"log/slog"
 	"regexp"
-	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -16,21 +14,18 @@ import (
 	"unicode/utf8"
 
 	"github.com/liria24/voicett/internal/store"
+	"github.com/liria24/voicett/internal/textutil"
 )
 
 const (
 	// MaxDictEntriesPerGuild caps per-guild dictionary entries to bound CPU cost per message.
 	MaxDictEntriesPerGuild = 200
-	// MaxGuildDictEntries is kept as an alias for PR #6 compatibility.
-	MaxGuildDictEntries = MaxDictEntriesPerGuild
 	// MaxDictPatternRunes caps pattern length (literal or RE2 regex).
 	MaxDictPatternRunes = 128
 	// MaxDictReplacementRunes caps replacement length.
 	MaxDictReplacementRunes = 128
 	// MaxDictResultRunes caps post-dictionary expanded text length before chunking.
 	MaxDictResultRunes = 2000
-	// MaxDictExpansionRunes is kept as an alias for PR #6 compatibility.
-	MaxDictExpansionRunes = HardMaxChunkRunes * 10
 	// maxCachedGuildDicts bounds DictCache heap residency across guild churn.
 	maxCachedGuildDicts = 256
 	// maxFallbackRegexCache caps the fallback compilation cache for uncompiled DictRules.
@@ -94,7 +89,6 @@ var (
 type DictRule struct {
 	EntryID     int64
 	Pattern     string
-	Reading     string // Legacy PR #6 alias for Replacement.
 	Replacement string
 	IsRegex     bool
 	Priority    int
@@ -146,18 +140,10 @@ func ValidateAndCompileDictEntry(entry store.DictEntry) (DictRule, error) {
 		EntryID:     entry.EntryID,
 		Pattern:     pattern,
 		Replacement: entry.Replacement,
-		Reading:     entry.Replacement,
 		IsRegex:     entry.IsRegex,
 		Priority:    entry.Priority,
 		compiled:    compiled,
 	}, nil
-}
-
-func (r DictRule) effectiveReplacement() string {
-	if r.Replacement != "" {
-		return r.Replacement
-	}
-	return r.Reading
 }
 
 // ApplyDictRules applies rules sequentially in slice order (priority DESC, entry_id ASC),
@@ -171,7 +157,7 @@ func ApplyDictRules(text string, rules []DictRule) string {
 		if r.Pattern == "" {
 			continue
 		}
-		rep := r.effectiveReplacement()
+		rep := r.Replacement
 		var (
 			next      string
 			truncated bool
@@ -193,7 +179,7 @@ func ApplyDictRules(text string, rules []DictRule) string {
 			break
 		}
 		if len(out) > MaxDictResultRunes && utf8.RuneCountInString(out) > MaxDictResultRunes {
-			out = truncateRunes(out, MaxDictResultRunes)
+			out = textutil.TruncateRunes(out, MaxDictResultRunes)
 			break
 		}
 	}
@@ -385,50 +371,6 @@ func replaceAllRegexBounded(s string, re *regexp.Regexp, repl string, maxRunes i
 	}
 	_, truncated := writeRunesBounded(&b, s[pos:], written, maxRunes)
 	return b.String(), truncated
-}
-
-// ApplyDictionary applies literal rules (longest-first) and regex rules to text (PR #6 compatibility).
-func ApplyDictionary(text string, rules []DictRule) string {
-	if text == "" || len(rules) == 0 {
-		return text
-	}
-	var literals []DictRule
-	var regexes []DictRule
-	for _, r := range rules {
-		if r.Pattern == "" {
-			continue
-		}
-		if r.IsRegex {
-			regexes = append(regexes, r)
-		} else {
-			literals = append(literals, r)
-		}
-	}
-	slices.SortFunc(literals, func(a, b DictRule) int {
-		if la, lb := utf8.RuneCountInString(a.Pattern), utf8.RuneCountInString(b.Pattern); la != lb {
-			return cmp.Compare(lb, la)
-		}
-		return cmp.Compare(a.Pattern, b.Pattern)
-	})
-
-	ordered := append(literals, regexes...)
-	return ApplyDictRules(text, ordered)
-}
-
-func truncateRunes(s string, maxRunes int) string {
-	if utf8.RuneCountInString(s) <= maxRunes {
-		return s
-	}
-	var b strings.Builder
-	count := 0
-	for _, r := range s {
-		if count >= maxRunes {
-			break
-		}
-		b.WriteRune(r)
-		count++
-	}
-	return b.String()
 }
 
 // CachedDictEntry holds a stored dictionary entry alongside pre-lowercased autocomplete search keys.

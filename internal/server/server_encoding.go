@@ -164,10 +164,6 @@ func writeJSONForRequest(w http.ResponseWriter, r *http.Request, status int, v a
 	writeEncodedJSON(w, r, status, raw, etag, allowConditional)
 }
 
-func writeJSON(w http.ResponseWriter, status int, v any) {
-	writeJSONForRequest(w, nil, status, v, false)
-}
-
 type jsonErrorPayload struct {
 	Error   string `json:"error"`
 	Message string `json:"message"`

@@ -130,10 +130,7 @@ func (m *fakeVoiceMgr) GetConn(_ snowflake.ID) voice.Conn { return m.conn }
 func (m *fakeVoiceMgr) Close(_ context.Context) {}
 
 type fakeOpusEncoder struct {
-	lastMonoPCM      []byte
-	lastStereoPCM    []byte
-	lastFloat24k     []float32
-	lastFloat24kGain float64
+	lastMonoPCM []byte
 }
 
 func makeDummyOpusLE32(frames int) []byte {
@@ -160,19 +157,8 @@ func makeDummyOpusBE16(frames int) []byte {
 	return buf.Bytes()
 }
 
-func (e *fakeOpusEncoder) EncodePCM48kStereo(pcm []byte) ([]byte, error) {
-	e.lastStereoPCM = append([]byte(nil), pcm...)
-	return makeDummyOpusLE32(2), nil
-}
-
 func (e *fakeOpusEncoder) EncodePCM48kMono(pcm []byte) ([]byte, error) {
 	e.lastMonoPCM = append([]byte(nil), pcm...)
-	return makeDummyOpusLE32(2), nil
-}
-
-func (e *fakeOpusEncoder) EncodeFloat32_24kMono(samples []float32, gain float64) ([]byte, error) {
-	e.lastFloat24k = append([]float32(nil), samples...)
-	e.lastFloat24kGain = gain
 	return makeDummyOpusLE32(2), nil
 }
 
@@ -194,8 +180,6 @@ func makeTestWAV(samples int, channels uint16) []byte {
 	binary.LittleEndian.PutUint32(buf[40:44], uint32(dataLen))
 	return buf
 }
-
-func makeTestWAV48kStereo(samples int) []byte { return makeTestWAV(samples, 2) }
 
 func makeTestWAV48kMono(samples int) []byte { return makeTestWAV(samples, 1) }
 

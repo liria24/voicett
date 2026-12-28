@@ -28,11 +28,11 @@ func TestSanitizeDiscordSpoilerLinksEmojiAndDictionaryAndChunkCap(t *testing.T) 
 		t.Fatal("expected invalid regex rejected")
 	}
 	rules := []DictRule{
-		{Pattern: "VRChat", Reading: "ブイアールチャット"},
-		{Pattern: "VRC", Reading: "ブイアールシー"},
-		{Pattern: `(?i)w{2,}`, Reading: "わらわら", IsRegex: true},
+		{Pattern: "VRChat", Replacement: "ブイアールチャット"},
+		{Pattern: "VRC", Replacement: "ブイアールシー"},
+		{Pattern: `(?i)w{2,}`, Replacement: "わらわら", IsRegex: true},
 	}
-	chunks := ChunkTextWithDictionary("VRChat楽しいwww VRC最高", DefaultMaxChunkRunes, rules)
+	chunks := ChunkTextWithRules("VRChat楽しいwww VRC最高", rules, DefaultMaxChunkRunes)
 	if len(chunks) != 1 || chunks[0] != "ブイアールチャット楽しいわらわら ブイアールシー最高" {
 		t.Fatalf("unexpected dictionary chunk output: %+v", chunks)
 	}
@@ -165,16 +165,16 @@ func TestChunkerPostDictRepetitionCapDuplicatePlaceholderAndSymbolSkip(t *testin
 
 	// Digits are never capped; non-digit runs >= 5 cap to 4; regex dict runs BEFORE capping.
 	rules := []DictRule{
-		{Pattern: `w{5,}`, Reading: "だいそうげん", IsRegex: true},
+		{Pattern: `w{5,}`, Replacement: "だいそうげん", IsRegex: true},
 	}
-	chunks := ChunkTextWithDictionary("100000円 あああああああ wwwwww", DefaultMaxChunkRunes, rules)
+	chunks := ChunkTextWithRules("100000円 あああああああ wwwwww", rules, DefaultMaxChunkRunes)
 	if len(chunks) != 1 || chunks[0] != "100000円 ああああ だいそうげん" {
 		t.Fatalf("unexpected post-dict normalized chunk: %+v", chunks)
 	}
 
 	// Symbol/punctuation-only chunks are skipped.
 	for _, symOnly := range []string{"...", "???", "！！！", "・・・"} {
-		if got := ChunkTextWithDictionary(symOnly, DefaultMaxChunkRunes, nil); len(got) != 0 {
+		if got := ChunkTextWithRules(symOnly, nil, DefaultMaxChunkRunes); len(got) != 0 {
 			t.Fatalf("expected symbol-only %q skipped, got %+v", symOnly, got)
 		}
 	}

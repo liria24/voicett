@@ -328,7 +328,6 @@ var messagesJA = Messages{
 	ProfileErrNoChanges:       "変更する項目が入力または選択されていません。",
 	ProfileErrNickLen:         "ニックネームは 32 文字以内で入力してください。",
 	ProfileErrBioLen:          "自己紹介は 190 文字以内で入力してください。",
-	ProfileErrCombinedSize:    "アバターとバナーの合計画像サイズは 8MB 以下にしてください。",
 	ProfileErrImageSize:       "画像サイズは 8MB 以下にしてください。",
 	ProfileErrAttachNoURL:     "添付ファイルの URL を取得できませんでした。",
 	ProfileErrAttachBadURL:    "添付ファイルの URL が不正です。",

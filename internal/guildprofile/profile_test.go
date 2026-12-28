@@ -290,34 +290,11 @@ func TestApplyUpdateSequentialAvatarAndBanner(t *testing.T) {
 	}
 }
 
-func TestParseUpdateFromModalCombinedSizeBound(t *testing.T) {
+func TestApplyModalUpdateSequentialAvatarAndBanner(t *testing.T) {
 	ctx := context.Background()
 	tinyPNG := makeTinyPNG(t)
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		_, _ = w.Write(tinyPNG)
-	}))
-	defer srv.Close()
-	u, _ := url.Parse(srv.URL)
-	allowed := map[string]bool{strings.ToLower(u.Hostname()): true}
-
 	avatarID := snowflake.ID(1001)
 	bannerID := snowflake.ID(1002)
-	data := discord.ModalSubmitInteractionData{
-		CustomID: CustomIDModal("voicett"),
-		Components: []discord.LayoutComponent{
-			discord.NewLabel("アバター", discord.FileUploadComponent{CustomID: "avatar", Values: []snowflake.ID{avatarID}}),
-			discord.NewLabel("バナー", discord.FileUploadComponent{CustomID: "banner", Values: []snowflake.ID{bannerID}}),
-		},
-		Resolved: discord.ResolvedData{
-			Attachments: map[snowflake.ID]discord.Attachment{
-				avatarID: {ID: avatarID, URL: srv.URL + "/a.png", Size: 5 * 1024 * 1024},
-				bannerID: {ID: bannerID, URL: srv.URL + "/b.png", Size: 5 * 1024 * 1024},
-			},
-		},
-	}
-	if _, err := parseUpdateFromModalWithHosts(ctx, i18n.LocaleJA, data, srv.Client(), allowed, false); err == nil {
-		t.Fatal("expected combined >8MB attachment pair to be rejected by ParseUpdateFromModal")
-	}
 
 	// Sequential modal apply handles avatar then banner without holding both in memory at once.
 	var fetchOrder []string

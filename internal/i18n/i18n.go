@@ -39,15 +39,6 @@ func IsJapaneseDiscordLocale(loc discord.Locale) bool {
 	return lower == "ja" || strings.HasPrefix(lower, "ja-")
 }
 
-// NormalizeLocale converts a raw locale string into a supported Locale, defaulting to Japanese.
-func NormalizeLocale(raw string) Locale {
-	lower := strings.ToLower(strings.TrimSpace(raw))
-	if lower == "en" || strings.HasPrefix(lower, "en-") {
-		return LocaleEN
-	}
-	return LocaleJA
-}
-
 // NormalizeGuildLocaleSetting normalizes a persisted guild_settings.locale value.
 // Returns "" (auto), "ja", or "en".
 func NormalizeGuildLocaleSetting(raw string) string {
@@ -429,7 +420,6 @@ type Messages struct {
 	ProfileErrNoChanges       string
 	ProfileErrNickLen         string
 	ProfileErrBioLen          string
-	ProfileErrCombinedSize    string
 	ProfileErrImageSize       string
 	ProfileErrAttachNoURL     string
 	ProfileErrAttachBadURL    string

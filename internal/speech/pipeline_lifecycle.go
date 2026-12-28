@@ -360,22 +360,9 @@ func (p *Pipeline) stopSessionLocked(guildID snowflake.ID, sess *guildSession) {
 	sess.notifyReady()
 }
 
-// EnqueueText sanitizes raw message content, applies compiled dictionary rules, chunks (<=100 runes,
-// capped at DefaultMaxMessageChunks), and queues one message task if guildID is monitoring textChannelID.
-func (p *Pipeline) EnqueueText(
-	guildID snowflake.ID,
-	textChannelID snowflake.ID,
-	rawText string,
-	req SynthesisRequest,
-	dictRules []DictRule,
-	maxChunkRunes int,
-	autoReadTextInVoice bool,
-) (int, error) {
-	return p.EnqueueTextWithMessageID(guildID, textChannelID, 0, rawText, req, dictRules, maxChunkRunes, autoReadTextInVoice)
-}
-
-// EnqueueTextWithMessageID behaves like EnqueueText while attaching the Discord message ID
-// to the queued UtteranceTask for handoff tracking and deduplication.
+// EnqueueTextWithMessageID sanitizes raw message content, applies compiled dictionary rules, chunks (<=100 runes,
+// capped at DefaultMaxMessageChunks), and queues one message task with the Discord message ID for handoff tracking
+// and deduplication if guildID is monitoring textChannelID.
 func (p *Pipeline) EnqueueTextWithMessageID(
 	guildID snowflake.ID,
 	textChannelID snowflake.ID,

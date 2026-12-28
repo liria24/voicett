@@ -113,20 +113,20 @@ func TestGuildUsageDailyAndAdminStats(t *testing.T) {
 		t.Fatalf("unexpected popular voices: %+v", stats.PopularVoices)
 	}
 
-	recs, err := st.ListGuildAdminRecords(ctx)
-	if err != nil {
-		t.Fatalf("ListGuildAdminRecords: %v", err)
-	}
-	if recs["100"].DictCount != 1 || recs["100"].UserPrefCount != 2 || recs["200"].DefaultProvider != "chibi" {
-		t.Fatalf("unexpected guild admin records: %+v", recs)
-	}
-
 	knownIDs, err := st.ListKnownGuildIDs(ctx)
 	if err != nil {
 		t.Fatalf("ListKnownGuildIDs: %v", err)
 	}
 	if len(knownIDs) != 2 {
 		t.Fatalf("expected 2 known guild IDs, got %v", knownIDs)
+	}
+
+	recs, err := st.ListGuildAdminRecordsForIDs(ctx, knownIDs)
+	if err != nil {
+		t.Fatalf("ListGuildAdminRecordsForIDs(all): %v", err)
+	}
+	if recs["100"].DictCount != 1 || recs["100"].UserPrefCount != 2 || recs["200"].DefaultProvider != "chibi" {
+		t.Fatalf("unexpected guild admin records: %+v", recs)
 	}
 
 	subsetRecs, err := st.ListGuildAdminRecordsForIDs(ctx, []string{"100"})

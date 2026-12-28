@@ -204,7 +204,7 @@ func TestPipelineRecoverVoiceConnFreshSessionAndPlayback(t *testing.T) {
 	}
 
 	// Verify subsequent TTS playback works cleanly on recovered session.
-	if _, err := p.EnqueueText(guildID, tcID, "復旧テスト", SynthesisRequest{Provider: ProviderOpenJTalk, VoiceID: "mei_normal"}, nil, 90, true); err != nil {
+	if _, err := p.EnqueueTextWithMessageID(guildID, tcID, 0, "復旧テスト", SynthesisRequest{Provider: ProviderOpenJTalk, VoiceID: "mei_normal"}, nil, 90, true); err != nil {
 		t.Fatalf("EnqueueText after recovery: %v", err)
 	}
 	select {

@@ -9,7 +9,6 @@ import (
 
 const (
 	ExpectedSampleRate    = 48000
-	ExpectedChannels      = 2
 	ExpectedBitsPerSample = 16
 
 	// DefaultVolumePercent is the standard calibrated guild volume (100% = BaseVolumeGain 0.40).
@@ -33,19 +32,10 @@ func gainToScaleQ15(gain float64) int64 {
 	return int64(math.Round(gain * 32768.0))
 }
 
-// ParsePCM48kStereoWAV parses a RIFF/WAVE payload and verifies it contains uncompressed
-// 48 kHz 16-bit stereo PCM audio, returning the raw PCM sample bytes.
-func ParsePCM48kStereoWAV(wav []byte) ([]byte, error) {
-	return parsePCMWAV(wav, ExpectedChannels)
-}
-
 // ParsePCM48kMonoWAV parses a RIFF/WAVE payload and verifies it contains uncompressed
 // 48 kHz 16-bit mono PCM audio (e.g. Open JTalk native output), returning the raw PCM sample bytes.
 func ParsePCM48kMonoWAV(wav []byte) ([]byte, error) {
-	return parsePCMWAV(wav, 1)
-}
-
-func parsePCMWAV(wav []byte, expectedChannels uint16) ([]byte, error) {
+	const expectedChannels uint16 = 1
 	if len(wav) < 44 {
 		return nil, errors.New("wav: payload too short")
 	}
@@ -129,17 +119,6 @@ func NormalizeVolumePercent(percent int) int {
 // to linear PCM gain anchored at BaseVolumeGain (0.40 at 100%).
 func EffectiveVolumeGain(percent int) float64 {
 	return BaseVolumeGain * (float64(NormalizeVolumePercent(percent)) / 100.0)
-}
-
-// ScalePCM16LE scales signed 16-bit little-endian PCM samples into a new slice with int16 clamping.
-func ScalePCM16LE(pcm []byte, gain float64) []byte {
-	out := make([]byte, len(pcm))
-	if math.IsNaN(gain) || math.IsInf(gain, -1) || gain <= 0 {
-		return out
-	}
-	copy(out, pcm)
-	ScalePCM16LEInPlace(out, gain)
-	return out
 }
 
 // ScalePCM16LEInPlace scales signed 16-bit little-endian PCM samples in place using
