@@ -13,10 +13,21 @@ import (
 	"github.com/disgoorg/disgo/voice"
 )
 
+const (
+	voiceFrameInterval         = voice.OpusFrameSizeMs * time.Millisecond
+	setSpeakingRebaseThreshold = 5 * time.Millisecond
+	pacerRebaseGapThreshold    = 3 * voiceFrameInterval // 60ms: rebase only on real stalls, not shared-host jitter
+	maxTransientFrameRetries   = 25                     // ~500 ms across brief UDP/socket hiccups
+	senderJitterWarnGapMs      = 45
+)
+
 // NewVoiceAudioSender returns a race-free, reconnect-tolerant voice.AudioSender that:
 //   - initializes its cancel func before Open() and guards Close() with sync.Once
-//   - uses a monotonic 20ms ticker while speaking and parks at 0 Hz (0 CGO calls) when silent
+//   - uses a monotonic 20ms ticker while speaking (rebasing via ticker.Reset only after
+//     slow SetSpeaking >=5ms, reconnect/error, or >=60ms stall events to avoid timer churn
+//     and timer-wheel desynchronization) and parks at 0 Hz (0 CGO calls) when silent
 //   - matches wrapped io.EOF via errors.Is
+//   - verifies Voice Gateway StatusReady before consuming frames or invoking DAVE CGO
 //   - only flips speaking state after SetSpeaking succeeds
 //   - stays alive across transient ErrShardNotReady / ErrGatewayNotConnected / net.ErrClosed
 //     so brief voice gateway resumes never permanently kill TTS playback.
@@ -47,9 +58,15 @@ type resilientAudioSender struct {
 
 	silentFrames      int
 	pendingFrame      []byte
-	pendingRetried    bool
+	pendingRetryCount int
 	sentSpeakingStart bool
 	sentSpeakingStop  bool
+
+	lastSpeechSentAt    time.Time
+	utteranceLateTicks  int
+	utteranceMaxGapMs   int64
+	utteranceUDPRetries int
+	utteranceUDPDrops   int
 }
 
 func (s *resilientAudioSender) Open() {
@@ -61,40 +78,54 @@ func (s *resilientAudioSender) Open() {
 func (s *resilientAudioSender) run() {
 	wp, wakeable := s.opusProvider.(wakeableOpusProvider)
 	if !wakeable {
-		ticker := time.NewTicker(voice.OpusFrameSizeMs * time.Millisecond)
+		ticker := time.NewTicker(voiceFrameInterval)
 		defer ticker.Stop()
 		for {
 			select {
 			case <-s.ctx.Done():
+				s.flushUtteranceTelemetry()
 				return
 			case <-ticker.C:
-				s.send(nil)
+				if _, resetPacer := s.send(nil); resetPacer {
+					ticker.Reset(voiceFrameInterval)
+				}
 			}
 		}
 	}
 
 	closedCh := wp.Closed()
+	ticker := time.NewTicker(voiceFrameInterval)
+	ticker.Stop()
+	defer ticker.Stop()
+
 	for {
 		if s.ctx.Err() != nil {
+			s.flushUtteranceTelemetry()
 			return
 		}
 		select {
 		case <-closedCh:
+			s.flushUtteranceTelemetry()
 			return
 		default:
 		}
-		ticker := time.NewTicker(voice.OpusFrameSizeMs * time.Millisecond)
+
+		ticker.Reset(voiceFrameInterval)
 		for {
-			if s.send(wp) {
+			park, resetPacer := s.send(wp)
+			if park {
 				ticker.Stop()
 				break
 			}
+			if resetPacer {
+				ticker.Reset(voiceFrameInterval)
+			}
 			select {
 			case <-s.ctx.Done():
-				ticker.Stop()
+				s.flushUtteranceTelemetry()
 				return
 			case <-closedCh:
-				ticker.Stop()
+				s.flushUtteranceTelemetry()
 				return
 			case <-ticker.C:
 			}
@@ -115,9 +146,9 @@ func (s *resilientAudioSender) run() {
 	}
 }
 
-// isVoiceConnReady reports whether conn has established both its UDP transport and DAVE
-// encryption state (or confirmed DAVE protocol version 0 passthrough) so frame 0 can be
-// transmitted without being dropped or leaked unencrypted.
+// isVoiceConnReady reports whether conn has an active Ready voice gateway, UDP transport,
+// and DAVE encryption state (or confirmed DAVE protocol version 0 passthrough) so frame 0
+// can be transmitted without being dropped or leaked unencrypted.
 func isVoiceConnReady(conn voice.Conn) bool {
 	if conn == nil {
 		return false
@@ -131,6 +162,9 @@ func isVoiceConnReady(conn voice.Conn) bool {
 		return false
 	}
 	if gw := conn.Gateway(); gw != nil {
+		if gw.Status() != voice.StatusReady {
+			return false
+		}
 		switch gw.DaveProtocolVersion() {
 		case -1:
 			return false
@@ -143,19 +177,43 @@ func isVoiceConnReady(conn voice.Conn) bool {
 	return dave.Ready()
 }
 
-// send processes one 20ms tick and reports true only when completely idle and safe to park.
-func (s *resilientAudioSender) send(wp wakeableOpusProvider) bool {
+func (s *resilientAudioSender) flushUtteranceTelemetry() {
+	if s.utteranceLateTicks > 0 || s.utteranceUDPRetries > 0 || s.utteranceUDPDrops > 0 {
+		s.logger.Warn("voice audio sender jitter/retry detected",
+			slog.Int("late_ticks", s.utteranceLateTicks),
+			slog.Int64("max_gap_ms", s.utteranceMaxGapMs),
+			slog.Int("udp_retries", s.utteranceUDPRetries),
+			slog.Int("udp_drops", s.utteranceUDPDrops),
+		)
+	}
+	s.lastSpeechSentAt = time.Time{}
+	s.utteranceLateTicks = 0
+	s.utteranceMaxGapMs = 0
+	s.utteranceUDPRetries = 0
+	s.utteranceUDPDrops = 0
+}
+
+// send processes one 20ms tick and reports (park, resetPacer).
+// park is true only when completely idle and safe to enter the 0 Hz wait state.
+// resetPacer is true only on abnormal events (slow SetSpeaking >=5ms, reconnect/error,
+// or >=60ms stall) so steady-state 50Hz streaming never invokes ticker.Reset().
+func (s *resilientAudioSender) send(wp wakeableOpusProvider) (bool, bool) {
 	if s.opusProvider == nil || s.conn == nil {
-		return false
+		return false, false
 	}
 
-	// Fast idle exit before invoking dave.Ready() (which performs 2 CGO transitions into libdave).
+	// Fast idle exit before invoking gw.Status() or dave.Ready() (which performs 2 CGO transitions into libdave).
 	if wp != nil && len(s.pendingFrame) == 0 && s.silentFrames == 0 && !s.sentSpeakingStart && !wp.HasUtterance() {
-		return true
+		s.flushUtteranceTelemetry()
+		return true, false
 	}
 
 	if !isVoiceConnReady(s.conn) {
-		return false
+		wasReady := s.sentSpeakingStart
+		s.sentSpeakingStart = false
+		s.sentSpeakingStop = false
+		s.lastSpeechSentAt = time.Time{}
+		return false, wasReady
 	}
 	udp := s.conn.UDP()
 
@@ -170,38 +228,50 @@ func (s *resilientAudioSender) send(wp wakeableOpusProvider) bool {
 		opus, err = s.opusProvider.ProvideOpusFrame()
 		if err != nil && !errors.Is(err, io.EOF) {
 			s.logger.Error("error while reading opus frame", slog.Any("err", err))
-			return false
+			return false, false
 		}
-		s.pendingRetried = false
+		s.pendingRetryCount = 0
 	}
 
 	if len(opus) == 0 {
 		if s.silentFrames > 0 {
 			if _, err := udp.Write(voice.SilenceAudioFrame); err != nil {
+				if isTransientVoiceErr(err) {
+					s.sentSpeakingStart = false
+				}
 				s.handleErr(err)
-				return false
+				return false, true
 			}
 			s.silentFrames--
-			return false
+			return false, false
 		}
+		resetPacer := false
 		if s.sentSpeakingStart && !s.sentSpeakingStop {
+			setStart := time.Now()
 			ctx, cancel := context.WithTimeout(s.ctx, 5*time.Second)
 			err := s.conn.SetSpeaking(ctx, voice.SpeakingFlagNone)
 			cancel()
 			if err != nil {
 				s.handleErr(err)
-				return false
+				return false, true
+			}
+			if time.Since(setStart) >= setSpeakingRebaseThreshold {
+				resetPacer = true
 			}
 			s.sentSpeakingStop = true
 			s.sentSpeakingStart = false
 		}
+		s.flushUtteranceTelemetry()
 		if obs, ok := s.opusProvider.(silenceFlushObserver); ok {
 			obs.NotifySilenceFlushed()
 		}
-		return wp != nil && len(s.pendingFrame) == 0 && s.silentFrames == 0 && !s.sentSpeakingStart && !wp.HasUtterance()
+		park := wp != nil && len(s.pendingFrame) == 0 && s.silentFrames == 0 && !s.sentSpeakingStart && !wp.HasUtterance()
+		return park, resetPacer
 	}
 
+	resetPacer := false
 	if !s.sentSpeakingStart {
+		setStart := time.Now()
 		ctx, cancel := context.WithTimeout(s.ctx, 5*time.Second)
 		err := s.conn.SetSpeaking(ctx, voice.SpeakingFlagMicrophone)
 		cancel()
@@ -209,27 +279,56 @@ func (s *resilientAudioSender) send(wp wakeableOpusProvider) bool {
 			// Retain the frame so brief reconnects do not clip the start of speech.
 			s.pendingFrame = opus
 			s.handleErr(err)
-			return false
+			return false, true
+		}
+		if time.Since(setStart) >= setSpeakingRebaseThreshold {
+			resetPacer = true
 		}
 		s.sentSpeakingStart = true
 		s.sentSpeakingStop = false
 		s.silentFrames = 5
+		s.lastSpeechSentAt = time.Time{}
 	}
 
 	if _, err := udp.Write(opus); err != nil {
-		// Stash frame once on transient reconnect/socket errors so a 20ms speech frame is not dropped.
-		if isTransientVoiceErr(err) && !s.pendingRetried {
-			s.pendingFrame = opus
-			s.pendingRetried = true
+		// Retain frame across brief transient reconnect/socket errors so speech frames are not dropped.
+		if isTransientVoiceErr(err) {
+			s.sentSpeakingStart = false
+			if s.pendingRetryCount < maxTransientFrameRetries {
+				s.pendingFrame = opus
+				s.pendingRetryCount++
+				s.utteranceUDPRetries++
+			} else {
+				s.pendingRetryCount = 0
+				s.utteranceUDPDrops++
+				s.logger.Error("dropped voice frame after transient write retries exhausted", slog.Any("err", err))
+			}
+		} else {
+			s.utteranceUDPDrops++
 		}
 		s.handleErr(err)
-		return false
+		return false, true
 	}
+
+	now := time.Now()
+	if !s.lastSpeechSentAt.IsZero() {
+		gap := now.Sub(s.lastSpeechSentAt)
+		if gap >= pacerRebaseGapThreshold {
+			resetPacer = true
+		}
+		if gapMs := gap.Milliseconds(); gapMs > senderJitterWarnGapMs {
+			s.utteranceLateTicks++
+			if gapMs > s.utteranceMaxGapMs {
+				s.utteranceMaxGapMs = gapMs
+			}
+		}
+	}
+	s.lastSpeechSentAt = now
 	s.silentFrames = 5
 	if fromPending {
-		s.pendingRetried = false
+		s.pendingRetryCount = 0
 	}
-	return false
+	return false, resetPacer
 }
 
 func isTransientVoiceErr(err error) bool {

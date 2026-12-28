@@ -120,12 +120,35 @@ func (p *Pipeline) playOne(ctx context.Context, sess *guildSession, task Utteran
 	streamSynth, useStreaming := p.synth.(StreamingSynthesizer)
 	prebufFrames := p.effectivePrebufferFrames()
 
+	type chainedNextChunk struct {
+		res    prefetchedChunk
+		prov   *utteranceOpusProvider
+		stream *sessionOpusProvider
+		queued bool
+	}
+
 	var (
 		wg         sync.WaitGroup
 		readyCh    chan prefetchedChunk
 		prefetchCh chan struct{}
+		chained    *chainedNextChunk
 	)
+	cleanupChained := func() {
+		if chained == nil {
+			return
+		}
+		if chained.queued && chained.stream != nil {
+			chained.stream.QueueNextUtterance(nil)
+		}
+		if chained.prov != nil {
+			chained.prov.Close()
+		} else {
+			chained.res.closeStream()
+		}
+		chained = nil
+	}
 	defer func() {
+		cleanupChained()
 		sess.mu.Lock()
 		sess.synthCancel = nil
 		sess.preStartCancel = nil
@@ -214,20 +237,33 @@ func (p *Pipeline) playOne(ctx context.Context, sess *guildSession, task Utteran
 			activeCtx = preStartCtx
 		}
 		if activeCtx.Err() != nil {
+			cleanupChained()
 			if requeueIfDraining(activeCtx.Err()) {
 				return nil
 			}
 			return activeCtx.Err()
 		}
 		if sess.skipGen.Load() != startSkipGen {
+			cleanupChained()
 			return nil
 		}
 
 		chunkReq := task.Request
 		chunkReq.Text = chunkText
 
-		var res prefetchedChunk
-		if idx == 0 {
+		var (
+			res             prefetchedChunk
+			prov            *utteranceOpusProvider
+			stream          *sessionOpusProvider
+			alreadyAttached bool
+		)
+		if chained != nil {
+			res = chained.res
+			prov = chained.prov
+			stream = chained.stream
+			alreadyAttached = chained.queued
+			chained = nil
+		} else if idx == 0 {
 			// Synthesize chunk 0 directly on the playOne goroutine: open upstream with taskCtx
 			// (so post-commit BeginDrain cannot abort in-flight slices) while gating prebuffer wait
 			// on preStartCtx (so pre-commit BeginDrain cancels and requeues cleanly).
@@ -247,28 +283,41 @@ func (p *Pipeline) playOne(ctx context.Context, sess *guildSession, task Utteran
 			}
 		}
 
+		releaseCurrent := func() {
+			if alreadyAttached && stream != nil {
+				stream.QueueNextUtterance(nil)
+			}
+			if prov != nil {
+				prov.Close()
+			} else {
+				res.closeStream()
+			}
+		}
+
 		if sess.skipGen.Load() != startSkipGen {
-			res.closeStream()
+			releaseCurrent()
 			return nil
 		}
 		if res.err != nil {
-			res.closeStream()
+			releaseCurrent()
 			if requeueIfDraining(res.err) {
 				return nil
 			}
 			return fmt.Errorf("synthesize: %w", res.err)
 		}
 
-		stream := p.waitForVoiceReady(activeCtx, sess)
-		if stream == nil {
-			res.closeStream()
-			if requeueIfDraining(activeCtx.Err()) {
-				return nil
+		if !alreadyAttached {
+			stream = p.waitForVoiceReady(activeCtx, sess)
+			if stream == nil {
+				releaseCurrent()
+				if requeueIfDraining(activeCtx.Err()) {
+					return nil
+				}
+				if activeCtx.Err() != nil {
+					return activeCtx.Err()
+				}
+				return errors.New("speech: voice opus stream not attached")
 			}
-			if activeCtx.Err() != nil {
-				return activeCtx.Err()
-			}
-			return errors.New("speech: voice opus stream not attached")
 		}
 
 		if idx == 0 {
@@ -278,7 +327,7 @@ func (p *Pipeline) playOne(ctx context.Context, sess *guildSession, task Utteran
 			sess.preStartCancel = nil
 			sess.mu.Unlock()
 			if requeueIfDraining(nil) {
-				res.closeStream()
+				releaseCurrent()
 				return nil
 			}
 			startedPlayback = true
@@ -301,22 +350,28 @@ func (p *Pipeline) playOne(ctx context.Context, sess *guildSession, task Utteran
 			slog.Bool("streamed", streamedLive),
 			slog.Int("buffered_frames", bufferedFrames),
 			slog.Int("bytes", len(res.opusBlob)),
+			slog.Bool("chained", alreadyAttached),
 		)
 
-		var prov *utteranceOpusProvider
-		if res.stream != nil {
-			prov = newStreamingUtteranceOpusProvider(res.stream)
-		} else {
-			prov = newUtteranceOpusProvider(res.opusBlob)
+		if !alreadyAttached {
+			if prov == nil {
+				if res.stream != nil {
+					prov = newStreamingUtteranceOpusProvider(res.stream)
+				} else {
+					prov = newUtteranceOpusProvider(res.opusBlob)
+				}
+			}
+			prov.MarkPlaybackStarted(time.Now())
+			stream.SetUtterance(prov)
 		}
-		prov.MarkPlaybackStarted(time.Now())
-		stream.SetUtterance(prov)
 
 		hasNext := prefetchCh != nil && idx+1 < len(chunks)
 		isFinalChunk := idx == len(chunks)-1
 		var (
-			nextLead   time.Duration
-			onPrefetch func()
+			nextLead    time.Duration
+			onPrefetch  func()
+			nextReadyCh <-chan prefetchedChunk
+			onNextReady func(prefetchedChunk)
 		)
 		if hasNext {
 			effSpeed := chunkReq.SpeedScale
@@ -329,6 +384,24 @@ func (p *Pipeline) playOne(ctx context.Context, sess *guildSession, task Utteran
 				case prefetchCh <- struct{}{}:
 				default:
 				}
+			}
+			nextReadyCh = readyCh
+			curStream := stream
+			onNextReady = func(got prefetchedChunk) {
+				c := &chainedNextChunk{res: got}
+				if got.err == nil && sess.skipGen.Load() == startSkipGen && sess.getStream() == curStream && !curStream.closed.Load() {
+					var nextProv *utteranceOpusProvider
+					if got.stream != nil {
+						nextProv = newStreamingUtteranceOpusProvider(got.stream)
+					} else {
+						nextProv = newUtteranceOpusProvider(got.opusBlob)
+					}
+					nextProv.MarkPlaybackStarted(time.Now())
+					c.prov = nextProv
+					c.stream = curStream
+					c.queued = curStream.QueueNextUtterance(nextProv)
+				}
+				chained = c
 			}
 		} else if isFinalChunk && !p.draining.Load() {
 			if nextCb := p.getOnNextQueuedTask(); nextCb != nil {
@@ -348,7 +421,7 @@ func (p *Pipeline) playOne(ctx context.Context, sess *guildSession, task Utteran
 			}
 		}
 
-		if err := p.waitChunkPlayback(taskCtx, sess, startSkipGen, chunkReq.Provider, chunkText, res, prov, nextLead, onPrefetch); err != nil {
+		if err := p.waitChunkPlayback(taskCtx, sess, startSkipGen, chunkReq.Provider, chunkText, res, prov, nextLead, onPrefetch, nextReadyCh, onNextReady); err != nil {
 			return err
 		}
 
@@ -356,10 +429,16 @@ func (p *Pipeline) playOne(ctx context.Context, sess *guildSession, task Utteran
 			return nil
 		}
 
-		// Allow audioSender to transmit 5x 20ms silence frames (0xF8, 0xFF, 0xFE)
-		// and SpeakingFlagNone before swapping or finishing. During deploy drain on the
-		// final chunk, additionally wait for SpeakingFlagNone confirmation + jitter tail.
-		if isFinalChunk && p.draining.Load() {
+		// Non-final chunks of the same message transition seamlessly without a 160ms sleep or
+		// SpeakingFlagNone reset (the TTS audio already includes natural post_phoneme_length).
+		if !isFinalChunk {
+			continue
+		}
+
+		// Final chunk: allow audioSender to transmit 5x 20ms silence frames (0xF8, 0xFF, 0xFE)
+		// and SpeakingFlagNone before finishing. During deploy drain on the final chunk,
+		// additionally wait for SpeakingFlagNone confirmation + jitter tail.
+		if p.draining.Load() {
 			if err := p.waitDrainSilenceFlush(taskCtx, sess, stream); err != nil {
 				return err
 			}
@@ -390,6 +469,8 @@ func (p *Pipeline) waitChunkPlayback(
 	prov *utteranceOpusProvider,
 	nextLead time.Duration,
 	onPrefetch func(),
+	nextReadyCh <-chan prefetchedChunk,
+	onNextReady func(prefetchedChunk),
 ) error {
 	var (
 		prefetchTimer   *time.Timer
@@ -488,12 +569,21 @@ func (p *Pipeline) waitChunkPlayback(
 					slog.Int64("underrun_ticks", underruns),
 					slog.Int64("played_frames", prov.PlayedFrames()),
 				)
+				if obs, ok := p.synth.(UnderrunObserver); ok {
+					obs.ObserveStreamUnderrun(provider)
+				}
 			}
 			if streamErr := prov.StreamErr(); streamErr != nil && sess.skipGen.Load() == startSkipGen {
 				return fmt.Errorf("stream playback: %w", streamErr)
 			}
 			sendPrefetch()
 			return nil
+
+		case got, ok := <-nextReadyCh:
+			nextReadyCh = nil
+			if ok && onNextReady != nil {
+				onNextReady(got)
+			}
 
 		case <-upstreamCh:
 			upstreamCh = nil

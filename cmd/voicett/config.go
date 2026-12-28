@@ -41,6 +41,7 @@ type AppConfig struct {
 	VoicevoxVVMBaseURL     string
 	VoicevoxMaxRSSMB       int
 	VoicevoxThreads        int
+	VoicevoxThreadsSet     bool
 	VoicevoxMaxConcurrency int
 	VoicevoxMaxWorkers     int
 	VoicevoxIdleTTL        time.Duration
@@ -126,6 +127,8 @@ func LoadConfig() (AppConfig, error) {
 		return AppConfig{}, err
 	}
 
+	vvThreadsRaw, vvThreadsPresent := os.LookupEnv("VOICEVOX_THREADS")
+	vvThreadsSet := vvThreadsPresent && strings.TrimSpace(vvThreadsRaw) != ""
 	vvThreads, err := parseIntRangeEnv("VOICEVOX_THREADS", speech.DefaultVoicevoxThreads, 1, speech.MaxVoicevoxThreads)
 	if err != nil {
 		return AppConfig{}, err
@@ -242,6 +245,7 @@ func LoadConfig() (AppConfig, error) {
 		VoicevoxVVMBaseURL:     strings.TrimSpace(os.Getenv("VOICEVOX_VVM_BASE_URL")),
 		VoicevoxMaxRSSMB:       vvMaxRSSMB,
 		VoicevoxThreads:        vvThreads,
+		VoicevoxThreadsSet:     vvThreadsSet,
 		VoicevoxMaxConcurrency: vvMaxConc,
 		VoicevoxMaxWorkers:     vvMaxWorkers,
 		VoicevoxIdleTTL:        vvIdleTTL,
@@ -290,6 +294,7 @@ func (c AppConfig) BotConfig() bot.Config {
 			VVMBaseURL:     c.VoicevoxVVMBaseURL,
 			MaxRSSMB:       c.VoicevoxMaxRSSMB,
 			Threads:        c.VoicevoxThreads,
+			ThreadsSet:     c.VoicevoxThreadsSet,
 			MaxConcurrency: c.VoicevoxMaxConcurrency,
 			MaxWorkers:     c.VoicevoxMaxWorkers,
 			IdleTTL:        c.VoicevoxIdleTTL,

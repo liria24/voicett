@@ -37,6 +37,8 @@ func prepareRuntimeDirs(sockPath, cacheDir, tmpDir string, _ bool) error {
 
 func configureChildProcAttr(_ *exec.Cmd, _ bool) {}
 
+func lowerChildProcessPriority(_ int) error { return nil }
+
 func terminateProcess(proc *os.Process) error {
 	if proc == nil {
 		return nil

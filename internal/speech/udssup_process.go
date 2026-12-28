@@ -259,6 +259,13 @@ func (s *udsProcessSupervisor) spawnProcess(gen uint64) (*managedProcess, error)
 		_ = parentW.Close()
 		return nil, fmt.Errorf("start %s (%s): %w", s.spec.binaryName, s.spec.binaryPath, err)
 	}
+	if prioErr := lowerChildProcessPriority(cmd.Process.Pid); prioErr != nil {
+		s.logger.Debug("failed to lower worker child process priority",
+			slog.String("worker", s.spec.binaryName),
+			slog.Int("pid", cmd.Process.Pid),
+			slog.Any("err", prioErr),
+		)
+	}
 	// Close the read end in the parent immediately so EOF fires when parentW closes or parent dies.
 	_ = childR.Close()
 

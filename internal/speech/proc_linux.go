@@ -23,6 +23,14 @@ func detectCgroupMemoryLimitBytes() (int64, bool) {
 	return 0, false
 }
 
+func detectCgroupCPULimit() (int, bool) {
+	data, err := os.ReadFile("/sys/fs/cgroup/cpu.max")
+	if err != nil {
+		return 0, false
+	}
+	return parseCgroupCPUMax(string(data))
+}
+
 // ReadProcessRSSMB reads /proc/self/statm (when pid <= 0) or /proc/<pid>/statm and returns RSS in MiB.
 func ReadProcessRSSMB(pid int) (float64, error) {
 	path := "/proc/self/statm"

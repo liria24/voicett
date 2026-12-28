@@ -16,7 +16,19 @@ const (
 	// during a brief mid-stream underrun to hold SpeakingFlagMicrophone steady before letting
 	// resilientAudioSender drop to SpeakingFlagNone while waiting for the next slice.
 	maxStreamingUnderrunSilenceTicks = 25
+	// rebufferResumeFrames requires 120ms (6 * 20ms) of buffered frames (or upstream EOF)
+	// before resuming speech after a streaming underrun so 1-frame bursts do not stutter.
+	rebufferResumeFrames = 6
+	// maxRebufferHoldTicks bounds underrun rebuffer hysteresis at 200ms (10 * 20ms) so slow
+	// trickle streams still make forward progress instead of stalling indefinitely.
+	maxRebufferHoldTicks = 10
 )
+
+// bufferedFrameCounter is an optional OpusStream extension reporting unread buffered frames
+// directly (used by streamingRescaleStream for accurate underrun recovery hysteresis).
+type bufferedFrameCounter interface {
+	BufferedFrames() int
+}
 
 // utteranceOpusProvider reads 4-byte little-endian length-prefixed Opus frames directly
 // from opusBlob (or progressively from an OpusStream) without allocating bytes.Reader or voice.OpusReader.
@@ -26,12 +38,14 @@ type utteranceOpusProvider struct {
 	data   []byte
 	offset int
 
-	stream           OpusStream
-	consecUnderruns  int
-	playedFrames     atomic.Int64
-	underrunTicks    atomic.Int64
-	lastConsumedNano atomic.Int64
-	streamErr        atomic.Pointer[error]
+	stream            OpusStream
+	consecUnderruns   int
+	rebuffering       bool
+	rebufferHoldTicks int
+	playedFrames      atomic.Int64
+	underrunTicks     atomic.Int64
+	lastConsumedNano  atomic.Int64
+	streamErr         atomic.Pointer[error]
 
 	done     chan struct{}
 	doneOnce sync.Once
@@ -79,6 +93,15 @@ func (p *utteranceOpusProvider) StreamErr() error {
 	return nil
 }
 
+func (p *utteranceOpusProvider) emitUnderrunTick() ([]byte, error) {
+	p.underrunTicks.Add(1)
+	p.consecUnderruns++
+	if p.consecUnderruns <= maxStreamingUnderrunSilenceTicks {
+		return voice.SilenceAudioFrame, nil
+	}
+	return nil, nil
+}
+
 func (p *utteranceOpusProvider) ProvideOpusFrame() ([]byte, error) {
 	p.lastConsumedNano.Store(time.Now().UnixNano())
 	if p.skipped.Load() {
@@ -89,6 +112,22 @@ func (p *utteranceOpusProvider) ProvideOpusFrame() ([]byte, error) {
 		return nil, io.EOF
 	}
 	if p.stream != nil {
+		if p.rebuffering {
+			total, upDone := p.stream.TotalFrames()
+			if !upDone {
+				avail := total - int(p.playedFrames.Load())
+				if bc, ok := p.stream.(bufferedFrameCounter); ok {
+					avail = bc.BufferedFrames()
+				}
+				if avail < rebufferResumeFrames && p.rebufferHoldTicks < maxRebufferHoldTicks {
+					p.rebufferHoldTicks++
+					return p.emitUnderrunTick()
+				}
+			}
+			p.rebuffering = false
+			p.rebufferHoldTicks = 0
+		}
+
 		frame, ok, err := p.stream.TryNextFrame()
 		if ok {
 			p.consecUnderruns = 0
@@ -106,12 +145,9 @@ func (p *utteranceOpusProvider) ProvideOpusFrame() ([]byte, error) {
 		}
 		// Temporary underrun while upstream is still producing: never return io.EOF
 		// (which would detach the utterance from sessionOpusProvider).
-		p.underrunTicks.Add(1)
-		p.consecUnderruns++
-		if p.consecUnderruns <= maxStreamingUnderrunSilenceTicks {
-			return voice.SilenceAudioFrame, nil
-		}
-		return nil, nil
+		p.rebuffering = true
+		p.rebufferHoldTicks = 0
+		return p.emitUnderrunTick()
 	}
 	if p.offset >= len(p.data) {
 		p.markDone()
@@ -181,6 +217,7 @@ type sessionOpusProvider struct {
 	closeOnce sync.Once
 	closedCh  chan struct{}
 	current   atomic.Pointer[utteranceOpusProvider]
+	next      atomic.Pointer[utteranceOpusProvider]
 	wakeCh    chan struct{}
 
 	flushMu   sync.Mutex
@@ -208,7 +245,7 @@ func (s *sessionOpusProvider) Closed() <-chan struct{} {
 }
 
 func (s *sessionOpusProvider) HasUtterance() bool {
-	return !s.closed.Load() && s.current.Load() != nil
+	return !s.closed.Load() && (s.current.Load() != nil || s.next.Load() != nil)
 }
 
 // SilenceFlushed returns a channel closed once the audio sender finishes emitting the 5x
@@ -221,10 +258,10 @@ func (s *sessionOpusProvider) SilenceFlushed() <-chan struct{} {
 }
 
 // NotifySilenceFlushed signals that trailing silence frames and SpeakingFlagNone were sent
-// once no active utterance remains attached.
+// once no active or chained utterance remains attached.
 func (s *sessionOpusProvider) NotifySilenceFlushed() {
 	s.flushMu.Lock()
-	if s.current.Load() != nil && !s.closed.Load() {
+	if (s.current.Load() != nil || s.next.Load() != nil) && !s.closed.Load() {
 		s.flushMu.Unlock()
 		return
 	}
@@ -236,20 +273,81 @@ func (s *sessionOpusProvider) NotifySilenceFlushed() {
 }
 
 func (s *sessionOpusProvider) ProvideOpusFrame() ([]byte, error) {
-	if s.closed.Load() {
-		return nil, io.EOF
-	}
-	cur := s.current.Load()
-	if cur == nil {
-		return nil, io.EOF
-	}
-	frame, err := cur.ProvideOpusFrame()
-	if err != nil {
-		// Always detach errored utterances (including malformed frames) to avoid 50 Hz error loops.
+	for {
+		if s.closed.Load() {
+			return nil, io.EOF
+		}
+		cur := s.current.Load()
+		if cur == nil {
+			return nil, io.EOF
+		}
+		frame, err := cur.ProvideOpusFrame()
+		if err == nil {
+			return frame, nil
+		}
+		// Current utterance finished (io.EOF or malformed): check for a chained next chunk
+		// of the same message to transition seamlessly at 0ms without SpeakingFlagNone gap.
+		if next := s.next.Swap(nil); next != nil && !s.closed.Load() {
+			if s.current.CompareAndSwap(cur, next) {
+				next.MarkPlaybackStarted(time.Now())
+				continue
+			}
+			next.Skip()
+			next.Close()
+			return nil, io.EOF
+		}
+		// Always detach errored/finished utterances to avoid 50 Hz error loops.
 		s.current.CompareAndSwap(cur, nil)
+		// Close race window where QueueNextUtterance stored next between our Swap and CAS.
+		if late := s.next.Swap(nil); late != nil && !s.closed.Load() {
+			if s.current.CompareAndSwap(nil, late) {
+				late.MarkPlaybackStarted(time.Now())
+				continue
+			}
+			late.Skip()
+			late.Close()
+		}
 		return nil, io.EOF
 	}
-	return frame, nil
+}
+
+// QueueNextUtterance stages prov to play immediately after the currently active utterance
+// completes without emitting inter-chunk silence frames or toggling SpeakingFlagNone.
+// Returns true if prov was accepted into the next slot (or promoted), or false if no active
+// utterance is running or the provider is closed (caller retains ownership of prov on false).
+func (s *sessionOpusProvider) QueueNextUtterance(prov *utteranceOpusProvider) bool {
+	if prov == nil {
+		if old := s.next.Swap(nil); old != nil {
+			old.Skip()
+			old.Close()
+		}
+		return false
+	}
+	if s.closed.Load() {
+		return false
+	}
+	s.flushMu.Lock()
+	if s.closed.Load() || s.current.Load() == nil {
+		s.flushMu.Unlock()
+		return false
+	}
+	old := s.next.Swap(prov)
+	s.flushMu.Unlock()
+	if old != nil && old != prov {
+		old.Skip()
+		old.Close()
+	}
+	if s.closed.Load() {
+		if s.next.CompareAndSwap(prov, nil) {
+			return false
+		}
+	}
+	if s.current.Load() == nil {
+		if s.next.CompareAndSwap(prov, nil) {
+			return false
+		}
+	}
+	return true
 }
 
 func (s *sessionOpusProvider) SetUtterance(prov *utteranceOpusProvider) {
@@ -267,6 +365,7 @@ func (s *sessionOpusProvider) SetUtterance(prov *utteranceOpusProvider) {
 		s.flushedCh = make(chan struct{})
 		s.flushed = false
 	}
+	oldNext := s.next.Swap(nil)
 	old := s.current.Swap(prov)
 	s.flushMu.Unlock()
 	if s.closed.Load() && prov != nil && s.current.CompareAndSwap(prov, nil) {
@@ -280,6 +379,10 @@ func (s *sessionOpusProvider) SetUtterance(prov *utteranceOpusProvider) {
 		default:
 		}
 	}
+	if oldNext != nil && oldNext != prov {
+		oldNext.Skip()
+		oldNext.Close()
+	}
 	if old != nil {
 		old.Skip()
 		old.Close()
@@ -287,6 +390,10 @@ func (s *sessionOpusProvider) SetUtterance(prov *utteranceOpusProvider) {
 }
 
 func (s *sessionOpusProvider) SkipCurrent() {
+	if next := s.next.Swap(nil); next != nil {
+		next.Skip()
+		next.Close()
+	}
 	if cur := s.current.Load(); cur != nil {
 		cur.Skip()
 	}
@@ -294,6 +401,10 @@ func (s *sessionOpusProvider) SkipCurrent() {
 
 func (s *sessionOpusProvider) Close() {
 	s.closed.Store(true)
+	if next := s.next.Swap(nil); next != nil {
+		next.Skip()
+		next.Close()
+	}
 	if cur := s.current.Swap(nil); cur != nil {
 		cur.Skip()
 		cur.Close()

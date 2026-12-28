@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"math"
 	"strings"
+	"time"
 
 	"golang.org/x/text/unicode/norm"
 )
@@ -24,18 +25,27 @@ const (
 	// SQLite write/WAL/Window churn for ultra-low-repeat utterances.
 	maxCacheableChunkRunes = 70
 	// streamPrebufferFastFrames commits playback after 480 ms (exact 24 Opus frames matching
-	// voicevox-go's 45-frame Slice 0) when X-VV-First-Slice-Synth-Ms <= 300 ms and concurrency < 2.
+	// voicevox-go's 45-frame Slice 0) when X-VV-First-Slice-Synth-Ms <= 200 ms, concurrency < 2,
+	// no recent underrun, and no multi-sentence internal chunk split.
 	streamPrebufferFastFrames = 24
 	// streamPrebufferSafeFrames raises prebuffer to 960 ms (48 Opus frames) when the host is
-	// under heavy shared CPU load (X-VV-First-Slice-Synth-Ms > 300 ms) or when concurrent
-	// VOICEVOX synthesis requests are active, preventing mid-utterance underruns.
+	// under shared CPU load (X-VV-First-Slice-Synth-Ms > 200 ms), concurrent VOICEVOX synthesis
+	// requests are active, a recent underrun occurred, or a multi-sentence chunk > 68 runes will
+	// trigger voicevox-go's 195-frame internal Chunk 1 inference.
 	streamPrebufferSafeFrames = 48
 	// streamPrebufferFrames is the fallback prebuffer target (~1.3 s, exact 65 Opus frames matching
 	// voicevox-go's 45+78=123-frame Slice 0+1) used when X-VV-First-Slice-Synth-Ms is absent.
 	streamPrebufferFrames = 65
-	// adaptivePrebufferSlowSliceMs is the pure Slice 0 synthesis threshold above which adaptive
-	// prebuffering switches from streamPrebufferFastFrames (24) to streamPrebufferSafeFrames (48).
-	adaptivePrebufferSlowSliceMs int64 = 300
+	// adaptivePrebufferSlowSliceMs is the pure Slice 0 (480 ms) synthesis threshold above which
+	// adaptive prebuffering switches from streamPrebufferFastFrames (24) to streamPrebufferSafeFrames (48).
+	// Since Slice 1 is 1.73x larger (78 frames = 832 ms), keeping Slice 0 <= 200 ms preserves headroom.
+	adaptivePrebufferSlowSliceMs int64 = 200
+	// voicevoxInternalSplitMergeCapRunes matches voicevox-go's DefaultMaxMergedStreamChunkRunes (68).
+	// Multi-sentence chunks above this length are internally split and Chunk 1 synthesizes 195f at once.
+	voicevoxInternalSplitMergeCapRunes = 68
+	// adaptiveUnderrunBoostCooldown temporarily elevates VOICEVOX adaptive prebuffer to 48f
+	// after a streaming underrun, automatically decaying back to 24f after 60s without underruns.
+	adaptiveUnderrunBoostCooldown = 60 * time.Second
 	// maxCacheableOpusBytes bounds the largest individual Opus blob admitted to audio_cache.db.
 	maxCacheableOpusBytes = 32 * 1024
 
@@ -99,6 +109,16 @@ type StreamingOpusRescaler48k interface {
 // destroy idle C allocations on 0-VC idle transitions without permanently closing the pool.
 type IdleDrainable interface {
 	DrainIdle()
+}
+
+// UnderrunObserver is optionally implemented by a Synthesizer (such as Router) to receive
+// lock-free feedback when streaming playback experiences a mid-utterance underrun.
+type UnderrunObserver interface {
+	ObserveStreamUnderrun(provider string)
+}
+
+type providerUnderrunObserver interface {
+	ObserveStreamUnderrun()
 }
 
 // SynthesisRequest describes a single chunk synthesis request routed to a SpeechProvider.

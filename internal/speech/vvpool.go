@@ -167,7 +167,11 @@ func NewVoicevoxPool(cfg VoicevoxPoolConfig, logger *slog.Logger) *VoicevoxPool 
 		notifyCh:       make(chan struct{}),
 	}
 
-	primaryThreads, burstThreads := computePoolWorkerThreads(cfg.BaseConfig.Threads, maxWorkers, runtime.GOMAXPROCS(0))
+	availCPUs := runtime.GOMAXPROCS(0)
+	if limit, ok := detectCgroupCPULimit(); ok && limit < availCPUs {
+		availCPUs = limit
+	}
+	primaryThreads, burstThreads := computePoolWorkerThreads(cfg.BaseConfig.Threads, maxWorkers, availCPUs)
 
 	// Build primary worker (index 0) with exact BaseConfig socket, tmp dir, IdleTTL, and callbacks.
 	primaryCfg := cfg.BaseConfig

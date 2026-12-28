@@ -25,6 +25,12 @@ var opusBodyBufPool = sync.Pool{
 	},
 }
 
+var udsStreamReaderPool = sync.Pool{
+	New: func() any {
+		return bufio.NewReaderSize(nil, 8*1024)
+	},
+}
+
 var errOpusBodyTooLarge = errors.New("voicevox /v1/tts response exceeded 8 MiB limit")
 
 type udsTransportError struct {
@@ -218,7 +224,12 @@ func postUDSTTSStream(
 	isBE16 := strings.Contains(ct, "application/x-opus-framed")
 	trailerAudioDeclared := trailerDeclaresHeader(resp.Header, resp.Trailer, "X-VV-Audio-Ms")
 
-	br := bufio.NewReaderSize(resp.Body, 8*1024)
+	br := udsStreamReaderPool.Get().(*bufio.Reader)
+	br.Reset(resp.Body)
+	defer func() {
+		br.Reset(nil)
+		udsStreamReaderPool.Put(br)
+	}()
 	var (
 		hdrBuf         [4]byte
 		pktBuf         = make([]byte, 512)

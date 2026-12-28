@@ -128,16 +128,29 @@ func ensureSocketLockOwnership(lockPath string, uid, gid int) error {
 	return nil
 }
 
+const workerChildNice = 10
+
 func configureChildProcAttr(cmd *exec.Cmd, dropPrivileges bool) {
-	if !dropPrivileges {
-		return
+	attr := &syscall.SysProcAttr{
+		Setpgid: true,
 	}
-	cmd.SysProcAttr = &syscall.SysProcAttr{
-		Credential: &syscall.Credential{
+	if dropPrivileges {
+		attr.Credential = &syscall.Credential{
 			Uid: VoicevoxUID,
 			Gid: VoicevoxGID,
-		},
+		}
 	}
+	cmd.SysProcAttr = attr
+}
+
+// lowerChildProcessPriority sets nice +10 on the isolated TTS worker process group so
+// 20ms audio transmission in the parent process preempts heavy ONNX/TTS inference immediately
+// while allowing workers full 100% CPU utilization whenever the parent is idle.
+func lowerChildProcessPriority(pid int) error {
+	if pid <= 0 {
+		return nil
+	}
+	return syscall.Setpriority(syscall.PRIO_PGRP, pid, workerChildNice)
 }
 
 func terminateProcess(proc *os.Process) error {

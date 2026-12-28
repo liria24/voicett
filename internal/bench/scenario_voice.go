@@ -304,6 +304,7 @@ type benchVoiceGateway struct {
 
 func (g *benchVoiceGateway) SSRC() uint32             { return g.ssrc }
 func (g *benchVoiceGateway) DaveProtocolVersion() int { return g.daveProto }
+func (g *benchVoiceGateway) Status() voice.Status     { return voice.StatusReady }
 
 type benchVoiceConn struct {
 	voice.Conn
