@@ -1,5 +1,10 @@
 <script setup lang="ts">
-import type { AdminPresenceResponse, BotPresenceUpdatePayload } from "~~/shared/types/voicett";
+import type {
+    AdminFeatureFlagsResponse,
+    AdminPresenceResponse,
+    BotPresenceUpdatePayload,
+    FeatureFlagUpdatePayload,
+} from "~~/shared/types/voicett";
 
 import { adminClientCache } from "~/utils/admin-cache";
 
@@ -12,9 +17,15 @@ useHead({
 });
 
 const PRESENCE_CACHE_TTL_MS = 15_000;
+const FLAGS_CACHE_TTL_MS = 15_000;
 
 interface PresenceInitialPayload {
     data: AdminPresenceResponse | null;
+    failed: boolean;
+}
+
+interface FlagsInitialPayload {
+    data: AdminFeatureFlagsResponse | null;
     failed: boolean;
 }
 
@@ -28,6 +39,13 @@ const saving = ref(false);
 const resetting = ref(false);
 const syncVersion = ref(0);
 let stateRevision = 0;
+
+const flagsErrorMessage = ref<string | null>(null);
+const flagsSuccessMessage = ref<string | null>(null);
+const savingFlagKey = ref<string | null>(null);
+const resettingFlagKey = ref<string | null>(null);
+const flagsSyncVersion = ref(0);
+let flagsStateRevision = 0;
 
 const { data: initialData, pending: initialPending } = await useAsyncData<PresenceInitialPayload>(
     "admin-settings-presence",
@@ -48,8 +66,32 @@ const { data: initialData, pending: initialPending } = await useAsyncData<Presen
     { lazy: true },
 );
 
+const { data: initialFlagsData, pending: initialFlagsPending } =
+    await useAsyncData<FlagsInitialPayload>(
+        "admin-settings-flags",
+        async () => {
+            if (adminClientCache.isFlagsFresh(FLAGS_CACHE_TTL_MS)) {
+                return { data: adminClientCache.getFlags(), failed: false };
+            }
+            try {
+                const data = await adminClientCache.dedup("flags", () =>
+                    reqFetch<AdminFeatureFlagsResponse>("/api/admin/flags"),
+                );
+                return { data, failed: false };
+            } catch (err: unknown) {
+                const redirected = handleFetchError(err);
+                return { data: null, failed: !redirected };
+            }
+        },
+        { lazy: true },
+    );
+
 const presenceData = shallowRef<AdminPresenceResponse | null>(
     initialData.value?.data ?? adminClientCache.getPresence(),
+);
+
+const flagsData = shallowRef<AdminFeatureFlagsResponse | null>(
+    initialFlagsData.value?.data ?? adminClientCache.getFlags(),
 );
 
 function applyInitialPresence(payload: PresenceInitialPayload | null | undefined): void {
@@ -73,12 +115,39 @@ function applyInitialPresence(payload: PresenceInitialPayload | null | undefined
     }
 }
 
+function applyInitialFlags(payload: FlagsInitialPayload | null | undefined): void {
+    if (!payload) {
+        return;
+    }
+    if (flagsStateRevision === 0) {
+        if (payload.data) {
+            flagsData.value = payload.data;
+            flagsErrorMessage.value = null;
+        } else if (payload.failed && !flagsData.value && import.meta.client) {
+            flagsErrorMessage.value = "Failed to load feature flags. Try again shortly.";
+        }
+    }
+    if (payload.data) {
+        seedClientCache(
+            payload.data,
+            () => adminClientCache.isFlagsFresh(FLAGS_CACHE_TTL_MS),
+            (v) => adminClientCache.setFlags(v),
+        );
+    }
+}
+
 applyInitialPresence(initialData.value);
 watch(initialData, (payload) => {
     applyInitialPresence(payload);
 });
 
+applyInitialFlags(initialFlagsData.value);
+watch(initialFlagsData, (payload) => {
+    applyInitialFlags(payload);
+});
+
 const refreshTask = useAbortableTask();
+const flagsRefreshTask = useAbortableTask();
 
 async function refreshPresence(manual = false): Promise<void> {
     if (saving.value || resetting.value) {
@@ -125,6 +194,55 @@ async function refreshPresence(manual = false): Promise<void> {
             }
         }
     });
+}
+
+async function refreshFlags(manual = false): Promise<void> {
+    if (savingFlagKey.value !== null || resettingFlagKey.value !== null) {
+        return;
+    }
+    if (
+        !manual &&
+        (initialFlagsPending.value || adminClientCache.isFlagsFresh(FLAGS_CACHE_TTL_MS))
+    ) {
+        return;
+    }
+    await flagsRefreshTask.run(async ({ signal, isCurrent }) => {
+        if (manual) {
+            flagsStateRevision++;
+            flagsErrorMessage.value = null;
+            flagsSuccessMessage.value = null;
+        }
+        try {
+            const res = await fetch(`/api/admin/flags${manual ? "?refresh=1" : ""}`, { signal });
+            if (handleAuthFailure(res)) {
+                return;
+            }
+            if (!res.ok) {
+                if ((manual || !flagsData.value) && isCurrent()) {
+                    flagsErrorMessage.value = "Failed to load feature flags. Try again shortly.";
+                }
+                return;
+            }
+            const data = (await res.json()) as AdminFeatureFlagsResponse;
+            if (!isCurrent()) {
+                return;
+            }
+            flagsData.value = data;
+            adminClientCache.setFlags(data);
+            flagsErrorMessage.value = null;
+            if (manual) {
+                flagsSyncVersion.value++;
+            }
+        } catch {
+            if ((manual || !flagsData.value) && isCurrent()) {
+                flagsErrorMessage.value = "Failed to refresh feature flags. Check your connection.";
+            }
+        }
+    });
+}
+
+async function refreshAll(manual = false): Promise<void> {
+    await Promise.all([refreshPresence(manual), refreshFlags(manual)]);
 }
 
 async function extractErrorMessage(res: Response, fallback: string): Promise<string> {
@@ -218,8 +336,88 @@ async function handleReset(): Promise<void> {
     }
 }
 
+async function handleFlagSave(key: string, payload: FeatureFlagUpdatePayload): Promise<void> {
+    flagsRefreshTask.abort();
+    flagsStateRevision++;
+    savingFlagKey.value = key;
+    flagsErrorMessage.value = null;
+    flagsSuccessMessage.value = null;
+    try {
+        const res = await fetch(`/api/admin/flags/${encodeURIComponent(key)}`, {
+            method: "PUT",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify(payload),
+        });
+        if (handleAuthFailure(res)) {
+            return;
+        }
+        if (!res.ok) {
+            flagsErrorMessage.value = await extractErrorMessage(
+                res,
+                "Failed to update feature flag.",
+            );
+            return;
+        }
+        const updated = (await res.json()) as AdminFeatureFlagsResponse;
+        flagsData.value = updated;
+        flagsSyncVersion.value++;
+        adminClientCache.setFlags(updated);
+        flagsSuccessMessage.value = `Updated "${key}" and applied live.`;
+    } catch {
+        flagsErrorMessage.value = "Failed to update feature flag. Check your connection.";
+    } finally {
+        savingFlagKey.value = null;
+    }
+}
+
+async function handleFlagReset(key: string): Promise<void> {
+    flagsRefreshTask.abort();
+    flagsStateRevision++;
+    resettingFlagKey.value = key;
+    flagsErrorMessage.value = null;
+    flagsSuccessMessage.value = null;
+    try {
+        const res = await fetch(`/api/admin/flags/${encodeURIComponent(key)}`, {
+            method: "DELETE",
+        });
+        if (handleAuthFailure(res)) {
+            return;
+        }
+        if (!res.ok) {
+            flagsErrorMessage.value = await extractErrorMessage(
+                res,
+                "Failed to reset feature flag.",
+            );
+            return;
+        }
+        const updated = (await res.json()) as AdminFeatureFlagsResponse;
+        flagsData.value = updated;
+        flagsSyncVersion.value++;
+        adminClientCache.setFlags(updated);
+        flagsSuccessMessage.value = `Restored "${key}" to default settings.`;
+    } catch {
+        flagsErrorMessage.value = "Failed to reset feature flag. Check your connection.";
+    } finally {
+        resettingFlagKey.value = null;
+    }
+}
+
+const isAnyLoading = computed(
+    () =>
+        initialPending.value ||
+        initialFlagsPending.value ||
+        refreshTask.loading.value ||
+        flagsRefreshTask.loading.value ||
+        saving.value ||
+        resetting.value ||
+        savingFlagKey.value !== null ||
+        resettingFlagKey.value !== null,
+);
+
+const lastUpdated = computed(() => presenceData.value?.timestamp ?? flagsData.value?.timestamp);
+
 onMounted(() => {
-    void refreshPresence(false);
+    void refreshAll(false);
 });
 </script>
 
@@ -227,9 +425,9 @@ onMounted(() => {
     <AdminPanel
         id="settings"
         title="Settings"
-        :loading="initialPending || refreshTask.loading.value || saving || resetting"
-        :last-updated="presenceData?.timestamp"
-        @refresh="refreshPresence(true)"
+        :loading="isAnyLoading"
+        :last-updated="lastUpdated"
+        @refresh="refreshAll(true)"
     >
         <div class="space-y-6">
             <UAlert
@@ -274,6 +472,18 @@ onMounted(() => {
                 :sync-version="syncVersion"
                 @save="handleSave"
                 @reset="handleReset"
+            />
+
+            <AdminSettingsFeatureFlagsCard
+                :data="flagsData"
+                :loading="initialFlagsPending || flagsRefreshTask.loading.value"
+                :saving-key="savingFlagKey"
+                :resetting-key="resettingFlagKey"
+                :sync-version="flagsSyncVersion"
+                :error-message="flagsErrorMessage"
+                :success-message="flagsSuccessMessage"
+                @save="handleFlagSave"
+                @reset="handleFlagReset"
             />
         </div>
     </AdminPanel>
