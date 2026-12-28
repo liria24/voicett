@@ -223,7 +223,7 @@ func TestUpdatePoolPolicyNoWakeAndHandles404(t *testing.T) {
 	defer srv.Close()
 
 	wakeup := NewWakeupGate(srv.URL, nil)
-	vv := NewVoicevoxClient(srv.URL, wakeup, nil, nil)
+	vv := NewVoicevoxClient(srv.URL, wakeup, nil)
 
 	// Sleeping remote server -> ZERO HTTP requests.
 	if err := vv.UpdatePoolPolicy(context.Background(), VoicevoxPoolPolicy{BaseSlots: 1, MaxSlots: 2}); err != nil {
@@ -242,7 +242,7 @@ func TestUpdatePoolPolicyNoWakeAndHandles404(t *testing.T) {
 
 	// Embedded stopped supervisor -> ZERO HTTP requests.
 	sup := NewVoicevoxSupervisor(VoicevoxSupervisorConfig{BinaryPath: "/nonexistent/voicevox-go"}, nil)
-	vvEmb := NewVoicevoxClient("", nil, nil, nil, WithVoicevoxSupervisor(sup))
+	vvEmb := NewVoicevoxClient("", nil, nil, WithVoicevoxSupervisor(sup))
 	if err := vvEmb.UpdatePoolPolicy(context.Background(), VoicevoxPoolPolicy{BaseSlots: 1, MaxSlots: 2}); err != nil {
 		t.Fatalf("expected nil when embedded supervisor stopped, got %v", err)
 	}

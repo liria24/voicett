@@ -261,6 +261,11 @@ func TestF1_GatewayNotReadyPausesAndMultiTickUDPRetry(t *testing.T) {
 		}
 	}
 	// F7: Abnormal utterance with retries must emit a single summary Warn log.
+	// flushUtteranceTelemetry() runs immediately after SetSpeaking(SpeakingFlagNone) returns,
+	// so wait for the summary log before asserting the exact count.
+	waitUntil(t, 2*time.Second, "F7 jitter/retry summary warning emitted", func() bool {
+		return logH.warnCount("voice audio sender jitter/retry detected") >= 1
+	})
 	if warns := logH.warnCount("voice audio sender jitter/retry detected"); warns != 1 {
 		t.Fatalf("expected exactly 1 F7 jitter/retry warning after 5 UDP retries, got %d", warns)
 	}
@@ -397,9 +402,10 @@ func TestF2_SeamlessChunkChainingNoInterChunkSilence(t *testing.T) {
 		return len(udp.writes) >= 5
 	})
 
-	chunksQueued, err := p.EnqueueText(
+	chunksQueued, err := p.EnqueueTextWithMessageID(
 		1001,
 		3001,
+		0,
 		chunk1Text+chunk2Text,
 		SynthesisRequest{Provider: ProviderOpenJTalk},
 		nil,
@@ -592,7 +598,7 @@ func TestF4_AdaptivePrebufferThresholdsMultiSentenceAndUnderrunCooldown(t *testi
 
 	rt := &headerOnlyStreamRT{firstSliceMs: "200"}
 	client := &http.Client{Transport: rt}
-	vv := NewVoicevoxClient("http://voicevox.local", nil, nil, nil, WithVoicevoxHTTPClient(client))
+	vv := NewVoicevoxClient("http://voicevox.local", nil, nil, WithVoicevoxHTTPClient(client))
 	vv.nowFn = clock
 
 	runTarget := func(text string, sliceMs string) int {

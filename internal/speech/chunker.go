@@ -368,28 +368,6 @@ func isStrippedEmojiOrModifier(r rune) bool {
 		(r >= 0x2B00 && r <= 0x2BFF) // Miscellaneous Symbols and Arrows
 }
 
-// ChunkText sanitizes Discord syntax and splits text into prosody-preserving chunks
-// strictly <= HardMaxChunkRunes (100 runes).
-func ChunkText(raw string, maxRunes int) []string {
-	return ChunkTextWithRules(raw, nil, maxRunes)
-}
-
-// ChunkTextWithDictionary sanitizes Discord syntax, applies guild pronunciation rules (PR #6 API),
-// and splits text into prosody-preserving chunks strictly <= HardMaxChunkRunes (100 runes).
-func ChunkTextWithDictionary(raw string, maxRunes int, rules []DictRule) []string {
-	cleaned := SanitizeDiscordText(raw)
-	if cleaned == "" {
-		return nil
-	}
-	if len(rules) > 0 {
-		cleaned = ApplyDictionary(cleaned, rules)
-		if cleaned == "" {
-			return nil
-		}
-	}
-	return chunkSanitizedText(cleaned, maxRunes)
-}
-
 // ChunkTextWithRules sanitizes Discord syntax, applies compiled guild dictionary rules in slice order
 // (priority DESC, entry_id ASC), and splits the result into prosody-preserving chunks <= HardMaxChunkRunes.
 func ChunkTextWithRules(raw string, rules []DictRule, maxRunes int) []string {

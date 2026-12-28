@@ -45,7 +45,6 @@ type synthEngine interface {
 		pitch float64,
 		alpha *float64,
 		gain float64,
-		startResponse func(),
 		writeChunk func([]byte) error,
 	) error
 	UnloadVoices()
@@ -207,7 +206,6 @@ func (s *workerServer) handleTTS(w http.ResponseWriter, r *http.Request) {
 		pitch,
 		alpha,
 		gain,
-		nil,
 		opusWriter.WriteChunk,
 	)
 	if err != nil {
@@ -279,10 +277,6 @@ func evictOJTPageCache(voicePaths []string) {
 			evictFilePageCacheFn(vp)
 		}
 	}
-}
-
-func newWorkerHTTPServer(handler http.Handler) *http.Server {
-	return workerkit.NewHTTPServer(handler)
 }
 
 func main() {

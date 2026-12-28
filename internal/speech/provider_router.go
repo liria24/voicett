@@ -72,15 +72,6 @@ func WithSyncCacheWrites() RouterOption {
 	}
 }
 
-// WithRouterCacheLimit overrides the byte ceiling enforced on tts_cache.db.
-func WithRouterCacheLimit(maxBytes int64) RouterOption {
-	return func(r *Router) {
-		if maxBytes > 0 {
-			r.maxCache = maxBytes
-		}
-	}
-}
-
 // WithRouterClock overrides the clock used for cache timestamps.
 func WithRouterClock(now func() time.Time) RouterOption {
 	return func(r *Router) {
@@ -109,16 +100,6 @@ func WithRouterOpusRescaler(rescaler OpusRescaler) RouterOption {
 		if sr, ok := rescaler.(StreamingOpusRescaler); ok {
 			r.streamRescaler = sr
 		}
-		if sr48, ok := rescaler.(StreamingOpusRescaler48k); ok {
-			r.streamRescaler48k = sr48
-		}
-	}
-}
-
-// WithRouterOpusRescaler48k attaches a 48 kHz mono Opus rescaler for Open JTalk canonical vol100 cache sharing.
-func WithRouterOpusRescaler48k(rescaler OpusRescaler48k) RouterOption {
-	return func(r *Router) {
-		r.rescaler48k = rescaler
 		if sr48, ok := rescaler.(StreamingOpusRescaler48k); ok {
 			r.streamRescaler48k = sr48
 		}

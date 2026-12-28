@@ -78,14 +78,16 @@ func TestVoicevoxV1TTS1RTTAndStreamingTalkCatalog(t *testing.T) {
 	cat := NewSpeakerCatalog(st, nil)
 	tracker := NewPrewarmTracker(30 * time.Second)
 	gate := NewWakeupGate(srv.URL, nil, WithWakeupBackoff(5*time.Millisecond, 10*time.Millisecond, time.Second))
-	vv := NewVoicevoxClient(srv.URL, gate, st, nil,
+	vv := NewVoicevoxClient(srv.URL, gate, nil,
 		WithVoicevoxAPIKey("secret-tok"),
 		WithSpeakerCatalog(cat),
 		WithPrewarmTracker(tracker),
 	)
+	router := NewRouter(st, nil, []RouterOption{WithSyncCacheWrites()}, vv)
+	defer router.Shutdown(ctx)
 
-	blob1, hit1, err := vv.Synthesize(ctx, SynthesisRequest{
-		Text: "こんにちは", StyleID: 14, SpeedScale: 1.2, PitchScale: 0.5, VolumePercent: 150,
+	blob1, hit1, err := router.Synthesize(ctx, SynthesisRequest{
+		Provider: ProviderVoicevox, Text: "こんにちは", StyleID: 14, SpeedScale: 1.2, PitchScale: 0.5, VolumePercent: 150,
 	})
 	if err != nil || hit1 || len(blob1) == 0 {
 		t.Fatalf("synthesis failed: hit=%v len=%d err=%v", hit1, len(blob1), err)
@@ -102,15 +104,15 @@ func TestVoicevoxV1TTS1RTTAndStreamingTalkCatalog(t *testing.T) {
 	}
 
 	callsBefore := ttsCalls.Load()
-	if blob2, hit2, err := vv.Synthesize(ctx, SynthesisRequest{
-		Text: "こんにちは", StyleID: 14, SpeedScale: 1.2, PitchScale: 0.5, VolumePercent: 150,
+	if blob2, hit2, err := router.Synthesize(ctx, SynthesisRequest{
+		Provider: ProviderVoicevox, Text: "こんにちは", StyleID: 14, SpeedScale: 1.2, PitchScale: 0.5, VolumePercent: 150,
 	}); err != nil || !hit2 || !bytes.Equal(blob1, blob2) || ttsCalls.Load() != callsBefore {
 		t.Fatalf("expected cache hit without calling /v1/tts: hit=%v err=%v calls=%d/%d", hit2, err, ttsCalls.Load(), callsBefore)
 	}
 
 	useBE16.Store(true)
-	blobBE, hitBE, err := vv.Synthesize(ctx, SynthesisRequest{
-		Text: "フレーム変換テスト", StyleID: 14, SpeedScale: 1.0, VolumePercent: 100,
+	blobBE, hitBE, err := router.Synthesize(ctx, SynthesisRequest{
+		Provider: ProviderVoicevox, Text: "フレーム変換テスト", StyleID: 14, SpeedScale: 1.0, VolumePercent: 100,
 	})
 	if err != nil || hitBE || !bytes.Equal(blobBE, makeDummyOpusLE32(2)) {
 		t.Fatalf("BE16 transcode failed: hit=%v err=%v", hitBE, err)
@@ -174,7 +176,7 @@ func TestSpeakersFallbackPrewarmRollbackAndUnloadSleepGuard(t *testing.T) {
 	tracker := NewPrewarmTracker(30*time.Second, clock)
 	gate := NewWakeupGate(srv.URL, nil, WithWakeupClock(clock), WithWakeupBackoff(5*time.Millisecond, 10*time.Millisecond, time.Second))
 	cat := NewSpeakerCatalog(nil, nil)
-	vv := NewVoicevoxClient(srv.URL, gate, nil, nil, WithSpeakerCatalog(cat), WithPrewarmTracker(tracker), WithVoicevoxClock(clock))
+	vv := NewVoicevoxClient(srv.URL, gate, nil, WithSpeakerCatalog(cat), WithPrewarmTracker(tracker), WithVoicevoxClock(clock))
 
 	if err := vv.UnloadAll(context.Background()); err != nil || unloadCalls.Load() != 0 {
 		t.Fatalf("UnloadAll while sleeping must skip HTTP: err=%v calls=%d", err, unloadCalls.Load())
@@ -306,26 +308,6 @@ func TestOpenJTalkProviderSubprocessArgsAndClampingAndAlphaOmission(t *testing.T
 	}
 	if elapsed := time.Since(start); elapsed > 5*time.Second {
 		t.Fatalf("expected early abort on overflow, took %v", elapsed)
-	}
-}
-
-func TestAssignOpenJTalkVoiceForUserDeterminismAndDistribution(t *testing.T) {
-	t.Parallel()
-	v1, p1 := AssignOpenJTalkVoiceForUser("1234567890")
-	v2, p2 := AssignOpenJTalkVoiceForUser("1234567890")
-	if v1 != v2 || p1 != p2 {
-		t.Fatalf("expected deterministic mapping, got (%s,%v) vs (%s,%v)", v1, p1, v2, p2)
-	}
-	seen := make(map[string]bool)
-	for i := 0; i < 200; i++ {
-		v, pitch := AssignOpenJTalkVoiceForUser("user-" + string(rune('a'+(i%26))) + "-" + time.Unix(int64(i), 0).String())
-		if _, ok := LookupOpenJTalkVoice(v); !ok || pitch < -2.0 || pitch > 2.0 {
-			t.Fatalf("invalid assignment voice=%s pitch=%v", v, pitch)
-		}
-		seen[v] = true
-	}
-	if len(seen) < 8 {
-		t.Fatalf("expected good distribution across 10 voices, got %d", len(seen))
 	}
 }
 
@@ -463,9 +445,9 @@ func TestWakeupGateDecoupledCallerCancelAndV1TTS503Recovery(t *testing.T) {
 		t.Fatalf("expected caller 2 to succeed despite caller 1 cancellation, got %v", err2)
 	}
 
-	vv := NewVoicevoxClient(srv.URL, gate, nil, nil)
+	vv := NewVoicevoxClient(srv.URL, gate, nil)
 	ttsMode.Store(1)
-	if _, _, err := vv.Synthesize(context.Background(), SynthesisRequest{Text: "テスト", StyleID: 3, SpeedScale: 1.0, VolumePercent: 100}); err != nil {
+	if _, err := vv.SynthesizeRaw(context.Background(), SynthesisRequest{Text: "テスト", StyleID: 3, SpeedScale: 1.0, VolumePercent: 100}); err != nil {
 		t.Fatalf("expected /v1/tts 503 recovery, got %v", err)
 	}
 }
@@ -534,12 +516,15 @@ func TestWakeupGateRefCountCancelsWhenAllWaitersLeave(t *testing.T) {
 	}
 }
 
-func TestParseWAVMonoAndStereoValidation(t *testing.T) {
+func TestParseWAVMonoValidation(t *testing.T) {
 	t.Parallel()
-	bad := makeTestWAV48kStereo(100)
-	binary.LittleEndian.PutUint32(bad[24:28], 24000)
-	if _, err := ParsePCM48kStereoWAV(bad); err == nil {
-		t.Fatal("expected 24kHz stereo WAV rejected")
+	badRate := makeTestWAV48kMono(100)
+	binary.LittleEndian.PutUint32(badRate[24:28], 24000)
+	if _, err := ParsePCM48kMonoWAV(badRate); err == nil {
+		t.Fatal("expected 24kHz mono WAV rejected")
+	}
+	if _, err := ParsePCM48kMonoWAV(makeTestWAV(100, 2)); err == nil {
+		t.Fatal("expected stereo WAV rejected by ParsePCM48kMonoWAV")
 	}
 	mono := makeTestWAV48kMono(100)
 	if pcm, err := ParsePCM48kMonoWAV(mono); err != nil || len(pcm) != 200 {
@@ -794,9 +779,9 @@ func TestVoicevoxMidBodyResetRetriesAsTransportError(t *testing.T) {
 	rt := &truncatedBodyRoundTripper{}
 	httpClient := &http.Client{Transport: rt}
 	gate := NewWakeupGate("http://127.0.0.1:1", nil, WithWakeupHTTPClient(httpClient), WithWakeupBackoff(5*time.Millisecond, 10*time.Millisecond, time.Second))
-	vv := NewVoicevoxClient("http://127.0.0.1:1", gate, nil, nil, WithVoicevoxHTTPClient(httpClient))
+	vv := NewVoicevoxClient("http://127.0.0.1:1", gate, nil, WithVoicevoxHTTPClient(httpClient))
 
-	blob, _, err := vv.Synthesize(context.Background(), SynthesisRequest{Text: "テスト", StyleID: 3})
+	blob, err := vv.SynthesizeRaw(context.Background(), SynthesisRequest{Text: "テスト", StyleID: 3})
 	if err != nil || len(blob) == 0 {
 		t.Fatalf("expected retry success after mid-body socket reset, got len=%d err=%v", len(blob), err)
 	}
@@ -1019,7 +1004,7 @@ func TestVoicevoxPrewarmModelIDExtractionAndConcurrencyBound(t *testing.T) {
 		models   []string
 	)
 	gate := NewWakeupGate(srv.URL, nil)
-	vv := NewVoicevoxClient(srv.URL, gate, nil, nil,
+	vv := NewVoicevoxClient(srv.URL, gate, nil,
 		WithVoicevoxMaxConcurrency(2),
 		WithVoicevoxOnModelUsed(func(modelID string) {
 			modelsMu.Lock()

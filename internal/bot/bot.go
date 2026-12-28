@@ -309,10 +309,10 @@ func buildSpeechStack(
 		}, l)
 		vvSup = vvPool.Primary()
 		vvOpts = append(vvOpts, speech.WithVoicevoxPool(vvPool))
-		vv = speech.NewVoicevoxClient("", nil, audioStore, l, vvOpts...)
+		vv = speech.NewVoicevoxClient("", nil, l, vvOpts...)
 	} else {
 		wakeup = speech.NewWakeupGate(cfg.Voicevox.URL, l)
-		vv = speech.NewVoicevoxClient(cfg.Voicevox.URL, wakeup, audioStore, l, vvOpts...)
+		vv = speech.NewVoicevoxClient(cfg.Voicevox.URL, wakeup, l, vvOpts...)
 	}
 
 	sharedEnc := speech.NewOpusEncoder()
@@ -336,7 +336,6 @@ func buildSpeechStack(
 		StopGrace:      cfg.Chibi.StopGrace,
 		MaxConcurrency: cfg.Chibi.MaxConcurrency,
 		LogLevel:       cfg.LogLevel,
-		OpusEncoder:    sharedEnc,
 	}
 	if cfg.Residency.SingleEngineMode {
 		chibiCfg.BeforeLoad = func(ctx context.Context) {

@@ -23,11 +23,10 @@ import (
 )
 
 const (
-	MaxNickRunes                 = 32
-	MaxBioRunes                  = 190
-	maxProfileImageBytes         = 8 * 1024 * 1024
-	maxCombinedProfileImageBytes = 8 * 1024 * 1024
-	maxRedirectHops              = 3
+	MaxNickRunes         = 32
+	MaxBioRunes          = 190
+	maxProfileImageBytes = 8 * 1024 * 1024
+	maxRedirectHops      = 3
 )
 
 type modalParseError struct {
@@ -79,11 +78,6 @@ func BuildCommand() discord.SlashCommandCreate {
 		},
 		DefaultMemberPermissions: omit.NewPtr(discord.PermissionManageGuild),
 	}
-}
-
-// BuildCard renders the Japanese Components V2 management card for per-guild Bot profile customization.
-func BuildCard(prefix, botDisplayName, avatarURL, autoBioPreview string, accentColor int, notice string) []discord.LayoutComponent {
-	return BuildCardLocale(i18n.LocaleJA, prefix, botDisplayName, avatarURL, autoBioPreview, accentColor, notice)
 }
 
 // BuildCardLocale renders the localized Components V2 management card for per-guild Bot profile customization.
@@ -138,11 +132,6 @@ func BuildCardLocale(loc i18n.Locale, prefix, botDisplayName, avatarURL, autoBio
 	}
 }
 
-// BuildEditModal builds the Japanese Modal V2 form for editing per-guild Bot profile fields.
-func BuildEditModal(prefix string) discord.ModalCreate {
-	return BuildEditModalLocale(i18n.LocaleJA, prefix)
-}
-
 // BuildEditModalLocale builds the localized Modal V2 form for editing per-guild Bot profile fields.
 func BuildEditModalLocale(loc i18n.Locale, prefix string) discord.ModalCreate {
 	m := i18n.Catalog(loc)
@@ -187,36 +176,20 @@ func fetchAttachmentIconWithHosts(
 	allowedHosts map[string]bool,
 	requireHTTPS bool,
 ) (*discord.Icon, error) {
-	icon, _, err := fetchAttachmentIconBytesWithHosts(ctx, loc, httpClient, att, maxProfileImageBytes, allowedHosts, requireHTTPS)
-	return icon, err
-}
-
-func fetchAttachmentIconBytesWithHosts(
-	ctx context.Context,
-	loc i18n.Locale,
-	httpClient *http.Client,
-	att discord.Attachment,
-	maxBytes int,
-	allowedHosts map[string]bool,
-	requireHTTPS bool,
-) (*discord.Icon, int, error) {
 	m := i18n.Catalog(loc)
-	if maxBytes <= 0 || maxBytes > maxProfileImageBytes {
-		maxBytes = maxProfileImageBytes
-	}
-	if att.Size > maxBytes {
-		return nil, 0, sizeLimitError(loc, maxBytes)
+	if att.Size > maxProfileImageBytes {
+		return nil, errors.New(m.ProfileErrImageSize)
 	}
 	rawURL := strings.TrimSpace(att.URL)
 	if rawURL == "" {
-		return nil, 0, errors.New(m.ProfileErrAttachNoURL)
+		return nil, errors.New(m.ProfileErrAttachNoURL)
 	}
 	parsed, err := url.Parse(rawURL)
 	if err != nil {
-		return nil, 0, errors.New(m.ProfileErrAttachBadURL)
+		return nil, errors.New(m.ProfileErrAttachBadURL)
 	}
 	if err := validateImageURL(loc, parsed, allowedHosts, requireHTTPS); err != nil {
-		return nil, 0, err
+		return nil, err
 	}
 
 	baseClient := httpClient
@@ -233,12 +206,12 @@ func fetchAttachmentIconBytesWithHosts(
 
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, parsed.String(), nil)
 	if err != nil {
-		return nil, 0, errors.New(m.ProfileErrImageReqCreate)
+		return nil, errors.New(m.ProfileErrImageReqCreate)
 	}
 	resp, err := client.Do(req)
 	if err != nil {
 		slog.Warn("guildprofile attachment fetch failed", slog.Any("err", err))
-		return nil, 0, errors.New(m.ProfileErrImageDownload)
+		return nil, errors.New(m.ProfileErrImageDownload)
 	}
 	defer func() {
 		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 64*1024))
@@ -246,39 +219,29 @@ func fetchAttachmentIconBytesWithHosts(
 	}()
 	if resp.StatusCode != http.StatusOK {
 		slog.Warn("guildprofile attachment returned non-200", slog.Int("status", resp.StatusCode))
-		return nil, 0, errors.New(m.ProfileErrImageFetch)
+		return nil, errors.New(m.ProfileErrImageFetch)
 	}
-	if resp.ContentLength > int64(maxBytes) {
-		return nil, 0, sizeLimitError(loc, maxBytes)
+	if resp.ContentLength > int64(maxProfileImageBytes) {
+		return nil, errors.New(m.ProfileErrImageSize)
 	}
 
-	data, err := io.ReadAll(io.LimitReader(resp.Body, int64(maxBytes)+1))
+	data, err := io.ReadAll(io.LimitReader(resp.Body, int64(maxProfileImageBytes)+1))
 	if err != nil {
 		slog.Warn("guildprofile attachment read failed", slog.Any("err", err))
-		return nil, 0, errors.New(m.ProfileErrImageRead)
+		return nil, errors.New(m.ProfileErrImageRead)
 	}
-	rawSize := len(data)
-	if rawSize == 0 {
-		return nil, 0, errors.New(m.ProfileErrImageEmpty)
+	if len(data) == 0 {
+		return nil, errors.New(m.ProfileErrImageEmpty)
 	}
-	if rawSize > maxBytes {
-		return nil, 0, sizeLimitError(loc, maxBytes)
+	if len(data) > maxProfileImageBytes {
+		return nil, errors.New(m.ProfileErrImageSize)
 	}
 
 	iconType, ok := detectDiscordIconType(data)
 	if !ok {
-		return nil, 0, errors.New(m.ProfileErrImageFormat)
+		return nil, errors.New(m.ProfileErrImageFormat)
 	}
-	icon := discord.NewIconRaw(iconType, data)
-	return icon, rawSize, nil
-}
-
-func sizeLimitError(loc i18n.Locale, maxBytes int) error {
-	m := i18n.Catalog(loc)
-	if maxBytes < maxProfileImageBytes {
-		return errors.New(m.ProfileErrCombinedSize)
-	}
-	return errors.New(m.ProfileErrImageSize)
+	return discord.NewIconRaw(iconType, data), nil
 }
 
 func validateImageURL(loc i18n.Locale, u *url.URL, allowedHosts map[string]bool, requireHTTPS bool) error {
@@ -337,62 +300,6 @@ func parseModalTextFields(loc i18n.Locale, data discord.ModalSubmitInteractionDa
 	return nick, bio, nil
 }
 
-// ParseUpdateFromModal extracts UpdateInput from a submitted profile edit modal,
-// downloading any uploaded avatar/banner image attachments safely within the combined memory cap.
-func ParseUpdateFromModal(ctx context.Context, data discord.ModalSubmitInteractionData, httpClient *http.Client) (UpdateInput, error) {
-	return parseUpdateFromModalWithHosts(ctx, i18n.LocaleJA, data, httpClient, defaultAllowedImageHosts, true)
-}
-
-func parseUpdateFromModalWithHosts(
-	ctx context.Context,
-	loc i18n.Locale,
-	data discord.ModalSubmitInteractionData,
-	httpClient *http.Client,
-	allowedHosts map[string]bool,
-	requireHTTPS bool,
-) (UpdateInput, error) {
-	m := i18n.Catalog(loc)
-	nick, bio, err := parseModalTextFields(loc, data)
-	if err != nil {
-		return UpdateInput{}, err
-	}
-	in := UpdateInput{Nick: nick, Bio: bio}
-
-	avatarAtts, hasAvatar := data.OptAttachments("avatar")
-	bannerAtts, hasBanner := data.OptAttachments("banner")
-	hasAvatar = hasAvatar && len(avatarAtts) > 0
-	hasBanner = hasBanner && len(bannerAtts) > 0
-
-	if hasAvatar && hasBanner && avatarAtts[0].Size+bannerAtts[0].Size > maxCombinedProfileImageBytes {
-		return UpdateInput{}, errors.New(m.ProfileErrCombinedSize)
-	}
-
-	remainingBytes := maxCombinedProfileImageBytes
-	if hasAvatar {
-		icon, rawBytes, err := fetchAttachmentIconBytesWithHosts(ctx, loc, httpClient, avatarAtts[0], maxProfileImageBytes, allowedHosts, requireHTTPS)
-		if err != nil {
-			return UpdateInput{}, fmt.Errorf("%s: %w", m.ProfileLabelAvatar, err)
-		}
-		in.Avatar = icon
-		remainingBytes -= rawBytes
-	}
-	if hasBanner {
-		limit := maxProfileImageBytes
-		if hasAvatar && remainingBytes < limit {
-			limit = remainingBytes
-		}
-		if hasAvatar && limit <= 0 {
-			return UpdateInput{}, errors.New(m.ProfileErrCombinedSize)
-		}
-		icon, _, err := fetchAttachmentIconBytesWithHosts(ctx, loc, httpClient, bannerAtts[0], limit, allowedHosts, requireHTTPS)
-		if err != nil {
-			return UpdateInput{}, fmt.Errorf("%s: %w", m.ProfileLabelBanner, err)
-		}
-		in.Banner = icon
-	}
-	return in, nil
-}
-
 func applyModalUpdateLocale(
 	ctx context.Context,
 	loc i18n.Locale,
@@ -427,14 +334,14 @@ func applyModalUpdateWithHosts(
 	if !hasAvatar || !hasBanner {
 		in := UpdateInput{Nick: nick, Bio: bio}
 		if hasAvatar {
-			icon, _, err := fetchAttachmentIconBytesWithHosts(ctx, loc, httpClient, avatarAtts[0], maxProfileImageBytes, allowedHosts, requireHTTPS)
+			icon, err := fetchAttachmentIconWithHosts(ctx, loc, httpClient, avatarAtts[0], allowedHosts, requireHTTPS)
 			if err != nil {
 				return "", &modalParseError{err: fmt.Errorf("%s: %w", m.ProfileLabelAvatar, err)}
 			}
 			in.Avatar = icon
 		}
 		if hasBanner {
-			icon, _, err := fetchAttachmentIconBytesWithHosts(ctx, loc, httpClient, bannerAtts[0], maxProfileImageBytes, allowedHosts, requireHTTPS)
+			icon, err := fetchAttachmentIconWithHosts(ctx, loc, httpClient, bannerAtts[0], allowedHosts, requireHTTPS)
 			if err != nil {
 				return "", &modalParseError{err: fmt.Errorf("%s: %w", m.ProfileLabelBanner, err)}
 			}
@@ -462,7 +369,7 @@ func applyModalUpdateWithHosts(
 		}
 	}
 
-	avatarIcon, _, err := fetchAttachmentIconBytesWithHosts(ctx, loc, httpClient, avatarAtts[0], maxProfileImageBytes, allowedHosts, requireHTTPS)
+	avatarIcon, err := fetchAttachmentIconWithHosts(ctx, loc, httpClient, avatarAtts[0], allowedHosts, requireHTTPS)
 	if err != nil {
 		return "", &modalParseError{err: fmt.Errorf("%s: %w", m.ProfileLabelAvatar, err)}
 	}
@@ -476,7 +383,7 @@ func applyModalUpdateWithHosts(
 		return "", err
 	}
 
-	bannerIcon, _, err := fetchAttachmentIconBytesWithHosts(ctx, loc, httpClient, bannerAtts[0], maxProfileImageBytes, allowedHosts, requireHTTPS)
+	bannerIcon, err := fetchAttachmentIconWithHosts(ctx, loc, httpClient, bannerAtts[0], allowedHosts, requireHTTPS)
 	if err != nil {
 		return "", fmt.Errorf(m.ProfileErrBannerFetchFmt, strings.Join(firstParts, m.ProfileListSep), err.Error())
 	}

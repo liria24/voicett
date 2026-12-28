@@ -14,12 +14,14 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
-  go-test:
+  detect-changes:
     runs-on: ubuntu-latest
-    env:
-      CGO_ENABLED: "0"
+    outputs:
+      backend: ${{ steps.detect.outputs.backend }}
+      railway_iac: ${{ steps.detect.outputs.railway_iac }}
+      web: ${{ steps.detect.outputs.web }}
     steps:
-      - name: Detect backend changes
+      - name: Detect changed scopes
         id: detect
         shell: bash
         env:
@@ -65,34 +67,64 @@ jobs:
           fi
 
           if [ "${fallback}" = "true" ]; then
-            echo "run=true" >> "${GITHUB_OUTPUT}"
+            {
+              echo "backend=true"
+              echo "railway_iac=true"
+              echo "web=true"
+            } >> "${GITHUB_OUTPUT}"
             exit 0
           fi
 
-          should_run=false
+          backend=false
+          railway_iac=false
+          web=false
           while IFS= read -r f; do
             [ -z "${f}" ] && continue
             case "${f}" in
               cmd/*|csrc/*|internal/*|Dockerfile|.dockerignore|go.mod|go.sum|THIRD_PARTY_NOTICES.md|.github/workflows/ci.yml)
-                should_run=true
-                break
+                backend=true
                 ;;
             esac
+            case "${f}" in
+              .railway/*|scripts/railway-staging*|package.json|bun.lock|.github/workflows/ci.yml|.github/workflows/railway-config.yml)
+                railway_iac=true
+                ;;
+            esac
+            case "${f}" in
+              web/*|.github/workflows/ci.yml|.github/actions/run-bun-parallel/*)
+                web=true
+                ;;
+            esac
+            if [ "${backend}" = "true" ] && [ "${railway_iac}" = "true" ] && [ "${web}" = "true" ]; then
+              break
+            fi
           done <<< "${files}"
 
-          echo "run=${should_run}" >> "${GITHUB_OUTPUT}"
-          if [ "${should_run}" != "true" ]; then
-            echo "No backend changes detected; skipping go-test."
-          fi
+          {
+            echo "backend=${backend}"
+            echo "railway_iac=${railway_iac}"
+            echo "web=${web}"
+          } >> "${GITHUB_OUTPUT}"
+          echo "Detected scopes: backend=${backend} railway_iac=${railway_iac} web=${web}"
+
+  go-test:
+    needs: detect-changes
+    runs-on: ubuntu-latest
+    env:
+      CGO_ENABLED: "0"
+    steps:
+      - name: Skip notice
+        if: needs.detect-changes.outputs.backend != 'true'
+        run: echo "No backend changes detected; skipping go-test."
       - uses: actions/checkout@v7
-        if: steps.detect.outputs.run == 'true'
+        if: needs.detect-changes.outputs.backend == 'true'
       - uses: actions/setup-go@v7
-        if: steps.detect.outputs.run == 'true'
+        if: needs.detect-changes.outputs.backend == 'true'
         with:
           go-version-file: go.mod
           cache-dependency-path: 'go.sum'
       - name: Check gofmt
-        if: steps.detect.outputs.run == 'true'
+        if: needs.detect-changes.outputs.backend == 'true'
         run: |
           unformatted="$(gofmt -l .)"
           if [ -n "${unformatted}" ]; then
@@ -100,83 +132,22 @@ jobs:
             echo "${unformatted}"
             exit 1
           fi
-      - if: steps.detect.outputs.run == 'true'
+      - if: needs.detect-changes.outputs.backend == 'true'
         run: go vet ./...
-      - if: steps.detect.outputs.run == 'true'
+      - if: needs.detect-changes.outputs.backend == 'true'
         run: go test -count=1 ./...
 
   docker-cgo:
+    needs: detect-changes
     runs-on: ubuntu-latest
     steps:
-      - name: Detect backend changes
-        id: detect
-        shell: bash
-        env:
-          GH_TOKEN: ${{ github.token }}
-          EVENT_NAME: ${{ github.event_name }}
-          PR_NUMBER: ${{ github.event.pull_request.number }}
-          PR_CHANGED_FILES: ${{ github.event.pull_request.changed_files }}
-          PUSH_BEFORE: ${{ github.event.before }}
-          PUSH_AFTER: ${{ github.sha }}
-        run: |
-          set -euo pipefail
-          fallback=false
-          files=""
-
-          if [ "${EVENT_NAME}" = "pull_request" ]; then
-            if [ "${PR_CHANGED_FILES:-0}" -ge 3000 ]; then
-              echo "PR has ${PR_CHANGED_FILES} changed files (>=3000 API cap); failing open."
-              fallback=true
-            elif ! files="$(gh api --paginate "repos/${GITHUB_REPOSITORY}/pulls/${PR_NUMBER}/files?per_page=100" --jq '.[] | .filename, (.previous_filename // empty)')"; then
-              echo "Failed to fetch PR files via API; failing open."
-              fallback=true
-            fi
-          else
-            if [ -z "${PUSH_BEFORE}" ] || [ "${PUSH_BEFORE}" = "0000000000000000000000000000000000000000" ]; then
-              fallback=true
-            else
-              tmp_resp="$(mktemp)"
-              trap 'rm -f "${tmp_resp}"' EXIT
-              if ! gh api "repos/${GITHUB_REPOSITORY}/compare/${PUSH_BEFORE}...${PUSH_AFTER}" > "${tmp_resp}"; then
-                echo "Failed to compare commits via API; failing open."
-                fallback=true
-              elif ! count="$(jq -er '(.files | if type == "array" then length else error("missing files array") end)' "${tmp_resp}")"; then
-                echo "Unexpected compare API payload; failing open."
-                fallback=true
-              elif [ "${count}" -ge 300 ]; then
-                echo "Compare API returned ${count} files (>=300 cap); failing open."
-                fallback=true
-              elif [ "${count}" -gt 0 ] && ! files="$(jq -er '.files[] | .filename, (.previous_filename // empty)' "${tmp_resp}")"; then
-                echo "Failed to extract changed files from compare API; failing open."
-                fallback=true
-              fi
-            fi
-          fi
-
-          if [ "${fallback}" = "true" ]; then
-            echo "run=true" >> "${GITHUB_OUTPUT}"
-            exit 0
-          fi
-
-          should_run=false
-          while IFS= read -r f; do
-            [ -z "${f}" ] && continue
-            case "${f}" in
-              cmd/*|csrc/*|internal/*|Dockerfile|.dockerignore|go.mod|go.sum|THIRD_PARTY_NOTICES.md|.github/workflows/ci.yml)
-                should_run=true
-                break
-                ;;
-            esac
-          done <<< "${files}"
-
-          echo "run=${should_run}" >> "${GITHUB_OUTPUT}"
-          if [ "${should_run}" != "true" ]; then
-            echo "No backend changes detected; skipping docker-cgo."
-          fi
+      - name: Skip notice
+        if: needs.detect-changes.outputs.backend != 'true'
+        run: echo "No backend changes detected; skipping docker-cgo."
       - uses: actions/checkout@v7
-        if: steps.detect.outputs.run == 'true'
+        if: needs.detect-changes.outputs.backend == 'true'
       - name: Restore CGO Go build cache
-        if: steps.detect.outputs.run == 'true'
+        if: needs.detect-changes.outputs.backend == 'true'
         uses: actions/cache@v6
         with:
           path: ${{ runner.temp }}/cgo-gocache
@@ -184,9 +155,9 @@ jobs:
           restore-keys: |
             cgo-gocache-${{ runner.os }}-
       - uses: docker/setup-buildx-action@v4
-        if: steps.detect.outputs.run == 'true'
+        if: needs.detect-changes.outputs.backend == 'true'
       - name: Build CGO builder-deps image
-        if: steps.detect.outputs.run == 'true'
+        if: needs.detect-changes.outputs.backend == 'true'
         uses: docker/build-push-action@v7
         with:
           context: .
@@ -196,7 +167,7 @@ jobs:
           cache-from: type=gha,scope=builder-deps
           cache-to: ${{ (github.event_name != 'pull_request' || !github.event.pull_request.head.repo.fork) && 'type=gha,mode=max,scope=builder-deps,ignore-error=true' || '' }}
       - name: Warm runtime-base BuildKit cache
-        if: steps.detect.outputs.run == 'true'
+        if: needs.detect-changes.outputs.backend == 'true'
         uses: docker/build-push-action@v7
         with:
           context: .
@@ -207,7 +178,7 @@ jobs:
             type=gha,scope=builder-deps
           cache-to: ${{ (github.event_name != 'pull_request' || !github.event.pull_request.head.repo.fork) && 'type=gha,mode=max,scope=runtime-base,ignore-error=true' || '' }}
       - name: Build slim runtime image
-        if: steps.detect.outputs.run == 'true'
+        if: needs.detect-changes.outputs.backend == 'true'
         uses: docker/build-push-action@v7
         with:
           context: .
@@ -218,7 +189,7 @@ jobs:
             type=gha,scope=builder-deps
             type=gha,scope=runtime-base
       - name: Run CGO tests and runtime verification in parallel
-        if: steps.detect.outputs.run == 'true'
+        if: needs.detect-changes.outputs.backend == 'true'
         shell: bash
         run: |
           set -euo pipefail
@@ -338,86 +309,25 @@ jobs:
           [ "${cgo_rc}" -eq 0 ] && [ "${runtime_rc}" -eq 0 ]
 
   railway-iac:
+    needs: detect-changes
     runs-on: ubuntu-latest
     steps:
-      - name: Detect Railway IaC changes
-        id: detect
-        shell: bash
-        env:
-          GH_TOKEN: ${{ github.token }}
-          EVENT_NAME: ${{ github.event_name }}
-          PR_NUMBER: ${{ github.event.pull_request.number }}
-          PR_CHANGED_FILES: ${{ github.event.pull_request.changed_files }}
-          PUSH_BEFORE: ${{ github.event.before }}
-          PUSH_AFTER: ${{ github.sha }}
-        run: |
-          set -euo pipefail
-          fallback=false
-          files=""
-
-          if [ "${EVENT_NAME}" = "pull_request" ]; then
-            if [ "${PR_CHANGED_FILES:-0}" -ge 3000 ]; then
-              echo "PR has ${PR_CHANGED_FILES} changed files (>=3000 API cap); failing open."
-              fallback=true
-            elif ! files="$(gh api --paginate "repos/${GITHUB_REPOSITORY}/pulls/${PR_NUMBER}/files?per_page=100" --jq '.[] | .filename, (.previous_filename // empty)')"; then
-              echo "Failed to fetch PR files via API; failing open."
-              fallback=true
-            fi
-          else
-            if [ -z "${PUSH_BEFORE}" ] || [ "${PUSH_BEFORE}" = "0000000000000000000000000000000000000000" ]; then
-              fallback=true
-            else
-              tmp_resp="$(mktemp)"
-              trap 'rm -f "${tmp_resp}"' EXIT
-              if ! gh api "repos/${GITHUB_REPOSITORY}/compare/${PUSH_BEFORE}...${PUSH_AFTER}" > "${tmp_resp}"; then
-                echo "Failed to compare commits via API; failing open."
-                fallback=true
-              elif ! count="$(jq -er '(.files | if type == "array" then length else error("missing files array") end)' "${tmp_resp}")"; then
-                echo "Unexpected compare API payload; failing open."
-                fallback=true
-              elif [ "${count}" -ge 300 ]; then
-                echo "Compare API returned ${count} files (>=300 cap); failing open."
-                fallback=true
-              elif [ "${count}" -gt 0 ] && ! files="$(jq -er '.files[] | .filename, (.previous_filename // empty)' "${tmp_resp}")"; then
-                echo "Failed to extract changed files from compare API; failing open."
-                fallback=true
-              fi
-            fi
-          fi
-
-          if [ "${fallback}" = "true" ]; then
-            echo "run=true" >> "${GITHUB_OUTPUT}"
-            exit 0
-          fi
-
-          should_run=false
-          while IFS= read -r f; do
-            [ -z "${f}" ] && continue
-            case "${f}" in
-              .railway/*|scripts/railway-staging*|package.json|bun.lock|.github/workflows/ci.yml|.github/workflows/railway-config.yml)
-                should_run=true
-                break
-                ;;
-            esac
-          done <<< "${files}"
-
-          echo "run=${should_run}" >> "${GITHUB_OUTPUT}"
-          if [ "${should_run}" != "true" ]; then
-            echo "No Railway IaC changes detected; skipping railway-iac."
-          fi
+      - name: Skip notice
+        if: needs.detect-changes.outputs.railway_iac != 'true'
+        run: echo "No Railway IaC changes detected; skipping railway-iac."
       - uses: actions/checkout@v7
-        if: steps.detect.outputs.run == 'true'
+        if: needs.detect-changes.outputs.railway_iac == 'true'
       - uses: actions/setup-node@v7
-        if: steps.detect.outputs.run == 'true'
+        if: needs.detect-changes.outputs.railway_iac == 'true'
         with:
           node-version: '24'
           package-manager-cache: false
       - uses: oven-sh/setup-bun@v2
-        if: steps.detect.outputs.run == 'true'
-      - if: steps.detect.outputs.run == 'true'
+        if: needs.detect-changes.outputs.railway_iac == 'true'
+      - if: needs.detect-changes.outputs.railway_iac == 'true'
         run: bun install --frozen-lockfile
       - name: Evaluate .railway/railway.ts
-        if: steps.detect.outputs.run == 'true'
+        if: needs.detect-changes.outputs.railway_iac == 'true'
         run: |
           node --experimental-strip-types --input-type=module -e '
             import assert from "node:assert/strict";
@@ -485,92 +395,31 @@ jobs:
             assert.deepEqual(sBench.variables.BENCH_NDJSON, { type: "literal", value: "true" });
           '
       - name: Test local Railway staging CLI helpers
-        if: steps.detect.outputs.run == 'true'
+        if: needs.detect-changes.outputs.railway_iac == 'true'
         run: bun test scripts/railway-staging.test.ts
 
   web:
+    needs: detect-changes
     runs-on: ubuntu-latest
     defaults:
       run:
         working-directory: web
     steps:
-      - name: Detect web changes
-        id: detect
+      - name: Skip notice
+        if: needs.detect-changes.outputs.web != 'true'
         working-directory: .
-        shell: bash
-        env:
-          GH_TOKEN: ${{ github.token }}
-          EVENT_NAME: ${{ github.event_name }}
-          PR_NUMBER: ${{ github.event.pull_request.number }}
-          PR_CHANGED_FILES: ${{ github.event.pull_request.changed_files }}
-          PUSH_BEFORE: ${{ github.event.before }}
-          PUSH_AFTER: ${{ github.sha }}
-        run: |
-          set -euo pipefail
-          fallback=false
-          files=""
-
-          if [ "${EVENT_NAME}" = "pull_request" ]; then
-            if [ "${PR_CHANGED_FILES:-0}" -ge 3000 ]; then
-              echo "PR has ${PR_CHANGED_FILES} changed files (>=3000 API cap); failing open."
-              fallback=true
-            elif ! files="$(gh api --paginate "repos/${GITHUB_REPOSITORY}/pulls/${PR_NUMBER}/files?per_page=100" --jq '.[] | .filename, (.previous_filename // empty)')"; then
-              echo "Failed to fetch PR files via API; failing open."
-              fallback=true
-            fi
-          else
-            if [ -z "${PUSH_BEFORE}" ] || [ "${PUSH_BEFORE}" = "0000000000000000000000000000000000000000" ]; then
-              fallback=true
-            else
-              tmp_resp="$(mktemp)"
-              trap 'rm -f "${tmp_resp}"' EXIT
-              if ! gh api "repos/${GITHUB_REPOSITORY}/compare/${PUSH_BEFORE}...${PUSH_AFTER}" > "${tmp_resp}"; then
-                echo "Failed to compare commits via API; failing open."
-                fallback=true
-              elif ! count="$(jq -er '(.files | if type == "array" then length else error("missing files array") end)' "${tmp_resp}")"; then
-                echo "Unexpected compare API payload; failing open."
-                fallback=true
-              elif [ "${count}" -ge 300 ]; then
-                echo "Compare API returned ${count} files (>=300 cap); failing open."
-                fallback=true
-              elif [ "${count}" -gt 0 ] && ! files="$(jq -er '.files[] | .filename, (.previous_filename // empty)' "${tmp_resp}")"; then
-                echo "Failed to extract changed files from compare API; failing open."
-                fallback=true
-              fi
-            fi
-          fi
-
-          if [ "${fallback}" = "true" ]; then
-            echo "run=true" >> "${GITHUB_OUTPUT}"
-            exit 0
-          fi
-
-          should_run=false
-          while IFS= read -r f; do
-            [ -z "${f}" ] && continue
-            case "${f}" in
-              web/*|.github/workflows/ci.yml)
-                should_run=true
-                break
-                ;;
-            esac
-          done <<< "${files}"
-
-          echo "run=${should_run}" >> "${GITHUB_OUTPUT}"
-          if [ "${should_run}" != "true" ]; then
-            echo "No web changes detected; skipping web checks."
-          fi
+        run: echo "No web changes detected; skipping web checks."
       - uses: actions/checkout@v7
-        if: steps.detect.outputs.run == 'true'
+        if: needs.detect-changes.outputs.web == 'true'
       - uses: actions/setup-node@v7
-        if: steps.detect.outputs.run == 'true'
+        if: needs.detect-changes.outputs.web == 'true'
         with:
           node-version: '24'
           package-manager-cache: false
       - uses: oven-sh/setup-bun@v2
-        if: steps.detect.outputs.run == 'true'
+        if: needs.detect-changes.outputs.web == 'true'
       - name: Cache Bun package store
-        if: steps.detect.outputs.run == 'true'
+        if: needs.detect-changes.outputs.web == 'true'
         uses: actions/cache@v6
         with:
           path: ~/.bun/install/cache
@@ -578,7 +427,7 @@ jobs:
           restore-keys: |
             bun-install-cache-${{ runner.os }}-
       - name: Cache Nuxt build assets
-        if: steps.detect.outputs.run == 'true'
+        if: needs.detect-changes.outputs.web == 'true'
         uses: actions/cache@v6
         with:
           path: web/node_modules/.cache/nuxt
@@ -586,54 +435,27 @@ jobs:
           restore-keys: |
             nuxt-build-cache-${{ runner.os }}-
       - name: Install web dependencies
-        if: steps.detect.outputs.run == 'true'
+        if: needs.detect-changes.outputs.web == 'true'
         run: bun install --frozen-lockfile
       - name: Resolve Playwright version
         id: playwright-ver
-        if: steps.detect.outputs.run == 'true'
+        if: needs.detect-changes.outputs.web == 'true'
         run: echo "version=$(node -p "require(require.resolve('playwright-core/package.json')).version")" >> "${GITHUB_OUTPUT}"
       - name: Cache Playwright headless shell
         id: playwright-cache
-        if: steps.detect.outputs.run == 'true'
+        if: needs.detect-changes.outputs.web == 'true'
         uses: actions/cache@v6
         with:
           path: ~/.cache/ms-playwright
           key: playwright-shell-${{ runner.os }}-${{ steps.playwright-ver.outputs.version }}
       - name: Run static checks and unit tests in parallel
-        if: steps.detect.outputs.run == 'true'
-        shell: bash
-        run: |
-          set -euo pipefail
-          log_dir="${{ runner.temp }}/web-checks"
-          mkdir -p "${log_dir}"
-
-          declare -a names=("format:check" "lint" "lint:tailwind" "check:doctor" "test")
-          declare -a pids=()
-          for name in "${names[@]}"; do
-            log="${log_dir}/${name//:/-}.log"
-            bun run "${name}" > "${log}" 2>&1 &
-            pids+=("$!")
-          done
-
-          failed=0
-          for i in "${!names[@]}"; do
-            name="${names[$i]}"
-            log="${log_dir}/${name//:/-}.log"
-            rc=0
-            wait "${pids[$i]}" || rc=$?
-            if [ "${rc}" -eq 0 ]; then
-              echo "::group::bun run ${name} (PASS)"
-              cat "${log}"
-              echo "::endgroup::"
-            else
-              echo "::error::bun run ${name} failed (exit=${rc})"
-              cat "${log}"
-              failed=1
-            fi
-          done
-          exit "${failed}"
+        if: needs.detect-changes.outputs.web == 'true'
+        uses: ./.github/actions/run-bun-parallel
+        with:
+          scripts: format:check lint lint:tailwind check:doctor test
+          log-dir: ${{ runner.temp }}/web-checks
       - name: Build production Worker and prepare Playwright runtime in parallel
-        if: steps.detect.outputs.run == 'true'
+        if: needs.detect-changes.outputs.web == 'true'
         shell: bash
         env:
           PLAYWRIGHT_CACHE_HIT: ${{ steps.playwright-cache.outputs.cache-hit }}
@@ -693,7 +515,7 @@ jobs:
 
           [ "${build_rc}" -eq 0 ] && [ "${pw_rc}" -eq 0 ]
       - name: Restore Nuxt typecheck cache
-        if: steps.detect.outputs.run == 'true'
+        if: needs.detect-changes.outputs.web == 'true'
         uses: actions/cache@v6
         with:
           path: web/.nuxt/cache/typecheck
@@ -701,35 +523,8 @@ jobs:
           restore-keys: |
             nuxt-typecheck-${{ runner.os }}-${{ hashFiles('web/bun.lock') }}-
       - name: Run typecheck, wrangler dry-run, worker tests, and a11y audit in parallel
-        if: steps.detect.outputs.run == 'true'
-        shell: bash
-        run: |
-          set -euo pipefail
-          log_dir="${{ runner.temp }}/web-verify"
-          mkdir -p "${log_dir}"
-
-          declare -a names=("typecheck" "check:wrangler" "test:worker" "test:a11y")
-          declare -a pids=()
-          for name in "${names[@]}"; do
-            log="${log_dir}/${name//:/-}.log"
-            bun run "${name}" > "${log}" 2>&1 &
-            pids+=("$!")
-          done
-
-          failed=0
-          for i in "${!names[@]}"; do
-            name="${names[$i]}"
-            log="${log_dir}/${name//:/-}.log"
-            rc=0
-            wait "${pids[$i]}" || rc=$?
-            if [ "${rc}" -eq 0 ]; then
-              echo "::group::bun run ${name} (PASS)"
-              cat "${log}"
-              echo "::endgroup::"
-            else
-              echo "::error::bun run ${name} failed (exit=${rc})"
-              cat "${log}"
-              failed=1
-            fi
-          done
-          exit "${failed}"
+        if: needs.detect-changes.outputs.web == 'true'
+        uses: ./.github/actions/run-bun-parallel
+        with:
+          scripts: typecheck check:wrangler test:worker test:a11y
+          log-dir: ${{ runner.temp }}/web-verify

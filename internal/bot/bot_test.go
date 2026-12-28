@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"sync"
@@ -1537,13 +1538,23 @@ func TestSingleEngineModeMutualExclusion(t *testing.T) {
 	}))
 	defer srv.Close()
 
+	// Provide a stub non-executable chibi-worker binary so ChibiSupervisor is wired and invokes
+	// BeforeStart (EngineArbiter) right before spawn without launching any child process.
+	workerBin := filepath.Join(t.TempDir(), "chibi-worker-stub")
+	if err := os.WriteFile(workerBin, []byte("stub"), 0o600); err != nil {
+		t.Fatalf("write chibi worker stub: %v", err)
+	}
+
 	// SingleEngineMode enabled: respects cooldown, then unloads idle voicevox when Chibi attempts cold load.
 	b := NewBot(Config{
 		Voicevox: VoicevoxConfig{
 			Mode: speech.VoicevoxModeRemote,
 			URL:  srv.URL,
 		},
-		Chibi: ChibiConfig{ModelsDir: t.TempDir()},
+		Chibi: ChibiConfig{
+			ModelsDir: t.TempDir(),
+			WorkerBin: workerBin,
+		},
 		Residency: ResidencyConfig{
 			SingleEngineMode:     true,
 			SingleEngineCooldown: 50 * time.Millisecond,
@@ -1573,7 +1584,10 @@ func TestSingleEngineModeMutualExclusion(t *testing.T) {
 			Mode: speech.VoicevoxModeRemote,
 			URL:  srv.URL,
 		},
-		Chibi: ChibiConfig{ModelsDir: t.TempDir()},
+		Chibi: ChibiConfig{
+			ModelsDir: t.TempDir(),
+			WorkerBin: workerBin,
+		},
 		Residency: ResidencyConfig{
 			SingleEngineMode:     false,
 			SingleEngineCooldown: 10 * time.Millisecond,

@@ -477,7 +477,6 @@ func (b *Bot) Shutdown(ctx context.Context) error {
 	}
 	b.residency.Close()
 	b.router.Shutdown(ctx)
-	// Close Chibi before Open JTalk so Chibi stops borrowing the shared OpusEncoder pool before disposal.
 	_ = b.chibi.Close()
 	if err := b.openjtalk.Shutdown(ctx); err != nil {
 		b.logger.Warn("openjtalk shutdown incomplete", slog.Any("err", err))

@@ -104,14 +104,6 @@ func WithWakeupHTTPClient(client *http.Client) WakeupOption {
 	}
 }
 
-// WithWakeupAwakeTTL overrides how long VOICEVOX is assumed awake after a successful request,
-// skipping redundant GET /version probes during active conversations. Non-positive disables caching.
-func WithWakeupAwakeTTL(d time.Duration) WakeupOption {
-	return func(w *WakeupGate) {
-		w.awakeTTL = d
-	}
-}
-
 // WithWakeupClock overrides the clock used for awake-TTL tracking (primarily for tests).
 func WithWakeupClock(now func() time.Time) WakeupOption {
 	return func(w *WakeupGate) {
@@ -447,11 +439,6 @@ func (q *GuildQueue) Len() int {
 	q.mu.Lock()
 	defer q.mu.Unlock()
 	return len(q.items)
-}
-
-// Wait blocks until an item is available or ctx is cancelled.
-func (q *GuildQueue) Wait(ctx context.Context) (UtteranceTask, bool) {
-	return q.WaitOrStop(ctx, nil)
 }
 
 // WaitOrStop blocks until an item is available, stopCh is closed, or ctx is cancelled.

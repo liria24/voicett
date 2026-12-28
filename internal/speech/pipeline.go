@@ -478,17 +478,6 @@ func (p *Pipeline) SetAutoReadVCChat(guildID snowflake.ID, enabled bool) {
 	p.mu.Unlock()
 }
 
-// ShouldReadChannel reports whether messages posted in channelID should be spoken for guildID.
-func (p *Pipeline) ShouldReadChannel(guildID, channelID snowflake.ID) bool {
-	p.mu.RLock()
-	defer p.mu.RUnlock()
-	sess, ok := p.sessions[guildID]
-	if !ok {
-		return false
-	}
-	return ShouldMonitorChannel(sess.voiceChannelID, sess.textChannelID, channelID, sess.autoReadVCChat)
-}
-
 // MonitoredChannels returns (voiceChannelID, textChannelID, connected) for guildID.
 func (p *Pipeline) MonitoredChannels(guildID snowflake.ID) (snowflake.ID, snowflake.ID, bool) {
 	p.mu.RLock()

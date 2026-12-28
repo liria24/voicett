@@ -455,7 +455,7 @@ func TestVoicevoxSupervisorLifecycleCoalescingStoppingAndRetries(t *testing.T) {
 	}
 
 	// 5. VoicevoxClient embedded mode: 503 worker_draining retries ONCE and recovers; 429 does NOT restart.
-	vv := NewVoicevoxClient("", nil, nil, nil, WithVoicevoxSupervisor(sup))
+	vv := NewVoicevoxClient("", nil, nil, WithVoicevoxSupervisor(sup))
 	_ = os.WriteFile(behFile, []byte("503_once"), 0o600)
 	if blob, err := vv.SynthesizeRaw(context.Background(), SynthesisRequest{Text: "リカバリ", StyleID: 3}); err != nil || len(blob) == 0 {
 		t.Fatalf("expected 503 worker_draining recovery, got len=%d err=%v", len(blob), err)
@@ -679,7 +679,7 @@ func TestVoicevoxSupervisorIdleAutoExitAndColdStartRecovery(t *testing.T) {
 		_ = sup.Shutdown(sCtx)
 	}()
 
-	vv := NewVoicevoxClient("", nil, nil, nil, WithVoicevoxSupervisor(sup))
+	vv := NewVoicevoxClient("", nil, nil, WithVoicevoxSupervisor(sup))
 
 	// 1. Initial synthesis spawns PID #1.
 	blob1, err := vv.SynthesizeRaw(context.Background(), SynthesisRequest{Text: "初回テスト", StyleID: 3})
@@ -743,7 +743,7 @@ func TestVoicevoxSupervisorDelayedPrewarmCanceledOnZeroVCStopsAfterGrace(t *test
 		_ = sup.Shutdown(sCtx)
 	}()
 
-	vv := NewVoicevoxClient("", nil, nil, nil, WithVoicevoxSupervisor(sup))
+	vv := NewVoicevoxClient("", nil, nil, WithVoicevoxSupervisor(sup))
 	if err := sup.EnsureRunning(context.Background()); err != nil {
 		t.Fatalf("EnsureRunning: %v", err)
 	}
@@ -990,7 +990,7 @@ func TestSupervisorBeforeStoppedSerializesBeforeRespawn(t *testing.T) {
 		})
 	}
 
-	vv := NewVoicevoxClient("", nil, nil, nil, WithVoicevoxSupervisor(sup))
+	vv := NewVoicevoxClient("", nil, nil, WithVoicevoxSupervisor(sup))
 	if _, err := vv.SynthesizeRaw(context.Background(), SynthesisRequest{Text: "フックテスト", StyleID: 3}); err != nil {
 		t.Fatalf("initial SynthesizeRaw: %v", err)
 	}
@@ -1059,7 +1059,7 @@ func TestWSS02HealthReadyDoesNotResetCrashCountAndTTSCrashAppliesBackoff(t *test
 		_ = sup.Shutdown(sCtx)
 	}()
 
-	vv := NewVoicevoxClient("", nil, nil, nil, WithVoicevoxSupervisor(sup))
+	vv := NewVoicevoxClient("", nil, nil, WithVoicevoxSupervisor(sup))
 
 	// Call #1: child #1 passes /health then crashes (exit 2) on /v1/tts -> RecoverFromError records failure,
 	// waits initial backoff (~120ms), spawns child #2 (which passes /health WITHOUT resetting crashCount!),
@@ -1256,7 +1256,7 @@ func TestWSSP05SyncCatalogIfNeededAppliesFailureBackoff(t *testing.T) {
 	}
 
 	cat := NewSpeakerCatalog(nil, nil)
-	vv := NewVoicevoxClient(srv.URL, nil, nil, nil,
+	vv := NewVoicevoxClient(srv.URL, nil, nil,
 		WithSpeakerCatalog(cat),
 		WithVoicevoxClock(clock),
 	)
@@ -1338,7 +1338,7 @@ func TestWSSP07VoicevoxBeforeLoadCoalescedAndSkippedWhenRunning(t *testing.T) {
 	}()
 
 	var beforeLoadCalls atomic.Int32
-	vv := NewVoicevoxClient("", nil, nil, nil,
+	vv := NewVoicevoxClient("", nil, nil,
 		WithVoicevoxSupervisor(sup),
 		WithVoicevoxMaxConcurrency(4),
 		WithVoicevoxBeforeLoad(func(_ context.Context) {

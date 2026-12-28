@@ -39,7 +39,6 @@ type chibiWorkerEngine interface {
 		speed float64,
 		pitchSemitones float64,
 		gain float64,
-		startResponse func(),
 		writeChunk func([]byte) error,
 	) error
 	Close() error
@@ -154,7 +153,6 @@ func (s *workerServer) handleTTS(w http.ResponseWriter, r *http.Request) {
 		speed,
 		pitch,
 		gain,
-		nil,
 		opusWriter.WriteChunk,
 	)
 	if err != nil {
@@ -167,10 +165,6 @@ func (s *workerServer) handleTTS(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	opusWriter.Finish()
-}
-
-func newWorkerHTTPServer(handler http.Handler) *http.Server {
-	return workerkit.NewHTTPServer(handler)
 }
 
 func main() {

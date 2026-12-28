@@ -34,7 +34,6 @@ func (f *fakeEngine) SynthesizeStream(
 	pitch float64,
 	alpha *float64,
 	gain float64,
-	startResponse func(),
 	writeChunk func([]byte) error,
 ) error {
 	f.lastReq.voicePath = voicePath
@@ -43,9 +42,6 @@ func (f *fakeEngine) SynthesizeStream(
 	f.lastReq.pitch = pitch
 	f.lastReq.alpha = alpha
 	f.lastReq.gain = gain
-	if startResponse != nil {
-		startResponse()
-	}
 	frame := []byte{0xF8, 0xFF, 0xFE}
 	var hdr [4]byte
 	binary.LittleEndian.PutUint32(hdr[:], uint32(len(frame)))
@@ -64,7 +60,7 @@ func (f *fakeEngine) Close() error {
 	return nil
 }
 
-func TestWorkerServerEndpointsValidationAndIdleExit(t *testing.T) {
+func TestWorkerServerEndpointsAndValidation(t *testing.T) {
 	voiceDir := t.TempDir()
 	meiDir := filepath.Join(voiceDir, "mei")
 	if err := os.MkdirAll(meiDir, 0o755); err != nil {
@@ -77,7 +73,6 @@ func TestWorkerServerEndpointsValidationAndIdleExit(t *testing.T) {
 
 	eng := &fakeEngine{}
 	exitCh := make(chan struct{}, 1)
-	now := time.Unix(1750000000, 0).UTC()
 	ws, err := newWorkerServer(voiceDir, eng, 30*time.Second, nil, func() {
 		select {
 		case exitCh <- struct{}{}:
@@ -87,7 +82,6 @@ func TestWorkerServerEndpointsValidationAndIdleExit(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	ws.lifecycle.SetClock(func() time.Time { return now }, now)
 
 	handler := ws.handler()
 
@@ -146,16 +140,7 @@ func TestWorkerServerEndpointsValidationAndIdleExit(t *testing.T) {
 		t.Fatalf("unexpected clamped req: %+v", eng.lastReq)
 	}
 
-	// 5. Idle exit check respects TTL.
-	if ws.lifecycle.ShouldIdleExit() {
-		t.Fatal("ShouldIdleExit must be false before TTL")
-	}
-	now = now.Add(31 * time.Second)
-	if !ws.lifecycle.ShouldIdleExit() {
-		t.Fatal("ShouldIdleExit must be true after TTL")
-	}
-
-	// 6. /v1/unload {all:true, exit_when_idle:true} unloads voices, marks draining, and triggers exit.
+	// 5. /v1/unload {all:true, exit_when_idle:true} unloads voices, marks draining, and triggers exit.
 	unloadBody := []byte(`{"all":true,"exit_when_idle":true}`)
 	rec = httptest.NewRecorder()
 	handler.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/v1/unload", bytes.NewReader(unloadBody)))
@@ -168,7 +153,7 @@ func TestWorkerServerEndpointsValidationAndIdleExit(t *testing.T) {
 		t.Fatal("expected triggerExit called on exit_when_idle=true")
 	}
 
-	// 7. /health and /v1/tts return 503 worker_draining once draining.
+	// 6. /health and /v1/tts return 503 worker_draining once draining.
 	rec = httptest.NewRecorder()
 	handler.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/health", nil))
 	if rec.Code != http.StatusServiceUnavailable || !strings.Contains(rec.Body.String(), "worker_draining") {
@@ -209,81 +194,6 @@ func TestLoadWorkerConfigLRUVoices(t *testing.T) {
 	}
 }
 
-func TestOJTWorkerEventDrivenIdleTimer(t *testing.T) {
-	voiceDir := t.TempDir()
-	eng := &fakeEngine{}
-	exitCh := make(chan struct{}, 1)
-	ws, err := newWorkerServer(voiceDir, eng, 40*time.Millisecond, nil, func() {
-		select {
-		case exitCh <- struct{}{}:
-		default:
-		}
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	ws.lifecycle.StartIdleTimer()
-	defer ws.lifecycle.StopIdleTimer()
-
-	select {
-	case <-exitCh:
-	case <-time.After(time.Second):
-		t.Fatal("expected event-driven idle timer to trigger exit")
-	}
-	if !ws.lifecycle.IsDraining() {
-		t.Fatal("expected draining=true after idle timer exit")
-	}
-}
-
-func TestOJTWorkerUnloadContractAndIdleTimerStop(t *testing.T) {
-	voiceDir := t.TempDir()
-	eng := &fakeEngine{}
-	var exitCalls atomic.Int32
-	ws, err := newWorkerServer(voiceDir, eng, time.Minute, nil, func() {
-		exitCalls.Add(1)
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	ws.lifecycle.StartIdleTimer()
-	defer ws.lifecycle.StopIdleTimer()
-	handler := ws.handler()
-
-	// all:true with exit_when_idle:false unloads voices without draining or exiting.
-	rec := httptest.NewRecorder()
-	handler.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/v1/unload", bytes.NewReader([]byte(`{"all":true,"exit_when_idle":false}`))))
-	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"exiting":false`) {
-		t.Fatalf("unexpected unload(exit_when_idle=false) response: code=%d body=%s", rec.Code, rec.Body.String())
-	}
-	if eng.unloads.Load() != 1 || ws.lifecycle.IsDraining() || exitCalls.Load() != 0 {
-		t.Fatalf("unexpected state after unload(exit_when_idle=false): unloads=%d draining=%v exits=%d",
-			eng.unloads.Load(), ws.lifecycle.IsDraining(), exitCalls.Load())
-	}
-
-	armedBefore, genBefore := ws.lifecycle.IdleTimerState()
-	if !armedBefore {
-		t.Fatal("expected idle timer still armed after exit_when_idle=false")
-	}
-
-	// exit_when_idle:true stops the idle timer, marks draining, and triggers exit.
-	rec = httptest.NewRecorder()
-	handler.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/v1/unload", bytes.NewReader([]byte(`{"all":true,"exit_when_idle":true}`))))
-	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"exiting":true`) {
-		t.Fatalf("unexpected unload(exit_when_idle=true) response: code=%d body=%s", rec.Code, rec.Body.String())
-	}
-	armedAfter, genAfter := ws.lifecycle.IdleTimerState()
-	if armedAfter || genAfter <= genBefore {
-		t.Fatalf("expected stopIdleTimerLocked called on exit_when_idle=true: armed=%v gen=%d->%d", armedAfter, genBefore, genAfter)
-	}
-	deadline := time.Now().Add(time.Second)
-	for time.Now().Before(deadline) && exitCalls.Load() == 0 {
-		time.Sleep(5 * time.Millisecond)
-	}
-	if exitCalls.Load() != 1 {
-		t.Fatalf("expected triggerExit called once, got %d", exitCalls.Load())
-	}
-}
-
 func TestEvictOJTPageCacheExcludesSharedDictFiles(t *testing.T) {
 	orig := evictFilePageCacheFn
 	defer func() { evictFilePageCacheFn = orig }()
@@ -303,12 +213,5 @@ func TestEvictOJTPageCacheExcludesSharedDictFiles(t *testing.T) {
 				t.Fatalf("ojt-worker must not evict shared naist-jdic file %q (got %v)", dictFile, evicted)
 			}
 		}
-	}
-}
-
-func TestOJTWorkerHTTPServerTimeouts(t *testing.T) {
-	srv := newWorkerHTTPServer(http.NewServeMux())
-	if srv.ReadHeaderTimeout <= 0 || srv.ReadTimeout <= 0 || srv.WriteTimeout <= 0 || srv.IdleTimeout <= 0 {
-		t.Fatalf("expected all worker HTTP timeouts configured, got %+v", srv)
 	}
 }

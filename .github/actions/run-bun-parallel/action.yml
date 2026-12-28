@@ -1,0 +1,53 @@
+name: Run bun scripts in parallel
+description: Runs a whitespace-separated list of bun package scripts in parallel and emits grouped GitHub Actions logs.
+
+inputs:
+  scripts:
+    description: Whitespace-separated list of bun script names to run in parallel
+    required: true
+  log-dir:
+    description: Directory for per-script log files
+    required: true
+  working-directory:
+    description: Working directory in which to run bun
+    required: false
+    default: web
+
+runs:
+  using: composite
+  steps:
+    - name: Run bun scripts in parallel
+      shell: bash
+      working-directory: ${{ inputs.working-directory }}
+      env:
+        SCRIPTS: ${{ inputs.scripts }}
+        LOG_DIR: ${{ inputs.log-dir }}
+      run: |
+        set -euo pipefail
+        mkdir -p "${LOG_DIR}"
+
+        read -r -a names <<< "${SCRIPTS}"
+        declare -a pids=()
+        for name in "${names[@]}"; do
+          log="${LOG_DIR}/${name//:/-}.log"
+          bun run "${name}" > "${log}" 2>&1 &
+          pids+=("$!")
+        done
+
+        failed=0
+        for i in "${!names[@]}"; do
+          name="${names[$i]}"
+          log="${LOG_DIR}/${name//:/-}.log"
+          rc=0
+          wait "${pids[$i]}" || rc=$?
+          if [ "${rc}" -eq 0 ]; then
+            echo "::group::bun run ${name} (PASS)"
+            cat "${log}"
+            echo "::endgroup::"
+          else
+            echo "::error::bun run ${name} failed (exit=${rc})"
+            cat "${log}"
+            failed=1
+          fi
+        done
+        exit "${failed}"

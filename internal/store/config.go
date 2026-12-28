@@ -342,16 +342,6 @@ func (s *Store) ListDictEntries(ctx context.Context, guildID string) ([]DictEntr
 	})
 }
 
-// CountDictEntries returns the number of dictionary rules registered for guildID.
-func (s *Store) CountDictEntries(ctx context.Context, guildID string) (int, error) {
-	var count int
-	err := s.main.reader.QueryRowContext(ctx,
-		`SELECT COUNT(*) FROM dict_entries WHERE guild_id = ?;`,
-		guildID,
-	).Scan(&count)
-	return count, err
-}
-
 // UpsertDictEntry inserts or updates a guild dictionary rule and returns the persisted row including EntryID.
 func (s *Store) UpsertDictEntry(ctx context.Context, entry DictEntry) (DictEntry, error) {
 	now := entry.UpdatedAt

@@ -17,6 +17,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/liria24/voicett/internal/pagecache"
 )
 
 const (
@@ -114,15 +116,15 @@ func (s *VoicevoxSupervisor) evictPostExitPageCache() {
 		LogCgroupMemoryDiagnostic(s.logger, "voicevox_burst_worker_exited")
 		return
 	}
-	EvictFilePageCache(s.cfg.BinaryPath, false)
-	EvictGlobPageCache(
+	pagecache.EvictFile(s.cfg.BinaryPath, false)
+	pagecache.EvictGlob(
 		"/usr/local/lib/libvoicevox_core.so*",
 		"/usr/local/lib/libvoicevox_onnxruntime.so*",
 	)
-	EvictDirPageCache(s.cfg.ModelsDir, []string{".vvm"}, false)
+	pagecache.EvictDir(s.cfg.ModelsDir, []string{".vvm"}, false)
 	// syncFirst=true provides defense-in-depth so freshly downloaded lazy VVMs on OverlayFS
 	// are flushed before POSIX_FADV_DONTNEED even against older voicevox-go releases (<= 0.6.0).
-	EvictDirPageCache(s.ResolvedCacheDir(), []string{".vvm"}, true)
+	pagecache.EvictDir(s.ResolvedCacheDir(), []string{".vvm"}, true)
 	evictOpenJTalkDictIfPeerStopped(s.cfg.OpenJTalkDicDir, s.peerState)
 	LogCgroupMemoryDiagnostic(s.logger, "voicevox_worker_exited")
 }
@@ -389,9 +391,9 @@ func (s *VoicevoxSupervisor) DumpSpeakers(ctx context.Context) ([]Style, error) 
 	runErr := cmd.Run()
 	// Evict binary/library/model page cache populated during startup --dump-speakers.
 	if s.State() == StateStopped {
-		EvictFilePageCache(s.cfg.BinaryPath, false)
-		EvictGlobPageCache("/usr/local/lib/libvoicevox_core.so*", "/usr/local/lib/libvoicevox_onnxruntime.so*")
-		EvictDirPageCache(s.cfg.ModelsDir, []string{".vvm"}, false)
+		pagecache.EvictFile(s.cfg.BinaryPath, false)
+		pagecache.EvictGlob("/usr/local/lib/libvoicevox_core.so*", "/usr/local/lib/libvoicevox_onnxruntime.so*")
+		pagecache.EvictDir(s.cfg.ModelsDir, []string{".vvm"}, false)
 	}
 	if runErr != nil {
 		tail := strings.TrimSpace(stderr.String())

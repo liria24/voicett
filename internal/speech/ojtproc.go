@@ -9,6 +9,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/liria24/voicett/internal/pagecache"
 )
 
 const (
@@ -72,8 +74,8 @@ func (s *OpenJTalkSupervisor) peerState() SupervisorState {
 }
 
 func (s *OpenJTalkSupervisor) evictPostExitPageCache() {
-	EvictFilePageCache(s.cfg.BinaryPath, false)
-	EvictDirPageCache(s.cfg.VoiceDir, []string{".htsvoice"}, false)
+	pagecache.EvictFile(s.cfg.BinaryPath, false)
+	pagecache.EvictDir(s.cfg.VoiceDir, []string{".htsvoice"}, false)
 	evictOpenJTalkDictIfPeerStopped(s.cfg.DicDir, s.peerState)
 	LogCgroupMemoryDiagnostic(s.logger, "ojt_worker_exited")
 }

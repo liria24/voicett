@@ -13,7 +13,6 @@ import (
 	"time"
 	"unicode/utf8"
 
-	"github.com/liria24/voicett/internal/store"
 	"golang.org/x/sync/singleflight"
 )
 
@@ -53,8 +52,6 @@ type VoicevoxClient struct {
 	wakeup       *WakeupGate
 	catalog      *SpeakerCatalog
 	prewarm      *PrewarmTracker
-	store        store.AudioCacheStore
-	maxCache     int64
 	catalogTTL   time.Duration
 	logger       *slog.Logger
 	nowFn        func() time.Time
@@ -80,15 +77,6 @@ type VoicevoxClient struct {
 
 // VoicevoxOption customizes VoicevoxClient.
 type VoicevoxOption func(*VoicevoxClient)
-
-// WithCacheLimit overrides the byte ceiling in tts_cache.db.
-func WithCacheLimit(maxBytes int64) VoicevoxOption {
-	return func(c *VoicevoxClient) {
-		if maxBytes > 0 {
-			c.maxCache = maxBytes
-		}
-	}
-}
 
 // WithVoicevoxHTTPClient overrides the HTTP client shared with WakeupGate.
 func WithVoicevoxHTTPClient(client *http.Client) VoicevoxOption {
@@ -179,11 +167,10 @@ func WithVoicevoxMaxConcurrency(maxConc int) VoicevoxOption {
 	}
 }
 
-// NewVoicevoxClient creates a voicevox-go client backed by WakeupGate and tts_cache.db.
+// NewVoicevoxClient creates a voicevox-go client backed by WakeupGate or an embedded supervisor/pool.
 func NewVoicevoxClient(
 	baseURL string,
 	wakeup *WakeupGate,
-	st store.AudioCacheStore,
 	logger *slog.Logger,
 	opts ...VoicevoxOption,
 ) *VoicevoxClient {
@@ -198,8 +185,6 @@ func NewVoicevoxClient(
 		baseURL:                   strings.TrimRight(strings.TrimSpace(baseURL), "/"),
 		httpClient:                client,
 		wakeup:                    wakeup,
-		store:                     st,
-		maxCache:                  DefaultTTSCacheMaxBytes,
 		catalogTTL:                defaultCatalogSyncTTL,
 		catalogSyncInitialBackoff: defaultCatalogSyncInitialBackoff,
 		catalogSyncMaxBackoff:     defaultCatalogSyncMaxBackoff,
@@ -221,17 +206,6 @@ func NewVoicevoxClient(
 // Name returns ProviderVoicevox.
 func (c *VoicevoxClient) Name() string {
 	return ProviderVoicevox
-}
-
-// Synthesize is a convenience wrapper routing through tts_cache.db and VoicevoxClient.
-func (c *VoicevoxClient) Synthesize(ctx context.Context, req SynthesisRequest) ([]byte, bool, error) {
-	req.Provider = ProviderVoicevox
-	r := NewRouter(c.store, c.logger, []RouterOption{
-		WithRouterCacheLimit(c.maxCache),
-		WithRouterClock(c.nowFn),
-		WithSyncCacheWrites(),
-	}, c)
-	return r.Synthesize(ctx, req)
 }
 
 type v1TTSRequest struct {

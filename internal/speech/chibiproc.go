@@ -7,6 +7,8 @@ import (
 	"os/exec"
 	"strings"
 	"time"
+
+	"github.com/liria24/voicett/internal/pagecache"
 )
 
 const (
@@ -46,8 +48,8 @@ type ChibiSupervisor struct {
 }
 
 func (s *ChibiSupervisor) evictPostExitPageCache() {
-	EvictFilePageCache(s.cfg.BinaryPath, false)
-	EvictDirPageCache(s.cfg.ModelsDir, []string{".gguf", ".tsv"}, false)
+	pagecache.EvictFile(s.cfg.BinaryPath, false)
+	pagecache.EvictDir(s.cfg.ModelsDir, []string{".gguf", ".tsv"}, false)
 	LogCgroupMemoryDiagnostic(s.logger, "chibi_worker_exited")
 }
 

@@ -29,15 +29,12 @@ func TestNativeEngineSynthesizeStreamAndLRUEviction(t *testing.T) {
 	defer func() { _ = eng.Close() }()
 
 	var out bytes.Buffer
-	started := false
-	err = eng.SynthesizeStream(meiNormal, "テスト音声です", 1.0, 0.0, nil, 0.40, func() {
-		started = true
-	}, func(chunk []byte) error {
+	err = eng.SynthesizeStream(meiNormal, "テスト音声です", 1.0, 0.0, nil, 0.40, func(chunk []byte) error {
 		out.Write(chunk)
 		return nil
 	})
-	if err != nil || !started || out.Len() == 0 {
-		t.Fatalf("first synthesis failed: started=%v len=%d err=%v", started, out.Len(), err)
+	if err != nil || out.Len() == 0 {
+		t.Fatalf("first synthesis failed: len=%d err=%v", out.Len(), err)
 	}
 	validateStream(t, out.Bytes())
 	if got := eng.cachedVoiceCount(); got != 1 {
@@ -47,7 +44,7 @@ func TestNativeEngineSynthesizeStreamAndLRUEviction(t *testing.T) {
 	// Loading a second voice with maxVoices=1 must evict the first.
 	alpha := 0.55
 	out.Reset()
-	err = eng.SynthesizeStream(meiHappy, "二つ目の声です", 1.1, 1.0, &alpha, 0.40, nil, func(chunk []byte) error {
+	err = eng.SynthesizeStream(meiHappy, "二つ目の声です", 1.1, 1.0, &alpha, 0.40, func(chunk []byte) error {
 		out.Write(chunk)
 		return nil
 	})

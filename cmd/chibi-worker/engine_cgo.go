@@ -282,7 +282,6 @@ func (e *nativeChibiWorkerEngine) SynthesizeStream(
 	speed float64,
 	pitchSemitones float64,
 	gain float64,
-	startResponse func(),
 	writeChunk func([]byte) error,
 ) error {
 	if text == "" {
@@ -338,10 +337,6 @@ func (e *nativeChibiWorkerEngine) SynthesizeStream(
 
 	if ctl := C.chibi_reset_opus_encoder(slot.opusEnc); ctl != C.OPUS_OK {
 		return fmt.Errorf("opus reset failed (code=%d)", int(ctl))
-	}
-
-	if startResponse != nil {
-		startResponse()
 	}
 
 	fGain := float32(0)

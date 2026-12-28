@@ -5,17 +5,12 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"io"
 	"log/slog"
-	"math"
 	"os"
-	"path/filepath"
 	"strings"
 	"sync"
 	"time"
 	"unicode/utf8"
-
-	"golang.org/x/sync/singleflight"
 )
 
 const (
@@ -27,12 +22,11 @@ const (
 	DefaultChibiStopGrace       = 3 * time.Second
 	DefaultSingleEngineCooldown = 20 * time.Second
 	DefaultChibiMaxConc         = 2
-	defaultChibiPitchRange      = 1.0
-	chibiExpectedRate           = 24000
 )
 
-// ChibiConfig configures the lazy-loaded Chibi-TTS + Chibi-Yomi provider (out-of-process
-// chibi-worker subprocess when WorkerBin is present, or in-process CGO/test opener otherwise).
+var errChibiWorkerUnavailable = errors.New("chibi: chibi-worker binary is not configured")
+
+// ChibiConfig configures the lazy-loaded out-of-process Chibi-TTS + Chibi-Yomi provider.
 type ChibiConfig struct {
 	ModelsDir      string
 	WorkerBin      string
@@ -44,45 +38,25 @@ type ChibiConfig struct {
 	StopGrace      time.Duration
 	MaxConcurrency int
 	LogLevel       slog.Level
-	OpusEncoder    OpusEncoder
 	BeforeLoad     func(ctx context.Context)
 
 	supervisor *ChibiSupervisor
-	opener     chibiOpener
 	nowFn      func() time.Time
 }
 
 // ChibiProvider synthesizes Japanese speech using Chibi-TTS + Chibi-Yomi via the on-demand
-// `chibi-worker` UDS subprocess when available (or in-process mmap fallback), automatically
-// unloading/exiting after idle TTL or zero active voice channels.
+// `chibi-worker` UDS subprocess, automatically exiting after idle TTL or zero active voice channels.
 type ChibiProvider struct {
-	ttsPath     string
-	yomiPath    string
-	wordsPath   string
-	idleTTL     time.Duration
-	stopGrace   time.Duration
-	sem         chan struct{}
-	encoder     OpusEncoder
-	ownsEncoder bool
-	supervisor  *ChibiSupervisor
-	beforeLoad  func(ctx context.Context)
-	opener      chibiOpener
-	nowFn       func() time.Time
-	logger      *slog.Logger
-
-	loadSF singleflight.Group
+	sem        chan struct{}
+	supervisor *ChibiSupervisor
+	nowFn      func() time.Time
+	logger     *slog.Logger
 
 	mu            sync.Mutex
-	engine        chibiEngine
 	inFlight      int
 	synthInFlight int
 	lastActivity  time.Time
-	unloadPending bool
 	closed        bool
-	idleTimer     *time.Timer
-	idleGen       uint64
-	stopTimer     *time.Timer
-	stopGen       uint64
 }
 
 // NewChibiProvider creates a ChibiProvider in unloaded state (zero mapped model memory).
@@ -106,29 +80,14 @@ func NewChibiProvider(cfg ChibiConfig, logger *slog.Logger) *ChibiProvider {
 	if maxConc < 1 || maxConc > 4 {
 		maxConc = DefaultChibiMaxConc
 	}
-	enc := cfg.OpusEncoder
-	ownsEnc := false
-	if enc == nil {
-		enc = NewOpusEncoder()
-		ownsEnc = true
-	}
-	opener := cfg.opener
-	if opener == nil {
-		opener = openNativeChibiEngine
-	}
 	nowFn := cfg.nowFn
 	if nowFn == nil {
 		nowFn = time.Now
 	}
 
-	wordsPath := ""
-	if wordsFile != "none" && wordsFile != "" {
-		wordsPath = filepath.Join(modelsDir, wordsFile)
-	}
-
 	l := logger.With(slog.String("component", "speech-chibi"))
 	sup := cfg.supervisor
-	if sup == nil && cfg.opener == nil {
+	if sup == nil {
 		if wb := strings.TrimSpace(cfg.WorkerBin); wb != "" && !strings.EqualFold(wb, "none") {
 			if fi, err := os.Stat(wb); err == nil && !fi.IsDir() {
 				sup = NewChibiSupervisor(ChibiSupervisorConfig{
@@ -143,7 +102,7 @@ func NewChibiProvider(cfg ChibiConfig, logger *slog.Logger) *ChibiProvider {
 					LogLevel:      cfg.LogLevel,
 				}, logger)
 			} else {
-				l.Debug("chibi-worker binary not found; falling back to in-process chibi engine", slog.String("worker_bin", wb))
+				l.Debug("chibi-worker binary not found; chibi provider unavailable", slog.String("worker_bin", wb))
 			}
 		}
 	}
@@ -153,19 +112,10 @@ func NewChibiProvider(cfg ChibiConfig, logger *slog.Logger) *ChibiProvider {
 	}
 
 	return &ChibiProvider{
-		ttsPath:     filepath.Join(modelsDir, ttsFile),
-		yomiPath:    filepath.Join(modelsDir, yomiFile),
-		wordsPath:   wordsPath,
-		idleTTL:     idleTTL,
-		stopGrace:   stopGrace,
-		sem:         make(chan struct{}, maxConc),
-		encoder:     enc,
-		ownsEncoder: ownsEnc,
-		supervisor:  sup,
-		beforeLoad:  cfg.BeforeLoad,
-		opener:      opener,
-		nowFn:       nowFn,
-		logger:      l,
+		sem:        make(chan struct{}, maxConc),
+		supervisor: sup,
+		nowFn:      nowFn,
+		logger:     l,
 	}
 }
 
@@ -179,7 +129,7 @@ func (p *ChibiProvider) UsingWorker() bool {
 	return p != nil && p.supervisor != nil
 }
 
-// Supervisor returns the managed ChibiSupervisor (nil when using in-process fallback).
+// Supervisor returns the managed ChibiSupervisor (nil when chibi-worker is not configured).
 func (p *ChibiProvider) Supervisor() *ChibiSupervisor {
 	if p == nil {
 		return nil
@@ -187,18 +137,9 @@ func (p *ChibiProvider) Supervisor() *ChibiSupervisor {
 	return p.supervisor
 }
 
-// IsLoaded reports whether Chibi models are currently mapped (or chibi-worker is running).
+// IsLoaded reports whether chibi-worker is currently running.
 func (p *ChibiProvider) IsLoaded() bool {
-	if p == nil {
-		return false
-	}
-	if p.supervisor != nil {
-		return p.supervisor.IsRunning()
-	}
-	p.mu.Lock()
-	loaded := p.engine != nil
-	p.mu.Unlock()
-	return loaded
+	return p != nil && p.supervisor != nil && p.supervisor.IsRunning()
 }
 
 // IsBusy reports whether a Chibi synthesis call is currently in flight without waking the worker.
@@ -212,23 +153,31 @@ func (p *ChibiProvider) IsBusy() bool {
 	return busy
 }
 
-// Prewarm loads the Chibi models on demand without blocking on synthesis, then arms the idle timer.
+func (p *ChibiProvider) isClosed() bool {
+	p.mu.Lock()
+	closed := p.closed
+	p.mu.Unlock()
+	return closed
+}
+
+// Prewarm starts chibi-worker on demand without blocking on synthesis.
 func (p *ChibiProvider) Prewarm(ctx context.Context) error {
 	if p == nil {
 		return nil
 	}
-	if p.supervisor != nil {
-		return p.prewarmWorker(ctx)
-	}
-	eng, release, err := p.ensureLoaded(ctx)
-	if err != nil {
+	if err := ctx.Err(); err != nil {
 		return err
 	}
-	release(eng, true)
-	return nil
+	if p.isClosed() {
+		return errors.New("chibi: provider is closed")
+	}
+	if p.supervisor == nil {
+		return errChibiWorkerUnavailable
+	}
+	return p.prewarmWorker(ctx)
 }
 
-// SynthesizeRaw synthesizes a single normalized text chunk into 4-byte LE length-prefixed 48 kHz Opus frames.
+// SynthesizeRaw synthesizes a single normalized text chunk into 4-byte LE length-prefixed 24 kHz Opus frames.
 func (p *ChibiProvider) SynthesizeRaw(ctx context.Context, req SynthesisRequest) ([]byte, error) {
 	norm := req
 	norm.Provider = ProviderChibi
@@ -252,389 +201,58 @@ func (p *ChibiProvider) SynthesizeRaw(ctx context.Context, req SynthesisRequest)
 		return nil, ctx.Err()
 	}
 
-	if p.supervisor != nil {
-		return p.synthesizeViaWorker(ctx, text, norm)
+	if p.isClosed() {
+		return nil, errors.New("chibi: provider is closed")
 	}
-
-	eng, release, err := p.ensureLoaded(ctx)
-	if err != nil {
-		return nil, err
+	if p.supervisor == nil {
+		return nil, errChibiWorkerUnavailable
 	}
-	p.mu.Lock()
-	p.synthInFlight++
-	p.mu.Unlock()
-	defer func() {
-		p.mu.Lock()
-		if p.synthInFlight > 0 {
-			p.synthInFlight--
-		}
-		p.mu.Unlock()
-	}()
-	defer release(eng, true)
-
-	voiceIdx := resolveChibiVoiceIndex(eng.Voices(), norm.VoiceID)
-	pitchShift := float32(norm.PitchScale * math.Ln2 / 12.0)
-
-	if sr := eng.SampleRate(); sr != 0 && sr != chibiExpectedRate {
-		return nil, fmt.Errorf("chibi: unexpected sample rate %d (expected %d)", sr, chibiExpectedRate)
-	}
-	gain := EffectiveVolumeGain(norm.VolumePercent)
-	synthStart := p.nowFn()
-	if opusEng, ok := eng.(chibiOpusSynthesizer); ok {
-		opusBlob, err := opusEng.SynthesizeToOpus(text, voiceIdx, float32(norm.SpeedScale), pitchShift, defaultChibiPitchRange, 0, gain, p.encoder)
-		if err != nil {
-			return nil, fmt.Errorf("chibi synthesize: %w", err)
-		}
-		if sink := metricsSinkFromContext(ctx); sink != nil {
-			sink.SynthMs = p.nowFn().Sub(synthStart).Milliseconds()
-		}
-		return opusBlob, nil
-	}
-
-	samples, err := eng.Synthesize(text, voiceIdx, float32(norm.SpeedScale), pitchShift, defaultChibiPitchRange, 0)
-	if err != nil {
-		return nil, fmt.Errorf("chibi synthesize: %w", err)
-	}
-	if len(samples) == 0 {
-		return nil, errors.New("chibi: empty PCM output")
-	}
-	opusBlob, err := p.encoder.EncodeFloat32_24kMono(samples, gain)
-	if err != nil {
-		return nil, fmt.Errorf("chibi opus encode: %w", err)
-	}
-	if sink := metricsSinkFromContext(ctx); sink != nil {
-		sink.SynthMs = p.nowFn().Sub(synthStart).Milliseconds()
-	}
-	return opusBlob, nil
+	return p.synthesizeViaWorker(ctx, text, norm)
 }
 
-func resolveChibiVoiceIndex(voices []string, want string) int {
-	target := strings.ToLower(strings.TrimSpace(want))
-	for i, v := range voices {
-		if strings.ToLower(strings.TrimSpace(v)) == target {
-			return i
-		}
-	}
-	for i, v := range voices {
-		if strings.ToLower(strings.TrimSpace(v)) == DefaultChibiVoiceID {
-			return i
-		}
-	}
-	return 0
-}
-
-func (p *ChibiProvider) ensureLoaded(ctx context.Context) (chibiEngine, func(chibiEngine, bool), error) {
-	if err := ctx.Err(); err != nil {
-		return nil, nil, err
-	}
-	p.mu.Lock()
-	if p.closed {
-		p.mu.Unlock()
-		return nil, nil, errors.New("chibi: provider is closed")
-	}
-	if p.engine != nil {
-		eng := p.engine
-		p.inFlight++
-		p.lastActivity = p.nowFn()
-		p.unloadPending = false
-		p.cancelStopTimerLocked()
-		p.mu.Unlock()
-		return eng, p.releaseEngine, nil
-	}
-	p.mu.Unlock()
-
-	ch := p.loadSF.DoChan("load", func() (any, error) {
-		p.mu.Lock()
-		if p.closed {
-			p.mu.Unlock()
-			return nil, errors.New("chibi: provider is closed")
-		}
-		if p.engine != nil {
-			eng := p.engine
-			p.mu.Unlock()
-			return eng, nil
-		}
-		p.mu.Unlock()
-
-		// Invoke single-engine mutual exclusion hook outside p.mu to prevent cross-provider deadlocks.
-		if p.beforeLoad != nil {
-			p.beforeLoad(context.Background())
-		}
-
-		eng, err := p.opener(p.ttsPath, p.yomiPath, p.wordsPath)
-		if err != nil {
-			return nil, err
-		}
-
-		p.mu.Lock()
-		if p.closed {
-			p.mu.Unlock()
-			_ = eng.Close()
-			return nil, errors.New("chibi: provider is closed")
-		}
-		if p.engine != nil {
-			existing := p.engine
-			p.mu.Unlock()
-			_ = eng.Close()
-			return existing, nil
-		}
-		p.engine = eng
-		p.lastActivity = p.nowFn()
-		p.unloadPending = false
-		p.resetIdleTimerLocked()
-		p.mu.Unlock()
-		p.logger.Info("chibi models mapped on demand",
-			slog.Int("sample_rate", eng.SampleRate()),
-			slog.Int("voices", len(eng.Voices())),
-		)
-		return eng, nil
-	})
-
-	select {
-	case <-ctx.Done():
-		return nil, nil, ctx.Err()
-	case res := <-ch:
-		if res.Err != nil {
-			return nil, nil, res.Err
-		}
-	}
-
-	p.mu.Lock()
-	if p.closed || p.engine == nil {
-		p.mu.Unlock()
-		return nil, nil, errors.New("chibi: engine unloaded during startup")
-	}
-	eng := p.engine
-	p.inFlight++
-	p.lastActivity = p.nowFn()
-	p.unloadPending = false
-	p.cancelStopTimerLocked()
-	p.mu.Unlock()
-	return eng, p.releaseEngine, nil
-}
-
-func (p *ChibiProvider) releaseEngine(eng chibiEngine, hadActivity bool) {
-	var toClose chibiEngine
-	p.mu.Lock()
-	if p.inFlight > 0 {
-		p.inFlight--
-	}
-	if p.engine == eng {
-		if hadActivity {
-			p.lastActivity = p.nowFn()
-		}
-		if p.unloadPending && p.inFlight == 0 {
-			toClose = p.engine
-			p.engine = nil
-			p.unloadPending = false
-			p.cancelIdleTimerLocked()
-			p.cancelStopTimerLocked()
-		} else if hadActivity && !p.unloadPending {
-			p.resetIdleTimerLocked()
-		}
-	}
-	p.mu.Unlock()
-
-	if toClose != nil {
-		_ = toClose.Close()
-		p.logger.Info("chibi models unmapped")
-	}
-}
-
-func (p *ChibiProvider) resetIdleTimerLocked() {
-	if p.idleTTL <= 0 || p.closed || p.engine == nil {
-		return
-	}
-	if p.idleTimer != nil {
-		p.idleTimer.Stop()
-	}
-	p.idleGen++
-	gen := p.idleGen
-	p.idleTimer = time.AfterFunc(p.idleTTL, func() {
-		p.unloadIfIdleGen(gen)
-	})
-}
-
-func (p *ChibiProvider) cancelIdleTimerLocked() {
-	p.idleGen++
-	if p.idleTimer != nil {
-		p.idleTimer.Stop()
-		p.idleTimer = nil
-	}
-}
-
-func (p *ChibiProvider) cancelStopTimerLocked() {
-	p.stopGen++
-	if p.stopTimer != nil {
-		p.stopTimer.Stop()
-		p.stopTimer = nil
-	}
-}
-
-func (p *ChibiProvider) unloadIfIdleGen(gen uint64) {
-	var toClose chibiEngine
-	p.mu.Lock()
-	if p.idleGen != gen || p.engine == nil {
-		p.mu.Unlock()
-		return
-	}
-	p.idleTimer = nil
-	if p.inFlight > 0 {
-		p.unloadPending = true
-		p.mu.Unlock()
-		return
-	}
-	toClose = p.engine
-	p.engine = nil
-	p.unloadPending = false
-	p.cancelStopTimerLocked()
-	p.mu.Unlock()
-
-	if toClose != nil {
-		_ = toClose.Close()
-		p.logger.Info("chibi models unmapped after idle TTL")
-	}
-}
-
-func (p *ChibiProvider) unloadIfStopGen(gen uint64) {
-	var toClose chibiEngine
-	p.mu.Lock()
-	if p.stopGen != gen || p.engine == nil {
-		p.mu.Unlock()
-		return
-	}
-	p.stopTimer = nil
-	if p.inFlight > 0 {
-		p.unloadPending = true
-		p.mu.Unlock()
-		return
-	}
-	toClose = p.engine
-	p.engine = nil
-	p.unloadPending = false
-	p.cancelIdleTimerLocked()
-	p.mu.Unlock()
-
-	if toClose != nil {
-		_ = toClose.Close()
-		p.logger.Info("chibi models unmapped after zero active voice channels")
-	}
-}
-
-// ScheduleUnload schedules unmapping Chibi models (or stopping chibi-worker) after StopGrace.
+// ScheduleUnload schedules stopping chibi-worker after StopGrace.
 func (p *ChibiProvider) ScheduleUnload() {
-	if p == nil {
+	if p == nil || p.supervisor == nil {
 		return
 	}
-	if p.supervisor != nil {
-		p.supervisor.ScheduleStop()
-		return
-	}
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	if p.closed || p.engine == nil {
-		return
-	}
-	if p.stopTimer != nil {
-		p.stopTimer.Stop()
-	}
-	p.stopGen++
-	gen := p.stopGen
-	p.stopTimer = time.AfterFunc(p.stopGrace, func() {
-		p.unloadIfStopGen(gen)
-	})
+	p.supervisor.ScheduleStop()
 }
 
-// CancelScheduledUnload cancels a pending zero-VC unload timer (called when joining a VC).
+// CancelScheduledUnload cancels a pending zero-VC stop timer (called when joining a VC).
 func (p *ChibiProvider) CancelScheduledUnload() {
-	if p == nil {
+	if p == nil || p.supervisor == nil {
 		return
 	}
-	if p.supervisor != nil {
-		p.supervisor.CancelScheduledStop()
-		return
-	}
-	p.mu.Lock()
-	p.cancelStopTimerLocked()
-	p.mu.Unlock()
+	p.supervisor.CancelScheduledStop()
 }
 
-// UnloadNow immediately unmaps Chibi models (or stops chibi-worker) if idle, or defers until in-flight calls complete.
+// UnloadNow immediately stops chibi-worker if running.
 func (p *ChibiProvider) UnloadNow() {
-	if p == nil {
+	if p == nil || p.supervisor == nil {
 		return
 	}
-	if p.supervisor != nil {
-		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-		defer cancel()
-		_ = p.supervisor.TryStopIfRunning(ctx)
-		return
-	}
-	var toClose chibiEngine
-	p.mu.Lock()
-	p.cancelIdleTimerLocked()
-	p.cancelStopTimerLocked()
-	if p.engine != nil {
-		if p.inFlight > 0 {
-			p.unloadPending = true
-		} else {
-			toClose = p.engine
-			p.engine = nil
-			p.unloadPending = false
-		}
-	}
-	p.mu.Unlock()
-
-	if toClose != nil {
-		_ = toClose.Close()
-		p.logger.Info("chibi models unmapped")
-	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	_ = p.supervisor.TryStopIfRunning(ctx)
 }
 
-// TryUnloadIfIdleFor immediately unmaps Chibi models (or stops chibi-worker) only when loaded,
-// idle (no in-flight calls), and unused for at least minIdle.
+// TryUnloadIfIdleFor immediately stops chibi-worker only when running, idle (no in-flight calls),
+// and unused for at least minIdle.
 func (p *ChibiProvider) TryUnloadIfIdleFor(minIdle time.Duration) bool {
-	if p == nil {
+	if p == nil || p.supervisor == nil || !p.supervisor.IsRunning() {
 		return false
 	}
-	if p.supervisor != nil {
-		if !p.supervisor.IsRunning() {
-			return false
-		}
-		p.mu.Lock()
-		if p.inFlight > 0 || (minIdle > 0 && !p.lastActivity.IsZero() && p.nowFn().Sub(p.lastActivity) < minIdle) {
-			p.mu.Unlock()
-			return false
-		}
-		p.mu.Unlock()
-		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-		defer cancel()
-		if p.supervisor.TryStopIfRunning(ctx) {
-			p.logger.Info("chibi-worker stopped for single-engine mode")
-			return true
-		}
-		return false
-	}
-	var toClose chibiEngine
 	p.mu.Lock()
-	if p.engine == nil || p.inFlight > 0 {
+	if p.inFlight > 0 || (minIdle > 0 && !p.lastActivity.IsZero() && p.nowFn().Sub(p.lastActivity) < minIdle) {
 		p.mu.Unlock()
 		return false
 	}
-	if minIdle > 0 && !p.lastActivity.IsZero() && p.nowFn().Sub(p.lastActivity) < minIdle {
-		p.mu.Unlock()
-		return false
-	}
-	toClose = p.engine
-	p.engine = nil
-	p.unloadPending = false
-	p.cancelIdleTimerLocked()
-	p.cancelStopTimerLocked()
 	p.mu.Unlock()
 
-	if toClose != nil {
-		_ = toClose.Close()
-		p.logger.Info("chibi models unmapped for single-engine mode")
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if p.supervisor.TryStopIfRunning(ctx) {
+		p.logger.Info("chibi-worker stopped for single-engine mode")
 		return true
 	}
 	return false
@@ -650,7 +268,7 @@ func (p *ChibiProvider) CancelIdleStop() {
 	p.CancelScheduledUnload()
 }
 
-// TryEvictIfIdleFor implements EvictableEngine without waking unloaded models.
+// TryEvictIfIdleFor implements EvictableEngine without waking a stopped worker.
 func (p *ChibiProvider) TryEvictIfIdleFor(_ context.Context, minIdle time.Duration) bool {
 	return p.TryUnloadIfIdleFor(minIdle)
 }
@@ -660,47 +278,18 @@ var (
 	_ EvictableEngine     = (*ChibiProvider)(nil)
 )
 
-// Close marks the provider closed, stops chibi-worker (or unmaps in-process models),
-// and closes its OpusEncoder if owned by this provider.
+// Close marks the provider closed and shuts down chibi-worker if running.
 func (p *ChibiProvider) Close() error {
 	if p == nil {
 		return nil
 	}
-	var errs []error
-	if p.supervisor != nil {
-		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-		if err := p.supervisor.Shutdown(ctx); err != nil {
-			errs = append(errs, err)
-		}
-		cancel()
-	}
-	var toClose chibiEngine
 	p.mu.Lock()
 	p.closed = true
-	p.cancelIdleTimerLocked()
-	p.cancelStopTimerLocked()
-	if p.engine != nil {
-		if p.inFlight > 0 {
-			p.unloadPending = true
-		} else {
-			toClose = p.engine
-			p.engine = nil
-			p.unloadPending = false
-		}
-	}
 	p.mu.Unlock()
-
-	if toClose != nil {
-		if err := toClose.Close(); err != nil {
-			errs = append(errs, err)
-		}
+	if p.supervisor == nil {
+		return nil
 	}
-	if p.ownsEncoder {
-		if cl, ok := p.encoder.(io.Closer); ok {
-			if err := cl.Close(); err != nil {
-				errs = append(errs, err)
-			}
-		}
-	}
-	return errors.Join(errs...)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	return p.supervisor.Shutdown(ctx)
 }

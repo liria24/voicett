@@ -3,7 +3,6 @@ package speech
 import (
 	"context"
 	"fmt"
-	"hash/fnv"
 	"log/slog"
 	"math/rand/v2"
 	"sort"
@@ -113,8 +112,6 @@ var openJTalkVoiceIndex = func() map[string]OpenJTalkVoice {
 	return m
 }()
 
-var autoAssignPitchOffsets = []float64{-2.0, -1.5, -1.0, -0.5, 0.0, 0.5, 1.0, 1.5, 2.0}
-
 // OpenJTalkVoices returns all 10 bundled Open JTalk voices in canonical display order.
 func OpenJTalkVoices() []OpenJTalkVoice {
 	out := make([]OpenJTalkVoice, len(bundledOpenJTalkVoices))
@@ -145,17 +142,6 @@ func SearchOpenJTalkVoices(query string, limit int) []OpenJTalkVoice {
 		}
 	}
 	return out
-}
-
-// AssignOpenJTalkVoiceForUser deterministically maps a Discord user ID to one of the 10
-// bundled Open JTalk voices and a subtle pitch offset (-2.0..+2.0 semitones).
-func AssignOpenJTalkVoiceForUser(userID string) (voiceID string, pitchScale float64) {
-	h := fnv.New64a()
-	_, _ = h.Write([]byte(userID))
-	sum := h.Sum64()
-	voice := bundledOpenJTalkVoices[sum%uint64(len(bundledOpenJTalkVoices))]
-	pitch := autoAssignPitchOffsets[(sum>>16)%uint64(len(autoAssignPitchOffsets))]
-	return voice.ID, pitch
 }
 
 // RandomVoiceCandidate identifies a curated clear-speaking voice candidate for lazy random assignment.

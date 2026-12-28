@@ -29,6 +29,19 @@ func countLE32OpusFrames(t *testing.T, blob []byte) int {
 	return frames
 }
 
+func encodeSine24kMono(tb testing.TB, enc *cgoOpusEncoder, numFrames int, amp float64) []byte {
+	tb.Helper()
+	pcm := make([]int16, numFrames*opusFrameSamples24k)
+	for i := range pcm {
+		pcm[i] = int16(amp * 32767.0 * math.Sin(2*math.Pi*440*float64(i)/float64(chibiOpusSampleRate)))
+	}
+	blob, err := enc.encodePCMMonoPacketWithFrameSamples(chibiOpusSampleRate, opusFrameSamples24k, pcm)
+	if err != nil {
+		tb.Fatalf("encodeSine24kMono(%d frames): %v", numFrames, err)
+	}
+	return blob
+}
+
 func TestCGOOpusEncoderPoolReuseResetAndClose(t *testing.T) {
 	enc := NewOpusEncoder().(*cgoOpusEncoder)
 	defer func() { _ = enc.Close() }()
@@ -72,37 +85,30 @@ func TestCGOOpusEncoderPoolReuseResetAndClose(t *testing.T) {
 	if err := enc.Close(); err != nil {
 		t.Fatalf("Close: %v", err)
 	}
-	if len(enc.monoPool) != 0 || len(enc.stereoPool) != 0 || len(enc.mono24kPool) != 0 {
-		t.Fatalf("expected empty pools after Close, got mono=%d stereo=%d mono24k=%d",
-			len(enc.monoPool), len(enc.stereoPool), len(enc.mono24kPool))
+	if len(enc.monoPool) != 0 || len(enc.mono24kPool) != 0 {
+		t.Fatalf("expected empty pools after Close, got mono=%d mono24k=%d",
+			len(enc.monoPool), len(enc.mono24kPool))
 	}
 }
 
-func TestCGOOpusEncoder24kFloatBatchComplexitySignalAndClose(t *testing.T) {
+func TestCGOOpusEncoderComplexitySignalAndClose(t *testing.T) {
 	enc := NewOpusEncoder().(*cgoOpusEncoder)
 	defer func() { _ = enc.Close() }()
 
-	// Verify OPUS_SET_COMPLEXITY(defaultOpusComplexity) and OPUS_SET_SIGNAL(OPUS_SIGNAL_VOICE) across all 3 encoder pools.
+	// Verify OPUS_SET_COMPLEXITY(defaultOpusComplexity) and OPUS_SET_SIGNAL(OPUS_SIGNAL_VOICE) across both encoder pools.
 	if _, err := enc.EncodePCM48kMono(make([]byte, opusFrameSamplesPerChannel*2)); err != nil {
 		t.Fatalf("warm 48k mono: %v", err)
 	}
-	if _, err := enc.EncodePCM48kStereo(make([]byte, opusFrameSamplesPerChannel*2*2)); err != nil {
-		t.Fatalf("warm 48k stereo: %v", err)
-	}
-	if _, err := enc.EncodeFloat32_24kMono(make([]float32, opusFrameSamples24k), 1.0); err != nil {
-		t.Fatalf("warm 24k mono: %v", err)
-	}
+	_ = encodeSine24kMono(t, enc, 1, 0.0)
 
 	for _, pool := range []struct {
 		name string
-		ch   int
 		rate int
 	}{
-		{"48k mono", opusMonoChannels, ExpectedSampleRate},
-		{"48k stereo", opusStereoChannels, ExpectedSampleRate},
-		{"24k mono", opusMonoChannels, chibiOpusSampleRate},
+		{"48k mono", ExpectedSampleRate},
+		{"24k mono", chibiOpusSampleRate},
 	} {
-		p := enc.poolFor(pool.rate, pool.ch)
+		p := enc.poolFor(pool.rate)
 		rawEnc := <-p
 		comp, err := opusEncoderComplexity(rawEnc)
 		if err != nil || comp != defaultOpusComplexity {
@@ -117,66 +123,12 @@ func TestCGOOpusEncoder24kFloatBatchComplexitySignalAndClose(t *testing.T) {
 		p <- rawEnc
 	}
 
-	// Encode >2.2s audio (110 full frames + 123 tail samples = 111 frames) -> forces >1 batch call.
-	totalSamples := 110*opusFrameSamples24k + 123
-	wave := make([]float32, totalSamples)
-	for i := range wave {
-		wave[i] = float32(0.4 * math.Sin(2*math.Pi*440*float64(i)/float64(chibiOpusSampleRate)))
-	}
-	blob, err := enc.EncodeFloat32_24kMono(wave, 1.0)
-	if err != nil {
-		t.Fatalf("EncodeFloat32_24kMono multi-batch failed: %v", err)
-	}
-	if gotFrames := countLE32OpusFrames(t, blob); gotFrames != 111 {
-		t.Fatalf("expected 111 frames, got %d", gotFrames)
-	}
-
-	// Clamping + NaN + zero/negative/NaN gain handling.
-	hot := []float32{2.5, -2.5, float32(math.NaN()), 0.5}
-	hotBlob, err := enc.EncodeFloat32_24kMono(hot, 1.0)
-	if err != nil {
-		t.Fatalf("EncodeFloat32_24kMono hot clamp failed: %v", err)
-	}
-	if gotFrames := countLE32OpusFrames(t, hotBlob); gotFrames != 1 {
-		t.Fatalf("expected 1 frame for hot clamp, got %d", gotFrames)
-	}
-
-	silence := make([]float32, opusFrameSamples24k*2)
-	refZero, err := enc.EncodeFloat32_24kMono(silence, 1.0)
-	if err != nil {
-		t.Fatalf("refZero failed: %v", err)
-	}
-	for _, g := range []float64{0, -1, math.NaN(), math.Inf(1)} {
-		got, err := enc.EncodeFloat32_24kMono(wave[:opusFrameSamples24k*2], g)
-		if err != nil {
-			t.Fatalf("EncodeFloat32_24kMono gain=%v failed: %v", g, err)
-		}
-		if !bytes.Equal(refZero, got) {
-			t.Fatalf("expected gain=%v to encode identically to silence (len %d vs %d)", g, len(got), len(refZero))
-		}
-	}
-
-	// Pool reuse + OPUS_RESET_STATE determinism.
-	if len(enc.mono24kPool) != 1 {
-		t.Fatalf("expected 1 pooled 24k mono encoder, got %d", len(enc.mono24kPool))
-	}
-	if _, err := enc.EncodeFloat32_24kMono(wave[:opusFrameSamples24k*2], 1.0); err != nil {
-		t.Fatalf("dirty 24k encoder: %v", err)
-	}
-	afterReset, err := enc.EncodeFloat32_24kMono(silence, 1.0)
-	if err != nil {
-		t.Fatalf("silence after reset 24k failed: %v", err)
-	}
-	if !bytes.Equal(refZero, afterReset) {
-		t.Fatalf("expected 24k OPUS_RESET_STATE to match fresh silence output")
-	}
-
 	if err := enc.Close(); err != nil {
 		t.Fatalf("Close: %v", err)
 	}
-	if len(enc.monoPool) != 0 || len(enc.stereoPool) != 0 || len(enc.mono24kPool) != 0 || len(enc.dec24kPool) != 0 {
-		t.Fatalf("expected all pools empty after Close, got mono=%d stereo=%d mono24k=%d dec24k=%d",
-			len(enc.monoPool), len(enc.stereoPool), len(enc.mono24kPool), len(enc.dec24kPool))
+	if len(enc.monoPool) != 0 || len(enc.mono24kPool) != 0 || len(enc.dec24kPool) != 0 {
+		t.Fatalf("expected all pools empty after Close, got mono=%d mono24k=%d dec24k=%d",
+			len(enc.monoPool), len(enc.mono24kPool), len(enc.dec24kPool))
 	}
 }
 
@@ -189,15 +141,7 @@ func TestCGOOpusRescale24kMono(t *testing.T) {
 	}
 
 	// Build a 10-frame (200ms) 24kHz mono 440Hz sine wave at 0.4 amplitude.
-	totalSamples := 10 * opusFrameSamples24k
-	wave := make([]float32, totalSamples)
-	for i := range wave {
-		wave[i] = float32(0.4 * math.Sin(2*math.Pi*440*float64(i)/float64(chibiOpusSampleRate)))
-	}
-	baseBlob, err := enc.EncodeFloat32_24kMono(wave, 1.0)
-	if err != nil {
-		t.Fatalf("EncodeFloat32_24kMono: %v", err)
-	}
+	baseBlob := encodeSine24kMono(t, enc, 10, 0.4)
 	baseFrames := countLE32OpusFrames(t, baseBlob)
 	if baseFrames != 10 {
 		t.Fatalf("expected 10 base frames, got %d", baseFrames)
@@ -292,7 +236,7 @@ func TestCGOOpusRescale48kMonoAndDrainIdle(t *testing.T) {
 
 	// DrainIdle destroys idle pooled instances WITHOUT closing the pool for future reuse.
 	enc.DrainIdle()
-	if len(enc.monoPool) != 0 || len(enc.stereoPool) != 0 || len(enc.mono24kPool) != 0 || len(enc.dec24kPool) != 0 || len(enc.dec48kPool) != 0 {
+	if len(enc.monoPool) != 0 || len(enc.mono24kPool) != 0 || len(enc.dec24kPool) != 0 || len(enc.dec48kPool) != 0 {
 		t.Fatalf("expected all pools empty after DrainIdle")
 	}
 	if _, err := enc.RescaleOpus48kMono(baseBlob, 0.75); err != nil {
@@ -307,21 +251,22 @@ func TestCGOOpusOutputCapacityTrimmedAndHugeGainClamped(t *testing.T) {
 	enc := NewOpusEncoder().(*cgoOpusEncoder)
 	defer func() { _ = enc.Close() }()
 
-	// 10s of 24kHz mono audio (500 frames) verifies trimmed capacity (PIPE-19).
-	totalSamples := 500 * opusFrameSamples24k
-	wave := make([]float32, totalSamples)
-	for i := range wave {
-		wave[i] = float32(0.25 * math.Sin(2*math.Pi*440*float64(i)/float64(chibiOpusSampleRate)))
+	// 10s of 48kHz mono audio (500 frames) verifies trimmed capacity on EncodePCM48kMono (PIPE-19).
+	pcm48 := make([]byte, 500*opusFrameSamplesPerChannel*2)
+	for i := 0; i < 500*opusFrameSamplesPerChannel; i++ {
+		s := int16(8000 * math.Sin(2*math.Pi*440*float64(i)/float64(ExpectedSampleRate)))
+		binary.LittleEndian.PutUint16(pcm48[i*2:i*2+2], uint16(s))
 	}
-	blob, err := enc.EncodeFloat32_24kMono(wave, 1.0)
+	blob48, err := enc.EncodePCM48kMono(pcm48)
 	if err != nil {
-		t.Fatalf("EncodeFloat32_24kMono: %v", err)
+		t.Fatalf("EncodePCM48kMono: %v", err)
 	}
-	if cap(blob) > len(blob)*3/2 && cap(blob)-len(blob) > 4096 {
-		t.Fatalf("expected trimmed opus capacity, got len=%d cap=%d", len(blob), cap(blob))
+	if cap(blob48) > len(blob48)*3/2 && cap(blob48)-len(blob48) > 4096 {
+		t.Fatalf("expected trimmed opus capacity, got len=%d cap=%d", len(blob48), cap(blob48))
 	}
 
 	// Huge finite gainRatio must clamp cleanly without int64 overflow (PIPE-13).
+	blob := encodeSine24kMono(t, enc, 500, 0.25)
 	rescaledFull, err := enc.RescaleOpus24kMono(blob, 1e30)
 	if err != nil {
 		t.Fatalf("RescaleOpus24kMono huge finite gain failed: %v", err)
@@ -384,14 +329,7 @@ func TestCGOStreamingOpusFrameRescalerParityAndLifecycle(t *testing.T) {
 	}
 
 	// 1. 24 kHz mono exact bit-for-bit parity against RescaleOpus24kMono.
-	wave24 := make([]float32, 10*opusFrameSamples24k)
-	for i := range wave24 {
-		wave24[i] = float32(0.4 * math.Sin(2*math.Pi*440*float64(i)/float64(chibiOpusSampleRate)))
-	}
-	blob24, err := enc.EncodeFloat32_24kMono(wave24, 1.0)
-	if err != nil {
-		t.Fatalf("EncodeFloat32_24kMono: %v", err)
-	}
+	blob24 := encodeSine24kMono(t, enc, 10, 0.4)
 	for _, gain := range []float64{0.0, 0.5, 1.0, 1.5} {
 		want, err := enc.RescaleOpus24kMono(blob24, gain)
 		if err != nil {
@@ -606,14 +544,7 @@ func TestF3_StreamingRescaleBatchParityAndZeroAllocHotPath(t *testing.T) {
 
 	// Synthesize 60 frames (1.2s) of 24kHz mono Opus sine audio.
 	const totalFrames = 60
-	samples := make([]float32, totalFrames*opusFrameSamples24k)
-	for i := range samples {
-		samples[i] = 0.5 * float32(math.Sin(2*math.Pi*440*float64(i)/float64(chibiOpusSampleRate)))
-	}
-	blob24, err := enc.EncodeFloat32_24kMono(samples, 1.0)
-	if err != nil {
-		t.Fatalf("EncodeFloat32_24kMono: %v", err)
-	}
+	blob24 := encodeSine24kMono(t, enc, totalFrames, 0.5)
 
 	want, err := enc.RescaleOpus24kMono(blob24, 0.75)
 	if err != nil {
@@ -736,14 +667,7 @@ func BenchmarkStreamingRescale(b *testing.B) {
 	defer func() { _ = enc.Close() }()
 
 	const totalFrames = 100
-	samples := make([]float32, totalFrames*opusFrameSamples24k)
-	for i := range samples {
-		samples[i] = 0.5 * float32(math.Sin(2*math.Pi*440*float64(i)/float64(chibiOpusSampleRate)))
-	}
-	blob24, err := enc.EncodeFloat32_24kMono(samples, 1.0)
-	if err != nil {
-		b.Fatalf("EncodeFloat32_24kMono: %v", err)
-	}
+	blob24 := encodeSine24kMono(b, enc, totalFrames, 0.5)
 
 	b.Run("Batch100Frames", func(b *testing.B) {
 		b.ReportAllocs()
