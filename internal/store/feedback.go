@@ -128,14 +128,39 @@ func (s *Store) CountFeedback(ctx context.Context) (FeedbackCounts, error) {
 	return counts, rows.Err()
 }
 
+const feedbackSelectCols = `id, category, message, status, guild_id, guild_name, user_id, user_name, created_at, resolved_at`
+
+func scanFeedbackRow(scanner interface{ Scan(dest ...any) error }) (FeedbackEntry, error) {
+	var (
+		ent        FeedbackEntry
+		createdSec int64
+		resolved   sql.NullInt64
+	)
+	if err := scanner.Scan(
+		&ent.ID,
+		&ent.Category,
+		&ent.Message,
+		&ent.Status,
+		&ent.GuildID,
+		&ent.GuildName,
+		&ent.UserID,
+		&ent.UserName,
+		&createdSec,
+		&resolved,
+	); err != nil {
+		return FeedbackEntry{}, err
+	}
+	ent.CreatedAt = time.Unix(createdSec, 0).UTC()
+	if resolved.Valid {
+		t := time.Unix(resolved.Int64, 0).UTC()
+		ent.ResolvedAt = &t
+	}
+	return ent, nil
+}
+
 // ListFeedback returns feedback items newest-first optionally filtered by status ("all", "open", "resolved").
 func (s *Store) ListFeedback(ctx context.Context, statusFilter string, limit int) ([]FeedbackEntry, FeedbackCounts, error) {
-	if limit <= 0 {
-		limit = 100
-	}
-	if limit > 200 {
-		limit = 200
-	}
+	limit = clampListLimit(limit, 100, 200)
 
 	counts, err := s.CountFeedback(ctx)
 	if err != nil {
@@ -143,12 +168,10 @@ func (s *Store) ListFeedback(ctx context.Context, statusFilter string, limit int
 	}
 
 	filter := strings.ToLower(strings.TrimSpace(statusFilter))
-	var (
-		rows *sql.Rows
-	)
+	var rows *sql.Rows
 	if filter == FeedbackStatusOpen || filter == FeedbackStatusResolved {
 		rows, err = s.MainReader().QueryContext(ctx, `
-			SELECT id, category, message, status, guild_id, guild_name, user_id, user_name, created_at, resolved_at
+			SELECT `+feedbackSelectCols+`
 			FROM feedback
 			WHERE status = ?
 			ORDER BY created_at DESC, id DESC
@@ -156,7 +179,7 @@ func (s *Store) ListFeedback(ctx context.Context, statusFilter string, limit int
 		`, filter, limit)
 	} else {
 		rows, err = s.MainReader().QueryContext(ctx, `
-			SELECT id, category, message, status, guild_id, guild_name, user_id, user_name, created_at, resolved_at
+			SELECT `+feedbackSelectCols+`
 			FROM feedback
 			ORDER BY created_at DESC, id DESC
 			LIMIT ?;
@@ -165,38 +188,18 @@ func (s *Store) ListFeedback(ctx context.Context, statusFilter string, limit int
 	if err != nil {
 		return nil, FeedbackCounts{}, fmt.Errorf("list feedback: %w", err)
 	}
-	defer rows.Close()
-
-	items := make([]FeedbackEntry, 0)
-	for rows.Next() {
-		var (
-			ent        FeedbackEntry
-			createdSec int64
-			resolved   sql.NullInt64
-		)
-		if err := rows.Scan(
-			&ent.ID,
-			&ent.Category,
-			&ent.Message,
-			&ent.Status,
-			&ent.GuildID,
-			&ent.GuildName,
-			&ent.UserID,
-			&ent.UserName,
-			&createdSec,
-			&resolved,
-		); err != nil {
-			return nil, FeedbackCounts{}, fmt.Errorf("scan feedback row: %w", err)
+	items, err := collectRows(rows, func(r *sql.Rows) (FeedbackEntry, error) {
+		ent, scanErr := scanFeedbackRow(r)
+		if scanErr != nil {
+			return FeedbackEntry{}, fmt.Errorf("scan feedback row: %w", scanErr)
 		}
-		ent.CreatedAt = time.Unix(createdSec, 0).UTC()
-		if resolved.Valid {
-			t := time.Unix(resolved.Int64, 0).UTC()
-			ent.ResolvedAt = &t
-		}
-		items = append(items, ent)
-	}
-	if err := rows.Err(); err != nil {
+		return ent, nil
+	})
+	if err != nil {
 		return nil, FeedbackCounts{}, err
+	}
+	if items == nil {
+		items = make([]FeedbackEntry, 0)
 	}
 	return items, counts, nil
 }
@@ -208,11 +211,7 @@ func (s *Store) UpdateFeedbackStatus(ctx context.Context, id int64, status strin
 	if !ok {
 		return nil, fmt.Errorf("invalid feedback status %q", status)
 	}
-	if now.IsZero() {
-		now = time.Now().UTC()
-	} else {
-		now = now.UTC()
-	}
+	now = utcNow(now)
 
 	var resolvedArg any
 	if normStatus == FeedbackStatusResolved {
@@ -220,35 +219,24 @@ func (s *Store) UpdateFeedbackStatus(ctx context.Context, id int64, status strin
 	}
 
 	var (
-		ent        FeedbackEntry
-		createdSec int64
-		resolved   sql.NullInt64
-		found      bool
+		ent   FeedbackEntry
+		found bool
 	)
 	err := withImmediateTx(ctx, s.MainWriter(), func(tx *sql.Tx) error {
-		scanErr := tx.QueryRowContext(ctx, `
+		row := tx.QueryRowContext(ctx, `
 			UPDATE feedback
 			SET status = ?, resolved_at = ?
 			WHERE id = ?
-			RETURNING id, category, message, status, guild_id, guild_name, user_id, user_name, created_at, resolved_at;
-		`, normStatus, resolvedArg, id).Scan(
-			&ent.ID,
-			&ent.Category,
-			&ent.Message,
-			&ent.Status,
-			&ent.GuildID,
-			&ent.GuildName,
-			&ent.UserID,
-			&ent.UserName,
-			&createdSec,
-			&resolved,
-		)
+			RETURNING `+feedbackSelectCols+`;
+		`, normStatus, resolvedArg, id)
+		scanned, scanErr := scanFeedbackRow(row)
 		if scanErr == sql.ErrNoRows {
 			return nil
 		}
 		if scanErr != nil {
 			return fmt.Errorf("update feedback status: %w", scanErr)
 		}
+		ent = scanned
 		found = true
 		return nil
 	})
@@ -257,11 +245,6 @@ func (s *Store) UpdateFeedbackStatus(ctx context.Context, id int64, status strin
 	}
 	if !found {
 		return nil, nil
-	}
-	ent.CreatedAt = time.Unix(createdSec, 0).UTC()
-	if resolved.Valid {
-		t := time.Unix(resolved.Int64, 0).UTC()
-		ent.ResolvedAt = &t
 	}
 	return &ent, nil
 }

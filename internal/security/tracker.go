@@ -62,6 +62,33 @@ type ringEvent struct {
 	detail string
 }
 
+type eventRing struct {
+	buf   []ringEvent
+	head  int
+	count int
+}
+
+func newEventRing(capacity int) eventRing {
+	return eventRing{buf: make([]ringEvent, capacity)}
+}
+
+func (r *eventRing) push(ev ringEvent) {
+	r.buf[r.head] = ev
+	r.head = (r.head + 1) % len(r.buf)
+	if r.count < len(r.buf) {
+		r.count++
+	}
+}
+
+func (r *eventRing) appendNewestFirst(dst []ringEvent) []ringEvent {
+	n := len(r.buf)
+	for i := 0; i < r.count; i++ {
+		idx := (r.head - 1 - i + n) % n
+		dst = append(dst, r.buf[idx])
+	}
+	return dst
+}
+
 // Tracker records lightweight, sleep-safe, bounded-memory security telemetry in process memory.
 // High-signal events and noisy unauthenticated 404 probes use separate ring buffers so scanner
 // floods cannot evict Discord or authenticated audit signals, and noisy HTTP ring pushes are
@@ -92,14 +119,10 @@ type Tracker struct {
 	lastDMPushNs           atomic.Int64
 	lastPermPushNs         atomic.Int64
 
-	mu         sync.RWMutex
-	bootID     string
-	ring       [maxRecentEvents]ringEvent
-	head       int
-	count      int
-	probeRing  [maxProbeEvents]ringEvent
-	probeHead  int
-	probeCount int
+	mu        sync.RWMutex
+	bootID    string
+	ring      eventRing
+	probeRing eventRing
 }
 
 // NewTracker constructs a Tracker with separated fixed-size ring buffers.
@@ -112,14 +135,20 @@ func NewTracker(nowFn func() time.Time) *Tracker {
 		startedAt:    startedAt,
 		startedAtStr: startedAt.UTC().Format(time.RFC3339),
 		nowFn:        nowFn,
+		ring:         newEventRing(maxRecentEvents),
+		probeRing:    newEventRing(maxProbeEvents),
 	}
 	tr.httpPushCooldown.Store(int64(defaultHTTPPushCooldown))
-	tr.lastAuthPushNs.Store(throttleUnset)
-	tr.lastProbePushNs.Store(throttleUnset)
-	tr.lastStaticBearerPushNs.Store(throttleUnset)
-	tr.lastTTSErrPushNs.Store(throttleUnset)
-	tr.lastDMPushNs.Store(throttleUnset)
-	tr.lastPermPushNs.Store(throttleUnset)
+	for _, ts := range []*atomic.Int64{
+		&tr.lastAuthPushNs,
+		&tr.lastProbePushNs,
+		&tr.lastStaticBearerPushNs,
+		&tr.lastTTSErrPushNs,
+		&tr.lastDMPushNs,
+		&tr.lastPermPushNs,
+	} {
+		ts.Store(throttleUnset)
+	}
 	return tr
 }
 
@@ -165,128 +194,106 @@ func (t *Tracker) RecordFeedbackSubmitted(id int64) {
 	}
 }
 
+func (t *Tracker) recordSignal(counter, throttle *atomic.Int64, kind, target, actor, detail string, detachTarget, isProbe bool) {
+	if t == nil {
+		return
+	}
+	counter.Add(1)
+	now := t.nowFn()
+	if throttle != nil && !t.allowThrottledPush(throttle, now) {
+		return
+	}
+	ev := ringEvent{
+		ts:     now.UTC(),
+		kind:   kind,
+		target: clampField(target, maxFieldRunes, detachTarget),
+		actor:  clampField(actor, 64, false),
+		detail: clampField(detail, maxFieldRunes, false),
+	}
+	t.mu.Lock()
+	if isProbe {
+		t.probeRing.push(ev)
+	} else {
+		t.ring.push(ev)
+	}
+	t.mu.Unlock()
+}
+
 func (t *Tracker) RecordDMRejected(actor, detail string) {
 	if t == nil {
 		return
 	}
-	t.dmRejected.Add(1)
-	now := t.nowFn()
-	if !t.allowThrottledPush(&t.lastDMPushNs, now) {
-		return
-	}
-	t.pushSignalAt(now.UTC(), "dm_rejected", "", actor, detail, false)
+	t.recordSignal(&t.dmRejected, &t.lastDMPushNs, "dm_rejected", "", actor, detail, false, false)
 }
 
 func (t *Tracker) RecordPermissionDenied(guildID, actor, detail string) {
 	if t == nil {
 		return
 	}
-	t.permissionDenied.Add(1)
-	now := t.nowFn()
-	if !t.allowThrottledPush(&t.lastPermPushNs, now) {
-		return
-	}
-	t.pushSignalAt(now.UTC(), "permission_denied", guildID, actor, detail, false)
+	t.recordSignal(&t.permissionDenied, &t.lastPermPushNs, "permission_denied", guildID, actor, detail, false, false)
 }
 
 func (t *Tracker) RecordFeedbackCooldownHit(guildID, actor string) {
 	if t == nil {
 		return
 	}
-	t.feedbackCooldownHits.Add(1)
-	t.pushSignal("feedback_cooldown", guildID, actor, "cooldown_exceeded", false)
+	t.recordSignal(&t.feedbackCooldownHits, nil, "feedback_cooldown", guildID, actor, "cooldown_exceeded", false, false)
 }
 
 func (t *Tracker) RecordDictInvalidRegex(guildID, actor string) {
 	if t == nil {
 		return
 	}
-	t.dictInvalidRegex.Add(1)
-	t.pushSignal("dict_invalid_regex", guildID, actor, "invalid_regex", false)
+	t.recordSignal(&t.dictInvalidRegex, nil, "dict_invalid_regex", guildID, actor, "invalid_regex", false, false)
 }
 
 func (t *Tracker) RecordDictMutation(guildID, actor, action string) {
 	if t == nil {
 		return
 	}
-	t.dictMutations.Add(1)
-	t.pushSignal("dict_mutation", guildID, actor, action, false)
+	t.recordSignal(&t.dictMutations, nil, "dict_mutation", guildID, actor, action, false, false)
 }
 
 func (t *Tracker) RecordGuildJoin(guildID string) {
 	if t == nil {
 		return
 	}
-	t.guildJoins.Add(1)
-	t.pushSignal("guild_join", guildID, "", "joined", false)
+	t.recordSignal(&t.guildJoins, nil, "guild_join", guildID, "", "joined", false, false)
 }
 
 func (t *Tracker) RecordGuildLeave(guildID string) {
 	if t == nil {
 		return
 	}
-	t.guildLeaves.Add(1)
-	t.pushSignal("guild_leave", guildID, "", "left", false)
+	t.recordSignal(&t.guildLeaves, nil, "guild_leave", guildID, "", "left", false, false)
 }
 
 func (t *Tracker) RecordTTSEnqueueError(guildID, detail string) {
 	if t == nil {
 		return
 	}
-	t.ttsEnqueueErrors.Add(1)
-	now := t.nowFn()
-	if !t.allowThrottledPush(&t.lastTTSErrPushNs, now) {
-		return
-	}
-	t.pushSignalAt(now.UTC(), "tts_enqueue_error", guildID, "", detail, false)
+	t.recordSignal(&t.ttsEnqueueErrors, &t.lastTTSErrPushNs, "tts_enqueue_error", guildID, "", detail, false, false)
 }
 
 func (t *Tracker) RecordHTTPAuthFailure(path, code string) {
 	if t == nil {
 		return
 	}
-	t.httpAuthFailures.Add(1)
-	now := t.nowFn()
-	if !t.allowThrottledPush(&t.lastAuthPushNs, now) {
-		return
-	}
-	t.pushSignalAt(now.UTC(), "http_auth_failure", sanitizePath(path), "", code, true)
+	t.recordSignal(&t.httpAuthFailures, &t.lastAuthPushNs, "http_auth_failure", sanitizePath(path), "", code, true, false)
 }
 
 func (t *Tracker) RecordHTTPStaticBearerUse(path string) {
 	if t == nil {
 		return
 	}
-	t.httpStaticBearerUses.Add(1)
-	now := t.nowFn()
-	if !t.allowThrottledPush(&t.lastStaticBearerPushNs, now) {
-		return
-	}
-	t.pushSignalAt(now.UTC(), "http_static_bearer", sanitizePath(path), "", "static_bearer_accepted", true)
+	t.recordSignal(&t.httpStaticBearerUses, &t.lastStaticBearerPushNs, "http_static_bearer", sanitizePath(path), "", "static_bearer_accepted", true, false)
 }
 
 func (t *Tracker) RecordHTTPNotFoundProbe(path string) {
 	if t == nil {
 		return
 	}
-	t.httpNotFoundProbes.Add(1)
-	now := t.nowFn()
-	if !t.allowThrottledPush(&t.lastProbePushNs, now) {
-		return
-	}
-	ev := ringEvent{
-		ts:     now.UTC(),
-		kind:   "http_not_found",
-		target: clampField(sanitizePath(path), maxFieldRunes, true),
-		detail: "not_found",
-	}
-	t.mu.Lock()
-	t.probeRing[t.probeHead] = ev
-	t.probeHead = (t.probeHead + 1) % maxProbeEvents
-	if t.probeCount < maxProbeEvents {
-		t.probeCount++
-	}
-	t.mu.Unlock()
+	t.recordSignal(&t.httpNotFoundProbes, &t.lastProbePushNs, "http_not_found", sanitizePath(path), "", "not_found", true, true)
 }
 
 // Snapshot returns current cumulative counters and recent events ordered newest-first.
@@ -302,22 +309,13 @@ func (t *Tracker) Snapshot() Snapshot {
 	var rawBuf [maxRecentEvents + maxProbeEvents]ringEvent
 	t.mu.RLock()
 	bootID := t.bootID
-	sigCount := t.count
-	probeCount := t.probeCount
-	n := 0
-	for i := 0; i < sigCount; i++ {
-		idx := (t.head - 1 - i + maxRecentEvents) % maxRecentEvents
-		rawBuf[n] = t.ring[idx]
-		n++
-	}
-	for i := 0; i < probeCount; i++ {
-		idx := (t.probeHead - 1 - i + maxProbeEvents) % maxProbeEvents
-		rawBuf[n] = t.probeRing[idx]
-		n++
-	}
+	sigCount := t.ring.count
+	probeCount := t.probeRing.count
+	raw := rawBuf[:0]
+	raw = t.ring.appendNewestFirst(raw)
+	raw = t.probeRing.appendNewestFirst(raw)
 	t.mu.RUnlock()
 
-	raw := rawBuf[:n]
 	if probeCount > 0 && sigCount > 0 {
 		slices.SortStableFunc(raw, func(a, b ringEvent) int {
 			if a.ts.After(b.ts) {
@@ -387,27 +385,6 @@ func (t *Tracker) allowThrottledPush(lastNs *atomic.Int64, now time.Time) bool {
 			return true
 		}
 	}
-}
-
-func (t *Tracker) pushSignal(kind, target, actor, detail string, detachTarget bool) {
-	t.pushSignalAt(t.nowFn().UTC(), kind, target, actor, detail, detachTarget)
-}
-
-func (t *Tracker) pushSignalAt(now time.Time, kind, target, actor, detail string, detachTarget bool) {
-	ev := ringEvent{
-		ts:     now,
-		kind:   kind,
-		target: clampField(target, maxFieldRunes, detachTarget),
-		actor:  clampField(actor, 64, false),
-		detail: clampField(detail, maxFieldRunes, false),
-	}
-	t.mu.Lock()
-	t.ring[t.head] = ev
-	t.head = (t.head + 1) % maxRecentEvents
-	if t.count < maxRecentEvents {
-		t.count++
-	}
-	t.mu.Unlock()
 }
 
 func sanitizePath(raw string) string {

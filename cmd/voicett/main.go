@@ -116,220 +116,11 @@ func runServer() error {
 		},
 		logger,
 	)
-	httpMod.SetTelemetryProvider(func(ctx context.Context) (any, error) {
-		return voiceBot.TelemetrySnapshot(ctx)
-	})
-	httpMod.SetAdminOwnersProvider(func(ctx context.Context) (any, error) {
-		return voiceBot.AdminOwnersSnapshot(ctx)
-	})
-	httpMod.SetAdminOverviewProvider(func(ctx context.Context) (any, error) {
-		return voiceBot.AdminOverviewSnapshot(ctx)
-	})
-	httpMod.SetAdminTimeSeriesProvider(func(ctx context.Context, rangeParam string) (any, error) {
-		return voiceBot.AdminTimeSeriesSnapshot(ctx, rangeParam)
-	})
-	httpMod.SetAdminGuildsProvider(func(ctx context.Context, rangeParam string, limit int) (any, error) {
-		return voiceBot.AdminGuildsSnapshot(ctx, rangeParam, limit)
-	})
-	httpMod.SetAdminActivityProvider(func(ctx context.Context, days int) (any, error) {
-		return voiceBot.AdminDailyActivitySnapshot(ctx, days)
-	})
-	httpMod.SetAdminFeedbackListProvider(func(ctx context.Context, status string, limit int) (any, error) {
-		return voiceBot.AdminListFeedback(ctx, status, limit)
-	})
-	httpMod.SetAdminFeedbackUpdateProvider(func(ctx context.Context, id int64, status string) (any, error) {
-		res, err := voiceBot.AdminUpdateFeedbackStatus(ctx, id, status)
-		if err != nil {
-			if errors.Is(err, bot.ErrFeedbackNotFound) {
-				return nil, fmt.Errorf("%w: %v", server.ErrNotFound, err)
-			}
-			if errors.Is(err, bot.ErrInvalidFeedbackStatus) {
-				return nil, fmt.Errorf("%w: %v", server.ErrBadRequest, err)
-			}
-			return nil, err
-		}
-		return res, nil
-	})
-	mapChangelogErr := func(err error) error {
-		switch {
-		case errors.Is(err, bot.ErrChangelogNotFound):
-			return cleanServerError{sentinel: server.ErrNotFound, message: err.Error()}
-		case errors.Is(err, bot.ErrChangelogConflict):
-			return cleanServerError{sentinel: server.ErrConflict, message: err.Error()}
-		case errors.Is(err, bot.ErrChangelogBadRequest):
-			return cleanServerError{sentinel: server.ErrBadRequest, message: err.Error()}
-		default:
-			return err
-		}
-	}
-	httpMod.SetAdminChangelogListProvider(func(ctx context.Context, status string, limit int) (any, error) {
-		return voiceBot.AdminListChangelog(ctx, status, limit)
-	})
-	httpMod.SetAdminChangelogCreateProvider(func(ctx context.Context, raw []byte) (any, error) {
-		var req bot.AdminChangelogUpsertRequest
-		if err := json.Unmarshal(raw, &req); err != nil {
-			return nil, fmt.Errorf("%w: invalid JSON payload", server.ErrBadRequest)
-		}
-		res, err := voiceBot.AdminCreateChangelog(ctx, req)
-		if err != nil {
-			return nil, mapChangelogErr(err)
-		}
-		return res, nil
-	})
-	httpMod.SetAdminChangelogUpsertBySlugProvider(func(ctx context.Context, slug string, raw []byte) (any, error) {
-		var req bot.AdminChangelogSlugUpsertRequest
-		if err := json.Unmarshal(raw, &req); err != nil {
-			return nil, cleanServerError{sentinel: server.ErrBadRequest, message: "invalid JSON payload"}
-		}
-		res, err := voiceBot.AdminUpsertChangelogBySlug(ctx, slug, req)
-		if err != nil {
-			return nil, mapChangelogErr(err)
-		}
-		return res, nil
-	})
-	httpMod.SetAdminChangelogUpdateProvider(func(ctx context.Context, id int64, raw []byte) (any, error) {
-		var req bot.AdminChangelogPatchRequest
-		if err := json.Unmarshal(raw, &req); err != nil {
-			return nil, fmt.Errorf("%w: invalid JSON payload", server.ErrBadRequest)
-		}
-		res, err := voiceBot.AdminUpdateChangelog(ctx, id, req)
-		if err != nil {
-			return nil, mapChangelogErr(err)
-		}
-		return res, nil
-	})
-	httpMod.SetAdminChangelogSyncDiscordProvider(func(ctx context.Context, id int64) (any, error) {
-		res, err := voiceBot.AdminSyncChangelogDiscord(ctx, id)
-		if err != nil {
-			return nil, mapChangelogErr(err)
-		}
-		return res, nil
-	})
-	httpMod.SetAdminChangelogDraftFailureProvider(func(ctx context.Context, raw []byte) (any, error) {
-		var req bot.AdminChangelogDraftFailureRequest
-		if err := json.Unmarshal(raw, &req); err != nil {
-			return nil, cleanServerError{sentinel: server.ErrBadRequest, message: "invalid JSON payload"}
-		}
-		res, err := voiceBot.AdminNotifyChangelogDraftFailure(ctx, req)
-		if err != nil {
-			return nil, mapChangelogErr(err)
-		}
-		return res, nil
-	})
-	httpMod.SetAdminChangelogDeleteProvider(func(ctx context.Context, id int64) (any, error) {
-		res, err := voiceBot.AdminDeleteChangelog(ctx, id)
-		if err != nil {
-			return nil, mapChangelogErr(err)
-		}
-		return res, nil
-	})
-	mapOfficialServerErr := func(err error) error {
-		switch {
-		case errors.Is(err, bot.ErrOfficialServerBadRequest):
-			return cleanServerError{sentinel: server.ErrBadRequest, message: err.Error()}
-		case errors.Is(err, bot.ErrOfficialServerUnavailable):
-			return cleanServerError{sentinel: server.ErrBadRequest, message: err.Error()}
-		default:
-			return err
-		}
-	}
-	httpMod.SetAdminOfficialServerGetProvider(func(ctx context.Context, userID, inspectGuildID string) (any, error) {
-		return voiceBot.AdminGetOfficialServer(ctx, userID, inspectGuildID)
-	})
-	httpMod.SetAdminOfficialServerUpdateProvider(func(ctx context.Context, userID string, raw []byte) (any, error) {
-		var req bot.AdminOfficialServerUpdateRequest
-		if err := json.Unmarshal(raw, &req); err != nil {
-			return nil, cleanServerError{sentinel: server.ErrBadRequest, message: "invalid JSON payload"}
-		}
-		res, err := voiceBot.AdminUpdateOfficialServer(ctx, userID, req)
-		if err != nil {
-			return nil, mapOfficialServerErr(err)
-		}
-		return res, nil
-	})
-	httpMod.SetAdminOfficialServerResetProvider(func(ctx context.Context, userID string) (any, error) {
-		res, err := voiceBot.AdminResetOfficialServer(ctx, userID)
-		if err != nil {
-			return nil, mapOfficialServerErr(err)
-		}
-		return res, nil
-	})
-	httpMod.SetAdminOfficialServerTestReviewProvider(func(ctx context.Context) (any, error) {
-		res, err := voiceBot.AdminTestOfficialReviewChannel(ctx)
-		if err != nil {
-			return nil, mapOfficialServerErr(err)
-		}
-		return res, nil
-	})
-	mapPresenceErr := func(err error) error {
-		switch {
-		case errors.Is(err, bot.ErrPresenceBadRequest):
-			return cleanServerError{sentinel: server.ErrBadRequest, message: err.Error()}
-		case errors.Is(err, bot.ErrPresenceRateLimited):
-			return cleanServerError{sentinel: server.ErrTooManyRequests, message: err.Error()}
-		default:
-			return err
-		}
-	}
-	httpMod.SetAdminPresenceGetProvider(func(ctx context.Context) (any, error) {
-		return voiceBot.AdminGetPresence(ctx)
-	})
-	httpMod.SetAdminPresenceUpdateProvider(func(ctx context.Context, raw []byte) (any, error) {
-		var req bot.AdminPresenceUpdateRequest
-		if err := json.Unmarshal(raw, &req); err != nil {
-			return nil, cleanServerError{sentinel: server.ErrBadRequest, message: "invalid JSON payload"}
-		}
-		res, err := voiceBot.AdminUpdatePresence(ctx, req)
-		if err != nil {
-			return nil, mapPresenceErr(err)
-		}
-		return res, nil
-	})
-	httpMod.SetAdminPresenceResetProvider(func(ctx context.Context) (any, error) {
-		res, err := voiceBot.AdminResetPresence(ctx)
-		if err != nil {
-			return nil, mapPresenceErr(err)
-		}
-		return res, nil
-	})
-	mapFlagErr := func(err error) error {
-		switch {
-		case errors.Is(err, bot.ErrFeatureFlagBadRequest):
-			return cleanServerError{sentinel: server.ErrBadRequest, message: err.Error()}
-		case errors.Is(err, bot.ErrFeatureFlagNotFound):
-			return cleanServerError{sentinel: server.ErrNotFound, message: err.Error()}
-		default:
-			return err
-		}
-	}
-	httpMod.SetAdminFlagsListProvider(func(ctx context.Context) (any, error) {
-		return voiceBot.AdminListFeatureFlags(ctx)
-	})
-	httpMod.SetAdminFlagsUpdateProvider(func(ctx context.Context, key string, raw []byte) (any, error) {
-		var req bot.AdminFeatureFlagUpdateRequest
-		if err := json.Unmarshal(raw, &req); err != nil {
-			return nil, cleanServerError{sentinel: server.ErrBadRequest, message: "invalid JSON payload"}
-		}
-		res, err := voiceBot.AdminUpdateFeatureFlag(ctx, key, req)
-		if err != nil {
-			return nil, mapFlagErr(err)
-		}
-		return res, nil
-	})
-	httpMod.SetAdminFlagsResetProvider(func(ctx context.Context, key string) (any, error) {
-		res, err := voiceBot.AdminResetFeatureFlag(ctx, key)
-		if err != nil {
-			return nil, mapFlagErr(err)
-		}
-		return res, nil
-	})
+	httpMod.SetHandlers(buildServerHandlers(voiceBot))
 	if secTracker := voiceBot.SecurityTracker(); secTracker != nil {
 		secTracker.SetBootID(httpMod.BootID())
 		httpMod.SetSecurityTracker(secTracker)
 	}
-	httpMod.SetAdminSecurityProvider(func(ctx context.Context) (any, error) {
-		return voiceBot.AdminSecuritySnapshot(ctx)
-	})
 
 	sup = supervisor.NewSupervisor(
 		logger,
@@ -366,6 +157,122 @@ func runServer() error {
 		slog.String("voicevox_mode", cfg.VoicevoxMode),
 	)
 	return sup.Run(runCtx)
+}
+
+func buildServerHandlers(voiceBot *bot.Bot) server.Handlers {
+	return server.Handlers{
+		Telemetry:       adminNoArg(voiceBot.TelemetrySnapshot),
+		AdminOwners:     adminNoArg(voiceBot.AdminOwnersSnapshot),
+		AdminOverview:   adminNoArg(voiceBot.AdminOverviewSnapshot),
+		AdminTimeSeries: adminArg1(voiceBot.AdminTimeSeriesSnapshot),
+		AdminGuilds:     adminArg2(voiceBot.AdminGuildsSnapshot),
+		AdminActivity:   adminArg1(voiceBot.AdminDailyActivitySnapshot),
+		AdminSecurity:   adminNoArg(voiceBot.AdminSecuritySnapshot),
+
+		AdminFeedbackList:   adminArg2(voiceBot.AdminListFeedback),
+		AdminFeedbackUpdate: adminArg2(voiceBot.AdminUpdateFeedbackStatus),
+
+		AdminChangelogList:         adminArg2(voiceBot.AdminListChangelog),
+		AdminChangelogCreate:       adminJSONBody(voiceBot.AdminCreateChangelog),
+		AdminChangelogUpsertBySlug: adminKeyJSONBody(voiceBot.AdminUpsertChangelogBySlug),
+		AdminChangelogUpdate:       adminKeyJSONBody(voiceBot.AdminUpdateChangelog),
+		AdminChangelogSyncDiscord:  adminArg1(voiceBot.AdminSyncChangelogDiscord),
+		AdminChangelogDraftFailure: adminJSONBody(voiceBot.AdminNotifyChangelogDraftFailure),
+		AdminChangelogDelete:       adminArg1(voiceBot.AdminDeleteChangelog),
+
+		AdminOfficialServerGet:        adminArg2(voiceBot.AdminGetOfficialServer),
+		AdminOfficialServerUpdate:     adminKeyJSONBody(voiceBot.AdminUpdateOfficialServer),
+		AdminOfficialServerReset:      adminArg1(voiceBot.AdminResetOfficialServer),
+		AdminOfficialServerTestReview: adminNoArg(voiceBot.AdminTestOfficialReviewChannel),
+
+		AdminPresenceGet:    adminNoArg(voiceBot.AdminGetPresence),
+		AdminPresenceUpdate: adminJSONBody(voiceBot.AdminUpdatePresence),
+		AdminPresenceReset:  adminNoArg(voiceBot.AdminResetPresence),
+
+		AdminFlagsList:   adminNoArg(voiceBot.AdminListFeatureFlags),
+		AdminFlagsUpdate: adminKeyJSONBody(voiceBot.AdminUpdateFeatureFlag),
+		AdminFlagsReset:  adminArg1(voiceBot.AdminResetFeatureFlag),
+	}
+}
+
+func adminNoArg[Res any](fn func(context.Context) (Res, error)) func(context.Context) (any, error) {
+	return func(ctx context.Context) (any, error) {
+		res, err := fn(ctx)
+		if err != nil {
+			return nil, mapBotAdminError(err)
+		}
+		return res, nil
+	}
+}
+
+func adminArg1[A, Res any](fn func(context.Context, A) (Res, error)) func(context.Context, A) (any, error) {
+	return func(ctx context.Context, a A) (any, error) {
+		res, err := fn(ctx, a)
+		if err != nil {
+			return nil, mapBotAdminError(err)
+		}
+		return res, nil
+	}
+}
+
+func adminArg2[A, B, Res any](fn func(context.Context, A, B) (Res, error)) func(context.Context, A, B) (any, error) {
+	return func(ctx context.Context, a A, b B) (any, error) {
+		res, err := fn(ctx, a, b)
+		if err != nil {
+			return nil, mapBotAdminError(err)
+		}
+		return res, nil
+	}
+}
+
+func adminJSONBody[Req, Res any](fn func(context.Context, Req) (Res, error)) func(context.Context, []byte) (any, error) {
+	return func(ctx context.Context, raw []byte) (any, error) {
+		var req Req
+		if err := json.Unmarshal(raw, &req); err != nil {
+			return nil, cleanServerError{sentinel: server.ErrBadRequest, message: "invalid JSON payload"}
+		}
+		res, err := fn(ctx, req)
+		if err != nil {
+			return nil, mapBotAdminError(err)
+		}
+		return res, nil
+	}
+}
+
+func adminKeyJSONBody[K, Req, Res any](fn func(context.Context, K, Req) (Res, error)) func(context.Context, K, []byte) (any, error) {
+	return func(ctx context.Context, key K, raw []byte) (any, error) {
+		var req Req
+		if err := json.Unmarshal(raw, &req); err != nil {
+			return nil, cleanServerError{sentinel: server.ErrBadRequest, message: "invalid JSON payload"}
+		}
+		res, err := fn(ctx, key, req)
+		if err != nil {
+			return nil, mapBotAdminError(err)
+		}
+		return res, nil
+	}
+}
+
+func mapBotAdminError(err error) error {
+	switch {
+	case errors.Is(err, bot.ErrFeedbackNotFound),
+		errors.Is(err, bot.ErrChangelogNotFound),
+		errors.Is(err, bot.ErrFeatureFlagNotFound):
+		return cleanServerError{sentinel: server.ErrNotFound, message: err.Error()}
+	case errors.Is(err, bot.ErrChangelogConflict):
+		return cleanServerError{sentinel: server.ErrConflict, message: err.Error()}
+	case errors.Is(err, bot.ErrPresenceRateLimited):
+		return cleanServerError{sentinel: server.ErrTooManyRequests, message: err.Error()}
+	case errors.Is(err, bot.ErrInvalidFeedbackStatus),
+		errors.Is(err, bot.ErrChangelogBadRequest),
+		errors.Is(err, bot.ErrOfficialServerBadRequest),
+		errors.Is(err, bot.ErrOfficialServerUnavailable),
+		errors.Is(err, bot.ErrPresenceBadRequest),
+		errors.Is(err, bot.ErrFeatureFlagBadRequest):
+		return cleanServerError{sentinel: server.ErrBadRequest, message: err.Error()}
+	default:
+		return err
+	}
 }
 
 type cleanServerError struct {

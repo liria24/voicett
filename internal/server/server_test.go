@@ -37,13 +37,26 @@ func (s stubVerifier) Verify(_ context.Context, rawToken string) (oidc.VerifiedC
 	return oidc.VerifiedClaims{}, errors.New("bad token")
 }
 
+func doTestReq(srv *Server, method, path, token, body string) *httptest.ResponseRecorder {
+	var rdr io.Reader
+	if body != "" {
+		rdr = strings.NewReader(body)
+	}
+	req := httptest.NewRequest(method, path, rdr)
+	if token != "" {
+		req.Header.Set("Authorization", "Bearer "+token)
+	}
+	rec := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(rec, req)
+	return rec
+}
+
 func TestHealthEndpoint(t *testing.T) {
 	srv := NewServer(Config{}, func() map[string]bool {
 		return map[string]bool{"voicett": true, "http": true}
 	}, nil)
 
-	rec := httptest.NewRecorder()
-	srv.Handler().ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/health", nil))
+	rec := doTestReq(srv, http.MethodGet, "/health", "", "")
 	if rec.Code != http.StatusOK {
 		t.Fatalf("expected 200, got %d", rec.Code)
 	}
@@ -66,8 +79,7 @@ func TestHealthEndpoint(t *testing.T) {
 	}
 
 	// Repeated requests to the same process return the exact same boot_id.
-	rec2 := httptest.NewRecorder()
-	srv.Handler().ServeHTTP(rec2, httptest.NewRequest(http.MethodGet, "/health", nil))
+	rec2 := doTestReq(srv, http.MethodGet, "/health", "", "")
 	var resp2 struct {
 		BootID string `json:"boot_id"`
 	}
@@ -80,8 +92,7 @@ func TestHealthEndpoint(t *testing.T) {
 
 	// A new Server instance generates a distinct boot_id to signal restarts.
 	srvRestarted := NewServer(Config{}, nil, nil)
-	rec3 := httptest.NewRecorder()
-	srvRestarted.Handler().ServeHTTP(rec3, httptest.NewRequest(http.MethodGet, "/health", nil))
+	rec3 := doTestReq(srvRestarted, http.MethodGet, "/health", "", "")
 	var resp3 struct {
 		BootID string `json:"boot_id"`
 	}
@@ -115,8 +126,10 @@ func TestHealthEndpointMetaDrainingAndShutdownPriority(t *testing.T) {
 	}, func() map[string]bool {
 		return map[string]bool{"voicett": true, "http": true}
 	}, nil)
-	srv.SetAdminFeedbackUpdateProvider(func(_ context.Context, id int64, status string) (any, error) {
-		return map[string]any{"id": id, "status": status}, nil
+	srv.SetHandlers(Handlers{
+		AdminFeedbackUpdate: func(_ context.Context, id int64, status string) (any, error) {
+			return map[string]any{"id": id, "status": status}, nil
+		},
 	})
 
 	if got := srv.ShutdownPriority(); got != supervisor.ShutdownPriorityDispatcher {
@@ -125,8 +138,7 @@ func TestHealthEndpointMetaDrainingAndShutdownPriority(t *testing.T) {
 
 	checkHealth := func(wantMode string, wantDraining bool) {
 		t.Helper()
-		rec := httptest.NewRecorder()
-		srv.Handler().ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/health", nil))
+		rec := doTestReq(srv, http.MethodGet, "/health", "", "")
 		if rec.Code != http.StatusOK {
 			t.Fatalf("expected 200, got %d", rec.Code)
 		}
@@ -154,10 +166,7 @@ func TestHealthEndpointMetaDrainingAndShutdownPriority(t *testing.T) {
 	draining.Store(true)
 	checkHealth("handoff_resumed", true)
 
-	reqPatch := httptest.NewRequest(http.MethodPatch, "/v1/admin/feedback/42", strings.NewReader(`{"status":"resolved"}`))
-	reqPatch.Header.Set("Authorization", "Bearer oidc-jwt")
-	recPatch := httptest.NewRecorder()
-	srv.Handler().ServeHTTP(recPatch, reqPatch)
+	recPatch := doTestReq(srv, http.MethodPatch, "/v1/admin/feedback/42", "oidc-jwt", `{"status":"resolved"}`)
 	if recPatch.Code != http.StatusServiceUnavailable {
 		t.Fatalf("expected 503 for PATCH while draining, got %d: %s", recPatch.Code, recPatch.Body.String())
 	}
@@ -171,8 +180,7 @@ func TestHealthEndpointMetaDrainingAndShutdownPriority(t *testing.T) {
 	}, func() map[string]bool {
 		return map[string]bool{"mod\t1": true}
 	}, nil)
-	recEsc := httptest.NewRecorder()
-	srvEsc.Handler().ServeHTTP(recEsc, httptest.NewRequest(http.MethodGet, "/health", nil))
+	recEsc := doTestReq(srvEsc, http.MethodGet, "/health", "", "")
 	var escaped struct {
 		BootID   string          `json:"boot_id"`
 		BootMode string          `json:"boot_mode"`
@@ -190,23 +198,19 @@ func TestHealthEndpointMetaDrainingAndShutdownPriority(t *testing.T) {
 func TestTelemetryEndpointBearerAndOIDCAuth(t *testing.T) {
 	// Unconfigured returns 503.
 	srvUnconf := NewServer(Config{}, nil, nil)
-	rec503 := httptest.NewRecorder()
-	srvUnconf.Handler().ServeHTTP(rec503, httptest.NewRequest(http.MethodGet, "/v1/telemetry", nil))
-	if rec503.Code != http.StatusServiceUnavailable {
-		t.Fatalf("expected 503 when auth unset, got %d", rec503.Code)
+	if rec := doTestReq(srvUnconf, http.MethodGet, "/v1/telemetry", "", ""); rec.Code != http.StatusServiceUnavailable {
+		t.Fatalf("expected 503 when auth unset, got %d", rec.Code)
 	}
 
 	// Static bearer works when OIDC is unset.
 	srvStatic := NewServer(Config{TelemetryBearerToken: "secret-token"}, nil, nil)
-	srvStatic.SetTelemetryProvider(func(_ context.Context) (any, error) {
-		return map[string]any{"status": "alive"}, nil
+	srvStatic.SetHandlers(Handlers{
+		Telemetry: func(_ context.Context) (any, error) {
+			return map[string]any{"status": "alive"}, nil
+		},
 	})
-	reqOK := httptest.NewRequest(http.MethodGet, "/v1/telemetry", nil)
-	reqOK.Header.Set("Authorization", "Bearer secret-token")
-	recOK := httptest.NewRecorder()
-	srvStatic.Handler().ServeHTTP(recOK, reqOK)
-	if recOK.Code != http.StatusOK {
-		t.Fatalf("expected 200 with static bearer when OIDC unset, got %d", recOK.Code)
+	if rec := doTestReq(srvStatic, http.MethodGet, "/v1/telemetry", "secret-token", ""); rec.Code != http.StatusOK {
+		t.Fatalf("expected 200 with static bearer when OIDC unset, got %d", rec.Code)
 	}
 
 	// When OIDC is configured and AllowStaticBearer is false, static token is rejected and OIDC succeeds.
@@ -215,24 +219,17 @@ func TestTelemetryEndpointBearerAndOIDCAuth(t *testing.T) {
 		OIDCVerifier:         stubVerifier{validToken: "oidc-jwt"},
 		AllowStaticBearer:    false,
 	}, nil, nil)
-	srvOIDC.SetTelemetryProvider(func(_ context.Context) (any, error) {
-		return map[string]any{"status": "oidc-ok"}, nil
+	srvOIDC.SetHandlers(Handlers{
+		Telemetry: func(_ context.Context) (any, error) {
+			return map[string]any{"status": "oidc-ok"}, nil
+		},
 	})
 
-	reqStaticDenied := httptest.NewRequest(http.MethodGet, "/v1/telemetry", nil)
-	reqStaticDenied.Header.Set("Authorization", "Bearer secret-token")
-	recStaticDenied := httptest.NewRecorder()
-	srvOIDC.Handler().ServeHTTP(recStaticDenied, reqStaticDenied)
-	if recStaticDenied.Code != http.StatusUnauthorized {
-		t.Fatalf("expected 401 for static bearer when OIDC configured, got %d", recStaticDenied.Code)
+	if rec := doTestReq(srvOIDC, http.MethodGet, "/v1/telemetry", "secret-token", ""); rec.Code != http.StatusUnauthorized {
+		t.Fatalf("expected 401 for static bearer when OIDC configured, got %d", rec.Code)
 	}
-
-	reqOIDCOK := httptest.NewRequest(http.MethodGet, "/v1/telemetry", nil)
-	reqOIDCOK.Header.Set("Authorization", "Bearer oidc-jwt")
-	recOIDCOK := httptest.NewRecorder()
-	srvOIDC.Handler().ServeHTTP(recOIDCOK, reqOIDCOK)
-	if recOIDCOK.Code != http.StatusOK {
-		t.Fatalf("expected 200 for valid OIDC token, got %d", recOIDCOK.Code)
+	if rec := doTestReq(srvOIDC, http.MethodGet, "/v1/telemetry", "oidc-jwt", ""); rec.Code != http.StatusOK {
+		t.Fatalf("expected 200 for valid OIDC token, got %d", rec.Code)
 	}
 }
 
@@ -242,15 +239,13 @@ func TestAdminEndpointsStrictlyRequireOIDC(t *testing.T) {
 		TelemetryBearerToken: "secret-token",
 		AllowStaticBearer:    true,
 	}, nil, nil)
-	srvNoOIDC.SetAdminOverviewProvider(func(_ context.Context) (any, error) {
-		return map[string]any{"ok": true}, nil
+	srvNoOIDC.SetHandlers(Handlers{
+		AdminOverview: func(_ context.Context) (any, error) {
+			return map[string]any{"ok": true}, nil
+		},
 	})
-	req503 := httptest.NewRequest(http.MethodGet, "/v1/admin/overview", nil)
-	req503.Header.Set("Authorization", "Bearer secret-token")
-	rec503 := httptest.NewRecorder()
-	srvNoOIDC.Handler().ServeHTTP(rec503, req503)
-	if rec503.Code != http.StatusServiceUnavailable {
-		t.Fatalf("expected 503 for /v1/admin/overview without OIDC, got %d", rec503.Code)
+	if rec := doTestReq(srvNoOIDC, http.MethodGet, "/v1/admin/overview", "secret-token", ""); rec.Code != http.StatusServiceUnavailable {
+		t.Fatalf("expected 503 for /v1/admin/overview without OIDC, got %d", rec.Code)
 	}
 
 	srv := NewServer(Config{
@@ -258,38 +253,36 @@ func TestAdminEndpointsStrictlyRequireOIDC(t *testing.T) {
 		AllowStaticBearer:    true,
 		OIDCVerifier:         stubVerifier{validToken: "oidc-jwt"},
 	}, nil, nil)
-	srv.SetAdminOwnersProvider(func(_ context.Context) (any, error) {
-		return map[string]any{"owner_ids": []string{"123"}}, nil
-	})
-	srv.SetAdminOverviewProvider(func(_ context.Context) (any, error) {
-		return map[string]any{"status": "ok"}, nil
-	})
-	srv.SetAdminTimeSeriesProvider(func(_ context.Context, r string) (any, error) {
-		return map[string]any{"range": r}, nil
-	})
-	srv.SetAdminGuildsProvider(func(_ context.Context, r string, limit int) (any, error) {
-		return map[string]any{"range": r, "limit": limit}, nil
-	})
-	srv.SetAdminActivityProvider(func(_ context.Context, days int) (any, error) {
-		return map[string]any{"days": days}, nil
-	})
-	srv.SetAdminFeedbackListProvider(func(_ context.Context, status string, limit int) (any, error) {
-		return map[string]any{"status": status, "limit": limit}, nil
-	})
-	srv.SetAdminFeedbackUpdateProvider(func(_ context.Context, id int64, status string) (any, error) {
-		if id == 404 {
-			return nil, ErrNotFound
-		}
-		return map[string]any{"id": id, "status": status}, nil
+	srv.SetHandlers(Handlers{
+		AdminOwners: func(_ context.Context) (any, error) {
+			return map[string]any{"owner_ids": []string{"123"}}, nil
+		},
+		AdminOverview: func(_ context.Context) (any, error) {
+			return map[string]any{"status": "ok"}, nil
+		},
+		AdminTimeSeries: func(_ context.Context, r string) (any, error) {
+			return map[string]any{"range": r}, nil
+		},
+		AdminGuilds: func(_ context.Context, r string, limit int) (any, error) {
+			return map[string]any{"range": r, "limit": limit}, nil
+		},
+		AdminActivity: func(_ context.Context, days int) (any, error) {
+			return map[string]any{"days": days}, nil
+		},
+		AdminFeedbackList: func(_ context.Context, status string, limit int) (any, error) {
+			return map[string]any{"status": status, "limit": limit}, nil
+		},
+		AdminFeedbackUpdate: func(_ context.Context, id int64, status string) (any, error) {
+			if id == 404 {
+				return nil, ErrNotFound
+			}
+			return map[string]any{"id": id, "status": status}, nil
+		},
 	})
 
 	// Static bearer rejected even when AllowStaticBearer=true.
-	reqBad := httptest.NewRequest(http.MethodGet, "/v1/admin/owners", nil)
-	reqBad.Header.Set("Authorization", "Bearer secret-token")
-	recBad := httptest.NewRecorder()
-	srv.Handler().ServeHTTP(recBad, reqBad)
-	if recBad.Code != http.StatusUnauthorized {
-		t.Fatalf("expected 401 for static bearer on /v1/admin/owners, got %d", recBad.Code)
+	if rec := doTestReq(srv, http.MethodGet, "/v1/admin/owners", "secret-token", ""); rec.Code != http.StatusUnauthorized {
+		t.Fatalf("expected 401 for static bearer on /v1/admin/owners, got %d", rec.Code)
 	}
 
 	for _, tc := range []struct {
@@ -303,54 +296,30 @@ func TestAdminEndpointsStrictlyRequireOIDC(t *testing.T) {
 		{"/v1/admin/activity?days=365", "365"},
 		{"/v1/admin/feedback?status=open&limit=25", "open"},
 	} {
-		req := httptest.NewRequest(http.MethodGet, tc.path, nil)
-		req.Header.Set("Authorization", "Bearer oidc-jwt")
-		rec := httptest.NewRecorder()
-		srv.Handler().ServeHTTP(rec, req)
+		rec := doTestReq(srv, http.MethodGet, tc.path, "oidc-jwt", "")
 		if rec.Code != http.StatusOK {
 			t.Fatalf("%s: expected 200, got %d: %s", tc.path, rec.Code, rec.Body.String())
 		}
 	}
 
 	// PATCH /v1/admin/feedback/{id} validation & status codes.
-	reqPatchOK := httptest.NewRequest(http.MethodPatch, "/v1/admin/feedback/42", strings.NewReader(`{"status":"resolved"}`))
-	reqPatchOK.Header.Set("Authorization", "Bearer oidc-jwt")
-	recPatchOK := httptest.NewRecorder()
-	srv.Handler().ServeHTTP(recPatchOK, reqPatchOK)
-	if recPatchOK.Code != http.StatusOK {
-		t.Fatalf("PATCH valid feedback: expected 200, got %d: %s", recPatchOK.Code, recPatchOK.Body.String())
-	}
-
-	reqPatch404 := httptest.NewRequest(http.MethodPatch, "/v1/admin/feedback/404", strings.NewReader(`{"status":"resolved"}`))
-	reqPatch404.Header.Set("Authorization", "Bearer oidc-jwt")
-	recPatch404 := httptest.NewRecorder()
-	srv.Handler().ServeHTTP(recPatch404, reqPatch404)
-	if recPatch404.Code != http.StatusNotFound {
-		t.Fatalf("PATCH missing feedback: expected 404, got %d", recPatch404.Code)
-	}
-
-	reqPatchBadStatus := httptest.NewRequest(http.MethodPatch, "/v1/admin/feedback/42", strings.NewReader(`{"status":"deleted"}`))
-	reqPatchBadStatus.Header.Set("Authorization", "Bearer oidc-jwt")
-	recPatchBadStatus := httptest.NewRecorder()
-	srv.Handler().ServeHTTP(recPatchBadStatus, reqPatchBadStatus)
-	if recPatchBadStatus.Code != http.StatusBadRequest {
-		t.Fatalf("PATCH invalid status: expected 400, got %d", recPatchBadStatus.Code)
-	}
-
-	reqPatchBadID := httptest.NewRequest(http.MethodPatch, "/v1/admin/feedback/not-a-num", strings.NewReader(`{"status":"open"}`))
-	reqPatchBadID.Header.Set("Authorization", "Bearer oidc-jwt")
-	recPatchBadID := httptest.NewRecorder()
-	srv.Handler().ServeHTTP(recPatchBadID, reqPatchBadID)
-	if recPatchBadID.Code != http.StatusBadRequest {
-		t.Fatalf("PATCH invalid id: expected 400, got %d", recPatchBadID.Code)
-	}
-
-	reqPatchNoAuth := httptest.NewRequest(http.MethodPatch, "/v1/admin/feedback/42", strings.NewReader(`{"status":"open"}`))
-	reqPatchNoAuth.Header.Set("Authorization", "Bearer secret-token")
-	recPatchNoAuth := httptest.NewRecorder()
-	srv.Handler().ServeHTTP(recPatchNoAuth, reqPatchNoAuth)
-	if recPatchNoAuth.Code != http.StatusUnauthorized {
-		t.Fatalf("PATCH static bearer: expected 401, got %d", recPatchNoAuth.Code)
+	for _, tc := range []struct {
+		name  string
+		path  string
+		token string
+		body  string
+		want  int
+	}{
+		{"valid feedback", "/v1/admin/feedback/42", "oidc-jwt", `{"status":"resolved"}`, http.StatusOK},
+		{"missing feedback", "/v1/admin/feedback/404", "oidc-jwt", `{"status":"resolved"}`, http.StatusNotFound},
+		{"invalid status", "/v1/admin/feedback/42", "oidc-jwt", `{"status":"deleted"}`, http.StatusBadRequest},
+		{"invalid id", "/v1/admin/feedback/not-a-num", "oidc-jwt", `{"status":"open"}`, http.StatusBadRequest},
+		{"static bearer", "/v1/admin/feedback/42", "secret-token", `{"status":"open"}`, http.StatusUnauthorized},
+	} {
+		rec := doTestReq(srv, http.MethodPatch, tc.path, tc.token, tc.body)
+		if rec.Code != tc.want {
+			t.Fatalf("PATCH %s: expected %d, got %d: %s", tc.name, tc.want, rec.Code, rec.Body.String())
+		}
 	}
 }
 
@@ -360,27 +329,28 @@ func TestAdminGzipETagSingleflightAndFeedbackInvalidation(t *testing.T) {
 	}, nil, nil)
 
 	var overviewCalls atomic.Int32
-	srv.SetAdminOverviewProvider(func(_ context.Context) (any, error) {
-		overviewCalls.Add(1)
-		time.Sleep(15 * time.Millisecond)
-		// Exceed minGzipBytes (512B) to exercise gzip compression path.
-		return map[string]any{
-			"status":  "ok",
-			"padding": strings.Repeat("voicett-overview-", 64),
-		}, nil
-	})
-
 	var feedbackCalls atomic.Int32
-	srv.SetAdminFeedbackListProvider(func(_ context.Context, status string, limit int) (any, error) {
-		n := feedbackCalls.Add(1)
-		return map[string]any{
-			"status": status,
-			"limit":  limit,
-			"rev":    n,
-		}, nil
-	})
-	srv.SetAdminFeedbackUpdateProvider(func(_ context.Context, id int64, status string) (any, error) {
-		return map[string]any{"id": id, "status": status}, nil
+	srv.SetHandlers(Handlers{
+		AdminOverview: func(_ context.Context) (any, error) {
+			overviewCalls.Add(1)
+			time.Sleep(15 * time.Millisecond)
+			// Exceed minGzipBytes (512B) to exercise gzip compression path.
+			return map[string]any{
+				"status":  "ok",
+				"padding": strings.Repeat("voicett-overview-", 64),
+			}, nil
+		},
+		AdminFeedbackList: func(_ context.Context, status string, limit int) (any, error) {
+			n := feedbackCalls.Add(1)
+			return map[string]any{
+				"status": status,
+				"limit":  limit,
+				"rev":    n,
+			}, nil
+		},
+		AdminFeedbackUpdate: func(_ context.Context, id int64, status string) (any, error) {
+			return map[string]any{"id": id, "status": status}, nil
+		},
 	})
 
 	// 1. Concurrent GET /v1/admin/overview requests coalesce via singleflight + snapshot cache.
@@ -449,10 +419,7 @@ func TestAdminGzipETagSingleflightAndFeedbackInvalidation(t *testing.T) {
 
 	// 3. PATCH /v1/admin/feedback/{id} invalidates cached GET /v1/admin/feedback responses.
 	getFeedback := func() int {
-		req := httptest.NewRequest(http.MethodGet, "/v1/admin/feedback?status=open&limit=25", nil)
-		req.Header.Set("Authorization", "Bearer oidc-jwt")
-		rec := httptest.NewRecorder()
-		srv.Handler().ServeHTTP(rec, req)
+		rec := doTestReq(srv, http.MethodGet, "/v1/admin/feedback?status=open&limit=25", "oidc-jwt", "")
 		if rec.Code != http.StatusOK {
 			t.Fatalf("GET feedback: expected 200, got %d", rec.Code)
 		}
@@ -472,12 +439,8 @@ func TestAdminGzipETagSingleflightAndFeedbackInvalidation(t *testing.T) {
 		t.Fatalf("expected cached rev=1 on repeat feedback GET, got %d", revCached)
 	}
 
-	reqPatch := httptest.NewRequest(http.MethodPatch, "/v1/admin/feedback/9", strings.NewReader(`{"status":"resolved"}`))
-	reqPatch.Header.Set("Authorization", "Bearer oidc-jwt")
-	recPatch := httptest.NewRecorder()
-	srv.Handler().ServeHTTP(recPatch, reqPatch)
-	if recPatch.Code != http.StatusOK {
-		t.Fatalf("PATCH feedback: expected 200, got %d", recPatch.Code)
+	if rec := doTestReq(srv, http.MethodPatch, "/v1/admin/feedback/9", "oidc-jwt", `{"status":"resolved"}`); rec.Code != http.StatusOK {
+		t.Fatalf("PATCH feedback: expected 200, got %d", rec.Code)
 	}
 
 	if revAfterPatch := getFeedback(); revAfterPatch != 2 {
@@ -494,72 +457,51 @@ func TestAdminSecurityEndpointAndHTTPTracking(t *testing.T) {
 	}, nil, nil)
 	tr.SetBootID(srv.BootID())
 	srv.SetSecurityTracker(tr)
-	srv.SetTelemetryProvider(func(_ context.Context) (any, error) {
-		return map[string]any{"ok": true}, nil
-	})
-	srv.SetAdminSecurityProvider(func(_ context.Context) (any, error) {
-		return tr.Snapshot(), nil
-	})
-	srv.SetAdminFeedbackUpdateProvider(func(_ context.Context, id int64, _ string) (any, error) {
-		if id == 404 {
-			return nil, ErrNotFound
-		}
-		return map[string]any{"id": id}, nil
+	srv.SetHandlers(Handlers{
+		Telemetry: func(_ context.Context) (any, error) {
+			return map[string]any{"ok": true}, nil
+		},
+		AdminSecurity: func(_ context.Context) (any, error) {
+			return tr.Snapshot(), nil
+		},
+		AdminFeedbackUpdate: func(_ context.Context, id int64, _ string) (any, error) {
+			if id == 404 {
+				return nil, ErrNotFound
+			}
+			return map[string]any{"id": id}, nil
+		},
 	})
 
-	// 1. Unauthenticated /v1/admin/security fails with 401 and increments auth failures.
-	recNoAuth := httptest.NewRecorder()
-	srv.Handler().ServeHTTP(recNoAuth, httptest.NewRequest(http.MethodGet, "/v1/admin/security", nil))
-	if recNoAuth.Code != http.StatusUnauthorized {
-		t.Fatalf("expected 401, got %d", recNoAuth.Code)
+	// 1-2. Missing and invalid bearer fail with 401 and increment auth failures.
+	if rec := doTestReq(srv, http.MethodGet, "/v1/admin/security", "", ""); rec.Code != http.StatusUnauthorized {
+		t.Fatalf("expected 401, got %d", rec.Code)
 	}
-
-	// 2. Invalid bearer fails with 401.
-	reqBad := httptest.NewRequest(http.MethodGet, "/v1/admin/security", nil)
-	reqBad.Header.Set("Authorization", "Bearer bogus")
-	recBad := httptest.NewRecorder()
-	srv.Handler().ServeHTTP(recBad, reqBad)
-	if recBad.Code != http.StatusUnauthorized {
-		t.Fatalf("expected 401, got %d", recBad.Code)
+	if rec := doTestReq(srv, http.MethodGet, "/v1/admin/security", "bogus", ""); rec.Code != http.StatusUnauthorized {
+		t.Fatalf("expected 401, got %d", rec.Code)
 	}
 
 	// 3. Static bearer on /v1/telemetry is recorded.
-	reqStatic := httptest.NewRequest(http.MethodGet, "/v1/telemetry", nil)
-	reqStatic.Header.Set("Authorization", "Bearer static-tel")
-	recStatic := httptest.NewRecorder()
-	srv.Handler().ServeHTTP(recStatic, reqStatic)
-	if recStatic.Code != http.StatusOK {
-		t.Fatalf("expected 200, got %d", recStatic.Code)
+	if rec := doTestReq(srv, http.MethodGet, "/v1/telemetry", "static-tel", ""); rec.Code != http.StatusOK {
+		t.Fatalf("expected 200, got %d", rec.Code)
 	}
 
 	// 4. Wrong method on existing route must return 405 and NOT increment 404 probes.
-	rec405 := httptest.NewRecorder()
-	srv.Handler().ServeHTTP(rec405, httptest.NewRequest(http.MethodPost, "/health", nil))
-	if rec405.Code != http.StatusMethodNotAllowed {
-		t.Fatalf("expected 405 for POST /health, got %d", rec405.Code)
+	if rec := doTestReq(srv, http.MethodPost, "/health", "", ""); rec.Code != http.StatusMethodNotAllowed {
+		t.Fatalf("expected 405 for POST /health, got %d", rec.Code)
 	}
 
 	// 5. Resource 404 on valid route must NOT increment 404 probes.
-	reqRes404 := httptest.NewRequest(http.MethodPatch, "/v1/admin/feedback/404", strings.NewReader(`{"status":"resolved"}`))
-	reqRes404.Header.Set("Authorization", "Bearer oidc-jwt")
-	recRes404 := httptest.NewRecorder()
-	srv.Handler().ServeHTTP(recRes404, reqRes404)
-	if recRes404.Code != http.StatusNotFound {
-		t.Fatalf("expected 404 for missing feedback, got %d", recRes404.Code)
+	if rec := doTestReq(srv, http.MethodPatch, "/v1/admin/feedback/404", "oidc-jwt", `{"status":"resolved"}`); rec.Code != http.StatusNotFound {
+		t.Fatalf("expected 404 for missing feedback, got %d", rec.Code)
 	}
 
 	// 6. Unknown path triggers 404 and records probe.
-	rec404 := httptest.NewRecorder()
-	srv.Handler().ServeHTTP(rec404, httptest.NewRequest(http.MethodGet, "/.env?leak=1", nil))
-	if rec404.Code != http.StatusNotFound {
-		t.Fatalf("expected 404, got %d", rec404.Code)
+	if rec := doTestReq(srv, http.MethodGet, "/.env?leak=1", "", ""); rec.Code != http.StatusNotFound {
+		t.Fatalf("expected 404, got %d", rec.Code)
 	}
 
-	// 5. Valid OIDC request returns snapshot with recorded counters.
-	reqOK := httptest.NewRequest(http.MethodGet, "/v1/admin/security", nil)
-	reqOK.Header.Set("Authorization", "Bearer oidc-jwt")
-	recOK := httptest.NewRecorder()
-	srv.Handler().ServeHTTP(recOK, reqOK)
+	// 7. Valid OIDC request returns snapshot with recorded counters.
+	recOK := doTestReq(srv, http.MethodGet, "/v1/admin/security", "oidc-jwt", "")
 	if recOK.Code != http.StatusOK {
 		t.Fatalf("expected 200, got %d: %s", recOK.Code, recOK.Body.String())
 	}
@@ -587,15 +529,13 @@ func TestAdminOIDCJWKSFetchErrorReturns503WithoutAuthFailureCount(t *testing.T) 
 		OIDCVerifier: stubVerifier{forceErr: oidc.ErrJWKSFetch},
 	}, nil, nil)
 	srv.SetSecurityTracker(tr)
-	srv.SetAdminSecurityProvider(func(_ context.Context) (any, error) {
-		return tr.Snapshot(), nil
+	srv.SetHandlers(Handlers{
+		AdminSecurity: func(_ context.Context) (any, error) {
+			return tr.Snapshot(), nil
+		},
 	})
 
-	req := httptest.NewRequest(http.MethodGet, "/v1/admin/security", nil)
-	req.Header.Set("Authorization", "Bearer valid-looking-jwt")
-	rec := httptest.NewRecorder()
-	srv.Handler().ServeHTTP(rec, req)
-	if rec.Code != http.StatusServiceUnavailable {
+	if rec := doTestReq(srv, http.MethodGet, "/v1/admin/security", "valid-looking-jwt", ""); rec.Code != http.StatusServiceUnavailable {
 		t.Fatalf("expected 503 on JWKS fetch error, got %d", rec.Code)
 	}
 	if got := tr.Snapshot().Counters.HTTPAuthFailures; got != 0 {
@@ -646,26 +586,25 @@ func TestAdminFeedbackInvalidationPreventsStaleWriteBack(t *testing.T) {
 	releaseFirst := make(chan struct{})
 	var calls atomic.Int32
 
-	srv.SetAdminFeedbackListProvider(func(_ context.Context, status string, limit int) (any, error) {
-		n := calls.Add(1)
-		if n == 1 {
-			close(firstStarted)
-			<-releaseFirst
-			return map[string]any{"status": status, "limit": limit, "rev": 1}, nil
-		}
-		return map[string]any{"status": status, "limit": limit, "rev": 2}, nil
-	})
-	srv.SetAdminFeedbackUpdateProvider(func(_ context.Context, id int64, status string) (any, error) {
-		return map[string]any{"id": id, "status": status}, nil
+	srv.SetHandlers(Handlers{
+		AdminFeedbackList: func(_ context.Context, status string, limit int) (any, error) {
+			n := calls.Add(1)
+			if n == 1 {
+				close(firstStarted)
+				<-releaseFirst
+				return map[string]any{"status": status, "limit": limit, "rev": 1}, nil
+			}
+			return map[string]any{"status": status, "limit": limit, "rev": 2}, nil
+		},
+		AdminFeedbackUpdate: func(_ context.Context, id int64, status string) (any, error) {
+			return map[string]any{"id": id, "status": status}, nil
+		},
 	})
 
 	// 1. Start GET #1 before PATCH; it blocks inside provider with stale rev=1.
 	get1Done := make(chan int, 1)
 	go func() {
-		req := httptest.NewRequest(http.MethodGet, "/v1/admin/feedback?status=open&limit=25", nil)
-		req.Header.Set("Authorization", "Bearer oidc-jwt")
-		rec := httptest.NewRecorder()
-		srv.Handler().ServeHTTP(rec, req)
+		rec := doTestReq(srv, http.MethodGet, "/v1/admin/feedback?status=open&limit=25", "oidc-jwt", "")
 		var out struct {
 			Rev int `json:"rev"`
 		}
@@ -676,12 +615,8 @@ func TestAdminFeedbackInvalidationPreventsStaleWriteBack(t *testing.T) {
 	<-firstStarted
 
 	// 2. PATCH invalidates "feedback:" while GET #1 is still in flight.
-	reqPatch := httptest.NewRequest(http.MethodPatch, "/v1/admin/feedback/1", strings.NewReader(`{"status":"resolved"}`))
-	reqPatch.Header.Set("Authorization", "Bearer oidc-jwt")
-	recPatch := httptest.NewRecorder()
-	srv.Handler().ServeHTTP(recPatch, reqPatch)
-	if recPatch.Code != http.StatusOK {
-		t.Fatalf("PATCH feedback failed: code=%d", recPatch.Code)
+	if rec := doTestReq(srv, http.MethodPatch, "/v1/admin/feedback/1", "oidc-jwt", `{"status":"resolved"}`); rec.Code != http.StatusOK {
+		t.Fatalf("PATCH feedback failed: code=%d", rec.Code)
 	}
 
 	// 3. Release stale GET #1; its completion MUST NOT write stale rev=1 back into cache.
@@ -691,10 +626,7 @@ func TestAdminFeedbackInvalidationPreventsStaleWriteBack(t *testing.T) {
 	}
 
 	// 4. Subsequent GET MUST observe fresh rev=2 (cache was not poisoned by stale GET #1).
-	req2 := httptest.NewRequest(http.MethodGet, "/v1/admin/feedback?status=open&limit=25", nil)
-	req2.Header.Set("Authorization", "Bearer oidc-jwt")
-	rec2 := httptest.NewRecorder()
-	srv.Handler().ServeHTTP(rec2, req2)
+	rec2 := doTestReq(srv, http.MethodGet, "/v1/admin/feedback?status=open&limit=25", "oidc-jwt", "")
 	if rec2.Code != http.StatusOK {
 		t.Fatalf("GET #2 failed: code=%d", rec2.Code)
 	}
@@ -716,10 +648,12 @@ func TestServeCachedAdminJSONRespectsClientCancel(t *testing.T) {
 
 	providerStarted := make(chan struct{})
 	releaseProvider := make(chan struct{})
-	srv.SetAdminOverviewProvider(func(_ context.Context) (any, error) {
-		close(providerStarted)
-		<-releaseProvider
-		return map[string]any{"status": "ok"}, nil
+	srv.SetHandlers(Handlers{
+		AdminOverview: func(_ context.Context) (any, error) {
+			close(providerStarted)
+			<-releaseProvider
+			return map[string]any{"status": "ok"}, nil
+		},
 	})
 
 	// Request 1 cancels its context while provider is blocked; handler must return promptly.
@@ -729,20 +663,17 @@ func TestServeCachedAdminJSONRespectsClientCancel(t *testing.T) {
 	done1 := make(chan struct{})
 	go func() {
 		defer close(done1)
-		rec1 := httptest.NewRecorder()
-		srv.Handler().ServeHTTP(rec1, req1)
+		srv.Handler().ServeHTTP(httptest.NewRecorder(), req1)
 	}()
 
 	<-providerStarted
 
 	// Start concurrent request 2 sharing the same singleflight call.
-	req2 := httptest.NewRequest(http.MethodGet, "/v1/admin/overview", nil)
-	req2.Header.Set("Authorization", "Bearer oidc-jwt")
-	rec2 := httptest.NewRecorder()
+	var rec2 *httptest.ResponseRecorder
 	done2 := make(chan struct{})
 	go func() {
 		defer close(done2)
-		srv.Handler().ServeHTTP(rec2, req2)
+		rec2 = doTestReq(srv, http.MethodGet, "/v1/admin/overview", "oidc-jwt", "")
 	}()
 
 	// Cancel request 1 and confirm its handler returns immediately without waiting for releaseProvider.
@@ -766,6 +697,21 @@ func TestServeCachedAdminJSONRespectsClientCancel(t *testing.T) {
 	}
 }
 
+func getRev(t *testing.T, srv *Server, path string) int {
+	t.Helper()
+	rec := doTestReq(srv, http.MethodGet, path, "oidc-jwt", "")
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET %s: expected 200, got %d", path, rec.Code)
+	}
+	var out struct {
+		Rev int `json:"rev"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &out); err != nil {
+		t.Fatalf("unmarshal %s: %v", path, err)
+	}
+	return out.Rev
+}
+
 func TestAdminChangelogEndpointsAuthDrainingAndCacheInvalidation(t *testing.T) {
 	var draining atomic.Bool
 	srv := NewServer(Config{
@@ -776,119 +722,77 @@ func TestAdminChangelogEndpointsAuthDrainingAndCacheInvalidation(t *testing.T) {
 	}, nil, nil)
 
 	var listCalls atomic.Int32
-	srv.SetAdminChangelogListProvider(func(_ context.Context, status string, limit int) (any, error) {
-		n := listCalls.Add(1)
-		return map[string]any{"status": status, "limit": limit, "rev": n}, nil
-	})
-	srv.SetAdminChangelogCreateProvider(func(_ context.Context, body []byte) (any, error) {
-		if strings.Contains(string(body), "dup") {
-			return nil, ErrConflict
-		}
-		return map[string]any{"created": true}, nil
-	})
-	srv.SetAdminChangelogUpsertBySlugProvider(func(_ context.Context, slug string, _ []byte) (any, error) {
-		return map[string]any{"slug": slug}, nil
-	})
-	srv.SetAdminChangelogUpdateProvider(func(_ context.Context, id int64, _ []byte) (any, error) {
-		if id == 999 {
-			return nil, ErrNotFound
-		}
-		return map[string]any{"id": id}, nil
-	})
-	srv.SetAdminChangelogDeleteProvider(func(_ context.Context, id int64) (any, error) {
-		if id == 1 {
-			return nil, ErrBadRequest
-		}
-		return map[string]any{"deleted_id": id}, nil
+	srv.SetHandlers(Handlers{
+		AdminChangelogList: func(_ context.Context, status string, limit int) (any, error) {
+			n := listCalls.Add(1)
+			return map[string]any{"status": status, "limit": limit, "rev": n}, nil
+		},
+		AdminChangelogCreate: func(_ context.Context, body []byte) (any, error) {
+			if strings.Contains(string(body), "dup") {
+				return nil, ErrConflict
+			}
+			return map[string]any{"created": true}, nil
+		},
+		AdminChangelogUpsertBySlug: func(_ context.Context, slug string, _ []byte) (any, error) {
+			return map[string]any{"slug": slug}, nil
+		},
+		AdminChangelogUpdate: func(_ context.Context, id int64, _ []byte) (any, error) {
+			if id == 999 {
+				return nil, ErrNotFound
+			}
+			return map[string]any{"id": id}, nil
+		},
+		AdminChangelogDelete: func(_ context.Context, id int64) (any, error) {
+			if id == 1 {
+				return nil, ErrBadRequest
+			}
+			return map[string]any{"deleted_id": id}, nil
+		},
 	})
 
-	// Unauthenticated rejected with 401.
-	reqNoAuth := httptest.NewRequest(http.MethodGet, "/v1/admin/changelog", nil)
-	recNoAuth := httptest.NewRecorder()
-	srv.Handler().ServeHTTP(recNoAuth, reqNoAuth)
-	if recNoAuth.Code != http.StatusUnauthorized {
-		t.Fatalf("expected 401 without OIDC token, got %d", recNoAuth.Code)
+	if rec := doTestReq(srv, http.MethodGet, "/v1/admin/changelog", "", ""); rec.Code != http.StatusUnauthorized {
+		t.Fatalf("expected 401 without OIDC token, got %d", rec.Code)
 	}
 
-	getRev := func() int {
-		req := httptest.NewRequest(http.MethodGet, "/v1/admin/changelog?status=published&limit=50", nil)
-		req.Header.Set("Authorization", "Bearer oidc-jwt")
-		rec := httptest.NewRecorder()
-		srv.Handler().ServeHTTP(rec, req)
-		if rec.Code != http.StatusOK {
-			t.Fatalf("GET changelog: expected 200, got %d", rec.Code)
-		}
-		var out struct {
-			Rev int `json:"rev"`
-		}
-		_ = json.Unmarshal(rec.Body.Bytes(), &out)
-		return out.Rev
-	}
-
-	if r1 := getRev(); r1 != 1 {
+	const listPath = "/v1/admin/changelog?status=published&limit=50"
+	if r1 := getRev(t, srv, listPath); r1 != 1 {
 		t.Fatalf("expected rev=1, got %d", r1)
 	}
-	if rCached := getRev(); rCached != 1 {
+	if rCached := getRev(t, srv, listPath); rCached != 1 {
 		t.Fatalf("expected cached rev=1, got %d", rCached)
 	}
 
 	// POST duplicate returns 409; valid POST returns 201 and invalidates cache.
-	reqDup := httptest.NewRequest(http.MethodPost, "/v1/admin/changelog", strings.NewReader(`{"slug":"dup"}`))
-	reqDup.Header.Set("Authorization", "Bearer oidc-jwt")
-	recDup := httptest.NewRecorder()
-	srv.Handler().ServeHTTP(recDup, reqDup)
-	if recDup.Code != http.StatusConflict {
-		t.Fatalf("expected 409 on duplicate slug, got %d", recDup.Code)
+	if rec := doTestReq(srv, http.MethodPost, "/v1/admin/changelog", "oidc-jwt", `{"slug":"dup"}`); rec.Code != http.StatusConflict {
+		t.Fatalf("expected 409 on duplicate slug, got %d", rec.Code)
 	}
-
-	reqCreate := httptest.NewRequest(http.MethodPost, "/v1/admin/changelog", strings.NewReader(`{"slug":"ok"}`))
-	reqCreate.Header.Set("Authorization", "Bearer oidc-jwt")
-	recCreate := httptest.NewRecorder()
-	srv.Handler().ServeHTTP(recCreate, reqCreate)
-	if recCreate.Code != http.StatusCreated {
-		t.Fatalf("expected 201 on create, got %d", recCreate.Code)
+	if rec := doTestReq(srv, http.MethodPost, "/v1/admin/changelog", "oidc-jwt", `{"slug":"ok"}`); rec.Code != http.StatusCreated {
+		t.Fatalf("expected 201 on create, got %d", rec.Code)
 	}
-	if rAfter := getRev(); rAfter != 2 {
+	if rAfter := getRev(t, srv, listPath); rAfter != 2 {
 		t.Fatalf("expected cache invalidated rev=2, got %d", rAfter)
 	}
 
 	// PUT slug upsert returns 200 and invalidates cache.
-	reqPut := httptest.NewRequest(http.MethodPut, "/v1/admin/changelog/slug/test-slug", strings.NewReader(`{"title_ja":"a"}`))
-	reqPut.Header.Set("Authorization", "Bearer oidc-jwt")
-	recPut := httptest.NewRecorder()
-	srv.Handler().ServeHTTP(recPut, reqPut)
-	if recPut.Code != http.StatusOK {
-		t.Fatalf("expected 200 on PUT slug, got %d", recPut.Code)
+	if rec := doTestReq(srv, http.MethodPut, "/v1/admin/changelog/slug/test-slug", "oidc-jwt", `{"title_ja":"a"}`); rec.Code != http.StatusOK {
+		t.Fatalf("expected 200 on PUT slug, got %d", rec.Code)
 	}
-	if rAfterPut := getRev(); rAfterPut != 3 {
+	if rAfterPut := getRev(t, srv, listPath); rAfterPut != 3 {
 		t.Fatalf("expected cache invalidated rev=3, got %d", rAfterPut)
 	}
 
 	// PATCH 404 & DELETE 400 error mapping.
-	reqPatch404 := httptest.NewRequest(http.MethodPatch, "/v1/admin/changelog/999", strings.NewReader(`{"status":"published"}`))
-	reqPatch404.Header.Set("Authorization", "Bearer oidc-jwt")
-	recPatch404 := httptest.NewRecorder()
-	srv.Handler().ServeHTTP(recPatch404, reqPatch404)
-	if recPatch404.Code != http.StatusNotFound {
-		t.Fatalf("expected 404 on missing id, got %d", recPatch404.Code)
+	if rec := doTestReq(srv, http.MethodPatch, "/v1/admin/changelog/999", "oidc-jwt", `{"status":"published"}`); rec.Code != http.StatusNotFound {
+		t.Fatalf("expected 404 on missing id, got %d", rec.Code)
 	}
-
-	reqDel400 := httptest.NewRequest(http.MethodDelete, "/v1/admin/changelog/1", nil)
-	reqDel400.Header.Set("Authorization", "Bearer oidc-jwt")
-	recDel400 := httptest.NewRecorder()
-	srv.Handler().ServeHTTP(recDel400, reqDel400)
-	if recDel400.Code != http.StatusBadRequest {
-		t.Fatalf("expected 400 deleting published entry, got %d", recDel400.Code)
+	if rec := doTestReq(srv, http.MethodDelete, "/v1/admin/changelog/1", "oidc-jwt", ""); rec.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 deleting published entry, got %d", rec.Code)
 	}
 
 	// Draining returns 503 for mutations.
 	draining.Store(true)
-	reqDrain := httptest.NewRequest(http.MethodPost, "/v1/admin/changelog", strings.NewReader(`{"slug":"x"}`))
-	reqDrain.Header.Set("Authorization", "Bearer oidc-jwt")
-	recDrain := httptest.NewRecorder()
-	srv.Handler().ServeHTTP(recDrain, reqDrain)
-	if recDrain.Code != http.StatusServiceUnavailable {
-		t.Fatalf("expected 503 while draining, got %d", recDrain.Code)
+	if rec := doTestReq(srv, http.MethodPost, "/v1/admin/changelog", "oidc-jwt", `{"slug":"x"}`); rec.Code != http.StatusServiceUnavailable {
+		t.Fatalf("expected 503 while draining, got %d", rec.Code)
 	}
 }
 
@@ -903,80 +807,48 @@ func TestAdminPresenceEndpointsAuthDrainingRateLimitAndCacheInvalidation(t *test
 
 	var presenceCalls atomic.Int32
 	var overviewCalls atomic.Int32
-	srv.SetAdminPresenceGetProvider(func(_ context.Context) (any, error) {
-		n := presenceCalls.Add(1)
-		return map[string]any{"rev": n}, nil
-	})
-	srv.SetAdminOverviewProvider(func(_ context.Context) (any, error) {
-		n := overviewCalls.Add(1)
-		return map[string]any{"rev": n}, nil
-	})
-	srv.SetAdminPresenceUpdateProvider(func(_ context.Context, body []byte) (any, error) {
-		if strings.Contains(string(body), "limit") {
-			return nil, ErrTooManyRequests
-		}
-		if strings.Contains(string(body), "bad") {
-			return nil, ErrBadRequest
-		}
-		return map[string]any{"updated": true}, nil
-	})
-	srv.SetAdminPresenceResetProvider(func(_ context.Context) (any, error) {
-		return map[string]any{"reset": true}, nil
+	srv.SetHandlers(Handlers{
+		AdminPresenceGet: func(_ context.Context) (any, error) {
+			return map[string]any{"rev": presenceCalls.Add(1)}, nil
+		},
+		AdminOverview: func(_ context.Context) (any, error) {
+			return map[string]any{"rev": overviewCalls.Add(1)}, nil
+		},
+		AdminPresenceUpdate: func(_ context.Context, body []byte) (any, error) {
+			if strings.Contains(string(body), "limit") {
+				return nil, ErrTooManyRequests
+			}
+			if strings.Contains(string(body), "bad") {
+				return nil, ErrBadRequest
+			}
+			return map[string]any{"updated": true}, nil
+		},
+		AdminPresenceReset: func(_ context.Context) (any, error) {
+			return map[string]any{"reset": true}, nil
+		},
 	})
 
-	// Unauthenticated rejected with 401.
-	recNoAuth := httptest.NewRecorder()
-	srv.Handler().ServeHTTP(recNoAuth, httptest.NewRequest(http.MethodGet, "/v1/admin/presence", nil))
-	if recNoAuth.Code != http.StatusUnauthorized {
-		t.Fatalf("expected 401 without OIDC token, got %d", recNoAuth.Code)
+	if rec := doTestReq(srv, http.MethodGet, "/v1/admin/presence", "", ""); rec.Code != http.StatusUnauthorized {
+		t.Fatalf("expected 401 without OIDC token, got %d", rec.Code)
 	}
-
-	getRev := func(path string) int {
-		req := httptest.NewRequest(http.MethodGet, path, nil)
-		req.Header.Set("Authorization", "Bearer oidc-jwt")
-		rec := httptest.NewRecorder()
-		srv.Handler().ServeHTTP(rec, req)
-		if rec.Code != http.StatusOK {
-			t.Fatalf("GET %s: expected 200, got %d", path, rec.Code)
-		}
-		var out struct {
-			Rev int `json:"rev"`
-		}
-		_ = json.Unmarshal(rec.Body.Bytes(), &out)
-		return out.Rev
-	}
-
-	if r1 := getRev("/v1/admin/presence"); r1 != 1 {
+	if r1 := getRev(t, srv, "/v1/admin/presence"); r1 != 1 {
 		t.Fatalf("expected presence rev=1, got %d", r1)
 	}
-	if rCached := getRev("/v1/admin/presence"); rCached != 1 {
+	if rCached := getRev(t, srv, "/v1/admin/presence"); rCached != 1 {
 		t.Fatalf("expected cached presence rev=1, got %d", rCached)
 	}
-	if o1 := getRev("/v1/admin/overview"); o1 != 1 {
+	if o1 := getRev(t, srv, "/v1/admin/overview"); o1 != 1 {
 		t.Fatalf("expected overview rev=1, got %d", o1)
 	}
 
 	// PUT invalid JSON -> 400, provider ErrBadRequest -> 400, ErrTooManyRequests -> 429.
-	reqBadJSON := httptest.NewRequest(http.MethodPut, "/v1/admin/presence", strings.NewReader(`{not-json`))
-	reqBadJSON.Header.Set("Authorization", "Bearer oidc-jwt")
-	recBadJSON := httptest.NewRecorder()
-	srv.Handler().ServeHTTP(recBadJSON, reqBadJSON)
-	if recBadJSON.Code != http.StatusBadRequest {
-		t.Fatalf("expected 400 on invalid JSON, got %d", recBadJSON.Code)
+	if rec := doTestReq(srv, http.MethodPut, "/v1/admin/presence", "oidc-jwt", `{not-json`); rec.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 on invalid JSON, got %d", rec.Code)
 	}
-
-	reqBadReq := httptest.NewRequest(http.MethodPut, "/v1/admin/presence", strings.NewReader(`{"status":"bad"}`))
-	reqBadReq.Header.Set("Authorization", "Bearer oidc-jwt")
-	recBadReq := httptest.NewRecorder()
-	srv.Handler().ServeHTTP(recBadReq, reqBadReq)
-	if recBadReq.Code != http.StatusBadRequest {
-		t.Fatalf("expected 400 on ErrBadRequest, got %d", recBadReq.Code)
+	if rec := doTestReq(srv, http.MethodPut, "/v1/admin/presence", "oidc-jwt", `{"status":"bad"}`); rec.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 on ErrBadRequest, got %d", rec.Code)
 	}
-
-	reqLimit := httptest.NewRequest(http.MethodPut, "/v1/admin/presence", strings.NewReader(`{"status":"limit"}`))
-	reqLimit.Header.Set("Authorization", "Bearer oidc-jwt")
-	recLimit := httptest.NewRecorder()
-	srv.Handler().ServeHTTP(recLimit, reqLimit)
+	recLimit := doTestReq(srv, http.MethodPut, "/v1/admin/presence", "oidc-jwt", `{"status":"limit"}`)
 	if recLimit.Code != http.StatusTooManyRequests {
 		t.Fatalf("expected 429 on ErrTooManyRequests, got %d", recLimit.Code)
 	}
@@ -985,43 +857,31 @@ func TestAdminPresenceEndpointsAuthDrainingRateLimitAndCacheInvalidation(t *test
 	}
 
 	// Valid PUT invalidates both presence and overview snapshot caches.
-	reqPut := httptest.NewRequest(http.MethodPut, "/v1/admin/presence", strings.NewReader(`{"status":"idle"}`))
-	reqPut.Header.Set("Authorization", "Bearer oidc-jwt")
-	recPut := httptest.NewRecorder()
-	srv.Handler().ServeHTTP(recPut, reqPut)
-	if recPut.Code != http.StatusOK {
-		t.Fatalf("expected 200 on valid PUT, got %d", recPut.Code)
+	if rec := doTestReq(srv, http.MethodPut, "/v1/admin/presence", "oidc-jwt", `{"status":"idle"}`); rec.Code != http.StatusOK {
+		t.Fatalf("expected 200 on valid PUT, got %d", rec.Code)
 	}
-	if rAfterPut := getRev("/v1/admin/presence"); rAfterPut != 2 {
+	if rAfterPut := getRev(t, srv, "/v1/admin/presence"); rAfterPut != 2 {
 		t.Fatalf("expected invalidated presence rev=2, got %d", rAfterPut)
 	}
-	if oAfterPut := getRev("/v1/admin/overview"); oAfterPut != 2 {
+	if oAfterPut := getRev(t, srv, "/v1/admin/overview"); oAfterPut != 2 {
 		t.Fatalf("expected invalidated overview rev=2, got %d", oAfterPut)
 	}
 
 	// Valid DELETE invalidates both presence and overview snapshot caches.
-	reqDel := httptest.NewRequest(http.MethodDelete, "/v1/admin/presence", nil)
-	reqDel.Header.Set("Authorization", "Bearer oidc-jwt")
-	recDel := httptest.NewRecorder()
-	srv.Handler().ServeHTTP(recDel, reqDel)
-	if recDel.Code != http.StatusOK {
-		t.Fatalf("expected 200 on DELETE, got %d", recDel.Code)
+	if rec := doTestReq(srv, http.MethodDelete, "/v1/admin/presence", "oidc-jwt", ""); rec.Code != http.StatusOK {
+		t.Fatalf("expected 200 on DELETE, got %d", rec.Code)
 	}
-	if rAfterDel := getRev("/v1/admin/presence"); rAfterDel != 3 {
+	if rAfterDel := getRev(t, srv, "/v1/admin/presence"); rAfterDel != 3 {
 		t.Fatalf("expected invalidated presence rev=3, got %d", rAfterDel)
 	}
-	if oAfterDel := getRev("/v1/admin/overview"); oAfterDel != 3 {
+	if oAfterDel := getRev(t, srv, "/v1/admin/overview"); oAfterDel != 3 {
 		t.Fatalf("expected invalidated overview rev=3, got %d", oAfterDel)
 	}
 
 	// Draining returns 503 for PUT and DELETE.
 	draining.Store(true)
 	for _, method := range []string{http.MethodPut, http.MethodDelete} {
-		req := httptest.NewRequest(method, "/v1/admin/presence", strings.NewReader(`{"status":"online"}`))
-		req.Header.Set("Authorization", "Bearer oidc-jwt")
-		rec := httptest.NewRecorder()
-		srv.Handler().ServeHTTP(rec, req)
-		if rec.Code != http.StatusServiceUnavailable {
+		if rec := doTestReq(srv, method, "/v1/admin/presence", "oidc-jwt", `{"status":"online"}`); rec.Code != http.StatusServiceUnavailable {
 			t.Fatalf("%s while draining: expected 503, got %d", method, rec.Code)
 		}
 	}
@@ -1038,111 +898,66 @@ func TestAdminFlagsEndpoints(t *testing.T) {
 			return HealthMeta{Draining: draining.Load()}
 		},
 	}, nil, nil)
-	srv.SetAdminFlagsListProvider(func(_ context.Context) (any, error) {
-		return map[string]any{"rev": listRev.Add(1)}, nil
-	})
-	srv.SetAdminFlagsUpdateProvider(func(_ context.Context, key string, raw []byte) (any, error) {
-		if key == "unknown.flag" {
-			return nil, ErrNotFound
-		}
-		if strings.Contains(string(raw), `"bad"`) {
-			return nil, ErrBadRequest
-		}
-		return map[string]any{"key": key, "updated": true}, nil
-	})
-	srv.SetAdminFlagsResetProvider(func(_ context.Context, key string) (any, error) {
-		if key == "unknown.flag" {
-			return nil, ErrNotFound
-		}
-		return map[string]any{"key": key, "reset": true}, nil
+	srv.SetHandlers(Handlers{
+		AdminFlagsList: func(_ context.Context) (any, error) {
+			return map[string]any{"rev": listRev.Add(1)}, nil
+		},
+		AdminFlagsUpdate: func(_ context.Context, key string, raw []byte) (any, error) {
+			if key == "unknown.flag" {
+				return nil, ErrNotFound
+			}
+			if strings.Contains(string(raw), `"bad"`) {
+				return nil, ErrBadRequest
+			}
+			return map[string]any{"key": key, "updated": true}, nil
+		},
+		AdminFlagsReset: func(_ context.Context, key string) (any, error) {
+			if key == "unknown.flag" {
+				return nil, ErrNotFound
+			}
+			return map[string]any{"key": key, "reset": true}, nil
+		},
 	})
 
-	// Unauthenticated rejected with 401.
-	recNoAuth := httptest.NewRecorder()
-	srv.Handler().ServeHTTP(recNoAuth, httptest.NewRequest(http.MethodGet, "/v1/admin/flags", nil))
-	if recNoAuth.Code != http.StatusUnauthorized {
-		t.Fatalf("expected 401 without OIDC token, got %d", recNoAuth.Code)
+	if rec := doTestReq(srv, http.MethodGet, "/v1/admin/flags", "", ""); rec.Code != http.StatusUnauthorized {
+		t.Fatalf("expected 401 without OIDC token, got %d", rec.Code)
 	}
-
-	getRev := func() int {
-		req := httptest.NewRequest(http.MethodGet, "/v1/admin/flags", nil)
-		req.Header.Set("Authorization", "Bearer oidc-jwt")
-		rec := httptest.NewRecorder()
-		srv.Handler().ServeHTTP(rec, req)
-		if rec.Code != http.StatusOK {
-			t.Fatalf("GET /v1/admin/flags: expected 200, got %d", rec.Code)
-		}
-		var out struct {
-			Rev int `json:"rev"`
-		}
-		_ = json.Unmarshal(rec.Body.Bytes(), &out)
-		return out.Rev
-	}
-
-	if r1 := getRev(); r1 != 1 {
+	if r1 := getRev(t, srv, "/v1/admin/flags"); r1 != 1 {
 		t.Fatalf("expected flags rev=1, got %d", r1)
 	}
-	if rCached := getRev(); rCached != 1 {
+	if rCached := getRev(t, srv, "/v1/admin/flags"); rCached != 1 {
 		t.Fatalf("expected cached flags rev=1, got %d", rCached)
 	}
 
 	// PUT invalid JSON -> 400, provider ErrBadRequest -> 400, ErrNotFound -> 404.
-	reqBadJSON := httptest.NewRequest(http.MethodPut, "/v1/admin/flags/prewarm.typing", strings.NewReader(`{bad`))
-	reqBadJSON.Header.Set("Authorization", "Bearer oidc-jwt")
-	recBadJSON := httptest.NewRecorder()
-	srv.Handler().ServeHTTP(recBadJSON, reqBadJSON)
-	if recBadJSON.Code != http.StatusBadRequest {
-		t.Fatalf("expected 400 on invalid JSON, got %d", recBadJSON.Code)
+	if rec := doTestReq(srv, http.MethodPut, "/v1/admin/flags/prewarm.typing", "oidc-jwt", `{bad`); rec.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 on invalid JSON, got %d", rec.Code)
+	}
+	if rec := doTestReq(srv, http.MethodPut, "/v1/admin/flags/prewarm.typing", "oidc-jwt", `{"rollout_scope":"bad"}`); rec.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 on ErrBadRequest, got %d", rec.Code)
+	}
+	if rec := doTestReq(srv, http.MethodPut, "/v1/admin/flags/unknown.flag", "oidc-jwt", `{"enabled":true}`); rec.Code != http.StatusNotFound {
+		t.Fatalf("expected 404 on ErrNotFound, got %d", rec.Code)
 	}
 
-	reqBadReq := httptest.NewRequest(http.MethodPut, "/v1/admin/flags/prewarm.typing", strings.NewReader(`{"rollout_scope":"bad"}`))
-	reqBadReq.Header.Set("Authorization", "Bearer oidc-jwt")
-	recBadReq := httptest.NewRecorder()
-	srv.Handler().ServeHTTP(recBadReq, reqBadReq)
-	if recBadReq.Code != http.StatusBadRequest {
-		t.Fatalf("expected 400 on ErrBadRequest, got %d", recBadReq.Code)
+	// Valid PUT & DELETE invalidate flags snapshot cache.
+	if rec := doTestReq(srv, http.MethodPut, "/v1/admin/flags/prewarm.typing", "oidc-jwt", `{"enabled":true,"rollout_percent":10,"rollout_scope":"guild"}`); rec.Code != http.StatusOK {
+		t.Fatalf("expected 200 on valid PUT, got %d", rec.Code)
 	}
-
-	reqNotFound := httptest.NewRequest(http.MethodPut, "/v1/admin/flags/unknown.flag", strings.NewReader(`{"enabled":true}`))
-	reqNotFound.Header.Set("Authorization", "Bearer oidc-jwt")
-	recNotFound := httptest.NewRecorder()
-	srv.Handler().ServeHTTP(recNotFound, reqNotFound)
-	if recNotFound.Code != http.StatusNotFound {
-		t.Fatalf("expected 404 on ErrNotFound, got %d", recNotFound.Code)
-	}
-
-	// Valid PUT invalidates flags snapshot cache.
-	reqPut := httptest.NewRequest(http.MethodPut, "/v1/admin/flags/prewarm.typing", strings.NewReader(`{"enabled":true,"rollout_percent":10,"rollout_scope":"guild"}`))
-	reqPut.Header.Set("Authorization", "Bearer oidc-jwt")
-	recPut := httptest.NewRecorder()
-	srv.Handler().ServeHTTP(recPut, reqPut)
-	if recPut.Code != http.StatusOK {
-		t.Fatalf("expected 200 on valid PUT, got %d", recPut.Code)
-	}
-	if rAfterPut := getRev(); rAfterPut != 2 {
+	if rAfterPut := getRev(t, srv, "/v1/admin/flags"); rAfterPut != 2 {
 		t.Fatalf("expected invalidated flags rev=2, got %d", rAfterPut)
 	}
-
-	// Valid DELETE invalidates flags snapshot cache.
-	reqDel := httptest.NewRequest(http.MethodDelete, "/v1/admin/flags/prewarm.typing", nil)
-	reqDel.Header.Set("Authorization", "Bearer oidc-jwt")
-	recDel := httptest.NewRecorder()
-	srv.Handler().ServeHTTP(recDel, reqDel)
-	if recDel.Code != http.StatusOK {
-		t.Fatalf("expected 200 on DELETE, got %d", recDel.Code)
+	if rec := doTestReq(srv, http.MethodDelete, "/v1/admin/flags/prewarm.typing", "oidc-jwt", ""); rec.Code != http.StatusOK {
+		t.Fatalf("expected 200 on DELETE, got %d", rec.Code)
 	}
-	if rAfterDel := getRev(); rAfterDel != 3 {
+	if rAfterDel := getRev(t, srv, "/v1/admin/flags"); rAfterDel != 3 {
 		t.Fatalf("expected invalidated flags rev=3, got %d", rAfterDel)
 	}
 
 	// Draining returns 503 for PUT and DELETE.
 	draining.Store(true)
 	for _, method := range []string{http.MethodPut, http.MethodDelete} {
-		req := httptest.NewRequest(method, "/v1/admin/flags/prewarm.typing", strings.NewReader(`{"enabled":true}`))
-		req.Header.Set("Authorization", "Bearer oidc-jwt")
-		rec := httptest.NewRecorder()
-		srv.Handler().ServeHTTP(rec, req)
-		if rec.Code != http.StatusServiceUnavailable {
+		if rec := doTestReq(srv, method, "/v1/admin/flags/prewarm.typing", "oidc-jwt", `{"enabled":true}`); rec.Code != http.StatusServiceUnavailable {
 			t.Fatalf("%s while draining: expected 503, got %d", method, rec.Code)
 		}
 	}

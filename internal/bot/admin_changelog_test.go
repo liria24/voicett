@@ -227,7 +227,7 @@ func TestAdminChangelogUpsertIdempotencyAndErrors(t *testing.T) {
 		OverflowCount: 1,
 		ChangelogURL:  "https://voicett.liria.me/changelog",
 	}
-	rawPanelWithNotice, err := json.Marshal(ttsui.BuildJoinPanelComponents(i18n.LocaleJA, 1, 2, ttsui.GuildSettingsView{VolumePercent: 100, SpeedScale: 1.0}, "", notice))
+	rawPanelWithNotice, err := json.Marshal(ttsui.BuildJoinPanelComponents(i18n.LocaleJA, 1, 2, store.GuildSettings{VolumePercent: 100, SpeedScale: 1.0}, "", notice))
 	if err != nil {
 		t.Fatal(err)
 	}

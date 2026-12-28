@@ -8,6 +8,7 @@ import (
 	"io"
 	"log/slog"
 	"net/http"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -19,186 +20,69 @@ type cachedJSONPayload struct {
 	expiresAt time.Time
 }
 
-func (s *Server) handleTelemetry(w http.ResponseWriter, r *http.Request) {
-	if !s.authenticateTelemetry(w, r) {
-		return
-	}
-	fnPtr := s.telemetryFn.Load()
-	if fnPtr == nil || *fnPtr == nil {
-		writeJSONError(w, http.StatusServiceUnavailable, "telemetry_unavailable", "telemetry provider is not configured")
-		return
-	}
-	snap, err := (*fnPtr)(r.Context())
-	if err != nil {
-		s.logger.Error("telemetry snapshot failed", slog.Any("err", err))
-		writeJSONError(w, http.StatusInternalServerError, "telemetry_error", "failed to read telemetry snapshot")
-		return
-	}
-	writeJSONForRequest(w, r, http.StatusOK, snap, true)
-}
-
-func (s *Server) handleAdminOwners(w http.ResponseWriter, r *http.Request) {
-	if !s.authenticateAdminOIDC(w, r) {
-		return
-	}
-	fnPtr := s.adminOwnersFn.Load()
-	if fnPtr == nil || *fnPtr == nil {
-		writeJSONError(w, http.StatusServiceUnavailable, "admin_unavailable", "admin owners provider is not configured")
-		return
-	}
-	s.serveCachedAdminJSON(w, r, "owners", ownersSnapTTL, "failed to read owners snapshot", *fnPtr)
-}
-
-func (s *Server) handleAdminOverview(w http.ResponseWriter, r *http.Request) {
-	if !s.authenticateAdminOIDC(w, r) {
-		return
-	}
-	fnPtr := s.adminOverviewFn.Load()
-	if fnPtr == nil || *fnPtr == nil {
-		writeJSONError(w, http.StatusServiceUnavailable, "admin_unavailable", "admin overview provider is not configured")
-		return
-	}
-	s.serveCachedAdminJSON(w, r, "overview", adminSnapTTL, "failed to read overview snapshot", *fnPtr)
-}
-
-func (s *Server) handleAdminTimeSeries(w http.ResponseWriter, r *http.Request) {
-	if !s.authenticateAdminOIDC(w, r) {
-		return
-	}
-	fnPtr := s.adminTimeSeriesFn.Load()
-	if fnPtr == nil || *fnPtr == nil {
-		writeJSONError(w, http.StatusServiceUnavailable, "admin_unavailable", "admin timeseries provider is not configured")
-		return
-	}
-	rangeParam := normalizeRangeParam(r.URL.Query().Get("range"))
-	fn := *fnPtr
-	s.serveCachedAdminJSON(w, r, "timeseries:"+rangeParam, adminSnapTTL, "failed to read timeseries snapshot", func(ctx context.Context) (any, error) {
-		return fn(ctx, rangeParam)
-	})
-}
-
-func (s *Server) handleAdminGuilds(w http.ResponseWriter, r *http.Request) {
-	if !s.authenticateAdminOIDC(w, r) {
-		return
-	}
-	fnPtr := s.adminGuildsFn.Load()
-	if fnPtr == nil || *fnPtr == nil {
-		writeJSONError(w, http.StatusServiceUnavailable, "admin_unavailable", "admin guilds provider is not configured")
-		return
-	}
-	rangeParam := normalizeRangeParam(r.URL.Query().Get("range"))
-	limit := 50
-	if raw := strings.TrimSpace(r.URL.Query().Get("limit")); raw != "" {
-		if parsed, err := strconv.Atoi(raw); err == nil && parsed > 0 {
-			limit = min(parsed, 200)
-		}
-	}
-	fn := *fnPtr
-	key := fmt.Sprintf("guilds:%s:%d", rangeParam, limit)
-	s.serveCachedAdminJSON(w, r, key, adminSnapTTL, "failed to read guilds snapshot", func(ctx context.Context) (any, error) {
-		return fn(ctx, rangeParam, limit)
-	})
-}
-
-func (s *Server) handleAdminActivity(w http.ResponseWriter, r *http.Request) {
-	if !s.authenticateAdminOIDC(w, r) {
-		return
-	}
-	fnPtr := s.adminActivityFn.Load()
-	if fnPtr == nil || *fnPtr == nil {
-		writeJSONError(w, http.StatusServiceUnavailable, "admin_unavailable", "admin activity provider is not configured")
-		return
-	}
-	days := 365
-	if raw := strings.TrimSpace(r.URL.Query().Get("days")); raw != "" {
-		if parsed, err := strconv.Atoi(raw); err == nil && parsed > 0 {
-			days = min(max(parsed, 30), 365)
-		}
-	}
-	fn := *fnPtr
-	key := fmt.Sprintf("activity:%d", days)
-	s.serveCachedAdminJSON(w, r, key, adminSnapTTL, "failed to read daily activity snapshot", func(ctx context.Context) (any, error) {
-		return fn(ctx, days)
-	})
-}
-
-func (s *Server) handleAdminFeedbackList(w http.ResponseWriter, r *http.Request) {
-	if !s.authenticateAdminOIDC(w, r) {
-		return
-	}
-	fnPtr := s.adminFeedbackListFn.Load()
-	if fnPtr == nil || *fnPtr == nil {
-		writeJSONError(w, http.StatusServiceUnavailable, "admin_unavailable", "admin feedback provider is not configured")
-		return
-	}
-	status := normalizeFeedbackStatusFilter(r.URL.Query().Get("status"))
-	limit := 100
-	if raw := strings.TrimSpace(r.URL.Query().Get("limit")); raw != "" {
-		if parsed, err := strconv.Atoi(raw); err == nil && parsed > 0 {
-			limit = min(parsed, 200)
-		}
-	}
-	fn := *fnPtr
-	key := fmt.Sprintf("feedback:%s:%d", status, limit)
-	s.serveCachedAdminJSON(w, r, key, adminSnapTTL, "failed to load feedback list", func(ctx context.Context) (any, error) {
-		return fn(ctx, status, limit)
-	})
-}
-
-func (s *Server) handleAdminFeedbackUpdate(w http.ResponseWriter, r *http.Request) {
-	if !s.authenticateAdminOIDC(w, r) {
-		return
-	}
-	if s.isDraining() {
-		writeJSONError(w, http.StatusServiceUnavailable, "draining", "server is draining for deployment")
-		return
-	}
-	fnPtr := s.adminFeedbackUpdateFn.Load()
-	if fnPtr == nil || *fnPtr == nil {
-		writeJSONError(w, http.StatusServiceUnavailable, "admin_unavailable", "admin feedback update provider is not configured")
-		return
-	}
-	id, err := strconv.ParseInt(strings.TrimSpace(r.PathValue("id")), 10, 64)
-	if err != nil || id <= 0 {
-		writeJSONError(w, http.StatusBadRequest, "invalid_id", "feedback id must be a positive integer")
-		return
-	}
-	var payload struct {
-		Status string `json:"status"`
-	}
-	if err := json.NewDecoder(io.LimitReader(r.Body, 4096)).Decode(&payload); err != nil {
-		writeJSONError(w, http.StatusBadRequest, "invalid_json", "request body must be valid JSON")
-		return
-	}
-	status := strings.ToLower(strings.TrimSpace(payload.Status))
-	if status != "open" && status != "resolved" {
-		writeJSONError(w, http.StatusBadRequest, "invalid_status", "status must be open or resolved")
-		return
-	}
-	res, err := (*fnPtr)(r.Context(), id, status)
-	if err != nil {
-		if errors.Is(err, ErrBadRequest) {
-			writeJSONError(w, http.StatusBadRequest, "invalid_request", "invalid feedback update request")
-			return
-		}
-		if errors.Is(err, ErrNotFound) {
-			writeJSONError(w, http.StatusNotFound, "not_found", "feedback item not found")
-			return
-		}
-		s.logger.Error("admin feedback update failed", slog.Int64("id", id), slog.Any("err", err))
-		writeJSONError(w, http.StatusInternalServerError, "admin_error", "failed to update feedback status")
-		return
-	}
-	s.invalidateSnapCachePrefix("feedback:")
-	writeJSONForRequest(w, r, http.StatusOK, res, false)
-}
-
 const (
 	maxChangelogBodyBytes      = 128 * 1024
+	maxDraftFailureBodyBytes   = 16 * 1024
 	maxOfficialServerBodyBytes = 4 * 1024
 	maxPresenceBodyBytes       = 4 * 1024
 	maxFlagsBodyBytes          = 16 * 1024
 )
+
+func (s *Server) requireAdminRead(w http.ResponseWriter, r *http.Request) (Handlers, bool) {
+	if !s.authenticateAdminOIDC(w, r) {
+		return Handlers{}, false
+	}
+	return s.currentHandlers(), true
+}
+
+func (s *Server) requireAdminWrite(w http.ResponseWriter, r *http.Request) (Handlers, bool) {
+	if !s.authenticateAdminOIDC(w, r) {
+		return Handlers{}, false
+	}
+	if s.isDraining() {
+		writeJSONError(w, http.StatusServiceUnavailable, "draining", "server is draining for deployment")
+		return Handlers{}, false
+	}
+	return s.currentHandlers(), true
+}
+
+func requireAdminProvider(w http.ResponseWriter, configured bool, name string) bool {
+	if configured {
+		return true
+	}
+	writeJSONError(w, http.StatusServiceUnavailable, "admin_unavailable", name+" provider is not configured")
+	return false
+}
+
+func parseClampedIntQuery(r *http.Request, param string, def, minVal, maxVal int) int {
+	raw := strings.TrimSpace(r.URL.Query().Get(param))
+	if raw == "" {
+		return def
+	}
+	parsed, err := strconv.Atoi(raw)
+	if err != nil || parsed <= 0 {
+		return def
+	}
+	return min(max(parsed, minVal), maxVal)
+}
+
+func parsePositivePathID(w http.ResponseWriter, r *http.Request, label string) (int64, bool) {
+	id, err := strconv.ParseInt(strings.TrimSpace(r.PathValue("id")), 10, 64)
+	if err != nil || id <= 0 {
+		writeJSONError(w, http.StatusBadRequest, "invalid_id", label+" id must be a positive integer")
+		return 0, false
+	}
+	return id, true
+}
+
+func requirePathParam(w http.ResponseWriter, r *http.Request, param, errCode, label string) (string, bool) {
+	v := strings.TrimSpace(r.PathValue(param))
+	if v == "" {
+		writeJSONError(w, http.StatusBadRequest, errCode, label+" is required")
+		return "", false
+	}
+	return v, true
+}
 
 func (s *Server) readBoundedJSONBody(w http.ResponseWriter, r *http.Request, maxBytes int64) ([]byte, bool) {
 	body, err := io.ReadAll(io.LimitReader(r.Body, maxBytes+1))
@@ -234,209 +118,256 @@ func (s *Server) writeAdminMutationError(w http.ResponseWriter, action string, e
 	}
 }
 
+func (s *Server) finishAdminMutation(
+	w http.ResponseWriter,
+	r *http.Request,
+	statusCode int,
+	action string,
+	fallbackMsg string,
+	res any,
+	err error,
+	invalidatePrefixes ...string,
+) {
+	if err != nil {
+		s.writeAdminMutationError(w, action, err, fallbackMsg)
+		return
+	}
+	for _, prefix := range invalidatePrefixes {
+		s.invalidateSnapCachePrefix(prefix)
+	}
+	writeJSONForRequest(w, r, statusCode, res, false)
+}
+
+func (s *Server) serveAdminSimpleGet(
+	w http.ResponseWriter,
+	r *http.Request,
+	fn func(context.Context) (any, error),
+	providerName string,
+	cacheKey string,
+	ttl time.Duration,
+	errMsg string,
+) {
+	if !requireAdminProvider(w, fn != nil, providerName) {
+		return
+	}
+	s.serveCachedAdminJSON(w, r, cacheKey, ttl, errMsg, fn)
+}
+
+func (s *Server) handleTelemetry(w http.ResponseWriter, r *http.Request) {
+	if !s.authenticateTelemetry(w, r) {
+		return
+	}
+	fn := s.currentHandlers().Telemetry
+	if fn == nil {
+		writeJSONError(w, http.StatusServiceUnavailable, "telemetry_unavailable", "telemetry provider is not configured")
+		return
+	}
+	snap, err := fn(r.Context())
+	if err != nil {
+		s.logger.Error("telemetry snapshot failed", slog.Any("err", err))
+		writeJSONError(w, http.StatusInternalServerError, "telemetry_error", "failed to read telemetry snapshot")
+		return
+	}
+	writeJSONForRequest(w, r, http.StatusOK, snap, true)
+}
+
+func (s *Server) handleAdminOwners(w http.ResponseWriter, r *http.Request) {
+	h, ok := s.requireAdminRead(w, r)
+	if !ok {
+		return
+	}
+	s.serveAdminSimpleGet(w, r, h.AdminOwners, "admin owners", "owners", ownersSnapTTL, "failed to read owners snapshot")
+}
+
+func (s *Server) handleAdminOverview(w http.ResponseWriter, r *http.Request) {
+	h, ok := s.requireAdminRead(w, r)
+	if !ok {
+		return
+	}
+	s.serveAdminSimpleGet(w, r, h.AdminOverview, "admin overview", "overview", adminSnapTTL, "failed to read overview snapshot")
+}
+
+func (s *Server) handleAdminTimeSeries(w http.ResponseWriter, r *http.Request) {
+	h, ok := s.requireAdminRead(w, r)
+	if !ok || !requireAdminProvider(w, h.AdminTimeSeries != nil, "admin timeseries") {
+		return
+	}
+	rangeParam := normalizeRangeParam(r.URL.Query().Get("range"))
+	s.serveCachedAdminJSON(w, r, "timeseries:"+rangeParam, adminSnapTTL, "failed to read timeseries snapshot", func(ctx context.Context) (any, error) {
+		return h.AdminTimeSeries(ctx, rangeParam)
+	})
+}
+
+func (s *Server) handleAdminGuilds(w http.ResponseWriter, r *http.Request) {
+	h, ok := s.requireAdminRead(w, r)
+	if !ok || !requireAdminProvider(w, h.AdminGuilds != nil, "admin guilds") {
+		return
+	}
+	rangeParam := normalizeRangeParam(r.URL.Query().Get("range"))
+	limit := parseClampedIntQuery(r, "limit", 50, 1, 200)
+	key := fmt.Sprintf("guilds:%s:%d", rangeParam, limit)
+	s.serveCachedAdminJSON(w, r, key, adminSnapTTL, "failed to read guilds snapshot", func(ctx context.Context) (any, error) {
+		return h.AdminGuilds(ctx, rangeParam, limit)
+	})
+}
+
+func (s *Server) handleAdminActivity(w http.ResponseWriter, r *http.Request) {
+	h, ok := s.requireAdminRead(w, r)
+	if !ok || !requireAdminProvider(w, h.AdminActivity != nil, "admin activity") {
+		return
+	}
+	days := parseClampedIntQuery(r, "days", 365, 30, 365)
+	key := fmt.Sprintf("activity:%d", days)
+	s.serveCachedAdminJSON(w, r, key, adminSnapTTL, "failed to read daily activity snapshot", func(ctx context.Context) (any, error) {
+		return h.AdminActivity(ctx, days)
+	})
+}
+
+func (s *Server) handleAdminFeedbackList(w http.ResponseWriter, r *http.Request) {
+	h, ok := s.requireAdminRead(w, r)
+	if !ok || !requireAdminProvider(w, h.AdminFeedbackList != nil, "admin feedback") {
+		return
+	}
+	status := normalizeChoice(r.URL.Query().Get("status"), "all", "open", "resolved")
+	limit := parseClampedIntQuery(r, "limit", 100, 1, 200)
+	key := fmt.Sprintf("feedback:%s:%d", status, limit)
+	s.serveCachedAdminJSON(w, r, key, adminSnapTTL, "failed to load feedback list", func(ctx context.Context) (any, error) {
+		return h.AdminFeedbackList(ctx, status, limit)
+	})
+}
+
+func (s *Server) handleAdminFeedbackUpdate(w http.ResponseWriter, r *http.Request) {
+	h, ok := s.requireAdminWrite(w, r)
+	if !ok || !requireAdminProvider(w, h.AdminFeedbackUpdate != nil, "admin feedback update") {
+		return
+	}
+	id, ok := parsePositivePathID(w, r, "feedback")
+	if !ok {
+		return
+	}
+	var payload struct {
+		Status string `json:"status"`
+	}
+	if err := json.NewDecoder(io.LimitReader(r.Body, 4096)).Decode(&payload); err != nil {
+		writeJSONError(w, http.StatusBadRequest, "invalid_json", "request body must be valid JSON")
+		return
+	}
+	status := strings.ToLower(strings.TrimSpace(payload.Status))
+	if status != "open" && status != "resolved" {
+		writeJSONError(w, http.StatusBadRequest, "invalid_status", "status must be open or resolved")
+		return
+	}
+	res, err := h.AdminFeedbackUpdate(r.Context(), id, status)
+	s.finishAdminMutation(w, r, http.StatusOK, "admin feedback update", "failed to update feedback status", res, err, "feedback:")
+}
+
 func (s *Server) handleAdminChangelogList(w http.ResponseWriter, r *http.Request) {
-	if !s.authenticateAdminOIDC(w, r) {
+	h, ok := s.requireAdminRead(w, r)
+	if !ok || !requireAdminProvider(w, h.AdminChangelogList != nil, "admin changelog") {
 		return
 	}
-	fnPtr := s.adminChangelogListFn.Load()
-	if fnPtr == nil || *fnPtr == nil {
-		writeJSONError(w, http.StatusServiceUnavailable, "admin_unavailable", "admin changelog provider is not configured")
-		return
-	}
-	status := normalizeChangelogStatusFilter(r.URL.Query().Get("status"))
-	limit := 100
-	if raw := strings.TrimSpace(r.URL.Query().Get("limit")); raw != "" {
-		if parsed, err := strconv.Atoi(raw); err == nil && parsed > 0 {
-			limit = min(parsed, 200)
-		}
-	}
-	fn := *fnPtr
+	status := normalizeChoice(r.URL.Query().Get("status"), "all", "draft", "published", "archived")
+	limit := parseClampedIntQuery(r, "limit", 100, 1, 200)
 	key := fmt.Sprintf("changelog:%s:%d", status, limit)
 	s.serveCachedAdminJSON(w, r, key, adminSnapTTL, "failed to load changelog list", func(ctx context.Context) (any, error) {
-		return fn(ctx, status, limit)
+		return h.AdminChangelogList(ctx, status, limit)
 	})
 }
 
 func (s *Server) handleAdminChangelogCreate(w http.ResponseWriter, r *http.Request) {
-	if !s.authenticateAdminOIDC(w, r) {
-		return
-	}
-	if s.isDraining() {
-		writeJSONError(w, http.StatusServiceUnavailable, "draining", "server is draining for deployment")
-		return
-	}
-	fnPtr := s.adminChangelogCreateFn.Load()
-	if fnPtr == nil || *fnPtr == nil {
-		writeJSONError(w, http.StatusServiceUnavailable, "admin_unavailable", "admin changelog create provider is not configured")
+	h, ok := s.requireAdminWrite(w, r)
+	if !ok || !requireAdminProvider(w, h.AdminChangelogCreate != nil, "admin changelog create") {
 		return
 	}
 	body, ok := s.readBoundedJSONBody(w, r, maxChangelogBodyBytes)
 	if !ok {
 		return
 	}
-	res, err := (*fnPtr)(r.Context(), body)
-	if err != nil {
-		s.writeAdminMutationError(w, "admin changelog create", err, "failed to create changelog entry")
-		return
-	}
-	s.invalidateSnapCachePrefix("changelog:")
-	writeJSONForRequest(w, r, http.StatusCreated, res, false)
+	res, err := h.AdminChangelogCreate(r.Context(), body)
+	s.finishAdminMutation(w, r, http.StatusCreated, "admin changelog create", "failed to create changelog entry", res, err, "changelog:")
 }
 
 func (s *Server) handleAdminChangelogUpsertBySlug(w http.ResponseWriter, r *http.Request) {
-	if !s.authenticateAdminOIDC(w, r) {
+	h, ok := s.requireAdminWrite(w, r)
+	if !ok || !requireAdminProvider(w, h.AdminChangelogUpsertBySlug != nil, "admin changelog upsert") {
 		return
 	}
-	if s.isDraining() {
-		writeJSONError(w, http.StatusServiceUnavailable, "draining", "server is draining for deployment")
-		return
-	}
-	fnPtr := s.adminChangelogUpsertSlugFn.Load()
-	if fnPtr == nil || *fnPtr == nil {
-		writeJSONError(w, http.StatusServiceUnavailable, "admin_unavailable", "admin changelog upsert provider is not configured")
-		return
-	}
-	slug := strings.TrimSpace(r.PathValue("slug"))
-	if slug == "" {
-		writeJSONError(w, http.StatusBadRequest, "invalid_slug", "changelog slug is required")
+	slug, ok := requirePathParam(w, r, "slug", "invalid_slug", "changelog slug")
+	if !ok {
 		return
 	}
 	body, ok := s.readBoundedJSONBody(w, r, maxChangelogBodyBytes)
 	if !ok {
 		return
 	}
-	res, err := (*fnPtr)(r.Context(), slug, body)
-	if err != nil {
-		s.writeAdminMutationError(w, "admin changelog upsert", err, "failed to upsert changelog entry")
-		return
-	}
-	s.invalidateSnapCachePrefix("changelog:")
-	writeJSONForRequest(w, r, http.StatusOK, res, false)
+	res, err := h.AdminChangelogUpsertBySlug(r.Context(), slug, body)
+	s.finishAdminMutation(w, r, http.StatusOK, "admin changelog upsert", "failed to upsert changelog entry", res, err, "changelog:")
 }
 
 func (s *Server) handleAdminChangelogUpdate(w http.ResponseWriter, r *http.Request) {
-	if !s.authenticateAdminOIDC(w, r) {
+	h, ok := s.requireAdminWrite(w, r)
+	if !ok || !requireAdminProvider(w, h.AdminChangelogUpdate != nil, "admin changelog update") {
 		return
 	}
-	if s.isDraining() {
-		writeJSONError(w, http.StatusServiceUnavailable, "draining", "server is draining for deployment")
-		return
-	}
-	fnPtr := s.adminChangelogUpdateFn.Load()
-	if fnPtr == nil || *fnPtr == nil {
-		writeJSONError(w, http.StatusServiceUnavailable, "admin_unavailable", "admin changelog update provider is not configured")
-		return
-	}
-	id, err := strconv.ParseInt(strings.TrimSpace(r.PathValue("id")), 10, 64)
-	if err != nil || id <= 0 {
-		writeJSONError(w, http.StatusBadRequest, "invalid_id", "changelog id must be a positive integer")
+	id, ok := parsePositivePathID(w, r, "changelog")
+	if !ok {
 		return
 	}
 	body, ok := s.readBoundedJSONBody(w, r, maxChangelogBodyBytes)
 	if !ok {
 		return
 	}
-	res, err := (*fnPtr)(r.Context(), id, body)
-	if err != nil {
-		s.writeAdminMutationError(w, "admin changelog update", err, "failed to update changelog entry")
-		return
-	}
-	s.invalidateSnapCachePrefix("changelog:")
-	writeJSONForRequest(w, r, http.StatusOK, res, false)
+	res, err := h.AdminChangelogUpdate(r.Context(), id, body)
+	s.finishAdminMutation(w, r, http.StatusOK, "admin changelog update", "failed to update changelog entry", res, err, "changelog:")
 }
 
 func (s *Server) handleAdminChangelogSyncDiscord(w http.ResponseWriter, r *http.Request) {
-	if !s.authenticateAdminOIDC(w, r) {
+	h, ok := s.requireAdminWrite(w, r)
+	if !ok || !requireAdminProvider(w, h.AdminChangelogSyncDiscord != nil, "admin changelog discord sync") {
 		return
 	}
-	if s.isDraining() {
-		writeJSONError(w, http.StatusServiceUnavailable, "draining", "server is draining for deployment")
-		return
-	}
-	fnPtr := s.adminChangelogSyncDiscordFn.Load()
-	if fnPtr == nil || *fnPtr == nil {
-		writeJSONError(w, http.StatusServiceUnavailable, "admin_unavailable", "admin changelog discord sync provider is not configured")
-		return
-	}
-	id, err := strconv.ParseInt(strings.TrimSpace(r.PathValue("id")), 10, 64)
-	if err != nil || id <= 0 {
-		writeJSONError(w, http.StatusBadRequest, "invalid_id", "changelog id must be a positive integer")
-		return
-	}
-	res, err := (*fnPtr)(r.Context(), id)
-	if err != nil {
-		s.writeAdminMutationError(w, "admin changelog sync discord", err, "failed to sync changelog announcement to Discord")
-		return
-	}
-	s.invalidateSnapCachePrefix("changelog:")
-	writeJSONForRequest(w, r, http.StatusOK, res, false)
-}
-
-func (s *Server) handleAdminChangelogDraftFailure(w http.ResponseWriter, r *http.Request) {
-	if !s.authenticateAdminOIDC(w, r) {
-		return
-	}
-	if s.isDraining() {
-		writeJSONError(w, http.StatusServiceUnavailable, "draining", "server is draining for deployment")
-		return
-	}
-	fnPtr := s.adminChangelogDraftFailureFn.Load()
-	if fnPtr == nil || *fnPtr == nil {
-		writeJSONError(w, http.StatusServiceUnavailable, "admin_unavailable", "admin changelog draft failure provider is not configured")
-		return
-	}
-	body, ok := s.readBoundedJSONBody(w, r, 16*1024)
+	id, ok := parsePositivePathID(w, r, "changelog")
 	if !ok {
 		return
 	}
-	res, err := (*fnPtr)(r.Context(), body)
-	if err != nil {
-		s.writeAdminMutationError(w, "admin changelog draft failure", err, "failed to send draft failure notification")
+	res, err := h.AdminChangelogSyncDiscord(r.Context(), id)
+	s.finishAdminMutation(w, r, http.StatusOK, "admin changelog sync discord", "failed to sync changelog announcement to Discord", res, err, "changelog:")
+}
+
+func (s *Server) handleAdminChangelogDraftFailure(w http.ResponseWriter, r *http.Request) {
+	h, ok := s.requireAdminWrite(w, r)
+	if !ok || !requireAdminProvider(w, h.AdminChangelogDraftFailure != nil, "admin changelog draft failure") {
 		return
 	}
-	writeJSONForRequest(w, r, http.StatusOK, res, false)
+	body, ok := s.readBoundedJSONBody(w, r, maxDraftFailureBodyBytes)
+	if !ok {
+		return
+	}
+	res, err := h.AdminChangelogDraftFailure(r.Context(), body)
+	s.finishAdminMutation(w, r, http.StatusOK, "admin changelog draft failure", "failed to send draft failure notification", res, err)
 }
 
 func (s *Server) handleAdminChangelogDelete(w http.ResponseWriter, r *http.Request) {
-	if !s.authenticateAdminOIDC(w, r) {
+	h, ok := s.requireAdminWrite(w, r)
+	if !ok || !requireAdminProvider(w, h.AdminChangelogDelete != nil, "admin changelog delete") {
 		return
 	}
-	if s.isDraining() {
-		writeJSONError(w, http.StatusServiceUnavailable, "draining", "server is draining for deployment")
+	id, ok := parsePositivePathID(w, r, "changelog")
+	if !ok {
 		return
 	}
-	fnPtr := s.adminChangelogDeleteFn.Load()
-	if fnPtr == nil || *fnPtr == nil {
-		writeJSONError(w, http.StatusServiceUnavailable, "admin_unavailable", "admin changelog delete provider is not configured")
-		return
-	}
-	id, err := strconv.ParseInt(strings.TrimSpace(r.PathValue("id")), 10, 64)
-	if err != nil || id <= 0 {
-		writeJSONError(w, http.StatusBadRequest, "invalid_id", "changelog id must be a positive integer")
-		return
-	}
-	res, err := (*fnPtr)(r.Context(), id)
-	if err != nil {
-		s.writeAdminMutationError(w, "admin changelog delete", err, "failed to delete changelog entry")
-		return
-	}
-	s.invalidateSnapCachePrefix("changelog:")
-	writeJSONForRequest(w, r, http.StatusOK, res, false)
+	res, err := h.AdminChangelogDelete(r.Context(), id)
+	s.finishAdminMutation(w, r, http.StatusOK, "admin changelog delete", "failed to delete changelog entry", res, err, "changelog:")
 }
 
 func (s *Server) handleAdminOfficialServerGet(w http.ResponseWriter, r *http.Request) {
-	if !s.authenticateAdminOIDC(w, r) {
-		return
-	}
-	fnPtr := s.adminOfficialServerGetFn.Load()
-	if fnPtr == nil || *fnPtr == nil {
-		writeJSONError(w, http.StatusServiceUnavailable, "admin_unavailable", "admin official server provider is not configured")
+	h, ok := s.requireAdminRead(w, r)
+	if !ok || !requireAdminProvider(w, h.AdminOfficialServerGet != nil, "admin official server") {
 		return
 	}
 	userID := strings.TrimSpace(r.URL.Query().Get("user_id"))
 	inspectGuildID := strings.TrimSpace(r.URL.Query().Get("inspect_guild_id"))
-	fn := *fnPtr
-	res, err := fn(r.Context(), userID, inspectGuildID)
+	res, err := h.AdminOfficialServerGet(r.Context(), userID, inspectGuildID)
 	if err != nil {
 		s.logger.Error("admin official server get failed", slog.Any("err", err))
 		writeJSONError(w, http.StatusInternalServerError, "admin_error", "failed to load official server settings")
@@ -446,16 +377,8 @@ func (s *Server) handleAdminOfficialServerGet(w http.ResponseWriter, r *http.Req
 }
 
 func (s *Server) handleAdminOfficialServerUpdate(w http.ResponseWriter, r *http.Request) {
-	if !s.authenticateAdminOIDC(w, r) {
-		return
-	}
-	if s.isDraining() {
-		writeJSONError(w, http.StatusServiceUnavailable, "draining", "server is draining for deployment")
-		return
-	}
-	fnPtr := s.adminOfficialServerUpdateFn.Load()
-	if fnPtr == nil || *fnPtr == nil {
-		writeJSONError(w, http.StatusServiceUnavailable, "admin_unavailable", "admin official server update provider is not configured")
+	h, ok := s.requireAdminWrite(w, r)
+	if !ok || !requireAdminProvider(w, h.AdminOfficialServerUpdate != nil, "admin official server update") {
 		return
 	}
 	userID := strings.TrimSpace(r.URL.Query().Get("user_id"))
@@ -463,199 +386,103 @@ func (s *Server) handleAdminOfficialServerUpdate(w http.ResponseWriter, r *http.
 	if !ok {
 		return
 	}
-	res, err := (*fnPtr)(r.Context(), userID, body)
-	if err != nil {
-		s.writeAdminMutationError(w, "admin official server update", err, "failed to update official server settings")
-		return
-	}
-	writeJSONForRequest(w, r, http.StatusOK, res, false)
+	res, err := h.AdminOfficialServerUpdate(r.Context(), userID, body)
+	s.finishAdminMutation(w, r, http.StatusOK, "admin official server update", "failed to update official server settings", res, err)
 }
 
 func (s *Server) handleAdminOfficialServerReset(w http.ResponseWriter, r *http.Request) {
-	if !s.authenticateAdminOIDC(w, r) {
-		return
-	}
-	if s.isDraining() {
-		writeJSONError(w, http.StatusServiceUnavailable, "draining", "server is draining for deployment")
-		return
-	}
-	fnPtr := s.adminOfficialServerResetFn.Load()
-	if fnPtr == nil || *fnPtr == nil {
-		writeJSONError(w, http.StatusServiceUnavailable, "admin_unavailable", "admin official server reset provider is not configured")
+	h, ok := s.requireAdminWrite(w, r)
+	if !ok || !requireAdminProvider(w, h.AdminOfficialServerReset != nil, "admin official server reset") {
 		return
 	}
 	userID := strings.TrimSpace(r.URL.Query().Get("user_id"))
-	res, err := (*fnPtr)(r.Context(), userID)
-	if err != nil {
-		s.writeAdminMutationError(w, "admin official server reset", err, "failed to reset official server settings")
-		return
-	}
-	writeJSONForRequest(w, r, http.StatusOK, res, false)
+	res, err := h.AdminOfficialServerReset(r.Context(), userID)
+	s.finishAdminMutation(w, r, http.StatusOK, "admin official server reset", "failed to reset official server settings", res, err)
 }
 
 func (s *Server) handleAdminOfficialServerTestReview(w http.ResponseWriter, r *http.Request) {
-	if !s.authenticateAdminOIDC(w, r) {
+	h, ok := s.requireAdminWrite(w, r)
+	if !ok || !requireAdminProvider(w, h.AdminOfficialServerTestReview != nil, "admin official server test") {
 		return
 	}
-	if s.isDraining() {
-		writeJSONError(w, http.StatusServiceUnavailable, "draining", "server is draining for deployment")
-		return
-	}
-	fnPtr := s.adminOfficialServerTestReviewFn.Load()
-	if fnPtr == nil || *fnPtr == nil {
-		writeJSONError(w, http.StatusServiceUnavailable, "admin_unavailable", "admin official server test provider is not configured")
-		return
-	}
-	res, err := (*fnPtr)(r.Context())
-	if err != nil {
-		s.writeAdminMutationError(w, "admin official server test review", err, "failed to send review test message")
-		return
-	}
-	writeJSONForRequest(w, r, http.StatusOK, res, false)
+	res, err := h.AdminOfficialServerTestReview(r.Context())
+	s.finishAdminMutation(w, r, http.StatusOK, "admin official server test review", "failed to send review test message", res, err)
 }
 
 func (s *Server) handleAdminSecurity(w http.ResponseWriter, r *http.Request) {
-	if !s.authenticateAdminOIDC(w, r) {
+	h, ok := s.requireAdminRead(w, r)
+	if !ok {
 		return
 	}
-	fnPtr := s.adminSecurityFn.Load()
-	if fnPtr == nil || *fnPtr == nil {
-		writeJSONError(w, http.StatusServiceUnavailable, "admin_unavailable", "admin security provider is not configured")
-		return
-	}
-	s.serveCachedAdminJSON(w, r, "security", adminSnapTTL, "failed to read security snapshot", *fnPtr)
+	s.serveAdminSimpleGet(w, r, h.AdminSecurity, "admin security", "security", adminSnapTTL, "failed to read security snapshot")
 }
 
 func (s *Server) handleAdminPresenceGet(w http.ResponseWriter, r *http.Request) {
-	if !s.authenticateAdminOIDC(w, r) {
+	h, ok := s.requireAdminRead(w, r)
+	if !ok {
 		return
 	}
-	fnPtr := s.adminPresenceGetFn.Load()
-	if fnPtr == nil || *fnPtr == nil {
-		writeJSONError(w, http.StatusServiceUnavailable, "admin_unavailable", "admin presence provider is not configured")
-		return
-	}
-	s.serveCachedAdminJSON(w, r, "presence", adminSnapTTL, "failed to load bot presence", *fnPtr)
+	s.serveAdminSimpleGet(w, r, h.AdminPresenceGet, "admin presence", "presence", adminSnapTTL, "failed to load bot presence")
 }
 
 func (s *Server) handleAdminPresenceUpdate(w http.ResponseWriter, r *http.Request) {
-	if !s.authenticateAdminOIDC(w, r) {
-		return
-	}
-	if s.isDraining() {
-		writeJSONError(w, http.StatusServiceUnavailable, "draining", "server is draining for deployment")
-		return
-	}
-	fnPtr := s.adminPresenceUpdateFn.Load()
-	if fnPtr == nil || *fnPtr == nil {
-		writeJSONError(w, http.StatusServiceUnavailable, "admin_unavailable", "admin presence update provider is not configured")
+	h, ok := s.requireAdminWrite(w, r)
+	if !ok || !requireAdminProvider(w, h.AdminPresenceUpdate != nil, "admin presence update") {
 		return
 	}
 	body, ok := s.readBoundedJSONBody(w, r, maxPresenceBodyBytes)
 	if !ok {
 		return
 	}
-	res, err := (*fnPtr)(r.Context(), body)
-	if err != nil {
-		s.writeAdminMutationError(w, "admin presence update", err, "failed to update bot presence")
-		return
-	}
-	s.invalidateSnapCachePrefix("presence")
-	s.invalidateSnapCachePrefix("overview")
-	writeJSONForRequest(w, r, http.StatusOK, res, false)
+	res, err := h.AdminPresenceUpdate(r.Context(), body)
+	s.finishAdminMutation(w, r, http.StatusOK, "admin presence update", "failed to update bot presence", res, err, "presence", "overview")
 }
 
 func (s *Server) handleAdminPresenceReset(w http.ResponseWriter, r *http.Request) {
-	if !s.authenticateAdminOIDC(w, r) {
+	h, ok := s.requireAdminWrite(w, r)
+	if !ok || !requireAdminProvider(w, h.AdminPresenceReset != nil, "admin presence reset") {
 		return
 	}
-	if s.isDraining() {
-		writeJSONError(w, http.StatusServiceUnavailable, "draining", "server is draining for deployment")
-		return
-	}
-	fnPtr := s.adminPresenceResetFn.Load()
-	if fnPtr == nil || *fnPtr == nil {
-		writeJSONError(w, http.StatusServiceUnavailable, "admin_unavailable", "admin presence reset provider is not configured")
-		return
-	}
-	res, err := (*fnPtr)(r.Context())
-	if err != nil {
-		s.writeAdminMutationError(w, "admin presence reset", err, "failed to reset bot presence")
-		return
-	}
-	s.invalidateSnapCachePrefix("presence")
-	s.invalidateSnapCachePrefix("overview")
-	writeJSONForRequest(w, r, http.StatusOK, res, false)
+	res, err := h.AdminPresenceReset(r.Context())
+	s.finishAdminMutation(w, r, http.StatusOK, "admin presence reset", "failed to reset bot presence", res, err, "presence", "overview")
 }
 
 func (s *Server) handleAdminFlagsList(w http.ResponseWriter, r *http.Request) {
-	if !s.authenticateAdminOIDC(w, r) {
+	h, ok := s.requireAdminRead(w, r)
+	if !ok {
 		return
 	}
-	fnPtr := s.adminFlagsListFn.Load()
-	if fnPtr == nil || *fnPtr == nil {
-		writeJSONError(w, http.StatusServiceUnavailable, "admin_unavailable", "admin flags provider is not configured")
-		return
-	}
-	s.serveCachedAdminJSON(w, r, "flags", adminSnapTTL, "failed to load feature flags", *fnPtr)
+	s.serveAdminSimpleGet(w, r, h.AdminFlagsList, "admin flags", "flags", adminSnapTTL, "failed to load feature flags")
 }
 
 func (s *Server) handleAdminFlagsUpdate(w http.ResponseWriter, r *http.Request) {
-	if !s.authenticateAdminOIDC(w, r) {
+	h, ok := s.requireAdminWrite(w, r)
+	if !ok || !requireAdminProvider(w, h.AdminFlagsUpdate != nil, "admin flags update") {
 		return
 	}
-	if s.isDraining() {
-		writeJSONError(w, http.StatusServiceUnavailable, "draining", "server is draining for deployment")
-		return
-	}
-	fnPtr := s.adminFlagsUpdateFn.Load()
-	if fnPtr == nil || *fnPtr == nil {
-		writeJSONError(w, http.StatusServiceUnavailable, "admin_unavailable", "admin flags update provider is not configured")
-		return
-	}
-	key := strings.TrimSpace(r.PathValue("key"))
-	if key == "" {
-		writeJSONError(w, http.StatusBadRequest, "invalid_key", "feature flag key is required")
+	key, ok := requirePathParam(w, r, "key", "invalid_key", "feature flag key")
+	if !ok {
 		return
 	}
 	body, ok := s.readBoundedJSONBody(w, r, maxFlagsBodyBytes)
 	if !ok {
 		return
 	}
-	res, err := (*fnPtr)(r.Context(), key, body)
-	if err != nil {
-		s.writeAdminMutationError(w, "admin feature flag update", err, "failed to update feature flag")
-		return
-	}
-	s.invalidateSnapCachePrefix("flags")
-	writeJSONForRequest(w, r, http.StatusOK, res, false)
+	res, err := h.AdminFlagsUpdate(r.Context(), key, body)
+	s.finishAdminMutation(w, r, http.StatusOK, "admin feature flag update", "failed to update feature flag", res, err, "flags")
 }
 
 func (s *Server) handleAdminFlagsReset(w http.ResponseWriter, r *http.Request) {
-	if !s.authenticateAdminOIDC(w, r) {
+	h, ok := s.requireAdminWrite(w, r)
+	if !ok || !requireAdminProvider(w, h.AdminFlagsReset != nil, "admin flags reset") {
 		return
 	}
-	if s.isDraining() {
-		writeJSONError(w, http.StatusServiceUnavailable, "draining", "server is draining for deployment")
+	key, ok := requirePathParam(w, r, "key", "invalid_key", "feature flag key")
+	if !ok {
 		return
 	}
-	fnPtr := s.adminFlagsResetFn.Load()
-	if fnPtr == nil || *fnPtr == nil {
-		writeJSONError(w, http.StatusServiceUnavailable, "admin_unavailable", "admin flags reset provider is not configured")
-		return
-	}
-	key := strings.TrimSpace(r.PathValue("key"))
-	if key == "" {
-		writeJSONError(w, http.StatusBadRequest, "invalid_key", "feature flag key is required")
-		return
-	}
-	res, err := (*fnPtr)(r.Context(), key)
-	if err != nil {
-		s.writeAdminMutationError(w, "admin feature flag reset", err, "failed to reset feature flag")
-		return
-	}
-	s.invalidateSnapCachePrefix("flags")
-	writeJSONForRequest(w, r, http.StatusOK, res, false)
+	res, err := h.AdminFlagsReset(r.Context(), key)
+	s.finishAdminMutation(w, r, http.StatusOK, "admin feature flag reset", "failed to reset feature flag", res, err, "flags")
 }
 
 func (s *Server) invalidateSnapCachePrefix(prefix string) {
@@ -752,39 +579,14 @@ func (s *Server) serveCachedAdminJSON(
 	}
 }
 
-func normalizeFeedbackStatusFilter(raw string) string {
-	switch strings.ToLower(strings.TrimSpace(raw)) {
-	case "open":
-		return "open"
-	case "resolved":
-		return "resolved"
-	default:
-		return "all"
+func normalizeChoice(raw, fallback string, allowed ...string) string {
+	v := strings.ToLower(strings.TrimSpace(raw))
+	if slices.Contains(allowed, v) {
+		return v
 	}
-}
-
-func normalizeChangelogStatusFilter(raw string) string {
-	switch strings.ToLower(strings.TrimSpace(raw)) {
-	case "draft":
-		return "draft"
-	case "published":
-		return "published"
-	case "archived":
-		return "archived"
-	default:
-		return "all"
-	}
+	return fallback
 }
 
 func normalizeRangeParam(raw string) string {
-	switch strings.ToLower(strings.TrimSpace(raw)) {
-	case "24h":
-		return "24h"
-	case "7d":
-		return "7d"
-	case "30d":
-		return "30d"
-	default:
-		return "24h"
-	}
+	return normalizeChoice(raw, "24h", "24h", "7d", "30d")
 }

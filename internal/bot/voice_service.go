@@ -85,6 +85,40 @@ func (b *Bot) loadGuildSettings(ctx context.Context, guildID string) (store.Guil
 	return b.settingsCache.GetGuildSettings(ctx, b.store, guildID)
 }
 
+func (b *Bot) saveGuildSettings(ctx context.Context, cfg store.GuildSettings) error {
+	if err := b.requireStore(); err != nil {
+		return err
+	}
+	if err := b.store.UpsertGuildSettings(ctx, cfg); err != nil {
+		return err
+	}
+	b.invalidateGuildSettings(cfg.GuildID)
+	return nil
+}
+
+func (b *Bot) saveUserPref(ctx context.Context, pref store.UserPref) error {
+	if err := b.requireStore(); err != nil {
+		return err
+	}
+	if err := b.store.UpsertUserPref(ctx, pref); err != nil {
+		return err
+	}
+	b.invalidateUserPref(pref.GuildID, pref.UserID)
+	return nil
+}
+
+func userPrefToRequest(pref store.UserPref, volumePercent int) speech.SynthesisRequest {
+	return speech.NormalizeRequest(speech.SynthesisRequest{
+		Provider:      pref.Provider,
+		VoiceID:       pref.VoiceID,
+		StyleID:       pref.StyleID,
+		SpeedScale:    pref.SpeedScale,
+		PitchScale:    pref.PitchScale,
+		AlphaScale:    pref.AlphaScale,
+		VolumePercent: volumePercent,
+	})
+}
+
 func (b *Bot) listDictEntries(ctx context.Context, guildID string) ([]store.DictEntry, error) {
 	if b.store == nil {
 		return nil, nil
@@ -92,10 +126,10 @@ func (b *Bot) listDictEntries(ctx context.Context, guildID string) ([]store.Dict
 	return b.store.ListDictEntries(ctx, guildID)
 }
 
-// resolveEditableUserScopeLocale selects the target preference scope for user voice/engine edits.
+// resolveEditableUserScope selects the target preference scope for user voice/engine edits.
 // Users currently using a guild override or a per-guild auto-assigned voice save to the current
 // guild so editing an auto-assigned voice never silently overwrites other servers' global settings.
-func resolveEditableUserScopeLocale(loc i18n.Locale, source, guildID string) (prefGuildID, scopeKey, scopeLabel string) {
+func resolveEditableUserScope(loc i18n.Locale, source, guildID string) (prefGuildID, scopeKey, scopeLabel string) {
 	m := i18n.Catalog(loc)
 	if source == "guild_override" || source == "guild_auto_assigned" {
 		return guildID, "guild", m.VoiceScopeGuild
@@ -136,31 +170,13 @@ func (b *Bot) resolveUserSynthesisRequest(ctx context.Context, guildID, userID s
 				if !guildCfg.AutoAssignVoice {
 					return b.resolveGuildDefaultRequest(guildCfg), guildCfg, "guild_default", nil
 				}
-				req := speech.NormalizeRequest(speech.SynthesisRequest{
-					Provider:      pref.Provider,
-					VoiceID:       pref.VoiceID,
-					StyleID:       pref.StyleID,
-					SpeedScale:    pref.SpeedScale,
-					PitchScale:    pref.PitchScale,
-					AlphaScale:    pref.AlphaScale,
-					VolumePercent: guildCfg.VolumePercent,
-				})
-				return req, guildCfg, "guild_auto_assigned", nil
+				return userPrefToRequest(*pref, guildCfg.VolumePercent), guildCfg, "guild_auto_assigned", nil
 			}
 			source := "global_pref"
 			if pref.GuildID != "" {
 				source = "guild_override"
 			}
-			req := speech.NormalizeRequest(speech.SynthesisRequest{
-				Provider:      pref.Provider,
-				VoiceID:       pref.VoiceID,
-				StyleID:       pref.StyleID,
-				SpeedScale:    pref.SpeedScale,
-				PitchScale:    pref.PitchScale,
-				AlphaScale:    pref.AlphaScale,
-				VolumePercent: guildCfg.VolumePercent,
-			})
-			return req, guildCfg, source, nil
+			return userPrefToRequest(*pref, guildCfg.VolumePercent), guildCfg, source, nil
 		}
 	}
 
@@ -243,11 +259,7 @@ func (b *Bot) assignRandomUserVoice(ctx context.Context, guildID, userID string,
 	return b.resolveUserSynthesisRequest(ctx, guildID, userID)
 }
 
-func (b *Bot) rerollUserRandomVoice(ctx context.Context, guildID, userID string) (speech.SynthesisRequest, store.GuildSettings, string, string, error) {
-	return b.rerollUserRandomVoiceLocale(ctx, i18n.LocaleJA, guildID, userID)
-}
-
-func (b *Bot) rerollUserRandomVoiceLocale(ctx context.Context, loc i18n.Locale, guildID, userID string) (speech.SynthesisRequest, store.GuildSettings, string, string, error) {
+func (b *Bot) rerollUserRandomVoice(ctx context.Context, loc i18n.Locale, guildID, userID string) (speech.SynthesisRequest, store.GuildSettings, string, string, error) {
 	if err := b.requireStore(); err != nil {
 		return speech.SynthesisRequest{}, store.GuildSettings{}, "", "", err
 	}
@@ -291,7 +303,7 @@ func (b *Bot) rerollUserRandomVoiceLocale(ctx context.Context, loc i18n.Locale, 
 		}
 	}
 
-	if err := b.store.UpsertUserPref(ctx, store.UserPref{
+	if err := b.saveUserPref(ctx, store.UserPref{
 		GuildID:    guildID,
 		UserID:     userID,
 		Provider:   pick.Provider,
@@ -303,7 +315,6 @@ func (b *Bot) rerollUserRandomVoiceLocale(ctx context.Context, loc i18n.Locale, 
 	}); err != nil {
 		return speech.SynthesisRequest{}, store.GuildSettings{}, "", "", err
 	}
-	b.invalidateUserPref(guildID, userID)
 	updatedReq, updatedCfg, newSource, err := b.resolveUserSynthesisRequest(ctx, guildID, userID)
 	if err != nil {
 		return speech.SynthesisRequest{}, store.GuildSettings{}, "", "", err

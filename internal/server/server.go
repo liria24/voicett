@@ -67,41 +67,52 @@ type Config struct {
 	AllowStaticBearer    bool
 }
 
+// Handlers groups all telemetry and OIDC-protected admin API callbacks served by Server.
+type Handlers struct {
+	Telemetry func(context.Context) (any, error)
+
+	AdminOwners     func(context.Context) (any, error)
+	AdminOverview   func(context.Context) (any, error)
+	AdminTimeSeries func(context.Context, string) (any, error)
+	AdminGuilds     func(context.Context, string, int) (any, error)
+	AdminActivity   func(context.Context, int) (any, error)
+	AdminSecurity   func(context.Context) (any, error)
+
+	AdminFeedbackList   func(context.Context, string, int) (any, error)
+	AdminFeedbackUpdate func(context.Context, int64, string) (any, error)
+
+	AdminChangelogList         func(context.Context, string, int) (any, error)
+	AdminChangelogCreate       func(context.Context, []byte) (any, error)
+	AdminChangelogUpsertBySlug func(context.Context, string, []byte) (any, error)
+	AdminChangelogUpdate       func(context.Context, int64, []byte) (any, error)
+	AdminChangelogSyncDiscord  func(context.Context, int64) (any, error)
+	AdminChangelogDraftFailure func(context.Context, []byte) (any, error)
+	AdminChangelogDelete       func(context.Context, int64) (any, error)
+
+	AdminOfficialServerGet        func(context.Context, string, string) (any, error)
+	AdminOfficialServerUpdate     func(context.Context, string, []byte) (any, error)
+	AdminOfficialServerReset      func(context.Context, string) (any, error)
+	AdminOfficialServerTestReview func(context.Context) (any, error)
+
+	AdminPresenceGet    func(context.Context) (any, error)
+	AdminPresenceUpdate func(context.Context, []byte) (any, error)
+	AdminPresenceReset  func(context.Context) (any, error)
+
+	AdminFlagsList   func(context.Context) (any, error)
+	AdminFlagsUpdate func(context.Context, string, []byte) (any, error)
+	AdminFlagsReset  func(context.Context, string) (any, error)
+}
+
 // Server serves sleep-safe GET /health, OIDC-protected GET /v1/telemetry,
-// and strictly OIDC-only GET /v1/admin/* observability endpoints.
+// and strictly OIDC-only /v1/admin/* observability and management endpoints.
 type Server struct {
-	cfg                             Config
-	bootID                          string
-	healthFn                        HealthProvider
-	telemetryFn                     atomic.Pointer[func(context.Context) (any, error)]
-	adminOwnersFn                   atomic.Pointer[func(context.Context) (any, error)]
-	adminOverviewFn                 atomic.Pointer[func(context.Context) (any, error)]
-	adminTimeSeriesFn               atomic.Pointer[func(context.Context, string) (any, error)]
-	adminGuildsFn                   atomic.Pointer[func(context.Context, string, int) (any, error)]
-	adminActivityFn                 atomic.Pointer[func(context.Context, int) (any, error)]
-	adminFeedbackListFn             atomic.Pointer[func(context.Context, string, int) (any, error)]
-	adminFeedbackUpdateFn           atomic.Pointer[func(context.Context, int64, string) (any, error)]
-	adminChangelogListFn            atomic.Pointer[func(context.Context, string, int) (any, error)]
-	adminChangelogCreateFn          atomic.Pointer[func(context.Context, []byte) (any, error)]
-	adminChangelogUpsertSlugFn      atomic.Pointer[func(context.Context, string, []byte) (any, error)]
-	adminChangelogUpdateFn          atomic.Pointer[func(context.Context, int64, []byte) (any, error)]
-	adminChangelogSyncDiscordFn     atomic.Pointer[func(context.Context, int64) (any, error)]
-	adminChangelogDraftFailureFn    atomic.Pointer[func(context.Context, []byte) (any, error)]
-	adminChangelogDeleteFn          atomic.Pointer[func(context.Context, int64) (any, error)]
-	adminOfficialServerGetFn        atomic.Pointer[func(context.Context, string, string) (any, error)]
-	adminOfficialServerUpdateFn     atomic.Pointer[func(context.Context, string, []byte) (any, error)]
-	adminOfficialServerResetFn      atomic.Pointer[func(context.Context, string) (any, error)]
-	adminOfficialServerTestReviewFn atomic.Pointer[func(context.Context) (any, error)]
-	adminPresenceGetFn              atomic.Pointer[func(context.Context) (any, error)]
-	adminPresenceUpdateFn           atomic.Pointer[func(context.Context, []byte) (any, error)]
-	adminPresenceResetFn            atomic.Pointer[func(context.Context) (any, error)]
-	adminFlagsListFn                atomic.Pointer[func(context.Context) (any, error)]
-	adminFlagsUpdateFn              atomic.Pointer[func(context.Context, string, []byte) (any, error)]
-	adminFlagsResetFn               atomic.Pointer[func(context.Context, string) (any, error)]
-	adminSecurityFn                 atomic.Pointer[func(context.Context) (any, error)]
-	secTracker                      atomic.Pointer[security.Tracker]
-	lastAuthWarnNs                  atomic.Int64
-	logger                          *slog.Logger
+	cfg            Config
+	bootID         string
+	healthFn       HealthProvider
+	handlers       atomic.Pointer[Handlers]
+	secTracker     atomic.Pointer[security.Tracker]
+	lastAuthWarnNs atomic.Int64
+	logger         *slog.Logger
 
 	snapMu         sync.RWMutex
 	snapCache      map[string]cachedJSONPayload
@@ -112,238 +123,17 @@ type Server struct {
 	healthy atomic.Bool
 }
 
-// SetTelemetryProvider registers the handler backing GET /v1/telemetry.
-func (s *Server) SetTelemetryProvider(fn func(context.Context) (any, error)) {
-	if fn == nil {
-		s.telemetryFn.Store(nil)
-		return
-	}
-	s.telemetryFn.Store(&fn)
+// SetHandlers replaces the active telemetry and admin handler set atomically.
+func (s *Server) SetHandlers(h Handlers) {
+	cp := h
+	s.handlers.Store(&cp)
 }
 
-// SetAdminOwnersProvider registers the handler backing GET /v1/admin/owners.
-func (s *Server) SetAdminOwnersProvider(fn func(context.Context) (any, error)) {
-	if fn == nil {
-		s.adminOwnersFn.Store(nil)
-		return
+func (s *Server) currentHandlers() Handlers {
+	if p := s.handlers.Load(); p != nil {
+		return *p
 	}
-	s.adminOwnersFn.Store(&fn)
-}
-
-// SetAdminOverviewProvider registers the handler backing GET /v1/admin/overview.
-func (s *Server) SetAdminOverviewProvider(fn func(context.Context) (any, error)) {
-	if fn == nil {
-		s.adminOverviewFn.Store(nil)
-		return
-	}
-	s.adminOverviewFn.Store(&fn)
-}
-
-// SetAdminTimeSeriesProvider registers the handler backing GET /v1/admin/timeseries.
-func (s *Server) SetAdminTimeSeriesProvider(fn func(context.Context, string) (any, error)) {
-	if fn == nil {
-		s.adminTimeSeriesFn.Store(nil)
-		return
-	}
-	s.adminTimeSeriesFn.Store(&fn)
-}
-
-// SetAdminGuildsProvider registers the handler backing GET /v1/admin/guilds.
-func (s *Server) SetAdminGuildsProvider(fn func(context.Context, string, int) (any, error)) {
-	if fn == nil {
-		s.adminGuildsFn.Store(nil)
-		return
-	}
-	s.adminGuildsFn.Store(&fn)
-}
-
-// SetAdminActivityProvider registers the handler backing GET /v1/admin/activity.
-func (s *Server) SetAdminActivityProvider(fn func(context.Context, int) (any, error)) {
-	if fn == nil {
-		s.adminActivityFn.Store(nil)
-		return
-	}
-	s.adminActivityFn.Store(&fn)
-}
-
-// SetAdminFeedbackListProvider registers the handler backing GET /v1/admin/feedback.
-func (s *Server) SetAdminFeedbackListProvider(fn func(context.Context, string, int) (any, error)) {
-	if fn == nil {
-		s.adminFeedbackListFn.Store(nil)
-		return
-	}
-	s.adminFeedbackListFn.Store(&fn)
-}
-
-// SetAdminFeedbackUpdateProvider registers the handler backing PATCH /v1/admin/feedback/{id}.
-func (s *Server) SetAdminFeedbackUpdateProvider(fn func(context.Context, int64, string) (any, error)) {
-	if fn == nil {
-		s.adminFeedbackUpdateFn.Store(nil)
-		return
-	}
-	s.adminFeedbackUpdateFn.Store(&fn)
-}
-
-// SetAdminChangelogListProvider registers the handler backing GET /v1/admin/changelog.
-func (s *Server) SetAdminChangelogListProvider(fn func(context.Context, string, int) (any, error)) {
-	if fn == nil {
-		s.adminChangelogListFn.Store(nil)
-		return
-	}
-	s.adminChangelogListFn.Store(&fn)
-}
-
-// SetAdminChangelogCreateProvider registers the handler backing POST /v1/admin/changelog.
-func (s *Server) SetAdminChangelogCreateProvider(fn func(context.Context, []byte) (any, error)) {
-	if fn == nil {
-		s.adminChangelogCreateFn.Store(nil)
-		return
-	}
-	s.adminChangelogCreateFn.Store(&fn)
-}
-
-// SetAdminChangelogUpsertBySlugProvider registers the handler backing PUT /v1/admin/changelog/slug/{slug}.
-func (s *Server) SetAdminChangelogUpsertBySlugProvider(fn func(context.Context, string, []byte) (any, error)) {
-	if fn == nil {
-		s.adminChangelogUpsertSlugFn.Store(nil)
-		return
-	}
-	s.adminChangelogUpsertSlugFn.Store(&fn)
-}
-
-// SetAdminChangelogUpdateProvider registers the handler backing PATCH /v1/admin/changelog/{id}.
-func (s *Server) SetAdminChangelogUpdateProvider(fn func(context.Context, int64, []byte) (any, error)) {
-	if fn == nil {
-		s.adminChangelogUpdateFn.Store(nil)
-		return
-	}
-	s.adminChangelogUpdateFn.Store(&fn)
-}
-
-// SetAdminChangelogSyncDiscordProvider registers the handler backing POST /v1/admin/changelog/{id}/sync-discord.
-func (s *Server) SetAdminChangelogSyncDiscordProvider(fn func(context.Context, int64) (any, error)) {
-	if fn == nil {
-		s.adminChangelogSyncDiscordFn.Store(nil)
-		return
-	}
-	s.adminChangelogSyncDiscordFn.Store(&fn)
-}
-
-// SetAdminChangelogDraftFailureProvider registers the handler backing POST /v1/admin/changelog/notify-draft-failure.
-func (s *Server) SetAdminChangelogDraftFailureProvider(fn func(context.Context, []byte) (any, error)) {
-	if fn == nil {
-		s.adminChangelogDraftFailureFn.Store(nil)
-		return
-	}
-	s.adminChangelogDraftFailureFn.Store(&fn)
-}
-
-// SetAdminChangelogDeleteProvider registers the handler backing DELETE /v1/admin/changelog/{id}.
-func (s *Server) SetAdminChangelogDeleteProvider(fn func(context.Context, int64) (any, error)) {
-	if fn == nil {
-		s.adminChangelogDeleteFn.Store(nil)
-		return
-	}
-	s.adminChangelogDeleteFn.Store(&fn)
-}
-
-// SetAdminOfficialServerGetProvider registers the handler backing GET /v1/admin/official-server.
-func (s *Server) SetAdminOfficialServerGetProvider(fn func(context.Context, string, string) (any, error)) {
-	if fn == nil {
-		s.adminOfficialServerGetFn.Store(nil)
-		return
-	}
-	s.adminOfficialServerGetFn.Store(&fn)
-}
-
-// SetAdminOfficialServerUpdateProvider registers the handler backing PUT /v1/admin/official-server.
-func (s *Server) SetAdminOfficialServerUpdateProvider(fn func(context.Context, string, []byte) (any, error)) {
-	if fn == nil {
-		s.adminOfficialServerUpdateFn.Store(nil)
-		return
-	}
-	s.adminOfficialServerUpdateFn.Store(&fn)
-}
-
-// SetAdminOfficialServerResetProvider registers the handler backing DELETE /v1/admin/official-server.
-func (s *Server) SetAdminOfficialServerResetProvider(fn func(context.Context, string) (any, error)) {
-	if fn == nil {
-		s.adminOfficialServerResetFn.Store(nil)
-		return
-	}
-	s.adminOfficialServerResetFn.Store(&fn)
-}
-
-// SetAdminOfficialServerTestReviewProvider registers the handler backing POST /v1/admin/official-server/test-review.
-func (s *Server) SetAdminOfficialServerTestReviewProvider(fn func(context.Context) (any, error)) {
-	if fn == nil {
-		s.adminOfficialServerTestReviewFn.Store(nil)
-		return
-	}
-	s.adminOfficialServerTestReviewFn.Store(&fn)
-}
-
-// SetAdminPresenceGetProvider registers the handler backing GET /v1/admin/presence.
-func (s *Server) SetAdminPresenceGetProvider(fn func(context.Context) (any, error)) {
-	if fn == nil {
-		s.adminPresenceGetFn.Store(nil)
-		return
-	}
-	s.adminPresenceGetFn.Store(&fn)
-}
-
-// SetAdminPresenceUpdateProvider registers the handler backing PUT /v1/admin/presence.
-func (s *Server) SetAdminPresenceUpdateProvider(fn func(context.Context, []byte) (any, error)) {
-	if fn == nil {
-		s.adminPresenceUpdateFn.Store(nil)
-		return
-	}
-	s.adminPresenceUpdateFn.Store(&fn)
-}
-
-// SetAdminPresenceResetProvider registers the handler backing DELETE /v1/admin/presence.
-func (s *Server) SetAdminPresenceResetProvider(fn func(context.Context) (any, error)) {
-	if fn == nil {
-		s.adminPresenceResetFn.Store(nil)
-		return
-	}
-	s.adminPresenceResetFn.Store(&fn)
-}
-
-// SetAdminFlagsListProvider registers the handler backing GET /v1/admin/flags.
-func (s *Server) SetAdminFlagsListProvider(fn func(context.Context) (any, error)) {
-	if fn == nil {
-		s.adminFlagsListFn.Store(nil)
-		return
-	}
-	s.adminFlagsListFn.Store(&fn)
-}
-
-// SetAdminFlagsUpdateProvider registers the handler backing PUT /v1/admin/flags/{key}.
-func (s *Server) SetAdminFlagsUpdateProvider(fn func(context.Context, string, []byte) (any, error)) {
-	if fn == nil {
-		s.adminFlagsUpdateFn.Store(nil)
-		return
-	}
-	s.adminFlagsUpdateFn.Store(&fn)
-}
-
-// SetAdminFlagsResetProvider registers the handler backing DELETE /v1/admin/flags/{key}.
-func (s *Server) SetAdminFlagsResetProvider(fn func(context.Context, string) (any, error)) {
-	if fn == nil {
-		s.adminFlagsResetFn.Store(nil)
-		return
-	}
-	s.adminFlagsResetFn.Store(&fn)
-}
-
-// SetAdminSecurityProvider registers the handler backing GET /v1/admin/security.
-func (s *Server) SetAdminSecurityProvider(fn func(context.Context) (any, error)) {
-	if fn == nil {
-		s.adminSecurityFn.Store(nil)
-		return
-	}
-	s.adminSecurityFn.Store(&fn)
+	return Handlers{}
 }
 
 // SetSecurityTracker attaches a lightweight in-memory security telemetry tracker.

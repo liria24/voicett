@@ -196,7 +196,7 @@ func buildJoinChangelogCollapsibleItem(loc i18n.Locale, notice *JoinChangelogNot
 	).WithDescription(desc).WithExpanded(false)
 }
 
-func BuildJoinPanelComponents(loc i18n.Locale, vcID, textChID snowflake.ID, cfg GuildSettingsView, avatarURL string, notice *JoinChangelogNotice) []discord.LayoutComponent {
+func BuildJoinPanelComponents(loc i18n.Locale, vcID, textChID snowflake.ID, cfg store.GuildSettings, avatarURL string, notice *JoinChangelogNotice) []discord.LayoutComponent {
 	m := i18n.Catalog(loc)
 	vcOnlyNote := ""
 	if cfg.ReadVCMembersOnly {
@@ -324,7 +324,7 @@ func BuildDisconnectedPanelComponents(loc i18n.Locale, avatarURL string) []disco
 func BuildVoiceCard(
 	loc i18n.Locale,
 	req speech.SynthesisRequest,
-	guildCfg GuildSettingsView,
+	guildCfg store.GuildSettings,
 	source string,
 	voiceLabel string,
 	userAvatarURL string,
@@ -422,7 +422,7 @@ func BuildVoiceCard(
 	}
 }
 
-func BuildDictListComponents(loc i18n.Locale, entries []DictEntryView, page int, canManage bool, allowMemberDict bool, notice string) []discord.LayoutComponent {
+func BuildDictListComponents(loc i18n.Locale, entries []store.DictEntry, page int, canManage bool, allowMemberDict bool, notice string) []discord.LayoutComponent {
 	m := i18n.Catalog(loc)
 	totalPages := max(1, (len(entries)+DictPageSize-1)/DictPageSize)
 	if page < 0 {
@@ -469,28 +469,18 @@ func BuildDictListComponents(loc i18n.Locale, entries []DictEntryView, page int,
 				WithDisabled(page >= totalPages-1),
 		)
 	}
-	if canManage {
+	if canManage || allowMemberDict {
+		addLabel, removeLabel, removeDesc := m.DictBtnAddWord, m.DictMenuRemoveWord, m.DictMenuRemoveWordDesc
+		if canManage {
+			addLabel, removeLabel, removeDesc = m.DictBtnAddRule, m.DictMenuRemoveRule, m.DictMenuRemoveRuleDesc
+		}
 		rowItems = append(rowItems,
-			discord.NewPrimaryButton(m.DictBtnAddRule, fmt.Sprintf("%s%d", CustomIDDictAddPrefix, page)).WithEmoji(discord.NewComponentEmoji("➕")),
+			discord.NewPrimaryButton(addLabel, fmt.Sprintf("%s%d", CustomIDDictAddPrefix, page)).WithEmoji(discord.NewComponentEmoji("➕")),
 			discord.NewOverflowMenu(
 				discord.NewOverflowMenuGroup(
-					discord.NewDangerMenuActionItem(m.DictMenuRemoveRule, fmt.Sprintf("%s%d", CustomIDDictRemovePrefix, page)).
+					discord.NewDangerMenuActionItem(removeLabel, fmt.Sprintf("%s%d", CustomIDDictRemovePrefix, page)).
 						WithEmoji(discord.NewComponentEmoji("🗑️")).
-						WithDescription(m.DictMenuRemoveRuleDesc),
-					discord.NewDefaultMenuActionItem(m.DictMenuRefresh, fmt.Sprintf("%s%d", CustomIDDictRefreshPrefix, page)).
-						WithEmoji(discord.NewComponentEmoji("🔄")).
-						WithDescription(m.DictMenuRefreshDesc),
-				).WithLabel(m.DictMenuGroupOps),
-			),
-		)
-	} else if allowMemberDict {
-		rowItems = append(rowItems,
-			discord.NewPrimaryButton(m.DictBtnAddWord, fmt.Sprintf("%s%d", CustomIDDictAddPrefix, page)).WithEmoji(discord.NewComponentEmoji("➕")),
-			discord.NewOverflowMenu(
-				discord.NewOverflowMenuGroup(
-					discord.NewDangerMenuActionItem(m.DictMenuRemoveWord, fmt.Sprintf("%s%d", CustomIDDictRemovePrefix, page)).
-						WithEmoji(discord.NewComponentEmoji("🗑️")).
-						WithDescription(m.DictMenuRemoveWordDesc),
+						WithDescription(removeDesc),
 					discord.NewDefaultMenuActionItem(m.DictMenuRefresh, fmt.Sprintf("%s%d", CustomIDDictRefreshPrefix, page)).
 						WithEmoji(discord.NewComponentEmoji("🔄")).
 						WithDescription(m.DictMenuRefreshDesc),
@@ -531,7 +521,7 @@ func BuildDictListComponents(loc i18n.Locale, entries []DictEntryView, page int,
 
 func BuildSettingsCard(
 	loc i18n.Locale,
-	cfg GuildSettingsView,
+	cfg store.GuildSettings,
 	voiceLabel string,
 	avatarURL string,
 	canManage bool,

@@ -18,6 +18,7 @@ import (
 	"github.com/disgoorg/disgo/rest"
 	"github.com/disgoorg/snowflake/v2"
 	"github.com/liria24/voicett/internal/authz"
+	"github.com/liria24/voicett/internal/i18n"
 	"github.com/liria24/voicett/internal/speech"
 	"github.com/liria24/voicett/internal/store"
 )
@@ -284,11 +285,11 @@ func TestBot04DictRemoveAutocompleteFailClosedAndCacheServed(t *testing.T) {
 	b := NewBot(Config{}, st, nil, nil)
 	defer func() { _ = b.Shutdown(ctx) }()
 
-	if _, err := b.saveDictEntry(ctx, "g-ac", "admin", "AlphaWord", "アルファ", false, 100); err != nil {
+	if _, err := b.saveDictEntry(ctx, i18n.LocaleJA, "g-ac", "admin", "AlphaWord", "アルファ", false, 100); err != nil {
 		t.Fatal(err)
 	}
 	// Warm dictCache via GetEntries (BOT-P03), then verify autocomplete works for members when allowed.
-	choices := b.dictRemoveAutocompleteChoices(ctx, "g-ac", "alpha", false)
+	choices := b.dictRemoveAutocompleteChoices(ctx, i18n.LocaleJA, "g-ac", "alpha", false)
 	if len(choices) != 1 {
 		t.Fatalf("expected 1 cached autocomplete choice, got %d", len(choices))
 	}
@@ -297,7 +298,7 @@ func TestBot04DictRemoveAutocompleteFailClosedAndCacheServed(t *testing.T) {
 	// non-manager MUST fail closed (nil choices), NOT fail-open!
 	b.invalidateGuildSettings("g-ac")
 	_ = st.Close(ctx)
-	closedChoices := b.dictRemoveAutocompleteChoices(ctx, "g-ac", "alpha", false)
+	closedChoices := b.dictRemoveAutocompleteChoices(ctx, i18n.LocaleJA, "g-ac", "alpha", false)
 	if len(closedChoices) != 0 {
 		t.Fatalf("expected fail-closed empty autocomplete on cfgErr for non-manager, got %+v", closedChoices)
 	}
@@ -406,13 +407,13 @@ func TestBot08FeedbackCooldownAtomicReservationAndRollback(t *testing.T) {
 	b := NewBot(Config{}, st, nil, nil)
 	defer func() { _ = b.Shutdown(ctx) }()
 
-	// Concurrent submissions from the same user: at most ONE may succeed (atomic reserve under feedbackMu).
+	// Concurrent submissions from the same user: at most ONE may succeed (atomic reserve under feedbackLimiter.mu).
 	var succeeded atomic.Int32
 	var throttled atomic.Int32
 	var wg sync.WaitGroup
 	for range 8 {
 		wg.Go(func() {
-			_, msg, subErr := b.submitFeedback(ctx, 100, 42, "tester", store.FeedbackCategoryBug, "同時送信クールダウンテスト")
+			_, msg, subErr := b.submitFeedback(ctx, i18n.LocaleJA, 100, 42, "tester", store.FeedbackCategoryBug, "同時送信クールダウンテスト")
 			if subErr != nil {
 				t.Errorf("unexpected submit error: %v", subErr)
 				return
@@ -431,13 +432,10 @@ func TestBot08FeedbackCooldownAtomicReservationAndRollback(t *testing.T) {
 
 	// DB failure rolls back reserved cooldown so the user is not locked out after an error.
 	_ = st.Close(ctx)
-	if _, _, subErr := b.submitFeedback(ctx, 100, 99, "tester2", store.FeedbackCategoryBug, "DBエラー時のロールバック確認"); subErr == nil {
+	if _, _, subErr := b.submitFeedback(ctx, i18n.LocaleJA, 100, 99, "tester2", store.FeedbackCategoryBug, "DBエラー時のロールバック確認"); subErr == nil {
 		t.Fatal("expected error against closed store")
 	}
-	b.feedbackMu.Lock()
-	_, lockedOut := b.feedbackCooldowns[99]
-	b.feedbackMu.Unlock()
-	if lockedOut {
+	if b.feedbackLimiter.HasActive(99) {
 		t.Fatal("expected failed InsertFeedback to roll back reserved cooldown")
 	}
 }
@@ -446,7 +444,7 @@ func TestBot11ValidateVoiceSetParamsHidesInternalAlphaName(t *testing.T) {
 	t.Parallel()
 	alpha := 0.5
 	for _, prov := range []string{speech.ProviderVoicevox, speech.ProviderChibi} {
-		_, _, err := validateVoiceSetParams(prov, nil, &alpha)
+		_, _, err := validateVoiceSetParams(i18n.LocaleJA, prov, nil, &alpha)
 		if err == nil {
 			t.Fatalf("expected error rejecting alpha on %s", prov)
 		}

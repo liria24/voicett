@@ -62,6 +62,59 @@ func (b *Bot) Start(ctx context.Context) error {
 	speech.LogCgroupMemoryDiagnostic(b.logger, "startup")
 	b.loadFeatureFlags(bootCtx)
 
+	stopTelemetry := b.startTelemetryLoop(ctx)
+	defer stopTelemetry()
+
+	if b.cfg.Token == "" {
+		return b.runNoTokenMode(ctx, bootCtx)
+	}
+
+	handoff, resuming := b.consumeResumableHandoff()
+	initialPresence := b.loadInitialPresence(bootCtx)
+
+	// On cold start, run catalog sync in parallel with disgo client construction + REST bootstrap.
+	coldCatalogDone := b.startColdCatalogSync(bootCtx, resuming)
+
+	client, err := b.buildDiscordClient(handoff, resuming, initialPresence)
+	if err != nil {
+		return err
+	}
+	releaseClient, ok := b.registerDiscordClient(client)
+	if !ok {
+		return nil
+	}
+	defer releaseClient()
+
+	if resuming {
+		stopLaneB := b.startHandoffLanes(bootCtx, client, handoff)
+		defer stopLaneB()
+	} else if err := b.runColdBootstrap(bootCtx, client, coldCatalogDone); err != nil {
+		return err
+	}
+
+	b.preloadPendingActiveSessions(bootCtx)
+
+	if err := client.OpenGateway(bootCtx); err != nil {
+		if b.shuttingDown.Load() {
+			return nil
+		}
+		return fmt.Errorf("tts OpenGateway: %w", err)
+	}
+	b.mu.Lock()
+	if b.shuttingDown.Load() {
+		b.mu.Unlock()
+		return nil
+	}
+	b.bootCancel = nil
+	b.healthy.Store(true)
+	b.mu.Unlock()
+	defer b.setHealthyIfRunning(false)
+
+	<-ctx.Done()
+	return nil
+}
+
+func (b *Bot) startTelemetryLoop(ctx context.Context) func() {
 	telCtx, telCancel := context.WithCancel(ctx)
 	telDone := make(chan struct{})
 	b.mu.Lock()
@@ -72,7 +125,7 @@ func (b *Bot) Start(ctx context.Context) error {
 		defer close(telDone)
 		b.telemetry.Run(telCtx)
 	}()
-	defer func() {
+	return func() {
 		b.mu.Lock()
 		sd := b.shuttingDown.Load()
 		b.mu.Unlock()
@@ -80,47 +133,69 @@ func (b *Bot) Start(ctx context.Context) error {
 			telCancel()
 			<-telDone
 		}
-	}()
+	}
+}
 
-	if b.cfg.Token == "" {
-		if b.vvSupervisor != nil {
-			syncCtx, syncCancel := context.WithTimeout(bootCtx, 15*time.Second)
-			if err := b.SyncEmbeddedCatalogOnStartup(syncCtx); err != nil && bootCtx.Err() == nil {
-				b.logger.Warn("embedded voicevox startup catalog sync failed", slog.Any("err", err))
-			}
-			syncCancel()
+func (b *Bot) runNoTokenMode(ctx, bootCtx context.Context) error {
+	if b.vvSupervisor != nil {
+		syncCtx, syncCancel := context.WithTimeout(bootCtx, 15*time.Second)
+		if err := b.SyncEmbeddedCatalogOnStartup(syncCtx); err != nil && bootCtx.Err() == nil {
+			b.logger.Warn("embedded voicevox startup catalog sync failed", slog.Any("err", err))
 		}
-		b.logger.Warn("DISCORD_TOKEN not set; tts Discord client disabled")
-		b.mu.Lock()
-		if b.shuttingDown.Load() {
-			b.mu.Unlock()
-			return nil
-		}
-		b.bootCancel = nil
-		b.healthy.Store(true)
+		syncCancel()
+	}
+	b.logger.Warn("DISCORD_TOKEN not set; tts Discord client disabled")
+	b.mu.Lock()
+	if b.shuttingDown.Load() {
 		b.mu.Unlock()
-		defer b.setHealthyIfRunning(false)
-		<-ctx.Done()
 		return nil
 	}
+	b.bootCancel = nil
+	b.healthy.Store(true)
+	b.mu.Unlock()
+	defer b.setHealthyIfRunning(false)
+	<-ctx.Done()
+	return nil
+}
 
-	var handoff *HandoffState
-	if b.cfg.DataDir != "" {
-		h, hErr := ConsumeHandoffState(b.cfg.DataDir)
-		if hErr != nil {
-			b.logger.Warn("failed to load deploy handoff state; falling back to fresh IDENTIFY", slog.Any("err", hErr))
-		} else {
-			handoff = h
-		}
+func (b *Bot) consumeResumableHandoff() (*HandoffState, bool) {
+	if b.cfg.DataDir == "" {
+		return nil, false
 	}
-	resuming := handoff != nil && handoff.CanResume(b.nowFn().UTC())
-	if handoff != nil && !resuming {
+	handoff, err := ConsumeHandoffState(b.cfg.DataDir)
+	if err != nil {
+		b.logger.Warn("failed to load deploy handoff state; falling back to fresh IDENTIFY", slog.Any("err", err))
+		return nil, false
+	}
+	if handoff == nil {
+		return nil, false
+	}
+	if !handoff.CanResume(b.nowFn().UTC()) {
 		b.logger.Info("skipping stale or incomplete deploy handoff state; using fresh IDENTIFY",
 			slog.Time("saved_at", handoff.SavedAt),
 		)
+		return handoff, false
 	}
+	return handoff, true
+}
 
-	initialPresence := b.loadInitialPresence(bootCtx)
+func (b *Bot) startColdCatalogSync(bootCtx context.Context, resuming bool) chan struct{} {
+	if resuming || b.vvSupervisor == nil {
+		return nil
+	}
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		syncCtx, syncCancel := context.WithTimeout(bootCtx, 15*time.Second)
+		defer syncCancel()
+		if err := b.SyncEmbeddedCatalogOnStartup(syncCtx); err != nil && bootCtx.Err() == nil {
+			b.logger.Warn("embedded voicevox startup catalog sync failed", slog.Any("err", err))
+		}
+	}()
+	return done
+}
+
+func (b *Bot) buildDiscordClient(handoff *HandoffState, resuming bool, initialPresence store.BotPresence) (*bot.Client, error) {
 	intents := gateway.IntentGuilds |
 		gateway.IntentGuildVoiceStates |
 		gateway.IntentGuildMessages |
@@ -141,20 +216,6 @@ func (b *Bot) Start(ctx context.Context) error {
 		if handoff.Gateway.ResumeURL != "" {
 			gwOpts = append(gwOpts, gateway.WithResumeURL(handoff.Gateway.ResumeURL))
 		}
-	}
-
-	// On cold start, run catalog sync in parallel with disgo client construction + REST bootstrap.
-	var coldCatalogDone chan struct{}
-	if !resuming && b.vvSupervisor != nil {
-		coldCatalogDone = make(chan struct{})
-		go func() {
-			defer close(coldCatalogDone)
-			syncCtx, syncCancel := context.WithTimeout(bootCtx, 15*time.Second)
-			defer syncCancel()
-			if err := b.SyncEmbeddedCatalogOnStartup(syncCtx); err != nil && bootCtx.Err() == nil {
-				b.logger.Warn("embedded voicevox startup catalog sync failed", slog.Any("err", err))
-			}
-		}()
 	}
 
 	clientOpts := []bot.ConfigOpt{
@@ -183,7 +244,7 @@ func (b *Bot) Start(ctx context.Context) error {
 
 	client, err := disgo.New(b.cfg.Token, clientOpts...)
 	if err != nil {
-		return fmt.Errorf("tts disgo.New: %w", err)
+		return nil, fmt.Errorf("tts disgo.New: %w", err)
 	}
 	if directResumeGW {
 		directOpts := append([]gateway.ConfigOpt{
@@ -207,19 +268,22 @@ func (b *Bot) Start(ctx context.Context) error {
 			directOpts...,
 		)
 	}
+	return client, nil
+}
 
+func (b *Bot) registerDiscordClient(client *bot.Client) (func(), bool) {
 	b.mu.Lock()
 	if b.shuttingDown.Load() {
 		b.mu.Unlock()
 		cCtx, cCancel := context.WithTimeout(context.Background(), 5*time.Second)
 		client.Close(cCtx)
 		cCancel()
-		return nil
+		return nil, false
 	}
 	b.client = client
 	b.clientReady.Store(true)
 	b.mu.Unlock()
-	defer func() {
+	return func() {
 		b.mu.Lock()
 		shouldClose := b.client == client && !b.shuttingDown.Load()
 		if shouldClose {
@@ -232,67 +296,49 @@ func (b *Bot) Start(ctx context.Context) error {
 			client.Close(cCtx)
 			cCancel()
 		}
+	}, true
+}
+
+func (b *Bot) startHandoffLanes(bootCtx context.Context, client *bot.Client, handoff *HandoffState) func() {
+	// Lane A prep: hydrate caches and restore VC sessions BEFORE OpenGateway so RESUMED
+	// events and Voice re-attach have SelfUser, VoiceStates, and PendingUtterances ready.
+	b.prepareHandoffRestore(client, handoff)
+	// Lane B: run priority prewarm, catalog sync, app metadata, emojis, and slash command
+	// sync concurrently while Lane A connects Gateway + Voice + DAVE. Tracked for clean Shutdown.
+	laneBCtx, laneBCancel := context.WithCancel(bootCtx)
+	laneBDone := make(chan struct{})
+	b.mu.Lock()
+	b.laneBCancel = laneBCancel
+	b.laneBDone = laneBDone
+	b.mu.Unlock()
+	go func() {
+		defer close(laneBDone)
+		b.runHandoffLaneB(laneBCtx, client, handoff)
 	}()
-
-	if resuming {
-		// Lane A prep: hydrate caches and restore VC sessions BEFORE OpenGateway so RESUMED
-		// events and Voice re-attach have SelfUser, VoiceStates, and PendingUtterances ready.
-		b.prepareHandoffRestore(client, handoff)
-		// Lane B: run priority prewarm, catalog sync, app metadata, emojis, and slash command
-		// sync concurrently while Lane A connects Gateway + Voice + DAVE. Tracked for clean Shutdown.
-		laneBCtx, laneBCancel := context.WithCancel(bootCtx)
-		laneBDone := make(chan struct{})
-		b.mu.Lock()
-		b.laneBCancel = laneBCancel
-		b.laneBDone = laneBDone
-		b.mu.Unlock()
-		go func() {
-			defer close(laneBDone)
-			b.runHandoffLaneB(laneBCtx, client, handoff)
-		}()
-		defer func() {
-			laneBCancel()
-			<-laneBDone
-		}()
-	} else {
-		b.pipeline.SetInspector(disgoVoiceInspector{client: client})
-		if err := b.syncAppAndCommands(bootCtx, client, true); err != nil {
-			if b.shuttingDown.Load() {
-				return nil
-			}
-			return fmt.Errorf("tts startup bootstrap: %w", err)
-		}
-		if coldCatalogDone != nil {
-			select {
-			case <-coldCatalogDone:
-			case <-bootCtx.Done():
-				if b.shuttingDown.Load() {
-					return nil
-				}
-				return bootCtx.Err()
-			}
-		}
+	return func() {
+		laneBCancel()
+		<-laneBDone
 	}
+}
 
-	b.preloadPendingActiveSessions(bootCtx)
-
-	if err := client.OpenGateway(bootCtx); err != nil {
+func (b *Bot) runColdBootstrap(bootCtx context.Context, client *bot.Client, coldCatalogDone chan struct{}) error {
+	b.pipeline.SetInspector(disgoVoiceInspector{client: client})
+	if err := b.syncAppAndCommands(bootCtx, client, true); err != nil {
 		if b.shuttingDown.Load() {
 			return nil
 		}
-		return fmt.Errorf("tts OpenGateway: %w", err)
+		return fmt.Errorf("tts startup bootstrap: %w", err)
 	}
-	b.mu.Lock()
-	if b.shuttingDown.Load() {
-		b.mu.Unlock()
-		return nil
+	if coldCatalogDone != nil {
+		select {
+		case <-coldCatalogDone:
+		case <-bootCtx.Done():
+			if b.shuttingDown.Load() {
+				return nil
+			}
+			return bootCtx.Err()
+		}
 	}
-	b.bootCancel = nil
-	b.healthy.Store(true)
-	b.mu.Unlock()
-	defer b.setHealthyIfRunning(false)
-
-	<-ctx.Done()
 	return nil
 }
 
@@ -324,8 +370,46 @@ func (b *Bot) Shutdown(ctx context.Context) error {
 	b.cancelIdleMaintenance()
 	b.handoff.Reset()
 
-	// 1-2. Drain any currently-playing single message to completion while keeping Gateway open
-	// and continuing to accept newly arriving chat messages into guild queues.
+	// 1-2. Drain any currently-playing single message to completion while keeping Gateway open.
+	b.drainActiveUtterance(ctx)
+
+	// 3. Close Gateway and wait for tracked in-flight handlers.
+	skipHandoff := b.skipHandoff.Load()
+	b.mu.Lock()
+	b.healthy.Store(false)
+	client := b.client
+	b.client = nil
+	b.clientReady.Store(false)
+	b.mu.Unlock()
+
+	lastAcceptedSeq := b.closeGatewayAndWaitEvents(ctx, client, skipHandoff)
+
+	// 4. Snapshot and atomically persist handoff.json + SQLite active_sessions backup.
+	handoffSaved := b.persistShutdownState(ctx, client, skipHandoff, lastAcceptedSeq)
+
+	if laneBDone != nil {
+		lbCtx, lbCancel := context.WithTimeout(ctx, 2*time.Second)
+		select {
+		case <-laneBDone:
+		case <-lbCtx.Done():
+		}
+		lbCancel()
+	}
+
+	// 5. Detach local voice sockets without sending Opcode 4 when handoff succeeded.
+	b.teardownVoiceAndHTTP(ctx, client, skipHandoff, handoffSaved)
+
+	// 6. Tear down prewarms, telemetry, residency, router, and local TTS workers.
+	b.shutdownRuntimeAndWorkers(ctx)
+
+	if !handoffSaved && !skipHandoff && client != nil {
+		client.Close(ctx)
+	}
+	b.changelog.Wait(ctx)
+	return nil
+}
+
+func (b *Bot) drainActiveUtterance(ctx context.Context) {
 	// Keep b.healthy true throughout active utterance drain so /health accurately reports
 	// live Discord voice availability (with draining=true) until Gateway actually closes.
 	b.pipeline.BeginDrain()
@@ -344,20 +428,9 @@ func (b *Bot) Shutdown(ctx context.Context) error {
 	if drainCancel != nil {
 		drainCancel()
 	}
+}
 
-	// 3. Close Gateway. For deploy handoff (default), close with code 4000 to preserve the
-	// Discord session and VC membership, then wait for tracked in-flight handlers. When
-	// DisableHandoffOnShutdown was called (dev/staging auto-stop), disconnect VCs cleanly via
-	// Opcode 4 and close the Discord client normally without persisting handoff state.
-	skipHandoff := b.skipHandoff.Load()
-	b.mu.Lock()
-	b.healthy.Store(false)
-	client := b.client
-	b.client = nil
-	b.clientReady.Store(false)
-	b.mu.Unlock()
-
-	var lastAcceptedSeq int
+func (b *Bot) closeGatewayAndWaitEvents(ctx context.Context, client *bot.Client, skipHandoff bool) int {
 	if skipHandoff {
 		b.pipeline.Shutdown(ctx)
 		if client != nil {
@@ -366,26 +439,30 @@ func (b *Bot) Shutdown(ctx context.Context) error {
 			cCancel()
 		}
 		evCtx, evCancel := context.WithTimeout(ctx, 5*time.Second)
-		lastAcceptedSeq, _ = b.dispatcher.CloseAndWait(evCtx)
+		lastAcceptedSeq, _ := b.dispatcher.CloseAndWait(evCtx)
 		evCancel()
-	} else if client != nil && client.Gateway != nil {
-		gwCtx, gwCancel := context.WithTimeout(ctx, 2*time.Second)
-		client.Gateway.CloseWithCode(gwCtx, speech.HandoffCloseCode, "deploy handoff")
-		gwCancel()
-
-		evCtx, evCancel := context.WithTimeout(ctx, 5*time.Second)
-		var evErr error
-		lastAcceptedSeq, evErr = b.dispatcher.CloseAndWait(evCtx)
-		if evErr != nil {
-			b.logger.Warn("in-flight gateway event drain incomplete; persisting contiguous completed seq",
-				slog.Int("safe_seq", lastAcceptedSeq),
-				slog.Any("err", evErr),
-			)
-		}
-		evCancel()
+		return lastAcceptedSeq
 	}
+	if client == nil || client.Gateway == nil {
+		return 0
+	}
+	gwCtx, gwCancel := context.WithTimeout(ctx, 2*time.Second)
+	client.Gateway.CloseWithCode(gwCtx, speech.HandoffCloseCode, "deploy handoff")
+	gwCancel()
 
-	// 4. Snapshot and atomically persist handoff.json + SQLite active_sessions backup.
+	evCtx, evCancel := context.WithTimeout(ctx, 5*time.Second)
+	lastAcceptedSeq, evErr := b.dispatcher.CloseAndWait(evCtx)
+	if evErr != nil {
+		b.logger.Warn("in-flight gateway event drain incomplete; persisting contiguous completed seq",
+			slog.Int("safe_seq", lastAcceptedSeq),
+			slog.Any("err", evErr),
+		)
+	}
+	evCancel()
+	return lastAcceptedSeq
+}
+
+func (b *Bot) persistShutdownState(ctx context.Context, client *bot.Client, skipHandoff bool, lastAcceptedSeq int) bool {
 	if b.store != nil {
 		var rows []store.ActiveSession
 		if !skipHandoff {
@@ -411,33 +488,26 @@ func (b *Bot) Shutdown(ctx context.Context) error {
 		}
 	}
 
-	handoffSaved := false
-	if !skipHandoff && client != nil && client.Gateway != nil && b.cfg.DataDir != "" {
-		if state, ok := b.buildHandoffState(client, lastAcceptedSeq); ok {
-			if err := WriteHandoffState(b.cfg.DataDir, state); err != nil {
-				b.logger.Warn("failed to write deploy handoff state; falling back to normal close", slog.Any("err", err))
-			} else {
-				handoffSaved = true
-				b.logger.Info("persisted deploy handoff state",
-					slog.Int("sessions", len(state.Sessions)),
-					slog.Int("sequence", state.Gateway.Sequence),
-					slog.Int("processed_ids", len(state.ProcessedMessageIDs)),
-				)
-			}
-		}
+	if skipHandoff || client == nil || client.Gateway == nil || b.cfg.DataDir == "" {
+		return false
 	}
-
-	if laneBDone != nil {
-		lbCtx, lbCancel := context.WithTimeout(ctx, 2*time.Second)
-		select {
-		case <-laneBDone:
-		case <-lbCtx.Done():
-		}
-		lbCancel()
+	state, ok := b.buildHandoffState(client, lastAcceptedSeq)
+	if !ok {
+		return false
 	}
+	if err := WriteHandoffState(b.cfg.DataDir, state); err != nil {
+		b.logger.Warn("failed to write deploy handoff state; falling back to normal close", slog.Any("err", err))
+		return false
+	}
+	b.logger.Info("persisted deploy handoff state",
+		slog.Int("sessions", len(state.Sessions)),
+		slog.Int("sequence", state.Gateway.Sequence),
+		slog.Int("processed_ids", len(state.ProcessedMessageIDs)),
+	)
+	return true
+}
 
-	// 5. Detach local voice sockets without sending Opcode 4 when handoff succeeded;
-	// otherwise perform standard disconnect & client close (already done when skipHandoff=true).
+func (b *Bot) teardownVoiceAndHTTP(ctx context.Context, client *bot.Client, skipHandoff, handoffSaved bool) {
 	if handoffSaved {
 		b.pipeline.ShutdownForHandoff(ctx)
 		if client != nil {
@@ -451,8 +521,9 @@ func (b *Bot) Shutdown(ctx context.Context) error {
 	} else if !skipHandoff {
 		b.pipeline.Shutdown(ctx)
 	}
+}
 
-	// 6. Tear down prewarms, telemetry, residency, router, and local TTS workers.
+func (b *Bot) shutdownRuntimeAndWorkers(ctx context.Context) {
 	b.cancelAllPrewarms()
 	b.mu.Lock()
 	telCancel := b.telCancel
@@ -495,12 +566,6 @@ func (b *Bot) Shutdown(ctx context.Context) error {
 			b.logger.Debug("voicevox /v1/unload failed on shutdown", slog.Any("err", err))
 		}
 	}
-
-	if !handoffSaved && !skipHandoff && client != nil {
-		client.Close(ctx)
-	}
-	b.waitChangelogTasks(ctx)
-	return nil
 }
 
 func (b *Bot) idleMaintenanceDelay() time.Duration {

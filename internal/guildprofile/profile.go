@@ -396,10 +396,18 @@ func applyModalUpdateWithHosts(
 	}
 
 	allParts := append(firstParts, secondParts...)
+	return formatProfileUpdateNotice(loc, allParts, nickDenied), nil
+}
+
+func formatProfileUpdateNotice(loc i18n.Locale, updatedParts []string, nickDenied bool) string {
+	m := i18n.Catalog(loc)
 	if nickDenied {
-		return fmt.Sprintf(m.ProfileNoticePartialFmt, strings.Join(allParts, m.ProfileListSep), m.ProfileErrNickPerm), nil
+		if len(updatedParts) == 0 {
+			return "⚠️ " + m.ProfileErrNickPerm
+		}
+		return fmt.Sprintf(m.ProfileNoticePartialFmt, strings.Join(updatedParts, m.ProfileListSep), m.ProfileErrNickPerm)
 	}
-	return fmt.Sprintf(m.ProfileNoticeUpdatedFmt, strings.Join(allParts, m.ProfileListSep)), nil
+	return fmt.Sprintf(m.ProfileNoticeUpdatedFmt, strings.Join(updatedParts, m.ProfileListSep))
 }
 
 // ApplyUpdate applies non-nil fields in in using the default Japanese locale.
@@ -432,24 +440,14 @@ func ApplyUpdateLocale(ctx context.Context, loc i18n.Locale, updater MemberUpdat
 		if err != nil {
 			return "", fmt.Errorf(m.ProfileErrBannerUpdateFmt, strings.Join(firstParts, m.ProfileListSep))
 		}
-		allParts := append(firstParts, secondParts...)
-		if nickDenied {
-			return fmt.Sprintf(m.ProfileNoticePartialFmt, strings.Join(allParts, m.ProfileListSep), m.ProfileErrNickPerm), nil
-		}
-		return fmt.Sprintf(m.ProfileNoticeUpdatedFmt, strings.Join(allParts, m.ProfileListSep)), nil
+		return formatProfileUpdateNotice(loc, append(firstParts, secondParts...), nickDenied), nil
 	}
 
 	updatedParts, nickDenied, err := applySingleUpdate(ctx, loc, updater, guildID, in)
 	if err != nil {
 		return "", err
 	}
-	if nickDenied {
-		if len(updatedParts) == 0 {
-			return "⚠️ " + m.ProfileErrNickPerm, nil
-		}
-		return fmt.Sprintf(m.ProfileNoticePartialFmt, strings.Join(updatedParts, m.ProfileListSep), m.ProfileErrNickPerm), nil
-	}
-	return fmt.Sprintf(m.ProfileNoticeUpdatedFmt, strings.Join(updatedParts, m.ProfileListSep)), nil
+	return formatProfileUpdateNotice(loc, updatedParts, nickDenied), nil
 }
 
 func applySingleUpdate(ctx context.Context, loc i18n.Locale, updater MemberUpdater, guildID snowflake.ID, in UpdateInput) (updatedParts []string, nickDenied bool, err error) {

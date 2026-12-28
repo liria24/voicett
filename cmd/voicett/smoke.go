@@ -35,6 +35,12 @@ func (smokeVoiceMgr) CreateConn(_ snowflake.ID) voice.Conn { return smokeVoiceCo
 func (smokeVoiceMgr) GetConn(_ snowflake.ID) voice.Conn    { return smokeVoiceConn{} }
 func (smokeVoiceMgr) Close(_ context.Context)              {}
 
+var forbiddenWorkerEnvPrefixes = []string{
+	"DISCORD_TOKEN=",
+	"TELEMETRY_BEARER_TOKEN=",
+	"VOICEVOX_API_KEY=",
+}
+
 func runSmoke() error {
 	if ld := os.Getenv("LD_PRELOAD"); ld != "" {
 		return fmt.Errorf("parent LD_PRELOAD must be empty, got %q", ld)
@@ -72,7 +78,67 @@ func runSmoke() error {
 		_ = voiceBot.Shutdown(sCtx)
 	}()
 
-	// 1. Startup --dump-speakers catalog sync (must leave 0 running voicevox-go processes).
+	euid := currentProcEUID()
+	wantUID := euid
+	if euid == 0 {
+		wantUID = speech.VoicevoxUID
+	}
+
+	if err := smokeCatalogSync(ctx, cfg, voiceBot); err != nil {
+		return err
+	}
+	if err := smokeOpenJTalkWorker(ctx, voiceBot, wantUID, euid); err != nil {
+		return err
+	}
+	if err := smokeChibiWorker(ctx, voiceBot, wantUID, euid); err != nil {
+		return err
+	}
+	if err := smokeVoicevoxWorker(ctx, voiceBot, wantUID, euid); err != nil {
+		return err
+	}
+	return smokeGracefulStop(ctx, cfg, voiceBot)
+}
+
+func expectZeroVoicevox(stage string) error {
+	procs, err := findVoicevoxProcesses()
+	if err != nil {
+		return fmt.Errorf("scan /proc %s: %w", stage, err)
+	}
+	if len(procs) != 0 {
+		return fmt.Errorf("expected 0 voicevox-go processes %s, found %+v", stage, procs)
+	}
+	return nil
+}
+
+func verifyWorkerProcess(name string, find func() ([]procInfo, error), wantUID, parentEUID int) (procInfo, error) {
+	procs, err := find()
+	if err != nil {
+		return procInfo{}, fmt.Errorf("scan /proc for %s: %w", name, err)
+	}
+	if len(procs) != 1 {
+		return procInfo{}, fmt.Errorf("expected exactly 1 %s process, found %+v", name, procs)
+	}
+	child := procs[0]
+	if child.State == "Z" {
+		return procInfo{}, fmt.Errorf("%s process %d is a zombie", name, child.PID)
+	}
+	if child.UID != wantUID {
+		return procInfo{}, fmt.Errorf("expected %s UID %d (parent euid=%d), got %d", name, wantUID, parentEUID, child.UID)
+	}
+	if child.EnvironReadable {
+		for _, kv := range child.Environ {
+			for _, forbidden := range forbiddenWorkerEnvPrefixes {
+				if strings.HasPrefix(kv, forbidden) {
+					return procInfo{}, fmt.Errorf("secret leaked to %s environ: %s", name, forbidden)
+				}
+			}
+		}
+	}
+	return child, nil
+}
+
+// 1. Startup --dump-speakers catalog sync (must leave 0 running voicevox-go processes).
+func smokeCatalogSync(ctx context.Context, cfg AppConfig, voiceBot *bot.Bot) error {
 	if err := voiceBot.SyncEmbeddedCatalogOnStartup(ctx); err != nil {
 		return fmt.Errorf("startup catalog sync: %w", err)
 	}
@@ -80,14 +146,15 @@ func runSmoke() error {
 	if styleCount <= 10 {
 		return fmt.Errorf("expected > 10 catalog styles after --dump-speakers (tier=%q), got %d", cfg.VoicevoxVVMTier, styleCount)
 	}
-	if procs, err := findVoicevoxProcesses(); err != nil {
-		return fmt.Errorf("scan /proc after catalog sync: %w", err)
-	} else if len(procs) != 0 {
-		return fmt.Errorf("expected 0 voicevox-go processes after catalog sync, found %+v", procs)
+	if err := expectZeroVoicevox("after catalog sync"); err != nil {
+		return err
 	}
 	fmt.Printf("smoke: catalog sync OK (%d styles, 0 running voicevox-go)\n", styleCount)
+	return nil
+}
 
-	// 2. Open JTalk synthesis uses resident ojt-worker and must NOT spawn voicevox-go.
+// 2. Open JTalk synthesis uses resident ojt-worker and must NOT spawn voicevox-go.
+func smokeOpenJTalkWorker(ctx context.Context, voiceBot *bot.Bot, wantUID, euid int) error {
 	ojtBlob, ojtHit, err := voiceBot.Router().Synthesize(ctx, speech.SynthesisRequest{
 		Provider:      speech.ProviderOpenJTalk,
 		VoiceID:       speech.DefaultOpenJTalkVoiceID,
@@ -101,38 +168,12 @@ func runSmoke() error {
 	if !voiceBot.OpenJTalk().UsingWorker() {
 		return errors.New("expected OpenJTalkProvider to use resident ojt-worker")
 	}
-	ojtProcs, err := findOpenJTalkWorkerProcesses()
+	ojtChild, err := verifyWorkerProcess("ojt-worker", findOpenJTalkWorkerProcesses, wantUID, euid)
 	if err != nil {
-		return fmt.Errorf("scan /proc for ojt-worker: %w", err)
+		return err
 	}
-	if len(ojtProcs) != 1 {
-		return fmt.Errorf("expected exactly 1 ojt-worker process, found %+v", ojtProcs)
-	}
-	ojtChild := ojtProcs[0]
-	if ojtChild.State == "Z" {
-		return fmt.Errorf("ojt-worker process %d is a zombie", ojtChild.PID)
-	}
-	euid := currentProcEUID()
-	wantUID := euid
-	if euid == 0 {
-		wantUID = speech.VoicevoxUID
-	}
-	if ojtChild.UID != wantUID {
-		return fmt.Errorf("expected ojt-worker UID %d (parent euid=%d), got %d", wantUID, euid, ojtChild.UID)
-	}
-	if ojtChild.EnvironReadable {
-		for _, kv := range ojtChild.Environ {
-			for _, forbidden := range []string{"DISCORD_TOKEN=", "TELEMETRY_BEARER_TOKEN=", "VOICEVOX_API_KEY="} {
-				if strings.HasPrefix(kv, forbidden) {
-					return fmt.Errorf("secret leaked to ojt-worker environ: %s", forbidden)
-				}
-			}
-		}
-	}
-	if procs, err := findVoicevoxProcesses(); err != nil {
-		return fmt.Errorf("scan /proc after openjtalk: %w", err)
-	} else if len(procs) != 0 {
-		return fmt.Errorf("expected 0 voicevox-go processes after openjtalk, found %+v", procs)
+	if err := expectZeroVoicevox("after openjtalk"); err != nil {
+		return err
 	}
 	if voiceBot.Chibi().IsLoaded() {
 		return errors.New("expected Chibi-TTS unloaded after startup and Open JTalk synthesis")
@@ -147,9 +188,11 @@ func runSmoke() error {
 		return fmt.Errorf("openjtalk vol75 canonical cache rescale failed: hit=%v len=%d err=%w", ojtHit75, len(ojtBlob75), err)
 	}
 	fmt.Printf("smoke: openjtalk OK (%d opus bytes, pid=%d, uid=%d, vol75 rescale hit, 0 running voicevox-go, chibi unloaded)\n", len(ojtBlob), ojtChild.PID, ojtChild.UID)
+	return nil
+}
 
-	// 2.5. Chibi-TTS out-of-process chibi-worker load, real int8 synthesis (with fraction preprocessing),
-	// canonical vol75 cache hit, UID/env isolation, and clean exit on UnloadNow.
+// 2.5. Chibi-TTS out-of-process chibi-worker load, synthesis, canonical vol75 cache hit, UID/env isolation, and clean exit.
+func smokeChibiWorker(ctx context.Context, voiceBot *bot.Bot, wantUID, euid int) error {
 	if !voiceBot.Chibi().UsingWorker() {
 		return errors.New("expected ChibiProvider to use out-of-process chibi-worker")
 	}
@@ -167,33 +210,12 @@ func runSmoke() error {
 	if !voiceBot.Chibi().IsLoaded() {
 		return errors.New("expected Chibi-TTS loaded after first synthesis")
 	}
-	chibiProcs, err := findChibiWorkerProcesses()
+	chibiChild, err := verifyWorkerProcess("chibi-worker", findChibiWorkerProcesses, wantUID, euid)
 	if err != nil {
-		return fmt.Errorf("scan /proc for chibi-worker: %w", err)
+		return err
 	}
-	if len(chibiProcs) != 1 {
-		return fmt.Errorf("expected exactly 1 chibi-worker process, found %+v", chibiProcs)
-	}
-	chibiChild := chibiProcs[0]
-	if chibiChild.State == "Z" {
-		return fmt.Errorf("chibi-worker process %d is a zombie", chibiChild.PID)
-	}
-	if chibiChild.UID != wantUID {
-		return fmt.Errorf("expected chibi-worker UID %d (parent euid=%d), got %d", wantUID, euid, chibiChild.UID)
-	}
-	if chibiChild.EnvironReadable {
-		for _, kv := range chibiChild.Environ {
-			for _, forbidden := range []string{"DISCORD_TOKEN=", "TELEMETRY_BEARER_TOKEN=", "VOICEVOX_API_KEY="} {
-				if strings.HasPrefix(kv, forbidden) {
-					return fmt.Errorf("secret leaked to chibi-worker environ: %s", forbidden)
-				}
-			}
-		}
-	}
-	if procs, err := findVoicevoxProcesses(); err != nil {
-		return fmt.Errorf("scan /proc after chibi: %w", err)
-	} else if len(procs) != 0 {
-		return fmt.Errorf("expected 0 voicevox-go processes after chibi, found %+v", procs)
+	if err := expectZeroVoicevox("after chibi"); err != nil {
+		return err
 	}
 	if _, hit2, err := voiceBot.Router().Synthesize(ctx, chibiReq); err != nil || !hit2 {
 		return fmt.Errorf("expected chibi cache hit on repeat: hit=%v err=%w", hit2, err)
@@ -214,8 +236,11 @@ func runSmoke() error {
 	}
 	fmt.Printf("smoke: chibi OK (%d opus bytes, pid=%d, uid=%d, vol75 rescale hit, worker exited, 0 running voicevox-go)\n",
 		len(chibiBlob), chibiChild.PID, chibiChild.UID)
+	return nil
+}
 
-	// 3. Join stub VC + VOICEVOX synthesis spawns voicevox-go on demand.
+// 3. Join stub VC + VOICEVOX synthesis, streaming, residency policy, env isolation, and telemetry verification.
+func smokeVoicevoxWorker(ctx context.Context, voiceBot *bot.Bot, wantUID, euid int) error {
 	voiceBot.Pipeline().SetVoiceManager(smokeVoiceMgr{}, snowflake.ID(999))
 	ready := make(chan error, 1)
 	if err := voiceBot.Pipeline().Join(ctx, snowflake.ID(1), snowflake.ID(10), snowflake.ID(100), map[snowflake.ID]struct{}{snowflake.ID(42): {}}, func(err error) {
@@ -261,8 +286,8 @@ func runSmoke() error {
 	if err != nil || vvStreamHit {
 		return fmt.Errorf("voicevox SynthesizeStream failed: hit=%v err=%w", vvStreamHit, err)
 	}
+	defer vvStream.Close()
 	if err := vvStream.WaitPrebuffer(ctx, 1); err != nil {
-		vvStream.Close()
 		return fmt.Errorf("voicevox stream prebuffer failed: %w", err)
 	}
 	var streamedFrames int
@@ -276,13 +301,11 @@ func runSmoke() error {
 			break
 		}
 		if fErr != nil {
-			vvStream.Close()
 			return fmt.Errorf("voicevox stream frame error: %w", fErr)
 		}
 		select {
 		case <-vvStream.UpstreamDone():
 		case <-ctx.Done():
-			vvStream.Close()
 			return ctx.Err()
 		case <-time.After(5 * time.Millisecond):
 		}
@@ -292,19 +315,9 @@ func runSmoke() error {
 		return errors.New("voicevox SynthesizeStream produced 0 frames")
 	}
 
-	procs, err := findVoicevoxProcesses()
+	child, err := verifyWorkerProcess("voicevox-go", findVoicevoxProcesses, wantUID, euid)
 	if err != nil {
-		return fmt.Errorf("scan /proc after voicevox: %w", err)
-	}
-	if len(procs) != 1 {
-		return fmt.Errorf("expected exactly 1 voicevox-go process, found %+v", procs)
-	}
-	child := procs[0]
-	if child.State == "Z" {
-		return fmt.Errorf("voicevox-go process %d is a zombie", child.PID)
-	}
-	if child.UID != wantUID {
-		return fmt.Errorf("expected voicevox-go UID %d (parent euid=%d), got %d", wantUID, euid, child.UID)
+		return err
 	}
 
 	sup := voiceBot.VoicevoxSupervisor()
@@ -359,11 +372,6 @@ func runSmoke() error {
 		envCheck = "verified"
 		var vvTmpDir, vvCacheDir string
 		for _, kv := range child.Environ {
-			for _, forbidden := range []string{"DISCORD_TOKEN=", "TELEMETRY_BEARER_TOKEN=", "VOICEVOX_API_KEY="} {
-				if strings.HasPrefix(kv, forbidden) {
-					return fmt.Errorf("secret leaked to voicevox-go environ: %s", forbidden)
-				}
-			}
 			if v, ok := strings.CutPrefix(kv, "TMPDIR="); ok {
 				vvTmpDir = v
 			}
@@ -391,11 +399,15 @@ func runSmoke() error {
 	}
 	fmt.Printf("smoke: telemetry OK (vv_requests=%d, vv_audio_ms=%d, vv_vvm_loads=%d, vv_rtf=%.3f)\n",
 		vvTel.Requests, vvTel.AudioMsSum, vvTel.VVMLoads, vvTel.RTF)
+	return nil
+}
 
-	// 4. Leave all VCs -> voicevox-go and ojt-worker must exit cleanly after stop grace.
+// 4. Leave all VCs -> voicevox-go and ojt-worker must exit cleanly after stop grace.
+func smokeGracefulStop(ctx context.Context, cfg AppConfig, voiceBot *bot.Bot) error {
 	if !voiceBot.Pipeline().Leave(ctx, snowflake.ID(1)) {
 		return errors.New("pipeline leave returned false")
 	}
+	sup := voiceBot.VoicevoxSupervisor()
 	ojtSup := voiceBot.OpenJTalk().Supervisor()
 	waitGrace := max(cfg.VoicevoxStopGrace, cfg.OpenJTalkStopGrace)
 	deadline := time.Now().Add(waitGrace + 10*time.Second)

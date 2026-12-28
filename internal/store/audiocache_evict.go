@@ -319,6 +319,42 @@ func (st *cacheEvictionState) pushMainDBCandidate(mc cacheCandidate) bool {
 	return true
 }
 
+func (s *Store) refillMainLFUBatch(ctx context.Context, tx *sql.Tx, st *cacheEvictionState) error {
+	batch, err := s.queryMainBatch(ctx, tx, st.excludeKey, st.mainHasCursor, st.mainCurScore, st.mainCurLast, st.mainCurKey)
+	if err != nil {
+		return fmt.Errorf("query main cache batch: %w", err)
+	}
+	if len(batch) < evictScanBatchSize {
+		st.mainExhausted = true
+	}
+	for _, mc := range batch {
+		st.mainHasCursor = true
+		st.mainCurScore = mc.hitScore
+		st.mainCurLast = mc.lastAccessedAt
+		st.mainCurKey = mc.key
+		st.pushMainDBCandidate(mc)
+	}
+	return nil
+}
+
+func (s *Store) refillMainOldestBatch(ctx context.Context, tx *sql.Tx, st *cacheEvictionState) error {
+	batch, err := s.querySegmentLRUBatch(ctx, tx, AudioCacheSegmentMain, st.excludeKey, st.mainOldestCursor, st.mainOldestLast, st.mainOldestCreate, st.mainOldestKey)
+	if err != nil {
+		return fmt.Errorf("query oldest main cache batch: %w", err)
+	}
+	if len(batch) < evictScanBatchSize {
+		st.mainOldestExhaust = true
+	}
+	for _, mc := range batch {
+		st.mainOldestCursor = true
+		st.mainOldestLast = mc.lastAccessedAt
+		st.mainOldestCreate = mc.createdAt
+		st.mainOldestKey = mc.key
+		st.pushMainDBCandidate(mc)
+	}
+	return nil
+}
+
 func (s *Store) ensureColdMainCandidate(ctx context.Context, tx *sql.Tx, st *cacheEvictionState) error {
 	if st.mainDBCandidates > 0 {
 		return nil
@@ -327,70 +363,26 @@ func (s *Store) ensureColdMainCandidate(ctx context.Context, tx *sql.Tx, st *cac
 	// oldest last_accessed_at rows so strongly time-decayed entries are considered accurately
 	// while keeping mainHeap memory strictly bounded even when promoted rows have lower scores.
 	for batches := 0; batches < evictMainRefillBatches && !st.mainExhausted; batches++ {
-		batch, err := s.queryMainBatch(ctx, tx, st.excludeKey, st.mainHasCursor, st.mainCurScore, st.mainCurLast, st.mainCurKey)
-		if err != nil {
-			return fmt.Errorf("query main cache batch: %w", err)
-		}
-		if len(batch) < evictScanBatchSize {
-			st.mainExhausted = true
-		}
-		for _, mc := range batch {
-			st.mainHasCursor = true
-			st.mainCurScore = mc.hitScore
-			st.mainCurLast = mc.lastAccessedAt
-			st.mainCurKey = mc.key
-			st.pushMainDBCandidate(mc)
+		if err := s.refillMainLFUBatch(ctx, tx, st); err != nil {
+			return err
 		}
 	}
 	if !st.mainOldestExhaust {
-		batch, err := s.querySegmentLRUBatch(ctx, tx, AudioCacheSegmentMain, st.excludeKey, st.mainOldestCursor, st.mainOldestLast, st.mainOldestCreate, st.mainOldestKey)
-		if err != nil {
-			return fmt.Errorf("query oldest main cache batch: %w", err)
-		}
-		if len(batch) < evictScanBatchSize {
-			st.mainOldestExhaust = true
-		}
-		for _, mc := range batch {
-			st.mainOldestCursor = true
-			st.mainOldestLast = mc.lastAccessedAt
-			st.mainOldestCreate = mc.createdAt
-			st.mainOldestKey = mc.key
-			st.pushMainDBCandidate(mc)
+		if err := s.refillMainOldestBatch(ctx, tx, st); err != nil {
+			return err
 		}
 	}
 	// If every row in the refill window was already seen via the other cursor, advance until
 	// at least one unseen DB candidate is loaded or both cursors are exhausted.
 	for st.mainDBCandidates == 0 && (!st.mainExhausted || !st.mainOldestExhaust) {
 		if !st.mainExhausted {
-			batch, err := s.queryMainBatch(ctx, tx, st.excludeKey, st.mainHasCursor, st.mainCurScore, st.mainCurLast, st.mainCurKey)
-			if err != nil {
-				return fmt.Errorf("query main cache batch: %w", err)
-			}
-			if len(batch) < evictScanBatchSize {
-				st.mainExhausted = true
-			}
-			for _, mc := range batch {
-				st.mainHasCursor = true
-				st.mainCurScore = mc.hitScore
-				st.mainCurLast = mc.lastAccessedAt
-				st.mainCurKey = mc.key
-				st.pushMainDBCandidate(mc)
+			if err := s.refillMainLFUBatch(ctx, tx, st); err != nil {
+				return err
 			}
 		}
 		if st.mainDBCandidates == 0 && !st.mainOldestExhaust {
-			batch, err := s.querySegmentLRUBatch(ctx, tx, AudioCacheSegmentMain, st.excludeKey, st.mainOldestCursor, st.mainOldestLast, st.mainOldestCreate, st.mainOldestKey)
-			if err != nil {
-				return fmt.Errorf("query oldest main cache batch: %w", err)
-			}
-			if len(batch) < evictScanBatchSize {
-				st.mainOldestExhaust = true
-			}
-			for _, mc := range batch {
-				st.mainOldestCursor = true
-				st.mainOldestLast = mc.lastAccessedAt
-				st.mainOldestCreate = mc.createdAt
-				st.mainOldestKey = mc.key
-				st.pushMainDBCandidate(mc)
+			if err := s.refillMainOldestBatch(ctx, tx, st); err != nil {
+				return err
 			}
 		}
 	}

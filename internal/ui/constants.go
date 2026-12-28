@@ -59,29 +59,6 @@ const (
 	CustomIDModalFeedback         = "voicett:modal:feedback"
 )
 
-// GuildSettingsView carries guild voicett settings for pure card/modal rendering.
-type GuildSettingsView struct {
-	DefaultProvider     string
-	DefaultVoiceID      string
-	AutoAssignVoice     bool
-	StyleID             int
-	SpeedScale          float64
-	VolumePercent       int
-	AutoReadTextInVoice bool
-	ReadVCMembersOnly   bool
-	AllowMemberDict     bool
-	Locale              string
-}
-
-// DictEntryView carries a dictionary rule for pure list rendering.
-type DictEntryView struct {
-	EntryID     int64
-	Pattern     string
-	IsRegex     bool
-	Replacement string
-	Priority    int
-}
-
 // ChangelogEntryView carries a localized published changelog entry for pure Discord rendering.
 type ChangelogEntryView struct {
 	Slug         string

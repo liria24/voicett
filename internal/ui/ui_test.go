@@ -115,7 +115,7 @@ func TestClampChoiceNameAndCapOptionsWithCurrent(t *testing.T) {
 
 func TestCardsAndModalsRespectDiscordLimitsAllLocales(t *testing.T) {
 	voiceOpts := BuildVoiceSelectOptions(speech.ProviderOpenJTalk, speech.DefaultOpenJTalkVoiceID)
-	cfg := GuildSettingsView{
+	cfg := store.GuildSettings{
 		DefaultProvider:     speech.ProviderOpenJTalk,
 		DefaultVoiceID:      speech.DefaultOpenJTalkVoiceID,
 		StyleID:             speech.DefaultStyleID,
@@ -131,9 +131,9 @@ func TestCardsAndModalsRespectDiscordLimitsAllLocales(t *testing.T) {
 		SpeedScale:    1.0,
 		VolumePercent: 100,
 	}
-	dictEntries := make([]DictEntryView, 10)
+	dictEntries := make([]store.DictEntry, 10)
 	for i := range dictEntries {
-		dictEntries[i] = DictEntryView{EntryID: int64(i + 1), Pattern: fmt.Sprintf("w%d", i), Replacement: "よみ", Priority: 100}
+		dictEntries[i] = store.DictEntry{EntryID: int64(i + 1), Pattern: fmt.Sprintf("w%d", i), Replacement: "よみ", Priority: 100}
 	}
 	pubAt := time.Date(2026, 12, 25, 0, 0, 0, 0, time.UTC)
 	changelogEntries := []ChangelogEntryView{
