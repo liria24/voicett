@@ -156,6 +156,22 @@ func runTTSSubcase(
 		return sc
 	}
 
+	// For multi-concurrency steady-state subcases (c > 1), run one parallel warmup wave
+	// before sampling so lazy burst workers / slots finish one-time cold startup outside
+	// the short steady-state measurement window (c=1 stays strictly 1 warmup call).
+	if concurrency > 1 {
+		var wwg sync.WaitGroup
+		for i := 0; i < concurrency; i++ {
+			wwg.Add(1)
+			go func(idx int) {
+				defer wwg.Done()
+				req := buildBenchTTSRequest(provider, fmt.Sprintf("並列ウォームアップ用の文章です、%d", idx+1), 100)
+				_, _, _ = rt.bot.Router().Synthesize(ctx, req)
+			}(i)
+		}
+		wwg.Wait()
+	}
+
 	// Build unique texts per iteration so every measured call is a genuine synthesis cache miss.
 	totalCalls := max(iterations, concurrency*2)
 	jobs := make(chan int, totalCalls)

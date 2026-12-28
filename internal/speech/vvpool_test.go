@@ -182,3 +182,30 @@ func TestVoicevoxPoolScalesOutUnderMultiVCAndPreservesAffinityAndPerWorkerC1(t *
 		t.Fatalf("expected pool StateRunning, got %v", got)
 	}
 }
+
+func TestComputePoolWorkerThreads(t *testing.T) {
+	t.Parallel()
+	cases := []struct {
+		name        string
+		base        int
+		maxWorkers  int
+		availCPUs   int
+		wantPrimary int
+		wantBurst   int
+	}{
+		{"single-worker-8cpu", 6, 1, 8, 6, 6},
+		{"two-workers-8cpu", 6, 2, 8, 4, 4},
+		{"three-workers-8cpu", 6, 3, 8, 4, 2},
+		{"four-workers-8cpu", 6, 4, 8, 2, 2},
+		{"explicit-low-base", 2, 2, 8, 2, 2},
+		{"small-host-2cpu", 6, 2, 2, 2, 2},
+	}
+	for _, tc := range cases {
+		p, b := computePoolWorkerThreads(tc.base, tc.maxWorkers, tc.availCPUs)
+		if p != tc.wantPrimary || b != tc.wantBurst {
+			t.Errorf("%s: computePoolWorkerThreads(%d,%d,%d) = (%d,%d), want (%d,%d)",
+				tc.name, tc.base, tc.maxWorkers, tc.availCPUs, p, b, tc.wantPrimary, tc.wantBurst)
+		}
+	}
+}
+

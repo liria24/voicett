@@ -7,6 +7,7 @@ import (
 	"log/slog"
 	"net/http"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"time"
@@ -103,6 +104,23 @@ type VoicevoxPool struct {
 	notifyCh chan struct{}
 }
 
+// computePoolWorkerThreads partitions the container's CPU quota across pooled voicevox-go
+// workers so concurrent ONNX Runtime intra-op thread pools never oversubscribe vCPUs
+// (eliminating spin-wait futex thrashing measured when sum(threads) > GOMAXPROCS).
+func computePoolWorkerThreads(baseThreads, maxWorkers, availCPUs int) (primaryThreads, burstThreads int) {
+	if baseThreads <= 0 {
+		baseThreads = DefaultVoicevoxThreads
+	}
+	if maxWorkers <= 1 || availCPUs <= 0 {
+		return baseThreads, baseThreads
+	}
+	fair := max(2, availCPUs/maxWorkers)
+	burstThreads = min(baseThreads, fair)
+	remForPrimary := availCPUs - burstThreads*(maxWorkers-1)
+	primaryThreads = min(baseThreads, max(burstThreads, remForPrimary))
+	return primaryThreads, burstThreads
+}
+
 // NewVoicevoxPool constructs an on-demand embedded voicevox-go worker pool.
 // No child processes are started until Acquire() or Primary() is called (Sleep-Safe).
 func NewVoicevoxPool(cfg VoicevoxPoolConfig, logger *slog.Logger) *VoicevoxPool {
@@ -149,9 +167,11 @@ func NewVoicevoxPool(cfg VoicevoxPoolConfig, logger *slog.Logger) *VoicevoxPool 
 		notifyCh:       make(chan struct{}),
 	}
 
-	// Build primary worker (index 0) with exact BaseConfig so single-worker / small-scale
-	// paths use identical socket, tmp dir, IdleTTL, and callbacks.
+	primaryThreads, burstThreads := computePoolWorkerThreads(cfg.BaseConfig.Threads, maxWorkers, runtime.GOMAXPROCS(0))
+
+	// Build primary worker (index 0) with exact BaseConfig socket, tmp dir, IdleTTL, and callbacks.
 	primaryCfg := cfg.BaseConfig
+	primaryCfg.Threads = primaryThreads
 	primaryCfg.SharedPageCacheGuard = func() bool {
 		return p.anyOtherActive(0)
 	}
@@ -164,6 +184,7 @@ func NewVoicevoxPool(cfg VoicevoxPoolConfig, logger *slog.Logger) *VoicevoxPool 
 	for i := 1; i < maxWorkers; i++ {
 		idx := i
 		wCfg := cfg.BaseConfig
+		wCfg.Threads = burstThreads
 		wCfg.SocketPath = deriveWorkerSocketPath(baseSock, idx)
 		wCfg.TmpDir = fmt.Sprintf("%s-%d", baseTmp, idx)
 		wCfg.IdleTTL = burstIdleTTL
