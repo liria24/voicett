@@ -90,22 +90,21 @@
   - Voice 接続の切断・再接続・リカバリはライブラリ任せにせず、切断完了の確認・セッション再構築・一貫したロック順序を厳守します。
   - 子プロセスの死活監視は OS スレッド移動や権限降格の影響を受けやすい機構に頼らず、確実なライフサイクル通知手段（標準入力パイプ等）を使います。
 
-## パフォーマンス検証・コスト実測規約
+## 検証環境・パフォーマンス実測規約
 
-- **本番隔離と安全原則**
-  - コスト試算やボトルネック検証はコードの静的分析だけに頼らず、**Railway 上の独立した一時環境（例: `bench`）** で実測します。本番コンテナへ `railway ssh` して負荷試験を実行してはいけません。
-  - 検証環境は本番と同一リージョン・同一 `Dockerfile` で構築し、**`DISCORD_TOKEN` を未設定（空）** にして Discord 本番への接続を遮断します。検証終了後は一時環境および付随ボリュームを必ず削除または停止してください。
+- **常設 `staging` 環境と本番隔離（オンデマンド・非稼働時 `$0`）**
+  - パフォーマンス計測やアップデート実機検証のたびに一時環境を作り直さず、同一 Railway プロジェクト内に常設 **`staging`** 環境（[`.railway/railway.ts`](./.railway/railway.ts) で `production` と環境分岐管理、GitHub 自動デプロイ無効）を使用します。本番コンテナ（`production`）へ負荷試験や手動デプロイを行ってはいけません。
+  - `staging` 環境は **`voicett`**（開発用 Bot、`voicett-staging-data` Volume、`DEV_IDLE_SHUTDOWN=30m` / `DEV_MAX_UPTIME=2h`、`restartPolicy: NEVER`、`sleepApplication: true`）と **`voicett-bench`**（ベンチ専用、`voicett-bench-data` Volume、`DISCORD_TOKEN` 未設定、ワンショット終了＋`restartPolicy: NEVER`＋`sleepApplication: true`）の 2 サービスで構成し、非稼働時のコンピュート課金を `$0` に保ちます。
+  - ローカルからの起動・停止・ベンチマーク・`staging` IaC 適用は常に [`scripts/railway-staging.ts`](./scripts/railway-staging.ts)（`bun run staging:*` / `bun run bench:*`、内部で `--environment staging` を強制）経由で実行します。初回セットアップ（開発用 Discord Bot 準備を含む）と詳細手順は [docs/railway-staging.md](./docs/railway-staging.md) を参照してください。
 - **計測バイナリと採取指標**
   - 通常バイナリ（`/usr/local/bin/voicett`）のサイズ・ページキャッシュに影響を与えないよう、計測ハーネスは別バイナリ **`/usr/local/bin/voicett-bench`** として分離します（`DISCORD_TOKEN` 設定環境や `/data` 直下指定では安全ガードにより実行を拒否します）。
-  - Railway の従量課金実態に合わせるため、単一プロセスの RSS ではなく **Linux cgroup v2（`cpu.stat` / `memory.current` / `memory.stat` の匿名メモリ＋ファイルページキャッシュ）**、プロセス別 `/proc/<pid>/smaps_rollup`（親 Go 層 vs 子 TTS ワーカー按分）、および Go `runtime/metrics`（GC CPU・ヒープ）を同時採取します。
-- **標準実測・キャリブレーション手順**
-  1. 対象ブランチを隔離した `bench` 環境へデプロイし、`/health` 正常起動を確認します。
-  2. `railway ssh --environment bench --service voicett -- /usr/local/bin/voicett-bench --scenario all --json-out - > bench.json` 等で各シナリオ（`idle` / `tts-matrix` / `gateway-storm` / `voice-fanout` / `store-cache` / `e2e-mixed` / `prewarm` 等）を実測します（本番同等の Volume I/O を見る場合のみ `--data-dir /data/bench-tmp` を使用し終了時自動削除を確認します）。
-  3. 連続運転シナリオ（`e2e-mixed`）の UTC 実行区間と `railway metrics --environment bench --service voicett --raw --cpu --memory --json` を突合してキャリブレーション係数（Railway メトリクス ÷ cgroup 実測値）を確認します。
-  4. `voicett-bench project --input bench.json --calib-cpu <係数> --calib-mem <係数>` で大規模運用時のコスト外挿を更新し、検証終了後に `bench` 環境（および付随サービス・ボリューム）を必ず削除します。
+  - ユーザー体験に直結する **レイテンシ（TTFA・合成 p50/p99）と音飛び指標（20ms ペーシング下のアンダーラン回数・ジッタ p99 / >20ms%）**、およびコストに直結する **Linux cgroup v2（`cpu.stat` / `memory.current` / `memory.stat` の匿名メモリ＋ファイルページキャッシュ）、プロセス別 `/proc/<pid>/smaps_rollup`、Go `runtime/metrics`、`/data/bench-tmp` Volume 使用量と終了後残存メモリ** を 5 シナリオ（`idle` / `tts` / `playback` / `volume` / `mixed`）で採取します。
+- **実測・A/B 比較・実機検証の標準手順**
+  - パフォーマンス改善の効果検証・退行チェックは `bun run bench:run`（単発・前回ローカル結果との自動差分）または `bun run bench:compare -- --base main`（同一 `staging/voicett-bench` 上での `main` → 作業ツリー直列 A/B 比較）を実行します。完了・中断時はスクリプトが自動でコンテナを停止します。
+  - アップデート実機検証（スラッシュコマンド・実 VC 読み上げ・デプロイ時の Gateway Session Handoff）は `bun run staging:up` で開発用 Bot を起動し、VC 参加中に再度 `bun run staging:up` を実行してハンドオフを確認後、`bun run staging:stop` で即停止します。
 - **ベンチマーク消費コストの報告（必須）**
   - Railway 上でベンチマークを実行した際は、パフォーマンス比較結果とあわせて **そのベンチマーク実行自体で消費した Railway 上のコスト** を必ず報告してください（PR 説明文およびユーザーへの完了報告の双方に記載）。
-  - 報告には計測対象区間（開始〜終了 UTC と稼働時間）、消費したリソース量（vCPU・メモリ・ボリューム・Egress の実績または `railway usage` / RailQL メトリクスに基づく算出根拠）、および推計消費額（USD）を含めます。課金集計の反映遅延等で最終請求額が未確定な場合は、実測メトリクスと Railway 単価から算出した推計額および実行前後の `usage` 差分を明記してください。
+  - `voicett-bench` が自動出力する `run_cost`（開始〜終了 UTC・稼働時間・vCPU 秒・メモリ GB 秒・Volume スクラッチ前後バイト・推計消費額 USD）をベースに、必要に応じて `railway metrics --raw` / `usage` 差分とあわせて明記してください。
 
 ## 言語・テスト規約
 

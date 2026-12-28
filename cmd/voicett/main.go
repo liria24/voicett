@@ -337,12 +337,35 @@ func runServer() error {
 		supervisor.WithShutdownTimeout(cfg.ShutdownTimeout),
 	)
 
+	runCtx, cancelRun := context.WithCancel(ctx)
+	defer cancelRun()
+	if cfg.DevIdleShutdown > 0 || cfg.DevMaxUptime > 0 {
+		logger.Info("dev auto-shutdown enabled",
+			slog.Duration("idle_timeout", cfg.DevIdleShutdown),
+			slog.Duration("max_uptime", cfg.DevMaxUptime),
+		)
+		autoStopDone := startDevAutoStop(
+			runCtx,
+			cancelRun,
+			devAutoStopConfig{
+				IdleTimeout: cfg.DevIdleShutdown,
+				MaxUptime:   cfg.DevMaxUptime,
+			},
+			voiceBot,
+			logger,
+		)
+		defer func() {
+			cancelRun()
+			<-autoStopDone
+		}()
+	}
+
 	logger.Info("starting liria24/voicett runtime",
 		slog.String("http_addr", cfg.HTTPAddr),
 		slog.String("data_dir", cfg.DataDir),
 		slog.String("voicevox_mode", cfg.VoicevoxMode),
 	)
-	return sup.Run(ctx)
+	return sup.Run(runCtx)
 }
 
 type cleanServerError struct {

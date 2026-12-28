@@ -18,23 +18,49 @@ import (
 	"github.com/liria24/voicett/internal/speech"
 )
 
-// RunE2EMixed drives a sustained realistic mixed workload (multi-engine TTS synthesis with cache
-// reuse + background unconnected Gateway MESSAGE_CREATE traffic) over opts.Duration so the
-// recorded UTC window can be calibrated directly against `railway metrics --raw`.
-func RunE2EMixed(ctx context.Context, opts Options) ScenarioResult {
+const sampleMixedGatewayJSON = `{
+	"id": "1320000000000000001",
+	"type": 0,
+	"channel_id": "1310000000000000001",
+	"guild_id": "1300000000000000001",
+	"content": "今日の夜9時からゲームやろうぜ！ https://example.com/room/12345 よろしくー",
+	"timestamp": "2026-12-27T12:00:00.000000+00:00",
+	"tts": false,
+	"mention_everyone": false,
+	"mentions": [],
+	"mention_roles": [],
+	"attachments": [],
+	"embeds": [],
+	"pinned": false,
+	"flags": 0,
+	"author": {
+		"id": "1290000000000000001",
+		"username": "sample_user_001",
+		"discriminator": "0",
+		"global_name": "サンプルユーザー",
+		"avatar": "a_0123456789abcdef0123456789abcdef",
+		"bot": false,
+		"public_flags": 64
+	}
+}`
+
+// RunMixed drives a sustained realistic mixed workload (multi-engine TTS synthesis with 30%
+// cache reuse + vol75 rescale + background unconnected Gateway traffic) over opts.Duration.
+// Its UTC window can be aligned directly with `railway metrics --raw` for cost calibration.
+func RunMixed(ctx context.Context, opts Options) ScenarioResult {
 	dur := opts.Duration
 	if dur <= 0 {
-		dur = 60 * time.Second
+		dur = 30 * time.Second
 	}
-	vcs := max(opts.E2EVCs, 4)
-	duty := opts.E2EDutyCycle
+	vcs := max(opts.MixedVCs, 4)
+	duty := opts.MixedDutyCycle
 	if duty <= 0 || duty > 1 {
 		duty = 0.20
 	}
-	gwRate := max(opts.E2EGatewayEventsSec, 0)
+	gwRate := max(opts.MixedGatewayEventsSec, 0)
 
 	res := ScenarioResult{
-		Name: "e2e-mixed",
+		Name: "mixed",
 		Params: map[string]any{
 			"duration_sec":       dur.Seconds(),
 			"virtual_vcs":        vcs,
@@ -45,7 +71,7 @@ func RunE2EMixed(ctx context.Context, opts Options) ScenarioResult {
 		},
 	}
 
-	rt, err := openBenchRuntime(ctx, opts.DataDir, "e2e-mixed", opts, 2)
+	rt, err := openBenchRuntime(ctx, opts.DataDir, "mixed", opts, 2)
 	if err != nil {
 		res.Errors = 1
 		res.Metrics = map[string]any{"error": err.Error()}
@@ -53,7 +79,6 @@ func RunE2EMixed(ctx context.Context, opts Options) ScenarioResult {
 	}
 	defer rt.cleanup()
 
-	// Detect available engines dynamically so e2e-mixed runs on both full Railway images and partial dev builds.
 	type weightedProvider struct {
 		name   string
 		weight float64
@@ -70,7 +95,7 @@ func RunE2EMixed(ctx context.Context, opts Options) ScenarioResult {
 	}
 	if len(avail) == 0 {
 		res.Skipped = true
-		res.SkipNote = "no TTS worker binaries available for e2e-mixed"
+		res.SkipNote = "no TTS worker binaries available for mixed scenario"
 		return res
 	}
 	var weightSum float64
@@ -89,7 +114,6 @@ func RunE2EMixed(ctx context.Context, opts Options) ScenarioResult {
 		return avail[len(avail)-1].name
 	}
 
-	// Register stub VCs so ResidencyController enters active TierScale/TierWarm matching production.
 	rt.bot.Pipeline().SetVoiceManager(noopVoiceMgr{}, snowflake.ID(1))
 	for i := 0; i < vcs; i++ {
 		ready := make(chan error, 1)
@@ -99,7 +123,6 @@ func RunE2EMixed(ctx context.Context, opts Options) ScenarioResult {
 		<-ready
 	}
 
-	// Warm up each available engine once before the calibrated measurement window begins.
 	for _, a := range avail {
 		_, _, _ = rt.bot.Router().Synthesize(ctx, buildBenchTTSRequest(a.name, "事前ウォームアップです", 100))
 	}
@@ -117,26 +140,20 @@ func RunE2EMixed(ctx context.Context, opts Options) ScenarioResult {
 		latMs         []float64
 	)
 
-	// Target utterance arrival rate: vcs * duty / avg_utterance_sec (2.5s)
-	targetUttPerSec := (float64(vcs) * duty) / 2.5
-	if targetUttPerSec < 0.4 {
-		targetUttPerSec = 0.4
-	}
+	targetUttPerSec := max((float64(vcs)*duty)/2.5, 0.4)
 	uttInterval := time.Duration(float64(time.Second) / targetUttPerSec)
 
 	sampler := StartResourceSampler(opts.SampleInterval)
 	t0 := time.Now()
 
 	var wg sync.WaitGroup
-
-	// Lane 1: Mixed TTS synthesis generator (~30% repeat phrases to exercise audio_cache + vol75 rescale).
 	wg.Add(1)
 	go func() {
 		defer wg.Done()
 		rng := rand.New(rand.NewPCG(2026, 1227))
 		ticker := time.NewTicker(uttInterval)
 		defer ticker.Stop()
-		sem := make(chan struct{}, 6)
+		sem := make(chan struct{}, 4)
 		var callWG sync.WaitGroup
 		var seqIdx int64
 		for {
@@ -148,7 +165,6 @@ func RunE2EMixed(ctx context.Context, opts Options) ScenarioResult {
 				select {
 				case sem <- struct{}{}:
 				default:
-					// Bounded concurrency prevents unbounded goroutine buildup under saturation.
 					continue
 				}
 				id := atomic.AddInt64(&seqIdx, 1)
@@ -191,20 +207,19 @@ func RunE2EMixed(ctx context.Context, opts Options) ScenarioResult {
 		}
 	}()
 
-	// Lane 2: Background unconnected Gateway MESSAGE_CREATE stream.
 	if gwRate > 0 && rt.bot.EventListener() != nil {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
 			listener := rt.bot.EventListener()
-			payload := []byte(sampleGatewayMessageJSON)
-			const pool = 128
+			payload := []byte(sampleMixedGatewayJSON)
+			const pool = 64
 			payloads := make([][]byte, pool)
 			for i := range pool {
 				gid := fmt.Sprintf("%d", 1400000000000000000+i)
 				payloads[i] = bytes.ReplaceAll(payload, []byte("1300000000000000001"), []byte(gid))
 			}
-			batch := max(1, gwRate/50) // 20ms pacing
+			batch := max(1, gwRate/50)
 			ticker := time.NewTicker(20 * time.Millisecond)
 			defer ticker.Stop()
 			idx := 0
@@ -245,20 +260,15 @@ func RunE2EMixed(ctx context.Context, opts Options) ScenarioResult {
 	wg.Wait()
 	wallSec := time.Since(t0).Seconds()
 	summary := sampler.Stop()
-	vvRunningEnd := 0
-	vvMaxWorkers := 0
-	if pool := rt.bot.VoicevoxPool(); pool != nil {
-		vvRunningEnd = pool.RunningWorkers()
-		vvMaxWorkers = pool.MaxWorkers()
-	}
+	peakBytes := DirSizeBytes(rt.dataDir)
 
-	// Clean up stub VCs and measure post-idle teardown.
 	for i := 0; i < vcs; i++ {
 		rt.bot.Pipeline().Leave(ctx, snowflake.ID(50000+i))
 	}
 	stopAllWorkersForBench(ctx, rt)
 	runtime.GC()
 	debug.FreeOSMemory()
+	postExit := captureSample(0)
 
 	calls := ttsCalls.Load()
 	hits := ttsCacheHits.Load()
@@ -275,16 +285,19 @@ func RunE2EMixed(ctx context.Context, opts Options) ScenarioResult {
 	res.LatencyMs = &lat
 	res.Errors = int(ttsErrors.Load())
 	res.Metrics = map[string]any{
-		"wall_sec":                 round3(wallSec),
-		"tts_calls_completed":      calls,
-		"tts_cache_hits":           hits,
-		"tts_cache_hit_rate":       round3(hitRate),
-		"total_audio_sec":          round3(audioTotal),
-		"gateway_events_total":     gwEvents.Load(),
-		"gateway_events_per_sec":   round3(float64(gwEvents.Load()) / max(wallSec, 1e-6)),
-		"active_engines":           len(avail),
-		"voicevox_max_workers":     vvMaxWorkers,
-		"voicevox_running_workers": vvRunningEnd,
+		"wall_sec":                   round3(wallSec),
+		"tts_calls_completed":        calls,
+		"tts_cache_hits":             hits,
+		"tts_cache_hit_rate":         round3(hitRate),
+		"total_audio_sec":            round3(audioTotal),
+		"gateway_events_total":       gwEvents.Load(),
+		"gateway_events_per_sec":     round3(float64(gwEvents.Load()) / max(wallSec, 1e-6)),
+		"active_engines":             len(avail),
+		"volume_peak_bytes":          peakBytes,
+		"post_exit_cgroup_mem_mib":   round3(bytesToMiB(postExit.CgroupMemCurrentBytes)),
+		"post_exit_cgroup_file_mib":  round3(bytesToMiB(postExit.CgroupFileBytes)),
+		"post_exit_parent_pss_mib":   round3(postExit.Parent.PSSMiB),
+		"post_exit_children_running": len(postExit.Children),
 	}
 	return res
 }

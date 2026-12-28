@@ -47,6 +47,8 @@ func (b *Bot) Start(ctx context.Context) error {
 	b.mu.Lock()
 	b.setBootMode(bootModeCold)
 	b.shuttingDown.Store(false)
+	b.skipHandoff.Store(false)
+	b.touchActivity()
 	b.bootCancel = bootCancel
 	b.mu.Unlock()
 	defer func() {
@@ -343,8 +345,11 @@ func (b *Bot) Shutdown(ctx context.Context) error {
 		drainCancel()
 	}
 
-	// 3. Close Gateway with non-1000/1001 code (4000) to stop receiving events while preserving
-	// the Discord session and VC membership, then freeze & wait for tracked in-flight event handlers.
+	// 3. Close Gateway. For deploy handoff (default), close with code 4000 to preserve the
+	// Discord session and VC membership, then wait for tracked in-flight handlers. When
+	// DisableHandoffOnShutdown was called (dev/staging auto-stop), disconnect VCs cleanly via
+	// Opcode 4 and close the Discord client normally without persisting handoff state.
+	skipHandoff := b.skipHandoff.Load()
 	b.mu.Lock()
 	b.healthy.Store(false)
 	client := b.client
@@ -353,7 +358,17 @@ func (b *Bot) Shutdown(ctx context.Context) error {
 	b.mu.Unlock()
 
 	var lastAcceptedSeq int
-	if client != nil && client.Gateway != nil {
+	if skipHandoff {
+		b.pipeline.Shutdown(ctx)
+		if client != nil {
+			cCtx, cCancel := context.WithTimeout(ctx, 3*time.Second)
+			client.Close(cCtx)
+			cCancel()
+		}
+		evCtx, evCancel := context.WithTimeout(ctx, 5*time.Second)
+		lastAcceptedSeq, _ = b.dispatcher.CloseAndWait(evCtx)
+		evCancel()
+	} else if client != nil && client.Gateway != nil {
 		gwCtx, gwCancel := context.WithTimeout(ctx, 2*time.Second)
 		client.Gateway.CloseWithCode(gwCtx, speech.HandoffCloseCode, "deploy handoff")
 		gwCancel()
@@ -372,16 +387,19 @@ func (b *Bot) Shutdown(ctx context.Context) error {
 
 	// 4. Snapshot and atomically persist handoff.json + SQLite active_sessions backup.
 	if b.store != nil {
-		snaps := b.pipeline.ActiveSessions()
-		now := b.nowFn().UTC()
-		rows := make([]store.ActiveSession, 0, len(snaps))
-		for _, snap := range snaps {
-			rows = append(rows, store.ActiveSession{
-				GuildID:        snap.GuildID.String(),
-				VoiceChannelID: snap.VoiceChannelID.String(),
-				TextChannelID:  snap.TextChannelID.String(),
-				SavedAt:        now,
-			})
+		var rows []store.ActiveSession
+		if !skipHandoff {
+			snaps := b.pipeline.ActiveSessions()
+			now := b.nowFn().UTC()
+			rows = make([]store.ActiveSession, 0, len(snaps))
+			for _, snap := range snaps {
+				rows = append(rows, store.ActiveSession{
+					GuildID:        snap.GuildID.String(),
+					VoiceChannelID: snap.VoiceChannelID.String(),
+					TextChannelID:  snap.TextChannelID.String(),
+					SavedAt:        now,
+				})
+			}
 		}
 		b.activeSessMu.Lock()
 		saveErr := b.store.SaveActiveSessions(ctx, rows)
@@ -394,7 +412,7 @@ func (b *Bot) Shutdown(ctx context.Context) error {
 	}
 
 	handoffSaved := false
-	if client != nil && client.Gateway != nil && b.cfg.DataDir != "" {
+	if !skipHandoff && client != nil && client.Gateway != nil && b.cfg.DataDir != "" {
 		if state, ok := b.buildHandoffState(client, lastAcceptedSeq); ok {
 			if err := WriteHandoffState(b.cfg.DataDir, state); err != nil {
 				b.logger.Warn("failed to write deploy handoff state; falling back to normal close", slog.Any("err", err))
@@ -419,7 +437,7 @@ func (b *Bot) Shutdown(ctx context.Context) error {
 	}
 
 	// 5. Detach local voice sockets without sending Opcode 4 when handoff succeeded;
-	// otherwise perform standard disconnect & client close.
+	// otherwise perform standard disconnect & client close (already done when skipHandoff=true).
 	if handoffSaved {
 		b.pipeline.ShutdownForHandoff(ctx)
 		if client != nil {
@@ -430,7 +448,7 @@ func (b *Bot) Shutdown(ctx context.Context) error {
 				client.HTTPServer.Close(ctx)
 			}
 		}
-	} else {
+	} else if !skipHandoff {
 		b.pipeline.Shutdown(ctx)
 	}
 
@@ -479,7 +497,7 @@ func (b *Bot) Shutdown(ctx context.Context) error {
 		}
 	}
 
-	if !handoffSaved && client != nil {
+	if !handoffSaved && !skipHandoff && client != nil {
 		client.Close(ctx)
 	}
 	b.waitChangelogTasks(ctx)

@@ -12,10 +12,67 @@ import (
 
 // Railway metered unit prices matching web/shared/utils/cost-summary.ts and railway-calc.ts.
 const (
-	RailwayMonthlyUSDPerVCPU   = 20.0
-	RailwayMonthlyUSDPerGB     = 10.0
-	RailwayMonthlyUSDPerEgress = 0.05
+	RailwayMonthlyUSDPerVCPU      = 20.0
+	RailwayMonthlyUSDPerGB        = 10.0
+	RailwayMonthlyUSDPerEgress    = 0.05
+	RailwayMonthlyUSDPerVolumeGB  = 0.15
+	RailwaySecondsPerBillingMonth = 30.0 * 24.0 * 3600.0
 )
+
+// RunCostSummary tracks the wall window, aggregate resource usage, scratch volume footprint,
+// and estimated Railway USD cost consumed by a voicett-bench invocation itself.
+type RunCostSummary struct {
+	StartedAtUTC          string  `json:"started_at_utc"`
+	EndedAtUTC            string  `json:"ended_at_utc"`
+	WallDurationSec       float64 `json:"wall_duration_sec"`
+	TotalVCPUSeconds      float64 `json:"total_vcpu_seconds"`
+	TotalMemGBSeconds     float64 `json:"total_mem_gb_seconds"`
+	PeakMemMiB            float64 `json:"peak_mem_mib"`
+	ScratchDirBytesBefore int64   `json:"scratch_dir_bytes_before"`
+	ScratchDirBytesAfter  int64   `json:"scratch_dir_bytes_after"`
+	EstimatedCPUUSD       float64 `json:"estimated_cpu_usd"`
+	EstimatedMemUSD       float64 `json:"estimated_mem_usd"`
+	EstimatedTotalUSD     float64 `json:"estimated_total_usd"`
+}
+
+// ComputeRunCost summarizes the measured Railway compute cost across all executed scenarios.
+func ComputeRunCost(started, ended time.Time, scenarios []ScenarioResult, scratchBefore, scratchAfter int64) RunCostSummary {
+	wallSec := ended.Sub(started).Seconds()
+	if wallSec < 0 {
+		wallSec = 0
+	}
+	var totalVCPUSec, totalMemGBSec, peakMemMiB float64
+	for _, sc := range scenarios {
+		if sc.Skipped {
+			continue
+		}
+		s := sc.Summary
+		dur := s.DurationSec
+		if dur <= 0 {
+			continue
+		}
+		totalVCPUSec += s.AvgVCPU * dur
+		totalMemGBSec += (s.AvgMemMiB / 1024.0) * dur
+		if s.PeakMemMiB > peakMemMiB {
+			peakMemMiB = s.PeakMemMiB
+		}
+	}
+	cpuUSD := (totalVCPUSec / RailwaySecondsPerBillingMonth) * RailwayMonthlyUSDPerVCPU
+	memUSD := (totalMemGBSec / RailwaySecondsPerBillingMonth) * RailwayMonthlyUSDPerGB
+	return RunCostSummary{
+		StartedAtUTC:          started.UTC().Format(time.RFC3339),
+		EndedAtUTC:            ended.UTC().Format(time.RFC3339),
+		WallDurationSec:       round3(wallSec),
+		TotalVCPUSeconds:      round3(totalVCPUSec),
+		TotalMemGBSeconds:     round3(totalMemGBSec),
+		PeakMemMiB:            round3(peakMemMiB),
+		ScratchDirBytesBefore: scratchBefore,
+		ScratchDirBytesAfter:  scratchAfter,
+		EstimatedCPUUSD:       round6(cpuUSD),
+		EstimatedMemUSD:       round6(memUSD),
+		EstimatedTotalUSD:     round6(cpuUSD + memUSD),
+	}
+}
 
 // ProcessUsage holds point-in-time memory and cumulative CPU measurements for one process.
 type ProcessUsage struct {
@@ -162,6 +219,13 @@ func round3(v float64) float64 {
 		return 0
 	}
 	return math.Round(v*1000) / 1000
+}
+
+func round6(v float64) float64 {
+	if math.IsNaN(v) || math.IsInf(v, 0) {
+		return 0
+	}
+	return math.Round(v*1_000_000) / 1_000_000
 }
 
 func bytesToMiB(b int64) float64 {
