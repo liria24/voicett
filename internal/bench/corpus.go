@@ -58,27 +58,29 @@ type SubcaseResult struct {
 
 // Options controls benchmark execution parameters.
 type Options struct {
-	DataDir             string
-	Duration            time.Duration
-	SampleInterval      time.Duration
-	VoicevoxThreads     int
-	VoicevoxMaxRSSMB    int
-	VoicevoxMaxWorkers  int
-	VoicevoxVVMTier     string
-	SingleEngineMode    bool
-	TTSIterations       int
-	Concurrencies       []int
-	GatewayRates        []int
-	VoiceVCs            []int
-	StoreGuilds         int
-	StoreUsers          int
-	E2EVCs              int
-	E2EDutyCycle        float64
-	E2EGatewayEventsSec int
-	SkipVoicevox        bool
-	SkipChibi           bool
-	SkipOpenJTalk       bool
-	Verbose             bool
+	DataDir              string
+	Duration             time.Duration
+	SampleInterval       time.Duration
+	VoicevoxThreads      int
+	VoicevoxMaxRSSMB     int
+	VoicevoxMaxWorkers   int
+	VoicevoxVVMTier      string
+	VoicevoxLazyCacheDir string
+	EnableJoinPrewarm    bool
+	SingleEngineMode     bool
+	TTSIterations        int
+	Concurrencies        []int
+	GatewayRates         []int
+	VoiceVCs             []int
+	StoreGuilds          int
+	StoreUsers           int
+	E2EVCs               int
+	E2EDutyCycle         float64
+	E2EGatewayEventsSec  int
+	SkipVoicevox         bool
+	SkipChibi            bool
+	SkipOpenJTalk        bool
+	Verbose              bool
 }
 
 // DefaultOptions returns reproducible defaults sized for quick Railway ssh runs.
@@ -184,7 +186,10 @@ func openBenchRuntime(ctx context.Context, baseDir, name string, opts Options, m
 	}
 
 	logger := newBenchLogger(opts.Verbose)
-	vvLazyDir := strings.TrimSpace(os.Getenv("VOICEVOX_LAZY_CACHE_DIR"))
+	vvLazyDir := strings.TrimSpace(opts.VoicevoxLazyCacheDir)
+	if vvLazyDir == "" {
+		vvLazyDir = strings.TrimSpace(os.Getenv("VOICEVOX_LAZY_CACHE_DIR"))
+	}
 	if vvLazyDir == "" {
 		vvLazyDir = filepath.Join(dir, "voicevox", "models")
 	}
@@ -199,7 +204,7 @@ func openBenchRuntime(ctx context.Context, baseDir, name string, opts Options, m
 		Token:              "",
 		DataDir:            dir,
 		PublicBaseURL:      "https://bench.local",
-		DisableJoinPrewarm: true,
+		DisableJoinPrewarm: !opts.EnableJoinPrewarm,
 		Voicevox: bot.VoicevoxConfig{
 			Mode:           speech.VoicevoxModeEmbedded,
 			Bin:            vvBin,

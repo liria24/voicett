@@ -313,16 +313,42 @@ func (p *Pipeline) playOne(ctx context.Context, sess *guildSession, task Utteran
 		stream.SetUtterance(prov)
 
 		hasNext := prefetchCh != nil && idx+1 < len(chunks)
-		var nextLead time.Duration
+		isFinalChunk := idx == len(chunks)-1
+		var (
+			nextLead   time.Duration
+			onPrefetch func()
+		)
 		if hasNext {
 			effSpeed := chunkReq.SpeedScale
 			if chunkReq.SpeedBoostMultiplier > 1.0 && utf8.RuneCountInString(chunks[idx+1]) >= minBurstBoostRunes {
 				effSpeed = ClampSpeedScale(effSpeed * chunkReq.SpeedBoostMultiplier)
 			}
 			nextLead = prefetchLeadForChunk(chunkReq.Provider, useStreaming, chunks[idx+1], effSpeed)
+			onPrefetch = func() {
+				select {
+				case prefetchCh <- struct{}{}:
+				default:
+				}
+			}
+		} else if isFinalChunk && !p.draining.Load() {
+			if nextCb := p.getOnNextQueuedTask(); nextCb != nil {
+				if useStreaming {
+					nextLead = streamingChunkPrefetchLead
+				} else {
+					nextLead = chunkPrefetchLead
+				}
+				onPrefetch = func() {
+					if p.draining.Load() || sess.skipGen.Load() != startSkipGen {
+						return
+					}
+					if nextTask, ok := sess.queue.Peek(); ok {
+						go nextCb(sess.guildID, nextTask)
+					}
+				}
+			}
 		}
 
-		if err := p.waitChunkPlayback(taskCtx, sess, startSkipGen, chunkReq.Provider, chunkText, res, prov, hasNext, nextLead, prefetchCh); err != nil {
+		if err := p.waitChunkPlayback(taskCtx, sess, startSkipGen, chunkReq.Provider, chunkText, res, prov, nextLead, onPrefetch); err != nil {
 			return err
 		}
 
@@ -333,7 +359,6 @@ func (p *Pipeline) playOne(ctx context.Context, sess *guildSession, task Utteran
 		// Allow audioSender to transmit 5x 20ms silence frames (0xF8, 0xFF, 0xFE)
 		// and SpeakingFlagNone before swapping or finishing. During deploy drain on the
 		// final chunk, additionally wait for SpeakingFlagNone confirmation + jitter tail.
-		isFinalChunk := idx == len(chunks)-1
 		if isFinalChunk && p.draining.Load() {
 			if err := p.waitDrainSilenceFlush(taskCtx, sess, stream); err != nil {
 				return err
@@ -363,9 +388,8 @@ func (p *Pipeline) waitChunkPlayback(
 	chunkText string,
 	res prefetchedChunk,
 	prov *utteranceOpusProvider,
-	hasNext bool,
 	nextLead time.Duration,
-	prefetchCh chan struct{},
+	onPrefetch func(),
 ) error {
 	var (
 		prefetchTimer   *time.Timer
@@ -383,18 +407,15 @@ func (p *Pipeline) waitChunkPlayback(
 	defer stopPrefetchTimer()
 
 	sendPrefetch := func() {
-		if !hasNext || prefetchSent || sess.skipGen.Load() != startSkipGen {
+		if onPrefetch == nil || prefetchSent || sess.skipGen.Load() != startSkipGen {
 			return
 		}
 		prefetchSent = true
-		select {
-		case prefetchCh <- struct{}{}:
-		default:
-		}
+		onPrefetch()
 	}
 
 	armPrefetchFromRemaining := func(remDur time.Duration) {
-		if !hasNext || prefetchArmed || prefetchSent {
+		if onPrefetch == nil || prefetchArmed || prefetchSent {
 			return
 		}
 		prefetchArmed = true
@@ -476,7 +497,7 @@ func (p *Pipeline) waitChunkPlayback(
 
 		case <-upstreamCh:
 			upstreamCh = nil
-			if hasNext && !prefetchArmed && res.stream.UpstreamErr() == nil {
+			if onPrefetch != nil && !prefetchArmed && res.stream.UpstreamErr() == nil {
 				totalFrames, _ := res.stream.TotalFrames()
 				remFrames := max(0, totalFrames-int(prov.PlayedFrames()))
 				remDur := time.Duration(remFrames) * voice.OpusFrameSizeMs * time.Millisecond

@@ -53,6 +53,24 @@ type TelemetryStore interface {
 	QueryGuildUsageSince(ctx context.Context, sinceDayUTC string) ([]GuildUsageAggregate, error)
 	QueryDailyActivitySince(ctx context.Context, sinceDayUTC string) ([]DailyActivityRow, error)
 	PruneGuildUsageDaily(ctx context.Context, cutoffDayUTC string) (int64, error)
+	InsertPrewarmTelemetryRollup(ctx context.Context, rows []PrewarmTelemetryRollupRow) error
+	QueryPrewarmTelemetryRollup(ctx context.Context, since time.Time) ([]PrewarmTelemetryRollupRow, error)
+	PrunePrewarmTelemetryRollup(ctx context.Context, cutoff time.Time) (int64, error)
+}
+
+// SpeakerActivityStore abstracts voicett.db privacy-safe speaker usage score persistence.
+type SpeakerActivityStore interface {
+	ListGuildUserTTSActivity(ctx context.Context, guildID string, limit int) ([]UserTTSActivity, error)
+	UpsertUserTTSActivity(ctx context.Context, rows []UserTTSActivity) error
+	DeleteGuildUserTTSActivity(ctx context.Context, guildID string) error
+	PruneUserTTSActivity(ctx context.Context, cutoff time.Time) (int64, error)
+}
+
+// FeatureFlagStore abstracts voicett.db runtime feature flag persistence.
+type FeatureFlagStore interface {
+	ListFeatureFlags(ctx context.Context) ([]FeatureFlag, error)
+	UpsertFeatureFlag(ctx context.Context, input FeatureFlagInput, now time.Time) (FeatureFlag, error)
+	ResetFeatureFlag(ctx context.Context, key string) (FeatureFlag, error)
 }
 
 // FeedbackStore abstracts voicett.db user feedback persistence.
@@ -91,6 +109,8 @@ var (
 	_ AudioCacheBatchStore = (*Store)(nil)
 	_ ConfigStore          = (*Store)(nil)
 	_ TelemetryStore       = (*Store)(nil)
+	_ SpeakerActivityStore = (*Store)(nil)
+	_ FeatureFlagStore     = (*Store)(nil)
 	_ FeedbackStore        = (*Store)(nil)
 	_ ChangelogStore       = (*Store)(nil)
 	_ PresenceStore        = (*Store)(nil)

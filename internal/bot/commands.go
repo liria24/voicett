@@ -113,6 +113,7 @@ func (b *Bot) handleJoinCommand(e *events.ApplicationCommandInteractionCreate, d
 	}
 
 	initialMembers := make(map[snowflake.ID]struct{})
+	memberStates := make([]vcMemberVoiceState, 0, 8)
 	for memberVS := range e.Client().Caches.VoiceStates(guildID) {
 		if memberVS.ChannelID == nil || *memberVS.ChannelID != vcID || memberVS.UserID == e.Client().ID() {
 			continue
@@ -121,6 +122,22 @@ func (b *Bot) handleJoinCommand(e *events.ApplicationCommandInteractionCreate, d
 			continue
 		}
 		initialMembers[memberVS.UserID] = struct{}{}
+		memberStates = append(memberStates, vcMemberVoiceState{
+			UserID:   memberVS.UserID,
+			SelfMute: memberVS.SelfMute,
+			Mute:     memberVS.GuildMute,
+			SelfDeaf: memberVS.SelfDeaf,
+			Deaf:     memberVS.GuildDeaf,
+		})
+	}
+	if _, hasCaller := initialMembers[e.User().ID]; !hasCaller {
+		memberStates = append(memberStates, vcMemberVoiceState{
+			UserID:   e.User().ID,
+			SelfMute: vs.SelfMute,
+			Mute:     vs.GuildMute,
+			SelfDeaf: vs.SelfDeaf,
+			Deaf:     vs.GuildDeaf,
+		})
 	}
 	initialMembers[e.User().ID] = struct{}{}
 
@@ -187,8 +204,8 @@ func (b *Bot) handleJoinCommand(e *events.ApplicationCommandInteractionCreate, d
 	panelOutcome <- joinPanelOutcome{sent: err == nil, loc: guildLoc, rollback: rollbackFn}
 	close(panelOutcome)
 
-	// Trigger caller-only prewarm asynchronously after the initial 3s interaction response is sent.
-	go b.handleJoinPrewarm(guildID, e.User().ID)
+	// Trigger predictive prewarm asynchronously after the initial 3s interaction response is sent.
+	go b.handleJoinPrewarmWithMembers(guildID, e.User().ID, memberStates)
 }
 
 func (b *Bot) handleSimpleCommand(e *events.ApplicationCommandInteractionCreate, data discord.SlashCommandInteractionData, action string, loc i18n.Locale) {

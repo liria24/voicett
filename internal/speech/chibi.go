@@ -75,6 +75,7 @@ type ChibiProvider struct {
 	mu            sync.Mutex
 	engine        chibiEngine
 	inFlight      int
+	synthInFlight int
 	lastActivity  time.Time
 	unloadPending bool
 	closed        bool
@@ -200,6 +201,17 @@ func (p *ChibiProvider) IsLoaded() bool {
 	return loaded
 }
 
+// IsBusy reports whether a Chibi synthesis call is currently in flight without waking the worker.
+func (p *ChibiProvider) IsBusy() bool {
+	if p == nil {
+		return false
+	}
+	p.mu.Lock()
+	busy := p.synthInFlight > 0
+	p.mu.Unlock()
+	return busy
+}
+
 // Prewarm loads the Chibi models on demand without blocking on synthesis, then arms the idle timer.
 func (p *ChibiProvider) Prewarm(ctx context.Context) error {
 	if p == nil {
@@ -248,6 +260,16 @@ func (p *ChibiProvider) SynthesizeRaw(ctx context.Context, req SynthesisRequest)
 	if err != nil {
 		return nil, err
 	}
+	p.mu.Lock()
+	p.synthInFlight++
+	p.mu.Unlock()
+	defer func() {
+		p.mu.Lock()
+		if p.synthInFlight > 0 {
+			p.synthInFlight--
+		}
+		p.mu.Unlock()
+	}()
 	defer release(eng, true)
 
 	voiceIdx := resolveChibiVoiceIndex(eng.Voices(), norm.VoiceID)

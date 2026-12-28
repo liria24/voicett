@@ -61,6 +61,7 @@ type AppConfig struct {
 	ChibiMaxConcurrency    int
 	SingleEngineMode       bool
 	PrewarmOnJoin          bool
+	PrewarmOnTyping        bool
 	ShutdownTimeout        time.Duration
 	LogLevel               slog.Level
 }
@@ -261,6 +262,7 @@ func LoadConfig() (AppConfig, error) {
 		ChibiMaxConcurrency:    chibiConcurrency,
 		SingleEngineMode:       parseBoolEnvDefault(os.Getenv("SINGLE_ENGINE_MODE"), true),
 		PrewarmOnJoin:          parseBoolEnvDefault(os.Getenv("PREWARM_ON_JOIN"), true),
+		PrewarmOnTyping:        parseBoolEnvDefault(os.Getenv("PREWARM_ON_TYPING"), true),
 		ShutdownTimeout:        shutdownTimeout,
 		LogLevel:               parseLogLevel(os.Getenv("LOG_LEVEL")),
 	}, nil
@@ -269,11 +271,12 @@ func LoadConfig() (AppConfig, error) {
 // BotConfig builds the structured bot.Config from AppConfig.
 func (c AppConfig) BotConfig() bot.Config {
 	return bot.Config{
-		Token:              c.DiscordToken,
-		DataDir:            c.DataDir,
-		PublicBaseURL:      c.PublicBaseURL,
-		OwnerGuildID:       c.OwnerGuildID,
-		DisableJoinPrewarm: !c.PrewarmOnJoin,
+		Token:                c.DiscordToken,
+		DataDir:              c.DataDir,
+		PublicBaseURL:        c.PublicBaseURL,
+		OwnerGuildID:         c.OwnerGuildID,
+		DisableJoinPrewarm:   !c.PrewarmOnJoin,
+		DisableTypingPrewarm: !c.PrewarmOnTyping,
 		Voicevox: bot.VoicevoxConfig{
 			Mode:           c.VoicevoxMode,
 			URL:            c.VoicevoxURL,

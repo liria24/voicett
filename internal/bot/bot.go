@@ -92,16 +92,17 @@ type ResidencyConfig struct {
 
 // Config configures the private TTS bot module (`tts`).
 type Config struct {
-	Token              string
-	DataDir            string
-	PublicBaseURL      string
-	OwnerGuildID       snowflake.ID
-	DisableJoinPrewarm bool
-	Voicevox           VoicevoxConfig
-	OpenJTalk          OpenJTalkConfig
-	Chibi              ChibiConfig
-	Residency          ResidencyConfig
-	LogLevel           slog.Level
+	Token                string
+	DataDir              string
+	PublicBaseURL        string
+	OwnerGuildID         snowflake.ID
+	DisableJoinPrewarm   bool
+	DisableTypingPrewarm bool
+	Voicevox             VoicevoxConfig
+	OpenJTalk            OpenJTalkConfig
+	Chibi                ChibiConfig
+	Residency            ResidencyConfig
+	LogLevel             slog.Level
 }
 
 // Bot implements the private owner VC reader module (`tts`) supporting built-in Open JTalk,
@@ -167,6 +168,8 @@ type Bot struct {
 	presenceUpdates      []time.Time
 	presencePending      atomic.Bool
 	applyPresenceFn      func(context.Context, store.BotPresence) (bool, error)
+	flagsMu              sync.Mutex
+	flagsSnap            atomic.Pointer[featureFlagSnapshot]
 	activeSessMu         sync.Mutex
 	pendingRestoreLoaded bool
 	pendingRestoreGuilds map[string]struct{}
@@ -176,6 +179,7 @@ type Bot struct {
 	voiceSearchDef       []discord.AutocompleteChoice
 	voiceSearchIdx       []voiceSearchEntry
 	healthy              atomic.Bool
+	predictor            *speakerPredictor
 	prewarmCoord         *prewarmCoordinator
 	componentRouter      *discordx.ComponentRouter
 	msgDedup             *messageDedup
@@ -202,7 +206,13 @@ type speechStack struct {
 	pipeline     *speech.Pipeline
 }
 
-func buildSpeechStack(cfg Config, st *store.Store, l *slog.Logger) speechStack {
+func buildSpeechStack(
+	cfg Config,
+	st *store.Store,
+	l *slog.Logger,
+	onTelFlush func(context.Context),
+	onTelDailyPrune func(context.Context, time.Time),
+) speechStack {
 	var (
 		audioStore  store.AudioCacheStore
 		configStore store.ConfigStore
@@ -352,6 +362,8 @@ func buildSpeechStack(cfg Config, st *store.Store, l *slog.Logger) speechStack {
 		OpenJTalkMetrics: ojtMetrics,
 		ChibiMetrics:     chibiMetrics,
 		Logger:           l,
+		OnFlush:          onTelFlush,
+		OnDailyPrune:     onTelDailyPrune,
 	})
 	routerOpts := []speech.RouterOption{speech.WithRouterTelemetry(telemetry)}
 	if rescaler, ok := sharedEnc.(speech.OpusRescaler); ok {
@@ -386,7 +398,23 @@ func NewBot(cfg Config, st *store.Store, az *authz.Authorizer, logger *slog.Logg
 		logger = slog.Default()
 	}
 	l := logger.With(slog.String("module", "voicett"))
-	stack := buildSpeechStack(cfg, st, l)
+
+	var predictor *speakerPredictor
+	stack := buildSpeechStack(
+		cfg,
+		st,
+		l,
+		func(ctx context.Context) {
+			if predictor != nil {
+				_ = predictor.FlushAll(ctx)
+			}
+		},
+		func(ctx context.Context, cutoff time.Time) {
+			if predictor != nil {
+				_, _ = predictor.Prune(ctx, cutoff)
+			}
+		},
+	)
 
 	b := &Bot{
 		cfg:               cfg,
@@ -418,12 +446,32 @@ func NewBot(cfg Config, st *store.Store, az *authz.Authorizer, logger *slog.Logg
 		gcTuner:           newGCTuner(),
 		handoff:           newHandoffCoordinator(),
 	}
+	var activityStore store.SpeakerActivityStore
+	if st != nil {
+		activityStore = st
+	}
+	predictor = newSpeakerPredictor(activityStore, func() time.Time { return b.nowFn() }, l)
+	b.predictor = predictor
+	b.flagsSnap.Store(newDefaultFeatureFlagSnapshot())
 	b.security = security.NewTracker(func() time.Time { return b.nowFn() })
-	b.prewarmCoord = newPrewarmCoordinator(stack.pipeline, stack.prewarm, stack.voicevox, stack.chibi, l, func() time.Time { return b.nowFn() })
+	b.prewarmCoord = newPrewarmCoordinator(
+		stack.pipeline,
+		stack.prewarm,
+		stack.voicevox,
+		stack.chibi,
+		stack.residency,
+		stack.telemetry,
+		cfg.Residency.SingleEngineMode,
+		l,
+		func() time.Time { return b.nowFn() },
+	)
 	b.componentRouter = b.newComponentRouter()
 	b.dispatcher = newTrackedEventDispatcher(b, l)
 
 	idleManaged := []speech.IdleManagedProvider{stack.openjtalk, stack.chibi, stack.voicevox}
+	stack.pipeline.SetOnNextQueuedTask(func(guildID snowflake.ID, next speech.UtteranceTask) {
+		b.handleQueueNextPrewarm(guildID, next)
+	})
 	stack.pipeline.SetOnSessionJoined(func(guildID snowflake.ID) {
 		b.cancelIdleMaintenance()
 		for _, p := range idleManaged {
@@ -463,6 +511,9 @@ func NewBot(cfg Config, st *store.Store, az *authz.Authorizer, logger *slog.Logg
 		b.activeSessMu.Unlock()
 		dCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 		defer cancel()
+		if err := b.predictor.FlushGuild(dCtx, guildID.String()); err != nil {
+			b.logger.Debug("failed to flush guild speaker activity on session leave", slog.String("guild_id", guildID.String()), slog.Any("err", err))
+		}
 		if err := b.store.DeleteActiveSession(dCtx, guildID.String()); err != nil {
 			b.logger.Warn("failed to delete tts active session", slog.String("guild_id", guildID.String()), slog.Any("err", err))
 		}

@@ -122,6 +122,9 @@ func (b *Bot) onGuildLeave(e *events.GuildLeave) {
 	b.settingsCache.InvalidateGuild(gid)
 	b.evictGuildChangelogSeen(gid)
 	b.cancelGuildPrewarms(e.GuildID)
+	dCtx, dCancel := context.WithTimeout(context.Background(), 2*time.Second)
+	b.predictor.DeleteGuild(dCtx, gid)
+	dCancel()
 	b.pipeline.CleanupGuild(e.GuildID)
 	b.security.RecordGuildLeave(gid)
 }
@@ -275,6 +278,28 @@ func (b *Bot) onGuildVoiceStateUpdate(e *events.GuildVoiceStateUpdate) {
 		return
 	}
 	b.pipeline.HandleVoiceStateUpdate(e.VoiceState, e.Member.User.Bot)
+
+	if b.cfg.DisableJoinPrewarm || e.Member.User.Bot || b.shuttingDown.Load() {
+		return
+	}
+	if e.VoiceState.UserID == 0 || e.VoiceState.UserID == b.pipeline.BotUserIDFast() {
+		return
+	}
+	vcID, _, connected := b.pipeline.MonitoredChannels(e.VoiceState.GuildID)
+	if !connected || e.VoiceState.ChannelID == nil || *e.VoiceState.ChannelID != vcID {
+		return
+	}
+	isMuted := e.VoiceState.SelfMute || e.VoiceState.GuildMute
+	isDeaf := e.VoiceState.SelfDeaf || e.VoiceState.GuildDeaf
+	if !isMuted || isDeaf {
+		return
+	}
+	joinedBotVC := e.OldVoiceState.ChannelID == nil || *e.OldVoiceState.ChannelID != vcID
+	wasMuted := e.OldVoiceState.SelfMute || e.OldVoiceState.GuildMute
+	if joinedBotVC || !wasMuted {
+		gid, uid := e.VoiceState.GuildID, e.VoiceState.UserID
+		go b.handleVCStatePrewarm(gid, uid)
+	}
 }
 
 func (b *Bot) onVoiceServerUpdate(e *events.VoiceServerUpdate) {
@@ -397,6 +422,8 @@ func (b *Bot) handleIncomingGuildMessageWithID(guildID, channelID, messageID, au
 	if messageID != 0 {
 		b.lastSeen.Record(guildID, channelID, messageID)
 	}
+	b.predictor.RecordUsage(guildStr, authorID.String())
+	b.prewarmCoord.ObserveSynthesis(guildID, req)
 	return true
 }
 
@@ -417,37 +444,176 @@ func (b *Bot) cancelAllPrewarms() {
 }
 
 func (b *Bot) runChibiPrewarm(guildID snowflake.ID) bool {
-	return b.prewarmCoord.runChibiPrewarm(guildID)
+	return b.prewarmCoord.runChibiPrewarm(guildID, speech.PrewarmSourceJoinPredict)
 }
 
-// handleJoinPrewarm warms ONLY the /join caller's voice model asynchronously when using chibi or voicevox.
-// Cooldown is stamped ONLY after /v1/prewarm succeeds (inside VoicevoxClient.Prewarm).
-// When the caller uses openjtalk or chibi, zero requests are sent so voicevox-go stays asleep.
+func (b *Bot) prewarmSingleRequest(guildID snowflake.ID, prewarmSource string, req speech.SynthesisRequest, prefSource string) {
+	if b.shuttingDown.Load() || guildID == 0 {
+		return
+	}
+	switch req.Provider {
+	case speech.ProviderChibi:
+		b.prewarmCoord.runChibiPrewarm(guildID, prewarmSource)
+	case speech.ProviderVoicevox:
+		if prefSource == "guild_auto_pending" {
+			return
+		}
+		b.prewarmCoord.runVoicevoxPrewarm(guildID, prewarmSource, []int{req.StyleID})
+	}
+}
+
+// handleJoinPrewarm warms the caller's voice model asynchronously when member states are unavailable.
 func (b *Bot) handleJoinPrewarm(guildID, callerID snowflake.ID) {
-	if b.cfg.DisableJoinPrewarm {
+	var members []vcMemberVoiceState
+	if callerID != 0 {
+		members = []vcMemberVoiceState{{UserID: callerID}}
+	}
+	b.handleJoinPrewarmWithMembers(guildID, callerID, members)
+}
+
+// handleJoinPrewarmWithMembers ranks VC members by mute state + EWMA usage history + explicit prefs
+// and warms up to 2 distinct styles within the top candidate's engine (never waking competing engines).
+func (b *Bot) handleJoinPrewarmWithMembers(guildID, callerID snowflake.ID, members []vcMemberVoiceState) {
+	if b.cfg.DisableJoinPrewarm || guildID == 0 {
+		return
+	}
+	if len(members) == 0 && callerID != 0 {
+		members = []vcMemberVoiceState{{UserID: callerID}}
+	}
+	if len(members) == 0 {
+		return
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+
+	guildStr := guildID.String()
+	b.predictor.EnsureGuildLoaded(ctx, guildStr)
+
+	candidates := b.predictor.RankCandidates(guildStr, callerID, members, func(uid snowflake.ID) (speech.SynthesisRequest, string, bool) {
+		req, _, source, err := b.resolveUserSynthesisRequest(ctx, guildStr, uid.String())
+		if err != nil {
+			b.logger.Debug("skipping member in /join predictive prewarm due to settings lookup error",
+				slog.String("guild_id", guildStr),
+				slog.Any("err", err),
+			)
+			return speech.SynthesisRequest{}, "", false
+		}
+		return req, source, true
+	})
+	if len(candidates) == 0 {
+		return
+	}
+
+	// Pick top eligible heavy-engine candidate; skip VOICEVOX guild_auto_pending (unknown VVM until first speech).
+	var (
+		selectedProvider string
+		voicevoxStyles   []int
+	)
+	for _, cand := range candidates {
+		if cand.Score <= 0 && cand.UserID != callerID {
+			continue
+		}
+		switch cand.Req.Provider {
+		case speech.ProviderChibi:
+			if selectedProvider == "" {
+				selectedProvider = speech.ProviderChibi
+			}
+		case speech.ProviderVoicevox:
+			if cand.Source == "guild_auto_pending" {
+				continue
+			}
+			if selectedProvider == "" {
+				selectedProvider = speech.ProviderVoicevox
+			}
+			if selectedProvider != speech.ProviderVoicevox {
+				continue
+			}
+			dup := false
+			for _, sid := range voicevoxStyles {
+				if sid == cand.Req.StyleID {
+					dup = true
+					break
+				}
+			}
+			if !dup {
+				voicevoxStyles = append(voicevoxStyles, cand.Req.StyleID)
+			}
+			if len(voicevoxStyles) >= maxPrewarmStylesPerBatch {
+				break
+			}
+		default:
+			// Open JTalk stays asleep / needs no heavy prewarm; do not wake VOICEVOX/Chibi if #1 uses OJT unless another member has higher score.
+			if selectedProvider == "" {
+				return
+			}
+		}
+		if selectedProvider == speech.ProviderChibi {
+			break
+		}
+	}
+
+	switch selectedProvider {
+	case speech.ProviderChibi:
+		go b.prewarmCoord.runChibiPrewarm(guildID, speech.PrewarmSourceJoinPredict)
+	case speech.ProviderVoicevox:
+		if len(voicevoxStyles) > 0 {
+			go b.prewarmCoord.runVoicevoxPrewarm(guildID, speech.PrewarmSourceJoinPredict, voicevoxStyles)
+		}
+	}
+}
+
+func (b *Bot) handleVCStatePrewarm(guildID, userID snowflake.ID) {
+	if b.cfg.DisableJoinPrewarm || b.shuttingDown.Load() || guildID == 0 || userID == 0 {
+		return
+	}
+	if !b.prewarmCoord.AllowVCJoinPrewarm(guildID) {
 		return
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-	req, _, _, err := b.resolveUserSynthesisRequest(ctx, guildID.String(), callerID.String())
+	req, _, source, err := b.resolveUserSynthesisRequest(ctx, guildID.String(), userID.String())
 	cancel()
 	if err != nil {
-		b.logger.Debug("skipping caller /join prewarm due to settings lookup error",
-			slog.String("guild_id", guildID.String()),
-			slog.Any("err", err),
-		)
 		return
 	}
+	b.prewarmSingleRequest(guildID, speech.PrewarmSourceVCJoin, req, source)
+}
 
-	if req.Provider == speech.ProviderChibi {
-		go b.runChibiPrewarm(guildID)
+func (b *Bot) handleTypingPrewarm(guildID, channelID, userID snowflake.ID) {
+	if b.cfg.DisableTypingPrewarm || b.shuttingDown.Load() || guildID == 0 || channelID == 0 || userID == 0 {
 		return
 	}
-	if req.Provider != speech.ProviderVoicevox {
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	req, guildCfg, source, err := b.resolveUserSynthesisRequest(ctx, guildID.String(), userID.String())
+	cancel()
+	if err != nil {
 		return
 	}
-	styleID := req.StyleID
+	vcID, monitoredTC, connected := b.pipeline.MonitoredChannels(guildID)
+	if !connected || !speech.ShouldMonitorChannel(vcID, monitoredTC, channelID, guildCfg.AutoReadTextInVoice) {
+		return
+	}
+	if guildCfg.ReadVCMembersOnly && !b.pipeline.IsMemberInVC(guildID, userID) {
+		return
+	}
+	b.prewarmSingleRequest(guildID, speech.PrewarmSourceTyping, req, source)
+}
 
-	go b.runJoinPrewarm(guildID, styleID)
+func (b *Bot) handleVoiceChangePrewarm(guildID snowflake.ID, req speech.SynthesisRequest) {
+	if b.cfg.DisableJoinPrewarm || b.shuttingDown.Load() || guildID == 0 {
+		return
+	}
+	if !b.pipeline.HasGuildSessionFast(guildID) {
+		return
+	}
+	go b.prewarmSingleRequest(guildID, speech.PrewarmSourceVoiceChange, req, "explicit")
+}
+
+func (b *Bot) handleQueueNextPrewarm(guildID snowflake.ID, next speech.UtteranceTask) {
+	if b.shuttingDown.Load() || guildID == 0 {
+		return
+	}
+	b.prewarmSingleRequest(guildID, speech.PrewarmSourceQueueNext, next.Request, "queued")
 }
 
 func (b *Bot) runJoinPrewarm(guildID snowflake.ID, styleID int) {

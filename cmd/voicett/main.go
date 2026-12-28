@@ -236,6 +236,37 @@ func runServer() error {
 		}
 		return res, nil
 	})
+	mapFlagErr := func(err error) error {
+		switch {
+		case errors.Is(err, bot.ErrFeatureFlagBadRequest):
+			return cleanServerError{sentinel: server.ErrBadRequest, message: err.Error()}
+		case errors.Is(err, bot.ErrFeatureFlagNotFound):
+			return cleanServerError{sentinel: server.ErrNotFound, message: err.Error()}
+		default:
+			return err
+		}
+	}
+	httpMod.SetAdminFlagsListProvider(func(ctx context.Context) (any, error) {
+		return voiceBot.AdminListFeatureFlags(ctx)
+	})
+	httpMod.SetAdminFlagsUpdateProvider(func(ctx context.Context, key string, raw []byte) (any, error) {
+		var req bot.AdminFeatureFlagUpdateRequest
+		if err := json.Unmarshal(raw, &req); err != nil {
+			return nil, cleanServerError{sentinel: server.ErrBadRequest, message: "invalid JSON payload"}
+		}
+		res, err := voiceBot.AdminUpdateFeatureFlag(ctx, key, req)
+		if err != nil {
+			return nil, mapFlagErr(err)
+		}
+		return res, nil
+	})
+	httpMod.SetAdminFlagsResetProvider(func(ctx context.Context, key string) (any, error) {
+		res, err := voiceBot.AdminResetFeatureFlag(ctx, key)
+		if err != nil {
+			return nil, mapFlagErr(err)
+		}
+		return res, nil
+	})
 	if secTracker := voiceBot.SecurityTracker(); secTracker != nil {
 		secTracker.SetBootID(httpMod.BootID())
 		httpMod.SetSecurityTracker(secTracker)

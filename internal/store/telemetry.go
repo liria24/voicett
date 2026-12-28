@@ -279,3 +279,73 @@ func (s *Store) QueryDailyActivitySince(ctx context.Context, sinceDayUTC string)
 		return r, nil
 	})
 }
+
+// PrewarmTelemetryRollupRow represents hourly aggregated predictive prewarm statistics per trigger source.
+type PrewarmTelemetryRollupRow struct {
+	WindowStart     int64  `json:"window_start"`
+	Source          string `json:"source"`
+	Attempts        int64  `json:"attempts"`
+	Hits            int64  `json:"hits"`
+	SkippedGuard    int64  `json:"skipped_guard"`
+	SkippedCooldown int64  `json:"skipped_cooldown"`
+	Errors          int64  `json:"errors"`
+}
+
+// InsertPrewarmTelemetryRollup upserts hourly prewarm rollup rows, accumulating counters on conflict.
+func (s *Store) InsertPrewarmTelemetryRollup(ctx context.Context, rows []PrewarmTelemetryRollupRow) error {
+	if len(rows) == 0 {
+		return nil
+	}
+	return withImmediateTx(ctx, s.MainWriter(), func(tx *sql.Tx) error {
+		const stmt = `INSERT INTO prewarm_telemetry_rollup (
+			window_start, source, attempts, hits, skipped_guard, skipped_cooldown, errors
+		) VALUES (?, ?, ?, ?, ?, ?, ?)
+		ON CONFLICT(window_start, source) DO UPDATE SET
+			attempts = prewarm_telemetry_rollup.attempts + excluded.attempts,
+			hits = prewarm_telemetry_rollup.hits + excluded.hits,
+			skipped_guard = prewarm_telemetry_rollup.skipped_guard + excluded.skipped_guard,
+			skipped_cooldown = prewarm_telemetry_rollup.skipped_cooldown + excluded.skipped_cooldown,
+			errors = prewarm_telemetry_rollup.errors + excluded.errors;`
+		for _, r := range rows {
+			if r.Source == "" {
+				continue
+			}
+			if _, err := tx.ExecContext(ctx, stmt,
+				r.WindowStart, r.Source, r.Attempts, r.Hits, r.SkippedGuard, r.SkippedCooldown, r.Errors,
+			); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+}
+
+// QueryPrewarmTelemetryRollup returns prewarm rollup rows with window_start >= since.Unix().
+func (s *Store) QueryPrewarmTelemetryRollup(ctx context.Context, since time.Time) ([]PrewarmTelemetryRollupRow, error) {
+	rows, err := s.MainReader().QueryContext(ctx, `SELECT
+		window_start, source, attempts, hits, skipped_guard, skipped_cooldown, errors
+		FROM prewarm_telemetry_rollup
+		WHERE window_start >= ?
+		ORDER BY window_start ASC, source ASC;`, since.UTC().Unix())
+	if err != nil {
+		return nil, err
+	}
+	return collectRows(rows, func(rs *sql.Rows) (PrewarmTelemetryRollupRow, error) {
+		var r PrewarmTelemetryRollupRow
+		if err := rs.Scan(
+			&r.WindowStart, &r.Source, &r.Attempts, &r.Hits, &r.SkippedGuard, &r.SkippedCooldown, &r.Errors,
+		); err != nil {
+			return PrewarmTelemetryRollupRow{}, err
+		}
+		return r, nil
+	})
+}
+
+// PrunePrewarmTelemetryRollup deletes prewarm rollup rows strictly older than cutoff.
+func (s *Store) PrunePrewarmTelemetryRollup(ctx context.Context, cutoff time.Time) (int64, error) {
+	res, err := s.MainWriter().ExecContext(ctx, `DELETE FROM prewarm_telemetry_rollup WHERE window_start < ?;`, cutoff.UTC().Unix())
+	if err != nil {
+		return 0, err
+	}
+	return res.RowsAffected()
+}

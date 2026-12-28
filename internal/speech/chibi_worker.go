@@ -16,9 +16,20 @@ type chibiWorkerTTSRequest struct {
 }
 
 func (p *ChibiProvider) beginWorkerActivity() func() {
+	return p.beginWorkerActivityKind(false)
+}
+
+func (p *ChibiProvider) beginWorkerSynthActivity() func() {
+	return p.beginWorkerActivityKind(true)
+}
+
+func (p *ChibiProvider) beginWorkerActivityKind(synth bool) func() {
 	now := p.nowFn()
 	p.mu.Lock()
 	p.inFlight++
+	if synth {
+		p.synthInFlight++
+	}
 	p.lastActivity = now
 	p.mu.Unlock()
 	return func() {
@@ -26,6 +37,9 @@ func (p *ChibiProvider) beginWorkerActivity() func() {
 		p.mu.Lock()
 		if p.inFlight > 0 {
 			p.inFlight--
+		}
+		if synth && p.synthInFlight > 0 {
+			p.synthInFlight--
 		}
 		p.lastActivity = doneAt
 		p.mu.Unlock()
@@ -82,7 +96,7 @@ func (p *ChibiProvider) postWorkerPrewarm(ctx context.Context) error {
 }
 
 func (p *ChibiProvider) synthesizeViaWorker(ctx context.Context, text string, norm SynthesisRequest) ([]byte, error) {
-	endActivity := p.beginWorkerActivity()
+	endActivity := p.beginWorkerSynthActivity()
 	defer endActivity()
 
 	synthStart := p.nowFn()
