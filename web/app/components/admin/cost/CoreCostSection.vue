@@ -1,5 +1,4 @@
 <script setup lang="ts">
-import type { ChartKpiItem, ChartReferenceLine, ChartTooltipNote } from "~~/shared/types/dashboard";
 import type { RailwayCostSnapshot } from "~~/shared/types/railway";
 import type { CoreCostDriver } from "~~/shared/utils/cost-summary";
 import {
@@ -11,9 +10,8 @@ import {
     formatUsd,
 } from "~~/shared/utils/format";
 
-import type { ChartSeries, ChartVerticalMarker } from "~/components/LineChart.vue";
 import { CORE_CHART_MODE_OPTIONS } from "~/composables/useCostData";
-import type { CoreChartMode } from "~/composables/useCostData";
+import type { CoreChartMode, CoreCostChartModel } from "~/utils/cost-view-models";
 
 const props = defineProps<{
     core: RailwayCostSnapshot | null;
@@ -22,20 +20,9 @@ const props = defineProps<{
     deploymentHealthy: boolean;
     recentDeploys30d: number;
     pending: boolean;
-    chartPending: boolean;
     costDrivers: { totalUsd: number; drivers: readonly CoreCostDriver[] };
     chartMode: CoreChartMode;
-    chartTitle: string;
-    chartSubtitle: string;
-    chartLabels: string[];
-    chartTooltipLabels: string[];
-    chartSeries: ChartSeries[];
-    chartRightUnit?: string;
-    chartLeftAxisPrefix?: string;
-    chartKpis: readonly ChartKpiItem[];
-    chartReferenceLines: readonly ChartReferenceLine[];
-    chartTooltipFootnotes: readonly (readonly ChartTooltipNote[] | null)[];
-    deployMarkers: ChartVerticalMarker[];
+    chart: CoreCostChartModel;
 }>();
 
 const emit = defineEmits<{
@@ -295,7 +282,6 @@ const volumeFreeMb = computed<number | null>(() => {
                             :max="100"
                             :color="creditProgressColor"
                             size="sm"
-                            :ui="{ base: 'h-1.5 bg-neutral-100 dark:bg-neutral-900' }"
                         />
                     </div>
                 </div>
@@ -353,7 +339,6 @@ const volumeFreeMb = computed<number | null>(() => {
                         :color="core.volume.usage_ratio > 0.85 ? 'warning' : 'neutral'"
                         size="sm"
                         class="mt-3.5"
-                        :ui="{ base: 'h-1.5 bg-neutral-100 dark:bg-neutral-900' }"
                     />
                 </template>
                 <p v-else class="text-[13px]/5 text-neutral-500 dark:text-neutral-400">
@@ -419,24 +404,24 @@ const volumeFreeMb = computed<number | null>(() => {
 
         <div class="mt-6">
             <LineChart
-                :title="chartTitle"
-                :subtitle="chartSubtitle"
-                :labels="chartLabels"
-                :tooltip-labels="chartTooltipLabels"
-                :series="chartSeries"
+                :title="chart.title"
+                :subtitle="chart.subtitle"
+                :labels="chart.labels"
+                :tooltip-labels="chart.tooltipLabels"
+                :series="chart.series"
                 :unit="chartMode === 'cost' ? '/mo' : 'vCPU'"
-                :right-unit="chartRightUnit"
-                :left-axis-prefix="chartLeftAxisPrefix"
+                :right-unit="chart.rightUnit"
+                :left-axis-prefix="chart.leftAxisPrefix"
                 :compact-ticks="true"
-                :kpis="chartKpis"
+                :kpis="chart.kpis"
                 :expected-kpis="3"
-                :reference-lines="chartReferenceLines"
-                :tooltip-footnotes="chartTooltipFootnotes"
-                :markers="deployMarkers"
+                :reference-lines="chart.referenceLines"
+                :tooltip-footnotes="chart.tooltipFootnotes"
+                :markers="chart.deployMarkers"
                 marker-legend-label="Deploy"
                 :aspect-width="1040"
                 :height="240"
-                :loading="chartPending"
+                :loading="chart.pending"
             >
                 <template #controls>
                     <SegmentedControl

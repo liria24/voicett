@@ -62,21 +62,6 @@ const MONO_EVIDENCE_KEYS = new Set([
 
 const SEVERITY_PREFIX_RE = /^\[(?:CRITICAL|HIGH|MEDIUM|LOW)\]\s*/i;
 
-export function severityBadgeColor(
-    sev: SecurityIncidentSeverity | SecurityEventSeverity,
-): "error" | "warning" | "info" | "neutral" {
-    if (sev === "critical" || sev === "high") {
-        return "error";
-    }
-    if (sev === "medium") {
-        return "warning";
-    }
-    if (sev === "low") {
-        return "info";
-    }
-    return "neutral";
-}
-
 export function securitySeverityDotClass(
     sev: SecurityIncidentSeverity | SecurityEventSeverity,
 ): string {

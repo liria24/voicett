@@ -1,9 +1,9 @@
 <script setup lang="ts">
-import type { RouteLocationRaw } from "vue-router";
 import type { AdminChangelogMutationResponse } from "~~/shared/types/voicett";
 
 import type { ChangelogEditorSubmitPayload } from "~/components/admin/changelog/EditorForm.vue";
 import { adminClientCache } from "~/utils/admin-cache";
+import { ADMIN_ENDPOINTS, readAdminResponseError } from "~/utils/admin-resources";
 
 definePageMeta({
     auth: "user",
@@ -20,7 +20,6 @@ interface ChangelogNotice {
     tone?: "success" | "warning";
 }
 
-const router = useRouter();
 const { handleAuthFailure } = useAdminAuth();
 const flashNotice = useState<ChangelogNotice | null>("admin-changelog-notice", () => null);
 
@@ -33,9 +32,7 @@ const formRef = ref<{
 const submitting = ref(false);
 const errorMessage = ref<string | null>(null);
 const isDirty = ref(false);
-const leaveModalOpen = ref(false);
-const pendingDestination = ref<RouteLocationRaw | null>(null);
-let bypassLeaveGuard = false;
+const { leaveModalOpen, navigateWithoutGuard, confirmLeave } = useUnsavedLeaveGuard(isDirty);
 
 const latestVersion = computed<string | null>(() => {
     const cached = adminClientCache.getChangelog("all")?.items ?? [];
@@ -47,41 +44,6 @@ const latestVersion = computed<string | null>(() => {
     return cached[0]?.version ?? null;
 });
 
-function onBeforeUnload(event: BeforeUnloadEvent): void {
-    if (!isDirty.value || bypassLeaveGuard) {
-        return;
-    }
-    event.preventDefault();
-}
-
-onMounted(() => {
-    window.addEventListener("beforeunload", onBeforeUnload);
-});
-
-onBeforeUnmount(() => {
-    window.removeEventListener("beforeunload", onBeforeUnload);
-});
-
-onBeforeRouteLeave((to) => {
-    if (!isDirty.value || bypassLeaveGuard) {
-        return true;
-    }
-    pendingDestination.value = to.fullPath;
-    leaveModalOpen.value = true;
-    return false;
-});
-
-function confirmLeave(): void {
-    const dest = pendingDestination.value;
-    leaveModalOpen.value = false;
-    pendingDestination.value = null;
-    if (!dest) {
-        return;
-    }
-    bypassLeaveGuard = true;
-    void router.push(dest);
-}
-
 async function handleSubmit(payload: ChangelogEditorSubmitPayload): Promise<void> {
     if (submitting.value) {
         return;
@@ -89,7 +51,7 @@ async function handleSubmit(payload: ChangelogEditorSubmitPayload): Promise<void
     submitting.value = true;
     errorMessage.value = null;
     try {
-        const res = await fetch("/api/admin/changelog", {
+        const res = await fetch(ADMIN_ENDPOINTS.changelogBase, {
             method: "POST",
             headers: { "Content-Type": "application/json" },
             body: JSON.stringify(payload),
@@ -98,15 +60,16 @@ async function handleSubmit(payload: ChangelogEditorSubmitPayload): Promise<void
             return;
         }
         if (!res.ok) {
-            const errBody = (await res.json().catch(() => null)) as { message?: string } | null;
-            errorMessage.value = errBody?.message ?? "Failed to save changelog entry.";
+            errorMessage.value = await readAdminResponseError(
+                res,
+                "Failed to save changelog entry.",
+            );
             return;
         }
         const saved = (await res.json()) as AdminChangelogMutationResponse;
         adminClientCache.clearChangelog();
         formRef.value?.markSaved();
         isDirty.value = false;
-        bypassLeaveGuard = true;
         const warnings = [
             saved.discord_warning ? `Discord: ${saved.discord_warning}` : "",
             saved.github_warning ? `GitHub: ${saved.github_warning}` : "",
@@ -127,7 +90,7 @@ async function handleSubmit(payload: ChangelogEditorSubmitPayload): Promise<void
                       text: `Created draft ${saved.item.version}.`,
                       tone: "success",
                   };
-        await router.push("/admin/changelog");
+        await navigateWithoutGuard("/admin/changelog");
     } catch {
         errorMessage.value = "Failed to save changelog entry. Check your connection.";
     } finally {

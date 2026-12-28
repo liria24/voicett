@@ -205,5 +205,17 @@ export default defineAppConfig({
                 },
             ],
         },
+        progress: {
+            slots: {
+                base: "bg-neutral-100 dark:bg-neutral-900",
+            },
+            compoundVariants: [
+                {
+                    orientation: "horizontal",
+                    size: "sm",
+                    class: "h-1.5",
+                },
+            ],
+        },
     },
 });

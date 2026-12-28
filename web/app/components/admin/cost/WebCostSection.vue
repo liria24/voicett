@@ -1,10 +1,5 @@
 <script setup lang="ts">
 import type { CloudflareCostSnapshot } from "~~/shared/types/cloudflare";
-import type {
-    ChartKpiItem,
-    ChartPointHighlight,
-    ChartTooltipNote,
-} from "~~/shared/types/dashboard";
 import {
     formatBytes,
     formatCompactNumber,
@@ -14,7 +9,8 @@ import {
     formatUsd,
 } from "~~/shared/utils/format";
 
-import type { ChartSeries, ChartVerticalMarker } from "~/components/LineChart.vue";
+import type { WebCostChartModel } from "~/utils/cost-view-models";
+import { formatCloudflareTrigger } from "~/utils/infra-styles";
 
 const props = defineProps<{
     web: CloudflareCostSnapshot | null;
@@ -22,35 +18,10 @@ const props = defineProps<{
     sectionMeta: string;
     recentDeploys30d: number;
     pending: boolean;
-    chartPending: boolean;
-    chartSubtitle: string;
-    chartLabels: string[];
-    chartTooltipLabels: string[];
-    chartSeries: ChartSeries[];
-    chartKpis: readonly ChartKpiItem[];
-    errorHighlights: readonly ChartPointHighlight[];
-    extraLegendBadge: { label: string; dotColor: string; yAxis?: "left" | "right" } | null;
-    chartTooltipFootnotes: readonly (readonly ChartTooltipNote[] | null)[];
-    deployMarkers: ChartVerticalMarker[];
+    chart: WebCostChartModel;
 }>();
 
 const visibleBreakdown = computed(() => props.web?.breakdown ?? []);
-
-function formatTriggerLabel(raw: string | undefined): string {
-    if (!raw) {
-        return "Deployment";
-    }
-    switch (raw.toLowerCase()) {
-        case "deployment":
-            return "Deploy";
-        case "secret":
-            return "Secret update";
-        case "rollback":
-            return "Rollback";
-        default:
-            return raw.charAt(0).toUpperCase() + raw.slice(1);
-    }
-}
 </script>
 
 <template>
@@ -227,7 +198,6 @@ function formatTriggerLabel(raw: string | undefined): string {
                             color="neutral"
                             size="sm"
                             class="mt-3.5"
-                            :ui="{ base: 'h-1.5 bg-neutral-100 dark:bg-neutral-900' }"
                         />
                     </template>
                     <p v-else class="text-[13px]/5 text-neutral-500 dark:text-neutral-400">
@@ -246,7 +216,7 @@ function formatTriggerLabel(raw: string | undefined): string {
                             v-if="web.latest_deployment"
                             class="whitespace-nowrap text-[13px]/5 font-medium text-neutral-500 dark:text-neutral-400"
                         >
-                            {{ formatTriggerLabel(web.latest_deployment.triggered_by) }}
+                            {{ formatCloudflareTrigger(web.latest_deployment.triggered_by) }}
                         </span>
                     </div>
 
@@ -289,23 +259,23 @@ function formatTriggerLabel(raw: string | undefined): string {
             <div class="mt-6">
                 <LineChart
                     title="Requests & CPU"
-                    :subtitle="chartSubtitle"
-                    :labels="chartLabels"
-                    :tooltip-labels="chartTooltipLabels"
-                    :series="chartSeries"
+                    :subtitle="chart.subtitle"
+                    :labels="chart.labels"
+                    :tooltip-labels="chart.tooltipLabels"
+                    :series="chart.series"
                     unit="reqs"
                     right-unit="ms"
                     :compact-ticks="true"
-                    :kpis="chartKpis"
+                    :kpis="chart.kpis"
                     :expected-kpis="3"
-                    :point-highlights="errorHighlights"
-                    :extra-legend-badge="extraLegendBadge"
-                    :tooltip-footnotes="chartTooltipFootnotes"
-                    :markers="deployMarkers"
+                    :point-highlights="chart.errorHighlights"
+                    :extra-legend-badge="chart.extraLegendBadge"
+                    :tooltip-footnotes="chart.tooltipFootnotes"
+                    :markers="chart.deployMarkers"
                     marker-legend-label="Deploy"
                     :aspect-width="1040"
                     :height="240"
-                    :loading="chartPending"
+                    :loading="chart.pending"
                 />
             </div>
         </template>

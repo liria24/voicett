@@ -10,18 +10,11 @@ import { mergeDualMetricSeries, projectEventsToChartMarkers } from "~~/shared/ut
 import { formatDateTime, formatShortTime } from "~~/shared/utils/format";
 
 import { adminClientCache } from "~/utils/admin-cache";
+import { ADMIN_CACHE_TTLS, ADMIN_DEDUP_KEYS, ADMIN_ENDPOINTS } from "~/utils/admin-resources";
+import { NON_LIVE_RAILWAY_DEPLOY_STATUSES } from "~/utils/cost-view-models";
 import { formatCloudflareTrigger } from "~/utils/infra-styles";
 
-const INFRA_CACHE_TTL_MS = 120_000;
-const METRICS_1H_CACHE_TTL_MS = 60_000;
 const LOAD_STRIP_COOKIE_KEY = "voicett:infra-load-strip";
-const NON_LIVE_RAILWAY_DEPLOY_STATUSES = new Set([
-    "FAILED",
-    "CRASHED",
-    "SKIPPED",
-    "QUEUED",
-    "WAITING",
-]);
 
 export const INFRA_SCOPE_OPTIONS: readonly SegmentedOption<InfraScope>[] = [
     { value: "all", label: "All" },
@@ -43,10 +36,18 @@ export interface UnifiedDeploymentRow {
     coreDetail: RailwayDeploymentDetail | null;
 }
 
-export interface InfraWorkspaceTabItem {
-    id: InfraWorkspaceTab;
-    label: string;
-    count: number | null;
+export interface CoreLoad1hSummary {
+    latestCpu: number | null;
+    latestMemMb: number | null;
+    peakMemMb: number | null;
+}
+
+export interface CoreLoad1hModel {
+    labels: string[];
+    series: ChartSeries[];
+    markers: ChartVerticalMarker[];
+    loading: boolean;
+    summary: CoreLoad1hSummary | null;
 }
 
 export function useInfraData() {
@@ -77,10 +78,10 @@ export function useInfraData() {
 
     async function loadInitial(): Promise<void> {
         const infraFresh =
-            Boolean(infra.value) && adminClientCache.isInfraFresh(INFRA_CACHE_TTL_MS);
+            Boolean(infra.value) && adminClientCache.isInfraFresh(ADMIN_CACHE_TTLS.infra);
         const metricsFresh =
             Boolean(railway1h.value) &&
-            adminClientCache.isRailwayFresh("1h", METRICS_1H_CACHE_TTL_MS);
+            adminClientCache.isRailwayFresh("1h", ADMIN_CACHE_TTLS.cost1h);
 
         if (infraFresh && metricsFresh) {
             attempted.value = true;
@@ -96,8 +97,8 @@ export function useInfraData() {
                     infraFresh
                         ? Promise.resolve(null)
                         : adminClientCache
-                              .dedup("infra", async () => {
-                                  const res = await fetch("/api/admin/infra");
+                              .dedup(ADMIN_DEDUP_KEYS.infra, async () => {
+                                  const res = await fetch(ADMIN_ENDPOINTS.infra());
                                   if (handleAuthFailure(res)) {
                                       authRedirected = true;
                                       return null;
@@ -120,8 +121,8 @@ export function useInfraData() {
                     metricsFresh
                         ? Promise.resolve(null)
                         : adminClientCache
-                              .dedup("railway:1h", async () => {
-                                  const res = await fetch("/api/admin/railway?range=1h&refresh=0");
+                              .dedup(ADMIN_DEDUP_KEYS.railway("1h"), async () => {
+                                  const res = await fetch(ADMIN_ENDPOINTS.railway("1h"));
                                   if (handleAuthFailure(res)) {
                                       authRedirected = true;
                                       return null;
@@ -164,7 +165,7 @@ export function useInfraData() {
     }
 
     async function refreshMetrics1h(force = false): Promise<void> {
-        if (!force && adminClientCache.isRailwayFresh("1h", METRICS_1H_CACHE_TTL_MS)) {
+        if (!force && adminClientCache.isRailwayFresh("1h", ADMIN_CACHE_TTLS.cost1h)) {
             const cached = adminClientCache.getRailway("1h");
             if (cached) {
                 railway1h.value = cached;
@@ -404,6 +405,14 @@ export function useInfraData() {
 
     const showLoadStrip = computed(() => core.value === null || core.value.configured);
 
+    const coreLoad1h = computed<CoreLoad1hModel>(() => ({
+        labels: chartLabels1h.value,
+        series: chartSeries1h.value,
+        markers: chartMarkers1h.value,
+        loading: chartPending1h.value,
+        summary: loadSummary1h.value,
+    }));
+
     return {
         deploymentsFilter,
         activeTab,
@@ -414,7 +423,6 @@ export function useInfraData() {
         errorMessage,
         loading: computed(() => fetchTask.loading.value || metricsTask.loading.value),
         infraPending,
-        chartPending1h,
         lastUpdated,
         snapshotNowMs,
         infra,
@@ -422,10 +430,7 @@ export function useInfraData() {
         web,
         railway1h,
         showLoadStrip,
-        chartLabels1h,
-        chartSeries1h,
-        chartMarkers1h,
-        loadSummary1h,
+        coreLoad1h,
         unifiedDeployments,
         totalDeploymentsCount,
         refreshAll,

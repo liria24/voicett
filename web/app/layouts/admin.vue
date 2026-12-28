@@ -56,141 +56,25 @@ const ROSE_CHIP_UI = {
     base: "bg-rose-500 ring-neutral-100 dark:ring-black",
 };
 
-interface SidebarNavGroups {
-    core: NavigationMenuItem[];
-    operations: NavigationMenuItem[];
-    system: NavigationMenuItem[];
+type AdminNavGroupKey = "core" | "operations" | "system";
+
+interface AdminNavRouteSpec {
+    id: string;
+    label: string;
+    group: AdminNavGroupKey;
+    groupLabel: "Core" | "Operations" | "System";
+    icon: string;
+    to: string;
+    keywords: string;
+    matchPrefix?: boolean;
 }
 
-function buildNavGroups(collapsed: boolean): SidebarNavGroups {
-    const feedbackOpen = badges.value.feedbackOpen;
-    const securityOpen = badges.value.securityOpen;
-    const securityHighPlus = badges.value.securityOpenHighPlus;
-
-    const feedbackItem: NavigationMenuItem = {
-        label: "Feedback",
-        icon: "i-ph-chat-text",
-        to: "/admin/feedback",
-        active: currentPath.value === "/admin/feedback",
-        ...(feedbackOpen > 0
-            ? collapsed
-                ? {
-                      chip: { color: "neutral", size: "2xs", inset: true, ui: MONO_CHIP_UI },
-                      tooltip: { text: `Feedback · ${feedbackOpen} open` },
-                  }
-                : {
-                      badge: {
-                          label: formatNavBadgeCount(feedbackOpen),
-                          color: "neutral",
-                          variant: "subtle",
-                          class: MONO_BADGE_CLASS,
-                      },
-                  }
-            : {}),
-    };
-
-    const securityIsHigh = securityHighPlus > 0;
-    const securityItem: NavigationMenuItem = {
-        label: "Security",
-        icon: "i-ph-shield-warning",
-        to: "/admin/security",
-        active: currentPath.value === "/admin/security",
-        ...(securityOpen > 0
-            ? collapsed
-                ? {
-                      chip: {
-                          color: securityIsHigh ? "error" : "neutral",
-                          size: "2xs",
-                          inset: true,
-                          ui: securityIsHigh ? ROSE_CHIP_UI : MONO_CHIP_UI,
-                      },
-                      tooltip: {
-                          text: securityIsHigh
-                              ? `Security · ${securityOpen} open (${securityHighPlus} high+)`
-                              : `Security · ${securityOpen} open`,
-                      },
-                  }
-                : {
-                      badge: {
-                          label: formatNavBadgeCount(securityOpen),
-                          color: securityIsHigh ? "error" : "neutral",
-                          variant: "subtle",
-                          class: securityIsHigh ? ROSE_BADGE_CLASS : MONO_BADGE_CLASS,
-                      },
-                  }
-            : {}),
-    };
-
-    return {
-        core: [
-            {
-                label: "Overview",
-                icon: "i-ph-squares-four",
-                to: "/admin",
-                active: currentPath.value === "/admin",
-            },
-            {
-                label: "Usage",
-                icon: "i-ph-chart-bar",
-                to: "/admin/usage",
-                active: currentPath.value === "/admin/usage",
-            },
-            {
-                label: "Cost",
-                icon: "i-ph-currency-dollar",
-                to: "/admin/cost",
-                active: currentPath.value === "/admin/cost",
-            },
-        ],
-        operations: [
-            feedbackItem,
-            {
-                label: "Changelog",
-                icon: "i-ph-megaphone",
-                to: "/admin/changelog",
-                active:
-                    currentPath.value === "/admin/changelog" ||
-                    currentPath.value.startsWith("/admin/changelog/"),
-            },
-            securityItem,
-        ],
-        system: [
-            {
-                label: "Source Control",
-                icon: "i-ph-git-branch",
-                to: "/admin/source-control",
-                active: currentPath.value === "/admin/source-control",
-            },
-            {
-                label: "Infrastructure",
-                icon: "i-ph-hard-drives",
-                to: "/admin/infra",
-                active: currentPath.value === "/admin/infra",
-            },
-            {
-                label: "Settings",
-                icon: "i-ph-sliders-horizontal",
-                to: "/admin/settings",
-                active: currentPath.value === "/admin/settings",
-            },
-        ],
-    };
-}
-
-const expandedNavGroups = computed<SidebarNavGroups>(() => buildNavGroups(false));
-const collapsedNavGroups = computed<SidebarNavGroups>(() => buildNavGroups(true));
-
-const publicLinks = [
-    { label: "Status", to: "/uptime" },
-    { label: "Changelog", to: "/changelog" },
-    { label: "Invite", to: "/invite" },
-] as const;
-
-const commandPaletteItems: readonly CommandPaletteItem[] = [
+const ADMIN_NAV_ROUTES: readonly AdminNavRouteSpec[] = [
     {
         id: "overview",
         label: "Overview",
-        group: "Core",
+        group: "core",
+        groupLabel: "Core",
         icon: "i-ph-squares-four",
         to: "/admin",
         keywords: "dashboard status uptime runtime home",
@@ -198,7 +82,8 @@ const commandPaletteItems: readonly CommandPaletteItem[] = [
     {
         id: "usage",
         label: "Usage",
-        group: "Core",
+        group: "core",
+        groupLabel: "Core",
         icon: "i-ph-chart-bar",
         to: "/admin/usage",
         keywords: "requests guilds voices cache heatmap",
@@ -206,7 +91,8 @@ const commandPaletteItems: readonly CommandPaletteItem[] = [
     {
         id: "cost",
         label: "Cost",
-        group: "Core",
+        group: "core",
+        groupLabel: "Core",
         icon: "i-ph-currency-dollar",
         to: "/admin/cost",
         keywords: "billing railway cloudflare budget spend",
@@ -214,7 +100,8 @@ const commandPaletteItems: readonly CommandPaletteItem[] = [
     {
         id: "feedback",
         label: "Feedback",
-        group: "Operations",
+        group: "operations",
+        groupLabel: "Operations",
         icon: "i-ph-chat-text",
         to: "/admin/feedback",
         keywords: "reports issues markdown user",
@@ -222,15 +109,18 @@ const commandPaletteItems: readonly CommandPaletteItem[] = [
     {
         id: "changelog",
         label: "Changelog",
-        group: "Operations",
+        group: "operations",
+        groupLabel: "Operations",
         icon: "i-ph-megaphone",
         to: "/admin/changelog",
         keywords: "release notes publish announcements",
+        matchPrefix: true,
     },
     {
         id: "security",
         label: "Security",
-        group: "Operations",
+        group: "operations",
+        groupLabel: "Operations",
         icon: "i-ph-shield-warning",
         to: "/admin/security",
         keywords: "incidents audit origins bot signals",
@@ -238,7 +128,8 @@ const commandPaletteItems: readonly CommandPaletteItem[] = [
     {
         id: "source-control",
         label: "Source Control",
-        group: "System",
+        group: "system",
+        groupLabel: "System",
         icon: "i-ph-git-branch",
         to: "/admin/source-control",
         keywords: "github prs issues ci packages advisories",
@@ -246,7 +137,8 @@ const commandPaletteItems: readonly CommandPaletteItem[] = [
     {
         id: "infra",
         label: "Infrastructure",
-        group: "System",
+        group: "system",
+        groupLabel: "System",
         icon: "i-ph-hard-drives",
         to: "/admin/infra",
         keywords: "railway cloudflare logs deployments env d1 volume",
@@ -254,38 +146,143 @@ const commandPaletteItems: readonly CommandPaletteItem[] = [
     {
         id: "settings",
         label: "Settings",
-        group: "System",
+        group: "system",
+        groupLabel: "System",
         icon: "i-ph-sliders-horizontal",
         to: "/admin/settings",
         keywords: "bot status presence activity online idle dnd custom message config",
     },
+];
+
+const PUBLIC_NAV_ROUTES = [
     {
         id: "public-status",
+        shortLabel: "Status",
         label: "Public status",
-        group: "Public",
         icon: "i-ph-heartbeat",
         to: "/uptime",
         keywords: "uptime external",
-        external: true,
     },
     {
         id: "public-changelog",
+        shortLabel: "Changelog",
         label: "Public changelog",
-        group: "Public",
         icon: "i-ph-newspaper",
         to: "/changelog",
         keywords: "releases external",
-        external: true,
     },
     {
         id: "public-invite",
+        shortLabel: "Invite",
         label: "Invite bot",
-        group: "Public",
         icon: "i-ph-user-plus",
         to: "/invite",
         keywords: "discord add server external",
-        external: true,
     },
+] as const;
+
+const NAV_SECTIONS: readonly { key: AdminNavGroupKey; title: string | null }[] = [
+    { key: "core", title: null },
+    { key: "operations", title: "Operations" },
+    { key: "system", title: "System" },
+];
+
+type SidebarNavGroups = Record<AdminNavGroupKey, NavigationMenuItem[]>;
+
+function buildBadgeDecoration(
+    count: number,
+    tooltipText: string,
+    isHigh: boolean,
+    collapsed: boolean,
+): Partial<NavigationMenuItem> {
+    if (count <= 0) {
+        return {};
+    }
+    if (collapsed) {
+        return {
+            chip: {
+                color: isHigh ? "error" : "neutral",
+                size: "2xs",
+                inset: true,
+                ui: isHigh ? ROSE_CHIP_UI : MONO_CHIP_UI,
+            },
+            tooltip: { text: tooltipText },
+        };
+    }
+    return {
+        badge: {
+            label: formatNavBadgeCount(count),
+            color: isHigh ? "error" : "neutral",
+            variant: "subtle",
+            class: isHigh ? ROSE_BADGE_CLASS : MONO_BADGE_CLASS,
+        },
+    };
+}
+
+function buildNavGroups(collapsed: boolean): SidebarNavGroups {
+    const feedbackOpen = badges.value.feedbackOpen;
+    const securityOpen = badges.value.securityOpen;
+    const securityHighPlus = badges.value.securityOpenHighPlus;
+    const securityIsHigh = securityHighPlus > 0;
+    const path = currentPath.value;
+
+    const groups: SidebarNavGroups = { core: [], operations: [], system: [] };
+    for (const spec of ADMIN_NAV_ROUTES) {
+        const active = spec.matchPrefix
+            ? path === spec.to || path.startsWith(`${spec.to}/`)
+            : path === spec.to;
+        const extra =
+            spec.id === "feedback"
+                ? buildBadgeDecoration(
+                      feedbackOpen,
+                      `Feedback · ${feedbackOpen} open`,
+                      false,
+                      collapsed,
+                  )
+                : spec.id === "security"
+                  ? buildBadgeDecoration(
+                        securityOpen,
+                        securityIsHigh
+                            ? `Security · ${securityOpen} open (${securityHighPlus} high+)`
+                            : `Security · ${securityOpen} open`,
+                        securityIsHigh,
+                        collapsed,
+                    )
+                  : {};
+        groups[spec.group].push({
+            label: spec.label,
+            icon: spec.icon,
+            to: spec.to,
+            active,
+            ...extra,
+        });
+    }
+    return groups;
+}
+
+const expandedNavGroups = computed<SidebarNavGroups>(() => buildNavGroups(false));
+const collapsedNavGroups = computed<SidebarNavGroups>(() => buildNavGroups(true));
+
+const publicLinks = PUBLIC_NAV_ROUTES.map(({ shortLabel, to }) => ({ label: shortLabel, to }));
+
+const commandPaletteItems: readonly CommandPaletteItem[] = [
+    ...ADMIN_NAV_ROUTES.map(({ id, label, groupLabel, icon, to, keywords }) => ({
+        id,
+        label,
+        group: groupLabel,
+        icon,
+        to,
+        keywords,
+    })),
+    ...PUBLIC_NAV_ROUTES.map(({ id, label, icon, to, keywords }) => ({
+        id,
+        label,
+        group: "Public",
+        icon,
+        to,
+        keywords,
+        external: true,
+    })),
 ];
 
 interface CachedSidebarSummary {
@@ -557,61 +554,35 @@ onBeforeUnmount(() => {
                     @focusin="handleNavHoverOrFocus"
                     @focusout="cancelAdminRoutePrefetch"
                 >
-                    <UNavigationMenu
-                        :collapsed="collapsed"
-                        :items="collapsed ? collapsedNavGroups.core : expandedNavGroups.core"
-                        orientation="vertical"
-                        color="neutral"
-                        variant="pill"
-                        tooltip
-                        :ui="collapsed ? collapsedNavUi : expandedNavUi"
-                    />
+                    <template v-for="section in NAV_SECTIONS" :key="section.key">
+                        <template v-if="section.title">
+                            <div
+                                v-if="collapsed"
+                                class="mx-auto my-2 h-px w-6 bg-neutral-200 dark:bg-neutral-800"
+                                aria-hidden="true"
+                            />
+                            <p
+                                v-else
+                                class="text-micro px-2 pt-3 pb-1 text-neutral-500 dark:text-neutral-400"
+                            >
+                                {{ section.title }}
+                            </p>
+                        </template>
 
-                    <div
-                        v-if="collapsed"
-                        class="mx-auto my-2 h-px w-6 bg-neutral-200 dark:bg-neutral-800"
-                        aria-hidden="true"
-                    />
-                    <p
-                        v-else
-                        class="text-micro px-2 pt-3 pb-1 text-neutral-500 dark:text-neutral-400"
-                    >
-                        Operations
-                    </p>
-
-                    <UNavigationMenu
-                        :collapsed="collapsed"
-                        :items="
-                            collapsed ? collapsedNavGroups.operations : expandedNavGroups.operations
-                        "
-                        orientation="vertical"
-                        color="neutral"
-                        variant="pill"
-                        tooltip
-                        :ui="collapsed ? collapsedNavUi : expandedNavUi"
-                    />
-
-                    <div
-                        v-if="collapsed"
-                        class="mx-auto my-2 h-px w-6 bg-neutral-200 dark:bg-neutral-800"
-                        aria-hidden="true"
-                    />
-                    <p
-                        v-else
-                        class="text-micro px-2 pt-3 pb-1 text-neutral-500 dark:text-neutral-400"
-                    >
-                        System
-                    </p>
-
-                    <UNavigationMenu
-                        :collapsed="collapsed"
-                        :items="collapsed ? collapsedNavGroups.system : expandedNavGroups.system"
-                        orientation="vertical"
-                        color="neutral"
-                        variant="pill"
-                        tooltip
-                        :ui="collapsed ? collapsedNavUi : expandedNavUi"
-                    />
+                        <UNavigationMenu
+                            :collapsed="collapsed"
+                            :items="
+                                collapsed
+                                    ? collapsedNavGroups[section.key]
+                                    : expandedNavGroups[section.key]
+                            "
+                            orientation="vertical"
+                            color="neutral"
+                            variant="pill"
+                            tooltip
+                            :ui="collapsed ? collapsedNavUi : expandedNavUi"
+                        />
+                    </template>
                 </div>
 
                 <div v-if="!collapsed" class="mt-auto pt-3">

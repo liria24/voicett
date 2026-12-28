@@ -1,59 +1,26 @@
 import type { CloudflareCostSnapshot } from "~~/shared/types/cloudflare";
-import type {
-    ChartKpiItem,
-    ChartPointHighlight,
-    ChartReferenceLine,
-    ChartSeries,
-    ChartTooltipNote,
-    ChartVerticalMarker,
-    SegmentedOption,
-} from "~~/shared/types/dashboard";
+import type { SegmentedOption } from "~~/shared/types/dashboard";
 import { COST_RANGES } from "~~/shared/types/railway";
 import type { CostRange, RailwayCostSnapshot } from "~~/shared/types/railway";
-import { formatPointValue } from "~~/shared/utils/chart-format";
-import {
-    computeCoreChartInsights,
-    computeWebChartInsights,
-    formatMemoryAmountFromGb,
-} from "~~/shared/utils/chart-insights";
-import {
-    alignCloudflareMetricSeries,
-    mergeDualMetricSeries,
-    projectEventsToChartMarkers,
-} from "~~/shared/utils/chart-markers";
 import {
     computeBurnPaceSummary,
     computeCoreCostDrivers,
     computeQuotaPeakSummary,
-    countRecentDeployments,
-    formatQuotaPercent,
 } from "~~/shared/utils/cost-summary";
-import type { MetricStatusDot } from "~~/shared/utils/cost-summary";
-import {
-    formatCalendarDayUtc,
-    formatCompactNumber,
-    formatCycleRange,
-    formatDateTime,
-    formatNumber,
-    formatPercent,
-    formatRailwayPlan,
-    formatRunRateWindow,
-    formatShortTime,
-    formatUsd,
-} from "~~/shared/utils/format";
 
 import { adminClientCache } from "~/utils/admin-cache";
-
-const COST_CACHE_TTL_MS = 120_000;
-const NON_LIVE_RAILWAY_DEPLOY_STATUSES = new Set([
-    "FAILED",
-    "CRASHED",
-    "SKIPPED",
-    "QUEUED",
-    "WAITING",
-]);
-
-export type CoreChartMode = "resource" | "cost";
+import { ADMIN_DEDUP_KEYS, ADMIN_ENDPOINTS, costRangeCacheTtl } from "~/utils/admin-resources";
+import {
+    buildCoreCostChartModel,
+    buildCoreSectionMeta,
+    buildCoreUsageSummary,
+    buildMonthlyBillSummary,
+    buildWebCostChartModel,
+    buildWebSectionMeta,
+    countCoreRecentDeploys30d,
+    countWebRecentDeploys30d,
+} from "~/utils/cost-view-models";
+import type { CoreChartMode } from "~/utils/cost-view-models";
 
 export const COST_RANGE_OPTIONS: readonly SegmentedOption<CostRange>[] = [
     { value: "1h", label: "1h" },
@@ -120,22 +87,94 @@ export function useCostData() {
     let prefetchController: AbortController | null = null;
     let inFlightPrefetch: InFlightPrefetch | null = null;
 
-    function storeCoreSnapshot(snap: RailwayCostSnapshot): void {
+    function storeCoreSnapshot(snap: RailwayCostSnapshot, clearOtherRanges = false): void {
+        if (clearOtherRanges) {
+            adminClientCache.clearRailway();
+            railwayByRange.value = { [snap.range]: snap };
+        } else {
+            railwayByRange.value = { ...railwayByRange.value, [snap.range]: snap };
+        }
         adminClientCache.setRailway(snap.range, snap);
         railwaySummary.value = snap;
-        railwayByRange.value = {
-            ...railwayByRange.value,
-            [snap.range]: snap,
+    }
+
+    function storeWebSnapshot(snap: CloudflareCostSnapshot, clearOtherRanges = false): void {
+        if (clearOtherRanges) {
+            adminClientCache.clearCloudflare();
+            cloudflareByRange.value = { [snap.range]: snap };
+        } else {
+            cloudflareByRange.value = { ...cloudflareByRange.value, [snap.range]: snap };
+        }
+        adminClientCache.setCloudflare(snap.range, snap);
+        cloudflareSummary.value = snap;
+    }
+
+    function getRangeFreshness(range: CostRange): { coreFresh: boolean; webFresh: boolean } {
+        const ttl = costRangeCacheTtl(range);
+        return {
+            coreFresh:
+                Boolean(railwayByRange.value[range]) && adminClientCache.isRailwayFresh(range, ttl),
+            webFresh:
+                Boolean(cloudflareByRange.value[range]) &&
+                adminClientCache.isCloudflareFresh(range, ttl),
         };
     }
 
-    function storeWebSnapshot(snap: CloudflareCostSnapshot): void {
-        adminClientCache.setCloudflare(snap.range, snap);
-        cloudflareSummary.value = snap;
-        cloudflareByRange.value = {
-            ...cloudflareByRange.value,
-            [snap.range]: snap,
-        };
+    async function fetchCostPair(options: {
+        range: CostRange;
+        fetchCore: boolean;
+        fetchWeb: boolean;
+        refresh: boolean;
+        signal: AbortSignal;
+        isActive: () => boolean;
+        clearOtherRanges?: boolean;
+        coreErrorMsg?: string;
+    }): Promise<{ core: RailwayCostSnapshot | null; web: CloudflareCostSnapshot | null }> {
+        const [rwRes, cfRes] = await Promise.all([
+            options.fetchCore
+                ? fetch(ADMIN_ENDPOINTS.railway(options.range, options.refresh), {
+                      signal: options.signal,
+                  })
+                : Promise.resolve(null),
+            options.fetchWeb
+                ? fetch(ADMIN_ENDPOINTS.cloudflare(options.range, options.refresh), {
+                      signal: options.signal,
+                  })
+                : Promise.resolve(null),
+        ]);
+        for (const res of [rwRes, cfRes]) {
+            if (res && handleAuthFailure(res)) {
+                return { core: null, web: null };
+            }
+        }
+        if (!options.isActive() || options.signal.aborted) {
+            return { core: null, web: null };
+        }
+
+        let coreSnap: RailwayCostSnapshot | null = railwayByRange.value[options.range] ?? null;
+        let webSnap: CloudflareCostSnapshot | null = cloudflareByRange.value[options.range] ?? null;
+
+        if (rwRes) {
+            if (!rwRes.ok) {
+                if (options.coreErrorMsg) {
+                    errorMessage.value = options.coreErrorMsg;
+                }
+            } else {
+                const data = (await rwRes.json()) as RailwayCostSnapshot;
+                if (options.isActive() && !options.signal.aborted && data.range === options.range) {
+                    storeCoreSnapshot(data, options.clearOtherRanges);
+                    coreSnap = data;
+                }
+            }
+        }
+        if (cfRes?.ok) {
+            const data = (await cfRes.json()) as CloudflareCostSnapshot;
+            if (options.isActive() && !options.signal.aborted && data.range === options.range) {
+                storeWebSnapshot(data, options.clearOtherRanges);
+                webSnap = data;
+            }
+        }
+        return { core: coreSnap, web: webSnap };
     }
 
     function handleRangeHover(range: CostRange): void {
@@ -145,13 +184,7 @@ export function useCostData() {
     }
 
     function prefetchRange(range: CostRange): Promise<PrefetchResult> {
-        const coreFresh =
-            Boolean(railwayByRange.value[range]) &&
-            adminClientCache.isRailwayFresh(range, COST_CACHE_TTL_MS);
-        const webFresh =
-            Boolean(cloudflareByRange.value[range]) &&
-            adminClientCache.isCloudflareFresh(range, COST_CACHE_TTL_MS);
-
+        const { coreFresh, webFresh } = getRangeFreshness(range);
         if (coreFresh && webFresh) {
             return Promise.resolve({
                 core: railwayByRange.value[range] ?? null,
@@ -169,39 +202,15 @@ export function useCostData() {
 
         const workPromise: Promise<PrefetchResult> = (async () => {
             try {
-                const [rwRes, cfRes] = await Promise.all([
-                    coreFresh
-                        ? Promise.resolve(null)
-                        : fetch(`/api/admin/railway?range=${range}&refresh=0`, {
-                              signal: controller.signal,
-                          }),
-                    webFresh
-                        ? Promise.resolve(null)
-                        : fetch(`/api/admin/cloudflare?range=${range}&refresh=0`, {
-                              signal: controller.signal,
-                          }),
-                ]);
-                if (controller.signal.aborted) {
-                    return { core: null, web: null, aborted: true };
-                }
-                let coreSnap: RailwayCostSnapshot | null = railwayByRange.value[range] ?? null;
-                let webSnap: CloudflareCostSnapshot | null = cloudflareByRange.value[range] ?? null;
-
-                if (rwRes && !handleAuthFailure(rwRes) && rwRes.ok && !controller.signal.aborted) {
-                    const data = (await rwRes.json()) as RailwayCostSnapshot;
-                    if (!controller.signal.aborted && data.range === range) {
-                        storeCoreSnapshot(data);
-                        coreSnap = data;
-                    }
-                }
-                if (cfRes && !handleAuthFailure(cfRes) && cfRes.ok && !controller.signal.aborted) {
-                    const data = (await cfRes.json()) as CloudflareCostSnapshot;
-                    if (!controller.signal.aborted && data.range === range) {
-                        storeWebSnapshot(data);
-                        webSnap = data;
-                    }
-                }
-                return { core: coreSnap, web: webSnap, aborted: controller.signal.aborted };
+                const result = await fetchCostPair({
+                    range,
+                    fetchCore: !coreFresh,
+                    fetchWeb: !webFresh,
+                    refresh: false,
+                    signal: controller.signal,
+                    isActive: () => !controller.signal.aborted,
+                });
+                return { ...result, aborted: controller.signal.aborted };
             } catch {
                 return { core: null, web: null, aborted: controller.signal.aborted };
             }
@@ -223,13 +232,7 @@ export function useCostData() {
         selectedRange.value = range;
         errorMessage.value = null;
 
-        const coreFresh =
-            Boolean(railwayByRange.value[range]) &&
-            adminClientCache.isRailwayFresh(range, COST_CACHE_TTL_MS);
-        const webFresh =
-            Boolean(cloudflareByRange.value[range]) &&
-            adminClientCache.isCloudflareFresh(range, COST_CACHE_TTL_MS);
-
+        const { coreFresh, webFresh } = getRangeFreshness(range);
         if (coreFresh && webFresh) {
             fetchTask.abort();
             return;
@@ -264,36 +267,15 @@ export function useCostData() {
 
         await fetchTask.run(async ({ signal, isCurrent }) => {
             try {
-                const [rwRes, cfRes] = await Promise.all([
-                    coreFresh
-                        ? Promise.resolve(null)
-                        : fetch(`/api/admin/railway?range=${range}&refresh=0`, { signal }),
-                    webFresh
-                        ? Promise.resolve(null)
-                        : fetch(`/api/admin/cloudflare?range=${range}&refresh=0`, { signal }),
-                ]);
-                for (const res of [rwRes, cfRes]) {
-                    if (res && handleAuthFailure(res)) {
-                        return;
-                    }
-                }
-                if (!isCurrent() || signal.aborted) {
-                    return;
-                }
-                if (rwRes && !rwRes.ok) {
-                    errorMessage.value = "Failed to load Core metrics for this range.";
-                } else if (rwRes && rwRes.ok) {
-                    const data = (await rwRes.json()) as RailwayCostSnapshot;
-                    if (isCurrent() && !signal.aborted && data.range === range) {
-                        storeCoreSnapshot(data);
-                    }
-                }
-                if (cfRes && cfRes.ok) {
-                    const data = (await cfRes.json()) as CloudflareCostSnapshot;
-                    if (isCurrent() && !signal.aborted && data.range === range) {
-                        storeWebSnapshot(data);
-                    }
-                }
+                await fetchCostPair({
+                    range,
+                    fetchCore: !coreFresh,
+                    fetchWeb: !webFresh,
+                    refresh: false,
+                    signal,
+                    isActive: isCurrent,
+                    coreErrorMsg: "Failed to load Core metrics for this range.",
+                });
             } catch {
                 if (isCurrent() && !signal.aborted) {
                     errorMessage.value = "Failed to load cost metrics for this range.";
@@ -304,13 +286,7 @@ export function useCostData() {
 
     async function loadInitial(): Promise<void> {
         const range = selectedRange.value;
-        const coreFresh =
-            Boolean(railwayByRange.value[range]) &&
-            adminClientCache.isRailwayFresh(range, COST_CACHE_TTL_MS);
-        const webFresh =
-            Boolean(cloudflareByRange.value[range]) &&
-            adminClientCache.isCloudflareFresh(range, COST_CACHE_TTL_MS);
-
+        const { coreFresh, webFresh } = getRangeFreshness(range);
         if (coreFresh && webFresh) {
             coreAttempted.value = true;
             webAttempted.value = true;
@@ -318,64 +294,62 @@ export function useCostData() {
         }
 
         await fetchTask.run(async ({ isCurrent }) => {
+            const epoch = adminClientCache.getClearEpoch();
             try {
                 let authRedirected = false;
                 let failedCore = false;
+                const fetchDeduped = async <T extends { range: CostRange }>(
+                    key: string,
+                    url: string,
+                    onStore: (data: T) => void,
+                    markCoreError: boolean,
+                ): Promise<T | null> =>
+                    adminClientCache
+                        .dedup(key, async () => {
+                            const res = await fetch(url);
+                            if (handleAuthFailure(res)) {
+                                authRedirected = true;
+                                return null;
+                            }
+                            if (!res.ok) {
+                                throw new Error(`HTTP ${res.status}`);
+                            }
+                            const data = (await res.json()) as T;
+                            if (
+                                data.range === range &&
+                                isCurrent() &&
+                                adminClientCache.getClearEpoch() === epoch
+                            ) {
+                                onStore(data);
+                            }
+                            return data;
+                        })
+                        .catch((err: unknown) => {
+                            if (handleFetchError(err)) {
+                                authRedirected = true;
+                            } else if (markCoreError) {
+                                failedCore = true;
+                            }
+                            return null;
+                        });
+
                 const [rwData, cfData] = await Promise.all([
                     coreFresh
                         ? Promise.resolve(null)
-                        : adminClientCache
-                              .dedup(`railway:${range}`, async () => {
-                                  const res = await fetch(
-                                      `/api/admin/railway?range=${range}&refresh=0`,
-                                  );
-                                  if (handleAuthFailure(res)) {
-                                      authRedirected = true;
-                                      return null;
-                                  }
-                                  if (!res.ok) {
-                                      throw new Error(`HTTP ${res.status}`);
-                                  }
-                                  const data = (await res.json()) as RailwayCostSnapshot;
-                                  if (data.range === range) {
-                                      adminClientCache.setRailway(range, data);
-                                  }
-                                  return data;
-                              })
-                              .catch((err: unknown) => {
-                                  if (handleFetchError(err)) {
-                                      authRedirected = true;
-                                  } else {
-                                      failedCore = true;
-                                  }
-                                  return null;
-                              }),
+                        : fetchDeduped<RailwayCostSnapshot>(
+                              ADMIN_DEDUP_KEYS.railway(range),
+                              ADMIN_ENDPOINTS.railway(range),
+                              (d) => adminClientCache.setRailway(range, d),
+                              true,
+                          ),
                     webFresh
                         ? Promise.resolve(null)
-                        : adminClientCache
-                              .dedup(`cloudflare:${range}`, async () => {
-                                  const res = await fetch(
-                                      `/api/admin/cloudflare?range=${range}&refresh=0`,
-                                  );
-                                  if (handleAuthFailure(res)) {
-                                      authRedirected = true;
-                                      return null;
-                                  }
-                                  if (!res.ok) {
-                                      throw new Error(`HTTP ${res.status}`);
-                                  }
-                                  const data = (await res.json()) as CloudflareCostSnapshot;
-                                  if (data.range === range) {
-                                      adminClientCache.setCloudflare(range, data);
-                                  }
-                                  return data;
-                              })
-                              .catch((err: unknown) => {
-                                  if (handleFetchError(err)) {
-                                      authRedirected = true;
-                                  }
-                                  return null;
-                              }),
+                        : fetchDeduped<CloudflareCostSnapshot>(
+                              ADMIN_DEDUP_KEYS.cloudflare(range),
+                              ADMIN_ENDPOINTS.cloudflare(range),
+                              (d) => adminClientCache.setCloudflare(range, d),
+                              false,
+                          ),
                 ]);
                 if (!isCurrent() || authRedirected) {
                     return;
@@ -407,36 +381,16 @@ export function useCostData() {
 
         await fetchTask.run(async ({ signal, isCurrent }) => {
             try {
-                const [rwRes, cfRes] = await Promise.all([
-                    fetch(`/api/admin/railway?range=${range}&refresh=1`, { signal }),
-                    fetch(`/api/admin/cloudflare?range=${range}&refresh=1`, { signal }),
-                ]);
-                for (const res of [rwRes, cfRes]) {
-                    if (handleAuthFailure(res)) {
-                        return;
-                    }
-                }
-                if (!isCurrent()) {
-                    return;
-                }
-                if (!rwRes.ok) {
-                    errorMessage.value = "Failed to refresh Core billing and metrics.";
-                } else {
-                    const data = (await rwRes.json()) as RailwayCostSnapshot;
-                    if (isCurrent() && data.range === range) {
-                        adminClientCache.clearRailway();
-                        railwayByRange.value = { [range]: data };
-                        storeCoreSnapshot(data);
-                    }
-                }
-                if (cfRes.ok) {
-                    const data = (await cfRes.json()) as CloudflareCostSnapshot;
-                    if (isCurrent() && data.range === range) {
-                        adminClientCache.clearCloudflare();
-                        cloudflareByRange.value = { [range]: data };
-                        storeWebSnapshot(data);
-                    }
-                }
+                await fetchCostPair({
+                    range,
+                    fetchCore: true,
+                    fetchWeb: true,
+                    refresh: true,
+                    signal,
+                    isActive: isCurrent,
+                    clearOtherRanges: true,
+                    coreErrorMsg: "Failed to refresh Core billing and metrics.",
+                });
             } catch {
                 if (isCurrent()) {
                     errorMessage.value = "Failed to refresh billing and metrics.";
@@ -478,602 +432,19 @@ export function useCostData() {
             cloudflareSummary.value,
     );
 
-    const corePlanLabel = computed(() => formatRailwayPlan(core.value?.billing?.plan));
-
-    const coreBilledMonthlyUsd = computed<number | null>(() =>
-        core.value?.available ? core.value.estimated_monthly_usd : null,
-    );
-
-    const webBilledMonthlyUsd = computed<number | null>(() =>
-        web.value?.configured && web.value.available ? web.value.estimated_monthly_usd : null,
-    );
-
-    const combinedMonthlyUsd = computed<number | null>(() => {
-        if (coreBilledMonthlyUsd.value === null && webBilledMonthlyUsd.value === null) {
-            return null;
-        }
-        return (coreBilledMonthlyUsd.value ?? 0) + (webBilledMonthlyUsd.value ?? 0);
-    });
-
-    const totalOverageMonthlyUsd = computed(() => {
-        const coreOverage = core.value?.available ? core.value.overage_monthly_usd : 0;
-        const webOverage =
-            web.value?.configured && web.value.available ? web.value.overage_monthly_usd : 0;
-        return coreOverage + webOverage;
-    });
-
-    const monthlyBillStatusDot = computed<MetricStatusDot | undefined>(() => {
-        if (combinedMonthlyUsd.value === null) {
-            return undefined;
-        }
-        return totalOverageMonthlyUsd.value > 0 ? "error" : "online";
-    });
-
-    const combinedMonthlyMeta = computed(() => {
-        const coreAvail = Boolean(core.value?.available);
-        const webAvail = Boolean(web.value?.configured && web.value.available);
-        if (coreAvail && webAvail) {
-            return "Core + Web";
-        }
-        if (webAvail) {
-            return "Web";
-        }
-        return corePlanLabel.value;
-    });
-
-    const combinedMonthlyDetail = computed(() => {
-        const coreUsd = coreBilledMonthlyUsd.value;
-        const webUsd = webBilledMonthlyUsd.value;
-        const overageSuffix =
-            totalOverageMonthlyUsd.value > 0
-                ? ` · +${formatUsd(totalOverageMonthlyUsd.value)} overage`
-                : "";
-        if (coreUsd !== null && webUsd !== null) {
-            return `Core ${formatUsd(coreUsd)} · Web ${formatUsd(webUsd)}${overageSuffix}`;
-        }
-        if (coreUsd !== null) {
-            const base = formatRunRateWindow(core.value?.billing?.observed_hours);
-            return `Core ${base}${overageSuffix}`;
-        }
-        if (webUsd !== null) {
-            return `Web ${web.value!.plan === "paid" ? "Paid" : "Free"}${overageSuffix}`;
-        }
-        return "Monthly run-rate";
-    });
-
-    const cycleRangeDetail = computed(() => {
-        const billing = core.value?.billing;
-        return (
-            formatCycleRange(billing?.cycle_start, billing?.cycle_end, timeZone.value) ??
-            "Current billing cycle"
-        );
-    });
-
-    const coreUsageCardValue = computed(() => {
-        if (!core.value?.available) {
-            return "-";
-        }
-        return `${formatUsd(core.value.metered_monthly_usd)}/mo`;
-    });
-
-    const coreUsageCardMeta = computed(() => {
-        if (!core.value?.available) {
-            return undefined;
-        }
-        const credit = core.value.billing?.included_credit_usd ?? null;
-        if (typeof credit === "number" && credit > 0) {
-            return `${formatQuotaPercent(core.value.metered_monthly_usd / credit)} of $${credit} credit`;
-        }
-        if (core.value.billing?.cycle_end) {
-            return `Est. ${formatUsd(core.value.billing.metered_cycle_forecast_usd)}`;
-        }
-        return undefined;
-    });
-
-    const coreUsageStatusDot = computed<MetricStatusDot | undefined>(() => {
-        if (!core.value?.available) {
-            return undefined;
-        }
-        const credit = core.value.billing?.included_credit_usd ?? null;
-        if (typeof credit !== "number" || credit <= 0) {
-            return "online";
-        }
-        const ratio = core.value.metered_monthly_usd / credit;
-        if (ratio >= 1) {
-            return "error";
-        }
-        if (ratio >= 0.85) {
-            return "warn";
-        }
-        return "online";
-    });
-
-    const coreUsageCardDetail = computed(() => {
-        if (!core.value?.available) {
-            return cycleRangeDetail.value;
-        }
-        const hasCreditPlan = (core.value.billing?.included_credit_usd ?? 0) > 0;
-        const cyclePart = `${formatUsd(core.value.metered_cycle_usd)} cycle`;
-        if (hasCreditPlan && core.value.overage_monthly_usd > 0) {
-            return `${cycleRangeDetail.value} · +${formatUsd(core.value.overage_monthly_usd)} overage`;
-        }
-        return `${cycleRangeDetail.value} · ${cyclePart}`;
-    });
-
+    const monthlyBill = computed(() => buildMonthlyBillSummary(core.value, web.value));
+    const coreUsageCard = computed(() => buildCoreUsageSummary(core.value, timeZone.value));
     const burnPaceSummary = computed(() => computeBurnPaceSummary(core.value));
     const quotaPeakSummary = computed(() => computeQuotaPeakSummary(core.value, web.value));
 
-    function seriesByMeasurement(measurement: string) {
-        return (
-            activeCoreRange.value?.metrics.find((m) => m.measurement === measurement)?.points ?? []
-        );
-    }
-
-    const mergedCoreMetrics = computed(() =>
-        mergeDualMetricSeries(
-            seriesByMeasurement("CPU_USAGE"),
-            seriesByMeasurement("MEMORY_USAGE_GB"),
-        ),
-    );
-
-    const coreChartSubtitle = computed(() => `${selectedRange.value} · ${timeZoneLabel.value}`);
-
-    const coreChartLabels = computed(() =>
-        mergedCoreMetrics.value.timestamps.map((ts) =>
-            formatShortTime(ts, selectedRange.value, timeZone.value),
-        ),
-    );
-
-    const coreChartTooltipLabels = computed(() =>
-        mergedCoreMetrics.value.timestamps.map((ts) =>
-            formatDateTime(new Date(ts * 1000).toISOString(), timeZone.value),
-        ),
-    );
-
-    const coreInsights = computed(() =>
-        computeCoreChartInsights(mergedCoreMetrics.value, core.value?.billing?.cycle_days ?? 30),
-    );
-
     const coreCostDrivers = computed(() => computeCoreCostDrivers(core.value?.breakdown ?? []));
-
-    const coreLiveDeployments = computed(() => {
-        const list =
-            core.value?.deployments ??
-            (core.value?.latest_deployment ? [core.value.latest_deployment] : []);
-        return list.filter((d) => !NON_LIVE_RAILWAY_DEPLOY_STATUSES.has(d.status.toUpperCase()));
-    });
-
-    const coreRecentDeploys30d = computed(() =>
-        countRecentDeployments(
-            coreLiveDeployments.value,
-            core.value?.fetched_at ?? core.value?.latest_deployment?.created_at,
-        ),
-    );
-
-    const coreDeployMarkers = computed<ChartVerticalMarker[]>(() =>
-        projectEventsToChartMarkers(
-            mergedCoreMetrics.value.timestamps,
-            coreLiveDeployments.value.map((d) => ({
-                id: d.id,
-                createdAt: d.created_at,
-                label: "Deployed",
-                detail: formatDateTime(d.created_at, timeZone.value),
-            })),
-        ),
-    );
-
-    const coreChartTitle = computed(() =>
-        coreChartMode.value === "cost" ? "Estimated compute pace" : "CPU & Memory",
-    );
-
-    const coreChartRightUnit = computed(() =>
-        coreChartMode.value === "cost" ? undefined : coreInsights.value.memoryUnit,
-    );
-
-    const coreChartLeftAxisPrefix = computed(() =>
-        coreChartMode.value === "cost" ? "$" : undefined,
-    );
-
-    const coreChartSeries = computed<ChartSeries[]>(() => {
-        const ins = coreInsights.value;
-        if (coreChartMode.value === "cost") {
-            return [
-                {
-                    id: "total_usd",
-                    label: "Total ($/mo)",
-                    color: "var(--chart-1)",
-                    values: ins.totalUsdMoValues,
-                    yAxis: "left",
-                    unit: "/mo",
-                    unitPrefix: "$",
-                },
-                {
-                    id: "mem_usd",
-                    label: "Memory ($/mo)",
-                    color: "var(--chart-secondary)",
-                    values: ins.memUsdMoValues,
-                    yAxis: "left",
-                    unit: "/mo",
-                    unitPrefix: "$",
-                },
-                {
-                    id: "cpu_usd",
-                    label: "CPU ($/mo)",
-                    color: "var(--chart-2)",
-                    values: ins.cpuUsdMoValues,
-                    yAxis: "left",
-                    unit: "/mo",
-                    unitPrefix: "$",
-                    dashed: true,
-                    fill: false,
-                },
-            ];
-        }
-        return [
-            {
-                id: "cpu",
-                label: "CPU (vCPU)",
-                color: "var(--chart-1)",
-                values: mergedCoreMetrics.value.leftValues,
-                yAxis: "left",
-                unit: "vCPU",
-            },
-            {
-                id: "memory",
-                label: `Memory (${ins.memoryUnit})`,
-                color: "var(--chart-secondary)",
-                values: ins.memoryDisplayValues,
-                yAxis: "right",
-                unit: ins.memoryUnit,
-            },
-        ];
-    });
-
-    const coreChartKpis = computed<ChartKpiItem[]>(() => {
-        const ins = coreInsights.value;
-        if (!ins.hasData) {
-            return [];
-        }
-        if (coreChartMode.value === "cost") {
-            return [
-                {
-                    id: "avg_pace",
-                    label: "Avg run-rate",
-                    value: ins.avgTotalUsdMo !== null ? `${formatUsd(ins.avgTotalUsdMo)}/mo` : "-",
-                    sub:
-                        ins.peakTotalUsdMo !== null
-                            ? `peak ${formatUsd(ins.peakTotalUsdMo)}`
-                            : undefined,
-                    dotColor: "var(--chart-1)",
-                },
-                {
-                    id: "mem_cost",
-                    label: "Memory cost",
-                    value: ins.avgMemUsdMo !== null ? `${formatUsd(ins.avgMemUsdMo)}/mo` : "-",
-                    sub: ins.memCostSharePct !== null ? `(${ins.memCostSharePct}%)` : undefined,
-                    dotColor: "var(--chart-secondary)",
-                },
-                {
-                    id: "cpu_cost",
-                    label: "CPU cost",
-                    value: ins.avgCpuUsdMo !== null ? `${formatUsd(ins.avgCpuUsdMo)}/mo` : "-",
-                    sub: ins.cpuCostSharePct !== null ? `(${ins.cpuCostSharePct}%)` : undefined,
-                    dotColor: "var(--chart-2)",
-                },
-            ];
-        }
-        const items: ChartKpiItem[] = [
-            {
-                id: "cpu_avg",
-                label: "CPU avg / peak",
-                value: ins.avgCpu !== null ? formatPointValue(ins.avgCpu) : "-",
-                sub: ins.peakCpu !== null ? `/ ${formatPointValue(ins.peakCpu, "vCPU")}` : "vCPU",
-                dotColor: "var(--chart-1)",
-            },
-            {
-                id: "mem_avg",
-                label: "Memory avg / peak",
-                value:
-                    ins.avgMemGb !== null
-                        ? formatMemoryAmountFromGb(ins.avgMemGb, ins.memoryUnit)
-                        : "-",
-                sub:
-                    ins.peakMemGb !== null
-                        ? `/ ${formatMemoryAmountFromGb(ins.peakMemGb, ins.memoryUnit)}`
-                        : undefined,
-                dotColor: "var(--chart-secondary)",
-            },
-        ];
-        if (ins.avgTotalUsdMo !== null) {
-            items.push({
-                id: "window_pace",
-                label: "Est. compute pace",
-                value: `~${formatUsd(ins.avgTotalUsdMo)}/mo`,
-                sub:
-                    ins.memCostSharePct !== null && ins.cpuCostSharePct !== null
-                        ? `(${ins.memCostSharePct}% Mem · ${ins.cpuCostSharePct}% CPU)`
-                        : undefined,
-            });
-        }
-        return items;
-    });
-
-    const coreChartReferenceLines = computed<ChartReferenceLine[]>(() => {
-        if (coreChartMode.value !== "cost") {
-            return [];
-        }
-        const credit = core.value?.billing?.included_credit_usd ?? null;
-        if (typeof credit !== "number" || !Number.isFinite(credit) || credit <= 0) {
-            return [];
-        }
-        return [
-            {
-                id: "included-credit",
-                value: credit,
-                label: `${formatUsd(credit)} included credit pace`,
-                color: "var(--chart-warn)",
-                labelColor: "var(--chart-warn-text)",
-            },
-        ];
-    });
-
-    const coreChartTooltipFootnotes = computed<readonly (readonly ChartTooltipNote[] | null)[]>(
-        () => {
-            const ins = coreInsights.value;
-            const len = mergedCoreMetrics.value.timestamps.length;
-            const out: Array<readonly ChartTooltipNote[] | null> = [];
-            for (let i = 0; i < len; i++) {
-                const cpu = mergedCoreMetrics.value.leftValues[i] ?? null;
-                const memGb = mergedCoreMetrics.value.rightValues[i] ?? null;
-                const cpuUsd = ins.cpuUsdMoValues[i] ?? null;
-                const memUsd = ins.memUsdMoValues[i] ?? null;
-                const totalUsd = ins.totalUsdMoValues[i] ?? null;
-                if (coreChartMode.value === "cost") {
-                    const parts: string[] = [];
-                    if (cpu !== null) {
-                        parts.push(`CPU ${formatPointValue(cpu, "vCPU")}`);
-                    }
-                    if (memGb !== null) {
-                        parts.push(`Mem ${formatMemoryAmountFromGb(memGb, ins.memoryUnit)}`);
-                    }
-                    out.push(parts.length > 0 ? [{ value: parts.join(" · ") }] : null);
-                } else {
-                    if (totalUsd === null) {
-                        out.push(null);
-                    } else {
-                        const split: string[] = [];
-                        if (memUsd !== null) {
-                            split.push(`Mem ${formatUsd(memUsd)}`);
-                        }
-                        if (cpuUsd !== null) {
-                            split.push(`CPU ${formatUsd(cpuUsd)}`);
-                        }
-                        const suffix = split.length > 0 ? ` (${split.join(" · ")})` : "";
-                        out.push([
-                            {
-                                value: `Est. pace ~${formatUsd(totalUsd)}/mo${suffix}`,
-                            },
-                        ]);
-                    }
-                }
-            }
-            return out;
-        },
-    );
-
-    const alignedWebMetrics = computed(() =>
-        alignCloudflareMetricSeries(activeWebRange.value?.metrics ?? []),
-    );
-
-    const webInsights = computed(() =>
-        computeWebChartInsights(alignedWebMetrics.value, selectedRange.value),
-    );
-
-    const webChartSubtitle = computed(() =>
-        selectedRange.value === "30d"
-            ? "30d · UTC"
-            : `${selectedRange.value} · ${timeZoneLabel.value}`,
-    );
-    const webChartTimestamps = computed(() => alignedWebMetrics.value.timestamps);
-    const webChartLabels = computed(() =>
-        webChartTimestamps.value.map((ts) =>
-            formatShortTime(
-                ts,
-                selectedRange.value,
-                selectedRange.value === "30d" ? "UTC" : timeZone.value,
-            ),
-        ),
-    );
-    const webChartTooltipLabels = computed(() =>
-        webChartTimestamps.value.map((ts) => {
-            const iso = new Date(ts * 1000).toISOString();
-            if (selectedRange.value === "30d") {
-                return `${formatCalendarDayUtc(iso.slice(0, 10))} (UTC)`;
-            }
-            return formatDateTime(iso, timeZone.value);
-        }),
-    );
-
-    const webChartSeries = computed<ChartSeries[]>(() => {
-        const seriesList: ChartSeries[] = [
-            {
-                id: "requests",
-                label: "Requests",
-                color: "var(--chart-1)",
-                values: alignedWebMetrics.value.requests,
-                yAxis: "left",
-                unit: "reqs",
-            },
-            {
-                id: "cpu_p50",
-                label: "CPU P50 (ms)",
-                color: "var(--chart-secondary)",
-                values: alignedWebMetrics.value.cpuP50Ms,
-                yAxis: "right",
-                unit: "ms",
-            },
-        ];
-        if (webInsights.value.hasP99) {
-            seriesList.push({
-                id: "cpu_p99",
-                label: "CPU P99 (ms)",
-                color: "var(--chart-secondary)",
-                values: alignedWebMetrics.value.cpuP99Ms,
-                yAxis: "right",
-                unit: "ms",
-                dashed: true,
-                fill: false,
-            });
-        }
-        return seriesList;
-    });
-
-    const webChartKpis = computed<ChartKpiItem[]>(() => {
-        const ins = webInsights.value;
-        if (!ins.hasData) {
-            return [];
-        }
-        const tailPeakMs = ins.hasP99 ? ins.peakCpuP99Ms : ins.peakCpuP50Ms;
-        return [
-            {
-                id: "requests",
-                label: "Requests",
-                value: formatCompactNumber(ins.totalRequests),
-                sub: `Peak ${formatNumber(ins.peakRequests)}${ins.slotUnitSuffix}`,
-                dotColor: "var(--chart-1)",
-            },
-            {
-                id: "cpu_p50",
-                label: ins.hasP99 ? "CPU P50 / P99" : "CPU P50 avg / peak",
-                value: ins.avgCpuP50Ms !== null ? `${ins.avgCpuP50Ms.toFixed(1)} ms` : "-",
-                sub: tailPeakMs !== null ? `/ ${tailPeakMs.toFixed(1)} ms peak` : undefined,
-                dotColor: "var(--chart-secondary)",
-            },
-            {
-                id: "errors",
-                label: "Errors",
-                value: formatNumber(ins.totalErrors),
-                sub: ins.totalRequests > 0 ? `(${formatPercent(ins.errorRate, 2)})` : undefined,
-                dotColor: ins.totalErrors > 0 ? "var(--chart-err)" : "var(--chart-hit)",
-                tone: ins.totalErrors > 0 ? "error" : "default",
-            },
-        ];
-    });
-
-    const webErrorHighlights = computed<ChartPointHighlight[]>(() => {
-        const out: ChartPointHighlight[] = [];
-        const errs = alignedWebMetrics.value.errors;
-        const reqs = alignedWebMetrics.value.requests;
-        for (let i = 0; i < errs.length; i++) {
-            const err = errs[i];
-            if (typeof err === "number" && err > 0) {
-                const req = reqs[i];
-                out.push({
-                    id: `web-err-${i}`,
-                    x: i,
-                    y: typeof req === "number" && Number.isFinite(req) ? req : 0,
-                    color: "var(--chart-err)",
-                    yAxis: "left",
-                });
-            }
-        }
-        return out;
-    });
-
-    const webExtraLegendBadge = computed(() => {
-        const totalErrors = webInsights.value.totalErrors;
-        if (totalErrors <= 0) {
-            return null;
-        }
-        return {
-            label: `Errors (${formatNumber(totalErrors)})`,
-            dotColor: "var(--chart-err)",
-            yAxis: "left" as const,
-        };
-    });
-
-    const webChartTooltipFootnotes = computed<readonly (readonly ChartTooltipNote[] | null)[]>(
-        () => {
-            const errs = alignedWebMetrics.value.errors;
-            const reqs = alignedWebMetrics.value.requests;
-            return errs.map((err, i) => {
-                if (typeof err !== "number" || err <= 0) {
-                    return null;
-                }
-                const req = reqs[i] ?? 0;
-                const rateText =
-                    typeof req === "number" && req > 0 ? ` (${formatPercent(err / req, 2)})` : "";
-                return [
-                    {
-                        label: "Errors",
-                        value: `${formatNumber(err)}${rateText}`,
-                        dotColor: "var(--chart-err)",
-                        tone: "error",
-                    },
-                ];
-            });
-        },
-    );
-
-    const webDeploymentsList = computed(
-        () =>
-            web.value?.deployments ??
-            (web.value?.latest_deployment ? [web.value.latest_deployment] : []),
-    );
-
-    const webRecentDeploys30d = computed(() =>
-        countRecentDeployments(
-            webDeploymentsList.value,
-            web.value?.fetched_at ?? web.value?.latest_deployment?.created_at,
-        ),
-    );
-
-    const webDeployMarkers = computed<ChartVerticalMarker[]>(() =>
-        projectEventsToChartMarkers(
-            webChartTimestamps.value,
-            webDeploymentsList.value.map((d) => ({
-                id: d.id,
-                createdAt: d.created_at,
-                label: d.triggered_by === "secret" ? "Secret updated" : "Deployed",
-                detail: formatDateTime(d.created_at, timeZone.value),
-            })),
-        ),
-    );
-
+    const coreRecentDeploys30d = computed(() => countCoreRecentDeploys30d(core.value));
+    const webRecentDeploys30d = computed(() => countWebRecentDeploys30d(web.value));
     const coreDeploymentHealthy = computed(
         () => core.value?.latest_deployment?.status.toUpperCase() === "SUCCESS",
     );
-
-    const coreSectionMeta = computed(() => {
-        const parts: string[] = [];
-        if (core.value?.available) {
-            parts.push(
-                `${formatUsd(core.value.estimated_monthly_usd)}/mo billed`,
-                `${formatUsd(core.value.metered_monthly_usd)} metered`,
-            );
-        }
-        if (corePlanLabel.value) {
-            parts.push(corePlanLabel.value);
-        }
-        if (core.value?.billing) {
-            parts.push(formatRunRateWindow(core.value.billing.observed_hours));
-        }
-        return parts.join(" · ");
-    });
-
-    const webSectionMeta = computed(() => {
-        if (!web.value?.configured) {
-            return "Edge · D1 · 1m cron";
-        }
-        if (!web.value.available) {
-            return web.value.plan === "paid" ? "Paid" : "Free tier";
-        }
-        const planInfo =
-            web.value.plan === "paid"
-                ? `Paid · ${formatUsd(web.value.base_plan_usd)}/mo base`
-                : "Free tier";
-        return `${formatUsd(web.value.estimated_monthly_usd)}/mo billed · ${planInfo}`;
-    });
+    const coreSectionMeta = computed(() => buildCoreSectionMeta(core.value));
+    const webSectionMeta = computed(() => buildWebSectionMeta(web.value));
 
     const lastUpdated = computed(() => core.value?.fetched_at ?? web.value?.fetched_at);
     const corePending = computed(
@@ -1100,24 +471,40 @@ export function useCostData() {
                 (activeWebRange.value.configured && activeWebRange.value.metrics.length === 0)),
     );
 
+    const coreChart = computed(() =>
+        buildCoreCostChartModel({
+            core: core.value,
+            activeRange: activeCoreRange.value,
+            range: selectedRange.value,
+            mode: coreChartMode.value,
+            timeZone: timeZone.value,
+            timeZoneLabel: timeZoneLabel.value,
+            pending: coreChartPending.value,
+        }),
+    );
+
+    const webChart = computed(() =>
+        buildWebCostChartModel({
+            web: web.value,
+            activeRange: activeWebRange.value,
+            range: selectedRange.value,
+            timeZone: timeZone.value,
+            timeZoneLabel: timeZoneLabel.value,
+            pending: webChartPending.value,
+        }),
+    );
+
     return {
         selectedRange,
         coreChartMode,
         timeZone,
-        timeZoneLabel,
         errorMessage,
         loading: fetchTask.loading,
         lastUpdated,
         core,
         web,
-        combinedMonthlyUsd,
-        monthlyBillStatusDot,
-        combinedMonthlyMeta,
-        combinedMonthlyDetail,
-        coreUsageCardValue,
-        coreUsageCardMeta,
-        coreUsageStatusDot,
-        coreUsageCardDetail,
+        monthlyBill,
+        coreUsageCard,
         burnPaceSummary,
         quotaPeakSummary,
         coreSectionMeta,
@@ -1125,31 +512,11 @@ export function useCostData() {
         coreDeploymentHealthy,
         coreRecentDeploys30d,
         coreCostDrivers,
-        coreChartTitle,
-        coreChartSubtitle,
-        coreChartLabels,
-        coreChartTooltipLabels,
-        coreChartSeries,
-        coreChartRightUnit,
-        coreChartLeftAxisPrefix,
-        coreChartKpis,
-        coreChartReferenceLines,
-        coreChartTooltipFootnotes,
-        coreDeployMarkers,
+        coreChart,
         webRecentDeploys30d,
-        webChartSubtitle,
-        webChartLabels,
-        webChartTooltipLabels,
-        webChartSeries,
-        webChartKpis,
-        webErrorHighlights,
-        webExtraLegendBadge,
-        webChartTooltipFootnotes,
-        webDeployMarkers,
+        webChart,
         corePending,
-        coreChartPending,
         webPending,
-        webChartPending,
         handleRangeHover,
         selectRange,
         refreshAll,

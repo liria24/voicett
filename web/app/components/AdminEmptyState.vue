@@ -9,7 +9,6 @@ const props = withDefaults(
         retrying?: boolean;
         figure?: HairlineFigureKind;
         figureLabel?: string;
-        surface?: "card" | "canvas";
     }>(),
     {
         paddingClass: "py-10",
@@ -17,7 +16,6 @@ const props = withDefaults(
         retrying: false,
         figure: undefined,
         figureLabel: undefined,
-        surface: "card",
     },
 );
 
@@ -40,7 +38,6 @@ const hasCustomLayout = computed(() => Boolean(props.figure || props.retryLabel 
                 <AdminHairlineFigure
                     :kind="props.figure"
                     :label="props.figureLabel ?? props.description"
-                    :surface="props.surface"
                 />
                 <template #fallback>
                     <div class="aspect-5/4 w-full" />

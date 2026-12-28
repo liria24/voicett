@@ -1,65 +1,11 @@
-import { createRequire } from "node:module";
-
 import { chromium } from "playwright";
-import type { Browser, Page } from "playwright";
+import type { Browser } from "playwright";
 import { afterAll, beforeAll, describe, expect, test } from "vitest";
 
+import { attachRuntimeErrorCollector, runAxeAudit } from "../helpers/a11y";
 import { builtWorker } from "../helpers/built-worker";
 
 type Worker = Awaited<ReturnType<typeof builtWorker>>;
-
-interface AxeNodeSummary {
-    target: string[];
-    failureSummary?: string;
-}
-
-interface AxeViolationSummary {
-    id: string;
-    impact?: string | null;
-    help: string;
-    nodes: AxeNodeSummary[];
-}
-
-interface AxeRunResult {
-    violations: AxeViolationSummary[];
-}
-
-const require = createRequire(import.meta.url);
-const axeScriptPath = require.resolve("axe-core");
-
-async function runAxeAudit(page: Page): Promise<AxeViolationSummary[]> {
-    await page.addScriptTag({ path: axeScriptPath });
-    const result = await page.evaluate(async (): Promise<AxeRunResult> => {
-        const axe = (
-            globalThis as unknown as {
-                axe: {
-                    run: (
-                        context: Document,
-                        options: { runOnly: { type: string; values: string[] } },
-                    ) => Promise<AxeRunResult>;
-                };
-            }
-        ).axe;
-        return axe.run(document, {
-            runOnly: {
-                type: "tag",
-                values: ["wcag2a", "wcag2aa", "wcag21a", "wcag21aa"],
-            },
-        });
-    });
-    return result.violations;
-}
-
-function attachRuntimeErrorCollector(page: Page): string[] {
-    const errors: string[] = [];
-    page.on("pageerror", (err) => errors.push(`pageerror: ${err.message}`));
-    page.on("console", (msg) => {
-        if (msg.type() === "error") {
-            errors.push(`console.error: ${msg.text()}`);
-        }
-    });
-    return errors;
-}
 
 describe.runIf(process.env.VOICETT_TEST_BUILT_WORKER === "true")(
     "/changelog Playwright + axe-core accessibility & i18n audit",

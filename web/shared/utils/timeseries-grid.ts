@@ -329,3 +329,35 @@ export function buildContiguousTelemetryGrid(
         slots,
     };
 }
+
+export interface TelemetryStackedSeries {
+    id: string;
+    label: string;
+    color: string;
+    values: number[];
+}
+
+export function buildTelemetryOutcomeSeries(
+    slots: readonly TelemetryGridSlot[],
+): TelemetryStackedSeries[] {
+    return [
+        {
+            id: "cache_hits",
+            label: "Cache hit",
+            color: "var(--chart-hit)",
+            values: slots.map((s) => s.cacheHits),
+        },
+        {
+            id: "synthesized",
+            label: "Synthesized",
+            color: "var(--chart-1)",
+            values: slots.map((s) => s.synthesizedRequests),
+        },
+        {
+            id: "errors",
+            label: "Errors",
+            color: "var(--chart-err)",
+            values: slots.map((s) => s.errors),
+        },
+    ];
+}

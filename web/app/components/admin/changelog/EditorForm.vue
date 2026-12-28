@@ -30,7 +30,7 @@ export interface ChangelogEditorSubmitPayload {
     git_to_sha?: string;
 }
 
-interface StoredDraft {
+interface ChangelogDraftFields {
     version: string;
     categories: ChangelogCategory[];
     notifyOnJoin: boolean;
@@ -40,6 +40,9 @@ interface StoredDraft {
     bodyEn: string;
     gitFromRef: string;
     gitToSha: string;
+}
+
+interface StoredDraft extends ChangelogDraftFields {
     savedAt: number;
 }
 
@@ -74,20 +77,23 @@ const confirmDelete = ref(false);
 const localError = ref<string | null>(null);
 const restoredDraftAt = ref<number | null>(null);
 
-const version = ref("");
-const categories = ref<ChangelogCategory[]>(["feature"]);
-const notifyOnJoin = ref(true);
-const titleJa = ref("");
-const bodyJa = ref("");
-const titleEn = ref("");
-const bodyEn = ref("");
-const gitFromRef = ref("");
-const gitToSha = ref("");
+const draft = reactive<ChangelogDraftFields>({
+    version: "",
+    categories: ["feature"],
+    notifyOnJoin: true,
+    titleJa: "",
+    bodyJa: "",
+    titleEn: "",
+    bodyEn: "",
+    gitFromRef: "",
+    gitToSha: "",
+});
 const showEnglish = ref(false);
 const showGitMeta = ref(false);
 
 const baselineSignature = ref("");
 let draftSaveTimer: ReturnType<typeof setTimeout> | null = null;
+let restoringDraft = false;
 
 const categoryOptions: ReadonlyArray<{ label: string; value: ChangelogCategory; hint: string }> = [
     { label: "Feature", value: "feature", hint: "New capability" },
@@ -99,28 +105,17 @@ const categoryOptions: ReadonlyArray<{ label: string; value: ChangelogCategory; 
 const suggestedVersions = computed(() => suggestNextPrideVersions(props.latestVersion));
 
 function toggleCategory(cat: ChangelogCategory, checked: boolean | "indeterminate"): void {
-    const isChecked = checked === true;
-    const current = new Set<ChangelogCategory>(categories.value);
-    if (isChecked) {
+    const current = new Set<ChangelogCategory>(draft.categories);
+    if (checked === true) {
         current.add(cat);
     } else {
         current.delete(cat);
     }
-    categories.value = CHANGELOG_CATEGORIES.filter((c) => current.has(c));
+    draft.categories = CHANGELOG_CATEGORIES.filter((c) => current.has(c));
 }
 
 function serializeCurrentState(): string {
-    return JSON.stringify({
-        version: version.value,
-        categories: categories.value,
-        notifyOnJoin: notifyOnJoin.value,
-        titleJa: titleJa.value,
-        bodyJa: bodyJa.value,
-        titleEn: titleEn.value,
-        bodyEn: bodyEn.value,
-        gitFromRef: gitFromRef.value,
-        gitToSha: gitToSha.value,
-    });
+    return JSON.stringify(draft);
 }
 
 function clearSavedDraft(): void {
@@ -143,28 +138,32 @@ function hydrateDefaults(): void {
     confirmDelete.value = false;
     const entry = props.entry;
     if (entry) {
-        version.value = entry.version;
-        categories.value = normalizeChangelogCategories(entry.categories) ?? ["feature"];
-        notifyOnJoin.value = entry.notify_on_join;
-        titleJa.value = entry.title_ja;
-        bodyJa.value = entry.body_ja;
-        titleEn.value = entry.title_en;
-        bodyEn.value = entry.body_en;
-        gitFromRef.value = entry.git_from_ref ?? "";
-        gitToSha.value = entry.git_to_sha ?? "";
+        Object.assign(draft, {
+            version: entry.version,
+            categories: normalizeChangelogCategories(entry.categories) ?? ["feature"],
+            notifyOnJoin: entry.notify_on_join,
+            titleJa: entry.title_ja,
+            bodyJa: entry.body_ja,
+            titleEn: entry.title_en,
+            bodyEn: entry.body_en,
+            gitFromRef: entry.git_from_ref ?? "",
+            gitToSha: entry.git_to_sha ?? "",
+        });
         showEnglish.value = entry.title_en.trim().length > 0 || entry.body_en.trim().length > 0;
         showGitMeta.value =
             Boolean(entry.git_from_ref?.trim()) || Boolean(entry.git_to_sha?.trim());
     } else {
-        version.value = suggestedVersions.value.patch;
-        categories.value = ["feature"];
-        notifyOnJoin.value = true;
-        titleJa.value = "";
-        bodyJa.value = "";
-        titleEn.value = "";
-        bodyEn.value = "";
-        gitFromRef.value = "";
-        gitToSha.value = "";
+        Object.assign(draft, {
+            version: suggestedVersions.value.patch,
+            categories: ["feature"] as ChangelogCategory[],
+            notifyOnJoin: true,
+            titleJa: "",
+            bodyJa: "",
+            titleEn: "",
+            bodyEn: "",
+            gitFromRef: "",
+            gitToSha: "",
+        });
         showEnglish.value = false;
         showGitMeta.value = false;
     }
@@ -192,38 +191,37 @@ function restoreLocalDraftIfPresent(): void {
         if (!hasMeaningfulContent) {
             return;
         }
+        restoringDraft = true;
         if (typeof parsed.version === "string" && parsed.version.trim()) {
-            version.value = parsed.version;
+            draft.version = parsed.version;
         }
         const restoredCats = normalizeChangelogCategories(parsed.categories);
         if (restoredCats) {
-            categories.value = restoredCats;
+            draft.categories = restoredCats;
         }
         if (typeof parsed.notifyOnJoin === "boolean") {
-            notifyOnJoin.value = parsed.notifyOnJoin;
+            draft.notifyOnJoin = parsed.notifyOnJoin;
         }
-        if (typeof parsed.titleJa === "string") {
-            titleJa.value = parsed.titleJa;
+        for (const key of [
+            "titleJa",
+            "bodyJa",
+            "titleEn",
+            "bodyEn",
+            "gitFromRef",
+            "gitToSha",
+        ] as const) {
+            if (typeof parsed[key] === "string") {
+                draft[key] = parsed[key];
+            }
         }
-        if (typeof parsed.bodyJa === "string") {
-            bodyJa.value = parsed.bodyJa;
-        }
-        if (typeof parsed.titleEn === "string") {
-            titleEn.value = parsed.titleEn;
-        }
-        if (typeof parsed.bodyEn === "string") {
-            bodyEn.value = parsed.bodyEn;
-        }
-        if (typeof parsed.gitFromRef === "string") {
-            gitFromRef.value = parsed.gitFromRef;
-        }
-        if (typeof parsed.gitToSha === "string") {
-            gitToSha.value = parsed.gitToSha;
-        }
-        showEnglish.value = titleEn.value.trim().length > 0 || bodyEn.value.trim().length > 0;
-        showGitMeta.value = gitFromRef.value.trim().length > 0 || gitToSha.value.trim().length > 0;
+        showEnglish.value = draft.titleEn.trim().length > 0 || draft.bodyEn.trim().length > 0;
+        showGitMeta.value = draft.gitFromRef.trim().length > 0 || draft.gitToSha.trim().length > 0;
         restoredDraftAt.value = typeof parsed.savedAt === "number" ? parsed.savedAt : Date.now();
+        void nextTick(() => {
+            restoringDraft = false;
+        });
     } catch {
+        restoringDraft = false;
         // Ignore corrupted draft JSON.
     }
 }
@@ -252,9 +250,14 @@ watch(
 );
 
 watch(
-    [version, categories, notifyOnJoin, titleJa, bodyJa, titleEn, bodyEn, gitFromRef, gitToSha],
+    draft,
     () => {
-        if (!import.meta.client || !props.enableDraftPersistence || props.entry !== null) {
+        if (
+            restoringDraft ||
+            !import.meta.client ||
+            !props.enableDraftPersistence ||
+            props.entry !== null
+        ) {
             return;
         }
         if (draftSaveTimer !== null) {
@@ -267,19 +270,12 @@ watch(
                 return;
             }
             try {
-                const draft: StoredDraft = {
-                    version: version.value,
-                    categories: [...categories.value],
-                    notifyOnJoin: notifyOnJoin.value,
-                    titleJa: titleJa.value,
-                    bodyJa: bodyJa.value,
-                    titleEn: titleEn.value,
-                    bodyEn: bodyEn.value,
-                    gitFromRef: gitFromRef.value,
-                    gitToSha: gitToSha.value,
+                const payload: StoredDraft = {
+                    ...draft,
+                    categories: [...draft.categories],
                     savedAt: Date.now(),
                 };
-                window.localStorage.setItem(DRAFT_STORAGE_KEY, JSON.stringify(draft));
+                window.localStorage.setItem(DRAFT_STORAGE_KEY, JSON.stringify(payload));
             } catch {
                 // Ignore storage quota errors.
             }
@@ -299,27 +295,27 @@ onBeforeUnmount(() => {
     }
 });
 
-const extractedLeadJa = computed(() => extractChangelogLeadParagraph(bodyJa.value));
-const extractedLeadEn = computed(() => extractChangelogLeadParagraph(bodyEn.value));
+const extractedLeadJa = computed(() => extractChangelogLeadParagraph(draft.bodyJa));
+const extractedLeadEn = computed(() => extractChangelogLeadParagraph(draft.bodyEn));
 
 function handleSubmit(targetStatus: ChangelogStatus): void {
     localError.value = null;
-    const normalizedVersion = normalizeChangelogVersion(version.value);
+    const normalizedVersion = normalizeChangelogVersion(draft.version);
     if (!normalizedVersion) {
         localError.value =
             "Version must follow Pride Versioning (e.g. v1.0.0). Slug, tag, and anchor share this version.";
         return;
     }
-    const normalizedCategories = normalizeChangelogCategories(categories.value);
+    const normalizedCategories = normalizeChangelogCategories(draft.categories);
     if (!normalizedCategories) {
         localError.value = "Select at least one category.";
         return;
     }
-    if (!titleJa.value.trim()) {
+    if (!draft.titleJa.trim()) {
         localError.value = "Japanese title is required.";
         return;
     }
-    if (!bodyJa.value.trim()) {
+    if (!draft.bodyJa.trim()) {
         localError.value = "Japanese release notes are required.";
         return;
     }
@@ -329,15 +325,15 @@ function handleSubmit(targetStatus: ChangelogStatus): void {
         version: normalizedVersion,
         categories: normalizedCategories,
         status: targetStatus,
-        notify_on_join: notifyOnJoin.value,
-        title_ja: titleJa.value.trim(),
-        body_ja: bodyJa.value.trim(),
-        title_en: titleEn.value.trim(),
-        body_en: bodyEn.value.trim(),
-        ...(isEdit.value || gitFromRef.value.trim()
-            ? { git_from_ref: gitFromRef.value.trim() }
+        notify_on_join: draft.notifyOnJoin,
+        title_ja: draft.titleJa.trim(),
+        body_ja: draft.bodyJa.trim(),
+        title_en: draft.titleEn.trim(),
+        body_en: draft.bodyEn.trim(),
+        ...(isEdit.value || draft.gitFromRef.trim()
+            ? { git_from_ref: draft.gitFromRef.trim() }
             : {}),
-        ...(isEdit.value || gitToSha.value.trim() ? { git_to_sha: gitToSha.value.trim() } : {}),
+        ...(isEdit.value || draft.gitToSha.trim() ? { git_to_sha: draft.gitToSha.trim() } : {}),
     });
 }
 
@@ -415,31 +411,23 @@ defineExpose({
                                         Next:
                                     </span>
                                     <button
+                                        v-for="nextVer in [
+                                            suggestedVersions.patch,
+                                            suggestedVersions.minor,
+                                            suggestedVersions.major,
+                                        ]"
+                                        :key="nextVer"
                                         type="button"
                                         class="font-id cursor-pointer text-neutral-700 underline-offset-2 hover:underline dark:text-neutral-300"
-                                        @click="version = suggestedVersions.patch"
+                                        @click="draft.version = nextVer"
                                     >
-                                        {{ suggestedVersions.patch }}
-                                    </button>
-                                    <button
-                                        type="button"
-                                        class="font-id cursor-pointer text-neutral-700 underline-offset-2 hover:underline dark:text-neutral-300"
-                                        @click="version = suggestedVersions.minor"
-                                    >
-                                        {{ suggestedVersions.minor }}
-                                    </button>
-                                    <button
-                                        type="button"
-                                        class="font-id cursor-pointer text-neutral-700 underline-offset-2 hover:underline dark:text-neutral-300"
-                                        @click="version = suggestedVersions.major"
-                                    >
-                                        {{ suggestedVersions.major }}
+                                        {{ nextVer }}
                                     </button>
                                 </div>
                             </div>
                             <UInput
                                 id="cl-version"
-                                v-model="version"
+                                v-model="draft.version"
                                 placeholder="v1.0.0"
                                 class="font-id w-full sm:max-w-xs"
                                 size="sm"
@@ -447,7 +435,7 @@ defineExpose({
                             <p class="mt-1.5 text-[12px]/4 text-neutral-500 dark:text-neutral-400">
                                 Used directly as the GitHub Release tag, Atom entry ID, and
                                 <code class="font-id"
-                                    >/changelog#{{ version.trim() || "v1.0.0" }}</code
+                                    >/changelog#{{ draft.version.trim() || "v1.0.0" }}</code
                                 >
                                 anchor.
                             </p>
@@ -466,7 +454,7 @@ defineExpose({
                                 <UCheckbox
                                     v-for="opt in categoryOptions"
                                     :key="opt.value"
-                                    :model-value="categories.includes(opt.value)"
+                                    :model-value="draft.categories.includes(opt.value)"
                                     :label="opt.label"
                                     :description="opt.hint"
                                     @update:model-value="toggleCategory(opt.value, $event)"
@@ -476,7 +464,7 @@ defineExpose({
 
                         <div class="border-t border-neutral-100 pt-4 dark:border-neutral-900">
                             <UCheckbox
-                                v-model="notifyOnJoin"
+                                v-model="draft.notifyOnJoin"
                                 label="Show inside Discord /join collapsible notice"
                                 description="Uncheck for minor Web-only or internal announcements."
                             />
@@ -497,12 +485,13 @@ defineExpose({
                                 <span
                                     class="text-[12px]/4 tabular-nums text-neutral-500 dark:text-neutral-400"
                                 >
-                                    {{ countCodePoints(titleJa) }} / {{ MAX_CHANGELOG_TITLE_RUNES }}
+                                    {{ countCodePoints(draft.titleJa) }} /
+                                    {{ MAX_CHANGELOG_TITLE_RUNES }}
                                 </span>
                             </div>
                             <UInput
                                 id="cl-title-ja"
-                                v-model="titleJa"
+                                v-model="draft.titleJa"
                                 placeholder="読み上げの応答速度を改善しました"
                                 class="w-full"
                                 size="sm"
@@ -520,12 +509,13 @@ defineExpose({
                                 <span
                                     class="text-[12px]/4 tabular-nums text-neutral-500 dark:text-neutral-400"
                                 >
-                                    {{ countCodePoints(bodyJa) }} / {{ MAX_CHANGELOG_BODY_RUNES }}
+                                    {{ countCodePoints(draft.bodyJa) }} /
+                                    {{ MAX_CHANGELOG_BODY_RUNES }}
                                 </span>
                             </div>
                             <UTextarea
                                 id="cl-body-ja"
-                                v-model="bodyJa"
+                                v-model="draft.bodyJa"
                                 :rows="10"
                                 placeholder="最初の段落が /join と Atom の要約になります。見出し（##）や箇条書き（- ）を使って整理してください。"
                                 class="w-full"
@@ -581,12 +571,13 @@ defineExpose({
                                 <span
                                     class="text-[12px]/4 tabular-nums text-neutral-500 dark:text-neutral-400"
                                 >
-                                    {{ countCodePoints(titleEn) }} / {{ MAX_CHANGELOG_TITLE_RUNES }}
+                                    {{ countCodePoints(draft.titleEn) }} /
+                                    {{ MAX_CHANGELOG_TITLE_RUNES }}
                                 </span>
                             </div>
                             <UInput
                                 id="cl-title-en"
-                                v-model="titleEn"
+                                v-model="draft.titleEn"
                                 placeholder="Faster voice playback and cleaner /join updates"
                                 class="w-full"
                                 size="sm"
@@ -603,12 +594,13 @@ defineExpose({
                                 <span
                                     class="text-[12px]/4 tabular-nums text-neutral-500 dark:text-neutral-400"
                                 >
-                                    {{ countCodePoints(bodyEn) }} / {{ MAX_CHANGELOG_BODY_RUNES }}
+                                    {{ countCodePoints(draft.bodyEn) }} /
+                                    {{ MAX_CHANGELOG_BODY_RUNES }}
                                 </span>
                             </div>
                             <UTextarea
                                 id="cl-body-en"
-                                v-model="bodyEn"
+                                v-model="draft.bodyEn"
                                 :rows="8"
                                 placeholder="Opening lead paragraph followed by Markdown sections and bullet points."
                                 class="w-full"
@@ -662,7 +654,7 @@ defineExpose({
                             </label>
                             <UInput
                                 id="cl-git-from-ref"
-                                v-model="gitFromRef"
+                                v-model="draft.gitFromRef"
                                 placeholder="v1.0.0"
                                 class="font-id w-full"
                                 size="sm"
@@ -677,7 +669,7 @@ defineExpose({
                             </label>
                             <UInput
                                 id="cl-git-to-sha"
-                                v-model="gitToSha"
+                                v-model="draft.gitToSha"
                                 placeholder="abc1234 (7-40 hex commit SHA, optional)"
                                 class="font-id w-full"
                                 size="sm"
@@ -786,15 +778,15 @@ defineExpose({
 
             <div class="xl:sticky xl:top-6">
                 <AdminChangelogDiscordPreview
-                    :categories="categories"
-                    :version="version"
-                    :notify-on-join="notifyOnJoin"
-                    :title-ja="titleJa"
-                    :body-ja="bodyJa"
-                    :title-en="titleEn"
-                    :body-en="bodyEn"
-                    :git-from-ref="gitFromRef"
-                    :git-to-sha="gitToSha"
+                    :categories="draft.categories"
+                    :version="draft.version"
+                    :notify-on-join="draft.notifyOnJoin"
+                    :title-ja="draft.titleJa"
+                    :body-ja="draft.bodyJa"
+                    :title-en="draft.titleEn"
+                    :body-en="draft.bodyEn"
+                    :git-from-ref="draft.gitFromRef"
+                    :git-to-sha="draft.gitToSha"
                 />
             </div>
         </div>

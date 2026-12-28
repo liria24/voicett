@@ -172,7 +172,7 @@ body {
     padding-bottom: 0;
 }
 
-/* @lucasmarkes/hairline monochrome tokens matched to Admin Console card & canvas surfaces. */
+/* @lucasmarkes/hairline monochrome tokens matched to Admin Console card surface. */
 .voicett-hairline {
     --hairline-plate: #ffffff;
     --hairline-hi: #0a0a0a;
@@ -180,10 +180,6 @@ body {
     --hairline-mid: #a3a3a3;
     --hairline-lo: #e5e5e5;
     --hairline-stroke: 0.9;
-}
-
-.voicett-hairline.voicett-hairline-canvas {
-    --hairline-plate: #fafafa;
 }
 
 @media (prefers-color-scheme: dark) {
@@ -194,10 +190,6 @@ body {
         --hairline-mid: #525252;
         --hairline-lo: #262626;
         --hairline-stroke: 0.9;
-    }
-
-    .voicett-hairline.voicett-hairline-canvas {
-        --hairline-plate: #000000;
     }
 }
 

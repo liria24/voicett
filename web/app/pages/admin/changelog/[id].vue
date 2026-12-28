@@ -1,5 +1,4 @@
 <script setup lang="ts">
-import type { RouteLocationRaw } from "vue-router";
 import type {
     AdminChangelogItem,
     AdminChangelogListResponse,
@@ -9,6 +8,7 @@ import type {
 
 import type { ChangelogEditorSubmitPayload } from "~/components/admin/changelog/EditorForm.vue";
 import { adminClientCache } from "~/utils/admin-cache";
+import { ADMIN_ENDPOINTS, readAdminResponseError } from "~/utils/admin-resources";
 
 definePageMeta({
     auth: "user",
@@ -22,7 +22,6 @@ interface ChangelogNotice {
 }
 
 const route = useRoute();
-const router = useRouter();
 const reqFetch = useRequestFetch();
 const { handleAuthFailure, handleFetchError } = useAdminAuth();
 const flashNotice = useState<ChangelogNotice | null>("admin-changelog-notice", () => null);
@@ -64,9 +63,9 @@ const { data: loadedEntry, pending: loadPending } = await useAsyncData<AdminChan
             return cached;
         }
         try {
-            const list = await reqFetch<AdminChangelogListResponse>("/api/admin/changelog", {
-                query: { status: "all", limit: 200 },
-            });
+            const list = await reqFetch<AdminChangelogListResponse>(
+                ADMIN_ENDPOINTS.changelog("all", 200),
+            );
             adminClientCache.setChangelog("all", list);
             return list.items.find((item) => item.id === id) ?? null;
         } catch (err: unknown) {
@@ -100,43 +99,15 @@ const resyncing = ref(false);
 const errorMessage = ref<string | null>(null);
 const resyncNotice = ref<ChangelogNotice | null>(null);
 const isDirty = ref(false);
-const leaveModalOpen = ref(false);
-const pendingDestination = ref<RouteLocationRaw | null>(null);
-let bypassLeaveGuard = false;
+const { leaveModalOpen, navigateWithoutGuard, confirmLeave } = useUnsavedLeaveGuard(isDirty);
 
-function onBeforeUnload(event: BeforeUnloadEvent): void {
-    if (!isDirty.value || bypassLeaveGuard) {
-        return;
-    }
-    event.preventDefault();
-}
-
-onMounted(() => {
-    window.addEventListener("beforeunload", onBeforeUnload);
-});
-
-onBeforeUnmount(() => {
-    window.removeEventListener("beforeunload", onBeforeUnload);
-});
-
-onBeforeRouteLeave((to) => {
-    if (!isDirty.value || bypassLeaveGuard) {
-        return true;
-    }
-    pendingDestination.value = to.fullPath;
-    leaveModalOpen.value = true;
-    return false;
-});
-
-function confirmLeave(): void {
-    const dest = pendingDestination.value;
-    leaveModalOpen.value = false;
-    pendingDestination.value = null;
-    if (!dest) {
-        return;
-    }
-    bypassLeaveGuard = true;
-    void router.push(dest);
+function formatSyncWarnings(result: { discord_warning?: string; github_warning?: string }): string {
+    return [
+        result.discord_warning ? `Discord: ${result.discord_warning}` : "",
+        result.github_warning ? `GitHub: ${result.github_warning}` : "",
+    ]
+        .filter(Boolean)
+        .join(" ");
 }
 
 async function handleSubmit(payload: ChangelogEditorSubmitPayload): Promise<void> {
@@ -147,7 +118,7 @@ async function handleSubmit(payload: ChangelogEditorSubmitPayload): Promise<void
     errorMessage.value = null;
     resyncNotice.value = null;
     try {
-        const res = await fetch("/api/admin/changelog", {
+        const res = await fetch(ADMIN_ENDPOINTS.changelogBase, {
             method: "PATCH",
             headers: { "Content-Type": "application/json" },
             body: JSON.stringify(payload),
@@ -156,21 +127,17 @@ async function handleSubmit(payload: ChangelogEditorSubmitPayload): Promise<void
             return;
         }
         if (!res.ok) {
-            const errBody = (await res.json().catch(() => null)) as { message?: string } | null;
-            errorMessage.value = errBody?.message ?? "Failed to save changelog entry.";
+            errorMessage.value = await readAdminResponseError(
+                res,
+                "Failed to save changelog entry.",
+            );
             return;
         }
         const saved = (await res.json()) as AdminChangelogMutationResponse;
         adminClientCache.clearChangelog();
         formRef.value?.markSaved();
         isDirty.value = false;
-        bypassLeaveGuard = true;
-        const warnings = [
-            saved.discord_warning ? `Discord: ${saved.discord_warning}` : "",
-            saved.github_warning ? `GitHub: ${saved.github_warning}` : "",
-        ]
-            .filter(Boolean)
-            .join(" ");
+        const warnings = formatSyncWarnings(saved);
         flashNotice.value =
             saved.item.status === "published"
                 ? {
@@ -185,7 +152,7 @@ async function handleSubmit(payload: ChangelogEditorSubmitPayload): Promise<void
                       text: `Saved changes to ${saved.item.version}.`,
                       tone: "success",
                   };
-        await router.push("/admin/changelog");
+        await navigateWithoutGuard("/admin/changelog");
     } catch {
         errorMessage.value = "Failed to save changelog entry. Check your connection.";
     } finally {
@@ -212,7 +179,7 @@ async function handleResyncExternal(): Promise<void> {
     errorMessage.value = null;
     resyncNotice.value = null;
     try {
-        const res = await fetch("/api/admin/changelog/resync", {
+        const res = await fetch(ADMIN_ENDPOINTS.changelogResync, {
             method: "POST",
             headers: { "Content-Type": "application/json" },
             body: JSON.stringify({ id: current.id }),
@@ -221,19 +188,16 @@ async function handleResyncExternal(): Promise<void> {
             return;
         }
         if (!res.ok) {
-            const errBody = (await res.json().catch(() => null)) as { message?: string } | null;
-            errorMessage.value = errBody?.message ?? "Failed to resync changelog entry externally.";
+            errorMessage.value = await readAdminResponseError(
+                res,
+                "Failed to resync changelog entry externally.",
+            );
             return;
         }
         const result = (await res.json()) as AdminChangelogResyncResponse;
         loadedEntry.value = result.item;
         adminClientCache.clearChangelog();
-        const warnings = [
-            result.discord_warning ? `Discord: ${result.discord_warning}` : "",
-            result.github_warning ? `GitHub: ${result.github_warning}` : "",
-        ]
-            .filter(Boolean)
-            .join(" ");
+        const warnings = formatSyncWarnings(result);
         resyncNotice.value = {
             text: warnings
                 ? `Resynced ${result.item.version} with warnings: ${warnings}`
@@ -260,7 +224,7 @@ async function handleDelete(target: AdminChangelogItem): Promise<void> {
     deleting.value = true;
     errorMessage.value = null;
     try {
-        const res = await fetch("/api/admin/changelog", {
+        const res = await fetch(ADMIN_ENDPOINTS.changelogBase, {
             method: "DELETE",
             headers: { "Content-Type": "application/json" },
             body: JSON.stringify({ id: target.id }),
@@ -269,15 +233,16 @@ async function handleDelete(target: AdminChangelogItem): Promise<void> {
             return;
         }
         if (!res.ok) {
-            const errBody = (await res.json().catch(() => null)) as { message?: string } | null;
-            errorMessage.value = errBody?.message ?? "Failed to delete changelog entry.";
+            errorMessage.value = await readAdminResponseError(
+                res,
+                "Failed to delete changelog entry.",
+            );
             return;
         }
         adminClientCache.clearChangelog();
         isDirty.value = false;
-        bypassLeaveGuard = true;
         flashNotice.value = { text: `Deleted ${target.version}.`, tone: "success" };
-        await router.push("/admin/changelog");
+        await navigateWithoutGuard("/admin/changelog");
     } catch {
         errorMessage.value = "Failed to delete changelog entry.";
     } finally {

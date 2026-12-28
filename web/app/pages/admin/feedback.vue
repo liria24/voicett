@@ -12,6 +12,11 @@ import { formatNumber } from "~~/shared/utils/format";
 
 import type { FeedbackIssueSubmitPayload } from "~/components/admin/feedback/IssueModal.vue";
 import { adminClientCache } from "~/utils/admin-cache";
+import {
+    ADMIN_CACHE_TTLS,
+    ADMIN_DEDUP_KEYS,
+    readAdminResponseError,
+} from "~/utils/admin-resources";
 
 definePageMeta({
     auth: "user",
@@ -20,8 +25,6 @@ definePageMeta({
 useHead({
     title: "Feedback - voicett",
 });
-
-const FEEDBACK_CACHE_TTL_MS = 15_000;
 
 const selectedFilter = ref<FeedbackFilter>("open");
 const errorMessage = ref<string | null>(null);
@@ -51,10 +54,10 @@ const { data: initialFeedback, pending: initialPending } =
     await useAsyncData<AdminFeedbackListResponse | null>(
         "admin-feedback-open",
         () =>
-            adminClientCache.isFeedbackFresh("open", FEEDBACK_CACHE_TTL_MS)
+            adminClientCache.isFeedbackFresh("open", ADMIN_CACHE_TTLS.feedback)
                 ? Promise.resolve(adminClientCache.getFeedback("open"))
                 : adminClientCache
-                      .dedup("feedback:open:100", () =>
+                      .dedup(ADMIN_DEDUP_KEYS.feedback("open"), () =>
                           reqFetch<AdminFeedbackListResponse>("/api/admin/feedback", {
                               query: { status: "open", limit: 100 },
                           }),
@@ -82,7 +85,7 @@ function applyInitialFeedback(next: AdminFeedbackListResponse | null | undefined
     }
     seedClientCache(
         next,
-        () => adminClientCache.isFeedbackFresh("open", FEEDBACK_CACHE_TTL_MS),
+        () => adminClientCache.isFeedbackFresh("open", ADMIN_CACHE_TTLS.feedback),
         (v) => adminClientCache.setFeedback("open", v),
     );
 }
@@ -203,11 +206,9 @@ async function submitCreateIssue(payload: FeedbackIssueSubmitPayload): Promise<v
             return;
         }
         if (!res.ok) {
-            const errPayload = (await res.json().catch(() => null)) as {
-                message?: string;
-            } | null;
+            const msg = await readAdminResponseError(res, "Failed to create GitHub issue.");
             if (myGen === issueModalGeneration) {
-                issueModalError.value = errPayload?.message ?? "Failed to create GitHub issue.";
+                issueModalError.value = msg;
             }
             return;
         }
@@ -246,7 +247,7 @@ async function loadFeedback(filter: FeedbackFilter, force = false): Promise<void
     const cached = adminClientCache.getFeedback(filter);
     data.value = cached;
 
-    if (!force && cached && adminClientCache.isFeedbackFresh(filter, FEEDBACK_CACHE_TTL_MS)) {
+    if (!force && cached && adminClientCache.isFeedbackFresh(filter, ADMIN_CACHE_TTLS.feedback)) {
         filterTask.abort();
         return;
     }
@@ -353,7 +354,7 @@ onMounted(() => {
     if (
         !initialPending.value &&
         (!data.value ||
-            !adminClientCache.isFeedbackFresh(selectedFilter.value, FEEDBACK_CACHE_TTL_MS))
+            !adminClientCache.isFeedbackFresh(selectedFilter.value, ADMIN_CACHE_TTLS.feedback))
     ) {
         void loadFeedback(selectedFilter.value, false);
     }

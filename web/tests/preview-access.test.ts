@@ -9,50 +9,11 @@ import {
     resolvePreviewAccessConfig,
     verifyCloudflareAccessJwt,
 } from "../server/utils/preview-access";
-
-function toBase64Url(bytes: Uint8Array): string {
-    let binary = "";
-    for (const byte of bytes) {
-        binary += String.fromCharCode(byte);
-    }
-    return btoa(binary).replaceAll("+", "-").replaceAll("/", "_").replace(/=+$/, "");
-}
-
-function encodeJsonPart(obj: Record<string, unknown>): string {
-    return toBase64Url(new TextEncoder().encode(JSON.stringify(obj)));
-}
-
-async function createRsaTestPair(kid: string) {
-    const keyPair = await crypto.subtle.generateKey(
-        {
-            name: "RSASSA-PKCS1-v1_5",
-            modulusLength: 2048,
-            publicExponent: new Uint8Array([1, 0, 1]),
-            hash: "SHA-256",
-        },
-        true,
-        ["sign", "verify"],
-    );
-    const publicJwk = (await crypto.subtle.exportKey("jwk", keyPair.publicKey)) as JsonWebKey & {
-        kid?: string;
-    };
-    publicJwk.kid = kid;
-    return { privateKey: keyPair.privateKey, publicJwk };
-}
-
-async function signRs256Jwt(
-    privateKey: CryptoKey,
-    header: Record<string, unknown>,
-    payload: Record<string, unknown>,
-): Promise<string> {
-    const signingInput = `${encodeJsonPart(header)}.${encodeJsonPart(payload)}`;
-    const sigBuf = await crypto.subtle.sign(
-        "RSASSA-PKCS1-v1_5",
-        privateKey,
-        new TextEncoder().encode(signingInput),
-    );
-    return `${signingInput}.${toBase64Url(new Uint8Array(sigBuf))}`;
-}
+import {
+    createTestRsaJwkPair as createRsaTestPair,
+    encodeJsonBase64Url as encodeJsonPart,
+    signRs256Jwt,
+} from "./helpers/test-crypto";
 
 describe("preview-access Cloudflare Access RS256 verifier", () => {
     const TEAM_DOMAIN = "example.cloudflareaccess.com";

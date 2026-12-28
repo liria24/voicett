@@ -21,16 +21,12 @@ const {
     errorMessage,
     loading,
     infraPending,
-    chartPending1h,
     lastUpdated,
     snapshotNowMs,
     core,
     web,
     showLoadStrip,
-    chartLabels1h,
-    chartSeries1h,
-    chartMarkers1h,
-    loadSummary1h,
+    coreLoad1h,
     unifiedDeployments,
     totalDeploymentsCount,
     refreshAll,
@@ -155,11 +151,7 @@ function handleRefresh(): void {
             :pending="infraPending"
             :snapshot-now-ms="snapshotNowMs"
             :time-zone-label="timeZoneLabel"
-            :core-load-labels="chartLabels1h"
-            :core-load-series="chartSeries1h"
-            :core-load-markers="chartMarkers1h"
-            :core-load-loading="chartPending1h"
-            :core-load-summary="loadSummary1h"
+            :core-load="coreLoad1h"
             @inspect-logs="handleInspectLogs"
         />
 
@@ -190,11 +182,7 @@ function handleRefresh(): void {
             :snapshot-now-ms="snapshotNowMs"
             :show-load-strip="showLoadStrip"
             :load-strip-open="loadStripOpen"
-            :load-labels="chartLabels1h"
-            :load-series="chartSeries1h"
-            :load-markers="chartMarkers1h"
-            :load-loading="chartPending1h"
-            :load-summary="loadSummary1h"
+            :core-load="coreLoad1h"
             @update:log-type="selectLogType($event)"
             @update:level-filter="levelFilter = $event"
             @update:http-status-filter="httpStatusFilter = $event"

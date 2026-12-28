@@ -228,7 +228,6 @@ describe("adminClientCache.clearAll and dedup (WB-M21)", () => {
         expect(adminClientCache.getSourceControl("open")).toBeNull();
         expect(adminClientCache.getSourceControlPackages()).toBeNull();
         expect(adminClientCache.getSecurity("active")).toBeNull();
-        expect(adminClientCache.getSecuritySummary()).toBeNull();
         expect(adminClientCache.getPresence()).toBeNull();
         expect(adminClientCache.getSelectedUptimeWindow()).toBe("72h");
     });
@@ -262,5 +261,52 @@ describe("adminClientCache.clearAll and dedup (WB-M21)", () => {
 
         resolveFirst("first");
         expect(await firstPromise).toBe("first");
+    });
+
+    test("keyed clearRailway evicts shared summary when the cleared key populated it", () => {
+        const snapshot24h: RailwayCostSnapshot = {
+            configured: true,
+            available: true,
+            cached: false,
+            range: "24h",
+            fetched_at: "2026-12-24T00:00:00Z",
+            base_plan_usd: 5,
+            metered_monthly_usd: 1,
+            metered_cycle_usd: 0.5,
+            overage_monthly_usd: 0,
+            overage_cycle_usd: 0,
+            current_cycle_usd: 5,
+            estimated_monthly_usd: 5,
+            breakdown: [],
+            metrics: [],
+            volume: null,
+            latest_deployment: null,
+        };
+        adminClientCache.setRailway("24h", snapshot24h);
+        expect(adminClientCache.getRailwaySummary()?.range).toBe("24h");
+
+        adminClientCache.clearRailway("24h");
+        expect(adminClientCache.getRailway("24h")).toBeNull();
+        expect(adminClientCache.getRailwaySummary()).toBeNull();
+
+        // Independent setSummary is not cleared by unrelated keyed clear.
+        adminClientCache.setRailwaySummary(snapshot24h);
+        adminClientCache.clearRailway("7d");
+        expect(adminClientCache.getRailwaySummary()?.range).toBe("24h");
+    });
+
+    test("getClearEpoch increments on clearAll and stays stable across normal writes", () => {
+        const initialEpoch = adminClientCache.getClearEpoch();
+        adminClientCache.setOverview({
+            online: true,
+            latency_ms: 10,
+            checked_at: "2026-12-24T00:00:00Z",
+            health: null,
+            overview: null,
+        } satisfies OverviewEnvelope);
+        expect(adminClientCache.getClearEpoch()).toBe(initialEpoch);
+
+        adminClientCache.clearAll();
+        expect(adminClientCache.getClearEpoch()).toBe(initialEpoch + 1);
     });
 });

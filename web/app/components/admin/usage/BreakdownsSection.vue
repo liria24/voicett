@@ -77,13 +77,30 @@ function buildProviderDistribution(map: Record<string, number> | undefined): {
     };
 }
 
-const guildDefaultDist = computed(() =>
-    buildProviderDistribution(props.overview?.store.guild_default_providers),
-);
-
-const userPrefDist = computed(() =>
-    buildProviderDistribution(props.overview?.store.user_pref_providers),
-);
+const providerDistributionGroups = computed(() => {
+    const ov = props.overview;
+    if (!ov) {
+        return [];
+    }
+    return [
+        {
+            id: "gd",
+            title: "Guild defaults",
+            countLabel: `${formatNumber(ov.store.configured_guilds)} guilds`,
+            emptyText: "No configured guilds.",
+            dist: buildProviderDistribution(ov.store.guild_default_providers),
+            footerText: null as string | null,
+        },
+        {
+            id: "up",
+            title: "User preferences",
+            countLabel: `${formatNumber(ov.store.total_user_prefs)} prefs`,
+            emptyText: "No user preferences yet.",
+            dist: buildProviderDistribution(ov.store.user_pref_providers),
+            footerText: `${formatNumber(ov.store.manual_user_prefs)} manual · ${formatNumber(ov.store.auto_user_prefs)} auto-assigned`,
+        },
+    ];
+});
 
 const cacheRows = computed(() => {
     const c = props.cacheSummary;
@@ -309,7 +326,6 @@ const adoptionRates = computed(() => {
                         :max="100"
                         color="neutral"
                         size="sm"
-                        :ui="{ base: 'h-1.5 bg-neutral-100 dark:bg-neutral-900' }"
                     />
                     <p
                         v-if="audioCacheStorage.metaText"
@@ -335,29 +351,34 @@ const adoptionRates = computed(() => {
                 <span class="text-[13px]/5 text-neutral-500 dark:text-neutral-400">All time</span>
             </div>
 
-            <!-- Guild defaults -->
-            <div>
+            <div
+                v-for="(group, gIdx) in providerDistributionGroups"
+                :key="group.id"
+                :class="
+                    gIdx > 0 ? 'mt-4 border-t border-neutral-100 pt-4 dark:border-neutral-900' : ''
+                "
+            >
                 <div class="mb-2 flex items-baseline justify-between gap-2 text-[12px]/4">
                     <span class="font-medium text-neutral-700 dark:text-neutral-300">
-                        Guild defaults
+                        {{ group.title }}
                     </span>
                     <span class="tabular-nums text-neutral-500 dark:text-neutral-400">
-                        {{ formatNumber(overview.store.configured_guilds) }} guilds
+                        {{ group.countLabel }}
                     </span>
                 </div>
 
                 <p
-                    v-if="guildDefaultDist.total <= 0"
+                    v-if="group.dist.total <= 0"
                     class="py-2 text-[13px]/5 text-neutral-500 dark:text-neutral-400"
                 >
-                    No configured guilds.
+                    {{ group.emptyText }}
                 </p>
 
                 <template v-else>
                     <div
                         class="flex h-1.5 w-full overflow-hidden rounded-full bg-neutral-100 dark:bg-neutral-900"
                     >
-                        <template v-for="seg in guildDefaultDist.segments" :key="`gd-${seg.id}`">
+                        <template v-for="seg in group.dist.segments" :key="`${group.id}-${seg.id}`">
                             <UTooltip
                                 v-if="seg.value > 0"
                                 :text="`${seg.label}: ${formatNumber(seg.value)} (${formatSharePct(seg.value, seg.pct)})`"
@@ -374,66 +395,8 @@ const adoptionRates = computed(() => {
                         class="mt-2.5 flex flex-wrap items-center gap-x-3.5 gap-y-1 text-[12px]/4 tabular-nums"
                     >
                         <span
-                            v-for="seg in guildDefaultDist.segments"
-                            :key="`gd-lbl-${seg.id}`"
-                            class="inline-flex items-center gap-1.5 whitespace-nowrap text-neutral-500 dark:text-neutral-400"
-                        >
-                            <span
-                                class="size-1.5 shrink-0 rounded-full"
-                                :class="seg.colorClass"
-                                aria-hidden="true"
-                            />
-                            <span>{{ seg.shortLabel }}</span>
-                            <span class="font-medium text-neutral-950 dark:text-white">
-                                {{ formatSharePct(seg.value, seg.pct) }}
-                            </span>
-                            <span>({{ formatNumber(seg.value) }})</span>
-                        </span>
-                    </div>
-                </template>
-            </div>
-
-            <!-- User preferences -->
-            <div class="mt-4 border-t border-neutral-100 pt-4 dark:border-neutral-900">
-                <div class="mb-2 flex items-baseline justify-between gap-2 text-[12px]/4">
-                    <span class="font-medium text-neutral-700 dark:text-neutral-300">
-                        User preferences
-                    </span>
-                    <span class="tabular-nums text-neutral-500 dark:text-neutral-400">
-                        {{ formatNumber(overview.store.total_user_prefs) }} prefs
-                    </span>
-                </div>
-
-                <p
-                    v-if="userPrefDist.total <= 0"
-                    class="py-2 text-[13px]/5 text-neutral-500 dark:text-neutral-400"
-                >
-                    No user preferences yet.
-                </p>
-
-                <template v-else>
-                    <div
-                        class="flex h-1.5 w-full overflow-hidden rounded-full bg-neutral-100 dark:bg-neutral-900"
-                    >
-                        <template v-for="seg in userPrefDist.segments" :key="`up-${seg.id}`">
-                            <UTooltip
-                                v-if="seg.value > 0"
-                                :text="`${seg.label}: ${formatNumber(seg.value)} (${formatSharePct(seg.value, seg.pct)})`"
-                            >
-                                <div
-                                    class="h-full"
-                                    :class="seg.colorClass"
-                                    :style="{ width: `${seg.pct.toFixed(2)}%` }"
-                                />
-                            </UTooltip>
-                        </template>
-                    </div>
-                    <div
-                        class="mt-2.5 flex flex-wrap items-center gap-x-3.5 gap-y-1 text-[12px]/4 tabular-nums"
-                    >
-                        <span
-                            v-for="seg in userPrefDist.segments"
-                            :key="`up-lbl-${seg.id}`"
+                            v-for="seg in group.dist.segments"
+                            :key="`${group.id}-lbl-${seg.id}`"
                             class="inline-flex items-center gap-1.5 whitespace-nowrap text-neutral-500 dark:text-neutral-400"
                         >
                             <span
@@ -449,10 +412,10 @@ const adoptionRates = computed(() => {
                         </span>
                     </div>
                     <p
+                        v-if="group.footerText"
                         class="mt-3 text-[12px]/4 tabular-nums text-neutral-500 dark:text-neutral-400"
                     >
-                        {{ formatNumber(overview.store.manual_user_prefs) }} manual ·
-                        {{ formatNumber(overview.store.auto_user_prefs) }} auto-assigned
+                        {{ group.footerText }}
                     </p>
                 </template>
             </div>
@@ -506,7 +469,6 @@ const adoptionRates = computed(() => {
                         :max="100"
                         color="neutral"
                         size="sm"
-                        :ui="{ base: 'h-1.5 bg-neutral-100 dark:bg-neutral-900' }"
                     />
                 </div>
             </div>

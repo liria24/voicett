@@ -8,6 +8,8 @@ import type {
     ChartVerticalMarker,
 } from "~~/shared/types/dashboard";
 
+import type { ChartLegendItem } from "./ChartLegendItems.vue";
+
 export type { ChartSeries, ChartVerticalMarker };
 
 const props = withDefaults(
@@ -65,54 +67,34 @@ const hasControlsSlot = computed(() => Boolean(slots.controls));
 const hasKpis = computed(() => (props.kpis?.length ?? 0) > 0);
 const reservesKpiStrip = computed(() => hasKpis.value || props.expectedKpis > 0);
 const showLegendInSubRow = computed(() => hasControlsSlot.value || reservesKpiStrip.value);
-const canToggleLegend = computed(() => props.interactiveLegend && props.series.length > 1);
 
-const hiddenSeriesIds = ref<ReadonlySet<string>>(new Set());
-
-const seriesIdSignature = computed(() => props.series.map((s) => s.id).join("|"));
-watch(seriesIdSignature, () => {
-    if (hiddenSeriesIds.value.size > 0) {
-        hiddenSeriesIds.value = new Set();
-    }
-});
-
-function isSoleVisibleSeries(id: string): boolean {
-    return (
-        canToggleLegend.value &&
-        !hiddenSeriesIds.value.has(id) &&
-        props.series.length - hiddenSeriesIds.value.size === 1
+const { canToggleLegend, hiddenSeriesIds, isSoleVisibleSeries, toggleSeries, visibleSeries } =
+    useChartSeriesToggle(
+        () => props.series,
+        () => props.interactiveLegend,
     );
-}
 
-function toggleSeries(id: string): void {
-    if (!canToggleLegend.value) {
-        return;
-    }
-    const next = new Set(hiddenSeriesIds.value);
-    if (next.has(id)) {
-        next.delete(id);
-    } else if (props.series.length - next.size <= 1) {
-        // Clicking the sole remaining visible series restores all series.
-        next.clear();
-    } else {
-        next.add(id);
-    }
-    hiddenSeriesIds.value = next;
+function toLegendItems(list: readonly ChartSeries[]): ChartLegendItem[] {
+    return list.map((s) => ({
+        id: s.id,
+        label: s.label,
+        color: s.color,
+        dashed: s.dashed,
+        fill: s.fill,
+        detail: s.legendDetail,
+    }));
 }
-
-const visibleSeries = computed<ChartSeries[]>(() => {
-    if (hiddenSeriesIds.value.size === 0) {
-        return props.series;
-    }
-    const filtered = props.series.filter((s) => !hiddenSeriesIds.value.has(s.id));
-    return filtered.length > 0 ? filtered : props.series;
-});
 
 const allLeftLegendSeries = computed(() => props.series.filter((s) => s.yAxis !== "right"));
 const allRightLegendSeries = computed(() => props.series.filter((s) => s.yAxis === "right"));
 const isDualAxis = computed(
     () => allLeftLegendSeries.value.length > 0 && allRightLegendSeries.value.length > 0,
 );
+const allLegendItems = computed(() => toLegendItems(props.series));
+const leftLegendItems = computed(() =>
+    toLegendItems(isDualAxis.value ? allLeftLegendSeries.value : props.series),
+);
+const rightLegendItems = computed(() => toLegendItems(allRightLegendSeries.value));
 
 const visibleLeftSeries = computed(() => visibleSeries.value.filter((s) => s.yAxis !== "right"));
 const visibleRightSeries = computed(() => visibleSeries.value.filter((s) => s.yAxis === "right"));
@@ -138,6 +120,9 @@ const chartWidth = computed(() => props.aspectWidth ?? 640);
 const chartHeight = computed(() => props.height ?? 196);
 const aspectRatio = computed(() => chartWidth.value / chartHeight.value);
 const markerCount = computed(() => props.markers?.length ?? 0);
+const markerLegendText = computed(() =>
+    markerCount.value > 0 ? `${props.markerLegendLabel ?? "Deploy"} (${markerCount.value})` : null,
+);
 const hasFiniteData = computed(() =>
     props.series.some((s) => s.values.some((v) => typeof v === "number" && Number.isFinite(v))),
 );
@@ -219,119 +204,16 @@ const AsyncChartCanvas = import.meta.client
                 v-else-if="!showLegendInSubRow"
                 class="flex flex-wrap items-center gap-x-3.5 gap-y-1 text-[13px]/5"
             >
-                <template v-for="s in series" :key="s.id">
-                    <button
-                        v-if="canToggleLegend"
-                        type="button"
-                        :aria-pressed="!hiddenSeriesIds.has(s.id)"
-                        :title="isSoleVisibleSeries(s.id) ? 'Show all series' : undefined"
-                        class="touch-target inline-flex cursor-pointer items-center gap-1.5 whitespace-nowrap rounded-xs transition-colors hover:text-neutral-950 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-neutral-950 dark:hover:text-white dark:focus-visible:outline-white"
-                        :class="
-                            hiddenSeriesIds.has(s.id)
-                                ? 'text-neutral-500 line-through dark:text-neutral-400'
-                                : 'text-neutral-700 dark:text-neutral-300'
-                        "
-                        @click="toggleSeries(s.id)"
-                    >
-                        <svg
-                            width="14"
-                            height="8"
-                            viewBox="0 0 14 8"
-                            aria-hidden="true"
-                            :class="hiddenSeriesIds.has(s.id) ? 'opacity-35' : ''"
-                        >
-                            <rect
-                                v-if="s.fill !== false"
-                                x="0"
-                                y="3"
-                                width="14"
-                                height="5"
-                                :fill="s.color"
-                                :fill-opacity="s.dashed ? 0.08 : 0.18"
-                            />
-                            <line
-                                x1="0"
-                                y1="3"
-                                x2="14"
-                                y2="3"
-                                :stroke="s.color"
-                                stroke-width="1.75"
-                                :stroke-dasharray="s.dashed ? '3 2' : undefined"
-                            />
-                        </svg>
-                        <span class="text-trim">{{ s.label }}</span>
-                        <span
-                            v-if="s.legendDetail"
-                            class="text-trim font-medium tabular-nums text-neutral-700 dark:text-neutral-300"
-                        >
-                            {{ s.legendDetail }}
-                        </span>
-                    </button>
-                    <span
-                        v-else
-                        class="inline-flex items-center gap-1.5 whitespace-nowrap text-neutral-500 dark:text-neutral-400"
-                    >
-                        <svg width="14" height="8" viewBox="0 0 14 8" aria-hidden="true">
-                            <rect
-                                v-if="s.fill !== false"
-                                x="0"
-                                y="3"
-                                width="14"
-                                height="5"
-                                :fill="s.color"
-                                :fill-opacity="s.dashed ? 0.08 : 0.18"
-                            />
-                            <line
-                                x1="0"
-                                y1="3"
-                                x2="14"
-                                y2="3"
-                                :stroke="s.color"
-                                stroke-width="1.75"
-                                :stroke-dasharray="s.dashed ? '3 2' : undefined"
-                            />
-                        </svg>
-                        <span class="text-trim">{{ s.label }}</span>
-                        <span
-                            v-if="s.legendDetail"
-                            class="text-trim font-medium tabular-nums text-neutral-700 dark:text-neutral-300"
-                        >
-                            {{ s.legendDetail }}
-                        </span>
-                    </span>
-                </template>
-
-                <span
-                    v-if="visibleExtraLegendBadge"
-                    class="inline-flex items-center gap-1.5 whitespace-nowrap tabular-nums text-neutral-500 dark:text-neutral-400"
-                >
-                    <span
-                        class="size-1.5 shrink-0 rounded-full"
-                        :style="{ backgroundColor: visibleExtraLegendBadge.dotColor }"
-                        aria-hidden="true"
-                    />
-                    <span class="text-trim">{{ visibleExtraLegendBadge.label }}</span>
-                </span>
-
-                <span
-                    v-if="markerCount > 0"
-                    class="inline-flex items-center gap-1.5 whitespace-nowrap tabular-nums text-neutral-500 dark:text-neutral-400"
-                >
-                    <svg width="10" height="12" viewBox="0 0 10 12" aria-hidden="true">
-                        <line
-                            x1="5"
-                            y1="1"
-                            x2="5"
-                            y2="11"
-                            stroke="var(--chart-deploy)"
-                            stroke-width="1.25"
-                            stroke-dasharray="2.5 2"
-                        />
-                    </svg>
-                    <span class="text-trim"
-                        >{{ markerLegendLabel ?? "Deploy" }} ({{ markerCount }})</span
-                    >
-                </span>
+                <ChartLegendItems
+                    :items="allLegendItems"
+                    variant="line"
+                    :can-toggle="canToggleLegend"
+                    :hidden-ids="hiddenSeriesIds"
+                    :is-sole-visible="isSoleVisibleSeries"
+                    :extra-badge="visibleExtraLegendBadge"
+                    :marker-text="markerLegendText"
+                    @toggle="toggleSeries"
+                />
             </div>
         </div>
 
@@ -351,125 +233,21 @@ const AsyncChartCanvas = import.meta.client
             :class="isDualAxis ? 'justify-between' : 'justify-start'"
         >
             <div data-axis-group="left" class="flex flex-wrap items-center gap-x-4 gap-y-1.5">
-                <template
-                    v-for="s in isDualAxis ? allLeftLegendSeries : series"
-                    :key="`sub-${s.id}`"
-                >
-                    <button
-                        v-if="canToggleLegend"
-                        type="button"
-                        :aria-pressed="!hiddenSeriesIds.has(s.id)"
-                        :title="isSoleVisibleSeries(s.id) ? 'Show all series' : undefined"
-                        class="touch-target inline-flex cursor-pointer items-center gap-1.5 whitespace-nowrap rounded-xs transition-colors hover:text-neutral-950 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-neutral-950 dark:hover:text-white dark:focus-visible:outline-white"
-                        :class="
-                            hiddenSeriesIds.has(s.id)
-                                ? 'text-neutral-500 line-through dark:text-neutral-400'
-                                : 'text-neutral-700 dark:text-neutral-300'
-                        "
-                        @click="toggleSeries(s.id)"
-                    >
-                        <svg
-                            width="14"
-                            height="8"
-                            viewBox="0 0 14 8"
-                            aria-hidden="true"
-                            :class="hiddenSeriesIds.has(s.id) ? 'opacity-35' : ''"
-                        >
-                            <rect
-                                v-if="s.fill !== false"
-                                x="0"
-                                y="3"
-                                width="14"
-                                height="5"
-                                :fill="s.color"
-                                :fill-opacity="s.dashed ? 0.08 : 0.18"
-                            />
-                            <line
-                                x1="0"
-                                y1="3"
-                                x2="14"
-                                y2="3"
-                                :stroke="s.color"
-                                stroke-width="1.75"
-                                :stroke-dasharray="s.dashed ? '3 2' : undefined"
-                            />
-                        </svg>
-                        <span class="text-trim">{{ s.label }}</span>
-                        <span
-                            v-if="s.legendDetail"
-                            class="text-trim font-medium tabular-nums text-neutral-700 dark:text-neutral-300"
-                        >
-                            {{ s.legendDetail }}
-                        </span>
-                    </button>
-                    <span
-                        v-else
-                        class="inline-flex items-center gap-1.5 whitespace-nowrap text-neutral-500 dark:text-neutral-400"
-                    >
-                        <svg width="14" height="8" viewBox="0 0 14 8" aria-hidden="true">
-                            <rect
-                                v-if="s.fill !== false"
-                                x="0"
-                                y="3"
-                                width="14"
-                                height="5"
-                                :fill="s.color"
-                                :fill-opacity="s.dashed ? 0.08 : 0.18"
-                            />
-                            <line
-                                x1="0"
-                                y1="3"
-                                x2="14"
-                                y2="3"
-                                :stroke="s.color"
-                                stroke-width="1.75"
-                                :stroke-dasharray="s.dashed ? '3 2' : undefined"
-                            />
-                        </svg>
-                        <span class="text-trim">{{ s.label }}</span>
-                        <span
-                            v-if="s.legendDetail"
-                            class="text-trim font-medium tabular-nums text-neutral-700 dark:text-neutral-300"
-                        >
-                            {{ s.legendDetail }}
-                        </span>
-                    </span>
-                </template>
-
-                <span
-                    v-if="
+                <ChartLegendItems
+                    :items="leftLegendItems"
+                    variant="line"
+                    :can-toggle="canToggleLegend"
+                    :hidden-ids="hiddenSeriesIds"
+                    :is-sole-visible="isSoleVisibleSeries"
+                    :extra-badge="
                         visibleExtraLegendBadge &&
                         (!isDualAxis || visibleExtraLegendBadge.yAxis !== 'right')
+                            ? visibleExtraLegendBadge
+                            : null
                     "
-                    class="inline-flex items-center gap-1.5 whitespace-nowrap tabular-nums text-neutral-500 dark:text-neutral-400"
-                >
-                    <span
-                        class="size-1.5 shrink-0 rounded-full"
-                        :style="{ backgroundColor: visibleExtraLegendBadge.dotColor }"
-                        aria-hidden="true"
-                    />
-                    <span class="text-trim">{{ visibleExtraLegendBadge.label }}</span>
-                </span>
-
-                <span
-                    v-if="!isDualAxis && markerCount > 0"
-                    class="inline-flex items-center gap-1.5 whitespace-nowrap tabular-nums text-neutral-500 dark:text-neutral-400"
-                >
-                    <svg width="10" height="12" viewBox="0 0 10 12" aria-hidden="true">
-                        <line
-                            x1="5"
-                            y1="1"
-                            x2="5"
-                            y2="11"
-                            stroke="var(--chart-deploy)"
-                            stroke-width="1.25"
-                            stroke-dasharray="2.5 2"
-                        />
-                    </svg>
-                    <span class="text-trim"
-                        >{{ markerLegendLabel ?? "Deploy" }} ({{ markerCount }})</span
-                    >
-                </span>
+                    :marker-text="!isDualAxis ? markerLegendText : null"
+                    @toggle="toggleSeries"
+                />
             </div>
 
             <div
@@ -477,119 +255,21 @@ const AsyncChartCanvas = import.meta.client
                 data-axis-group="right"
                 class="flex flex-wrap items-center gap-x-4 gap-y-1.5"
             >
-                <span
-                    v-if="markerCount > 0"
-                    class="inline-flex items-center gap-1.5 whitespace-nowrap tabular-nums text-neutral-500 dark:text-neutral-400"
-                >
-                    <svg width="10" height="12" viewBox="0 0 10 12" aria-hidden="true">
-                        <line
-                            x1="5"
-                            y1="1"
-                            x2="5"
-                            y2="11"
-                            stroke="var(--chart-deploy)"
-                            stroke-width="1.25"
-                            stroke-dasharray="2.5 2"
-                        />
-                    </svg>
-                    <span class="text-trim"
-                        >{{ markerLegendLabel ?? "Deploy" }} ({{ markerCount }})</span
-                    >
-                </span>
-
-                <template v-for="s in allRightLegendSeries" :key="`sub-r-${s.id}`">
-                    <button
-                        v-if="canToggleLegend"
-                        type="button"
-                        :aria-pressed="!hiddenSeriesIds.has(s.id)"
-                        :title="isSoleVisibleSeries(s.id) ? 'Show all series' : undefined"
-                        class="touch-target inline-flex cursor-pointer items-center gap-1.5 whitespace-nowrap rounded-xs transition-colors hover:text-neutral-950 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-neutral-950 dark:hover:text-white dark:focus-visible:outline-white"
-                        :class="
-                            hiddenSeriesIds.has(s.id)
-                                ? 'text-neutral-500 line-through dark:text-neutral-400'
-                                : 'text-neutral-700 dark:text-neutral-300'
-                        "
-                        @click="toggleSeries(s.id)"
-                    >
-                        <svg
-                            width="14"
-                            height="8"
-                            viewBox="0 0 14 8"
-                            aria-hidden="true"
-                            :class="hiddenSeriesIds.has(s.id) ? 'opacity-35' : ''"
-                        >
-                            <rect
-                                v-if="s.fill !== false"
-                                x="0"
-                                y="3"
-                                width="14"
-                                height="5"
-                                :fill="s.color"
-                                :fill-opacity="s.dashed ? 0.08 : 0.18"
-                            />
-                            <line
-                                x1="0"
-                                y1="3"
-                                x2="14"
-                                y2="3"
-                                :stroke="s.color"
-                                stroke-width="1.75"
-                                :stroke-dasharray="s.dashed ? '3 2' : undefined"
-                            />
-                        </svg>
-                        <span class="text-trim">{{ s.label }}</span>
-                        <span
-                            v-if="s.legendDetail"
-                            class="text-trim font-medium tabular-nums text-neutral-700 dark:text-neutral-300"
-                        >
-                            {{ s.legendDetail }}
-                        </span>
-                    </button>
-                    <span
-                        v-else
-                        class="inline-flex items-center gap-1.5 whitespace-nowrap text-neutral-500 dark:text-neutral-400"
-                    >
-                        <svg width="14" height="8" viewBox="0 0 14 8" aria-hidden="true">
-                            <rect
-                                v-if="s.fill !== false"
-                                x="0"
-                                y="3"
-                                width="14"
-                                height="5"
-                                :fill="s.color"
-                                :fill-opacity="s.dashed ? 0.08 : 0.18"
-                            />
-                            <line
-                                x1="0"
-                                y1="3"
-                                x2="14"
-                                y2="3"
-                                :stroke="s.color"
-                                stroke-width="1.75"
-                                :stroke-dasharray="s.dashed ? '3 2' : undefined"
-                            />
-                        </svg>
-                        <span class="text-trim">{{ s.label }}</span>
-                        <span
-                            v-if="s.legendDetail"
-                            class="text-trim font-medium tabular-nums text-neutral-700 dark:text-neutral-300"
-                        >
-                            {{ s.legendDetail }}
-                        </span>
-                    </span>
-                </template>
-
-                <span
-                    v-if="visibleExtraLegendBadge && visibleExtraLegendBadge.yAxis === 'right'"
-                    class="inline-flex items-center gap-1.5 whitespace-nowrap tabular-nums text-neutral-500 dark:text-neutral-400"
-                >
-                    <span
-                        class="size-1.5 shrink-0 rounded-full"
-                        :style="{ backgroundColor: visibleExtraLegendBadge.dotColor }"
-                        aria-hidden="true"
-                    />
-                    <span class="text-trim">{{ visibleExtraLegendBadge.label }}</span>
-                </span>
+                <ChartLegendItems
+                    :items="rightLegendItems"
+                    variant="line"
+                    :can-toggle="canToggleLegend"
+                    :hidden-ids="hiddenSeriesIds"
+                    :is-sole-visible="isSoleVisibleSeries"
+                    :extra-badge="
+                        visibleExtraLegendBadge && visibleExtraLegendBadge.yAxis === 'right'
+                            ? visibleExtraLegendBadge
+                            : null
+                    "
+                    :marker-text="markerLegendText"
+                    marker-position="start"
+                    @toggle="toggleSeries"
+                />
             </div>
         </div>
 
