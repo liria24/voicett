@@ -16,100 +16,91 @@ func truncateWindowStart(t time.Time, interval time.Duration) time.Time {
 	return t.Truncate(interval)
 }
 
-// FlushWindow atomically rotates the current window counters. If no VCs were active and no
-// requests occurred, it writes zero SQLite rows and emits zero log lines.
-func (c *TelemetryCollector) FlushWindow(ctx context.Context) error {
-	if c == nil {
-		return nil
-	}
-	now := c.nowFn().UTC()
+type windowFlushBatch struct {
+	oldStart             int64
+	newStart             int64
+	windowSec            int64
+	peakActive           int64
+	peakParent           float64
+	peakVV               float64
+	peakOJT              float64
+	evictions            int64
+	providerSnaps        map[string]providerSnapshot
+	prewarmSnaps         map[string]prewarmSnapshot
+	guildRows            []store.GuildUsageDailyRow
+	totalReqs            int64
+	totalHits            int64
+	totalErrors          int64
+	totalSynthMs         int64
+	totalAudioMs         int64
+	totalVVMLoads        int64
+	totalPrewarmActivity int64
+	totalHist            [latencyBucketCount]uint64
+}
+
+func (b *windowFlushBatch) isIdle() bool {
+	return b.peakActive == 0 && b.totalReqs == 0 && b.evictions == 0 && len(b.guildRows) == 0 && b.totalPrewarmActivity == 0
+}
+
+func (c *TelemetryCollector) swapWindowBatch(now time.Time) windowFlushBatch {
 	newStart := truncateWindowStart(now, c.rollupInterval).Unix()
 	oldStart := c.windowStartUnix.Swap(newStart)
 	windowSec := now.Unix() - oldStart
 	if windowSec <= 0 {
-		windowSec = int64(c.rollupInterval / time.Second)
-		if windowSec <= 0 {
-			windowSec = 1
-		}
+		windowSec = max(int64(c.rollupInterval/time.Second), 1)
 	}
 
 	curActive := c.currentActiveVCs.Load()
-	peakActive := c.peakActiveVCs.Swap(curActive)
-	if curActive > peakActive {
-		peakActive = curActive
-	}
-	peakParent := math.Float64frombits(c.peakParentRSS.Swap(0))
-	peakVV := math.Float64frombits(c.peakVoicevoxRSS.Swap(0))
-	peakOJT := math.Float64frombits(c.peakOJTRSS.Swap(0))
-	evictions := c.windowEvictions.Swap(0)
+	peakActive := max(c.peakActiveVCs.Swap(curActive), curActive)
 
-	snaps := make(map[string]providerSnapshot, len(knownTelemetryProviders))
-	var totalReqs, totalHits, totalErrors, totalSynthMs, totalAudioMs, totalVVMLoads int64
-	var totalHist [latencyBucketCount]uint64
+	b := windowFlushBatch{
+		oldStart:      oldStart,
+		newStart:      newStart,
+		windowSec:     windowSec,
+		peakActive:    peakActive,
+		peakParent:    math.Float64frombits(c.peakParentRSS.Swap(0)),
+		peakVV:        math.Float64frombits(c.peakVoicevoxRSS.Swap(0)),
+		peakOJT:       math.Float64frombits(c.peakOJTRSS.Swap(0)),
+		evictions:     c.windowEvictions.Swap(0),
+		providerSnaps: make(map[string]providerSnapshot, len(knownTelemetryProviders)),
+		prewarmSnaps:  make(map[string]prewarmSnapshot, len(knownPrewarmSources)),
+		guildRows:     c.guilds.drainPending(now),
+	}
 	for _, name := range knownTelemetryProviders {
 		s := c.providers[name].swap()
-		snaps[name] = s
-		totalReqs += s.requests
-		totalHits += s.cacheHits
-		totalErrors += s.errors
-		totalSynthMs += s.synthMsSum
-		totalAudioMs += s.audioMsSum
-		totalVVMLoads += s.vvmLoads
-		for i := range totalHist {
-			totalHist[i] += s.hist[i]
+		b.providerSnaps[name] = s
+		b.totalReqs += s.requests
+		b.totalHits += s.cacheHits
+		b.totalErrors += s.errors
+		b.totalSynthMs += s.synthMsSum
+		b.totalAudioMs += s.audioMsSum
+		b.totalVVMLoads += s.vvmLoads
+		for i := range b.totalHist {
+			b.totalHist[i] += s.hist[i]
 		}
 	}
-
-	prewarmSnaps := make(map[string]prewarmSnapshot, len(knownPrewarmSources))
-	var totalPrewarmActivity int64
 	for _, src := range knownPrewarmSources {
 		ps := c.prewarms[src].swap()
-		prewarmSnaps[src] = ps
-		totalPrewarmActivity += ps.activityCount()
+		b.prewarmSnaps[src] = ps
+		b.totalPrewarmActivity += ps.activityCount()
 	}
+	return b
+}
 
-	c.guildMu.Lock()
-	if len(c.activeGuilds) > 0 {
-		c.creditActiveGuildsLocked(now)
-	}
-	guildRows := make([]store.GuildUsageDailyRow, 0, len(c.guildPending))
-	for k, p := range c.guildPending {
-		if p.requests == 0 && p.errors == 0 && p.activeVCSeconds == 0 {
-			continue
-		}
-		guildRows = append(guildRows, store.GuildUsageDailyRow{
-			DayUTC:          k.dayUTC,
-			GuildID:         k.guildID,
-			Requests:        p.requests,
-			CacheHits:       p.cacheHits,
-			Errors:          p.errors,
-			AudioMsSum:      p.audioMsSum,
-			ActiveVCSeconds: p.activeVCSeconds,
-		})
-	}
-	if len(c.guildPending) > 0 {
-		c.guildPending = make(map[guildDayKey]*guildUsagePending)
-	}
-	c.guildMu.Unlock()
-
-	// Silent-when-idle invariant: zero DB writes and zero log lines when inactive.
-	if peakActive == 0 && totalReqs == 0 && evictions == 0 && len(guildRows) == 0 && totalPrewarmActivity == 0 {
-		return nil
-	}
-
+func buildFlushRollupRows(b *windowFlushBatch) ([]store.TelemetryRollupRow, []store.PrewarmTelemetryRollupRow) {
 	rows := make([]store.TelemetryRollupRow, 0, len(knownTelemetryProviders))
 	for _, name := range knownTelemetryProviders {
-		s := snaps[name]
-		if s.requests == 0 && s.errors == 0 && !(name == ProviderVoicevox && evictions > 0) {
+		s := b.providerSnaps[name]
+		if s.requests == 0 && s.errors == 0 && !(name == ProviderVoicevox && b.evictions > 0) {
 			continue
 		}
 		var ev int64
 		if name == ProviderVoicevox {
-			ev = evictions
+			ev = b.evictions
 		}
 		rows = append(rows, store.TelemetryRollupRow{
-			WindowStart:       oldStart,
-			WindowSeconds:     windowSec,
+			WindowStart:       b.oldStart,
+			WindowSeconds:     b.windowSec,
 			Provider:          name,
 			Requests:          s.requests,
 			CacheHits:         s.cacheHits,
@@ -121,32 +112,32 @@ func (c *TelemetryCollector) FlushWindow(ctx context.Context) error {
 			VVMEvictions:      ev,
 			P50Ms:             estimatePercentileMs(s.hist, 0.50),
 			P95Ms:             estimatePercentileMs(s.hist, 0.95),
-			PeakActiveVCs:     peakActive,
-			PeakParentRSSMB:   peakParent,
-			PeakVoicevoxRSSMB: peakVV,
-			PeakOJTRSSMB:      peakOJT,
+			PeakActiveVCs:     b.peakActive,
+			PeakParentRSSMB:   b.peakParent,
+			PeakVoicevoxRSSMB: b.peakVV,
+			PeakOJTRSSMB:      b.peakOJT,
 		})
 	}
-	if len(rows) == 0 && (peakActive > 0 || len(guildRows) > 0) {
+	if len(rows) == 0 && (b.peakActive > 0 || len(b.guildRows) > 0) {
 		rows = append(rows, store.TelemetryRollupRow{
-			WindowStart:       oldStart,
-			WindowSeconds:     windowSec,
+			WindowStart:       b.oldStart,
+			WindowSeconds:     b.windowSec,
 			Provider:          DefaultProvider,
-			PeakActiveVCs:     peakActive,
-			PeakParentRSSMB:   peakParent,
-			PeakVoicevoxRSSMB: peakVV,
-			PeakOJTRSSMB:      peakOJT,
+			PeakActiveVCs:     b.peakActive,
+			PeakParentRSSMB:   b.peakParent,
+			PeakVoicevoxRSSMB: b.peakVV,
+			PeakOJTRSSMB:      b.peakOJT,
 		})
 	}
 
 	prewarmRows := make([]store.PrewarmTelemetryRollupRow, 0, len(knownPrewarmSources))
 	for _, src := range knownPrewarmSources {
-		ps := prewarmSnaps[src]
+		ps := b.prewarmSnaps[src]
 		if ps.activityCount() == 0 {
 			continue
 		}
 		prewarmRows = append(prewarmRows, store.PrewarmTelemetryRollupRow{
-			WindowStart:     oldStart,
+			WindowStart:     b.oldStart,
 			Source:          src,
 			Attempts:        ps.attempts,
 			Hits:            ps.hits,
@@ -155,145 +146,154 @@ func (c *TelemetryCollector) FlushWindow(ctx context.Context) error {
 			Errors:          ps.errors,
 		})
 	}
+	return rows, prewarmRows
+}
 
-	var firstErr error
-	rollupFailed := false
-	if c.store != nil {
-		if len(rows) > 0 {
-			if err := c.store.InsertTelemetryRollup(ctx, rows); err != nil {
-				c.logger.Warn("failed to persist tts telemetry rollup", slog.Any("err", err))
+func (c *TelemetryCollector) restoreRollupBatch(b *windowFlushBatch) {
+	for _, name := range knownTelemetryProviders {
+		c.providers[name].restore(b.providerSnaps[name])
+	}
+	if b.evictions > 0 {
+		c.windowEvictions.Add(b.evictions)
+	}
+	updateAtomicMaxInt64(&c.peakActiveVCs, b.peakActive)
+	updateAtomicMaxFloat64(&c.peakParentRSS, b.peakParent)
+	updateAtomicMaxFloat64(&c.peakVoicevoxRSS, b.peakVV)
+	updateAtomicMaxFloat64(&c.peakOJTRSS, b.peakOJT)
+	c.windowStartUnix.CompareAndSwap(b.newStart, b.oldStart)
+}
+
+func (c *TelemetryCollector) persistFlushBatch(
+	ctx context.Context,
+	now time.Time,
+	b *windowFlushBatch,
+	rows []store.TelemetryRollupRow,
+	prewarmRows []store.PrewarmTelemetryRollupRow,
+) (firstErr error, rollupFailed bool) {
+	if len(rows) > 0 {
+		if err := c.store.InsertTelemetryRollup(ctx, rows); err != nil {
+			c.logger.Warn("failed to persist tts telemetry rollup", slog.Any("err", err))
+			firstErr = err
+			rollupFailed = true
+			// Restore swapped window counters so transient SQLite errors (e.g. SQLITE_BUSY) do not lose telemetry.
+			c.restoreRollupBatch(b)
+		}
+	}
+	if len(prewarmRows) > 0 {
+		if err := c.store.InsertPrewarmTelemetryRollup(ctx, prewarmRows); err != nil {
+			c.logger.Warn("failed to persist prewarm telemetry rollup", slog.Any("err", err))
+			if firstErr == nil {
 				firstErr = err
-				rollupFailed = true
-				// Restore swapped window counters so transient SQLite errors (e.g. SQLITE_BUSY) do not lose telemetry.
-				for _, name := range knownTelemetryProviders {
-					c.providers[name].restore(snaps[name])
-				}
-				if evictions > 0 {
-					c.windowEvictions.Add(evictions)
-				}
-				updateAtomicMaxInt64(&c.peakActiveVCs, peakActive)
-				updateAtomicMaxFloat64(&c.peakParentRSS, peakParent)
-				updateAtomicMaxFloat64(&c.peakVoicevoxRSS, peakVV)
-				updateAtomicMaxFloat64(&c.peakOJTRSS, peakOJT)
-				c.windowStartUnix.CompareAndSwap(newStart, oldStart)
 			}
-		}
-		if len(prewarmRows) > 0 {
-			if err := c.store.InsertPrewarmTelemetryRollup(ctx, prewarmRows); err != nil {
-				c.logger.Warn("failed to persist prewarm telemetry rollup", slog.Any("err", err))
-				if firstErr == nil {
-					firstErr = err
-				}
-				for _, src := range knownPrewarmSources {
-					c.prewarms[src].restore(prewarmSnaps[src])
-				}
-			}
-		}
-		if len(guildRows) > 0 {
-			if err := c.store.UpsertGuildUsageDaily(ctx, guildRows); err != nil {
-				c.logger.Warn("failed to persist guild usage daily rollup", slog.Any("err", err))
-				if firstErr == nil {
-					firstErr = err
-				}
-				// Merge unflushed guild usage rows back into guildPending for the next flush attempt.
-				c.guildMu.Lock()
-				for _, r := range guildRows {
-					k := guildDayKey{dayUTC: r.DayUTC, guildID: r.GuildID}
-					p := c.guildPending[k]
-					if p == nil {
-						p = &guildUsagePending{}
-						c.guildPending[k] = p
-					}
-					p.requests += r.Requests
-					p.cacheHits += r.CacheHits
-					p.errors += r.Errors
-					p.audioMsSum += r.AudioMsSum
-					p.activeVCSeconds += r.ActiveVCSeconds
-				}
-				c.guildMu.Unlock()
-			} else {
-				today := now.Format("2006-01-02")
-				yesterday := now.Add(-24 * time.Hour).Format("2006-01-02")
-				c.guildMu.Lock()
-				for _, r := range guildRows {
-					if r.DayUTC < yesterday {
-						continue
-					}
-					if c.flushedGuildsByDay[r.DayUTC] == nil {
-						c.flushedGuildsByDay[r.DayUTC] = make(map[string]struct{})
-					}
-					c.flushedGuildsByDay[r.DayUTC][r.GuildID] = struct{}{}
-				}
-				for d := range c.flushedGuildsByDay {
-					if d < yesterday && d != today {
-						delete(c.flushedGuildsByDay, d)
-					}
-				}
-				c.guildMu.Unlock()
-			}
-		}
-		c.sampleMu.Lock()
-		shouldPrune := c.lastPruneUnix == 0 || now.Unix()-c.lastPruneUnix >= int64(telemetryPruneInterval/time.Second)
-		if shouldPrune {
-			c.lastPruneUnix = now.Unix()
-		}
-		c.sampleMu.Unlock()
-		if shouldPrune {
-			cutoff := now.Add(-time.Duration(c.retentionDays) * 24 * time.Hour)
-			if _, err := c.store.PruneTelemetryRollup(ctx, cutoff); err != nil {
-				c.logger.Warn("failed to prune old tts telemetry rollups", slog.Any("err", err))
-			}
-			if _, err := c.store.PrunePrewarmTelemetryRollup(ctx, cutoff); err != nil {
-				c.logger.Warn("failed to prune old prewarm telemetry rollups", slog.Any("err", err))
-			}
-			dailyDays := max(c.retentionDays, 370)
-			dailyCutoff := now.Add(-time.Duration(dailyDays) * 24 * time.Hour)
-			if _, err := c.store.PruneGuildUsageDaily(ctx, dailyCutoff.UTC().Format("2006-01-02")); err != nil {
-				c.logger.Warn("failed to prune old guild usage daily rows", slog.Any("err", err))
-			}
-			if c.onDailyPrune != nil {
-				c.onDailyPrune(ctx, cutoff)
+			for _, src := range knownPrewarmSources {
+				c.prewarms[src].restore(b.prewarmSnaps[src])
 			}
 		}
 	}
-
-	if c.onFlush != nil {
-		c.onFlush(ctx)
+	if len(b.guildRows) > 0 {
+		if err := c.store.UpsertGuildUsageDaily(ctx, b.guildRows); err != nil {
+			c.logger.Warn("failed to persist guild usage daily rollup", slog.Any("err", err))
+			if firstErr == nil {
+				firstErr = err
+			}
+			c.guilds.restorePending(b.guildRows)
+		} else {
+			c.guilds.markFlushed(b.guildRows, now)
+		}
 	}
+	return firstErr, rollupFailed
+}
 
-	if rollupFailed {
-		return firstErr
+func (c *TelemetryCollector) pruneExpiredIfDue(ctx context.Context, now time.Time) {
+	c.sampleMu.Lock()
+	shouldPrune := c.lastPruneUnix == 0 || now.Unix()-c.lastPruneUnix >= int64(telemetryPruneInterval/time.Second)
+	if shouldPrune {
+		c.lastPruneUnix = now.Unix()
 	}
+	c.sampleMu.Unlock()
+	if !shouldPrune {
+		return
+	}
+	cutoff := now.Add(-time.Duration(c.retentionDays) * 24 * time.Hour)
+	if _, err := c.store.PruneTelemetryRollup(ctx, cutoff); err != nil {
+		c.logger.Warn("failed to prune old tts telemetry rollups", slog.Any("err", err))
+	}
+	if _, err := c.store.PrunePrewarmTelemetryRollup(ctx, cutoff); err != nil {
+		c.logger.Warn("failed to prune old prewarm telemetry rollups", slog.Any("err", err))
+	}
+	dailyDays := max(c.retentionDays, 370)
+	dailyCutoff := now.Add(-time.Duration(dailyDays) * 24 * time.Hour)
+	if _, err := c.store.PruneGuildUsageDaily(ctx, dailyCutoff.UTC().Format("2006-01-02")); err != nil {
+		c.logger.Warn("failed to prune old guild usage daily rows", slog.Any("err", err))
+	}
+	if c.onDailyPrune != nil {
+		c.onDailyPrune(ctx, cutoff)
+	}
+}
 
+func (c *TelemetryCollector) logWindowSummary(b *windowFlushBatch) {
 	var hitRate, rtf float64
-	if totalReqs > 0 {
-		hitRate = float64(totalHits) / float64(totalReqs)
+	if b.totalReqs > 0 {
+		hitRate = float64(b.totalHits) / float64(b.totalReqs)
 	}
-	if totalAudioMs > 0 {
-		rtf = float64(totalSynthMs) / float64(totalAudioMs)
+	if b.totalAudioMs > 0 {
+		rtf = float64(b.totalSynthMs) / float64(b.totalAudioMs)
 	}
 	tier := TierSleep.String()
 	if c.residency != nil {
 		tier = c.residency.Snapshot().Tier
 	}
 	c.logger.Info("tts_telemetry_window",
-		slog.Int64("window_start", oldStart),
-		slog.Int64("window_seconds", windowSec),
+		slog.Int64("window_start", b.oldStart),
+		slog.Int64("window_seconds", b.windowSec),
 		slog.String("tier", tier),
-		slog.Int64("peak_active_vcs", peakActive),
-		slog.Int64("requests", totalReqs),
-		slog.Int64("cache_hits", totalHits),
+		slog.Int64("peak_active_vcs", b.peakActive),
+		slog.Int64("requests", b.totalReqs),
+		slog.Int64("cache_hits", b.totalHits),
 		slog.Float64("cache_hit_rate", round3(hitRate)),
-		slog.Int64("errors", totalErrors),
+		slog.Int64("errors", b.totalErrors),
 		slog.Float64("rtf", round3(rtf)),
-		slog.Int64("p50_ms", estimatePercentileMs(totalHist, 0.50)),
-		slog.Int64("p95_ms", estimatePercentileMs(totalHist, 0.95)),
-		slog.Int64("vvm_loads", totalVVMLoads),
-		slog.Int64("vvm_evictions", evictions),
-		slog.Float64("peak_parent_rss_mb", round1(peakParent)),
-		slog.Float64("peak_voicevox_rss_mb", round1(peakVV)),
-		slog.Float64("peak_ojt_rss_mb", round1(peakOJT)),
+		slog.Int64("p50_ms", estimatePercentileMs(b.totalHist, 0.50)),
+		slog.Int64("p95_ms", estimatePercentileMs(b.totalHist, 0.95)),
+		slog.Int64("vvm_loads", b.totalVVMLoads),
+		slog.Int64("vvm_evictions", b.evictions),
+		slog.Float64("peak_parent_rss_mb", round1(b.peakParent)),
+		slog.Float64("peak_voicevox_rss_mb", round1(b.peakVV)),
+		slog.Float64("peak_ojt_rss_mb", round1(b.peakOJT)),
 	)
+}
+
+// FlushWindow atomically rotates the current window counters. If no VCs were active and no
+// requests occurred, it writes zero SQLite rows and emits zero log lines.
+func (c *TelemetryCollector) FlushWindow(ctx context.Context) error {
+	if c == nil {
+		return nil
+	}
+	now := c.nowFn().UTC()
+	batch := c.swapWindowBatch(now)
+
+	// Silent-when-idle invariant: zero DB writes and zero log lines when inactive.
+	if batch.isIdle() {
+		return nil
+	}
+
+	rows, prewarmRows := buildFlushRollupRows(&batch)
+
+	var firstErr error
+	rollupFailed := false
+	if c.store != nil {
+		firstErr, rollupFailed = c.persistFlushBatch(ctx, now, &batch, rows, prewarmRows)
+		c.pruneExpiredIfDue(ctx, now)
+	}
+
+	if c.onFlush != nil {
+		c.onFlush(ctx)
+	}
+	if rollupFailed {
+		return firstErr
+	}
+
+	c.logWindowSummary(&batch)
 	return firstErr
 }
 

@@ -1151,7 +1151,7 @@ func TestRouterCanonicalVol100RescaleAllProviders(t *testing.T) {
 	}
 	defer st.Close(ctx)
 
-	rescaler := &mockDualOpusRescaler{}
+	rescaler := &mockOpusRescaler{}
 	vvProv := &blockingRawProvider{name: ProviderVoicevox}
 	chibiProv := &blockingRawProvider{name: ProviderChibi}
 	ojtProv := &blockingRawProvider{name: ProviderOpenJTalk}

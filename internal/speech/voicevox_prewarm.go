@@ -133,41 +133,21 @@ func (c *VoicevoxClient) Prewarm(ctx context.Context, styleIDs []int, unclaimed 
 		return errors.New("speech: VOICEVOX_URL is not configured")
 	}
 
-	if c.supervisor == nil && c.beforeLoad != nil && (c.wakeup == nil || !c.wakeup.IsRecentlyAwake()) {
-		c.beforeLoad(ctx)
-	}
-	endActivity := c.beginActivity()
-	defer endActivity()
+	c.runBeforeLoadRemote(ctx)
+	defer c.activity.begin(c.nowFn, false)()
 
-	var gen uint64
-	if c.supervisor != nil {
-		var err error
-		gen, err = c.supervisor.ensureRunningGen(ctx)
-		if err != nil {
-			return err
-		}
-	} else if c.wakeup != nil {
-		if err := c.wakeup.EnsureAwake(ctx); err != nil {
-			return err
-		}
+	gen, err := c.ensureReadyOn(ctx, c.supervisor)
+	if err != nil {
+		return err
 	}
 
 	modelIDs, err := c.postPrewarm(ctx, styleIDs, unclaimed)
 	if err != nil {
-		if c.supervisor != nil {
-			if ctx.Err() == nil && isEmbeddedRetryable(err) {
-				if recErr := c.supervisor.RecoverFromError(ctx, gen); recErr != nil {
-					return recErr
-				}
-				modelIDs, err = c.postPrewarm(ctx, styleIDs, unclaimed)
-			}
-		} else if c.wakeup != nil && isRemoteRetryable(err) {
-			c.wakeup.MarkPossiblySleeping()
-			if wakeErr := c.wakeup.EnsureAwake(ctx); wakeErr != nil {
-				return wakeErr
-			}
-			modelIDs, err = c.postPrewarm(ctx, styleIDs, unclaimed)
+		shouldRetry, retryErr := c.prepareRetryAfterError(ctx, c.supervisor, gen, err)
+		if !shouldRetry {
+			return retryErr
 		}
+		modelIDs, err = c.postPrewarm(ctx, styleIDs, unclaimed)
 		if err != nil {
 			return err
 		}
@@ -200,19 +180,18 @@ func (c *VoicevoxClient) postPrewarm(ctx context.Context, styleIDs []int, unclai
 	reqCtx, cancel := withDefaultTimeout(ctx, defaultVoicevoxPrewarmRPCTimeout)
 	defer cancel()
 
-	bodyBytes, err := json.Marshal(prewarmRequest{
-		StyleIDs:  styleIDs,
-		Unclaimed: unclaimed,
-	})
+	req, err := newJSONRequest(
+		reqCtx,
+		http.MethodPost,
+		c.baseURL+"/v1/prewarm",
+		"voicevox /v1/prewarm",
+		prewarmRequest{StyleIDs: styleIDs, Unclaimed: unclaimed},
+		"",
+		c.applyAuth,
+	)
 	if err != nil {
 		return nil, err
 	}
-	req, err := http.NewRequestWithContext(reqCtx, http.MethodPost, c.baseURL+"/v1/prewarm", bytes.NewReader(bodyBytes))
-	if err != nil {
-		return nil, err
-	}
-	req.Header.Set("Content-Type", "application/json")
-	c.applyAuth(req)
 
 	resp, err := c.httpClient.Do(req)
 	if err != nil {
@@ -221,12 +200,7 @@ func (c *VoicevoxClient) postPrewarm(ctx context.Context, styleIDs []int, unclai
 	defer drainAndCloseBody(resp.Body)
 
 	if resp.StatusCode != http.StatusOK {
-		body, _ := io.ReadAll(io.LimitReader(resp.Body, 1024))
-		return nil, &udsHTTPError{
-			op:     "voicevox /v1/prewarm",
-			status: resp.StatusCode,
-			body:   strings.TrimSpace(string(body)),
-		}
+		return nil, readHTTPError("voicevox /v1/prewarm", resp)
 	}
 
 	var parsed prewarmResponseBody
@@ -253,30 +227,51 @@ type unloadRequest struct {
 	All bool `json:"all"`
 }
 
-// UnloadAll sends POST /v1/unload {"all": true} ONLY if voicevox-go is currently running
-// (embedded mode) or was recently awake (remote Serverless mode).
-func (c *VoicevoxClient) UnloadAll(ctx context.Context) error {
-	if c.baseURL == "" {
+// runningControlTargets returns HTTP clients for already-awake/running voicevox-go workers
+// without ever waking a sleeping process or remote server.
+func (c *VoicevoxClient) runningControlTargets() []*http.Client {
+	if c == nil || c.baseURL == "" {
 		return nil
 	}
-	var targets []*http.Client
 	if c.pool != nil {
-		for _, sup := range c.pool.RunningSupervisors() {
-			targets = append(targets, sup.HTTPClient())
-		}
-		if len(targets) == 0 {
+		sups := c.pool.RunningSupervisors()
+		if len(sups) == 0 {
 			return nil
 		}
-	} else if c.supervisor != nil {
+		targets := make([]*http.Client, 0, len(sups))
+		for _, sup := range sups {
+			targets = append(targets, sup.HTTPClient())
+		}
+		return targets
+	}
+	if c.supervisor != nil {
 		if !c.supervisor.IsRunning() {
 			return nil
 		}
-		targets = []*http.Client{c.httpClient}
-	} else {
-		if c.wakeup != nil && !c.wakeup.IsRecentlyAwake() {
-			return nil
-		}
-		targets = []*http.Client{c.httpClient}
+		return []*http.Client{c.httpClient}
+	}
+	if c.wakeup != nil && !c.wakeup.IsRecentlyAwake() {
+		return nil
+	}
+	return []*http.Client{c.httpClient}
+}
+
+func (c *VoicevoxClient) newControlRequest(ctx context.Context, method, path string, bodyBytes []byte) (*http.Request, error) {
+	req, err := http.NewRequestWithContext(ctx, method, c.baseURL+path, bytes.NewReader(bodyBytes))
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	c.applyAuth(req)
+	return req, nil
+}
+
+// UnloadAll sends POST /v1/unload {"all": true} ONLY if voicevox-go is currently running
+// (embedded mode) or was recently awake (remote Serverless mode).
+func (c *VoicevoxClient) UnloadAll(ctx context.Context) error {
+	targets := c.runningControlTargets()
+	if len(targets) == 0 {
+		return nil
 	}
 
 	reqCtx, cancel := withDefaultTimeout(ctx, defaultVoicevoxControlRPCTimeout)
@@ -288,16 +283,13 @@ func (c *VoicevoxClient) UnloadAll(ctx context.Context) error {
 	}
 	var firstErr error
 	for _, client := range targets {
-		req, err := http.NewRequestWithContext(reqCtx, http.MethodPost, c.baseURL+"/v1/unload", bytes.NewReader(bodyBytes))
+		req, err := c.newControlRequest(reqCtx, http.MethodPost, "/v1/unload", bodyBytes)
 		if err != nil {
 			if firstErr == nil {
 				firstErr = err
 			}
 			continue
 		}
-		req.Header.Set("Content-Type", "application/json")
-		c.applyAuth(req)
-
 		resp, err := client.Do(req)
 		if err != nil {
 			if firstErr == nil {
@@ -306,10 +298,10 @@ func (c *VoicevoxClient) UnloadAll(ctx context.Context) error {
 			continue
 		}
 		if resp.StatusCode != http.StatusOK {
-			body, _ := io.ReadAll(io.LimitReader(resp.Body, 1024))
+			httpErr := readHTTPError("voicevox /v1/unload", resp)
 			drainAndCloseBody(resp.Body)
 			if firstErr == nil {
-				firstErr = fmt.Errorf("voicevox /v1/unload HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(body)))
+				firstErr = httpErr
 			}
 			continue
 		}
@@ -327,28 +319,12 @@ func (c *VoicevoxClient) UnloadAll(ctx context.Context) error {
 // UpdatePoolPolicy pushes a dynamic residency policy to PUT /v1/pool/policy ONLY when
 // voicevox-go is already running (embedded) or recently awake (remote). Never wakes a sleeping server.
 func (c *VoicevoxClient) UpdatePoolPolicy(ctx context.Context, policy VoicevoxPoolPolicy) error {
-	if c == nil || c.baseURL == "" {
+	targets := c.runningControlTargets()
+	if len(targets) == 0 {
 		return nil
 	}
-	var targets []*http.Client
 	if c.pool != nil {
-		for _, sup := range c.pool.RunningSupervisors() {
-			targets = append(targets, sup.HTTPClient())
-		}
-		if len(targets) == 0 {
-			return nil
-		}
 		policy = c.pool.PolicyForWorker(policy)
-	} else if c.supervisor != nil {
-		if !c.supervisor.IsRunning() {
-			return nil
-		}
-		targets = []*http.Client{c.httpClient}
-	} else {
-		if c.wakeup != nil && !c.wakeup.IsRecentlyAwake() {
-			return nil
-		}
-		targets = []*http.Client{c.httpClient}
 	}
 
 	reqCtx, cancel := withDefaultTimeout(ctx, defaultVoicevoxControlRPCTimeout)
@@ -360,16 +336,13 @@ func (c *VoicevoxClient) UpdatePoolPolicy(ctx context.Context, policy VoicevoxPo
 	}
 	var firstErr error
 	for _, client := range targets {
-		req, err := http.NewRequestWithContext(reqCtx, http.MethodPut, c.baseURL+"/v1/pool/policy", bytes.NewReader(bodyBytes))
+		req, err := c.newControlRequest(reqCtx, http.MethodPut, "/v1/pool/policy", bodyBytes)
 		if err != nil {
 			if firstErr == nil {
 				firstErr = err
 			}
 			continue
 		}
-		req.Header.Set("Content-Type", "application/json")
-		c.applyAuth(req)
-
 		resp, err := client.Do(req)
 		if err != nil {
 			if firstErr == nil {
@@ -385,10 +358,10 @@ func (c *VoicevoxClient) UpdatePoolPolicy(ctx context.Context, policy VoicevoxPo
 			return ErrPolicyUnsupported
 		}
 		if resp.StatusCode != http.StatusOK {
-			body, _ := io.ReadAll(io.LimitReader(resp.Body, 1024))
+			httpErr := readHTTPError("voicevox PUT /v1/pool/policy", resp)
 			drainAndCloseBody(resp.Body)
 			if firstErr == nil {
-				firstErr = fmt.Errorf("voicevox PUT /v1/pool/policy HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(body)))
+				firstErr = httpErr
 			}
 			continue
 		}

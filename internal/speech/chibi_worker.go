@@ -2,9 +2,7 @@ package speech
 
 import (
 	"context"
-	"io"
 	"net/http"
-	"strings"
 )
 
 type chibiWorkerTTSRequest struct {
@@ -15,43 +13,11 @@ type chibiWorkerTTSRequest struct {
 	VolumeGain float64 `json:"volume_gain"`
 }
 
-func (p *ChibiProvider) beginWorkerActivity() func() {
-	return p.beginWorkerActivityKind(false)
-}
-
-func (p *ChibiProvider) beginWorkerSynthActivity() func() {
-	return p.beginWorkerActivityKind(true)
-}
-
-func (p *ChibiProvider) beginWorkerActivityKind(synth bool) func() {
-	now := p.nowFn()
-	p.mu.Lock()
-	p.inFlight++
-	if synth {
-		p.synthInFlight++
-	}
-	p.lastActivity = now
-	p.mu.Unlock()
-	return func() {
-		doneAt := p.nowFn()
-		p.mu.Lock()
-		if p.inFlight > 0 {
-			p.inFlight--
-		}
-		if synth && p.synthInFlight > 0 {
-			p.synthInFlight--
-		}
-		p.lastActivity = doneAt
-		p.mu.Unlock()
-	}
-}
-
 func (p *ChibiProvider) prewarmWorker(ctx context.Context) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	endActivity := p.beginWorkerActivity()
-	defer endActivity()
+	defer p.activity.begin(p.nowFn, false)()
 
 	wasRunning := p.supervisor.IsRunning()
 	gen, err := p.supervisor.ensureRunningGen(ctx)
@@ -63,10 +29,7 @@ func (p *ChibiProvider) prewarmWorker(ctx context.Context) error {
 	}
 	if err := p.postWorkerPrewarm(ctx); err != nil {
 		if ctx.Err() == nil && isEmbeddedRetryable(err) {
-			if recErr := p.supervisor.RecoverFromError(ctx, gen); recErr != nil {
-				return recErr
-			}
-			return nil
+			return p.supervisor.RecoverFromError(ctx, gen)
 		}
 		return err
 	}
@@ -75,7 +38,7 @@ func (p *ChibiProvider) prewarmWorker(ctx context.Context) error {
 }
 
 func (p *ChibiProvider) postWorkerPrewarm(ctx context.Context) error {
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, "http://unix/v1/prewarm", nil)
+	req, err := newJSONRequest(ctx, http.MethodPost, "http://unix/v1/prewarm", "chibi /v1/prewarm", nil, "", nil)
 	if err != nil {
 		return err
 	}
@@ -85,37 +48,21 @@ func (p *ChibiProvider) postWorkerPrewarm(ctx context.Context) error {
 	}
 	defer drainAndCloseBody(resp.Body)
 	if resp.StatusCode != http.StatusOK {
-		body, _ := io.ReadAll(io.LimitReader(resp.Body, 1024))
-		return &udsHTTPError{
-			op:     "chibi /v1/prewarm",
-			status: resp.StatusCode,
-			body:   strings.TrimSpace(string(body)),
-		}
+		return readHTTPError("chibi /v1/prewarm", resp)
 	}
 	return nil
 }
 
 func (p *ChibiProvider) synthesizeViaWorker(ctx context.Context, text string, norm SynthesisRequest) ([]byte, error) {
-	endActivity := p.beginWorkerSynthActivity()
-	defer endActivity()
+	defer p.activity.begin(p.nowFn, true)()
 
 	synthStart := p.nowFn()
-	gen, err := p.supervisor.ensureRunningGen(ctx)
+	opusBlob, err := p.supervisor.doWithRetry(ctx, func(callCtx context.Context) ([]byte, error) {
+		return p.postWorkerTTS(callCtx, text, norm)
+	})
 	if err != nil {
 		return nil, err
 	}
-
-	opusBlob, err := p.postWorkerTTS(ctx, text, norm)
-	if err != nil && ctx.Err() == nil && isEmbeddedRetryable(err) {
-		if recErr := p.supervisor.RecoverFromError(ctx, gen); recErr != nil {
-			return nil, recErr
-		}
-		opusBlob, err = p.postWorkerTTS(ctx, text, norm)
-	}
-	if err != nil {
-		return nil, err
-	}
-	p.supervisor.MarkWorkSucceeded()
 	if sink := metricsSinkFromContext(ctx); sink != nil {
 		sink.SynthMs = p.nowFn().Sub(synthStart).Milliseconds()
 	}

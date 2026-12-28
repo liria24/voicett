@@ -59,45 +59,56 @@ func buildBaseWorkerEnv(opts workerEnvOptions) []string {
 	return env
 }
 
+func (s *udsProcessSupervisor) clearStartingLocked(attempt *startAttempt) bool {
+	if s.starting == attempt {
+		s.starting = nil
+	}
+	if s.state == StateStarting {
+		s.state = StateStopped
+	}
+	return s.closed
+}
+
+func (s *udsProcessSupervisor) abortPreSpawn(attempt *startAttempt, err error) {
+	s.mu.Lock()
+	closed := s.clearStartingLocked(attempt)
+	s.mu.Unlock()
+	if closed {
+		attempt.err = ErrSupervisorClosed
+		return
+	}
+	attempt.err = err
+}
+
+func (s *udsProcessSupervisor) stopOrWait(ctx context.Context, mp *managedProcess, sendUnload bool) error {
+	if mp.stopStarted.CompareAndSwap(false, true) {
+		s.stopProcessWithCtx(ctx, mp, sendUnload)
+		s.CloseIdleConnections()
+		return nil
+	}
+	select {
+	case <-mp.waitDone:
+		s.CloseIdleConnections()
+		return nil
+	case <-ctx.Done():
+		s.CloseIdleConnections()
+		return ctx.Err()
+	}
+}
+
 func (s *udsProcessSupervisor) runStartup(attempt *startAttempt, attemptCtx context.Context, gen uint64) {
 	defer attempt.cancel()
 	defer close(attempt.done)
 
 	if err := attemptCtx.Err(); err != nil {
-		s.mu.Lock()
-		if s.starting == attempt {
-			s.starting = nil
-		}
-		if s.state == StateStarting {
-			s.state = StateStopped
-		}
-		closed := s.closed
-		s.mu.Unlock()
-		if closed {
-			attempt.err = ErrSupervisorClosed
-		} else {
-			attempt.err = err
-		}
+		s.abortPreSpawn(attempt, err)
 		return
 	}
 
 	if beforeStart := s.beforeStartHook(); beforeStart != nil {
 		beforeStart(attemptCtx)
 		if err := attemptCtx.Err(); err != nil {
-			s.mu.Lock()
-			if s.starting == attempt {
-				s.starting = nil
-			}
-			if s.state == StateStarting {
-				s.state = StateStopped
-			}
-			closed := s.closed
-			s.mu.Unlock()
-			if closed {
-				attempt.err = ErrSupervisorClosed
-			} else {
-				attempt.err = err
-			}
+			s.abortPreSpawn(attempt, err)
 			return
 		}
 	}
@@ -105,13 +116,8 @@ func (s *udsProcessSupervisor) runStartup(attempt *startAttempt, attemptCtx cont
 	mp, err := s.spawnProcess(gen)
 	if err != nil {
 		s.mu.Lock()
-		if s.starting == attempt {
-			s.starting = nil
-		}
-		if s.state == StateStarting {
-			s.state = StateStopped
-		}
-		if !s.closed && attemptCtx.Err() == nil {
+		closed := s.clearStartingLocked(attempt)
+		if !closed && attemptCtx.Err() == nil {
 			s.recordFailureLocked()
 		}
 		s.mu.Unlock()
@@ -133,12 +139,7 @@ func (s *udsProcessSupervisor) runStartup(attempt *startAttempt, attemptCtx cont
 		// Start waitLoop strictly after s.proc = mp so fast child exit always resets s.state.
 		go s.waitLoop(mp)
 
-		if mp.stopStarted.CompareAndSwap(false, true) {
-			s.stopProcess(mp, false)
-		} else {
-			<-mp.waitDone
-		}
-		s.CloseIdleConnections()
+		_ = s.stopOrWait(context.Background(), mp, false)
 		if closed {
 			attempt.err = ErrSupervisorClosed
 		} else {
@@ -167,13 +168,7 @@ func (s *udsProcessSupervisor) runStartup(attempt *startAttempt, attemptCtx cont
 		}
 		s.mu.Unlock()
 
-		if mp.stopStarted.CompareAndSwap(false, true) {
-			s.stopProcess(mp, false)
-		} else {
-			<-mp.waitDone
-		}
-		s.CloseIdleConnections()
-
+		_ = s.stopOrWait(context.Background(), mp, false)
 		if tail := strings.TrimSpace(mp.stderr.String()); tail != "" {
 			err = fmt.Errorf("%w (stderr: %s)", err, tail)
 		}
@@ -194,12 +189,7 @@ func (s *udsProcessSupervisor) runStartup(attempt *startAttempt, attemptCtx cont
 		}
 		s.mu.Unlock()
 		if shouldStop {
-			if mp.stopStarted.CompareAndSwap(false, true) {
-				s.stopProcess(mp, false)
-			} else {
-				<-mp.waitDone
-			}
-			s.CloseIdleConnections()
+			_ = s.stopOrWait(context.Background(), mp, false)
 		}
 		attempt.err = ErrSupervisorClosed
 		return
@@ -384,10 +374,6 @@ func (s *udsProcessSupervisor) probeHealth(ctx context.Context) bool {
 	}
 	drainAndCloseBody(resp.Body)
 	return resp.StatusCode == http.StatusOK
-}
-
-func (s *udsProcessSupervisor) stopProcess(mp *managedProcess, sendUnload bool) {
-	s.stopProcessWithCtx(context.Background(), mp, sendUnload)
 }
 
 func (s *udsProcessSupervisor) stopProcessWithCtx(ctx context.Context, mp *managedProcess, sendUnload bool) {

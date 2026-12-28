@@ -8,8 +8,11 @@ import (
 	"errors"
 	"io"
 	"math"
+	"net"
 	"net/http"
 	"os"
+	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -38,6 +41,156 @@ func TestMain(m *testing.M) {
 		return
 	}
 	os.Exit(m.Run())
+}
+
+type testUDSHelperConfig struct {
+	socketEnv      string
+	pidLogEnv      string
+	idleExitEnv    string
+	watchStdinEnv  string
+	ignoreStdinEnv string
+	unloadLogEnv   string
+	stopDelayEnv   string
+	onTTS          func(w http.ResponseWriter, r *http.Request)
+	onPrewarm      func(w http.ResponseWriter, r *http.Request)
+	prewarmCounts  bool
+}
+
+func appendTestHelperLine(path, line string) {
+	if path == "" {
+		return
+	}
+	if f, err := os.OpenFile(path, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o600); err == nil {
+		_, _ = f.WriteString(line + "\n")
+		_ = f.Close()
+	}
+}
+
+func runTestUDSHelper(cfg testUDSHelperConfig) {
+	sockPath := os.Getenv(cfg.socketEnv)
+	if sockPath == "" {
+		_, _ = os.Stderr.WriteString("missing " + cfg.socketEnv + "\n")
+		os.Exit(1)
+	}
+	_ = os.MkdirAll(filepath.Dir(sockPath), 0o700)
+	_ = os.Remove(sockPath)
+
+	ln, err := net.Listen("unix", sockPath)
+	if err != nil {
+		_, _ = os.Stderr.WriteString("listen unix: " + err.Error() + "\n")
+		os.Exit(1)
+	}
+	defer func() {
+		_ = ln.Close()
+		_ = os.Remove(sockPath)
+	}()
+
+	appendTestHelperLine(os.Getenv(cfg.pidLogEnv), strconv.Itoa(os.Getpid()))
+
+	stopCh := make(chan struct{})
+	var stopOnce sync.Once
+	triggerStop := func() { stopOnce.Do(func() { close(stopCh) }) }
+
+	var draining atomic.Bool
+	var sawActivity atomic.Bool
+	var lastActivity atomic.Int64
+	lastActivity.Store(time.Now().UnixNano())
+
+	if idleStr := strings.TrimSpace(os.Getenv(cfg.idleExitEnv)); idleStr != "" {
+		if idleMs, err := strconv.Atoi(idleStr); err == nil && idleMs > 0 {
+			ttl := time.Duration(idleMs) * time.Millisecond
+			go func() {
+				ticker := time.NewTicker(15 * time.Millisecond)
+				defer ticker.Stop()
+				for {
+					select {
+					case <-stopCh:
+						return
+					case <-ticker.C:
+						if sawActivity.Load() && time.Since(time.Unix(0, lastActivity.Load())) >= ttl {
+							draining.Store(true)
+							triggerStop()
+							return
+						}
+					}
+				}
+			}()
+		}
+	}
+	if strings.EqualFold(os.Getenv(cfg.watchStdinEnv), "true") &&
+		(cfg.ignoreStdinEnv == "" || os.Getenv(cfg.ignoreStdinEnv) != "1") {
+		go func() {
+			_, _ = io.ReadAll(os.Stdin)
+			draining.Store(true)
+			triggerStop()
+		}()
+	}
+
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /health", func(w http.ResponseWriter, _ *http.Request) {
+		if draining.Load() {
+			w.WriteHeader(http.StatusServiceUnavailable)
+			_, _ = w.Write([]byte(`{"error":"worker_draining"}`))
+			return
+		}
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(`{"status":"ok"}`))
+	})
+	if cfg.onPrewarm != nil {
+		mux.HandleFunc("POST /v1/prewarm", func(w http.ResponseWriter, r *http.Request) {
+			lastActivity.Store(time.Now().UnixNano())
+			if cfg.prewarmCounts {
+				sawActivity.Store(true)
+			}
+			cfg.onPrewarm(w, r)
+		})
+	}
+	mux.HandleFunc("POST /v1/tts", func(w http.ResponseWriter, r *http.Request) {
+		lastActivity.Store(time.Now().UnixNano())
+		sawActivity.Store(true)
+		cfg.onTTS(w, r)
+	})
+	mux.HandleFunc("POST /v1/unload", func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			All          bool `json:"all"`
+			ExitWhenIdle bool `json:"exit_when_idle"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&req)
+		if cfg.unloadLogEnv != "" {
+			appendTestHelperLine(os.Getenv(cfg.unloadLogEnv), strconv.FormatBool(req.All)+":"+strconv.FormatBool(req.ExitWhenIdle))
+		}
+		if req.ExitWhenIdle {
+			draining.Store(true)
+			if cfg.stopDelayEnv != "" {
+				if delayFile := os.Getenv(cfg.stopDelayEnv); delayFile != "" {
+					if raw, rErr := os.ReadFile(delayFile); rErr == nil {
+						if ms, cErr := strconv.Atoi(strings.TrimSpace(string(raw))); cErr == nil && ms > 0 {
+							time.Sleep(time.Duration(ms) * time.Millisecond)
+						}
+					}
+				}
+			}
+			w.Header().Set("Connection", "close")
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(`{"exiting":true}`))
+			go func() {
+				time.Sleep(10 * time.Millisecond)
+				triggerStop()
+			}()
+			return
+		}
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(`{"exiting":false}`))
+	})
+
+	srv := &http.Server{Handler: mux}
+	go func() { _ = srv.Serve(ln) }()
+
+	<-stopCh
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	_ = srv.Shutdown(ctx)
+	os.Exit(0)
 }
 
 func runFakeOpenJTalkHelper() {
@@ -487,12 +640,16 @@ func (p *blockingRawProvider) SynthesizeRaw(ctx context.Context, req SynthesisRe
 }
 
 type mockOpusRescaler struct {
-	mu     sync.Mutex
-	ratios []float64
-	err    error
+	mu       sync.Mutex
+	ratios   []float64
+	calls48k atomic.Int32
+	err      error
 }
 
-func (m *mockOpusRescaler) RescaleOpus24kMono(blob []byte, gainRatio float64) ([]byte, error) {
+func (m *mockOpusRescaler) RescaleOpusMono(_ []byte, sampleRate int, gainRatio float64) ([]byte, error) {
+	if sampleRate == ExpectedSampleRate {
+		m.calls48k.Add(1)
+	}
 	m.mu.Lock()
 	m.ratios = append(m.ratios, gainRatio)
 	m.mu.Unlock()
@@ -508,14 +665,4 @@ func (m *mockOpusRescaler) RescaleOpus24kMono(blob []byte, gainRatio float64) ([
 	out.Write(hdr[:])
 	out.Write(frame)
 	return out.Bytes(), nil
-}
-
-type mockDualOpusRescaler struct {
-	mockOpusRescaler
-	calls48k atomic.Int32
-}
-
-func (m *mockDualOpusRescaler) RescaleOpus48kMono(blob []byte, gainRatio float64) ([]byte, error) {
-	m.calls48k.Add(1)
-	return m.RescaleOpus24kMono(blob, gainRatio)
 }

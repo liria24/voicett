@@ -25,16 +25,9 @@ func (s *udsProcessSupervisor) RecoverFromError(ctx context.Context, failedGen u
 	s.mu.Unlock()
 
 	if mp != nil {
-		if mp.stopStarted.CompareAndSwap(false, true) {
-			s.stopProcessWithCtx(ctx, mp, false)
-		} else {
-			select {
-			case <-mp.waitDone:
-			case <-ctx.Done():
-				return ctx.Err()
-			}
+		if err := s.stopOrWait(ctx, mp, false); err != nil {
+			return err
 		}
-		s.CloseIdleConnections()
 	}
 	if err := ctx.Err(); err != nil {
 		return err
@@ -81,15 +74,7 @@ func (s *udsProcessSupervisor) TryStopIfRunning(ctx context.Context) bool {
 	s.stoppingDone = mp.waitDone
 	s.mu.Unlock()
 
-	if mp.stopStarted.CompareAndSwap(false, true) {
-		s.stopProcessWithCtx(ctx, mp, true)
-	} else {
-		select {
-		case <-mp.waitDone:
-		case <-ctx.Done():
-		}
-	}
-	s.CloseIdleConnections()
+	_ = s.stopOrWait(ctx, mp, true)
 	return true
 }
 
@@ -126,12 +111,21 @@ func (s *udsProcessSupervisor) executeScheduledStop(timerGen uint64) {
 	s.stopTimer = nil
 	s.mu.Unlock()
 
-	if mp.stopStarted.CompareAndSwap(false, true) {
-		s.stopProcess(mp, true)
-	} else {
-		<-mp.waitDone
+	_ = s.stopOrWait(context.Background(), mp, true)
+}
+
+func (s *udsProcessSupervisor) claimProcForShutdownLocked() (*managedProcess, chan struct{}) {
+	mp := s.proc
+	waitDone := s.stoppingDone
+	if mp != nil {
+		mp.expectedStop.Store(true)
+		if s.state != StateStopping {
+			s.state = StateStopping
+			s.stoppingDone = mp.waitDone
+			waitDone = mp.waitDone
+		}
 	}
-	s.CloseIdleConnections()
+	return mp, waitDone
 }
 
 // Shutdown permanently closes the supervisor and stops any active worker subprocess.
@@ -143,16 +137,7 @@ func (s *udsProcessSupervisor) Shutdown(ctx context.Context) error {
 	if starting != nil && starting.cancel != nil {
 		starting.cancel()
 	}
-	mp := s.proc
-	waitDone := s.stoppingDone
-	if mp != nil {
-		mp.expectedStop.Store(true)
-		if s.state != StateStopping {
-			s.state = StateStopping
-			s.stoppingDone = mp.waitDone
-			waitDone = mp.waitDone
-		}
-	}
+	mp, waitDone := s.claimProcForShutdownLocked()
 	s.mu.Unlock()
 
 	if starting != nil {
@@ -165,30 +150,14 @@ func (s *udsProcessSupervisor) Shutdown(ctx context.Context) error {
 		}
 		// Refresh mp/waitDone in case runStartup finished spawning right before cancel took effect.
 		s.mu.Lock()
-		mp = s.proc
-		waitDone = s.stoppingDone
-		if mp != nil {
-			mp.expectedStop.Store(true)
-			if s.state != StateStopping {
-				s.state = StateStopping
-				s.stoppingDone = mp.waitDone
-				waitDone = mp.waitDone
-			}
-		}
+		mp, waitDone = s.claimProcForShutdownLocked()
 		s.mu.Unlock()
 	}
 
 	if mp != nil {
-		if mp.stopStarted.CompareAndSwap(false, true) {
-			s.stopProcessWithCtx(ctx, mp, true)
-		} else if waitDone != nil {
-			select {
-			case <-waitDone:
-			case <-ctx.Done():
-				killProcessBestEffort(mp)
-				s.CloseIdleConnections()
-				return ctx.Err()
-			}
+		if err := s.stopOrWait(ctx, mp, true); err != nil {
+			killProcessBestEffort(mp)
+			return err
 		}
 	} else if waitDone != nil {
 		select {

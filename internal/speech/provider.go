@@ -66,6 +66,8 @@ const (
 
 	MinNormalizedPitch = -5.0
 	MaxNormalizedPitch = 5.0
+
+	chibiOpusSampleRate = 24000
 )
 
 // ErrUnknownProvider is returned when a synthesis request specifies an unregistered provider.
@@ -74,14 +76,10 @@ var ErrUnknownProvider = errors.New("speech: unknown TTS provider")
 // ErrOpusRescaleUnsupported is returned when in-process libopus rescaling is unavailable.
 var ErrOpusRescaleUnsupported = errors.New("speech: opus rescaling unavailable without CGO/libopus")
 
-// OpusRescaler rescales a 4-byte LE length-prefixed 24 kHz mono Opus stream by linear gainRatio.
+// OpusRescaler rescales a 4-byte LE length-prefixed mono Opus stream at sampleRate
+// (e.g. 24000 or 48000 Hz) by linear gainRatio.
 type OpusRescaler interface {
-	RescaleOpus24kMono(blob []byte, gainRatio float64) ([]byte, error)
-}
-
-// OpusRescaler48k rescales a 4-byte LE length-prefixed 48 kHz mono Opus stream by linear gainRatio.
-type OpusRescaler48k interface {
-	RescaleOpus48kMono(blob []byte, gainRatio float64) ([]byte, error)
+	RescaleOpusMono(blob []byte, sampleRate int, gainRatio float64) ([]byte, error)
 }
 
 // OpusFrameRescaler progressively decodes, scales, and re-encodes individual raw Opus
@@ -93,16 +91,11 @@ type OpusFrameRescaler interface {
 	Close()
 }
 
-// StreamingOpusRescaler creates stateful per-stream 24 kHz mono OpusFrameRescaler instances
-// so non-100% volume guilds share canonical vol100 synthesis and cache without waiting for
-// full utterance synthesis completion.
+// StreamingOpusRescaler creates stateful per-stream mono OpusFrameRescaler instances at
+// sampleRate (e.g. 24000 or 48000 Hz) so non-100% volume guilds share canonical vol100
+// synthesis and cache without waiting for full utterance synthesis completion.
 type StreamingOpusRescaler interface {
-	NewFrameRescaler24kMono(gainRatio float64) (OpusFrameRescaler, error)
-}
-
-// StreamingOpusRescaler48k extends StreamingOpusRescaler for 48 kHz mono Opus streams.
-type StreamingOpusRescaler48k interface {
-	NewFrameRescaler48kMono(gainRatio float64) (OpusFrameRescaler, error)
+	NewFrameRescalerMono(sampleRate int, gainRatio float64) (OpusFrameRescaler, error)
 }
 
 // IdleDrainable is implemented by pooled native resources (such as libopus pools) that can

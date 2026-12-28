@@ -9,7 +9,6 @@ import (
 	"path/filepath"
 	"strings"
 	"time"
-	"unicode/utf8"
 
 	"github.com/liria24/voicett/internal/workerkit"
 )
@@ -22,7 +21,6 @@ const (
 	defaultIdleTTL   = 20 * time.Second
 
 	maxTextRunes = workerkit.MaxTextRunes
-	maxTextBytes = workerkit.MaxTextBytes
 
 	minSpeedScale = 0.50
 	maxSpeedScale = 2.00
@@ -101,15 +99,9 @@ func newWorkerServer(engine chibiWorkerEngine, idleTTL time.Duration, logger *sl
 
 func (s *workerServer) handler() http.Handler {
 	mux := http.NewServeMux()
-	mux.HandleFunc("GET /health", func(w http.ResponseWriter, r *http.Request) {
-		workerkit.HandleHealth(s.lifecycle, w, r)
-	})
-	mux.HandleFunc("POST /v1/prewarm", func(w http.ResponseWriter, r *http.Request) {
-		workerkit.HandlePrewarm(s.lifecycle, w, r)
-	})
-	mux.HandleFunc("POST /v1/tts", s.handleTTS)
-	mux.HandleFunc("POST /v1/unload", func(w http.ResponseWriter, r *http.Request) {
-		workerkit.HandleUnload(s.lifecycle, nil, w, r)
+	workerkit.RegisterCommonRoutes(mux, s.lifecycle, workerkit.CommonRoutesOptions{
+		EnablePrewarm: true,
+		HandleTTS:     s.handleTTS,
 	})
 	return mux
 }
@@ -126,12 +118,7 @@ func (s *workerServer) handleTTS(w http.ResponseWriter, r *http.Request) {
 	}
 
 	text := strings.TrimSpace(req.Text)
-	if text == "" {
-		workerkit.WriteJSONError(w, http.StatusBadRequest, "empty_text", "text must not be empty")
-		return
-	}
-	if utf8.RuneCountInString(text) > maxTextRunes || len(text) > maxTextBytes {
-		workerkit.WriteJSONError(w, http.StatusBadRequest, "text_too_long", "text exceeds length limit")
+	if !workerkit.ValidateTTSText(w, text) {
 		return
 	}
 
@@ -155,16 +142,7 @@ func (s *workerServer) handleTTS(w http.ResponseWriter, r *http.Request) {
 		gain,
 		opusWriter.WriteChunk,
 	)
-	if err != nil {
-		if !opusWriter.Streamed() {
-			s.logger.Error("chibi-worker synthesis failed", slog.Any("err", err))
-			workerkit.WriteJSONError(w, http.StatusInternalServerError, "synthesis_failed", "speech synthesis failed")
-		} else {
-			s.logger.Warn("chibi-worker streaming interrupted", slog.Any("err", err))
-		}
-		return
-	}
-	opusWriter.Finish()
+	workerkit.FinishOpusResponse(w, opusWriter, s.logger, "chibi-worker", err)
 }
 
 func main() {

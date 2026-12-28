@@ -68,10 +68,7 @@ type VoicevoxClient struct {
 	catalogSyncInitialBackoff time.Duration
 	catalogSyncMaxBackoff     time.Duration
 
-	activityMu       sync.Mutex
-	inFlight         int
-	synthInFlight    int
-	lastActivity     time.Time
+	activity         workerActivity
 	lastUnderrunNano atomic.Int64
 }
 
@@ -220,11 +217,22 @@ type v1TTSRequest struct {
 	Stream          bool    `json:"stream,omitempty"`
 }
 
+func buildV1TTSPayload(norm SynthesisRequest) v1TTSRequest {
+	return v1TTSRequest{
+		Text:            norm.Text,
+		StyleID:         norm.StyleID,
+		SpeedScale:      norm.SpeedScale,
+		PitchScale:      norm.PitchScale,
+		IntonationScale: 1.0,
+		VolumeScale:     EffectiveVolumeGain(norm.VolumePercent),
+		OutputFormat:    "length_prefixed_opus",
+		OpusBitrate:     defaultVoicevoxBitrate,
+		Stream:          true,
+	}
+}
+
 func (c *VoicevoxClient) activeInFlight() int {
-	c.activityMu.Lock()
-	n := c.inFlight
-	c.activityMu.Unlock()
-	return n
+	return c.activity.inFlightCount()
 }
 
 // IsAwake reports whether any voicevox-go worker is currently running (embedded) or recently awake (remote)
@@ -244,76 +252,22 @@ func (c *VoicevoxClient) IsAwake() bool {
 
 // IsBusy reports whether any real synthesis RPC is currently in flight (excluding prewarms).
 func (c *VoicevoxClient) IsBusy() bool {
-	if c == nil {
-		return false
-	}
-	c.activityMu.Lock()
-	busy := c.synthInFlight > 0
-	c.activityMu.Unlock()
-	return busy
-}
-
-func (c *VoicevoxClient) beginActivity() func() {
-	return c.beginActivityKind(false)
-}
-
-func (c *VoicevoxClient) beginSynthActivity() func() {
-	return c.beginActivityKind(true)
-}
-
-func (c *VoicevoxClient) beginActivityKind(synth bool) func() {
-	c.activityMu.Lock()
-	c.inFlight++
-	if synth {
-		c.synthInFlight++
-	}
-	c.lastActivity = c.nowFn()
-	c.activityMu.Unlock()
-	return func() {
-		c.activityMu.Lock()
-		if c.inFlight > 0 {
-			c.inFlight--
-		}
-		if synth && c.synthInFlight > 0 {
-			c.synthInFlight--
-		}
-		c.lastActivity = c.nowFn()
-		c.activityMu.Unlock()
-	}
+	return c != nil && c.activity.isBusy()
 }
 
 // TryUnloadIfIdleFor unloads/stops voicevox-go only when awake/running, idle (no in-flight requests),
 // and unused for at least minIdle. Returns true if an unload/stop was performed.
 func (c *VoicevoxClient) TryUnloadIfIdleFor(ctx context.Context, minIdle time.Duration) bool {
-	if c == nil || c.baseURL == "" {
+	if !c.IsAwake() || !c.activity.isIdleFor(c.nowFn, minIdle) {
 		return false
 	}
-	if c.pool != nil {
-		if !c.pool.IsAnyRunning() {
-			return false
-		}
-	} else if c.supervisor != nil && !c.supervisor.IsRunning() {
-		return false
-	} else if c.supervisor == nil && (c.wakeup == nil || !c.wakeup.IsRecentlyAwake()) {
-		return false
-	}
-	c.activityMu.Lock()
-	if c.inFlight > 0 || (minIdle > 0 && !c.lastActivity.IsZero() && c.nowFn().Sub(c.lastActivity) < minIdle) {
-		c.activityMu.Unlock()
-		return false
-	}
-	c.activityMu.Unlock()
-
 	if c.pool != nil {
 		return c.pool.TryStopAllIfRunning(ctx)
 	}
 	if c.supervisor != nil {
 		return c.supervisor.TryStopIfRunning(ctx)
 	}
-	if err := c.UnloadAll(ctx); err == nil {
-		return true
-	}
-	return false
+	return c.UnloadAll(ctx) == nil
 }
 
 // ScheduleIdleStop implements IdleManagedProvider.
@@ -359,6 +313,72 @@ var (
 	_ StreamingSpeechProvider = (*VoicevoxClient)(nil)
 )
 
+func (c *VoicevoxClient) runBeforeLoadRemote(ctx context.Context) {
+	if c.supervisor == nil && c.beforeLoad != nil && (c.wakeup == nil || !c.wakeup.IsRecentlyAwake()) {
+		c.beforeLoad(ctx)
+	}
+}
+
+func (c *VoicevoxClient) acquireSynthSlot(ctx context.Context, styleID int) (*VoicevoxSupervisor, *http.Client, func(succeeded bool), error) {
+	c.runBeforeLoadRemote(ctx)
+	endActivity := c.activity.begin(c.nowFn, true)
+
+	if c.pool != nil {
+		semStart := c.nowFn()
+		lease, err := c.pool.Acquire(ctx, styleID)
+		if err != nil {
+			endActivity()
+			return nil, nil, nil, err
+		}
+		if sink := metricsSinkFromContext(ctx); sink != nil {
+			sink.SemWaitMs = c.nowFn().Sub(semStart).Milliseconds()
+		}
+		return lease.Supervisor(), lease.HTTPClient(), func(ok bool) {
+			lease.Release(styleID, ok)
+			endActivity()
+		}, nil
+	}
+	if c.synthSem != nil {
+		semStart := c.nowFn()
+		select {
+		case c.synthSem <- struct{}{}:
+			if sink := metricsSinkFromContext(ctx); sink != nil {
+				sink.SemWaitMs = c.nowFn().Sub(semStart).Milliseconds()
+			}
+			return c.supervisor, c.httpClient, func(bool) {
+				<-c.synthSem
+				endActivity()
+			}, nil
+		case <-ctx.Done():
+			endActivity()
+			return nil, nil, nil, ctx.Err()
+		}
+	}
+	return c.supervisor, c.httpClient, func(bool) { endActivity() }, nil
+}
+
+// prepareRetryAfterError checks whether err is retryable for targetSup / remote wakeup and,
+// if so, recovers or wakes the backend before returning (true, nil).
+func (c *VoicevoxClient) prepareRetryAfterError(ctx context.Context, targetSup *VoicevoxSupervisor, gen uint64, err error) (bool, error) {
+	if targetSup != nil {
+		if ctx.Err() == nil && isEmbeddedRetryable(err) {
+			if recErr := targetSup.RecoverFromError(ctx, gen); recErr != nil {
+				return false, recErr
+			}
+			return true, nil
+		}
+		return false, err
+	}
+	if c.wakeup != nil && isRemoteRetryable(err) {
+		c.wakeup.MarkPossiblySleeping()
+		if wakeErr := c.wakeup.EnsureAwake(ctx); wakeErr != nil {
+			return false, wakeErr
+		}
+		return true, nil
+	}
+	return false, err
+}
+
 // SynthesizeRaw sends a 1-RTT POST /v1/tts request to voicevox-go and returns 4-byte LE
 // length-prefixed Opus frames ready for disgo voice.NewOpusReader.
 func (c *VoicevoxClient) SynthesizeRaw(ctx context.Context, req SynthesisRequest) ([]byte, error) {
@@ -367,41 +387,12 @@ func (c *VoicevoxClient) SynthesizeRaw(ctx context.Context, req SynthesisRequest
 		return nil, err
 	}
 
-	if c.supervisor == nil && c.beforeLoad != nil && (c.wakeup == nil || !c.wakeup.IsRecentlyAwake()) {
-		c.beforeLoad(ctx)
+	targetSup, targetHTTP, release, err := c.acquireSynthSlot(ctx, norm.StyleID)
+	if err != nil {
+		return nil, err
 	}
-	endActivity := c.beginSynthActivity()
-	defer endActivity()
-
-	targetSup := c.supervisor
-	targetHTTP := c.httpClient
-	var lease *VoicevoxPoolLease
 	synthOK := false
-	if c.pool != nil {
-		semStart := c.nowFn()
-		var lErr error
-		lease, lErr = c.pool.Acquire(ctx, norm.StyleID)
-		if lErr != nil {
-			return nil, lErr
-		}
-		defer func() { lease.Release(norm.StyleID, synthOK) }()
-		if sink := metricsSinkFromContext(ctx); sink != nil {
-			sink.SemWaitMs = c.nowFn().Sub(semStart).Milliseconds()
-		}
-		targetSup = lease.Supervisor()
-		targetHTTP = lease.HTTPClient()
-	} else if c.synthSem != nil {
-		semStart := c.nowFn()
-		select {
-		case c.synthSem <- struct{}{}:
-			defer func() { <-c.synthSem }()
-			if sink := metricsSinkFromContext(ctx); sink != nil {
-				sink.SemWaitMs = c.nowFn().Sub(semStart).Milliseconds()
-			}
-		case <-ctx.Done():
-			return nil, ctx.Err()
-		}
-	}
+	defer func() { release(synthOK) }()
 
 	gen, err := c.ensureReadyOn(ctx, targetSup)
 	if err != nil {
@@ -410,20 +401,11 @@ func (c *VoicevoxClient) SynthesizeRaw(ctx context.Context, req SynthesisRequest
 
 	opusBlob, modelID, err := c.postV1TTSOn(ctx, targetHTTP, norm)
 	if err != nil {
-		if targetSup != nil {
-			if ctx.Err() == nil && isEmbeddedRetryable(err) {
-				if recErr := targetSup.RecoverFromError(ctx, gen); recErr != nil {
-					return nil, recErr
-				}
-				opusBlob, modelID, err = c.postV1TTSOn(ctx, targetHTTP, norm)
-			}
-		} else if c.wakeup != nil && isRemoteRetryable(err) {
-			c.wakeup.MarkPossiblySleeping()
-			if wakeErr := c.wakeup.EnsureAwake(ctx); wakeErr != nil {
-				return nil, wakeErr
-			}
-			opusBlob, modelID, err = c.postV1TTSOn(ctx, targetHTTP, norm)
+		shouldRetry, retryErr := c.prepareRetryAfterError(ctx, targetSup, gen, err)
+		if !shouldRetry {
+			return nil, retryErr
 		}
+		opusBlob, modelID, err = c.postV1TTSOn(ctx, targetHTTP, norm)
 		if err != nil {
 			return nil, err
 		}
@@ -447,41 +429,12 @@ func (c *VoicevoxClient) SynthesizeStream(ctx context.Context, req SynthesisRequ
 		return err
 	}
 
-	if c.supervisor == nil && c.beforeLoad != nil && (c.wakeup == nil || !c.wakeup.IsRecentlyAwake()) {
-		c.beforeLoad(ctx)
+	targetSup, targetHTTP, release, err := c.acquireSynthSlot(ctx, norm.StyleID)
+	if err != nil {
+		return err
 	}
-	endActivity := c.beginSynthActivity()
-	defer endActivity()
-
-	targetSup := c.supervisor
-	targetHTTP := c.httpClient
-	var lease *VoicevoxPoolLease
 	synthOK := false
-	if c.pool != nil {
-		semStart := c.nowFn()
-		var lErr error
-		lease, lErr = c.pool.Acquire(ctx, norm.StyleID)
-		if lErr != nil {
-			return lErr
-		}
-		defer func() { lease.Release(norm.StyleID, synthOK) }()
-		if sink := metricsSinkFromContext(ctx); sink != nil {
-			sink.SemWaitMs = c.nowFn().Sub(semStart).Milliseconds()
-		}
-		targetSup = lease.Supervisor()
-		targetHTTP = lease.HTTPClient()
-	} else if c.synthSem != nil {
-		semStart := c.nowFn()
-		select {
-		case c.synthSem <- struct{}{}:
-			defer func() { <-c.synthSem }()
-			if sink := metricsSinkFromContext(ctx); sink != nil {
-				sink.SemWaitMs = c.nowFn().Sub(semStart).Milliseconds()
-			}
-		case <-ctx.Done():
-			return ctx.Err()
-		}
-	}
+	defer func() { release(synthOK) }()
 
 	gen, err := c.ensureReadyOn(ctx, targetSup)
 	if err != nil {
@@ -490,20 +443,11 @@ func (c *VoicevoxClient) SynthesizeStream(ctx context.Context, req SynthesisRequ
 
 	modelID, emittedAny, err := c.postV1TTSStreamOn(ctx, targetHTTP, norm, onFrame)
 	if err != nil && !emittedAny {
-		if targetSup != nil {
-			if ctx.Err() == nil && isEmbeddedRetryable(err) {
-				if recErr := targetSup.RecoverFromError(ctx, gen); recErr != nil {
-					return recErr
-				}
-				modelID, _, err = c.postV1TTSStreamOn(ctx, targetHTTP, norm, onFrame)
-			}
-		} else if c.wakeup != nil && isRemoteRetryable(err) {
-			c.wakeup.MarkPossiblySleeping()
-			if wakeErr := c.wakeup.EnsureAwake(ctx); wakeErr != nil {
-				return wakeErr
-			}
-			modelID, _, err = c.postV1TTSStreamOn(ctx, targetHTTP, norm, onFrame)
+		shouldRetry, retryErr := c.prepareRetryAfterError(ctx, targetSup, gen, err)
+		if !shouldRetry {
+			return retryErr
 		}
+		modelID, _, err = c.postV1TTSStreamOn(ctx, targetHTTP, norm, onFrame)
 	}
 	if err != nil {
 		return err
@@ -586,24 +530,12 @@ func (c *VoicevoxClient) postV1TTSOn(ctx context.Context, httpClient *http.Clien
 	reqCtx, cancel := withDefaultTimeout(ctx, defaultVoicevoxBufferedRPCTimeout)
 	defer cancel()
 
-	payload := v1TTSRequest{
-		Text:            norm.Text,
-		StyleID:         norm.StyleID,
-		SpeedScale:      norm.SpeedScale,
-		PitchScale:      norm.PitchScale,
-		IntonationScale: 1.0,
-		VolumeScale:     EffectiveVolumeGain(norm.VolumePercent),
-		OutputFormat:    "length_prefixed_opus",
-		OpusBitrate:     defaultVoicevoxBitrate,
-		Stream:          true,
-	}
-
 	opusBlob, hdr, trailer, err := postUDSTTS(
 		reqCtx,
 		httpClient,
 		c.baseURL+"/v1/tts",
 		"voicevox /v1/tts",
-		payload,
+		buildV1TTSPayload(norm),
 		"application/x-opus-le32, application/x-length-prefixed-opus, application/x-opus-framed",
 		c.applyAuth,
 	)
@@ -654,18 +586,6 @@ func (c *VoicevoxClient) postV1TTSStreamOn(ctx context.Context, httpClient *http
 	reqCtx, cancel := withDefaultTimeout(ctx, synthFlightMaxBudget)
 	defer cancel()
 
-	payload := v1TTSRequest{
-		Text:            norm.Text,
-		StyleID:         norm.StyleID,
-		SpeedScale:      norm.SpeedScale,
-		PitchScale:      norm.PitchScale,
-		IntonationScale: 1.0,
-		VolumeScale:     EffectiveVolumeGain(norm.VolumePercent),
-		OutputFormat:    "length_prefixed_opus",
-		OpusBitrate:     defaultVoicevoxBitrate,
-		Stream:          true,
-	}
-
 	setPrebuffer := streamPrebufferSetterFromContext(ctx)
 	var onHeader func(http.Header)
 	if setPrebuffer != nil {
@@ -694,7 +614,7 @@ func (c *VoicevoxClient) postV1TTSStreamOn(ctx context.Context, httpClient *http
 		httpClient,
 		c.baseURL+"/v1/tts",
 		"voicevox /v1/tts",
-		payload,
+		buildV1TTSPayload(norm),
 		"application/x-opus-le32, application/x-length-prefixed-opus, application/x-opus-framed",
 		c.applyAuth,
 		onHeader,

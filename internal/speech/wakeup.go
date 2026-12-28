@@ -11,23 +11,14 @@ import (
 	"strings"
 	"sync"
 	"time"
-
-	"github.com/disgoorg/snowflake/v2"
 )
 
 const (
-	// MaxGuildQueueSize bounds per-guild pending messages during Serverless cold start.
-	MaxGuildQueueSize = 32
-
 	defaultWakeupInitialDelay = 250 * time.Millisecond
 	defaultWakeupMaxDelay     = 2 * time.Second
 	defaultWakeupTimeout      = 35 * time.Second
 	defaultIdleConnTimeout    = 15 * time.Second
 	defaultWakeupAwakeTTL     = 5 * time.Minute
-)
-
-var (
-	ErrGuildQueueFull = errors.New("speech: guild utterance queue full (32)")
 )
 
 // NewVoicevoxHTTPClient builds an HTTP client configured specifically for Railway Serverless
@@ -302,165 +293,4 @@ func (w *WakeupGate) probeVersion(ctx context.Context) error {
 		return fmt.Errorf("unexpected status %d", resp.StatusCode)
 	}
 	return nil
-}
-
-// UtteranceTask represents a queued TTS message (one or more prosody chunks) for synthesis/playback.
-type UtteranceTask struct {
-	MessageID snowflake.ID     `json:"message_id,omitempty"`
-	ChannelID snowflake.ID     `json:"channel_id,omitempty"`
-	Request   SynthesisRequest `json:"request"`
-	Chunks    []string         `json:"chunks"`
-}
-
-// GuildQueue is a per-guild bounded FIFO queue (capacity 32) that buffers incoming chat utterances
-// while Serverless VOICEVOX is waking up or prior audio is playing.
-type GuildQueue struct {
-	mu       sync.Mutex
-	capacity int
-	items    []UtteranceTask
-	signalCh chan struct{}
-}
-
-// NewGuildQueue initializes a GuildQueue with capacity (default 32).
-func NewGuildQueue(capacity int) *GuildQueue {
-	if capacity <= 0 {
-		capacity = MaxGuildQueueSize
-	}
-	return &GuildQueue{
-		capacity: capacity,
-		items:    make([]UtteranceTask, 0, capacity),
-		signalCh: make(chan struct{}, 1),
-	}
-}
-
-// Push appends task if below capacity; returns ErrGuildQueueFull when full.
-func (q *GuildQueue) Push(task UtteranceTask) error {
-	q.mu.Lock()
-	if len(q.items) >= q.capacity {
-		q.mu.Unlock()
-		return ErrGuildQueueFull
-	}
-	q.items = append(q.items, task)
-	q.mu.Unlock()
-
-	select {
-	case q.signalCh <- struct{}{}:
-	default:
-	}
-	return nil
-}
-
-// PushFront prepends task to the head of the queue (used when returning an unstarted
-// utterance during graceful drain so playback order is strictly preserved across handoff).
-func (q *GuildQueue) PushFront(task UtteranceTask) {
-	q.mu.Lock()
-	q.items = append(q.items, UtteranceTask{})
-	copy(q.items[1:], q.items[:len(q.items)-1])
-	q.items[0] = task
-	q.mu.Unlock()
-
-	select {
-	case q.signalCh <- struct{}{}:
-	default:
-	}
-}
-
-// Seed restores persisted pending utterances without dropping items if a prior PushFront
-// temporarily exceeded capacity (e.g. 33 items). Subsequent Push calls still enforce capacity.
-func (q *GuildQueue) Seed(tasks []UtteranceTask) {
-	if len(tasks) == 0 {
-		return
-	}
-	q.mu.Lock()
-	for _, task := range tasks {
-		if len(task.Chunks) == 0 && task.Request.Text == "" {
-			continue
-		}
-		q.items = append(q.items, task)
-	}
-	hasItems := len(q.items) > 0
-	q.mu.Unlock()
-
-	if hasItems {
-		select {
-		case q.signalCh <- struct{}{}:
-		default:
-		}
-	}
-}
-
-// Snapshot returns a shallow copy of all currently buffered tasks in FIFO order without removing them.
-func (q *GuildQueue) Snapshot() []UtteranceTask {
-	q.mu.Lock()
-	defer q.mu.Unlock()
-	if len(q.items) == 0 {
-		return nil
-	}
-	out := make([]UtteranceTask, len(q.items))
-	copy(out, q.items)
-	return out
-}
-
-// Peek returns the oldest queued item without removing it, or (UtteranceTask{}, false) if empty.
-func (q *GuildQueue) Peek() (UtteranceTask, bool) {
-	q.mu.Lock()
-	defer q.mu.Unlock()
-	if len(q.items) == 0 {
-		return UtteranceTask{}, false
-	}
-	return q.items[0], true
-}
-
-// Pop removes and returns the oldest queued item, or (UtteranceTask{}, false) if empty.
-func (q *GuildQueue) Pop() (UtteranceTask, bool) {
-	q.mu.Lock()
-	defer q.mu.Unlock()
-	if len(q.items) == 0 {
-		return UtteranceTask{}, false
-	}
-	item := q.items[0]
-	// Shift and clear trailing slot to allow GC.
-	copy(q.items, q.items[1:])
-	q.items[len(q.items)-1] = UtteranceTask{}
-	q.items = q.items[:len(q.items)-1]
-	return item, true
-}
-
-// Clear drops all queued items (used on /skip or VC disconnect).
-func (q *GuildQueue) Clear() {
-	q.mu.Lock()
-	clear(q.items)
-	q.items = q.items[:0]
-	q.mu.Unlock()
-}
-
-// Len returns the number of currently buffered items.
-func (q *GuildQueue) Len() int {
-	q.mu.Lock()
-	defer q.mu.Unlock()
-	return len(q.items)
-}
-
-// WaitOrStop blocks until an item is available, stopCh is closed, or ctx is cancelled.
-// If stopCh is already closed, WaitOrStop returns immediately without popping any item.
-func (q *GuildQueue) WaitOrStop(ctx context.Context, stopCh <-chan struct{}) (UtteranceTask, bool) {
-	for {
-		if stopCh != nil {
-			select {
-			case <-stopCh:
-				return UtteranceTask{}, false
-			default:
-			}
-		}
-		if item, ok := q.Pop(); ok {
-			return item, true
-		}
-		select {
-		case <-ctx.Done():
-			return UtteranceTask{}, false
-		case <-stopCh:
-			return UtteranceTask{}, false
-		case <-q.signalCh:
-		}
-	}
 }

@@ -5,7 +5,6 @@ import (
 	"errors"
 	"log/slog"
 	"runtime/debug"
-	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -23,7 +22,6 @@ const (
 	nativeParentHeadroomMB = 128
 	maxTrackedRecentModels = 64
 	minChildBudgetMB       = 128
-	cgroupUnlimitedFloor   = int64(1) << 60
 	policyApplyTimeout     = 2 * time.Second
 )
 
@@ -174,18 +172,6 @@ func NewResidencyController(cfg ResidencyControllerConfig) *ResidencyController 
 	return c
 }
 
-func parseCgroupMemoryMax(raw string) (int64, bool) {
-	s := strings.TrimSpace(raw)
-	if s == "" || s == "max" {
-		return 0, false
-	}
-	v, err := strconv.ParseInt(s, 10, 64)
-	if err != nil || v <= 0 || v >= cgroupUnlimitedFloor {
-		return 0, false
-	}
-	return v, true
-}
-
 func computeChildBudgetMB(cgroupLimitBytes int64, parentReserveMB int) int {
 	if cgroupLimitBytes <= 0 {
 		return 0
@@ -200,16 +186,6 @@ func computeChildBudgetMB(cgroupLimitBytes int64, parentReserveMB int) int {
 		return minChildBudgetMB
 	}
 	return budget
-}
-
-func clampInt(v, lo, hi int) int {
-	if v < lo {
-		return lo
-	}
-	if v > hi {
-		return hi
-	}
-	return v
 }
 
 func (c *ResidencyController) computePolicyLocked(activeVCs int, recentVVMs int) (ResidencyTier, VoicevoxPoolPolicy) {
@@ -251,7 +227,7 @@ func (c *ResidencyController) computePolicyLocked(activeVCs int, recentVVMs int)
 		// downward slot/TTL/RSS inversion evictions.
 		policy = VoicevoxPoolPolicy{
 			BaseSlots:           2,
-			MaxSlots:            clampInt(recentVVMs, DefaultVoicevoxMaxSlots, 6),
+			MaxSlots:            min(max(recentVVMs, DefaultVoicevoxMaxSlots), 6),
 			BaseIdleTTLSeconds:  DefaultVoicevoxBaseIdleTTL.Seconds(),
 			BurstIdleTTLSeconds: DefaultVoicevoxBurstIdleTTL.Seconds(),
 			MinDwellTTLSeconds:  20,
@@ -263,7 +239,7 @@ func (c *ResidencyController) computePolicyLocked(activeVCs int, recentVVMs int)
 		tier = TierScale
 		policy = VoicevoxPoolPolicy{
 			BaseSlots:           2,
-			MaxSlots:            clampInt(recentVVMs, DefaultVoicevoxMaxSlots, 10),
+			MaxSlots:            min(max(recentVVMs, DefaultVoicevoxMaxSlots), 10),
 			BaseIdleTTLSeconds:  DefaultVoicevoxBaseIdleTTL.Seconds(),
 			BurstIdleTTLSeconds: DefaultVoicevoxBurstIdleTTL.Seconds(),
 			MinDwellTTLSeconds:  20,
@@ -332,16 +308,40 @@ func (c *ResidencyController) schedulePruneLocked(now time.Time) {
 	if c.pruneTimer != nil && c.pruneTarget.Equal(target) {
 		return
 	}
-	delay := target.Sub(now) + time.Millisecond
-	if delay < time.Millisecond {
-		delay = time.Millisecond
-	}
+	delay := max(target.Sub(now)+time.Millisecond, time.Millisecond)
 	c.cancelPruneTimerLocked()
 	c.pruneTarget = target
 	gen := c.pruneGen
 	c.pruneTimer = time.AfterFunc(delay, func() {
 		c.runDeferredPrune(gen)
 	})
+}
+
+func (c *ResidencyController) reconcilePolicyLocked(allowPromote bool) {
+	targetTier, targetPolicy := c.computePolicyLocked(c.activeVCs, len(c.recentModels))
+	isPromotion := c.tier == TierSleep || targetTier > c.tier || (targetTier == c.tier && targetPolicy.MaxSlots > c.currentPolicy.MaxSlots)
+	isDemotion := targetTier < c.tier || (targetTier == c.tier && targetPolicy.MaxSlots < c.currentPolicy.MaxSlots)
+
+	if isDemotion {
+		c.scheduleDemoteLocked()
+		return
+	}
+	if !allowPromote {
+		return
+	}
+	c.cancelDemoteTimerLocked()
+	if isPromotion {
+		changed := targetTier != c.tier || targetPolicy != c.currentPolicy
+		c.tier = targetTier
+		c.currentPolicy = targetPolicy
+		if changed || !c.hasAppliedPolicy || c.lastAppliedPolicy != targetPolicy {
+			c.dispatchPolicyAsyncLocked(targetPolicy)
+		}
+		return
+	}
+	if !c.hasAppliedPolicy || c.lastAppliedPolicy != c.currentPolicy {
+		c.dispatchPolicyAsyncLocked(c.currentPolicy)
+	}
 }
 
 func (c *ResidencyController) runDeferredPrune(gen uint64) {
@@ -355,10 +355,7 @@ func (c *ResidencyController) runDeferredPrune(gen uint64) {
 	now := c.nowFn()
 	c.pruneRecentLocked(now)
 	if c.activeVCs > 0 {
-		targetTier, targetPolicy := c.computePolicyLocked(c.activeVCs, len(c.recentModels))
-		if targetTier < c.tier || (targetTier == c.tier && targetPolicy.MaxSlots < c.currentPolicy.MaxSlots) {
-			c.scheduleDemoteLocked()
-		}
+		c.reconcilePolicyLocked(false)
 		if len(c.recentModels) > 0 {
 			c.schedulePruneLocked(now)
 		}
@@ -389,8 +386,7 @@ func (c *ResidencyController) runDeferredDemote(gen uint64) {
 	changed := targetTier != c.tier || targetPolicy != c.currentPolicy
 	c.tier = targetTier
 	c.currentPolicy = targetPolicy
-	shouldApply := changed && targetTier != TierSleep
-	if shouldApply {
+	if changed && targetTier != TierSleep {
 		c.dispatchPolicyAsyncLocked(targetPolicy)
 	}
 	c.mu.Unlock()
@@ -466,9 +462,9 @@ func (c *ResidencyController) OnSessionsChanged(activeVCs int) {
 	now := c.nowFn()
 	c.activeVCs = activeVCs
 	c.pruneRecentLocked(now)
-	targetTier, targetPolicy := c.computePolicyLocked(c.activeVCs, len(c.recentModels))
 
 	if activeVCs == 0 {
+		_, targetPolicy := c.computePolicyLocked(0, len(c.recentModels))
 		c.cancelDemoteTimerLocked()
 		c.cancelPruneTimerLocked()
 		c.tier = TierSleep
@@ -481,29 +477,7 @@ func (c *ResidencyController) OnSessionsChanged(activeVCs int) {
 	if len(c.recentModels) > 0 && c.pruneTimer == nil {
 		c.schedulePruneLocked(now)
 	}
-
-	if c.tier == TierSleep || targetTier > c.tier || (targetTier == c.tier && targetPolicy.MaxSlots > c.currentPolicy.MaxSlots) {
-		c.cancelDemoteTimerLocked()
-		changed := targetTier != c.tier || targetPolicy != c.currentPolicy
-		c.tier = targetTier
-		c.currentPolicy = targetPolicy
-		if changed || !c.hasAppliedPolicy || c.lastAppliedPolicy != targetPolicy {
-			c.dispatchPolicyAsyncLocked(targetPolicy)
-		}
-		c.mu.Unlock()
-		return
-	}
-
-	if targetTier < c.tier || (targetTier == c.tier && targetPolicy.MaxSlots < c.currentPolicy.MaxSlots) {
-		c.scheduleDemoteLocked()
-		c.mu.Unlock()
-		return
-	}
-
-	c.cancelDemoteTimerLocked()
-	if !c.hasAppliedPolicy || c.lastAppliedPolicy != c.currentPolicy {
-		c.dispatchPolicyAsyncLocked(c.currentPolicy)
-	}
+	c.reconcilePolicyLocked(true)
 	c.mu.Unlock()
 }
 
@@ -537,17 +511,7 @@ func (c *ResidencyController) RecordVoicevoxModel(modelKey string) {
 	c.recentModels[key] = now
 
 	if c.activeVCs > 0 {
-		targetTier, targetPolicy := c.computePolicyLocked(c.activeVCs, len(c.recentModels))
-		if targetTier >= c.tier && targetPolicy.MaxSlots > c.currentPolicy.MaxSlots {
-			c.cancelDemoteTimerLocked()
-			c.tier = targetTier
-			c.currentPolicy = targetPolicy
-			c.dispatchPolicyAsyncLocked(targetPolicy)
-		} else if targetTier < c.tier || (targetTier == c.tier && targetPolicy.MaxSlots < c.currentPolicy.MaxSlots) {
-			c.scheduleDemoteLocked()
-		} else if !c.hasAppliedPolicy || c.lastAppliedPolicy != c.currentPolicy {
-			c.dispatchPolicyAsyncLocked(c.currentPolicy)
-		}
+		c.reconcilePolicyLocked(true)
 		c.schedulePruneLocked(now)
 	}
 	c.mu.Unlock()

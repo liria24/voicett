@@ -148,15 +148,15 @@ func TestCGOOpusRescale24kMono(t *testing.T) {
 	}
 
 	// Unity gain fast path returns exact identical bytes without allocating decoder.
-	sameBlob, err := enc.RescaleOpus24kMono(baseBlob, 1.0)
+	sameBlob, err := enc.RescaleOpusMono(baseBlob, chibiOpusSampleRate, 1.0)
 	if err != nil || !bytes.Equal(sameBlob, baseBlob) {
 		t.Fatalf("expected unity gain fast path identical bytes, err=%v", err)
 	}
 
 	// Half gain & 1.5x gain preserve frame count and decode cleanly.
-	halfBlob, err := enc.RescaleOpus24kMono(baseBlob, 0.5)
+	halfBlob, err := enc.RescaleOpusMono(baseBlob, chibiOpusSampleRate, 0.5)
 	if err != nil {
-		t.Fatalf("RescaleOpus24kMono(0.5): %v", err)
+		t.Fatalf("RescaleOpusMono(24k, 0.5): %v", err)
 	}
 	if got := countLE32OpusFrames(t, halfBlob); got != baseFrames {
 		t.Fatalf("half gain frame count = %d, want %d", got, baseFrames)
@@ -165,17 +165,17 @@ func TestCGOOpusRescale24kMono(t *testing.T) {
 		t.Fatal("expected 0.5x rescaled opus stream to differ from base stream")
 	}
 
-	boostBlob, err := enc.RescaleOpus24kMono(baseBlob, 1.5)
+	boostBlob, err := enc.RescaleOpusMono(baseBlob, chibiOpusSampleRate, 1.5)
 	if err != nil {
-		t.Fatalf("RescaleOpus24kMono(1.5): %v", err)
+		t.Fatalf("RescaleOpusMono(24k, 1.5): %v", err)
 	}
 	if got := countLE32OpusFrames(t, boostBlob); got != baseFrames {
 		t.Fatalf("1.5x gain frame count = %d, want %d", got, baseFrames)
 	}
 
-	zeroBlob, err := enc.RescaleOpus24kMono(baseBlob, 0)
+	zeroBlob, err := enc.RescaleOpusMono(baseBlob, chibiOpusSampleRate, 0)
 	if err != nil {
-		t.Fatalf("RescaleOpus24kMono(0): %v", err)
+		t.Fatalf("RescaleOpusMono(24k, 0): %v", err)
 	}
 	if got := countLE32OpusFrames(t, zeroBlob); got != baseFrames {
 		t.Fatalf("zero gain frame count = %d, want %d", got, baseFrames)
@@ -198,8 +198,8 @@ func TestCGOOpusRescale48kMonoAndDrainIdle(t *testing.T) {
 	enc := NewOpusEncoder().(*cgoOpusEncoder)
 	defer func() { _ = enc.Close() }()
 
-	if _, ok := any(enc).(OpusRescaler48k); !ok {
-		t.Fatal("expected *cgoOpusEncoder to implement OpusRescaler48k")
+	if _, ok := any(enc).(OpusRescaler); !ok {
+		t.Fatal("expected *cgoOpusEncoder to implement OpusRescaler")
 	}
 	if _, ok := any(enc).(IdleDrainable); !ok {
 		t.Fatal("expected *cgoOpusEncoder to implement IdleDrainable")
@@ -220,9 +220,9 @@ func TestCGOOpusRescale48kMonoAndDrainIdle(t *testing.T) {
 		t.Fatalf("expected 6 frames, got %d", got)
 	}
 
-	halfBlob, err := enc.RescaleOpus48kMono(baseBlob, 0.5)
+	halfBlob, err := enc.RescaleOpusMono(baseBlob, ExpectedSampleRate, 0.5)
 	if err != nil {
-		t.Fatalf("RescaleOpus48kMono(0.5): %v", err)
+		t.Fatalf("RescaleOpusMono(48k, 0.5): %v", err)
 	}
 	if got := countLE32OpusFrames(t, halfBlob); got != 6 {
 		t.Fatalf("expected 6 rescaled 48k frames, got %d", got)
@@ -239,8 +239,8 @@ func TestCGOOpusRescale48kMonoAndDrainIdle(t *testing.T) {
 	if len(enc.monoPool) != 0 || len(enc.mono24kPool) != 0 || len(enc.dec24kPool) != 0 || len(enc.dec48kPool) != 0 {
 		t.Fatalf("expected all pools empty after DrainIdle")
 	}
-	if _, err := enc.RescaleOpus48kMono(baseBlob, 0.75); err != nil {
-		t.Fatalf("RescaleOpus48kMono after DrainIdle must repopulate pool cleanly: %v", err)
+	if _, err := enc.RescaleOpusMono(baseBlob, ExpectedSampleRate, 0.75); err != nil {
+		t.Fatalf("RescaleOpusMono(48k) after DrainIdle must repopulate pool cleanly: %v", err)
 	}
 	if len(enc.dec48kPool) != 1 || len(enc.monoPool) != 1 {
 		t.Fatalf("expected pools repopulated after DrainIdle, got dec48=%d mono=%d", len(enc.dec48kPool), len(enc.monoPool))
@@ -267,9 +267,9 @@ func TestCGOOpusOutputCapacityTrimmedAndHugeGainClamped(t *testing.T) {
 
 	// Huge finite gainRatio must clamp cleanly without int64 overflow (PIPE-13).
 	blob := encodeSine24kMono(t, enc, 500, 0.25)
-	rescaledFull, err := enc.RescaleOpus24kMono(blob, 1e30)
+	rescaledFull, err := enc.RescaleOpusMono(blob, chibiOpusSampleRate, 1e30)
 	if err != nil {
-		t.Fatalf("RescaleOpus24kMono huge finite gain failed: %v", err)
+		t.Fatalf("RescaleOpusMono huge finite gain failed: %v", err)
 	}
 	if got := countLE32OpusFrames(t, rescaledFull); got != 500 {
 		t.Fatalf("expected 500 frames after huge gain rescale, got %d", got)
@@ -314,30 +314,27 @@ func TestCGOStreamingOpusFrameRescalerParityAndLifecycle(t *testing.T) {
 	if _, ok := any(enc).(StreamingOpusRescaler); !ok {
 		t.Fatal("expected *cgoOpusEncoder to implement StreamingOpusRescaler")
 	}
-	if _, ok := any(enc).(StreamingOpusRescaler48k); !ok {
-		t.Fatal("expected *cgoOpusEncoder to implement StreamingOpusRescaler48k")
-	}
 
 	// Reject invalid gains.
 	for _, bad := range []float64{-0.1, math.NaN(), math.Inf(1)} {
-		if _, err := enc.NewFrameRescaler24kMono(bad); err == nil {
+		if _, err := enc.NewFrameRescalerMono(chibiOpusSampleRate, bad); err == nil {
 			t.Fatalf("expected error for invalid 24k gain %v", bad)
 		}
-		if _, err := enc.NewFrameRescaler48kMono(bad); err == nil {
+		if _, err := enc.NewFrameRescalerMono(ExpectedSampleRate, bad); err == nil {
 			t.Fatalf("expected error for invalid 48k gain %v", bad)
 		}
 	}
 
-	// 1. 24 kHz mono exact bit-for-bit parity against RescaleOpus24kMono.
+	// 1. 24 kHz mono exact bit-for-bit parity against RescaleOpusMono.
 	blob24 := encodeSine24kMono(t, enc, 10, 0.4)
 	for _, gain := range []float64{0.0, 0.5, 1.0, 1.5} {
-		want, err := enc.RescaleOpus24kMono(blob24, gain)
+		want, err := enc.RescaleOpusMono(blob24, chibiOpusSampleRate, gain)
 		if err != nil {
 			t.Fatalf("batch 24k gain=%v: %v", gain, err)
 		}
-		fr, err := enc.NewFrameRescaler24kMono(gain)
+		fr, err := enc.NewFrameRescalerMono(chibiOpusSampleRate, gain)
 		if err != nil {
-			t.Fatalf("NewFrameRescaler24kMono(%v): %v", gain, err)
+			t.Fatalf("NewFrameRescalerMono(24k, %v): %v", gain, err)
 		}
 		got := runFrameRescalerOverLE32(t, fr, blob24)
 		fr.Close()
@@ -347,7 +344,7 @@ func TestCGOStreamingOpusFrameRescalerParityAndLifecycle(t *testing.T) {
 		}
 	}
 
-	// 2. 48 kHz mono exact bit-for-bit parity against RescaleOpus48kMono.
+	// 2. 48 kHz mono exact bit-for-bit parity against RescaleOpusMono.
 	pcm48 := make([]byte, 6*opusFrameSamplesPerChannel*2)
 	for i := 0; i < 6*opusFrameSamplesPerChannel; i++ {
 		s := int16(12000 * math.Sin(2*math.Pi*440*float64(i)/float64(ExpectedSampleRate)))
@@ -358,13 +355,13 @@ func TestCGOStreamingOpusFrameRescalerParityAndLifecycle(t *testing.T) {
 		t.Fatalf("EncodePCM48kMono: %v", err)
 	}
 	for _, gain := range []float64{0.0, 0.75, 1.0, 1.4} {
-		want, err := enc.RescaleOpus48kMono(blob48, gain)
+		want, err := enc.RescaleOpusMono(blob48, ExpectedSampleRate, gain)
 		if err != nil {
 			t.Fatalf("batch 48k gain=%v: %v", gain, err)
 		}
-		fr, err := enc.NewFrameRescaler48kMono(gain)
+		fr, err := enc.NewFrameRescalerMono(ExpectedSampleRate, gain)
 		if err != nil {
-			t.Fatalf("NewFrameRescaler48kMono(%v): %v", gain, err)
+			t.Fatalf("NewFrameRescalerMono(48k, %v): %v", gain, err)
 		}
 		got := runFrameRescalerOverLE32(t, fr, blob48)
 		fr.Close()
@@ -397,13 +394,13 @@ func TestCGOStreamingOpusFrameRescalerParityAndLifecycle(t *testing.T) {
 	}
 	mixed24 = append(mixed24, tail10...)
 
-	wantMixed, err := enc.RescaleOpus24kMono(mixed24, 0.65)
+	wantMixed, err := enc.RescaleOpusMono(mixed24, chibiOpusSampleRate, 0.65)
 	if err != nil {
-		t.Fatalf("batch RescaleOpus24kMono(mixed24): %v", err)
+		t.Fatalf("batch RescaleOpusMono(mixed24): %v", err)
 	}
-	frMixed, err := enc.NewFrameRescaler24kMono(0.65)
+	frMixed, err := enc.NewFrameRescalerMono(chibiOpusSampleRate, 0.65)
 	if err != nil {
-		t.Fatalf("NewFrameRescaler24kMono(0.65): %v", err)
+		t.Fatalf("NewFrameRescalerMono(24k, 0.65): %v", err)
 	}
 	var sawZeroOut, sawMultiOut, sawFlushOut bool
 	var gotMixed []byte
@@ -445,19 +442,19 @@ func TestCGOStreamingOpusFrameRescalerParityAndLifecycle(t *testing.T) {
 	}
 
 	// 4. Invalid inputs, corrupt Opus payload, huge gain clamp, -Inf rejection, and closed error semantics.
-	if _, err := enc.NewFrameRescaler24kMono(math.Inf(-1)); err == nil {
+	if _, err := enc.NewFrameRescalerMono(chibiOpusSampleRate, math.Inf(-1)); err == nil {
 		t.Fatal("expected error for -Inf gain")
 	}
-	frHuge, err := enc.NewFrameRescaler24kMono(1e30)
+	frHuge, err := enc.NewFrameRescalerMono(chibiOpusSampleRate, 1e30)
 	if err != nil {
-		t.Fatalf("NewFrameRescaler24kMono(1e30): %v", err)
+		t.Fatalf("NewFrameRescalerMono(24k, 1e30): %v", err)
 	}
 	if gotHuge := runFrameRescalerOverLE32(t, frHuge, blob24); countLE32OpusFrames(t, gotHuge) != 10 {
 		t.Fatalf("expected 10 frames after huge gain clamp, got %d", countLE32OpusFrames(t, gotHuge))
 	}
 	frHuge.Close()
 
-	frErrCheck, err := enc.NewFrameRescaler24kMono(0.75)
+	frErrCheck, err := enc.NewFrameRescalerMono(chibiOpusSampleRate, 0.75)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -482,9 +479,9 @@ func TestCGOStreamingOpusFrameRescalerParityAndLifecycle(t *testing.T) {
 	pktLen := int(binary.LittleEndian.Uint32(blob24[:4]))
 	samplePkt := append([]byte(nil), blob24[4:4+pktLen]...)
 	for range 16 {
-		fr, err := enc.NewFrameRescaler24kMono(0.75)
+		fr, err := enc.NewFrameRescalerMono(chibiOpusSampleRate, 0.75)
 		if err != nil {
-			t.Fatalf("NewFrameRescaler24kMono race: %v", err)
+			t.Fatalf("NewFrameRescalerMono race: %v", err)
 		}
 		var wg sync.WaitGroup
 		wg.Add(3)
@@ -521,9 +518,9 @@ func TestCGOStreamingOpusFrameRescalerParityAndLifecycle(t *testing.T) {
 	}
 
 	enc2 := NewOpusEncoder().(*cgoOpusEncoder)
-	openFR, err := enc2.NewFrameRescaler24kMono(0.5)
+	openFR, err := enc2.NewFrameRescalerMono(chibiOpusSampleRate, 0.5)
 	if err != nil {
-		t.Fatalf("enc2.NewFrameRescaler24kMono: %v", err)
+		t.Fatalf("enc2.NewFrameRescalerMono: %v", err)
 	}
 	if err := enc2.Close(); err != nil {
 		t.Fatalf("enc2.Close while rescaler open: %v", err)
@@ -546,17 +543,17 @@ func TestF3_StreamingRescaleBatchParityAndZeroAllocHotPath(t *testing.T) {
 	const totalFrames = 60
 	blob24 := encodeSine24kMono(t, enc, totalFrames, 0.5)
 
-	want, err := enc.RescaleOpus24kMono(blob24, 0.75)
+	want, err := enc.RescaleOpusMono(blob24, chibiOpusSampleRate, 0.75)
 	if err != nil {
-		t.Fatalf("RescaleOpus24kMono: %v", err)
+		t.Fatalf("RescaleOpusMono: %v", err)
 	}
 
 	// 1. Cached readyOpusStream via WaitPrebuffer -> single-shot batch CGO -> bit-for-bit parity + 0 alloc TryNextFrame.
-	fr, err := enc.NewFrameRescaler24kMono(0.75)
+	fr, err := enc.NewFrameRescalerMono(chibiOpusSampleRate, 0.75)
 	if err != nil {
-		t.Fatalf("NewFrameRescaler24kMono: %v", err)
+		t.Fatalf("NewFrameRescalerMono: %v", err)
 	}
-	rs := newStreamingRescaleStream(context.Background(), newReadyOpusStream(blob24, time.Now()), fr, nil)
+	rs := newStreamingRescaleStream(context.Background(), newReadyOpusStream(blob24, time.Now()), fr, nil, nil)
 	if err := rs.WaitPrebuffer(context.Background(), 24); err != nil {
 		t.Fatalf("WaitPrebuffer: %v", err)
 	}
@@ -581,15 +578,15 @@ func TestF3_StreamingRescaleBatchParityAndZeroAllocHotPath(t *testing.T) {
 	}
 	rs.Close()
 	if !bytes.Equal(got, want) {
-		t.Fatalf("F3-v2 batch streamingRescaleStream mismatch vs RescaleOpus24kMono: got=%dB want=%dB", len(got), len(want))
+		t.Fatalf("F3-v2 batch streamingRescaleStream mismatch vs RescaleOpusMono: got=%dB want=%dB", len(got), len(want))
 	}
 
 	// 2. Verify 20ms hot-path TryNextFrame() performs strictly 0 allocations.
-	frHot, err := enc.NewFrameRescaler24kMono(0.75)
+	frHot, err := enc.NewFrameRescalerMono(chibiOpusSampleRate, 0.75)
 	if err != nil {
-		t.Fatalf("NewFrameRescaler24kMono(hot): %v", err)
+		t.Fatalf("NewFrameRescalerMono(hot): %v", err)
 	}
-	rsHot := newStreamingRescaleStream(context.Background(), newReadyOpusStream(blob24, time.Now()), frHot, nil)
+	rsHot := newStreamingRescaleStream(context.Background(), newReadyOpusStream(blob24, time.Now()), frHot, nil, nil)
 	if err := rsHot.WaitPrebuffer(context.Background(), 24); err != nil {
 		t.Fatalf("WaitPrebuffer(hot): %v", err)
 	}
@@ -605,12 +602,12 @@ func TestF3_StreamingRescaleBatchParityAndZeroAllocHotPath(t *testing.T) {
 	now := time.Now()
 	flight := newStreamFlight(context.Background(), func() {}, 40, now, time.Now)
 	router := NewRouter(nil, nil, nil)
-	rd := newFlightStreamReader(router, context.Background(), "f3-test", flight, false, "", ProviderVoicevox, now)
-	frLive, err := enc.NewFrameRescaler24kMono(0.75)
+	rd := newFlightStreamReader(router, context.Background(), "f3-test", flight, nil)
+	frLive, err := enc.NewFrameRescalerMono(chibiOpusSampleRate, 0.75)
 	if err != nil {
-		t.Fatalf("NewFrameRescaler24kMono(live): %v", err)
+		t.Fatalf("NewFrameRescalerMono(live): %v", err)
 	}
-	rsLive := newStreamingRescaleStream(context.Background(), rd, frLive, nil)
+	rsLive := newStreamingRescaleStream(context.Background(), rd, frLive, nil, nil)
 
 	// Extract packets from blob24 and push in 2 slices (25 + 35).
 	var pkts [][]byte
@@ -673,11 +670,11 @@ func BenchmarkStreamingRescale(b *testing.B) {
 		b.ReportAllocs()
 		b.ResetTimer()
 		for i := 0; i < b.N; i++ {
-			fr, rErr := enc.NewFrameRescaler24kMono(0.75)
+			fr, rErr := enc.NewFrameRescalerMono(chibiOpusSampleRate, 0.75)
 			if rErr != nil {
 				b.Fatal(rErr)
 			}
-			rs := newStreamingRescaleStream(context.Background(), newReadyOpusStream(blob24, time.Now()), fr, nil)
+			rs := newStreamingRescaleStream(context.Background(), newReadyOpusStream(blob24, time.Now()), fr, nil, nil)
 			if wErr := rs.WaitPrebuffer(context.Background(), 24); wErr != nil {
 				b.Fatal(wErr)
 			}
@@ -695,11 +692,11 @@ func BenchmarkStreamingRescale(b *testing.B) {
 	})
 
 	b.Run("TryNextFrameHotPath", func(b *testing.B) {
-		fr, rErr := enc.NewFrameRescaler24kMono(0.75)
+		fr, rErr := enc.NewFrameRescalerMono(chibiOpusSampleRate, 0.75)
 		if rErr != nil {
 			b.Fatal(rErr)
 		}
-		rs := newStreamingRescaleStream(context.Background(), newReadyOpusStream(blob24, time.Now()), fr, nil)
+		rs := newStreamingRescaleStream(context.Background(), newReadyOpusStream(blob24, time.Now()), fr, nil, nil)
 		if wErr := rs.WaitPrebuffer(context.Background(), 24); wErr != nil {
 			b.Fatal(wErr)
 		}

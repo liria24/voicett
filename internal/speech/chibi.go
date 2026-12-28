@@ -8,7 +8,7 @@ import (
 	"log/slog"
 	"os"
 	"strings"
-	"sync"
+	"sync/atomic"
 	"time"
 	"unicode/utf8"
 )
@@ -52,11 +52,8 @@ type ChibiProvider struct {
 	nowFn      func() time.Time
 	logger     *slog.Logger
 
-	mu            sync.Mutex
-	inFlight      int
-	synthInFlight int
-	lastActivity  time.Time
-	closed        bool
+	activity workerActivity
+	closed   atomic.Bool
 }
 
 // NewChibiProvider creates a ChibiProvider in unloaded state (zero mapped model memory).
@@ -144,20 +141,7 @@ func (p *ChibiProvider) IsLoaded() bool {
 
 // IsBusy reports whether a Chibi synthesis call is currently in flight without waking the worker.
 func (p *ChibiProvider) IsBusy() bool {
-	if p == nil {
-		return false
-	}
-	p.mu.Lock()
-	busy := p.synthInFlight > 0
-	p.mu.Unlock()
-	return busy
-}
-
-func (p *ChibiProvider) isClosed() bool {
-	p.mu.Lock()
-	closed := p.closed
-	p.mu.Unlock()
-	return closed
+	return p != nil && p.activity.isBusy()
 }
 
 // Prewarm starts chibi-worker on demand without blocking on synthesis.
@@ -168,7 +152,7 @@ func (p *ChibiProvider) Prewarm(ctx context.Context) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	if p.isClosed() {
+	if p.closed.Load() {
 		return errors.New("chibi: provider is closed")
 	}
 	if p.supervisor == nil {
@@ -201,7 +185,7 @@ func (p *ChibiProvider) SynthesizeRaw(ctx context.Context, req SynthesisRequest)
 		return nil, ctx.Err()
 	}
 
-	if p.isClosed() {
+	if p.closed.Load() {
 		return nil, errors.New("chibi: provider is closed")
 	}
 	if p.supervisor == nil {
@@ -242,13 +226,9 @@ func (p *ChibiProvider) TryUnloadIfIdleFor(minIdle time.Duration) bool {
 	if p == nil || p.supervisor == nil || !p.supervisor.IsRunning() {
 		return false
 	}
-	p.mu.Lock()
-	if p.inFlight > 0 || (minIdle > 0 && !p.lastActivity.IsZero() && p.nowFn().Sub(p.lastActivity) < minIdle) {
-		p.mu.Unlock()
+	if !p.activity.isIdleFor(p.nowFn, minIdle) {
 		return false
 	}
-	p.mu.Unlock()
-
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	if p.supervisor.TryStopIfRunning(ctx) {
@@ -283,9 +263,7 @@ func (p *ChibiProvider) Close() error {
 	if p == nil {
 		return nil
 	}
-	p.mu.Lock()
-	p.closed = true
-	p.mu.Unlock()
+	p.closed.Store(true)
 	if p.supervisor == nil {
 		return nil
 	}

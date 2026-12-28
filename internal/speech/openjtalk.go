@@ -12,7 +12,6 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
-	"sync"
 	"time"
 	"unicode/utf8"
 )
@@ -57,10 +56,7 @@ type OpenJTalkProvider struct {
 	sem        chan struct{}
 	testEnv    []string
 	nowFn      func() time.Time
-
-	activityMu   sync.Mutex
-	inFlight     int
-	lastActivity time.Time
+	activity   workerActivity
 }
 
 // NewOpenJTalkProvider creates a bounded-concurrency Open JTalk SpeechProvider.
@@ -157,23 +153,6 @@ func (p *OpenJTalkProvider) CancelIdleStop() {
 	p.CancelScheduledStop()
 }
 
-func (p *OpenJTalkProvider) beginActivity() func() {
-	now := p.nowFn()
-	p.activityMu.Lock()
-	p.inFlight++
-	p.lastActivity = now
-	p.activityMu.Unlock()
-	return func() {
-		doneAt := p.nowFn()
-		p.activityMu.Lock()
-		if p.inFlight > 0 {
-			p.inFlight--
-		}
-		p.lastActivity = doneAt
-		p.activityMu.Unlock()
-	}
-}
-
 // TryEvictIfIdleFor stops ojt-worker only when already running, idle (no in-flight requests),
 // and unused for at least minIdle. Registered as a passive victim in EngineArbiter so Open JTalk
 // never evicts voicevox-go.
@@ -181,12 +160,9 @@ func (p *OpenJTalkProvider) TryEvictIfIdleFor(ctx context.Context, minIdle time.
 	if p == nil || p.supervisor == nil || !p.supervisor.IsRunning() {
 		return false
 	}
-	p.activityMu.Lock()
-	if p.inFlight > 0 || (minIdle > 0 && !p.lastActivity.IsZero() && p.nowFn().Sub(p.lastActivity) < minIdle) {
-		p.activityMu.Unlock()
+	if !p.activity.isIdleFor(p.nowFn, minIdle) {
 		return false
 	}
-	p.activityMu.Unlock()
 	return p.supervisor.TryStopIfRunning(ctx)
 }
 
@@ -226,8 +202,7 @@ func (p *OpenJTalkProvider) SynthesizeRaw(ctx context.Context, req SynthesisRequ
 		return nil, ctx.Err()
 	}
 
-	endActivity := p.beginActivity()
-	defer endActivity()
+	defer p.activity.begin(p.nowFn, false)()
 
 	if p.supervisor != nil {
 		start := time.Now()
@@ -322,23 +297,9 @@ func (p *OpenJTalkProvider) synthesizeViaWorker(ctx context.Context, voice OpenJ
 	runCtx, cancel := context.WithTimeout(ctx, p.timeout)
 	defer cancel()
 
-	gen, err := p.supervisor.ensureRunningGen(runCtx)
-	if err != nil {
-		return nil, err
-	}
-
-	opusBlob, err := p.postWorkerTTS(runCtx, voice, text, norm)
-	if err != nil && ctx.Err() == nil && isEmbeddedRetryable(err) {
-		if recErr := p.supervisor.RecoverFromError(runCtx, gen); recErr != nil {
-			return nil, recErr
-		}
-		opusBlob, err = p.postWorkerTTS(runCtx, voice, text, norm)
-	}
-	if err != nil {
-		return nil, err
-	}
-	p.supervisor.MarkWorkSucceeded()
-	return opusBlob, nil
+	return p.supervisor.doWithRetry(runCtx, func(callCtx context.Context) ([]byte, error) {
+		return p.postWorkerTTS(callCtx, voice, text, norm)
+	})
 }
 
 func (p *OpenJTalkProvider) postWorkerTTS(ctx context.Context, voice OpenJTalkVoice, text string, norm SynthesisRequest) ([]byte, error) {

@@ -149,22 +149,12 @@ func (p *utteranceOpusProvider) ProvideOpusFrame() ([]byte, error) {
 		p.rebufferHoldTicks = 0
 		return p.emitUnderrunTick()
 	}
-	if p.offset >= len(p.data) {
+	frame, nextOffset, err := readNextLE32OpusFrame(p.data, p.offset)
+	p.offset = nextOffset
+	if err != nil {
 		p.markDone()
-		return nil, io.EOF
+		return nil, err
 	}
-	if p.offset+4 > len(p.data) {
-		p.markDone()
-		return nil, io.ErrUnexpectedEOF
-	}
-	pktLen := int(binary.LittleEndian.Uint32(p.data[p.offset : p.offset+4]))
-	p.offset += 4
-	if pktLen <= 0 || pktLen > maxOpusPacketBytes || p.offset+pktLen > len(p.data) {
-		p.markDone()
-		return nil, io.ErrUnexpectedEOF
-	}
-	frame := p.data[p.offset : p.offset+pktLen : p.offset+pktLen]
-	p.offset += pktLen
 	p.playedFrames.Add(1)
 	return frame, nil
 }
@@ -418,4 +408,49 @@ func (s *sessionOpusProvider) Close() {
 func defaultPlaybackTimeout(opusBlob []byte) time.Duration {
 	frames := CountLE32OpusFrames(opusBlob)
 	return time.Duration(frames)*voice.OpusFrameSizeMs*time.Millisecond + 15*time.Second
+}
+
+// readNextLE32OpusFrame reads the next 4-byte LE length-prefixed Opus packet from buf at offset.
+// Returns (nil, offset, io.EOF) at end of buffer, or (nil, len(buf), io.ErrUnexpectedEOF) on corrupt framing.
+func readNextLE32OpusFrame(buf []byte, offset int) ([]byte, int, error) {
+	if offset >= len(buf) {
+		return nil, offset, io.EOF
+	}
+	if offset+4 > len(buf) {
+		return nil, len(buf), io.ErrUnexpectedEOF
+	}
+	pktLen := int(binary.LittleEndian.Uint32(buf[offset : offset+4]))
+	offset += 4
+	if pktLen <= 0 || pktLen > maxOpusPacketBytes || offset+pktLen > len(buf) {
+		return nil, len(buf), io.ErrUnexpectedEOF
+	}
+	frame := buf[offset : offset+pktLen : offset+pktLen]
+	return frame, offset + pktLen, nil
+}
+
+// CountLE32OpusFrames counts valid 4-byte LE length-prefixed Opus packets inside blob.
+func CountLE32OpusFrames(blob []byte) int {
+	offset := 0
+	frames := 0
+	for offset+4 <= len(blob) {
+		pktLen := int(binary.LittleEndian.Uint32(blob[offset : offset+4]))
+		offset += 4
+		if pktLen <= 0 || pktLen > maxOpusPacketBytes || offset+pktLen > len(blob) {
+			break
+		}
+		offset += pktLen
+		frames++
+	}
+	return frames
+}
+
+// trimBytesCap releases excess backing-array capacity when significantly over-allocated
+// so queued/cached Opus blobs do not pin multi-x headroom under GOMEMLIMIT=64MiB.
+func trimBytesCap(out []byte) []byte {
+	if cap(out) > len(out)*3/2 && cap(out)-len(out) > 4096 {
+		trimmed := make([]byte, len(out))
+		copy(trimmed, out)
+		return trimmed
+	}
+	return out
 }

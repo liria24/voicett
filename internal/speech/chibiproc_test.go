@@ -3,8 +3,6 @@ package speech
 import (
 	"context"
 	"encoding/json"
-	"io"
-	"net"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -18,141 +16,37 @@ import (
 )
 
 func runChibiHelperProcess() {
-	sockPath := os.Getenv("CHIBI_UNIX_SOCKET")
-	if sockPath == "" {
-		_, _ = os.Stderr.WriteString("missing CHIBI_UNIX_SOCKET\n")
-		os.Exit(1)
-	}
-	_ = os.MkdirAll(filepath.Dir(sockPath), 0o700)
-	_ = os.Remove(sockPath)
-
-	ln, err := net.Listen("unix", sockPath)
-	if err != nil {
-		_, _ = os.Stderr.WriteString("listen unix: " + err.Error() + "\n")
-		os.Exit(1)
-	}
-	defer func() {
-		_ = ln.Close()
-		_ = os.Remove(sockPath)
-	}()
-
-	if pidLog := os.Getenv("TEST_CHIBI_PID_LOG"); pidLog != "" {
-		if f, fErr := os.OpenFile(pidLog, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o600); fErr == nil {
-			_, _ = f.WriteString(strconv.Itoa(os.Getpid()) + "\n")
-			_ = f.Close()
-		}
-	}
-
-	stopCh := make(chan struct{})
-	var stopOnce sync.Once
-	triggerStop := func() {
-		stopOnce.Do(func() { close(stopCh) })
-	}
-
-	var draining atomic.Bool
-	var sawActivity atomic.Bool
-	var lastActivity atomic.Int64
-	lastActivity.Store(time.Now().UnixNano())
-	if idleStr := strings.TrimSpace(os.Getenv("TEST_CHIBI_IDLE_EXIT_MS")); idleStr != "" {
-		if idleMs, err := strconv.Atoi(idleStr); err == nil && idleMs > 0 {
-			ttl := time.Duration(idleMs) * time.Millisecond
-			go func() {
-				ticker := time.NewTicker(15 * time.Millisecond)
-				defer ticker.Stop()
-				for {
-					select {
-					case <-stopCh:
-						return
-					case <-ticker.C:
-						if sawActivity.Load() && time.Since(time.Unix(0, lastActivity.Load())) >= ttl {
-							draining.Store(true)
-							triggerStop()
-							return
-						}
-					}
+	runTestUDSHelper(testUDSHelperConfig{
+		socketEnv:     "CHIBI_UNIX_SOCKET",
+		pidLogEnv:     "TEST_CHIBI_PID_LOG",
+		idleExitEnv:   "TEST_CHIBI_IDLE_EXIT_MS",
+		watchStdinEnv: "CHIBI_WATCH_STDIN",
+		prewarmCounts: true,
+		onPrewarm: func(w http.ResponseWriter, _ *http.Request) {
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(`{"status":"ok"}`))
+		},
+		onTTS: func(w http.ResponseWriter, r *http.Request) {
+			if behFile := os.Getenv("TEST_CHIBI_TTS_BEHAVIOR"); behFile != "" {
+				raw, _ := os.ReadFile(behFile)
+				if strings.TrimSpace(string(raw)) == "503_once" {
+					_ = os.Remove(behFile)
+					w.Header().Set("Connection", "close")
+					w.WriteHeader(http.StatusServiceUnavailable)
+					_, _ = w.Write([]byte(`{"error":"worker_draining"}`))
+					return
 				}
-			}()
-		}
-	}
-	if strings.EqualFold(os.Getenv("CHIBI_WATCH_STDIN"), "true") {
-		go func() {
-			_, _ = io.ReadAll(os.Stdin)
-			draining.Store(true)
-			triggerStop()
-		}()
-	}
-
-	mux := http.NewServeMux()
-	mux.HandleFunc("GET /health", func(w http.ResponseWriter, _ *http.Request) {
-		if draining.Load() {
-			w.WriteHeader(http.StatusServiceUnavailable)
-			_, _ = w.Write([]byte(`{"error":"worker_draining"}`))
-			return
-		}
-		w.WriteHeader(http.StatusOK)
-		_, _ = w.Write([]byte(`{"status":"ok"}`))
-	})
-	mux.HandleFunc("POST /v1/prewarm", func(w http.ResponseWriter, _ *http.Request) {
-		lastActivity.Store(time.Now().UnixNano())
-		sawActivity.Store(true)
-		w.WriteHeader(http.StatusOK)
-		_, _ = w.Write([]byte(`{"status":"ok"}`))
-	})
-	mux.HandleFunc("POST /v1/tts", func(w http.ResponseWriter, r *http.Request) {
-		lastActivity.Store(time.Now().UnixNano())
-		sawActivity.Store(true)
-		if behFile := os.Getenv("TEST_CHIBI_TTS_BEHAVIOR"); behFile != "" {
-			raw, _ := os.ReadFile(behFile)
-			if strings.TrimSpace(string(raw)) == "503_once" {
-				_ = os.Remove(behFile)
-				w.Header().Set("Connection", "close")
-				w.WriteHeader(http.StatusServiceUnavailable)
-				_, _ = w.Write([]byte(`{"error":"worker_draining"}`))
+			}
+			var req chibiWorkerTTSRequest
+			if err := json.NewDecoder(r.Body).Decode(&req); err != nil || strings.TrimSpace(req.Text) == "" {
+				w.WriteHeader(http.StatusBadRequest)
 				return
 			}
-		}
-		var req chibiWorkerTTSRequest
-		if err := json.NewDecoder(r.Body).Decode(&req); err != nil || strings.TrimSpace(req.Text) == "" {
-			w.WriteHeader(http.StatusBadRequest)
-			return
-		}
-		if textLog := os.Getenv("TEST_CHIBI_TEXT_LOG"); textLog != "" {
-			if f, fErr := os.OpenFile(textLog, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o600); fErr == nil {
-				_, _ = f.WriteString(req.VoiceID + ":" + req.Text + "\n")
-				_ = f.Close()
-			}
-		}
-		w.Header().Set("Content-Type", "application/x-length-prefixed-opus")
-		_, _ = w.Write(makeDummyOpusLE32(2))
+			appendTestHelperLine(os.Getenv("TEST_CHIBI_TEXT_LOG"), req.VoiceID+":"+req.Text)
+			w.Header().Set("Content-Type", "application/x-length-prefixed-opus")
+			_, _ = w.Write(makeDummyOpusLE32(2))
+		},
 	})
-	mux.HandleFunc("POST /v1/unload", func(w http.ResponseWriter, r *http.Request) {
-		var req struct {
-			ExitWhenIdle bool `json:"exit_when_idle"`
-		}
-		_ = json.NewDecoder(r.Body).Decode(&req)
-		if req.ExitWhenIdle {
-			draining.Store(true)
-			w.Header().Set("Connection", "close")
-			w.WriteHeader(http.StatusOK)
-			_, _ = w.Write([]byte(`{"exiting":true}`))
-			go func() {
-				time.Sleep(10 * time.Millisecond)
-				triggerStop()
-			}()
-			return
-		}
-		w.WriteHeader(http.StatusOK)
-		_, _ = w.Write([]byte(`{"exiting":false}`))
-	})
-
-	srv := &http.Server{Handler: mux}
-	go func() { _ = srv.Serve(ln) }()
-
-	<-stopCh
-	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
-	defer cancel()
-	_ = srv.Shutdown(ctx)
-	os.Exit(0)
 }
 
 func newTestChibiSupervisor(t *testing.T, extraEnv []string, stopGrace time.Duration) *ChibiSupervisor {

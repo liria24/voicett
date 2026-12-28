@@ -2,11 +2,9 @@ package speech
 
 import (
 	"context"
-	"encoding/binary"
-	"fmt"
 	"log/slog"
+	"maps"
 	"math"
-	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -30,7 +28,6 @@ var latencyBucketBoundsMs = [latencyBucketCount]int64{
 
 type metricsSinkKey struct{}
 type telemetryGuildIDKey struct{}
-type streamPrebufferSetterKey struct{}
 
 // WithTelemetryGuildID attaches a guild ID to ctx for privacy-safe daily usage counting
 // without altering SynthesisRequest or CacheKeyV3 cross-guild cache sharing.
@@ -71,21 +68,6 @@ type SynthesisMetrics struct {
 	ModelID              string
 }
 
-func withStreamPrebufferSetter(ctx context.Context, fn func(int)) context.Context {
-	if fn == nil {
-		return ctx
-	}
-	return context.WithValue(ctx, streamPrebufferSetterKey{}, fn)
-}
-
-func streamPrebufferSetterFromContext(ctx context.Context) func(int) {
-	if ctx == nil {
-		return nil
-	}
-	fn, _ := ctx.Value(streamPrebufferSetterKey{}).(func(int))
-	return fn
-}
-
 func withMetricsSink(ctx context.Context, sink *SynthesisMetrics) context.Context {
 	if sink == nil {
 		return ctx
@@ -99,37 +81,6 @@ func metricsSinkFromContext(ctx context.Context) *SynthesisMetrics {
 	}
 	sink, _ := ctx.Value(metricsSinkKey{}).(*SynthesisMetrics)
 	return sink
-}
-
-func parseStatmRSSBytes(content string, pageSize int) (uint64, error) {
-	if pageSize <= 0 {
-		return 0, fmt.Errorf("invalid page size: %d", pageSize)
-	}
-	fields := strings.Fields(content)
-	if len(fields) < 2 {
-		return 0, fmt.Errorf("unexpected statm format: %q", strings.TrimSpace(content))
-	}
-	pages, err := strconv.ParseUint(fields[1], 10, 64)
-	if err != nil {
-		return 0, fmt.Errorf("parse resident pages from statm: %w", err)
-	}
-	return pages * uint64(pageSize), nil
-}
-
-// CountLE32OpusFrames counts valid 4-byte LE length-prefixed Opus packets inside blob.
-func CountLE32OpusFrames(blob []byte) int {
-	offset := 0
-	frames := 0
-	for offset+4 <= len(blob) {
-		pktLen := int(binary.LittleEndian.Uint32(blob[offset : offset+4]))
-		offset += 4
-		if pktLen <= 0 || pktLen > maxOpusPacketBytes || offset+pktLen > len(blob) {
-			break
-		}
-		offset += pktLen
-		frames++
-	}
-	return frames
 }
 
 func latencyBucketIndex(ms int64) int {
@@ -434,23 +385,225 @@ type guildUsagePending struct {
 	activeVCSeconds int64
 }
 
+// guildUsageLedger owns privacy-safe per-guild daily pending counters, active VC start
+// timestamps, and recently flushed guild sets so TelemetryCollector stays focused on window metrics.
+type guildUsageLedger struct {
+	mu           sync.Mutex
+	pending      map[guildDayKey]*guildUsagePending
+	activeGuilds map[string]time.Time
+	flushedByDay map[string]map[string]struct{}
+}
+
+func newGuildUsageLedger() guildUsageLedger {
+	return guildUsageLedger{
+		pending:      make(map[guildDayKey]*guildUsagePending),
+		activeGuilds: make(map[string]time.Time),
+		flushedByDay: make(map[string]map[string]struct{}),
+	}
+}
+
+func (l *guildUsageLedger) pendingEntryLocked(k guildDayKey) *guildUsagePending {
+	p := l.pending[k]
+	if p == nil {
+		p = &guildUsagePending{}
+		l.pending[k] = p
+	}
+	return p
+}
+
+func (l *guildUsageLedger) joined(guildID string, now time.Time) {
+	gid := strings.TrimSpace(guildID)
+	if gid == "" {
+		return
+	}
+	l.mu.Lock()
+	if _, exists := l.activeGuilds[gid]; !exists {
+		l.activeGuilds[gid] = now
+	}
+	l.mu.Unlock()
+}
+
+func (l *guildUsageLedger) left(guildID string, now time.Time) {
+	gid := strings.TrimSpace(guildID)
+	if gid == "" {
+		return
+	}
+	l.mu.Lock()
+	if since, ok := l.activeGuilds[gid]; ok {
+		l.creditDurationLocked(gid, since, now)
+		delete(l.activeGuilds, gid)
+	}
+	l.mu.Unlock()
+}
+
+func (l *guildUsageLedger) recordDelta(guildID, dayUTC string, reqs, hits, errs, audioMs int64) {
+	gid := strings.TrimSpace(guildID)
+	if gid == "" {
+		return
+	}
+	l.mu.Lock()
+	p := l.pendingEntryLocked(guildDayKey{dayUTC: dayUTC, guildID: gid})
+	p.requests += reqs
+	p.cacheHits += hits
+	p.errors += errs
+	p.audioMsSum += audioMs
+	l.mu.Unlock()
+}
+
+func (l *guildUsageLedger) creditActive(now time.Time) {
+	l.mu.Lock()
+	if len(l.activeGuilds) > 0 {
+		l.creditActiveLocked(now)
+	}
+	l.mu.Unlock()
+}
+
+func (l *guildUsageLedger) creditActiveLocked(now time.Time) {
+	for gid, since := range l.activeGuilds {
+		if sec := l.creditDurationLocked(gid, since, now); sec > 0 {
+			l.activeGuilds[gid] = since.Add(time.Duration(sec) * time.Second)
+		}
+	}
+}
+
+func (l *guildUsageLedger) creditDurationLocked(guildID string, since, now time.Time) int64 {
+	if guildID == "" || !now.After(since) {
+		return 0
+	}
+	sec := int64(now.Sub(since).Seconds())
+	if sec <= 0 {
+		return 0
+	}
+	p := l.pendingEntryLocked(guildDayKey{dayUTC: now.UTC().Format("2006-01-02"), guildID: guildID})
+	p.activeVCSeconds += sec
+	return sec
+}
+
+func (l *guildUsageLedger) drainPending(now time.Time) []store.GuildUsageDailyRow {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if len(l.activeGuilds) > 0 {
+		l.creditActiveLocked(now)
+	}
+	rows := make([]store.GuildUsageDailyRow, 0, len(l.pending))
+	for k, p := range l.pending {
+		if p.requests == 0 && p.errors == 0 && p.activeVCSeconds == 0 {
+			continue
+		}
+		rows = append(rows, store.GuildUsageDailyRow{
+			DayUTC:          k.dayUTC,
+			GuildID:         k.guildID,
+			Requests:        p.requests,
+			CacheHits:       p.cacheHits,
+			Errors:          p.errors,
+			AudioMsSum:      p.audioMsSum,
+			ActiveVCSeconds: p.activeVCSeconds,
+		})
+	}
+	if len(l.pending) > 0 {
+		l.pending = make(map[guildDayKey]*guildUsagePending)
+	}
+	return rows
+}
+
+func (l *guildUsageLedger) restorePending(rows []store.GuildUsageDailyRow) {
+	l.mu.Lock()
+	for _, r := range rows {
+		p := l.pendingEntryLocked(guildDayKey{dayUTC: r.DayUTC, guildID: r.GuildID})
+		p.requests += r.Requests
+		p.cacheHits += r.CacheHits
+		p.errors += r.Errors
+		p.audioMsSum += r.AudioMsSum
+		p.activeVCSeconds += r.ActiveVCSeconds
+	}
+	l.mu.Unlock()
+}
+
+func (l *guildUsageLedger) markFlushed(rows []store.GuildUsageDailyRow, now time.Time) {
+	today := now.Format("2006-01-02")
+	yesterday := now.Add(-24 * time.Hour).Format("2006-01-02")
+	l.mu.Lock()
+	for _, r := range rows {
+		if r.DayUTC < yesterday {
+			continue
+		}
+		if l.flushedByDay[r.DayUTC] == nil {
+			l.flushedByDay[r.DayUTC] = make(map[string]struct{})
+		}
+		l.flushedByDay[r.DayUTC][r.GuildID] = struct{}{}
+	}
+	for d := range l.flushedByDay {
+		if d < yesterday && d != today {
+			delete(l.flushedByDay, d)
+		}
+	}
+	l.mu.Unlock()
+}
+
+func (l *guildUsageLedger) visitPending(now time.Time, sinceDay string, fn func(k guildDayKey, p *guildUsagePending)) {
+	l.mu.Lock()
+	if len(l.activeGuilds) > 0 {
+		l.creditActiveLocked(now)
+	}
+	for k, p := range l.pending {
+		if k.dayUTC < sinceDay {
+			continue
+		}
+		fn(k, p)
+	}
+	l.mu.Unlock()
+}
+
+func (l *guildUsageLedger) mergePendingDaily(now time.Time, sinceDay string, byDay map[string]*store.DailyActivityRow) (map[string]map[string]struct{}, map[string]map[string]struct{}) {
+	pendingByDay := make(map[string]map[string]struct{})
+	flushedCopyByDay := make(map[string]map[string]struct{})
+	l.mu.Lock()
+	if len(l.activeGuilds) > 0 {
+		l.creditActiveLocked(now)
+	}
+	for k, p := range l.pending {
+		if k.dayUTC < sinceDay || (p.requests == 0 && p.errors == 0 && p.activeVCSeconds == 0) {
+			continue
+		}
+		agg := byDay[k.dayUTC]
+		if agg == nil {
+			agg = &store.DailyActivityRow{DayUTC: k.dayUTC}
+			byDay[k.dayUTC] = agg
+		}
+		agg.Requests += p.requests
+		agg.CacheHits += p.cacheHits
+		agg.Errors += p.errors
+		agg.AudioMsSum += p.audioMsSum
+		agg.ActiveVCSeconds += p.activeVCSeconds
+		if pendingByDay[k.dayUTC] == nil {
+			pendingByDay[k.dayUTC] = make(map[string]struct{})
+		}
+		pendingByDay[k.dayUTC][k.guildID] = struct{}{}
+	}
+	for day := range pendingByDay {
+		if src := l.flushedByDay[day]; len(src) > 0 {
+			flushedCopyByDay[day] = maps.Clone(src)
+		}
+	}
+	l.mu.Unlock()
+	return pendingByDay, flushedCopyByDay
+}
+
 // TelemetryCollectorConfig configures TelemetryCollector.
 type TelemetryCollectorConfig struct {
-	Store               store.TelemetryStore
-	Residency           *ResidencyController
-	VoicevoxSupervisor  *VoicevoxSupervisor
-	OpenJTalkSupervisor *OpenJTalkSupervisor
-	VoicevoxMetrics     ProcessMetricsSource
-	OpenJTalkMetrics    ProcessMetricsSource
-	ChibiMetrics        ProcessMetricsSource
-	Logger              *slog.Logger
-	Now                 func() time.Time
-	SampleInterval      time.Duration
-	RollupInterval      time.Duration
-	RetentionDays       int
-	ReadRSS             func(pid int) (float64, error)
-	OnFlush             func(ctx context.Context)
-	OnDailyPrune        func(ctx context.Context, cutoff time.Time)
+	Store            store.TelemetryStore
+	Residency        *ResidencyController
+	VoicevoxMetrics  ProcessMetricsSource
+	OpenJTalkMetrics ProcessMetricsSource
+	ChibiMetrics     ProcessMetricsSource
+	Logger           *slog.Logger
+	Now              func() time.Time
+	SampleInterval   time.Duration
+	RollupInterval   time.Duration
+	RetentionDays    int
+	ReadRSS          func(pid int) (float64, error)
+	OnFlush          func(ctx context.Context)
+	OnDailyPrune     func(ctx context.Context, cutoff time.Time)
 }
 
 // TelemetryCollector tracks lock-free per-provider TTS metrics, samples RSS strictly without
@@ -498,10 +651,7 @@ type TelemetryCollector struct {
 	rollupBackfillSince string
 	rollupBackfillByDay map[string]store.DailyActivityRow
 
-	guildMu            sync.Mutex
-	guildPending       map[guildDayKey]*guildUsagePending
-	activeGuilds       map[string]time.Time
-	flushedGuildsByDay map[string]map[string]struct{}
+	guilds guildUsageLedger
 }
 
 var knownTelemetryProviders = []string{ProviderOpenJTalk, ProviderChibi, ProviderVoicevox}
@@ -542,34 +692,23 @@ func NewTelemetryCollector(cfg TelemetryCollectorConfig) *TelemetryCollector {
 		prewarms[src] = &prewarmCounters{}
 	}
 
-	vvMetrics := cfg.VoicevoxMetrics
-	if vvMetrics == nil && cfg.VoicevoxSupervisor != nil {
-		vvMetrics = cfg.VoicevoxSupervisor
-	}
-	ojtMetrics := cfg.OpenJTalkMetrics
-	if ojtMetrics == nil && cfg.OpenJTalkSupervisor != nil {
-		ojtMetrics = cfg.OpenJTalkSupervisor
-	}
-
 	c := &TelemetryCollector{
-		store:              cfg.Store,
-		residency:          cfg.Residency,
-		vvMetrics:          vvMetrics,
-		ojtMetrics:         ojtMetrics,
-		chibiMetrics:       cfg.ChibiMetrics,
-		logger:             logger.With(slog.String("component", "tts-telemetry")),
-		nowFn:              nowFn,
-		sampleInterval:     sampleInterval,
-		rollupInterval:     rollupInterval,
-		retentionDays:      retentionDays,
-		readRSS:            readRSS,
-		onFlush:            cfg.OnFlush,
-		onDailyPrune:       cfg.OnDailyPrune,
-		providers:          providers,
-		prewarms:           prewarms,
-		guildPending:       make(map[guildDayKey]*guildUsagePending),
-		activeGuilds:       make(map[string]time.Time),
-		flushedGuildsByDay: make(map[string]map[string]struct{}),
+		store:          cfg.Store,
+		residency:      cfg.Residency,
+		vvMetrics:      cfg.VoicevoxMetrics,
+		ojtMetrics:     cfg.OpenJTalkMetrics,
+		chibiMetrics:   cfg.ChibiMetrics,
+		logger:         logger.With(slog.String("component", "tts-telemetry")),
+		nowFn:          nowFn,
+		sampleInterval: sampleInterval,
+		rollupInterval: rollupInterval,
+		retentionDays:  retentionDays,
+		readRSS:        readRSS,
+		onFlush:        cfg.OnFlush,
+		onDailyPrune:   cfg.OnDailyPrune,
+		providers:      providers,
+		prewarms:       prewarms,
+		guilds:         newGuildUsageLedger(),
 	}
 	c.windowStartUnix.Store(truncateWindowStart(nowFn().UTC(), rollupInterval).Unix())
 	return c
@@ -642,16 +781,7 @@ func (c *TelemetryCollector) ObserveGuildSessionJoined(guildID string) {
 	if c == nil {
 		return
 	}
-	gid := strings.TrimSpace(guildID)
-	if gid == "" {
-		return
-	}
-	now := c.nowFn().UTC()
-	c.guildMu.Lock()
-	if _, exists := c.activeGuilds[gid]; !exists {
-		c.activeGuilds[gid] = now
-	}
-	c.guildMu.Unlock()
+	c.guilds.joined(guildID, c.nowFn().UTC())
 }
 
 // ObserveGuildSessionLeft credits elapsed VC duration for guildID and removes it from active tracking.
@@ -659,44 +789,7 @@ func (c *TelemetryCollector) ObserveGuildSessionLeft(guildID string) {
 	if c == nil {
 		return
 	}
-	gid := strings.TrimSpace(guildID)
-	if gid == "" {
-		return
-	}
-	now := c.nowFn().UTC()
-	c.guildMu.Lock()
-	if since, ok := c.activeGuilds[gid]; ok {
-		c.creditGuildDurationLocked(gid, since, now)
-		delete(c.activeGuilds, gid)
-	}
-	c.guildMu.Unlock()
-}
-
-func (c *TelemetryCollector) creditActiveGuildsLocked(now time.Time) {
-	for gid, since := range c.activeGuilds {
-		if sec := c.creditGuildDurationLocked(gid, since, now); sec > 0 {
-			c.activeGuilds[gid] = since.Add(time.Duration(sec) * time.Second)
-		}
-	}
-}
-
-func (c *TelemetryCollector) creditGuildDurationLocked(guildID string, since, now time.Time) int64 {
-	if guildID == "" || !now.After(since) {
-		return 0
-	}
-	sec := int64(now.Sub(since).Seconds())
-	if sec <= 0 {
-		return 0
-	}
-	day := now.UTC().Format("2006-01-02")
-	k := guildDayKey{dayUTC: day, guildID: guildID}
-	p := c.guildPending[k]
-	if p == nil {
-		p = &guildUsagePending{}
-		c.guildPending[k] = p
-	}
-	p.activeVCSeconds += sec
-	return sec
+	c.guilds.left(guildID, c.nowFn().UTC())
 }
 
 // Record updates lock-free atomic counters for a completed synthesis request.
@@ -716,7 +809,7 @@ func (c *TelemetryCollector) RecordForGuild(guildID, provider string, cacheHit b
 	}
 	if err != nil {
 		pc.errors.Add(1)
-		c.recordGuildDelta(guildID, 1, boolToInt64(cacheHit), 1, 0)
+		c.guilds.recordDelta(guildID, c.nowFn().UTC().Format("2006-01-02"), 1, boolToInt64(cacheHit), 1, 0)
 		return
 	}
 
@@ -755,27 +848,7 @@ func (c *TelemetryCollector) RecordForGuild(guildID, provider string, cacheHit b
 		}
 		pc.hist[latencyBucketIndex(max(histMs, 0))].Add(1)
 	}
-	c.recordGuildDelta(guildID, 1, boolToInt64(cacheHit), 0, audioMs)
-}
-
-func (c *TelemetryCollector) recordGuildDelta(guildID string, reqs, hits, errs, audioMs int64) {
-	gid := strings.TrimSpace(guildID)
-	if gid == "" {
-		return
-	}
-	day := c.nowFn().UTC().Format("2006-01-02")
-	k := guildDayKey{dayUTC: day, guildID: gid}
-	c.guildMu.Lock()
-	p := c.guildPending[k]
-	if p == nil {
-		p = &guildUsagePending{}
-		c.guildPending[k] = p
-	}
-	p.requests += reqs
-	p.cacheHits += hits
-	p.errors += errs
-	p.audioMsSum += audioMs
-	c.guildMu.Unlock()
+	c.guilds.recordDelta(guildID, c.nowFn().UTC().Format("2006-01-02"), 1, boolToInt64(cacheHit), 0, audioMs)
 }
 
 func boolToInt64(b bool) int64 {
@@ -783,12 +856,6 @@ func boolToInt64(b bool) int64 {
 		return 1
 	}
 	return 0
-}
-
-type vvStatusTelemetry struct {
-	RSSMB       float64 `json:"rss_mb"`
-	LoadedSlots int     `json:"loaded_slots"`
-	Evictions   uint64  `json:"evictions"`
 }
 
 // SampleOnce collects parent RSS and, ONLY when subprocesses are already running, child RSS
@@ -843,11 +910,7 @@ func (c *TelemetryCollector) SampleOnce(ctx context.Context) {
 		}
 	}
 
-	c.guildMu.Lock()
-	if len(c.activeGuilds) > 0 {
-		c.creditActiveGuildsLocked(c.nowFn().UTC())
-	}
-	c.guildMu.Unlock()
+	c.guilds.creditActive(c.nowFn().UTC())
 }
 
 // SampleOnceBounded samples running processes at most once per minInterval with a bounded
