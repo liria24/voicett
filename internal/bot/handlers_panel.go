@@ -37,8 +37,12 @@ func (b *Bot) newComponentRouter() *discordx.ComponentRouter {
 	r.HandleComponent(ttsui.CustomIDJoinNoticeChangelog, b.handleJoinOpenChangelog)
 	r.HandleComponent(ttsui.CustomIDJoinOpenHelp, b.handleJoinOpenHelp)
 
-	// Changelog viewer pagination
+	// Changelog viewer pagination & official Discord release flows
 	r.HandleComponentPrefix(ttsui.CustomIDChangelogPagePrefix, b.handleChangelogPage)
+	r.HandleComponentPrefix(ttsui.CustomIDChangelogTranslatePrefix, b.handleChangelogTranslate)
+	r.HandleComponentPrefix(ttsui.CustomIDChangelogReviewPublishPrefix, b.handleChangelogReviewPublish)
+	r.HandleComponentPrefix(ttsui.CustomIDChangelogConfirmPublishPrefix, b.handleChangelogConfirmPublish)
+	r.HandleComponentPrefix(ttsui.CustomIDChangelogCancelPublishPrefix, b.handleChangelogCancelPublish)
 
 	// Voice settings card (modal-opening route marked OpensModal: true)
 	r.HandleComponentModal(ttsui.CustomIDVoiceEdit, b.handleVoiceEditOpen)

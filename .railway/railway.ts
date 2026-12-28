@@ -64,6 +64,7 @@ export default defineRailway(() => {
             PREWARM_ON_JOIN: preserve(),
             PREWARM_ON_TYPING: preserve(),
             PUBLIC_BASE_URL: preserve(),
+            WEB_SYNC_SIGNING_PRIVATE_KEY: preserve(),
         },
     });
 

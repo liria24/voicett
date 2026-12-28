@@ -89,12 +89,20 @@ type ChangelogStore interface {
 	GetChangelogByID(ctx context.Context, id int64) (*ChangelogEntry, error)
 	GetChangelogBySlug(ctx context.Context, slug string) (*ChangelogEntry, error)
 	CreateChangelog(ctx context.Context, input ChangelogUpsertInput, now time.Time) (ChangelogEntry, error)
-	UpsertChangelogBySlug(ctx context.Context, slug string, input ChangelogSlugUpsertInput, now time.Time) (ChangelogEntry, bool, error)
-	UpdateChangelog(ctx context.Context, id int64, patch ChangelogPatchInput, now time.Time) (*ChangelogEntry, error)
+	UpsertChangelogBySlug(ctx context.Context, slug string, input ChangelogSlugUpsertInput, now time.Time) (ChangelogEntry, bool, string, error)
+	UpdateChangelog(ctx context.Context, id int64, patch ChangelogPatchInput, now time.Time) (*ChangelogEntry, string, error)
+	PatchChangelogSyncMeta(ctx context.Context, id int64, patch ChangelogSyncMetaPatch) (*ChangelogEntry, error)
 	DeleteChangelog(ctx context.Context, id int64) (bool, error)
 	GetGuildChangelogSeen(ctx context.Context, guildID string) (int64, bool, error)
 	UpsertGuildChangelogSeen(ctx context.Context, guildID string, seq int64, now time.Time) error
 	RollbackGuildChangelogSeen(ctx context.Context, guildID string, expectedSeq int64, prevSeq int64, prevExisted bool, now time.Time) error
+}
+
+// OfficialServerStore abstracts voicett.db official Discord server configuration persistence.
+type OfficialServerStore interface {
+	GetOfficialServerSettings(ctx context.Context) (OfficialServerSettings, error)
+	UpsertOfficialServerSettings(ctx context.Context, input OfficialServerSettingsInput, now time.Time) (OfficialServerSettings, error)
+	ClearOfficialServerSettings(ctx context.Context) error
 }
 
 // PresenceStore abstracts voicett.db bot presence persistence.
@@ -113,5 +121,6 @@ var (
 	_ FeatureFlagStore     = (*Store)(nil)
 	_ FeedbackStore        = (*Store)(nil)
 	_ ChangelogStore       = (*Store)(nil)
+	_ OfficialServerStore  = (*Store)(nil)
 	_ PresenceStore        = (*Store)(nil)
 )

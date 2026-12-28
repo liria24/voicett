@@ -161,22 +161,30 @@ type Messages struct {
 	DisconnectedDescription string
 
 	// Changelog Discord UI
-	ChangelogNoticeTitle      string
-	ChangelogOverflowOne      string
-	ChangelogOverflowFmt      string // (count)
-	ChangelogBtnHistory       string
-	ChangelogBtnWeb           string
-	ChangelogCardTitle        string
-	ChangelogCardPageFmt      string // (total, page, totalPages)
-	ChangelogCardEmpty        string
-	ChangelogCatFeature       string
-	ChangelogCatImprovement   string
-	ChangelogCatFix           string
-	ChangelogCatAnnouncement  string
-	ChangelogDateLayout       string
-	ChangelogPagePrev         string
-	ChangelogPageNext         string
-	ChangelogFallbackJaSuffix string
+	ChangelogCollapsibleLabelOne    string
+	ChangelogCollapsibleLabelFmt    string // (count)
+	ChangelogCollapsibleDescMoreFmt string // (headline, moreCount)
+	ChangelogOverflowOne            string
+	ChangelogOverflowFmt            string // (count)
+	ChangelogBtnHistory             string
+	ChangelogBtnWeb                 string
+	ChangelogTranslateBtn           string
+	ChangelogTranslateFallbackNote  string
+	ChangelogTranslateNotFound      string
+	ChangelogReviewDenied           string
+	ChangelogReviewNotDraft         string
+	ChangelogReviewCancelled        string
+	ChangelogCardTitle              string
+	ChangelogCardPageFmt            string // (total, page, totalPages)
+	ChangelogCardEmpty              string
+	ChangelogCatFeature             string
+	ChangelogCatImprovement         string
+	ChangelogCatFix                 string
+	ChangelogCatAnnouncement        string
+	ChangelogDateLayout             string
+	ChangelogPagePrev               string
+	ChangelogPageNext               string
+	ChangelogFallbackJaSuffix       string
 
 	// /help card
 	HelpTitle           string

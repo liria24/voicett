@@ -18,28 +18,48 @@ describe.runIf(process.env.VOICETT_TEST_BUILT_WORKER === "true")("built Worker",
             items: [
                 {
                     id: 1,
-                    slug: "2026-12-ga-release",
+                    slug: "v1.0.0",
                     version: "v1.0.0",
-                    category: "feature",
+                    categories: ["feature", "improvement"],
                     title_ja: "一般提供を開始しました",
-                    summary_ja: "更新履歴ページと多言語対応を追加しました。",
-                    body_ja: "- Web で過去の更新を確認可能\n- /join で最新のお知らせを表示",
+                    body_ja:
+                        "更新履歴ページと多言語対応を追加しました。\n\n## 主な変更点\n\n- Web で過去の更新を確認可能\n- `/join` で最新のお知らせを表示",
+                    body_ja_nodes: [
+                        ["p", {}, "更新履歴ページと多言語対応を追加しました。"],
+                        ["h2", {}, "主な変更点"],
+                        [
+                            "ul",
+                            {},
+                            ["li", {}, "Web で過去の更新を確認可能"],
+                            ["li", {}, ["code", {}, "/join"], " で最新のお知らせを表示"],
+                        ],
+                    ],
                     title_en: "General availability launch",
-                    summary_en: "Added public changelog and Japanese-first localization.",
-                    body_en: "- Browse history on the web\n- See updates on /join",
+                    body_en:
+                        "Added public changelog and Japanese-first localization.\n\n## Highlights\n\n- Browse history on the web\n- See updates on `/join`",
+                    body_en_nodes: [
+                        ["p", {}, "Added public changelog and Japanese-first localization."],
+                        ["h2", {}, "Highlights"],
+                        [
+                            "ul",
+                            {},
+                            ["li", {}, "Browse history on the web"],
+                            ["li", {}, "See updates on ", ["code", {}, "/join"]],
+                        ],
+                    ],
                     published_at: "2026-12-25T00:00:00Z",
                 },
                 {
                     id: 2,
-                    slug: "2026-12-ja-only-note",
-                    version: "",
-                    category: "improvement",
+                    slug: "v0.9.0",
+                    version: "v0.9.0",
+                    categories: ["improvement"],
                     title_ja: "読み上げの遅延を短縮しました",
-                    summary_ja: "初回発話までの待ち時間を改善しました。",
-                    body_ja: "",
+                    body_ja: "初回発話までの待ち時間を改善しました。",
+                    body_ja_nodes: [["p", {}, "初回発話までの待ち時間を改善しました。"]],
                     title_en: "",
-                    summary_en: "",
                     body_en: "",
+                    body_en_nodes: [],
                     published_at: "2026-12-24T00:00:00Z",
                 },
             ],
@@ -55,7 +75,7 @@ describe.runIf(process.env.VOICETT_TEST_BUILT_WORKER === "true")("built Worker",
                 "INSERT INTO uptime_monitor_state (id, last_minute_unix, last_status, last_reason, last_boot_id, last_checked_at, last_latency_ms) VALUES (1, ?, 'operational', NULL, 'boot-secret-id', ?, 18)",
             ).bind(minuteUnix, nowSec),
             app.env.DB.prepare(
-                "INSERT INTO changelog_cache (cache_key, payload_json, fetched_at, expires_at) VALUES ('published:v1', ?, ?, ?)",
+                "INSERT INTO changelog_cache (cache_key, payload_json, fetched_at, expires_at) VALUES ('published:v2', ?, ?, ?)",
             ).bind(seededChangelogPayload, nowSec, nowSec + 3600),
         ]);
     }, 60_000);
@@ -73,6 +93,8 @@ describe.runIf(process.env.VOICETT_TEST_BUILT_WORKER === "true")("built Worker",
             "/api/admin/activity",
             "/api/admin/feedback",
             "/api/admin/changelog",
+            "/api/admin/changelog/runs",
+            "/api/admin/official-server",
             "/api/admin/presence",
             "/api/admin/flags",
             "/api/admin/railway",
@@ -91,8 +113,27 @@ describe.runIf(process.env.VOICETT_TEST_BUILT_WORKER === "true")("built Worker",
             const presenceRes = await app.server.fetch("/api/admin/presence", { method });
             expect(presenceRes.status, `${method} /api/admin/presence`).toBe(401);
 
+            const officialRes = await app.server.fetch("/api/admin/official-server", { method });
+            expect(officialRes.status, `${method} /api/admin/official-server`).toBe(401);
+
             const flagRes = await app.server.fetch("/api/admin/flags/prewarm.typing", { method });
             expect(flagRes.status, `${method} /api/admin/flags/prewarm.typing`).toBe(401);
+        }
+        for (const postPath of [
+            "/api/admin/changelog/generate",
+            "/api/admin/changelog/resync",
+            "/api/admin/official-server/test-review",
+        ]) {
+            const res = await app.server.fetch(postPath, { method: "POST" });
+            expect(res.status, `POST ${postPath}`).toBe(401);
+        }
+        for (const internalPath of [
+            "/api/internal/changelog/draft",
+            "/api/internal/changelog/draft-failed",
+            "/api/internal/changelog/post-publish",
+        ]) {
+            const res = await app.server.fetch(internalPath, { method: "POST" });
+            expect([401, 503], `POST ${internalPath}`).toContain(res.status);
         }
     });
 
@@ -153,7 +194,7 @@ describe.runIf(process.env.VOICETT_TEST_BUILT_WORKER === "true")("built Worker",
         expect(JSON.stringify(body)).not.toContain("restart_count");
     });
 
-    test("renders locale-aware /changelog SSR HTML (ja default + en fallback) and serves /api/public/changelog", async () => {
+    test("renders locale-aware /changelog SSR HTML, Atom feeds, and /api/public/changelog", async () => {
         // Default without Accept-Language renders in Japanese
         const defaultRes = await app.server.fetch("/changelog", {
             headers: { Accept: "text/html" },
@@ -165,8 +206,12 @@ describe.runIf(process.env.VOICETT_TEST_BUILT_WORKER === "true")("built Worker",
         const defaultHtml = await defaultRes.text();
         expect(defaultHtml).toContain('lang="ja"');
         expect(defaultHtml).toContain('content="index, follow"');
+        expect(defaultHtml).toContain("application/atom+xml");
+        expect(defaultHtml).toContain("/changelog.xml");
+        expect(defaultHtml).toContain("/changelog.en.xml");
         expect(defaultHtml).toContain("更新履歴");
         expect(defaultHtml).toContain("一般提供を開始しました");
+        expect(defaultHtml).toContain('id="v1.0.0"');
 
         // English Accept-Language renders English UI + English entry + Japanese fallback entry
         const enRes = await app.server.fetch("/changelog", {
@@ -179,17 +224,31 @@ describe.runIf(process.env.VOICETT_TEST_BUILT_WORKER === "true")("built Worker",
         expect(enHtml).toContain("読み上げの遅延を短縮しました");
         expect(enHtml).toContain("Showing Japanese release notes");
 
+        // Atom 1.0 feeds (JA and EN)
+        const atomJaRes = await app.server.fetch("/changelog.xml");
+        expect(atomJaRes.status).toBe(200);
+        expect(atomJaRes.headers.get("content-type")).toContain("application/atom+xml");
+        const atomJaXml = await atomJaRes.text();
+        expect(atomJaXml).toContain('<feed xmlns="http://www.w3.org/2005/Atom"');
+        expect(atomJaXml).toContain("一般提供を開始しました");
+        expect(atomJaXml).toContain("/changelog#v1.0.0");
+
+        const atomEnRes = await app.server.fetch("/changelog.en.xml");
+        expect(atomEnRes.status).toBe(200);
+        expect(atomEnRes.headers.get("content-type")).toContain("application/atom+xml");
+        const atomEnXml = await atomEnRes.text();
+        expect(atomEnXml).toContain("General availability launch");
+        expect(atomEnXml).toContain("/changelog#v1.0.0");
+
         const apiRes = await app.server.fetch("/api/public/changelog");
         expect(apiRes.status).toBe(200);
         const apiBody = (await apiRes.json()) as {
             stale: boolean;
-            items: Array<{ slug: string }>;
+            items: Array<{ slug: string; version: string; categories: string[] }>;
         };
         expect(apiBody.stale).toBe(false);
-        expect(apiBody.items.map((item) => item.slug)).toEqual([
-            "2026-12-ga-release",
-            "2026-12-ja-only-note",
-        ]);
+        expect(apiBody.items.map((item) => item.version)).toEqual(["v1.0.0", "v0.9.0"]);
+        expect(apiBody.items[0]?.categories).toEqual(["feature", "improvement"]);
     });
 
     test("keeps /login strictly English and noindex even with a Japanese locale cookie, and renders error.vue on 404", async () => {
@@ -302,6 +361,11 @@ describe.runIf(process.env.VOICETT_TEST_BUILT_WORKER === "true")("built Worker",
                 method: "POST",
             });
             expect(blockedPreviewSession.status).toBe(403);
+
+            const blockedInternal = await previewApp.server.fetch("/api/internal/changelog/draft", {
+                method: "POST",
+            });
+            expect(blockedInternal.status).toBe(403);
         } finally {
             await previewApp.close();
         }

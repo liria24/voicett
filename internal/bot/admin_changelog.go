@@ -22,8 +22,8 @@ var (
 	ErrChangelogNotFound = errors.New("changelog entry not found")
 	// ErrChangelogBadRequest maps invalid changelog input or disallowed delete operations.
 	ErrChangelogBadRequest = errors.New("invalid changelog request")
-	// ErrChangelogConflict maps duplicate slug creation/update attempts.
-	ErrChangelogConflict = errors.New("changelog slug conflict")
+	// ErrChangelogConflict maps duplicate version/slug creation/update attempts or overwriting published releases.
+	ErrChangelogConflict = errors.New("changelog version conflict")
 )
 
 type guildChangelogCursor struct {
@@ -33,22 +33,29 @@ type guildChangelogCursor struct {
 
 // AdminChangelogItem represents one changelog entry serialized for OIDC-protected Admin APIs.
 type AdminChangelogItem struct {
-	ID           int64  `json:"id"`
-	Slug         string `json:"slug"`
-	Version      string `json:"version"`
-	Category     string `json:"category"`
-	Status       string `json:"status"`
-	NotifyOnJoin bool   `json:"notify_on_join"`
-	PublishSeq   int64  `json:"publish_seq"`
-	TitleJA      string `json:"title_ja"`
-	SummaryJA    string `json:"summary_ja"`
-	BodyJA       string `json:"body_ja"`
-	TitleEN      string `json:"title_en"`
-	SummaryEN    string `json:"summary_en"`
-	BodyEN       string `json:"body_en"`
-	PublishedAt  string `json:"published_at,omitempty"`
-	CreatedAt    string `json:"created_at"`
-	UpdatedAt    string `json:"updated_at"`
+	ID                int64    `json:"id"`
+	Slug              string   `json:"slug"`
+	Version           string   `json:"version"`
+	Categories        []string `json:"categories"`
+	Status            string   `json:"status"`
+	NotifyOnJoin      bool     `json:"notify_on_join"`
+	PublishSeq        int64    `json:"publish_seq"`
+	TitleJA           string   `json:"title_ja"`
+	BodyJA            string   `json:"body_ja"`
+	TitleEN           string   `json:"title_en"`
+	BodyEN            string   `json:"body_en"`
+	GitFromRef        string   `json:"git_from_ref,omitempty"`
+	GitToSHA          string   `json:"git_to_sha,omitempty"`
+	GitHubReleaseID   int64    `json:"github_release_id,omitempty"`
+	GitHubReleaseURL  string   `json:"github_release_url,omitempty"`
+	ReviewChannelID   string   `json:"review_channel_id,omitempty"`
+	ReviewMessageID   string   `json:"review_message_id,omitempty"`
+	AnnounceChannelID string   `json:"announce_channel_id,omitempty"`
+	AnnounceMessageID string   `json:"announce_message_id,omitempty"`
+	ExternalSyncedAt  string   `json:"external_synced_at,omitempty"`
+	PublishedAt       string   `json:"published_at,omitempty"`
+	CreatedAt         string   `json:"created_at"`
+	UpdatedAt         string   `json:"updated_at"`
 }
 
 // AdminChangelogListResponse is served by GET /v1/admin/changelog.
@@ -59,12 +66,15 @@ type AdminChangelogListResponse struct {
 	Items     []AdminChangelogItem  `json:"items"`
 }
 
-// AdminChangelogMutationResponse is served by POST / PUT / PATCH /v1/admin/changelog*.
+// AdminChangelogMutationResponse is served by POST / PUT / PATCH / sync-discord /v1/admin/changelog*.
 type AdminChangelogMutationResponse struct {
-	Timestamp string                `json:"timestamp"`
-	Created   bool                  `json:"created,omitempty"`
-	Item      AdminChangelogItem    `json:"item"`
-	Counts    store.ChangelogCounts `json:"counts"`
+	Timestamp               string                `json:"timestamp"`
+	Created                 bool                  `json:"created,omitempty"`
+	TransitionedToPublished bool                  `json:"transitioned_to_published,omitempty"`
+	Crossposted             bool                  `json:"crossposted,omitempty"`
+	DiscordWarning          string                `json:"discord_warning,omitempty"`
+	Item                    AdminChangelogItem    `json:"item"`
+	Counts                  store.ChangelogCounts `json:"counts"`
 }
 
 // AdminChangelogDeleteResponse is served by DELETE /v1/admin/changelog/{id}.
@@ -76,60 +86,74 @@ type AdminChangelogDeleteResponse struct {
 
 // AdminChangelogUpsertRequest is the decoded payload for POST /v1/admin/changelog.
 type AdminChangelogUpsertRequest struct {
-	Slug         string `json:"slug"`
-	Version      string `json:"version"`
-	Category     string `json:"category"`
-	Status       string `json:"status"`
-	NotifyOnJoin *bool  `json:"notify_on_join"`
-	TitleJA      string `json:"title_ja"`
-	SummaryJA    string `json:"summary_ja"`
-	BodyJA       string `json:"body_ja"`
-	TitleEN      string `json:"title_en"`
-	SummaryEN    string `json:"summary_en"`
-	BodyEN       string `json:"body_en"`
+	Slug         string   `json:"slug"`
+	Version      string   `json:"version"`
+	Categories   []string `json:"categories"`
+	Status       string   `json:"status"`
+	NotifyOnJoin *bool    `json:"notify_on_join"`
+	TitleJA      string   `json:"title_ja"`
+	BodyJA       string   `json:"body_ja"`
+	TitleEN      string   `json:"title_en"`
+	BodyEN       string   `json:"body_en"`
+	GitFromRef   string   `json:"git_from_ref"`
+	GitToSHA     string   `json:"git_to_sha"`
+	NotifyReview bool     `json:"notify_review"`
 }
 
 // AdminChangelogSlugUpsertRequest is the decoded payload for PUT /v1/admin/changelog/slug/{slug}.
 // Optional pointer fields preserve existing values on update when omitted in JSON.
 type AdminChangelogSlugUpsertRequest struct {
-	Version      *string `json:"version"`
-	Category     *string `json:"category"`
-	Status       *string `json:"status"`
-	NotifyOnJoin *bool   `json:"notify_on_join"`
-	TitleJA      string  `json:"title_ja"`
-	SummaryJA    string  `json:"summary_ja"`
-	BodyJA       *string `json:"body_ja"`
-	TitleEN      *string `json:"title_en"`
-	SummaryEN    *string `json:"summary_en"`
-	BodyEN       *string `json:"body_en"`
+	Categories        *[]string `json:"categories"`
+	Status            *string   `json:"status"`
+	NotifyOnJoin      *bool     `json:"notify_on_join"`
+	TitleJA           string    `json:"title_ja"`
+	BodyJA            string    `json:"body_ja"`
+	TitleEN           *string   `json:"title_en"`
+	BodyEN            *string   `json:"body_en"`
+	GitFromRef        *string   `json:"git_from_ref"`
+	GitToSHA          *string   `json:"git_to_sha"`
+	NotifyReview      bool      `json:"notify_review"`
+	RejectIfPublished bool      `json:"reject_if_published"`
 }
 
 // AdminChangelogPatchRequest is the decoded payload for PATCH /v1/admin/changelog/{id}.
 type AdminChangelogPatchRequest struct {
-	Slug         *string `json:"slug"`
-	Version      *string `json:"version"`
-	Category     *string `json:"category"`
-	Status       *string `json:"status"`
-	NotifyOnJoin *bool   `json:"notify_on_join"`
-	TitleJA      *string `json:"title_ja"`
-	SummaryJA    *string `json:"summary_ja"`
-	BodyJA       *string `json:"body_ja"`
-	TitleEN      *string `json:"title_en"`
-	SummaryEN    *string `json:"summary_en"`
-	BodyEN       *string `json:"body_en"`
+	Slug              *string   `json:"slug"`
+	Version           *string   `json:"version"`
+	Categories        *[]string `json:"categories"`
+	Status            *string   `json:"status"`
+	NotifyOnJoin      *bool     `json:"notify_on_join"`
+	TitleJA           *string   `json:"title_ja"`
+	BodyJA            *string   `json:"body_ja"`
+	TitleEN           *string   `json:"title_en"`
+	BodyEN            *string   `json:"body_en"`
+	GitFromRef        *string   `json:"git_from_ref"`
+	GitToSHA          *string   `json:"git_to_sha"`
+	GitHubReleaseID   *int64    `json:"github_release_id"`
+	GitHubReleaseURL  *string   `json:"github_release_url"`
+	ExternalSyncedAt  *string   `json:"external_synced_at"`
+	SkipDiscordNotify bool      `json:"skip_discord_notify"`
+}
+
+// AdminChangelogDraftFailureRequest is the decoded payload for POST /v1/admin/changelog/notify-draft-failure.
+type AdminChangelogDraftFailureRequest struct {
+	Version        string `json:"version"`
+	Reason         string `json:"reason"`
+	WorkflowRunURL string `json:"workflow_run_url"`
+}
+
+// AdminChangelogDraftFailureResponse is served by POST /v1/admin/changelog/notify-draft-failure.
+type AdminChangelogDraftFailureResponse struct {
+	Timestamp string `json:"timestamp"`
+	Notified  bool   `json:"notified"`
+	MessageID string `json:"message_id,omitempty"`
 }
 
 func normalizeChangelogFilter(raw string) string {
-	switch strings.ToLower(strings.TrimSpace(raw)) {
-	case store.ChangelogStatusDraft:
-		return store.ChangelogStatusDraft
-	case store.ChangelogStatusPublished:
-		return store.ChangelogStatusPublished
-	case store.ChangelogStatusArchived:
-		return store.ChangelogStatusArchived
-	default:
-		return "all"
+	if status, ok := store.NormalizeChangelogStatus(raw); ok {
+		return status
 	}
+	return "all"
 }
 
 func toAdminChangelogItem(ent store.ChangelogEntry) AdminChangelogItem {
@@ -137,23 +161,38 @@ func toAdminChangelogItem(ent store.ChangelogEntry) AdminChangelogItem {
 	if ent.PublishedAt != nil && !ent.PublishedAt.IsZero() {
 		publishedAt = ent.PublishedAt.UTC().Format(time.RFC3339)
 	}
+	externalSyncedAt := ""
+	if ent.ExternalSyncedAt != nil && !ent.ExternalSyncedAt.IsZero() {
+		externalSyncedAt = ent.ExternalSyncedAt.UTC().Format(time.RFC3339)
+	}
+	cats := append([]string(nil), ent.Categories...)
+	if len(cats) == 0 {
+		cats = []string{store.ChangelogCategoryFeature}
+	}
 	return AdminChangelogItem{
-		ID:           ent.ID,
-		Slug:         ent.Slug,
-		Version:      ent.Version,
-		Category:     ent.Category,
-		Status:       ent.Status,
-		NotifyOnJoin: ent.NotifyOnJoin,
-		PublishSeq:   ent.PublishSeq,
-		TitleJA:      ent.TitleJA,
-		SummaryJA:    ent.SummaryJA,
-		BodyJA:       ent.BodyJA,
-		TitleEN:      ent.TitleEN,
-		SummaryEN:    ent.SummaryEN,
-		BodyEN:       ent.BodyEN,
-		PublishedAt:  publishedAt,
-		CreatedAt:    ent.CreatedAt.UTC().Format(time.RFC3339),
-		UpdatedAt:    ent.UpdatedAt.UTC().Format(time.RFC3339),
+		ID:                ent.ID,
+		Slug:              ent.Slug,
+		Version:           ent.Version,
+		Categories:        cats,
+		Status:            ent.Status,
+		NotifyOnJoin:      ent.NotifyOnJoin,
+		PublishSeq:        ent.PublishSeq,
+		TitleJA:           ent.TitleJA,
+		BodyJA:            ent.BodyJA,
+		TitleEN:           ent.TitleEN,
+		BodyEN:            ent.BodyEN,
+		GitFromRef:        ent.GitFromRef,
+		GitToSHA:          ent.GitToSHA,
+		GitHubReleaseID:   ent.GitHubReleaseID,
+		GitHubReleaseURL:  ent.GitHubReleaseURL,
+		ReviewChannelID:   ent.ReviewChannelID,
+		ReviewMessageID:   ent.ReviewMessageID,
+		AnnounceChannelID: ent.AnnounceChannelID,
+		AnnounceMessageID: ent.AnnounceMessageID,
+		ExternalSyncedAt:  externalSyncedAt,
+		PublishedAt:       publishedAt,
+		CreatedAt:         ent.CreatedAt.UTC().Format(time.RFC3339),
+		UpdatedAt:         ent.UpdatedAt.UTC().Format(time.RFC3339),
 	}
 }
 
@@ -304,16 +343,16 @@ func (b *Bot) waitChangelogTasks(ctx context.Context) {
 
 func localizeChangelogEntryView(loc i18n.Locale, ent store.ChangelogEntry) ttsui.ChangelogEntryView {
 	title := ent.TitleJA
-	summary := ent.SummaryJA
+	lead := ent.LeadJA()
 	fallback := false
 	if loc == i18n.LocaleEN {
-		if ent.TitleEN != "" {
+		if strings.TrimSpace(ent.TitleEN) != "" {
 			title = ent.TitleEN
 		} else {
 			fallback = true
 		}
-		if ent.SummaryEN != "" {
-			summary = ent.SummaryEN
+		if enLead := ent.LeadEN(); enLead != "" {
+			lead = enLead
 		} else {
 			fallback = true
 		}
@@ -327,9 +366,9 @@ func localizeChangelogEntryView(loc i18n.Locale, ent store.ChangelogEntry) ttsui
 	return ttsui.ChangelogEntryView{
 		Slug:         ent.Slug,
 		Version:      ent.Version,
-		Category:     ent.Category,
+		Categories:   append([]string(nil), ent.Categories...),
 		Title:        title,
-		Summary:      summary,
+		Lead:         lead,
 		FallbackToJA: fallback,
 		PublishedAt:  pubAt,
 	}
@@ -484,7 +523,10 @@ func mapStoreChangelogError(err error) error {
 		return nil
 	}
 	if errors.Is(err, store.ErrChangelogSlugConflict) {
-		return changelogAPIError{sentinel: ErrChangelogConflict, message: "changelog slug already exists"}
+		return changelogAPIError{sentinel: ErrChangelogConflict, message: "changelog version already exists"}
+	}
+	if errors.Is(err, store.ErrChangelogAlreadyPublished) {
+		return changelogAPIError{sentinel: ErrChangelogConflict, message: "changelog version is already published"}
 	}
 	if errors.Is(err, store.ErrChangelogPublishedDelete) {
 		return changelogAPIError{sentinel: ErrChangelogBadRequest, message: store.ErrChangelogPublishedDelete.Error()}
@@ -538,84 +580,134 @@ func (b *Bot) AdminCreateChangelog(ctx context.Context, req AdminChangelogUpsert
 	created, err := b.store.CreateChangelog(ctx, store.ChangelogUpsertInput{
 		Slug:         req.Slug,
 		Version:      req.Version,
-		Category:     req.Category,
+		Categories:   req.Categories,
 		Status:       req.Status,
 		NotifyOnJoin: req.NotifyOnJoin,
 		TitleJA:      req.TitleJA,
-		SummaryJA:    req.SummaryJA,
 		BodyJA:       req.BodyJA,
 		TitleEN:      req.TitleEN,
-		SummaryEN:    req.SummaryEN,
 		BodyEN:       req.BodyEN,
+		GitFromRef:   req.GitFromRef,
+		GitToSHA:     req.GitToSHA,
 	}, now)
 	if err != nil {
 		return AdminChangelogMutationResponse{}, mapStoreChangelogError(err)
 	}
 	b.invalidateChangelogCache()
+
+	var (
+		crossposted bool
+		discordWarn string
+	)
+	transitioned := created.Status == store.ChangelogStatusPublished
+	if transitioned {
+		created, crossposted, discordWarn = b.postOrUpdateChangelogAnnouncement(ctx, created, false)
+	} else if req.NotifyReview && created.Status == store.ChangelogStatusDraft {
+		created, discordWarn = b.postOrUpdateChangelogReview(ctx, created, "")
+	}
+
 	counts, err := b.store.CountChangelog(ctx)
 	if err != nil {
 		return AdminChangelogMutationResponse{}, err
 	}
 	return AdminChangelogMutationResponse{
-		Timestamp: now.Format(time.RFC3339),
-		Created:   true,
-		Item:      toAdminChangelogItem(created),
-		Counts:    counts,
+		Timestamp:               now.Format(time.RFC3339),
+		Created:                 true,
+		TransitionedToPublished: transitioned,
+		Crossposted:             crossposted,
+		DiscordWarning:          discordWarn,
+		Item:                    toAdminChangelogItem(created),
+		Counts:                  counts,
 	}, nil
 }
 
-// AdminUpsertChangelogBySlug creates or updates a changelog entry idempotently by slug.
+// AdminUpsertChangelogBySlug creates or updates a changelog entry idempotently by version/slug.
 func (b *Bot) AdminUpsertChangelogBySlug(ctx context.Context, slug string, req AdminChangelogSlugUpsertRequest) (AdminChangelogMutationResponse, error) {
 	now := b.nowFn().UTC()
 	if b.store == nil {
 		return AdminChangelogMutationResponse{}, ErrChangelogBadRequest
 	}
-	entry, created, err := b.store.UpsertChangelogBySlug(ctx, slug, store.ChangelogSlugUpsertInput{
-		Version:      req.Version,
-		Category:     req.Category,
-		Status:       req.Status,
-		NotifyOnJoin: req.NotifyOnJoin,
-		TitleJA:      req.TitleJA,
-		SummaryJA:    req.SummaryJA,
-		BodyJA:       req.BodyJA,
-		TitleEN:      req.TitleEN,
-		SummaryEN:    req.SummaryEN,
-		BodyEN:       req.BodyEN,
+
+	entry, created, prevStatus, err := b.store.UpsertChangelogBySlug(ctx, slug, store.ChangelogSlugUpsertInput{
+		Categories:        req.Categories,
+		Status:            req.Status,
+		NotifyOnJoin:      req.NotifyOnJoin,
+		TitleJA:           req.TitleJA,
+		BodyJA:            req.BodyJA,
+		TitleEN:           req.TitleEN,
+		BodyEN:            req.BodyEN,
+		GitFromRef:        req.GitFromRef,
+		GitToSHA:          req.GitToSHA,
+		RejectIfPublished: req.RejectIfPublished,
 	}, now)
 	if err != nil {
 		return AdminChangelogMutationResponse{}, mapStoreChangelogError(err)
 	}
 	b.invalidateChangelogCache()
+
+	var (
+		crossposted bool
+		discordWarn string
+	)
+	transitioned := prevStatus != store.ChangelogStatusPublished && entry.Status == store.ChangelogStatusPublished
+	if transitioned {
+		entry, crossposted, discordWarn = b.postOrUpdateChangelogAnnouncement(ctx, entry, false)
+		if entry.ReviewMessageID != "" {
+			entry, _ = b.postOrUpdateChangelogReview(ctx, entry, "Web admin")
+		}
+	} else if req.NotifyReview && entry.Status == store.ChangelogStatusDraft {
+		entry, discordWarn = b.postOrUpdateChangelogReview(ctx, entry, "")
+	}
+
 	counts, err := b.store.CountChangelog(ctx)
 	if err != nil {
 		return AdminChangelogMutationResponse{}, err
 	}
 	return AdminChangelogMutationResponse{
-		Timestamp: now.Format(time.RFC3339),
-		Created:   created,
-		Item:      toAdminChangelogItem(entry),
-		Counts:    counts,
+		Timestamp:               now.Format(time.RFC3339),
+		Created:                 created,
+		TransitionedToPublished: transitioned,
+		Crossposted:             crossposted,
+		DiscordWarning:          discordWarn,
+		Item:                    toAdminChangelogItem(entry),
+		Counts:                  counts,
 	}, nil
 }
 
 // AdminUpdateChangelog partially updates an existing changelog entry by ID.
+// Transitioning a draft to published triggers the initial official #announcements post;
+// post-publish content edits update DB/Web/Bot immediately without overwriting Discord/GitHub externally.
 func (b *Bot) AdminUpdateChangelog(ctx context.Context, id int64, req AdminChangelogPatchRequest) (AdminChangelogMutationResponse, error) {
 	now := b.nowFn().UTC()
 	if id <= 0 || b.store == nil {
 		return AdminChangelogMutationResponse{}, ErrChangelogNotFound
 	}
-	updated, err := b.store.UpdateChangelog(ctx, id, store.ChangelogPatchInput{
-		Slug:         req.Slug,
-		Version:      req.Version,
-		Category:     req.Category,
-		Status:       req.Status,
-		NotifyOnJoin: req.NotifyOnJoin,
-		TitleJA:      req.TitleJA,
-		SummaryJA:    req.SummaryJA,
-		BodyJA:       req.BodyJA,
-		TitleEN:      req.TitleEN,
-		SummaryEN:    req.SummaryEN,
-		BodyEN:       req.BodyEN,
+
+	var parsedSyncedAt *time.Time
+	if req.ExternalSyncedAt != nil && strings.TrimSpace(*req.ExternalSyncedAt) != "" {
+		t, parseErr := time.Parse(time.RFC3339, strings.TrimSpace(*req.ExternalSyncedAt))
+		if parseErr != nil {
+			return AdminChangelogMutationResponse{}, changelogAPIError{sentinel: ErrChangelogBadRequest, message: "external_synced_at must be RFC3339"}
+		}
+		utc := t.UTC()
+		parsedSyncedAt = &utc
+	}
+
+	updated, prevStatus, err := b.store.UpdateChangelog(ctx, id, store.ChangelogPatchInput{
+		Slug:             req.Slug,
+		Version:          req.Version,
+		Categories:       req.Categories,
+		Status:           req.Status,
+		NotifyOnJoin:     req.NotifyOnJoin,
+		TitleJA:          req.TitleJA,
+		BodyJA:           req.BodyJA,
+		TitleEN:          req.TitleEN,
+		BodyEN:           req.BodyEN,
+		GitFromRef:       req.GitFromRef,
+		GitToSHA:         req.GitToSHA,
+		GitHubReleaseID:  req.GitHubReleaseID,
+		GitHubReleaseURL: req.GitHubReleaseURL,
+		ExternalSyncedAt: parsedSyncedAt,
 	}, now)
 	if err != nil {
 		return AdminChangelogMutationResponse{}, mapStoreChangelogError(err)
@@ -624,14 +716,86 @@ func (b *Bot) AdminUpdateChangelog(ctx context.Context, id int64, req AdminChang
 		return AdminChangelogMutationResponse{}, ErrChangelogNotFound
 	}
 	b.invalidateChangelogCache()
+
+	resultEnt := *updated
+	var (
+		crossposted bool
+		discordWarn string
+	)
+	transitioned := prevStatus != store.ChangelogStatusPublished && resultEnt.Status == store.ChangelogStatusPublished
+	if !req.SkipDiscordNotify && transitioned {
+		resultEnt, crossposted, discordWarn = b.postOrUpdateChangelogAnnouncement(ctx, resultEnt, false)
+		if resultEnt.ReviewMessageID != "" {
+			resultEnt, _ = b.postOrUpdateChangelogReview(ctx, resultEnt, "Web admin")
+		}
+	}
+
 	counts, err := b.store.CountChangelog(ctx)
 	if err != nil {
 		return AdminChangelogMutationResponse{}, err
 	}
 	return AdminChangelogMutationResponse{
+		Timestamp:               now.Format(time.RFC3339),
+		TransitionedToPublished: transitioned,
+		Crossposted:             crossposted,
+		DiscordWarning:          discordWarn,
+		Item:                    toAdminChangelogItem(resultEnt),
+		Counts:                  counts,
+	}, nil
+}
+
+// AdminSyncChangelogDiscord explicitly edits the existing official #announcements Discord message
+// (or posts a new one if none was posted yet) for a published changelog entry.
+func (b *Bot) AdminSyncChangelogDiscord(ctx context.Context, id int64) (AdminChangelogMutationResponse, error) {
+	now := b.nowFn().UTC()
+	if id <= 0 || b.store == nil {
+		return AdminChangelogMutationResponse{}, ErrChangelogNotFound
+	}
+	ent, err := b.store.GetChangelogByID(ctx, id)
+	if err != nil {
+		return AdminChangelogMutationResponse{}, err
+	}
+	if ent == nil {
+		return AdminChangelogMutationResponse{}, ErrChangelogNotFound
+	}
+	if ent.Status != store.ChangelogStatusPublished {
+		return AdminChangelogMutationResponse{}, changelogAPIError{
+			sentinel: ErrChangelogBadRequest,
+			message:  "only published changelog entries can be synced to Discord",
+		}
+	}
+	syncedEnt, crossposted, warn := b.postOrUpdateChangelogAnnouncement(ctx, *ent, true)
+	b.invalidateChangelogCache()
+	counts, err := b.store.CountChangelog(ctx)
+	if err != nil {
+		return AdminChangelogMutationResponse{}, err
+	}
+	return AdminChangelogMutationResponse{
+		Timestamp:      now.Format(time.RFC3339),
+		Crossposted:    crossposted,
+		DiscordWarning: warn,
+		Item:           toAdminChangelogItem(syncedEnt),
+		Counts:         counts,
+	}, nil
+}
+
+// AdminNotifyChangelogDraftFailure posts a Gemini draft generation failure alert to the official review channel.
+func (b *Bot) AdminNotifyChangelogDraftFailure(ctx context.Context, req AdminChangelogDraftFailureRequest) (AdminChangelogDraftFailureResponse, error) {
+	now := b.nowFn().UTC()
+	if strings.TrimSpace(req.Reason) == "" {
+		return AdminChangelogDraftFailureResponse{}, changelogAPIError{
+			sentinel: ErrChangelogBadRequest,
+			message:  "reason is required",
+		}
+	}
+	msgID, err := b.postChangelogDraftFailure(ctx, req)
+	if err != nil {
+		return AdminChangelogDraftFailureResponse{}, err
+	}
+	return AdminChangelogDraftFailureResponse{
 		Timestamp: now.Format(time.RFC3339),
-		Item:      toAdminChangelogItem(*updated),
-		Counts:    counts,
+		Notified:  msgID != "",
+		MessageID: msgID,
 	}, nil
 }
 

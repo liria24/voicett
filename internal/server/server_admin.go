@@ -194,9 +194,10 @@ func (s *Server) handleAdminFeedbackUpdate(w http.ResponseWriter, r *http.Reques
 }
 
 const (
-	maxChangelogBodyBytes = 64 * 1024
-	maxPresenceBodyBytes  = 4 * 1024
-	maxFlagsBodyBytes     = 16 * 1024
+	maxChangelogBodyBytes      = 128 * 1024
+	maxOfficialServerBodyBytes = 4 * 1024
+	maxPresenceBodyBytes       = 4 * 1024
+	maxFlagsBodyBytes          = 16 * 1024
 )
 
 func (s *Server) readBoundedJSONBody(w http.ResponseWriter, r *http.Request, maxBytes int64) ([]byte, bool) {
@@ -223,7 +224,7 @@ func (s *Server) writeAdminMutationError(w http.ResponseWriter, action string, e
 	case errors.Is(err, ErrNotFound):
 		writeJSONError(w, http.StatusNotFound, "not_found", "resource not found")
 	case errors.Is(err, ErrConflict):
-		writeJSONError(w, http.StatusConflict, "conflict", "resource already exists")
+		writeJSONError(w, http.StatusConflict, "conflict", err.Error())
 	case errors.Is(err, ErrTooManyRequests):
 		w.Header().Set("Retry-After", "20")
 		writeJSONError(w, http.StatusTooManyRequests, "rate_limited", err.Error())
@@ -344,6 +345,58 @@ func (s *Server) handleAdminChangelogUpdate(w http.ResponseWriter, r *http.Reque
 	writeJSONForRequest(w, r, http.StatusOK, res, false)
 }
 
+func (s *Server) handleAdminChangelogSyncDiscord(w http.ResponseWriter, r *http.Request) {
+	if !s.authenticateAdminOIDC(w, r) {
+		return
+	}
+	if s.isDraining() {
+		writeJSONError(w, http.StatusServiceUnavailable, "draining", "server is draining for deployment")
+		return
+	}
+	fnPtr := s.adminChangelogSyncDiscordFn.Load()
+	if fnPtr == nil || *fnPtr == nil {
+		writeJSONError(w, http.StatusServiceUnavailable, "admin_unavailable", "admin changelog discord sync provider is not configured")
+		return
+	}
+	id, err := strconv.ParseInt(strings.TrimSpace(r.PathValue("id")), 10, 64)
+	if err != nil || id <= 0 {
+		writeJSONError(w, http.StatusBadRequest, "invalid_id", "changelog id must be a positive integer")
+		return
+	}
+	res, err := (*fnPtr)(r.Context(), id)
+	if err != nil {
+		s.writeAdminMutationError(w, "admin changelog sync discord", err, "failed to sync changelog announcement to Discord")
+		return
+	}
+	s.invalidateSnapCachePrefix("changelog:")
+	writeJSONForRequest(w, r, http.StatusOK, res, false)
+}
+
+func (s *Server) handleAdminChangelogDraftFailure(w http.ResponseWriter, r *http.Request) {
+	if !s.authenticateAdminOIDC(w, r) {
+		return
+	}
+	if s.isDraining() {
+		writeJSONError(w, http.StatusServiceUnavailable, "draining", "server is draining for deployment")
+		return
+	}
+	fnPtr := s.adminChangelogDraftFailureFn.Load()
+	if fnPtr == nil || *fnPtr == nil {
+		writeJSONError(w, http.StatusServiceUnavailable, "admin_unavailable", "admin changelog draft failure provider is not configured")
+		return
+	}
+	body, ok := s.readBoundedJSONBody(w, r, 16*1024)
+	if !ok {
+		return
+	}
+	res, err := (*fnPtr)(r.Context(), body)
+	if err != nil {
+		s.writeAdminMutationError(w, "admin changelog draft failure", err, "failed to send draft failure notification")
+		return
+	}
+	writeJSONForRequest(w, r, http.StatusOK, res, false)
+}
+
 func (s *Server) handleAdminChangelogDelete(w http.ResponseWriter, r *http.Request) {
 	if !s.authenticateAdminOIDC(w, r) {
 		return
@@ -368,6 +421,96 @@ func (s *Server) handleAdminChangelogDelete(w http.ResponseWriter, r *http.Reque
 		return
 	}
 	s.invalidateSnapCachePrefix("changelog:")
+	writeJSONForRequest(w, r, http.StatusOK, res, false)
+}
+
+func (s *Server) handleAdminOfficialServerGet(w http.ResponseWriter, r *http.Request) {
+	if !s.authenticateAdminOIDC(w, r) {
+		return
+	}
+	fnPtr := s.adminOfficialServerGetFn.Load()
+	if fnPtr == nil || *fnPtr == nil {
+		writeJSONError(w, http.StatusServiceUnavailable, "admin_unavailable", "admin official server provider is not configured")
+		return
+	}
+	userID := strings.TrimSpace(r.URL.Query().Get("user_id"))
+	inspectGuildID := strings.TrimSpace(r.URL.Query().Get("inspect_guild_id"))
+	fn := *fnPtr
+	res, err := fn(r.Context(), userID, inspectGuildID)
+	if err != nil {
+		s.logger.Error("admin official server get failed", slog.Any("err", err))
+		writeJSONError(w, http.StatusInternalServerError, "admin_error", "failed to load official server settings")
+		return
+	}
+	writeJSONForRequest(w, r, http.StatusOK, res, false)
+}
+
+func (s *Server) handleAdminOfficialServerUpdate(w http.ResponseWriter, r *http.Request) {
+	if !s.authenticateAdminOIDC(w, r) {
+		return
+	}
+	if s.isDraining() {
+		writeJSONError(w, http.StatusServiceUnavailable, "draining", "server is draining for deployment")
+		return
+	}
+	fnPtr := s.adminOfficialServerUpdateFn.Load()
+	if fnPtr == nil || *fnPtr == nil {
+		writeJSONError(w, http.StatusServiceUnavailable, "admin_unavailable", "admin official server update provider is not configured")
+		return
+	}
+	userID := strings.TrimSpace(r.URL.Query().Get("user_id"))
+	body, ok := s.readBoundedJSONBody(w, r, maxOfficialServerBodyBytes)
+	if !ok {
+		return
+	}
+	res, err := (*fnPtr)(r.Context(), userID, body)
+	if err != nil {
+		s.writeAdminMutationError(w, "admin official server update", err, "failed to update official server settings")
+		return
+	}
+	writeJSONForRequest(w, r, http.StatusOK, res, false)
+}
+
+func (s *Server) handleAdminOfficialServerReset(w http.ResponseWriter, r *http.Request) {
+	if !s.authenticateAdminOIDC(w, r) {
+		return
+	}
+	if s.isDraining() {
+		writeJSONError(w, http.StatusServiceUnavailable, "draining", "server is draining for deployment")
+		return
+	}
+	fnPtr := s.adminOfficialServerResetFn.Load()
+	if fnPtr == nil || *fnPtr == nil {
+		writeJSONError(w, http.StatusServiceUnavailable, "admin_unavailable", "admin official server reset provider is not configured")
+		return
+	}
+	userID := strings.TrimSpace(r.URL.Query().Get("user_id"))
+	res, err := (*fnPtr)(r.Context(), userID)
+	if err != nil {
+		s.writeAdminMutationError(w, "admin official server reset", err, "failed to reset official server settings")
+		return
+	}
+	writeJSONForRequest(w, r, http.StatusOK, res, false)
+}
+
+func (s *Server) handleAdminOfficialServerTestReview(w http.ResponseWriter, r *http.Request) {
+	if !s.authenticateAdminOIDC(w, r) {
+		return
+	}
+	if s.isDraining() {
+		writeJSONError(w, http.StatusServiceUnavailable, "draining", "server is draining for deployment")
+		return
+	}
+	fnPtr := s.adminOfficialServerTestReviewFn.Load()
+	if fnPtr == nil || *fnPtr == nil {
+		writeJSONError(w, http.StatusServiceUnavailable, "admin_unavailable", "admin official server test provider is not configured")
+		return
+	}
+	res, err := (*fnPtr)(r.Context())
+	if err != nil {
+		s.writeAdminMutationError(w, "admin official server test review", err, "failed to send review test message")
+		return
+	}
 	writeJSONForRequest(w, r, http.StatusOK, res, false)
 }
 

@@ -6,9 +6,15 @@ import type {
     PublicChangelogEntry,
     PublicChangelogResponse,
 } from "../../shared/types/voicett";
+import {
+    extractChangelogLeadParagraph,
+    normalizeChangelogCategories,
+} from "../../shared/utils/changelog-text";
 import { changelogCache } from "../databases/default";
+import { parseChangelogMarkdownNodes } from "./changelog-markdown";
 import { resolveAppDatabase } from "./d1";
 import {
+    changelogFeedCacheUrl,
     changelogHtmlCacheUrl,
     edgeCacheRequest as buildScopedEdgeCacheRequest,
     getEdgeCache,
@@ -25,7 +31,8 @@ export const PUBLIC_CHANGELOG_FRESH_TTL_MS = 5 * 60_000;
 const PUBLIC_CHANGELOG_EDGE_SWR_MS = 10 * 60_000;
 const PUBLIC_CHANGELOG_D1_STALE_MAX_MS = 24 * 60 * 60_000;
 const SWR_REVALIDATE_COOLDOWN_MS = 15_000;
-const D1_CACHE_KEY = "published:v1";
+const D1_CACHE_KEY = "published:v2";
+const MAX_D1_SNAPSHOT_BYTES = 1_500_000;
 const NON_CACHEABLE_CC_RE = /\b(?:private|no-store)\b/i;
 
 export function isCacheableChangelogHtmlUrl(rawUrl: string): boolean {
@@ -62,11 +69,11 @@ const swrRevalidateCooldown = new Map<string, number>();
 
 function changelogEdgeCacheKey(env: EnvRecord): string {
     const baseUrl = readEnvString(env, "VOICETT_API_BASE_URL") ?? "";
-    return `${baseUrl}|published`;
+    return `${baseUrl}|published:v2`;
 }
 
 function edgeCacheReq(cacheKey: string): Request {
-    return buildScopedEdgeCacheRequest("/__internal-cache/public-changelog-v1", "fresh", cacheKey);
+    return buildScopedEdgeCacheRequest("/__internal-cache/public-changelog-v2", "fresh", cacheKey);
 }
 
 export function sanitizePublicChangelogItems(
@@ -77,16 +84,16 @@ export function sanitizePublicChangelogItems(
         if (item.status !== "published") {
             continue;
         }
+        const categories = normalizeChangelogCategories(item.categories) ?? ["feature"];
+        const version = item.version || item.slug;
         out.push({
             id: item.id,
-            slug: item.slug,
-            version: item.version,
-            category: item.category,
+            slug: version,
+            version,
+            categories,
             title_ja: item.title_ja,
-            summary_ja: item.summary_ja,
             body_ja: item.body_ja,
             title_en: item.title_en,
-            summary_en: item.summary_en,
             body_en: item.body_en,
             published_at: item.published_at ?? item.updated_at,
         });
@@ -94,14 +101,81 @@ export function sanitizePublicChangelogItems(
     return out;
 }
 
+/**
+ * Sanitizes published entries and pre-parses JA/EN Markdown into hardened Comark AST nodes
+ * once at cache-fill time so public `/changelog` renders zero-XSS SSR with zero client parser cost.
+ */
+export async function hydratePublicChangelogItems(
+    items: readonly AdminChangelogItem[],
+): Promise<PublicChangelogEntry[]> {
+    const base = sanitizePublicChangelogItems(items);
+    return Promise.all(
+        base.map(async (entry) => {
+            const leadJa = extractChangelogLeadParagraph(entry.body_ja);
+            const leadEn = entry.body_en.trim() ? extractChangelogLeadParagraph(entry.body_en) : "";
+            const [bodyJaNodes, bodyEnNodes] = await Promise.all([
+                parseChangelogMarkdownNodes(entry.body_ja),
+                entry.body_en.trim()
+                    ? parseChangelogMarkdownNodes(entry.body_en)
+                    : Promise.resolve([]),
+            ]);
+            return {
+                ...entry,
+                lead_ja: leadJa,
+                // Avoid duplicating raw Markdown alongside parsed AST in D1 / Edge / SSR payloads.
+                body_ja: bodyJaNodes.length > 0 ? "" : entry.body_ja,
+                body_ja_nodes: bodyJaNodes,
+                lead_en: leadEn,
+                body_en: bodyEnNodes.length > 0 ? "" : entry.body_en,
+                body_en_nodes: bodyEnNodes,
+            };
+        }),
+    );
+}
+
 function parseCachedPayload(raw: unknown): PublicChangelogResponse | null {
     if (!isRecord(raw) || typeof raw.checked_at !== "string" || !Array.isArray(raw.items)) {
         return null;
     }
+    const items: PublicChangelogEntry[] = [];
+    for (const item of raw.items) {
+        if (!isRecord(item) || typeof item.id !== "number" || typeof item.title_ja !== "string") {
+            continue;
+        }
+        const categories = normalizeChangelogCategories(item.categories) ?? ["feature"];
+        const version =
+            typeof item.version === "string" && item.version
+                ? item.version
+                : typeof item.slug === "string"
+                  ? item.slug
+                  : "";
+        if (!version) {
+            continue;
+        }
+        items.push({
+            id: item.id,
+            slug: version,
+            version,
+            categories,
+            title_ja: item.title_ja,
+            ...(typeof item.lead_ja === "string" ? { lead_ja: item.lead_ja } : {}),
+            body_ja: typeof item.body_ja === "string" ? item.body_ja : "",
+            body_ja_nodes: Array.isArray(item.body_ja_nodes)
+                ? (item.body_ja_nodes as PublicChangelogEntry["body_ja_nodes"])
+                : undefined,
+            title_en: typeof item.title_en === "string" ? item.title_en : "",
+            ...(typeof item.lead_en === "string" ? { lead_en: item.lead_en } : {}),
+            body_en: typeof item.body_en === "string" ? item.body_en : "",
+            body_en_nodes: Array.isArray(item.body_en_nodes)
+                ? (item.body_en_nodes as PublicChangelogEntry["body_en_nodes"])
+                : undefined,
+            published_at: typeof item.published_at === "string" ? item.published_at : "",
+        });
+    }
     return {
         checked_at: raw.checked_at,
         stale: raw.stale === true,
-        items: raw.items as PublicChangelogEntry[],
+        items,
     };
 }
 
@@ -154,6 +228,16 @@ async function readD1Snapshot(
     }
 }
 
+function serializeBoundedSnapshot(payload: PublicChangelogResponse): string {
+    const items = [...payload.items];
+    let json = JSON.stringify({ ...payload, stale: false, items });
+    while (json.length > MAX_D1_SNAPSHOT_BYTES && items.length > 1) {
+        items.pop();
+        json = JSON.stringify({ ...payload, stale: false, items });
+    }
+    return json;
+}
+
 async function writeD1Snapshot(
     env: EnvRecord,
     payload: PublicChangelogResponse,
@@ -165,7 +249,7 @@ async function writeD1Snapshot(
     }
     const fetchedAt = Math.floor(nowMs / 1000);
     const expiresAt = fetchedAt + Math.floor(PUBLIC_CHANGELOG_FRESH_TTL_MS / 1000);
-    const json = JSON.stringify({ ...payload, stale: false });
+    const json = serializeBoundedSnapshot(payload);
     try {
         await db
             .insert(changelogCache)
@@ -265,10 +349,11 @@ async function fetchLiveFromGo(
         token: options?.token,
         refresh: true,
     });
+    const hydrated = await hydratePublicChangelogItems(res.items);
     const payload: PublicChangelogResponse = {
         checked_at: new Date(nowMs).toISOString(),
         stale: false,
-        items: sanitizePublicChangelogItems(res.items),
+        items: hydrated,
     };
     const edgeStoreSec = Math.floor(
         (PUBLIC_CHANGELOG_FRESH_TTL_MS + PUBLIC_CHANGELOG_EDGE_SWR_MS) / 1000,
@@ -386,9 +471,8 @@ export async function fetchPublicChangelog(
 }
 
 /**
- * Synchronously updates D1 `changelog_cache` first, then refreshes/purges Edge JSON and locale
- * HTML caches in strict order so immediate visits to `/changelog` never re-poison caches with
- * pre-mutation D1 snapshots.
+ * Synchronously updates D1 `changelog_cache` first, then refreshes/purges Edge JSON,
+ * locale HTML caches, and Atom feed caches in strict order.
  */
 export async function refreshAndPurgePublicChangelogCaches(
     env: EnvRecord,
@@ -397,6 +481,7 @@ export async function refreshAndPurgePublicChangelogCaches(
         fetchImpl?: FetchLike;
         token?: string;
         edgeCache?: Cache | null;
+        prefetchedItems?: readonly AdminChangelogItem[];
     },
 ): Promise<void> {
     const nowMs = options?.nowMs ?? Date.now();
@@ -413,15 +498,20 @@ export async function refreshAndPurgePublicChangelogCaches(
 
     let freshPayload: PublicChangelogResponse | null = null;
     try {
-        const res = await fetchVoicettChangelog(env, "published", 100, {
-            fetchImpl: options?.fetchImpl,
-            token: options?.token,
-            refresh: true,
-        });
+        const sourceItems =
+            options?.prefetchedItems ??
+            (
+                await fetchVoicettChangelog(env, "published", 100, {
+                    fetchImpl: options?.fetchImpl,
+                    token: options?.token,
+                    refresh: true,
+                })
+            ).items;
+        const hydrated = await hydratePublicChangelogItems(sourceItems);
         freshPayload = {
             checked_at: new Date(nowMs).toISOString(),
             stale: false,
-            items: sanitizePublicChangelogItems(res.items),
+            items: hydrated,
         };
         await writeD1Snapshot(env, freshPayload, nowMs);
         memoryCache.set(cacheKey, {
@@ -461,6 +551,7 @@ export async function refreshAndPurgePublicChangelogCaches(
     for (const loc of PUBLIC_I18N_LOCALES) {
         edgeTasks.push(
             edgeCache.delete(new Request(changelogHtmlCacheUrl(loc))).catch(() => false),
+            edgeCache.delete(new Request(changelogFeedCacheUrl(loc))).catch(() => false),
         );
     }
     await Promise.allSettled(edgeTasks);

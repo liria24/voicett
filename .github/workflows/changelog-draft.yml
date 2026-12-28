@@ -1,0 +1,53 @@
+name: Generate Changelog Draft
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Target release version in Pride Versioning format (e.g. v1.0.0)"
+        required: true
+        type: string
+      from_ref:
+        description: "Optional starting Git tag/ref (defaults to latest v* tag)"
+        required: false
+        type: string
+        default: ""
+      notes:
+        description: "Optional operator notes or highlights for Gemini"
+        required: false
+        type: string
+        default: ""
+
+permissions:
+  contents: read
+  pull-requests: read
+  id-token: write
+
+concurrency:
+  group: changelog-draft-${{ inputs.version }}
+  cancel-in-progress: false
+
+jobs:
+  draft:
+    name: Draft release notes (${{ inputs.version }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+          fetch-tags: true
+      - uses: actions/setup-node@v7
+        with:
+          node-version: "24"
+          package-manager-cache: false
+      - name: Generate draft with Gemini and save via OIDC
+        env:
+          VERSION: ${{ inputs.version }}
+          FROM_REF: ${{ inputs.from_ref }}
+          OPERATOR_NOTES: ${{ inputs.notes }}
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          GEMINI_MODEL: ${{ vars.GEMINI_CHANGELOG_MODEL || 'gemini-helium' }}
+          PUBLIC_BASE_URL: ${{ vars.PUBLIC_BASE_URL || 'https://voicett.liria.me' }}
+          GITHUB_TOKEN: ${{ github.token }}
+        run: node .github/scripts/generate-changelog-draft.mjs

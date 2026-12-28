@@ -411,6 +411,11 @@ export type ChangelogCategory = "feature" | "improvement" | "fix" | "announcemen
 export type ChangelogStatus = "draft" | "published" | "archived";
 export type ChangelogFilter = "all" | ChangelogStatus;
 
+/** Minimal JSON representation of a sanitized Comark AST node for SSR-safe rendering without v-html. */
+export type ChangelogMarkdownNode =
+    | string
+    | [string, Record<string, unknown>, ...ChangelogMarkdownNode[]];
+
 export interface AdminChangelogCounts {
     draft: number;
     published: number;
@@ -422,16 +427,23 @@ export interface AdminChangelogItem {
     id: number;
     slug: string;
     version: string;
-    category: ChangelogCategory;
+    categories: ChangelogCategory[];
     status: ChangelogStatus;
     notify_on_join: boolean;
     publish_seq: number;
     title_ja: string;
-    summary_ja: string;
     body_ja: string;
     title_en: string;
-    summary_en: string;
     body_en: string;
+    git_from_ref?: string;
+    git_to_sha?: string;
+    github_release_id?: number;
+    github_release_url?: string;
+    review_channel_id?: string;
+    review_message_id?: string;
+    announce_channel_id?: string;
+    announce_message_id?: string;
+    external_synced_at?: string;
     published_at?: string;
     created_at: string;
     updated_at: string;
@@ -447,6 +459,11 @@ export interface AdminChangelogListResponse {
 export interface AdminChangelogMutationResponse {
     timestamp: string;
     created?: boolean;
+    transitioned_to_published?: boolean;
+    crossposted?: boolean;
+    discord_warning?: string;
+    github_synced?: boolean;
+    github_warning?: string;
     item: AdminChangelogItem;
     counts: AdminChangelogCounts;
 }
@@ -458,44 +475,64 @@ export interface AdminChangelogDeleteResponse {
 }
 
 export interface ChangelogUpsertPayload {
-    slug: string;
-    version?: string;
-    category?: ChangelogCategory;
+    slug?: string;
+    version: string;
+    categories?: ChangelogCategory[];
     status?: ChangelogStatus;
     notify_on_join?: boolean;
     title_ja: string;
-    summary_ja: string;
-    body_ja?: string;
+    body_ja: string;
     title_en?: string;
-    summary_en?: string;
     body_en?: string;
+    git_from_ref?: string;
+    git_to_sha?: string;
+    notify_review?: boolean;
+    reject_if_published?: boolean;
 }
 
 export interface ChangelogPatchPayload {
     slug?: string;
     version?: string;
-    category?: ChangelogCategory;
+    categories?: ChangelogCategory[];
     status?: ChangelogStatus;
     notify_on_join?: boolean;
     title_ja?: string;
-    summary_ja?: string;
     body_ja?: string;
     title_en?: string;
-    summary_en?: string;
     body_en?: string;
+    git_from_ref?: string;
+    git_to_sha?: string;
+    github_release_id?: number;
+    github_release_url?: string;
+    external_synced_at?: string;
+    skip_discord_notify?: boolean;
+}
+
+export interface ChangelogDraftFailurePayload {
+    version: string;
+    reason: string;
+    workflow_run_url?: string;
+}
+
+export interface AdminChangelogDraftFailureResponse {
+    timestamp: string;
+    notified: boolean;
+    message_id?: string;
 }
 
 export interface PublicChangelogEntry {
     id: number;
     slug: string;
     version: string;
-    category: ChangelogCategory;
+    categories: ChangelogCategory[];
     title_ja: string;
-    summary_ja: string;
+    lead_ja?: string;
     body_ja: string;
+    body_ja_nodes?: ChangelogMarkdownNode[];
     title_en: string;
-    summary_en: string;
+    lead_en?: string;
     body_en: string;
+    body_en_nodes?: ChangelogMarkdownNode[];
     published_at: string;
 }
 
@@ -503,4 +540,116 @@ export interface PublicChangelogResponse {
     checked_at: string;
     stale: boolean;
     items: PublicChangelogEntry[];
+}
+
+export interface OfficialServerConfigPayload {
+    guild_id: string;
+    review_channel_id: string;
+    announce_channel_id: string;
+    auto_crosspost: boolean;
+    updated_at?: string;
+}
+
+export interface OfficialServerGuildOption {
+    id: string;
+    name: string;
+    icon_url?: string;
+    member_count: number;
+    permission_role: "owner" | "administrator" | "manage_guild" | "configured";
+    bot_joined: boolean;
+}
+
+export interface OfficialServerChannelOption {
+    id: string;
+    name: string;
+    type: "text" | "announcement";
+    category_name?: string;
+    position: number;
+    can_view: boolean;
+    can_send: boolean;
+    can_crosspost: boolean;
+}
+
+export interface OfficialServerChannelStatus {
+    channel_id: string;
+    channel_name?: string;
+    channel_type?: string;
+    ready: boolean;
+    missing_permissions: string[];
+    warning?: string;
+}
+
+export interface OfficialServerReadiness {
+    guild_joined: boolean;
+    review_channel: OfficialServerChannelStatus;
+    announce_channel: OfficialServerChannelStatus;
+}
+
+export interface AdminOfficialServerResponse {
+    timestamp: string;
+    configured: boolean;
+    discord_connected: boolean;
+    settings: OfficialServerConfigPayload;
+    selected_guild?: OfficialServerGuildOption;
+    inspected_guild_id?: string;
+    eligible_guilds: OfficialServerGuildOption[];
+    channels: OfficialServerChannelOption[];
+    readiness: OfficialServerReadiness;
+}
+
+export interface AdminOfficialServerUpdatePayload {
+    guild_id: string;
+    review_channel_id: string;
+    announce_channel_id: string;
+    auto_crosspost: boolean;
+}
+
+export interface AdminOfficialServerTestResponse {
+    timestamp: string;
+    ok: boolean;
+    channel_id: string;
+    message_id: string;
+}
+
+export interface ChangelogWorkflowRun {
+    id: number;
+    run_number: number;
+    status: string;
+    conclusion: string | null;
+    display_title: string;
+    html_url: string;
+    created_at: string;
+    updated_at: string;
+}
+
+export interface AdminChangelogRunsResponse {
+    configured: boolean;
+    repo?: string;
+    workflow: string;
+    runs: ChangelogWorkflowRun[];
+    error?: string;
+}
+
+export interface AdminChangelogGeneratePayload {
+    version: string;
+    notes?: string;
+    from_ref?: string;
+}
+
+export interface AdminChangelogGenerateResponse {
+    dispatched: boolean;
+    version: string;
+    repo: string;
+    workflow: string;
+    actions_url: string;
+}
+
+export interface AdminChangelogResyncResponse {
+    timestamp: string;
+    item: AdminChangelogItem;
+    discord_synced: boolean;
+    discord_warning?: string;
+    github_synced: boolean;
+    github_warning?: string;
+    crossposted?: boolean;
 }

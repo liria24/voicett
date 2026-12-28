@@ -2,6 +2,7 @@ import type { OverviewEnvelope } from "../../../shared/types/dashboard";
 import type { GoAdminSecurityResponse } from "../../../shared/types/security";
 import type {
     AdminChangelogDeleteResponse,
+    AdminChangelogDraftFailureResponse,
     AdminChangelogListResponse,
     AdminChangelogMutationResponse,
     AdminDailyActivityResponse,
@@ -9,6 +10,9 @@ import type {
     AdminFeedbackListResponse,
     AdminFeedbackUpdateResponse,
     AdminGuildsResponse,
+    AdminOfficialServerResponse,
+    AdminOfficialServerTestResponse,
+    AdminOfficialServerUpdatePayload,
     AdminOwnersResponse,
     AdminOverviewResponse,
     AdminPresenceResponse,
@@ -17,6 +21,7 @@ import type {
     BotOnlineStatus,
     BotPresenceUpdatePayload,
     ChangelogCategory,
+    ChangelogDraftFailurePayload,
     ChangelogFilter,
     ChangelogPatchPayload,
     ChangelogStatus,
@@ -345,20 +350,23 @@ export async function createVoicettChangelog(
 
 export async function upsertVoicettChangelogBySlug(
     env: EnvRecord,
-    slug: string,
-    payload: Omit<ChangelogUpsertPayload, "slug"> & { slug?: string },
+    versionOrSlug: string,
+    payload: Omit<ChangelogUpsertPayload, "slug" | "version"> & {
+        slug?: string;
+        version?: string;
+    },
     opts?: VoicettRequestOptions,
 ): Promise<AdminChangelogMutationResponse> {
-    const trimmed = slug.trim().toLowerCase();
+    const trimmed = versionOrSlug.trim().toLowerCase();
     if (!trimmed) {
-        throw new VoicettApiError(400, "invalid_slug", "Changelog slug is required");
+        throw new VoicettApiError(400, "invalid_version", "Changelog version is required");
     }
     const { data } = await requestVoicettJson<AdminChangelogMutationResponse>(
         env,
         `/v1/admin/changelog/slug/${encodeURIComponent(trimmed)}`,
         {
             method: "PUT",
-            body: { ...payload, slug: trimmed },
+            body: { ...payload, slug: trimmed, version: trimmed },
             authenticated: true,
             fetchImpl: opts?.fetchImpl,
             token: opts?.token,
@@ -393,6 +401,48 @@ export async function updateVoicettChangelog(
     return data;
 }
 
+export async function syncVoicettChangelogDiscord(
+    env: EnvRecord,
+    id: number,
+    opts?: VoicettRequestOptions,
+): Promise<AdminChangelogMutationResponse> {
+    const safeId = Math.trunc(id);
+    if (!Number.isSafeInteger(safeId) || safeId <= 0) {
+        throw new VoicettApiError(400, "invalid_id", "Changelog id must be a positive integer");
+    }
+    const { data } = await requestVoicettJson<AdminChangelogMutationResponse>(
+        env,
+        `/v1/admin/changelog/${safeId}/sync-discord`,
+        {
+            method: "POST",
+            authenticated: true,
+            fetchImpl: opts?.fetchImpl,
+            token: opts?.token,
+        },
+    );
+    invalidateVoicettReadPrefix(env, "changelog:");
+    return data;
+}
+
+export async function notifyVoicettChangelogDraftFailure(
+    env: EnvRecord,
+    payload: ChangelogDraftFailurePayload,
+    opts?: VoicettRequestOptions,
+): Promise<AdminChangelogDraftFailureResponse> {
+    const { data } = await requestVoicettJson<AdminChangelogDraftFailureResponse>(
+        env,
+        "/v1/admin/changelog/notify-draft-failure",
+        {
+            method: "POST",
+            body: payload,
+            authenticated: true,
+            fetchImpl: opts?.fetchImpl,
+            token: opts?.token,
+        },
+    );
+    return data;
+}
+
 export async function deleteVoicettChangelog(
     env: EnvRecord,
     id: number,
@@ -413,6 +463,91 @@ export async function deleteVoicettChangelog(
         },
     );
     invalidateVoicettReadPrefix(env, "changelog:");
+    return data;
+}
+
+export async function fetchVoicettOfficialServer(
+    env: EnvRecord,
+    params: { userId?: string; inspectGuildId?: string } = {},
+    opts?: VoicettRequestOptions,
+): Promise<AdminOfficialServerResponse> {
+    const qs = new URLSearchParams();
+    if (params.userId?.trim()) {
+        qs.set("user_id", params.userId.trim());
+    }
+    if (params.inspectGuildId?.trim()) {
+        qs.set("inspect_guild_id", params.inspectGuildId.trim());
+    }
+    const suffix = qs.toString() ? `?${qs.toString()}` : "";
+    const { data } = await requestVoicettJson<AdminOfficialServerResponse>(
+        env,
+        `/v1/admin/official-server${suffix}`,
+        {
+            authenticated: true,
+            timeoutMs: 12_000,
+            fetchImpl: opts?.fetchImpl,
+            token: opts?.token,
+        },
+    );
+    return data;
+}
+
+export async function updateVoicettOfficialServer(
+    env: EnvRecord,
+    userId: string,
+    payload: AdminOfficialServerUpdatePayload,
+    opts?: VoicettRequestOptions,
+): Promise<AdminOfficialServerResponse> {
+    const qs = userId.trim() ? `?user_id=${encodeURIComponent(userId.trim())}` : "";
+    const { data } = await requestVoicettJson<AdminOfficialServerResponse>(
+        env,
+        `/v1/admin/official-server${qs}`,
+        {
+            method: "PUT",
+            body: payload,
+            authenticated: true,
+            timeoutMs: 12_000,
+            fetchImpl: opts?.fetchImpl,
+            token: opts?.token,
+        },
+    );
+    return data;
+}
+
+export async function resetVoicettOfficialServer(
+    env: EnvRecord,
+    userId: string,
+    opts?: VoicettRequestOptions,
+): Promise<AdminOfficialServerResponse> {
+    const qs = userId.trim() ? `?user_id=${encodeURIComponent(userId.trim())}` : "";
+    const { data } = await requestVoicettJson<AdminOfficialServerResponse>(
+        env,
+        `/v1/admin/official-server${qs}`,
+        {
+            method: "DELETE",
+            authenticated: true,
+            fetchImpl: opts?.fetchImpl,
+            token: opts?.token,
+        },
+    );
+    return data;
+}
+
+export async function testVoicettOfficialReviewChannel(
+    env: EnvRecord,
+    opts?: VoicettRequestOptions,
+): Promise<AdminOfficialServerTestResponse> {
+    const { data } = await requestVoicettJson<AdminOfficialServerTestResponse>(
+        env,
+        "/v1/admin/official-server/test-review",
+        {
+            method: "POST",
+            authenticated: true,
+            timeoutMs: 12_000,
+            fetchImpl: opts?.fetchImpl,
+            token: opts?.token,
+        },
+    );
     return data;
 }
 

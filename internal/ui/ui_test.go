@@ -45,6 +45,32 @@ func countComponentsAndOverflow(t *testing.T, comps any) (total int, maxOverflow
 				if cType == int(discord.ComponentTypeSection) && v["accessory"] == nil {
 					t.Fatalf("Section must have non-nil accessory: %+v", v)
 				}
+				if cType == int(discord.ComponentTypeCollapsible) {
+					if items, ok := v["items"].([]any); ok {
+						for _, rawIt := range items {
+							it, ok := rawIt.(map[string]any)
+							if !ok {
+								continue
+							}
+							if lbl, ok := it["label"].(string); ok {
+								if utf8.RuneCountInString(lbl) < 1 || utf8.RuneCountInString(lbl) > 100 {
+									t.Fatalf("CollapsibleItem label must be 1..100 runes: %q", lbl)
+								}
+								if strings.ContainsAny(lbl, "\n\r") {
+									t.Fatalf("CollapsibleItem label must be single-line plain text: %q", lbl)
+								}
+							}
+							if desc, ok := it["description"].(string); ok && desc != "" {
+								if utf8.RuneCountInString(desc) > 100 {
+									t.Fatalf("CollapsibleItem description exceeds 100 runes: %q", desc)
+								}
+								if strings.ContainsAny(desc, "\n\r") {
+									t.Fatalf("CollapsibleItem description must be single-line plain text: %q", desc)
+								}
+							}
+						}
+					}
+				}
 				if cType == int(discord.ComponentTypeOverflowMenu) {
 					items := 0
 					if groups, ok := v["groups"].([]any); ok {
@@ -111,12 +137,12 @@ func TestCardsAndModalsRespectDiscordLimitsAllLocales(t *testing.T) {
 	}
 	pubAt := time.Date(2026, 12, 25, 0, 0, 0, 0, time.UTC)
 	changelogEntries := []ChangelogEntryView{
-		{Slug: "rel-3", Version: "v1.2.0", Category: store.ChangelogCategoryFeature, Title: "新機能", Summary: "読み上げがさらに快適になりました。", PublishedAt: pubAt},
-		{Slug: "rel-2", Version: "v1.1.0", Category: store.ChangelogCategoryImprovement, Title: "改善", Summary: "応答速度を改善しました。", PublishedAt: pubAt},
-		{Slug: "rel-1", Category: store.ChangelogCategoryFix, Title: "修正", Summary: "軽微な不具合を修正しました。", FallbackToJA: true, PublishedAt: pubAt},
-		{Slug: "rel-0", Category: store.ChangelogCategoryAnnouncement, Title: "お知らせ", Summary: "一般提供を開始しました。", PublishedAt: pubAt},
-		{Slug: "rel-prev", Category: store.ChangelogCategoryFeature, Title: "過去", Summary: "過去の更新です。", PublishedAt: pubAt},
-		{Slug: "rel-p2", Category: store.ChangelogCategoryFix, Title: "2ページ目", Summary: "2ページ目の更新です。", PublishedAt: pubAt},
+		{Slug: "v1.3.0", Version: "v1.3.0", Categories: []string{store.ChangelogCategoryFeature, store.ChangelogCategoryImprovement}, Title: "新機能", Lead: "読み上げがさらに快適になりました。", PublishedAt: pubAt},
+		{Slug: "v1.2.0", Version: "v1.2.0", Categories: []string{store.ChangelogCategoryImprovement}, Title: "改善", Lead: "応答速度を改善しました。", PublishedAt: pubAt},
+		{Slug: "v1.1.0", Version: "v1.1.0", Categories: []string{store.ChangelogCategoryFix}, Title: "修正", Lead: "軽微な不具合を修正しました。", FallbackToJA: true, PublishedAt: pubAt},
+		{Slug: "v1.0.3", Version: "v1.0.3", Categories: []string{store.ChangelogCategoryAnnouncement}, Title: "お知らせ", Lead: "正式公開しました。", PublishedAt: pubAt},
+		{Slug: "v1.0.2", Version: "v1.0.2", Categories: []string{store.ChangelogCategoryFeature}, Title: "過去", Lead: "過去の更新です。", PublishedAt: pubAt},
+		{Slug: "v1.0.1", Version: "v1.0.1", Categories: []string{store.ChangelogCategoryFix}, Title: "2ページ目", Lead: "2ページ目の更新です。", PublishedAt: pubAt},
 	}
 	notice := &JoinChangelogNotice{
 		Entries:       changelogEntries[:3],
@@ -233,12 +259,75 @@ func TestCardsAndModalsRespectDiscordLimitsAllLocales(t *testing.T) {
 		t.Fatalf("expected （既定） on VOICEVOX only, got %+v", provOptsJA)
 	}
 
-	// English join notice with Japanese fallback appends (JA) tag and includes web link.
-	joinENRaw, err := json.Marshal(BuildJoinPanelComponents(i18n.LocaleEN, 1, 2, cfg, "", notice))
+	// Plan C: /join with notice keeps a single Container containing an initially collapsed Collapsible.
+	joinENComps := BuildJoinPanelComponents(i18n.LocaleEN, 1, 2, cfg, "", notice)
+	if len(joinENComps) != 1 {
+		t.Fatalf("Plan C /join panel must stay a single Container, got %d top-level components", len(joinENComps))
+	}
+	joinENRaw, err := json.Marshal(joinENComps)
 	if err != nil {
 		t.Fatalf("marshal EN join panel: %v", err)
 	}
-	if !strings.Contains(string(joinENRaw), "What's New") || !strings.Contains(string(joinENRaw), "(JA)") || !strings.Contains(string(joinENRaw), "https://voicett.liria.me/changelog") {
-		t.Fatalf("unexpected EN join notice payload: %s", string(joinENRaw))
+	joinENStr := string(joinENRaw)
+	if !strings.Contains(joinENStr, "What's New (5 updates)") || !strings.Contains(joinENStr, "Plus 2 more updates") || !strings.Contains(joinENStr, "(JA)") || !strings.Contains(joinENStr, "https://voicett.liria.me/changelog") {
+		t.Fatalf("unexpected EN Plan C join notice payload: %s", joinENStr)
+	}
+	if strings.Contains(joinENStr, `"expanded":true`) {
+		t.Fatalf("Plan C /join changelog Collapsible must start collapsed: %s", joinENStr)
+	}
+
+	// Official Discord changelog cards respect Discord limits and carry expected actions.
+	draftEntry := store.ChangelogEntry{
+		ID:           7,
+		Slug:         "v1.0.0",
+		Version:      "v1.0.0",
+		Categories:   []string{store.ChangelogCategoryAnnouncement, store.ChangelogCategoryFeature},
+		Status:       store.ChangelogStatusDraft,
+		NotifyOnJoin: true,
+		TitleJA:      "正式公開リリース",
+		BodyJA:       "voicett を正式公開しました。\n\n## 主な変更\n- 新機能を追加",
+		TitleEN:      "Official Launch Release",
+		BodyEN:       "voicett is officially live.\n\n## Highlights\n- Added new features",
+		GitFromRef:   "v0.9.0",
+		GitToSHA:     "abcdef1234567890",
+		UpdatedAt:    pubAt,
+	}
+	pubEntry := draftEntry
+	pubEntry.Status = store.ChangelogStatusPublished
+	pubEntry.PublishedAt = &pubAt
+
+	officialCards := [][]discord.LayoutComponent{
+		BuildChangelogReviewCard(ChangelogReviewCardInput{
+			Entry:        draftEntry,
+			AdminEditURL: "https://voicett.liria.me/admin/changelog/7",
+			PublicWebURL: "https://voicett.liria.me/changelog#v1.0.0",
+		}),
+		BuildChangelogReviewCard(ChangelogReviewCardInput{
+			Entry:            pubEntry,
+			AdminEditURL:     "https://voicett.liria.me/admin/changelog/7",
+			PublicWebURL:     "https://voicett.liria.me/changelog#v1.0.0",
+			PublishedByLabel: "owner",
+		}),
+		BuildChangelogReviewConfirmCard(draftEntry, "123456789012345678", true),
+		BuildChangelogDraftFailureCard(ChangelogDraftFailureInput{
+			Version:        "v1.0.0",
+			Reason:         "Gemini API returned HTTP 503",
+			WorkflowRunURL: "https://github.com/liria24/voicett/actions/runs/1",
+			AdminWebURL:    "https://voicett.liria.me/admin/changelog",
+			OccurredAt:     pubAt,
+		}),
+		BuildChangelogAnnouncementCard(pubEntry, "https://voicett.liria.me/changelog"),
+		BuildChangelogTranslateCard(pubEntry, "https://voicett.liria.me/changelog"),
+		BuildOfficialServerTestReviewCard(pubAt),
+	}
+	for i, comps := range officialCards {
+		total, maxOverflow := countComponentsAndOverflow(t, comps)
+		if total == 0 || total > 40 || maxOverflow > 8 {
+			t.Fatalf("official card %d violated Discord limits: total=%d maxOverflow=%d", i, total, maxOverflow)
+		}
+	}
+	annRaw, _ := json.Marshal(officialCards[4])
+	if !strings.Contains(string(annRaw), CustomIDChangelogTranslatePrefix+"v1.0.0") || !strings.Contains(string(annRaw), "https://voicett.liria.me/changelog#v1.0.0") {
+		t.Fatalf("announcement card missing Translate button or crosspost anchor link: %s", string(annRaw))
 	}
 }

@@ -13,6 +13,7 @@ type GuildMeta struct {
 	Name        string       `json:"name"`
 	IconURL     string       `json:"icon_url,omitempty"`
 	MemberCount int          `json:"member_count"`
+	OwnerID     snowflake.ID `json:"owner_id,omitempty"`
 }
 
 type guildMetaCache struct {
@@ -40,6 +41,7 @@ func (c *guildMetaCache) UpsertCacheGuild(g discord.CacheGuild) {
 		Name:        g.Name,
 		IconURL:     icon,
 		MemberCount: g.MemberCount,
+		OwnerID:     g.OwnerID,
 	}
 	c.mu.Unlock()
 }
@@ -57,6 +59,9 @@ func (c *guildMetaCache) UpdateGuild(g discord.Guild) {
 	existing.ID = g.ID
 	existing.Name = g.Name
 	existing.IconURL = icon
+	if g.OwnerID != 0 {
+		existing.OwnerID = g.OwnerID
+	}
 	c.guilds[g.ID] = existing
 	c.mu.Unlock()
 }

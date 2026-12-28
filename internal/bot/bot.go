@@ -3,6 +3,7 @@ package bot
 import (
 	"context"
 	"log/slog"
+	"net/http"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -93,17 +94,18 @@ type ResidencyConfig struct {
 
 // Config configures the private TTS bot module (`tts`).
 type Config struct {
-	Token                string
-	DataDir              string
-	PublicBaseURL        string
-	OwnerGuildID         snowflake.ID
-	DisableJoinPrewarm   bool
-	DisableTypingPrewarm bool
-	Voicevox             VoicevoxConfig
-	OpenJTalk            OpenJTalkConfig
-	Chibi                ChibiConfig
-	Residency            ResidencyConfig
-	LogLevel             slog.Level
+	Token                    string
+	DataDir                  string
+	PublicBaseURL            string
+	WebSyncSigningPrivateKey string
+	OwnerGuildID             snowflake.ID
+	DisableJoinPrewarm       bool
+	DisableTypingPrewarm     bool
+	Voicevox                 VoicevoxConfig
+	OpenJTalk                OpenJTalkConfig
+	Chibi                    ChibiConfig
+	Residency                ResidencyConfig
+	LogLevel                 slog.Level
 }
 
 // Bot implements the private owner VC reader module (`tts`) supporting built-in Open JTalk,
@@ -159,6 +161,10 @@ type Bot struct {
 	guildChangelogGen    uint64
 	guildChangelogSeen   map[string]guildChangelogCursor
 	changelogWG          sync.WaitGroup
+	officialPermMu       sync.Mutex
+	officialPermCache    map[string]userGuildPermCacheEntry
+	webSyncSigner        *es256SyncSigner
+	webSyncHTTP          *http.Client
 	presenceSendMu       sync.Mutex
 	presenceMu           sync.Mutex
 	presenceLoaded       bool
@@ -443,10 +449,16 @@ func NewBot(cfg Config, st *store.Store, az *authz.Authorizer, logger *slog.Logg
 		nowFn:             time.Now,
 		startedAt:         time.Now().UTC(),
 		feedbackCooldowns: make(map[snowflake.ID]time.Time),
+		webSyncHTTP:       &http.Client{Timeout: 12 * time.Second},
 		msgDedup:          newMessageDedup(maxProcessedMessageIDs),
 		lastSeen:          newLastSeenTracker(),
 		gcTuner:           newGCTuner(),
 		handoff:           newHandoffCoordinator(),
+	}
+	if signer, err := newES256SyncSigner(cfg.WebSyncSigningPrivateKey); err != nil {
+		l.Warn("invalid WEB_SYNC_SIGNING_PRIVATE_KEY; Discord-triggered Web post-publish sync disabled", slog.Any("err", err))
+	} else {
+		b.webSyncSigner = signer
 	}
 	var activityStore store.SpeakerActivityStore
 	if st != nil {
@@ -550,6 +562,13 @@ func (b *Bot) Residency() *speech.ResidencyController { return b.residency }
 
 // SecurityTracker returns the lightweight in-memory security telemetry tracker.
 func (b *Bot) SecurityTracker() *security.Tracker { return b.security }
+
+func (b *Bot) discordClient() *bot.Client {
+	b.mu.Lock()
+	c := b.client
+	b.mu.Unlock()
+	return c
+}
 
 func (b *Bot) recordDMRejected(userID snowflake.ID, kind string) {
 	if b.security == nil {

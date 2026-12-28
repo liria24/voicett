@@ -76,34 +76,68 @@ describe.runIf(process.env.VOICETT_TEST_BUILT_WORKER === "true")(
                 items: [
                     {
                         id: 1,
-                        slug: "2026-12-ga-release",
+                        slug: "v1.0.0",
                         version: "v1.0.0",
-                        category: "feature",
+                        categories: ["feature", "improvement"],
                         title_ja: "更新履歴と日本語ファースト対応を追加しました",
-                        summary_ja: "Discord の /join と Web で新着アップデートを確認できます。",
-                        body_ja: "- Web ページで過去の更新を検索可能\n- 英語への切り替えにも対応",
+                        body_ja:
+                            "Discord の `/join` と Web で新着アップデートを確認できます。\n\n## 主な変更\n\n- Web ページで過去の更新を検索可能\n- 英語への切り替えにも対応",
+                        body_ja_nodes: [
+                            [
+                                "p",
+                                {},
+                                "Discord の ",
+                                ["code", {}, "/join"],
+                                " と Web で新着アップデートを確認できます。",
+                            ],
+                            ["h2", {}, "主な変更"],
+                            [
+                                "ul",
+                                {},
+                                ["li", {}, "Web ページで過去の更新を検索可能"],
+                                ["li", {}, "英語への切り替えにも対応"],
+                            ],
+                        ],
                         title_en: "Added changelog and Japanese-first localization",
-                        summary_en: "View release notes right inside /join or on the web.",
-                        body_en: "- Browse past releases on the web\n- Switch languages anytime",
+                        body_en:
+                            "View release notes right inside `/join` or on the web.\n\n## Highlights\n\n- Browse past releases on the web\n- Switch languages anytime",
+                        body_en_nodes: [
+                            [
+                                "p",
+                                {},
+                                "View release notes right inside ",
+                                ["code", {}, "/join"],
+                                " or on the web.",
+                            ],
+                            ["h2", {}, "Highlights"],
+                            [
+                                "ul",
+                                {},
+                                ["li", {}, "Browse past releases on the web"],
+                                ["li", {}, "Switch languages anytime"],
+                            ],
+                        ],
                         published_at: "2026-12-25T00:00:00Z",
                     },
                     {
                         id: 2,
-                        slug: "2026-12-ja-only-fix",
-                        version: "",
-                        category: "fix",
+                        slug: "v0.9.0",
+                        version: "v0.9.0",
+                        categories: ["fix"],
                         title_ja: "ボイスチャンネル再接続時の安定性を修正しました",
-                        summary_ja: "回線切り替え時に読み上げが止まる不具合を解消しました。",
-                        body_ja: "",
+                        body_ja: "回線切り替え時に読み上げが止まる不具合を解消しました。",
+                        body_ja_nodes: [
+                            ["p", {}, "回線切り替え時に読み上げが止まる不具合を解消しました。"],
+                        ],
                         title_en: "",
-                        summary_en: "",
                         body_en: "",
+                        body_en_nodes: [],
                         published_at: "2026-12-24T00:00:00Z",
                     },
                 ],
             });
             await app.env.DB.prepare(
-                "INSERT INTO changelog_cache (cache_key, payload_json, fetched_at, expires_at) VALUES ('published:v1', ?, ?, ?)",
+                "INSERT INTO changelog_cache (cache_key, payload_json, fetched_at, expires_at) VALUES ('published:v2', ?, ?, ?)",
             )
                 .bind(seededPayload, nowSec, nowSec + 3600)
                 .run();
@@ -176,7 +210,7 @@ describe.runIf(process.env.VOICETT_TEST_BUILT_WORKER === "true")(
                     if (matrix.expectedLang === "en") {
                         expect(mainText).toContain("Showing Japanese release notes");
                         const jaFallbackHeading = page.locator(
-                            "article[id='entry-2026-12-ja-only-fix'] h2[lang='ja']",
+                            "article[id='v0.9.0'] h2[lang='ja']",
                         );
                         expect(await jaFallbackHeading.count()).toBe(1);
                     }
@@ -207,7 +241,7 @@ describe.runIf(process.env.VOICETT_TEST_BUILT_WORKER === "true")(
             }, 30_000);
         }
 
-        test("filters by category and switches locale between ja and en without runtime errors", async () => {
+        test("filters by multi-category and switches locale between ja and en without runtime errors", async () => {
             const context = await browser.newContext({
                 colorScheme: "light",
                 locale: "ja-JP",
@@ -222,11 +256,14 @@ describe.runIf(process.env.VOICETT_TEST_BUILT_WORKER === "true")(
                 });
                 expect(await page.locator("article").count()).toBe(2);
 
+                // Multi-category entry matches both 新機能 and 改善
+                await page.getByRole("button", { name: "改善" }).click();
+                expect(await page.locator("article").count()).toBe(1);
+                expect(await page.locator("article").first().getAttribute("id")).toBe("v1.0.0");
+
                 await page.getByRole("button", { name: "修正" }).click();
                 expect(await page.locator("article").count()).toBe(1);
-                expect(await page.locator("article").first().getAttribute("id")).toBe(
-                    "entry-2026-12-ja-only-fix",
-                );
+                expect(await page.locator("article").first().getAttribute("id")).toBe("v0.9.0");
 
                 await page.getByRole("button", { name: "お知らせ" }).click();
                 expect(await page.locator("article").count()).toBe(0);
@@ -252,7 +289,7 @@ describe.runIf(process.env.VOICETT_TEST_BUILT_WORKER === "true")(
             try {
                 const nowSec = Math.floor(Date.now() / 1000);
                 await emptyApp.env.DB.prepare(
-                    "INSERT INTO changelog_cache (cache_key, payload_json, fetched_at, expires_at) VALUES ('published:v1', ?, ?, ?)",
+                    "INSERT INTO changelog_cache (cache_key, payload_json, fetched_at, expires_at) VALUES ('published:v2', ?, ?, ?)",
                 )
                     .bind(
                         JSON.stringify({

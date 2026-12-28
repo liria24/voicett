@@ -239,6 +239,30 @@ var mainMigrations = []migration{
 			);`,
 		},
 	},
+	{
+		version: 8,
+		stmts: []string{
+			`ALTER TABLE changelog_entries ADD COLUMN categories_json TEXT NOT NULL DEFAULT '["feature"]';`,
+			`ALTER TABLE changelog_entries ADD COLUMN git_from_ref TEXT NOT NULL DEFAULT '';`,
+			`ALTER TABLE changelog_entries ADD COLUMN git_to_sha TEXT NOT NULL DEFAULT '';`,
+			`ALTER TABLE changelog_entries ADD COLUMN github_release_id INTEGER NOT NULL DEFAULT 0;`,
+			`ALTER TABLE changelog_entries ADD COLUMN github_release_url TEXT NOT NULL DEFAULT '';`,
+			`ALTER TABLE changelog_entries ADD COLUMN review_channel_id TEXT NOT NULL DEFAULT '';`,
+			`ALTER TABLE changelog_entries ADD COLUMN review_message_id TEXT NOT NULL DEFAULT '';`,
+			`ALTER TABLE changelog_entries ADD COLUMN announce_channel_id TEXT NOT NULL DEFAULT '';`,
+			`ALTER TABLE changelog_entries ADD COLUMN announce_message_id TEXT NOT NULL DEFAULT '';`,
+			`ALTER TABLE changelog_entries ADD COLUMN external_synced_at INTEGER;`,
+			`UPDATE changelog_entries SET categories_json = '["' || category || '"]' WHERE category IN ('feature', 'improvement', 'fix', 'announcement');`,
+			`CREATE TABLE IF NOT EXISTS official_server_settings (
+				id INTEGER PRIMARY KEY CHECK (id = 1),
+				guild_id TEXT NOT NULL DEFAULT '',
+				review_channel_id TEXT NOT NULL DEFAULT '',
+				announce_channel_id TEXT NOT NULL DEFAULT '',
+				auto_crosspost INTEGER NOT NULL DEFAULT 1,
+				updated_at INTEGER NOT NULL
+			);`,
+		},
+	},
 }
 
 var audioCacheMigrations = []migration{

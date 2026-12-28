@@ -100,6 +100,11 @@ export function getRuntimeEnv(eventOrRequest?: object): EnvRecord {
     setDefined(out, "SECURITY_RAILWAY_MEMORY_PRESSURE_MIB", s.security.railwayMemoryPressureMib);
     setDefined(out, "SECURITY_ALLOWED_COUNTRIES", s.security.allowedCountries);
 
+    setDefined(out, "GITHUB_ACTIONS_OIDC_AUDIENCE", s.githubActionsOidc.audience);
+    setDefined(out, "GITHUB_ACTIONS_ALLOWED_REPO", s.githubActionsOidc.allowedRepo);
+    setDefined(out, "GITHUB_ACTIONS_WORKFLOW_REF", s.githubActionsOidc.workflowRef);
+    setDefined(out, "BOT_SYNC_PUBLIC_KEY", s.botSync.publicKey);
+
     if (eventOrRequest) {
         envByCarrier.set(eventOrRequest, out);
     }

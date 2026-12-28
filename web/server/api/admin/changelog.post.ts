@@ -1,12 +1,12 @@
 import { HTTPError } from "vite-hub/server";
 
 import { defineAdminApiHandler, readJsonObjectBody } from "../../utils/admin-api";
+import { finalizePublishedChangelogWebAndGitHub } from "../../utils/changelog-publish-sync";
 import {
     checkChangelogDlp,
     mapChangelogUpstreamError,
     parseChangelogCreateBody,
 } from "../../utils/changelog-validation";
-import { refreshAndPurgePublicChangelogCaches } from "../../utils/public-changelog";
 import { createVoicettChangelog } from "../../utils/voicett-client";
 
 export default defineAdminApiHandler(
@@ -18,16 +18,9 @@ export default defineAdminApiHandler(
             event,
             env,
             source: "admin_api",
-            slugOrId: payload.slug,
+            slugOrId: payload.version,
             actorId: owner.discordId,
-            fields: [
-                payload.title_ja,
-                payload.summary_ja,
-                payload.body_ja,
-                payload.title_en,
-                payload.summary_en,
-                payload.body_en,
-            ],
+            fields: [payload.title_ja, payload.body_ja, payload.title_en, payload.body_en],
         });
         if (dlpHits.length > 0) {
             throw new HTTPError({
@@ -44,7 +37,13 @@ export default defineAdminApiHandler(
         try {
             const res = await createVoicettChangelog(env, payload);
             if (res.item.status === "published") {
-                await refreshAndPurgePublicChangelogCaches(env);
+                const gh = await finalizePublishedChangelogWebAndGitHub(env, res.item);
+                return {
+                    ...res,
+                    item: gh.item,
+                    github_synced: gh.githubSynced,
+                    ...(gh.githubWarning ? { github_warning: gh.githubWarning } : {}),
+                };
             }
             return res;
         } catch (err) {

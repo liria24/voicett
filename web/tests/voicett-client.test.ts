@@ -493,10 +493,10 @@ describe("voicett OIDC client", () => {
         await createVoicettChangelog(
             env,
             {
-                slug: "2026-12-note",
-                category: "feature",
+                version: "v1.0.0",
+                categories: ["feature"],
                 title_ja: "新機能",
-                summary_ja: "概要",
+                body_ja: "概要と詳細",
             },
             { fetchImpl: mockFetch, token: "jwt" },
         );
@@ -505,8 +505,8 @@ describe("voicett OIDC client", () => {
 
         await upsertVoicettChangelogBySlug(
             env,
-            "2026-12-note",
-            { category: "improvement", title_ja: "改善", summary_ja: "概要" },
+            "v1.0.0",
+            { categories: ["improvement"], title_ja: "改善", body_ja: "概要と詳細" },
             { fetchImpl: mockFetch, token: "jwt" },
         );
         await updateVoicettChangelog(
@@ -518,7 +518,7 @@ describe("voicett OIDC client", () => {
         await deleteVoicettChangelog(env, 1, { fetchImpl: mockFetch, token: "jwt" });
 
         expect(requests).toContain("POST /v1/admin/changelog");
-        expect(requests).toContain("PUT /v1/admin/changelog/slug/2026-12-note");
+        expect(requests).toContain("PUT /v1/admin/changelog/slug/v1.0.0");
         expect(requests).toContain("PATCH /v1/admin/changelog/1");
         expect(requests).toContain("DELETE /v1/admin/changelog/1");
     });

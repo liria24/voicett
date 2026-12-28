@@ -4,6 +4,7 @@ import type {
     AdminChangelogItem,
     AdminChangelogListResponse,
     AdminChangelogMutationResponse,
+    AdminChangelogResyncResponse,
 } from "~~/shared/types/voicett";
 
 import type { ChangelogEditorSubmitPayload } from "~/components/admin/changelog/EditorForm.vue";
@@ -13,14 +14,18 @@ definePageMeta({
     auth: "user",
 });
 
+interface ChangelogNotice {
+    text: string;
+    url?: string;
+    urlLabel?: string;
+    tone?: "success" | "warning";
+}
+
 const route = useRoute();
 const router = useRouter();
 const reqFetch = useRequestFetch();
 const { handleAuthFailure, handleFetchError } = useAdminAuth();
-const flashNotice = useState<{ text: string; url?: string } | null>(
-    "admin-changelog-notice",
-    () => null,
-);
+const flashNotice = useState<ChangelogNotice | null>("admin-changelog-notice", () => null);
 
 const entryId = computed<number | null>(() => {
     const raw = Array.isArray(route.params.id) ? route.params.id[0] : route.params.id;
@@ -80,7 +85,7 @@ const entry = computed<AdminChangelogItem | null>(
 
 useHead({
     title: computed(() =>
-        entry.value ? `Edit ${entry.value.slug} - voicett` : "Edit changelog entry - voicett",
+        entry.value ? `Edit ${entry.value.version} - voicett` : "Edit changelog entry - voicett",
     ),
 });
 
@@ -91,7 +96,9 @@ const formRef = ref<{
 
 const submitting = ref(false);
 const deleting = ref(false);
+const resyncing = ref(false);
 const errorMessage = ref<string | null>(null);
+const resyncNotice = ref<ChangelogNotice | null>(null);
 const isDirty = ref(false);
 const leaveModalOpen = ref(false);
 const pendingDestination = ref<RouteLocationRaw | null>(null);
@@ -133,11 +140,12 @@ function confirmLeave(): void {
 }
 
 async function handleSubmit(payload: ChangelogEditorSubmitPayload): Promise<void> {
-    if (submitting.value || deleting.value) {
+    if (submitting.value || deleting.value || resyncing.value) {
         return;
     }
     submitting.value = true;
     errorMessage.value = null;
+    resyncNotice.value = null;
     try {
         const res = await fetch("/api/admin/changelog", {
             method: "PATCH",
@@ -157,14 +165,25 @@ async function handleSubmit(payload: ChangelogEditorSubmitPayload): Promise<void
         formRef.value?.markSaved();
         isDirty.value = false;
         bypassLeaveGuard = true;
+        const warnings = [
+            saved.discord_warning ? `Discord: ${saved.discord_warning}` : "",
+            saved.github_warning ? `GitHub: ${saved.github_warning}` : "",
+        ]
+            .filter(Boolean)
+            .join(" ");
         flashNotice.value =
             saved.item.status === "published"
                 ? {
-                      text: `Published "${saved.item.slug}" and refreshed public /changelog caches.`,
-                      url: `/changelog#entry-${saved.item.slug}`,
+                      text: warnings
+                          ? `Saved published ${saved.item.version} with external sync notice: ${warnings}`
+                          : `Saved published ${saved.item.version} and refreshed public /changelog & Atom caches.`,
+                      url: `/changelog#${saved.item.version}`,
+                      urlLabel: "Open /changelog",
+                      tone: warnings ? "warning" : "success",
                   }
                 : {
-                      text: `Saved changes to "${saved.item.slug}".`,
+                      text: `Saved changes to ${saved.item.version}.`,
+                      tone: "success",
                   };
         await router.push("/admin/changelog");
     } catch {
@@ -174,8 +193,64 @@ async function handleSubmit(payload: ChangelogEditorSubmitPayload): Promise<void
     }
 }
 
+async function handleResyncExternal(): Promise<void> {
+    const current = entry.value;
+    if (
+        !current ||
+        current.status !== "published" ||
+        resyncing.value ||
+        submitting.value ||
+        deleting.value
+    ) {
+        return;
+    }
+    if (isDirty.value) {
+        errorMessage.value = "Save your edits first before resyncing Discord and GitHub.";
+        return;
+    }
+    resyncing.value = true;
+    errorMessage.value = null;
+    resyncNotice.value = null;
+    try {
+        const res = await fetch("/api/admin/changelog/resync", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ id: current.id }),
+        });
+        if (handleAuthFailure(res)) {
+            return;
+        }
+        if (!res.ok) {
+            const errBody = (await res.json().catch(() => null)) as { message?: string } | null;
+            errorMessage.value = errBody?.message ?? "Failed to resync changelog entry externally.";
+            return;
+        }
+        const result = (await res.json()) as AdminChangelogResyncResponse;
+        loadedEntry.value = result.item;
+        adminClientCache.clearChangelog();
+        const warnings = [
+            result.discord_warning ? `Discord: ${result.discord_warning}` : "",
+            result.github_warning ? `GitHub: ${result.github_warning}` : "",
+        ]
+            .filter(Boolean)
+            .join(" ");
+        resyncNotice.value = {
+            text: warnings
+                ? `Resynced ${result.item.version} with warnings: ${warnings}`
+                : `Resynced ${result.item.version} to Discord #announcements, GitHub Release, and Web caches.`,
+            url: result.item.github_release_url || `/changelog#${result.item.version}`,
+            urlLabel: result.item.github_release_url ? "Open GitHub Release" : "Open /changelog",
+            tone: warnings ? "warning" : "success",
+        };
+    } catch {
+        errorMessage.value = "Failed to resync changelog entry externally.";
+    } finally {
+        resyncing.value = false;
+    }
+}
+
 async function handleDelete(target: AdminChangelogItem): Promise<void> {
-    if (deleting.value || submitting.value) {
+    if (deleting.value || submitting.value || resyncing.value) {
         return;
     }
     if (target.status === "published") {
@@ -201,7 +276,7 @@ async function handleDelete(target: AdminChangelogItem): Promise<void> {
         adminClientCache.clearChangelog();
         isDirty.value = false;
         bypassLeaveGuard = true;
-        flashNotice.value = { text: `Deleted "${target.slug}".` };
+        flashNotice.value = { text: `Deleted ${target.version}.`, tone: "success" };
         await router.push("/admin/changelog");
     } catch {
         errorMessage.value = "Failed to delete changelog entry.";
@@ -214,8 +289,8 @@ async function handleDelete(target: AdminChangelogItem): Promise<void> {
 <template>
     <AdminPanel
         id="changelog-edit"
-        :title="entry ? entry.slug : 'Edit entry'"
-        :loading="loadPending || submitting || deleting"
+        :title="entry ? entry.version : 'Edit entry'"
+        :loading="loadPending || submitting || deleting || resyncing"
         :hide-refresh="true"
     >
         <template #title-prefix>
@@ -231,13 +306,24 @@ async function handleDelete(target: AdminChangelogItem): Promise<void> {
 
         <template v-if="entry" #controls>
             <UButton
+                v-if="entry.status === 'published'"
+                color="neutral"
+                variant="outline"
+                size="sm"
+                icon="i-ph-arrows-clockwise"
+                label="Resync external"
+                :loading="resyncing"
+                :disabled="submitting || deleting"
+                @click="handleResyncExternal"
+            />
+            <UButton
                 v-if="entry.status !== 'published'"
                 color="neutral"
                 variant="outline"
                 size="sm"
                 label="Save changes"
                 :loading="submitting"
-                :disabled="deleting"
+                :disabled="deleting || resyncing"
                 @click="formRef?.submitStatus(entry.status === 'archived' ? 'archived' : 'draft')"
             />
             <UButton
@@ -246,7 +332,7 @@ async function handleDelete(target: AdminChangelogItem): Promise<void> {
                 size="sm"
                 :label="entry.status === 'published' ? 'Save published' : 'Save & publish'"
                 :loading="submitting"
-                :disabled="deleting"
+                :disabled="deleting || resyncing"
                 @click="formRef?.submitStatus('published')"
             />
         </template>
@@ -259,6 +345,32 @@ async function handleDelete(target: AdminChangelogItem): Promise<void> {
             :description="loadError"
             class="mb-6"
         />
+
+        <UAlert
+            v-if="resyncNotice"
+            :color="resyncNotice.tone === 'warning' ? 'warning' : 'success'"
+            variant="subtle"
+            :icon="resyncNotice.tone === 'warning' ? 'i-ph-warning' : 'i-ph-check-circle'"
+            :description="resyncNotice.text"
+            :ui="{
+                root: 'flex-col items-stretch gap-3 md:flex-row md:items-center md:justify-between md:gap-4',
+                actions: 'mt-0 ps-7 md:ps-0 shrink-0',
+            }"
+            class="mb-6"
+        >
+            <template v-if="resyncNotice.url" #actions>
+                <UButton
+                    :to="resyncNotice.url"
+                    target="_blank"
+                    external
+                    color="neutral"
+                    variant="outline"
+                    size="xs"
+                    trailing-icon="i-ph-arrow-up-right"
+                    :label="resyncNotice.urlLabel ?? 'Open'"
+                />
+            </template>
+        </UAlert>
 
         <div v-if="loadPending && !entry" class="space-y-4" aria-hidden="true">
             <USkeleton class="h-36 w-full rounded-xl" />
