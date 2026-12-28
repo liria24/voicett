@@ -42,6 +42,7 @@ type AppConfig struct {
 	VoicevoxMaxRSSMB       int
 	VoicevoxThreads        int
 	VoicevoxMaxConcurrency int
+	VoicevoxMaxWorkers     int
 	VoicevoxIdleTTL        time.Duration
 	VoicevoxStopGrace      time.Duration
 	OpenJTalkBin           string
@@ -130,6 +131,11 @@ func LoadConfig() (AppConfig, error) {
 	}
 
 	vvMaxConc, err := parseIntRangeEnv("VOICEVOX_MAX_CONCURRENCY", speech.DefaultVoicevoxMaxConcurrency, 1, 4)
+	if err != nil {
+		return AppConfig{}, err
+	}
+
+	vvMaxWorkers, err := parseIntRangeEnv("VOICEVOX_MAX_WORKERS", speech.DefaultVoicevoxMaxWorkers, 1, speech.MaxVoicevoxWorkers)
 	if err != nil {
 		return AppConfig{}, err
 	}
@@ -236,6 +242,7 @@ func LoadConfig() (AppConfig, error) {
 		VoicevoxMaxRSSMB:       vvMaxRSSMB,
 		VoicevoxThreads:        vvThreads,
 		VoicevoxMaxConcurrency: vvMaxConc,
+		VoicevoxMaxWorkers:     vvMaxWorkers,
 		VoicevoxIdleTTL:        vvIdleTTL,
 		VoicevoxStopGrace:      vvStopGrace,
 		OpenJTalkBin:           envOr("OPEN_JTALK_BIN", "open_jtalk"),
@@ -281,6 +288,7 @@ func (c AppConfig) BotConfig() bot.Config {
 			MaxRSSMB:       c.VoicevoxMaxRSSMB,
 			Threads:        c.VoicevoxThreads,
 			MaxConcurrency: c.VoicevoxMaxConcurrency,
+			MaxWorkers:     c.VoicevoxMaxWorkers,
 			IdleTTL:        c.VoicevoxIdleTTL,
 			StopGrace:      c.VoicevoxStopGrace,
 		},

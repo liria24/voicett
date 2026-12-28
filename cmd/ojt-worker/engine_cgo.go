@@ -346,27 +346,16 @@ type voiceCacheEntry struct {
 	voice *C.OjtVoice
 }
 
-type nativeEngine struct {
-	mu           sync.Mutex
-	closed       bool
-	dicDir       string
-	maxVoices    int
-	frontend     *C.OjtFrontend
-	opusEnc      *C.OpusEncoder
-	lru          *list.List
-	voices       map[string]*list.Element
-	loadedVoices map[string]struct{}
-	batchBuf     []byte
+type ojtSlot struct {
+	maxVoices int
+	frontend  *C.OjtFrontend
+	opusEnc   *C.OpusEncoder
+	lru       *list.List
+	voices    map[string]*list.Element
+	batchBuf  []byte
 }
 
-func openNativeEngine(dicDir string, maxVoices int) (synthEngine, error) {
-	if maxVoices < 1 {
-		maxVoices = 1
-	}
-	if maxVoices > 3 {
-		maxVoices = 3
-	}
-
+func openOJTSlot(dicDir string, maxVoices int) (*ojtSlot, error) {
 	cDic := C.CString(dicDir)
 	defer C.free(unsafe.Pointer(cDic))
 
@@ -382,21 +371,24 @@ func openNativeEngine(dicDir string, maxVoices int) (synthEngine, error) {
 		return nil, fmt.Errorf("failed to initialize Opus encoder (code=%d)", int(opusErr))
 	}
 
-	return &nativeEngine{
-		dicDir:       dicDir,
-		maxVoices:    maxVoices,
-		frontend:     frontend,
-		opusEnc:      opusEnc,
-		lru:          list.New(),
-		voices:       make(map[string]*list.Element, maxVoices),
-		loadedVoices: make(map[string]struct{}, maxVoices),
-		batchBuf:     make([]byte, ojtBatchBufBytes),
+	return &ojtSlot{
+		maxVoices: maxVoices,
+		frontend:  frontend,
+		opusEnc:   opusEnc,
+		lru:       list.New(),
+		voices:    make(map[string]*list.Element, maxVoices),
+		batchBuf:  make([]byte, ojtBatchBufBytes),
 	}, nil
 }
 
-func (e *nativeEngine) getOrLoadVoiceLocked(voicePath string) (*C.OjtVoice, error) {
-	if elem, ok := e.voices[voicePath]; ok {
-		e.lru.MoveToFront(elem)
+func (s *ojtSlot) hasVoice(voicePath string) bool {
+	_, ok := s.voices[voicePath]
+	return ok
+}
+
+func (s *ojtSlot) getOrLoadVoice(voicePath string) (*C.OjtVoice, error) {
+	if elem, ok := s.voices[voicePath]; ok {
+		s.lru.MoveToFront(elem)
 		return elem.Value.(*voiceCacheEntry).voice, nil
 	}
 
@@ -408,22 +400,116 @@ func (e *nativeEngine) getOrLoadVoiceLocked(voicePath string) (*C.OjtVoice, erro
 		return nil, fmt.Errorf("failed to load HTS voice %q (rc=%d)", voicePath, int(rc))
 	}
 
-	for e.lru.Len() >= e.maxVoices {
-		oldest := e.lru.Back()
+	for s.lru.Len() >= s.maxVoices {
+		oldest := s.lru.Back()
 		if oldest == nil {
 			break
 		}
-		e.lru.Remove(oldest)
+		s.lru.Remove(oldest)
 		entry := oldest.Value.(*voiceCacheEntry)
-		delete(e.voices, entry.path)
+		delete(s.voices, entry.path)
 		C.ojt_voice_close(entry.voice)
 	}
 
 	entry := &voiceCacheEntry{path: voicePath, voice: voice}
-	elem := e.lru.PushFront(entry)
-	e.voices[voicePath] = elem
-	e.loadedVoices[voicePath] = struct{}{}
+	elem := s.lru.PushFront(entry)
+	s.voices[voicePath] = elem
 	return voice, nil
+}
+
+func (s *ojtSlot) unloadVoices() {
+	for elem := s.lru.Front(); elem != nil; {
+		next := elem.Next()
+		entry := elem.Value.(*voiceCacheEntry)
+		C.ojt_voice_close(entry.voice)
+		delete(s.voices, entry.path)
+		s.lru.Remove(elem)
+		elem = next
+	}
+}
+
+func (s *ojtSlot) close() {
+	if s == nil {
+		return
+	}
+	s.unloadVoices()
+	if s.opusEnc != nil {
+		C.opus_encoder_destroy(s.opusEnc)
+		s.opusEnc = nil
+	}
+	if s.frontend != nil {
+		C.ojt_frontend_close(s.frontend)
+		s.frontend = nil
+	}
+}
+
+type nativeEngine struct {
+	dicDir    string
+	maxVoices int
+	pool      *lazySlotPool[*ojtSlot]
+
+	loadedMu     sync.Mutex
+	closed       bool
+	loadedVoices map[string]struct{}
+}
+
+func openNativeEngine(dicDir string, maxVoices int, maxSlots int) (synthEngine, error) {
+	if maxVoices < 1 {
+		maxVoices = 1
+	}
+	if maxVoices > 3 {
+		maxVoices = 3
+	}
+	if maxSlots < 1 {
+		maxSlots = 1
+	}
+	if maxSlots > 8 {
+		maxSlots = 8
+	}
+
+	pool, err := newLazySlotPool[*ojtSlot](
+		maxSlots,
+		defaultBurstSlotIdleTTL,
+		func() (*ojtSlot, error) {
+			return openOJTSlot(dicDir, maxVoices)
+		},
+		func(s *ojtSlot) { s.close() },
+		func(s *ojtSlot) { s.unloadVoices() },
+	)
+	if err != nil {
+		return nil, err
+	}
+
+	return &nativeEngine{
+		dicDir:       dicDir,
+		maxVoices:    maxVoices,
+		pool:         pool,
+		loadedVoices: make(map[string]struct{}, maxVoices),
+	}, nil
+}
+
+func (e *nativeEngine) recordLoadedVoice(voicePath string) {
+	e.loadedMu.Lock()
+	e.loadedVoices[voicePath] = struct{}{}
+	e.loadedMu.Unlock()
+}
+
+func (e *nativeEngine) cachedVoiceCount() int {
+	n := 0
+	e.pool.ForEachIdle(func(s *ojtSlot) {
+		n += s.lru.Len()
+	})
+	return n
+}
+
+func (e *nativeEngine) hasCachedVoice(voicePath string) bool {
+	found := false
+	e.pool.ForEachIdle(func(s *ojtSlot) {
+		if s.hasVoice(voicePath) {
+			found = true
+		}
+	})
+	return found
 }
 
 func (e *nativeEngine) SynthesizeStream(
@@ -440,16 +526,19 @@ func (e *nativeEngine) SynthesizeStream(
 		return errors.New("empty synthesis text")
 	}
 
-	e.mu.Lock()
-	defer e.mu.Unlock()
-	if e.closed {
-		return errors.New("engine is closed")
-	}
-
-	voice, err := e.getOrLoadVoiceLocked(voicePath)
+	slot, unloadGen, err := e.pool.Acquire(func(s *ojtSlot) bool {
+		return s.hasVoice(voicePath)
+	})
 	if err != nil {
 		return err
 	}
+	defer e.pool.Release(slot, unloadGen)
+
+	voice, err := slot.getOrLoadVoice(voicePath)
+	if err != nil {
+		return err
+	}
+	e.recordLoadedVoice(voicePath)
 
 	textBytes := []byte(text)
 	hasAlpha := C.int(0)
@@ -461,7 +550,7 @@ func (e *nativeEngine) SynthesizeStream(
 
 	var nsamples C.size_t
 	rc := C.ojt_synthesize_begin(
-		e.frontend,
+		slot.frontend,
 		voice,
 		(*C.char)(unsafe.Pointer(&textBytes[0])),
 		C.size_t(len(textBytes)),
@@ -477,7 +566,7 @@ func (e *nativeEngine) SynthesizeStream(
 	}
 	defer C.ojt_synthesize_end(voice)
 
-	if ctl := C.ojt_reset_opus_encoder(e.opusEnc); ctl != C.OPUS_OK {
+	if ctl := C.ojt_reset_opus_encoder(slot.opusEnc); ctl != C.OPUS_OK {
 		return fmt.Errorf("opus reset failed (code=%d)", int(ctl))
 	}
 
@@ -491,17 +580,17 @@ func (e *nativeEngine) SynthesizeStream(
 		var frames C.size_t
 		encRC := C.ojt_encode_opus_batch(
 			voice,
-			e.opusEnc,
+			slot.opusEnc,
 			C.size_t(offset),
 			C.size_t(total),
 			C.double(gain),
 			C.size_t(ojtBatchFrames),
-			(*C.uchar)(unsafe.Pointer(&e.batchBuf[0])),
-			C.size_t(len(e.batchBuf)),
+			(*C.uchar)(unsafe.Pointer(&slot.batchBuf[0])),
+			C.size_t(len(slot.batchBuf)),
 			&written,
 			&frames,
 		)
-		runtime.KeepAlive(e.batchBuf)
+		runtime.KeepAlive(slot.batchBuf)
 		if encRC != 0 {
 			return fmt.Errorf("opus_encode failed (code=%d)", int(encRC))
 		}
@@ -509,7 +598,7 @@ func (e *nativeEngine) SynthesizeStream(
 			return errors.New("opus batch encode produced zero frames")
 		}
 		if written > 0 {
-			if err := writeChunk(e.batchBuf[:int(written)]); err != nil {
+			if err := writeChunk(slot.batchBuf[:int(written)]); err != nil {
 				return err
 			}
 		}
@@ -519,47 +608,28 @@ func (e *nativeEngine) SynthesizeStream(
 }
 
 func (e *nativeEngine) UnloadVoices() {
-	e.mu.Lock()
-	defer e.mu.Unlock()
-	for elem := e.lru.Front(); elem != nil; {
-		next := elem.Next()
-		entry := elem.Value.(*voiceCacheEntry)
-		C.ojt_voice_close(entry.voice)
-		delete(e.voices, entry.path)
-		e.lru.Remove(elem)
-		elem = next
-	}
+	e.pool.UnloadAll()
 }
 
 func (e *nativeEngine) Close() error {
-	e.mu.Lock()
+	e.loadedMu.Lock()
 	if e.closed {
-		e.mu.Unlock()
+		e.loadedMu.Unlock()
 		return nil
 	}
 	e.closed = true
+	e.loadedMu.Unlock()
+
+	e.pool.Close()
+
+	e.loadedMu.Lock()
 	voicePaths := make([]string, 0, len(e.loadedVoices))
 	for vp := range e.loadedVoices {
 		voicePaths = append(voicePaths, vp)
 	}
 	clear(e.loadedVoices)
-	for elem := e.lru.Front(); elem != nil; {
-		next := elem.Next()
-		entry := elem.Value.(*voiceCacheEntry)
-		C.ojt_voice_close(entry.voice)
-		delete(e.voices, entry.path)
-		e.lru.Remove(elem)
-		elem = next
-	}
-	if e.opusEnc != nil {
-		C.opus_encoder_destroy(e.opusEnc)
-		e.opusEnc = nil
-	}
-	if e.frontend != nil {
-		C.ojt_frontend_close(e.frontend)
-		e.frontend = nil
-	}
-	e.mu.Unlock()
+	e.loadedMu.Unlock()
+
 	// Only evict ojt-worker's private .htsvoice files; shared naist-jdic eviction is
 	// coordinated exclusively by the parent supervisor once voicevox-go is also stopped.
 	evictOJTPageCache(voicePaths)

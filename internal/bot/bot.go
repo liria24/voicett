@@ -57,6 +57,7 @@ type VoicevoxConfig struct {
 	MaxRSSMB       int
 	Threads        int
 	MaxConcurrency int
+	MaxWorkers     int
 	IdleTTL        time.Duration
 	StopGrace      time.Duration
 }
@@ -112,6 +113,7 @@ type Bot struct {
 	emojis        *appemoji.Registry
 	catalog       *speech.SpeakerCatalog
 	prewarm       *speech.PrewarmTracker
+	vvPool        *speech.VoicevoxPool
 	vvSupervisor  *speech.VoicevoxSupervisor
 	wakeup        *speech.WakeupGate
 	voicevox      *speech.VoicevoxClient
@@ -130,59 +132,63 @@ type Bot struct {
 	nowFn         func() time.Time
 	startedAt     time.Time
 
-	mu                 sync.Mutex
-	client             *bot.Client
-	clientReady        atomic.Bool
-	appID              atomic.Uint64
-	appSynced          atomic.Bool
-	shuttingDown       atomic.Bool
-	bootCancel         context.CancelFunc
-	telCancel          context.CancelFunc
-	telDone            chan struct{}
-	laneBCancel        context.CancelFunc
-	laneBDone          chan struct{}
-	idleMaintMu        sync.Mutex
-	idleMaintTimer     *time.Timer
-	idleMaintGen       uint64
-	feedbackMu         sync.Mutex
-	feedbackCooldowns  map[snowflake.ID]time.Time
-	changelogMu        sync.RWMutex
-	changelogLoaded    bool
-	changelogGen       uint64
-	publishedChangelog []store.ChangelogEntry
-	latestPublishSeq   int64
-	guildChangelogMu   sync.Mutex
-	guildChangelogGen  uint64
-	guildChangelogSeen map[string]guildChangelogCursor
-	changelogWG        sync.WaitGroup
-	presenceSendMu     sync.Mutex
-	presenceMu         sync.Mutex
-	presenceLoaded     bool
-	initialPresenceSet bool
-	initialPresence    store.BotPresence
-	presence           store.BotPresence
-	presenceGen        uint64
-	presenceUpdates    []time.Time
-	presencePending    atomic.Bool
-	applyPresenceFn    func(context.Context, store.BotPresence) (bool, error)
-	activeSessMu       sync.Mutex
-	voiceSearchMu      sync.RWMutex
-	voiceSearchSynced  bool
-	voiceSearchAt      time.Time
-	voiceSearchDef     []discord.AutocompleteChoice
-	voiceSearchIdx     []voiceSearchEntry
-	healthy            atomic.Bool
-	prewarmCoord       *prewarmCoordinator
-	componentRouter    *discordx.ComponentRouter
-	msgDedup           *messageDedup
-	lastSeen           *lastSeenTracker
-	dispatcher         *trackedEventDispatcher
-	handoff            *handoffCoordinator
+	mu                   sync.Mutex
+	client               *bot.Client
+	clientReady          atomic.Bool
+	appID                atomic.Uint64
+	appSynced            atomic.Bool
+	shuttingDown         atomic.Bool
+	bootCancel           context.CancelFunc
+	telCancel            context.CancelFunc
+	telDone              chan struct{}
+	laneBCancel          context.CancelFunc
+	laneBDone            chan struct{}
+	idleMaintMu          sync.Mutex
+	idleMaintTimer       *time.Timer
+	idleMaintGen         uint64
+	feedbackMu           sync.Mutex
+	feedbackCooldowns    map[snowflake.ID]time.Time
+	changelogMu          sync.RWMutex
+	changelogLoaded      bool
+	changelogGen         uint64
+	publishedChangelog   []store.ChangelogEntry
+	latestPublishSeq     int64
+	guildChangelogMu     sync.Mutex
+	guildChangelogGen    uint64
+	guildChangelogSeen   map[string]guildChangelogCursor
+	changelogWG          sync.WaitGroup
+	presenceSendMu       sync.Mutex
+	presenceMu           sync.Mutex
+	presenceLoaded       bool
+	initialPresenceSet   bool
+	initialPresence      store.BotPresence
+	presence             store.BotPresence
+	presenceGen          uint64
+	presenceUpdates      []time.Time
+	presencePending      atomic.Bool
+	applyPresenceFn      func(context.Context, store.BotPresence) (bool, error)
+	activeSessMu         sync.Mutex
+	pendingRestoreLoaded bool
+	pendingRestoreGuilds map[string]struct{}
+	voiceSearchMu        sync.RWMutex
+	voiceSearchSynced    bool
+	voiceSearchAt        time.Time
+	voiceSearchDef       []discord.AutocompleteChoice
+	voiceSearchIdx       []voiceSearchEntry
+	healthy              atomic.Bool
+	prewarmCoord         *prewarmCoordinator
+	componentRouter      *discordx.ComponentRouter
+	msgDedup             *messageDedup
+	lastSeen             *lastSeenTracker
+	gcTuner              *gcTuner
+	dispatcher           *trackedEventDispatcher
+	handoff              *handoffCoordinator
 }
 
 type speechStack struct {
 	catalog      *speech.SpeakerCatalog
 	prewarm      *speech.PrewarmTracker
+	vvPool       *speech.VoicevoxPool
 	vvSupervisor *speech.VoicevoxSupervisor
 	wakeup       *speech.WakeupGate
 	voicevox     *speech.VoicevoxClient
@@ -225,6 +231,7 @@ func buildSpeechStack(cfg Config, st *store.Store, l *slog.Logger) speechStack {
 	}
 
 	var (
+		vvPool *speech.VoicevoxPool
 		vvSup  *speech.VoicevoxSupervisor
 		wakeup *speech.WakeupGate
 		vv     *speech.VoicevoxClient
@@ -254,28 +261,34 @@ func buildSpeechStack(cfg Config, st *store.Store, l *slog.Logger) speechStack {
 		}))
 	}
 	if mode == speech.VoicevoxModeEmbedded {
-		vvSup = speech.NewVoicevoxSupervisor(speech.VoicevoxSupervisorConfig{
-			BinaryPath:      cfg.Voicevox.Bin,
-			SocketPath:      cfg.Voicevox.UnixSocket,
-			ModelsDir:       cfg.Voicevox.ModelsDir,
-			OpenJTalkDicDir: cfg.OpenJTalk.DicDir,
-			VVMTier:         cfg.Voicevox.VVMTier,
-			VVMTierSet:      cfg.Voicevox.VVMTierSet,
-			LazyCacheDir:    cfg.Voicevox.LazyCacheDir,
-			MaxRSSMB:        cfg.Voicevox.MaxRSSMB,
-			Threads:         cfg.Voicevox.Threads,
-			VVMBaseURL:      cfg.Voicevox.VVMBaseURL,
-			IdleTTL:         cfg.Voicevox.IdleTTL,
-			StopGrace:       cfg.Voicevox.StopGrace,
-			LogLevel:        cfg.LogLevel,
-			OnExit:          prewarm.Reset,
-			OnReady: func(ctx context.Context) {
-				if err := residency.ApplyCurrentPolicy(ctx); err != nil {
-					l.Debug("failed to apply initial residency policy to voicevox-go", slog.Any("err", err))
-				}
+		vvPool = speech.NewVoicevoxPool(speech.VoicevoxPoolConfig{
+			BaseConfig: speech.VoicevoxSupervisorConfig{
+				BinaryPath:      cfg.Voicevox.Bin,
+				SocketPath:      cfg.Voicevox.UnixSocket,
+				ModelsDir:       cfg.Voicevox.ModelsDir,
+				OpenJTalkDicDir: cfg.OpenJTalk.DicDir,
+				VVMTier:         cfg.Voicevox.VVMTier,
+				VVMTierSet:      cfg.Voicevox.VVMTierSet,
+				LazyCacheDir:    cfg.Voicevox.LazyCacheDir,
+				MaxRSSMB:        cfg.Voicevox.MaxRSSMB,
+				Threads:         cfg.Voicevox.Threads,
+				VVMBaseURL:      cfg.Voicevox.VVMBaseURL,
+				IdleTTL:         cfg.Voicevox.IdleTTL,
+				StopGrace:       cfg.Voicevox.StopGrace,
+				LogLevel:        cfg.LogLevel,
+				OnExit:          prewarm.Reset,
+				OnReady: func(ctx context.Context) {
+					if err := residency.ApplyCurrentPolicy(ctx); err != nil {
+						l.Debug("failed to apply initial residency policy to voicevox-go", slog.Any("err", err))
+					}
+				},
 			},
+			MaxWorkers:    cfg.Voicevox.MaxWorkers,
+			ActiveVCsFn:   residency.ActiveVCs,
+			ChildBudgetMB: residency.ChildBudgetMB(),
 		}, l)
-		vvOpts = append(vvOpts, speech.WithVoicevoxSupervisor(vvSup))
+		vvSup = vvPool.Primary()
+		vvOpts = append(vvOpts, speech.WithVoicevoxPool(vvPool))
 		vv = speech.NewVoicevoxClient("", nil, audioStore, l, vvOpts...)
 	} else {
 		wakeup = speech.NewWakeupGate(cfg.Voicevox.URL, l)
@@ -314,12 +327,17 @@ func buildSpeechStack(cfg Config, st *store.Store, l *slog.Logger) speechStack {
 	// Register Open JTalk as a passive eviction victim (ojt never evicts voicevox-go).
 	arbiter.Register(chibi, vv, ojt)
 	var vvMetrics, ojtMetrics, chibiMetrics speech.ProcessMetricsSource
-	if vvSup != nil {
+	if vvPool != nil {
+		vvMetrics = vvPool
+	} else if vvSup != nil {
 		vvMetrics = vvSup
 	}
 	if ojtSup := ojt.Supervisor(); ojtSup != nil {
 		ojtMetrics = ojtSup
-		if vvSup != nil {
+		if vvPool != nil {
+			vvPool.SetPeerStateFunc(ojtSup.State)
+			ojtSup.SetPeerStateFunc(vvPool.State)
+		} else if vvSup != nil {
 			vvSup.SetPeerStateFunc(ojtSup.State)
 			ojtSup.SetPeerStateFunc(vvSup.State)
 		}
@@ -346,6 +364,7 @@ func buildSpeechStack(cfg Config, st *store.Store, l *slog.Logger) speechStack {
 	return speechStack{
 		catalog:      catalog,
 		prewarm:      prewarm,
+		vvPool:       vvPool,
 		vvSupervisor: vvSup,
 		wakeup:       wakeup,
 		voicevox:     vv,
@@ -376,6 +395,7 @@ func NewBot(cfg Config, st *store.Store, az *authz.Authorizer, logger *slog.Logg
 		emojis:            appemoji.NewRegistry(l),
 		catalog:           stack.catalog,
 		prewarm:           stack.prewarm,
+		vvPool:            stack.vvPool,
 		vvSupervisor:      stack.vvSupervisor,
 		wakeup:            stack.wakeup,
 		voicevox:          stack.voicevox,
@@ -395,6 +415,7 @@ func NewBot(cfg Config, st *store.Store, az *authz.Authorizer, logger *slog.Logg
 		feedbackCooldowns: make(map[snowflake.ID]time.Time),
 		msgDedup:          newMessageDedup(maxProcessedMessageIDs),
 		lastSeen:          newLastSeenTracker(),
+		gcTuner:           newGCTuner(),
 		handoff:           newHandoffCoordinator(),
 	}
 	b.security = security.NewTracker(func() time.Time { return b.nowFn() })
@@ -409,12 +430,14 @@ func NewBot(cfg Config, st *store.Store, az *authz.Authorizer, logger *slog.Logg
 			p.CancelIdleStop()
 		}
 		active := stack.pipeline.ActiveSessionCount()
+		b.gcTuner.OnSessionsChanged(active)
 		stack.residency.OnSessionsChanged(active)
 		stack.telemetry.ObserveActiveVCs(active)
 		stack.telemetry.ObserveGuildSessionJoined(guildID.String())
 	})
 	stack.pipeline.SetOnAllSessionsClosed(func(ctx context.Context) {
 		b.cancelAllPrewarms()
+		b.gcTuner.OnSessionsChanged(0)
 		stack.residency.OnSessionsChanged(0)
 		stack.telemetry.ObserveActiveVCs(0)
 		for _, p := range idleManaged {
@@ -426,12 +449,18 @@ func NewBot(cfg Config, st *store.Store, az *authz.Authorizer, logger *slog.Logg
 		b.cancelGuildPrewarms(guildID)
 		b.lastSeen.DeleteGuild(guildID)
 		active := stack.pipeline.ActiveSessionCount()
+		b.gcTuner.OnSessionsChanged(active)
 		stack.residency.OnSessionsChanged(active)
 		stack.telemetry.ObserveActiveVCs(active)
 		stack.telemetry.ObserveGuildSessionLeft(guildID.String())
 		if b.store == nil {
 			return
 		}
+		b.activeSessMu.Lock()
+		if b.pendingRestoreGuilds != nil {
+			delete(b.pendingRestoreGuilds, guildID.String())
+		}
+		b.activeSessMu.Unlock()
 		dCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 		defer cancel()
 		if err := b.store.DeleteActiveSession(dCtx, guildID.String()); err != nil {
@@ -451,7 +480,10 @@ func (b *Bot) Router() *speech.Router { return b.router }
 // Pipeline returns the voice playback Pipeline managed by this Bot.
 func (b *Bot) Pipeline() *speech.Pipeline { return b.pipeline }
 
-// VoicevoxSupervisor returns the embedded voicevox-go supervisor (nil in remote mode).
+// VoicevoxPool returns the embedded voicevox-go worker pool (nil in remote mode).
+func (b *Bot) VoicevoxPool() *speech.VoicevoxPool { return b.vvPool }
+
+// VoicevoxSupervisor returns the primary embedded voicevox-go supervisor (nil in remote mode).
 func (b *Bot) VoicevoxSupervisor() *speech.VoicevoxSupervisor { return b.vvSupervisor }
 
 // Chibi returns the lazy-loaded Chibi-TTS provider managed by this Bot.

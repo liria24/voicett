@@ -22,6 +22,7 @@ const (
 	defaultVoiceDir  = "/usr/share/hts-voice"
 	defaultIdleTTL   = 45 * time.Second
 	defaultLRUVoices = 3
+	defaultMaxSlots  = 2
 
 	maxTextRunes = workerkit.MaxTextRunes
 	maxTextBytes = workerkit.MaxTextBytes
@@ -56,6 +57,7 @@ type workerConfig struct {
 	DicDir    string
 	VoiceDir  string
 	LRUVoices int
+	MaxSlots  int
 }
 
 func loadWorkerConfig() (workerConfig, error) {
@@ -79,6 +81,21 @@ func loadWorkerConfig() (workerConfig, error) {
 		lruVoices = n
 	}
 
+	maxSlots := defaultMaxSlots
+	if raw := strings.TrimSpace(os.Getenv("OJT_MAX_SLOTS")); raw != "" {
+		n, err := strconv.Atoi(raw)
+		if err != nil {
+			return workerConfig{}, fmt.Errorf("invalid OJT_MAX_SLOTS %q: %w", raw, err)
+		}
+		if n < 1 {
+			n = 1
+		}
+		if n > 8 {
+			n = 8
+		}
+		maxSlots = n
+	}
+
 	dicDir := cmp.Or(strings.TrimSpace(os.Getenv("OJT_DIC_DIR")), defaultDicDir)
 	voiceDir := cmp.Or(strings.TrimSpace(os.Getenv("OJT_VOICE_DIR")), defaultVoiceDir)
 
@@ -87,6 +104,7 @@ func loadWorkerConfig() (workerConfig, error) {
 		DicDir:     dicDir,
 		VoiceDir:   voiceDir,
 		LRUVoices:  lruVoices,
+		MaxSlots:   maxSlots,
 	}, nil
 }
 
@@ -275,7 +293,7 @@ func main() {
 	}
 	logger := slog.New(slog.NewJSONHandler(os.Stderr, &slog.HandlerOptions{Level: cfg.LogLevel}))
 
-	engine, err := openNativeEngine(cfg.DicDir, cfg.LRUVoices)
+	engine, err := openNativeEngine(cfg.DicDir, cfg.LRUVoices, cfg.MaxSlots)
 	if err != nil {
 		logger.Error("failed to open Open JTalk engine", slog.Any("err", err))
 		os.Exit(1)
@@ -298,6 +316,7 @@ func main() {
 				slog.String("dic_dir", cfg.DicDir),
 				slog.String("idle_ttl", cfg.IdleTTL.String()),
 				slog.Int("lru_voices", cfg.LRUVoices),
+				slog.Int("max_slots", cfg.MaxSlots),
 			)
 		},
 	)

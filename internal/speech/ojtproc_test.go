@@ -193,12 +193,13 @@ func TestOpenJTalkSupervisorEnvAllowlistAndPrivilegeConfig(t *testing.T) {
 	}
 	for _, want := range []string{
 		"LD_PRELOAD=libjemalloc.so.2",
-		"MALLOC_CONF=background_thread:true,dirty_decay_ms:500,muzzy_decay_ms:0,narenas:1",
+		"MALLOC_CONF=background_thread:true,dirty_decay_ms:500,muzzy_decay_ms:0,narenas:2",
 		"OJT_UNIX_SOCKET=/run/openjtalk/openjtalk.sock",
 		"OJT_UNIX_SOCKET_MODE=0660",
 		"OJT_WATCH_STDIN=true",
 		"OJT_IDLE_EXIT_TTL=15s",
 		"OJT_LRU_VOICES=2",
+		"OJT_MAX_SLOTS=2",
 		"GOMEMLIMIT=16MiB",
 		"GOGC=50",
 	} {

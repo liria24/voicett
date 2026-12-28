@@ -11,6 +11,12 @@ type AudioCacheStore interface {
 	PutAudioCache(ctx context.Context, entry AudioCacheEntry, maxBytes int64) error
 }
 
+// AudioCacheBatchStore is an optional extension implemented by *Store for amortizing
+// burst audio_cache.db writes and eviction checks inside a single SQLite IMMEDIATE transaction.
+type AudioCacheBatchStore interface {
+	PutAudioCacheBatch(ctx context.Context, entries []AudioCacheEntry, maxBytes int64) error
+}
+
 // ConfigStore abstracts voicett.db guild settings, user preferences, dictionary,
 // speaker catalog, and active session persistence.
 type ConfigStore interface {
@@ -81,10 +87,11 @@ type PresenceStore interface {
 }
 
 var (
-	_ AudioCacheStore = (*Store)(nil)
-	_ ConfigStore     = (*Store)(nil)
-	_ TelemetryStore  = (*Store)(nil)
-	_ FeedbackStore   = (*Store)(nil)
-	_ ChangelogStore  = (*Store)(nil)
-	_ PresenceStore   = (*Store)(nil)
+	_ AudioCacheStore      = (*Store)(nil)
+	_ AudioCacheBatchStore = (*Store)(nil)
+	_ ConfigStore          = (*Store)(nil)
+	_ TelemetryStore       = (*Store)(nil)
+	_ FeedbackStore        = (*Store)(nil)
+	_ ChangelogStore       = (*Store)(nil)
+	_ PresenceStore        = (*Store)(nil)
 )

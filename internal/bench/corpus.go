@@ -1,0 +1,282 @@
+package bench
+
+import (
+	"cmp"
+	"context"
+	"fmt"
+	"io"
+	"log/slog"
+	"os"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/disgoorg/disgo/voice"
+	"github.com/disgoorg/snowflake/v2"
+	"github.com/liria24/voicett/internal/bot"
+	"github.com/liria24/voicett/internal/speech"
+	"github.com/liria24/voicett/internal/store"
+)
+
+// SuiteReport is the top-level machine-readable JSON document emitted by voicett-bench.
+type SuiteReport struct {
+	SchemaVersion int              `json:"schema_version"`
+	GeneratedAt   string           `json:"generated_at_utc"`
+	Host          HostInfo         `json:"host"`
+	Scenarios     []ScenarioResult `json:"scenarios"`
+}
+
+// ScenarioResult holds the metrics for one top-level benchmark scenario.
+type ScenarioResult struct {
+	Name      string          `json:"name"`
+	Skipped   bool            `json:"skipped,omitempty"`
+	SkipNote  string          `json:"skip_note,omitempty"`
+	Params    map[string]any  `json:"params,omitempty"`
+	Summary   ResourceSummary `json:"resources"`
+	Metrics   map[string]any  `json:"metrics,omitempty"`
+	Subcases  []SubcaseResult `json:"subcases,omitempty"`
+	LatencyMs *LatencySummary `json:"latency_ms,omitempty"`
+	TTFBMs    *LatencySummary `json:"ttfb_ms,omitempty"`
+	JitterMs  *LatencySummary `json:"jitter_ms,omitempty"`
+	Errors    int             `json:"errors"`
+}
+
+// SubcaseResult holds metrics for a parameterized sub-benchmark (e.g. voicevox_c2).
+type SubcaseResult struct {
+	Name      string          `json:"name"`
+	Skipped   bool            `json:"skipped,omitempty"`
+	SkipNote  string          `json:"skip_note,omitempty"`
+	Params    map[string]any  `json:"params,omitempty"`
+	Summary   ResourceSummary `json:"resources"`
+	Metrics   map[string]any  `json:"metrics,omitempty"`
+	LatencyMs *LatencySummary `json:"latency_ms,omitempty"`
+	TTFBMs    *LatencySummary `json:"ttfb_ms,omitempty"`
+	JitterMs  *LatencySummary `json:"jitter_ms,omitempty"`
+	Errors    int             `json:"errors"`
+}
+
+// Options controls benchmark execution parameters.
+type Options struct {
+	DataDir             string
+	Duration            time.Duration
+	SampleInterval      time.Duration
+	VoicevoxThreads     int
+	VoicevoxMaxRSSMB    int
+	VoicevoxMaxWorkers  int
+	VoicevoxVVMTier     string
+	SingleEngineMode    bool
+	TTSIterations       int
+	Concurrencies       []int
+	GatewayRates        []int
+	VoiceVCs            []int
+	StoreGuilds         int
+	StoreUsers          int
+	E2EVCs              int
+	E2EDutyCycle        float64
+	E2EGatewayEventsSec int
+	SkipVoicevox        bool
+	SkipChibi           bool
+	SkipOpenJTalk       bool
+	Verbose             bool
+}
+
+// DefaultOptions returns reproducible defaults sized for quick Railway ssh runs.
+func DefaultOptions() Options {
+	return Options{
+		DataDir:             filepath.Join(os.TempDir(), "voicett-bench"),
+		Duration:            15 * time.Second,
+		SampleInterval:      time.Second,
+		VoicevoxThreads:     envIntOr("VOICEVOX_THREADS", speech.DefaultVoicevoxThreads),
+		VoicevoxMaxRSSMB:    envIntOr("VOICEVOX_MAX_RSS_MB", speech.DefaultVoicevoxMaxRSSMB),
+		VoicevoxMaxWorkers:  envIntOr("VOICEVOX_MAX_WORKERS", speech.DefaultVoicevoxMaxWorkers),
+		VoicevoxVVMTier:     cmp.Or(strings.TrimSpace(os.Getenv("VOICEVOX_VVM_TIER")), speech.DefaultVoicevoxVVMTier),
+		SingleEngineMode:    false,
+		TTSIterations:       8,
+		Concurrencies:       []int{1, 2, 4},
+		GatewayRates:        []int{1000, 5000, 15000},
+		VoiceVCs:            []int{10, 50, 150},
+		StoreGuilds:         1000,
+		StoreUsers:          4000,
+		E2EVCs:              40,
+		E2EDutyCycle:        0.20,
+		E2EGatewayEventsSec: 2000,
+	}
+}
+
+func envIntOr(key string, def int) int {
+	raw := strings.TrimSpace(os.Getenv(key))
+	if raw == "" {
+		return def
+	}
+	v, err := strconv.Atoi(raw)
+	if err != nil || v <= 0 {
+		return def
+	}
+	return v
+}
+
+// JapaneseCorpus contains deterministic short, medium, and long Japanese chat utterances
+// representative of real Discord TTS workloads (10 to 85 runes).
+var JapaneseCorpus = []string{
+	"おはようございます",
+	"了解しました",
+	"ちょっと待ってね",
+	"ナイスプレイです",
+	"今すぐ向かいます",
+	"お疲れ様でした",
+	"それめっちゃ面白いですね",
+	"マイクの音量は大丈夫ですか",
+	"次の試合はどのマップにしますか",
+	"少しだけ席を外します、五分ほどで戻ります",
+	"今日の夜九時からみんなで集合する予定だったよね",
+	"画面共有を始めたので、見えているか教えてください",
+	"アップデートの内容を確認したら、かなりバランスが変わっていました",
+	"音声キャッシュが効いていると、短い相槌はかなり高速に再生されるはずです",
+	"右側から足音が聞こえたので、一度建物の中に退避して体勢を立て直しましょう",
+	"このサーバーの辞書設定を使うと、略語や英単語も自然な日本語で読み上げてくれます",
+	"もし読み上げが長すぎるときは、スキップコマンドを使うと途中で止めることができますよ",
+	"配信を見ながら雑談しているときは、再生速度を少し速めにすると会話のテンポが良くなります",
+	"さっきの場面はタイミングが完璧でしたね、最後の一撃が決まった瞬間は本当に気持ちよかったです",
+	"週末に新しいゲームを試してみたいのですが、おすすめのタイトルがあればチャットに貼ってください",
+	"現在の設定では、複数人が同時に発言しても順番にキューへ積まれて途切れずに読み上げられる仕組みになっています",
+	"サーバー全体の負荷が高くなっても音声が途切れないように、ストリーミング合成と事前バッファリングを組み合わせて最適化しています",
+	"本日は晴れ時々曇り、降水確率は二割ほどで過ごしやすい一日になりそうですが、夕方からは少し冷え込む見込みです",
+	"長めの文章を読み上げるときは、句読点や文節の区切りで自然に分割して次のチャンクを先読み合成することで待機時間を減らします",
+}
+
+func newBenchLogger(verbose bool) *slog.Logger {
+	if !verbose {
+		return slog.New(slog.NewTextHandler(io.Discard, &slog.HandlerOptions{Level: slog.LevelError}))
+	}
+	return slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: slog.LevelInfo}))
+}
+
+type benchRuntime struct {
+	bot         *bot.Bot
+	store       *store.Store
+	dataDir     string
+	voicevoxBin string
+	cleanup     func()
+}
+
+func openBenchRuntime(ctx context.Context, baseDir, name string, opts Options, maxConc int) (*benchRuntime, error) {
+	if maxConc < 1 {
+		maxConc = 1
+	}
+	if maxConc > 8 {
+		maxConc = 8
+	}
+	if err := os.MkdirAll(baseDir, 0o755); err != nil {
+		return nil, fmt.Errorf("mkdir bench base dir: %w", err)
+	}
+	dir, err := os.MkdirTemp(baseDir, "run-"+name+"-")
+	if err != nil {
+		return nil, fmt.Errorf("mkdtemp bench dir: %w", err)
+	}
+	// Match production 0710 traverse permissions so unprivileged child workers can traverse when UID=0.
+	_ = os.Chmod(dir, 0o755)
+
+	st, err := store.Open(ctx, dir)
+	if err != nil {
+		_ = os.RemoveAll(dir)
+		return nil, fmt.Errorf("open bench store: %w", err)
+	}
+
+	logger := newBenchLogger(opts.Verbose)
+	vvLazyDir := strings.TrimSpace(os.Getenv("VOICEVOX_LAZY_CACHE_DIR"))
+	if vvLazyDir == "" {
+		vvLazyDir = filepath.Join(dir, "voicevox", "models")
+	}
+	vvBin := cmp.Or(strings.TrimSpace(os.Getenv("VOICEVOX_BIN")), speech.DefaultVoicevoxBin)
+	vvWorkers := opts.VoicevoxMaxWorkers
+	if vvWorkers <= 0 {
+		vvWorkers = speech.DefaultVoicevoxMaxWorkers
+	}
+	vvWorkers = min(max(vvWorkers, min(maxConc, speech.MaxVoicevoxWorkers)), speech.MaxVoicevoxWorkers)
+
+	bcfg := bot.Config{
+		Token:              "",
+		DataDir:            dir,
+		PublicBaseURL:      "https://bench.local",
+		DisableJoinPrewarm: true,
+		Voicevox: bot.VoicevoxConfig{
+			Mode:           speech.VoicevoxModeEmbedded,
+			Bin:            vvBin,
+			ModelsDir:      cmp.Or(strings.TrimSpace(os.Getenv("VOICEVOX_MODELS_DIR")), speech.DefaultVoicevoxModelsDir),
+			VVMTier:        opts.VoicevoxVVMTier,
+			VVMTierSet:     true,
+			LazyCacheDir:   vvLazyDir,
+			MaxRSSMB:       opts.VoicevoxMaxRSSMB,
+			Threads:        opts.VoicevoxThreads,
+			MaxConcurrency: min(maxConc, 4),
+			MaxWorkers:     vvWorkers,
+			IdleTTL:        60 * time.Second,
+			StopGrace:      2 * time.Second,
+		},
+		OpenJTalk: bot.OpenJTalkConfig{
+			Bin:            cmp.Or(strings.TrimSpace(os.Getenv("OPEN_JTALK_BIN")), "open_jtalk"),
+			WorkerBin:      cmp.Or(strings.TrimSpace(os.Getenv("OPEN_JTALK_WORKER_BIN")), speech.DefaultOpenJTalkWorkerBin),
+			DicDir:         cmp.Or(strings.TrimSpace(os.Getenv("OPEN_JTALK_DIC_DIR")), speech.DefaultOpenJTalkDicDir),
+			VoiceDir:       cmp.Or(strings.TrimSpace(os.Getenv("OPEN_JTALK_VOICE_DIR")), speech.DefaultOpenJTalkVoiceDir),
+			MaxConcurrency: min(maxConc, 4),
+			IdleTTL:        60 * time.Second,
+			StopGrace:      2 * time.Second,
+		},
+		Chibi: bot.ChibiConfig{
+			ModelsDir:      cmp.Or(strings.TrimSpace(os.Getenv("CHIBI_MODELS_DIR")), speech.DefaultChibiModelsDir),
+			WorkerBin:      cmp.Or(strings.TrimSpace(os.Getenv("CHIBI_WORKER_BIN")), speech.DefaultChibiWorkerBin),
+			IdleTTL:        60 * time.Second,
+			StopGrace:      2 * time.Second,
+			MaxConcurrency: min(maxConc, 4),
+		},
+		Residency: bot.ResidencyConfig{
+			SingleEngineMode: opts.SingleEngineMode,
+		},
+		LogLevel: slog.LevelError,
+	}
+
+	b := bot.NewBot(bcfg, st, nil, logger)
+	cleaned := false
+	cleanup := func() {
+		if cleaned {
+			return
+		}
+		cleaned = true
+		sCtx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+		_ = b.Shutdown(sCtx)
+		cancel()
+		cCtx, cCancel := context.WithTimeout(context.Background(), 5*time.Second)
+		_ = st.Close(cCtx)
+		cCancel()
+		_ = os.RemoveAll(dir)
+	}
+	return &benchRuntime{
+		bot:         b,
+		store:       st,
+		dataDir:     dir,
+		voicevoxBin: vvBin,
+		cleanup:     cleanup,
+	}, nil
+}
+
+type noopVoiceConn struct {
+	voice.Conn
+}
+
+func (noopVoiceConn) Open(_ context.Context, _ snowflake.ID, _, _ bool) error { return nil }
+func (noopVoiceConn) Close(_ context.Context)                                 {}
+func (noopVoiceConn) SetOpusFrameProvider(_ voice.OpusFrameProvider)          {}
+func (noopVoiceConn) Gateway() voice.Gateway                                  { return nil }
+func (noopVoiceConn) UDP() voice.UDPConn                                      { return nil }
+
+type noopVoiceMgr struct{}
+
+func (noopVoiceMgr) CreateConn(_ snowflake.ID) voice.Conn { return noopVoiceConn{} }
+func (noopVoiceMgr) GetConn(_ snowflake.ID) voice.Conn    { return noopVoiceConn{} }
+func (noopVoiceMgr) Close(_ context.Context)              {}
+
+func fileExists(path string) bool {
+	fi, err := os.Stat(path)
+	return err == nil && !fi.IsDir()
+}

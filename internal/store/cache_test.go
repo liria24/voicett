@@ -511,3 +511,63 @@ func TestAudioCachePendingTouchBoundAndEarlyFlush(t *testing.T) {
 		t.Fatalf("expected early async flush at threshold %d to drain pendingTouch, remaining=%d", pendingTouchFlushThreshold, remAfterThreshold)
 	}
 }
+
+func TestPutAudioCacheBatchEvictsOnceAndPreservesBatchKeys(t *testing.T) {
+	t.Parallel()
+	s := openTestStore(t)
+	ctx := context.Background()
+	base := time.Unix(1750005000, 0).UTC()
+
+	// Seed 24 old entries (8 KiB each = 192 KiB) under a 256 KiB cap.
+	blob := make([]byte, 8*1024)
+	for i := range blob {
+		blob[i] = byte(i)
+	}
+	seed := make([]AudioCacheEntry, 0, 24)
+	for i := 0; i < 24; i++ {
+		k := sha256HexKey(fmt.Sprintf("batch-old-%d", i))
+		ts := base.Add(time.Duration(i) * time.Second)
+		seed = append(seed, AudioCacheEntry{
+			CacheKey: k, Provider: "voicevox", StyleID: 3, TextHash: k,
+			OpusBlob: blob, ByteSize: int64(len(blob)), LastAccessedAt: ts, CreatedAt: ts,
+		})
+	}
+	if err := s.PutAudioCacheBatch(ctx, seed, 256*1024); err != nil {
+		t.Fatalf("PutAudioCacheBatch seed: %v", err)
+	}
+
+	// Insert a burst batch of 16 new entries (128 KiB -> total 320 KiB > 256 KiB cap).
+	// All 16 freshly inserted keys must survive eviction, and cache_meta must match exact DB counts.
+	burst := make([]AudioCacheEntry, 0, 16)
+	for i := 0; i < 16; i++ {
+		k := sha256HexKey(fmt.Sprintf("batch-new-%d", i))
+		ts := base.Add(time.Duration(100+i) * time.Second)
+		burst = append(burst, AudioCacheEntry{
+			CacheKey: k, Provider: "voicevox", StyleID: 3, TextHash: k,
+			OpusBlob: blob, ByteSize: int64(len(blob)), LastAccessedAt: ts, CreatedAt: ts,
+		})
+	}
+	if err := s.PutAudioCacheBatch(ctx, burst, 256*1024); err != nil {
+		t.Fatalf("PutAudioCacheBatch burst: %v", err)
+	}
+
+	var actualCount, actualBytes, metaCount, metaBytes int64
+	if err := s.CacheReader().QueryRowContext(ctx, `SELECT COUNT(*), COALESCE(SUM(byte_size), 0) FROM audio_cache;`).Scan(&actualCount, &actualBytes); err != nil {
+		t.Fatalf("count audio_cache: %v", err)
+	}
+	if err := s.CacheReader().QueryRowContext(ctx, `SELECT total_entries, total_bytes FROM cache_meta WHERE id=1;`).Scan(&metaCount, &metaBytes); err != nil {
+		t.Fatalf("read cache_meta: %v", err)
+	}
+	if actualCount != metaCount || actualBytes != metaBytes {
+		t.Fatalf("cache_meta drift after batch: actual=(%d,%d) meta=(%d,%d)", actualCount, actualBytes, metaCount, metaBytes)
+	}
+	if actualBytes > 256*1024 {
+		t.Fatalf("expected total bytes <= 256 KiB after batch eviction, got %d", actualBytes)
+	}
+	for _, e := range burst {
+		got, err := s.GetAudioCache(ctx, e.CacheKey, base.Add(200*time.Second))
+		if err != nil || got == nil {
+			t.Fatalf("expected freshly inserted batch key %s preserved, got=%v err=%v", e.CacheKey, got != nil, err)
+		}
+	}
+}

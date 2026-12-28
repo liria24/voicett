@@ -96,6 +96,7 @@ func NewOpenJTalkProvider(cfg OpenJTalkConfig, logger *slog.Logger) *OpenJTalkPr
 					SocketPath: cfg.SocketPath,
 					DicDir:     dic,
 					VoiceDir:   voiceDir,
+					MaxSlots:   conc,
 					IdleTTL:    cfg.IdleTTL,
 					StopGrace:  cfg.StopGrace,
 					LogLevel:   cfg.LogLevel,

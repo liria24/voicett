@@ -99,20 +99,22 @@ func TestResidencyControllerTiersHysteresisAndRecentModels(t *testing.T) {
 		t.Fatalf("unexpected warm policy: %+v", p)
 	}
 
-	// 8 VCs -> immediate promotion to TierScale (strictly monotonic: Base=2, Max=5..6, BaseIdle=600s, BurstIdle=300s, MaxRSS=768, FreeOSMemOnIdle=false).
+	// 8 VCs -> immediate promotion to TierScale (strictly monotonic: Base=2, Max=5..10, BaseIdle=600s, BurstIdle=300s, MaxRSS=1024, FreeOSMemOnIdle=false).
 	rc.OnSessionsChanged(8)
 	p = waitPolicy(t, "scale")
 	if p.BaseSlots != 2 || p.MaxSlots != 5 || p.BaseIdleTTLSeconds != 600 || p.BurstIdleTTLSeconds != 300 ||
-		p.MinDwellTTLSeconds != 20 || !p.PurgeOnEvict || p.FreeOSMemOnIdle || p.MaxRSSMB != 768 {
+		p.MinDwellTTLSeconds != 20 || !p.PurgeOnEvict || p.FreeOSMemOnIdle || p.MaxRSSMB != 1024 {
 		t.Fatalf("unexpected scale policy: %+v", p)
 	}
-	// Expanding recent VVMs to 6 expands TierScale MaxSlots to 6.
+	// Expanding recent VVMs to 8 expands TierScale MaxSlots to 8 (capped at 10).
 	rc.RecordVoicevoxModel("m4")
 	rc.RecordVoicevoxModel("m5")
 	rc.RecordVoicevoxModel("m6")
+	rc.RecordVoicevoxModel("m7")
+	rc.RecordVoicevoxModel("m8")
 	for {
-		p = waitPolicy(t, "scale-6-vvms")
-		if p.MaxSlots == 6 {
+		p = waitPolicy(t, "scale-8-vvms")
+		if p.MaxSlots == 8 {
 			break
 		}
 	}

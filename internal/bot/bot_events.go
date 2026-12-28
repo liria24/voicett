@@ -79,6 +79,10 @@ func (b *Bot) onGuildReady(e *events.GuildReady) {
 		return
 	}
 
+	if b.store == nil || !b.hasPendingActiveSession(guildID.String()) {
+		return
+	}
+
 	go func() {
 		if b.shuttingDown.Load() {
 			return
@@ -122,6 +126,61 @@ func (b *Bot) onGuildLeave(e *events.GuildLeave) {
 	b.security.RecordGuildLeave(gid)
 }
 
+// preloadPendingActiveSessions loads the set of guild IDs present in SQLite active_sessions
+// once at startup so onGuildReady skips guilds without saved sessions in O(1) without spawning
+// per-guild goroutines or issuing serial BEGIN IMMEDIATE transactions.
+func (b *Bot) preloadPendingActiveSessions(ctx context.Context) {
+	if b.store == nil || b.shuttingDown.Load() {
+		return
+	}
+	b.activeSessMu.Lock()
+	defer b.activeSessMu.Unlock()
+	if b.pendingRestoreLoaded || b.shuttingDown.Load() {
+		return
+	}
+	rows, err := b.store.ListActiveSessions(ctx)
+	if err != nil {
+		b.logger.Warn("failed to preload active tts sessions", slog.Any("err", err))
+		return
+	}
+	m := make(map[string]struct{}, len(rows))
+	for _, r := range rows {
+		if r.GuildID != "" {
+			m[r.GuildID] = struct{}{}
+		}
+	}
+	b.pendingRestoreGuilds = m
+	b.pendingRestoreLoaded = true
+}
+
+func (b *Bot) hasPendingActiveSession(guildID string) bool {
+	if b.store == nil || guildID == "" || b.shuttingDown.Load() {
+		return false
+	}
+	b.activeSessMu.Lock()
+	if !b.pendingRestoreLoaded {
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		rows, err := b.store.ListActiveSessions(ctx)
+		cancel()
+		if err != nil {
+			b.activeSessMu.Unlock()
+			b.logger.Warn("failed to lazy-load active tts sessions", slog.Any("err", err))
+			return true
+		}
+		m := make(map[string]struct{}, len(rows))
+		for _, r := range rows {
+			if r.GuildID != "" {
+				m[r.GuildID] = struct{}{}
+			}
+		}
+		b.pendingRestoreGuilds = m
+		b.pendingRestoreLoaded = true
+	}
+	_, ok := b.pendingRestoreGuilds[guildID]
+	b.activeSessMu.Unlock()
+	return ok
+}
+
 func (b *Bot) popActiveSessionIfRunning(ctx context.Context, guildID string) (*store.ActiveSession, error) {
 	if b.store == nil || b.shuttingDown.Load() {
 		return nil, nil
@@ -130,6 +189,9 @@ func (b *Bot) popActiveSessionIfRunning(ctx context.Context, guildID string) (*s
 	defer b.activeSessMu.Unlock()
 	if b.shuttingDown.Load() {
 		return nil, nil
+	}
+	if b.pendingRestoreGuilds != nil {
+		delete(b.pendingRestoreGuilds, guildID)
 	}
 	return b.store.PopActiveSession(ctx, guildID)
 }

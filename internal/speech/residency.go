@@ -263,11 +263,11 @@ func (c *ResidencyController) computePolicyLocked(activeVCs int, recentVVMs int)
 		tier = TierScale
 		policy = VoicevoxPoolPolicy{
 			BaseSlots:           2,
-			MaxSlots:            clampInt(recentVVMs, DefaultVoicevoxMaxSlots, 6),
+			MaxSlots:            clampInt(recentVVMs, DefaultVoicevoxMaxSlots, 10),
 			BaseIdleTTLSeconds:  DefaultVoicevoxBaseIdleTTL.Seconds(),
 			BurstIdleTTLSeconds: DefaultVoicevoxBurstIdleTTL.Seconds(),
 			MinDwellTTLSeconds:  20,
-			MaxRSSMB:            max(c.baseMaxRSSMB, 768),
+			MaxRSSMB:            max(c.baseMaxRSSMB, 1024),
 			PurgeOnEvict:        true,
 			FreeOSMemOnIdle:     false,
 		}
@@ -562,6 +562,25 @@ func (c *ResidencyController) ShouldEnforceSingleEngine() bool {
 	active := c.activeVCs
 	c.mu.Unlock()
 	return active <= 1
+}
+
+// ActiveVCs returns the current number of active VC sessions tracked by the controller.
+func (c *ResidencyController) ActiveVCs() int {
+	if c == nil {
+		return 0
+	}
+	c.mu.Lock()
+	active := c.activeVCs
+	c.mu.Unlock()
+	return active
+}
+
+// ChildBudgetMB returns the detected cgroup-derived child worker RSS budget in MiB (0 if unlimited).
+func (c *ResidencyController) ChildBudgetMB() int {
+	if c == nil {
+		return 0
+	}
+	return c.childBudgetMB
 }
 
 // CurrentPolicy returns the active VoicevoxPoolPolicy.

@@ -19,6 +19,7 @@ func TestLoadConfigVoicevoxModeAndDefaults(t *testing.T) {
 	t.Setenv("VOICEVOX_MAX_RSS_MB", "")
 	t.Setenv("VOICEVOX_THREADS", "")
 	t.Setenv("VOICEVOX_MAX_CONCURRENCY", "")
+	t.Setenv("VOICEVOX_MAX_WORKERS", "")
 	t.Setenv("CHIBI_IDLE_TTL", "")
 	t.Setenv("CHIBI_STOP_GRACE", "")
 	t.Setenv("CHIBI_WORKER_BIN", "")
@@ -58,6 +59,9 @@ func TestLoadConfigVoicevoxModeAndDefaults(t *testing.T) {
 	}
 	if cfg.VoicevoxMaxConcurrency != speech.DefaultVoicevoxMaxConcurrency {
 		t.Fatalf("expected %d voicevox max concurrency, got %d", speech.DefaultVoicevoxMaxConcurrency, cfg.VoicevoxMaxConcurrency)
+	}
+	if cfg.VoicevoxMaxWorkers != speech.DefaultVoicevoxMaxWorkers {
+		t.Fatalf("expected %d voicevox max workers, got %d", speech.DefaultVoicevoxMaxWorkers, cfg.VoicevoxMaxWorkers)
 	}
 	wantLazyDir := filepath.Join(cfg.DataDir, "voicevox", "models")
 	if cfg.VoicevoxLazyCacheDir != wantLazyDir {
@@ -100,6 +104,7 @@ func TestLoadConfigVoicevoxModeAndDefaults(t *testing.T) {
 	t.Setenv("VOICEVOX_MAX_RSS_MB", "512")
 	t.Setenv("VOICEVOX_THREADS", "2")
 	t.Setenv("VOICEVOX_MAX_CONCURRENCY", "3")
+	t.Setenv("VOICEVOX_MAX_WORKERS", "3")
 	t.Setenv("SINGLE_ENGINE_MODE", "false")
 	t.Setenv("PREWARM_ON_JOIN", "false")
 	cfg, err = LoadConfig()
@@ -115,13 +120,13 @@ func TestLoadConfigVoicevoxModeAndDefaults(t *testing.T) {
 	if cfg.VoicevoxIdleTTL != 90*time.Second || cfg.VoicevoxStopGrace != 5*time.Second {
 		t.Fatalf("unexpected durations: idle=%s grace=%s", cfg.VoicevoxIdleTTL, cfg.VoicevoxStopGrace)
 	}
-	if cfg.VoicevoxMaxRSSMB != 512 || cfg.SingleEngineMode || cfg.VoicevoxThreads != 2 || cfg.VoicevoxMaxConcurrency != 3 {
-		t.Fatalf("unexpected overrides: maxRSS=%d singleEngine=%v threads=%d maxConc=%d",
-			cfg.VoicevoxMaxRSSMB, cfg.SingleEngineMode, cfg.VoicevoxThreads, cfg.VoicevoxMaxConcurrency)
+	if cfg.VoicevoxMaxRSSMB != 512 || cfg.SingleEngineMode || cfg.VoicevoxThreads != 2 || cfg.VoicevoxMaxConcurrency != 3 || cfg.VoicevoxMaxWorkers != 3 {
+		t.Fatalf("unexpected overrides: maxRSS=%d singleEngine=%v threads=%d maxConc=%d maxWorkers=%d",
+			cfg.VoicevoxMaxRSSMB, cfg.SingleEngineMode, cfg.VoicevoxThreads, cfg.VoicevoxMaxConcurrency, cfg.VoicevoxMaxWorkers)
 	}
 	botCfg := cfg.BotConfig()
-	if botCfg.Token != "bot-tok" || botCfg.Voicevox.Threads != 2 || botCfg.Voicevox.MaxConcurrency != 3 || !botCfg.DisableJoinPrewarm {
-		t.Fatalf("expected BotConfig to propagate token/threads/concurrency/DisableJoinPrewarm, got %+v", botCfg)
+	if botCfg.Token != "bot-tok" || botCfg.Voicevox.Threads != 2 || botCfg.Voicevox.MaxConcurrency != 3 || botCfg.Voicevox.MaxWorkers != 3 || !botCfg.DisableJoinPrewarm {
+		t.Fatalf("expected BotConfig to propagate token/threads/concurrency/maxWorkers/DisableJoinPrewarm, got %+v", botCfg)
 	}
 }
 
@@ -176,6 +181,19 @@ func TestLoadConfigValidationErrors(t *testing.T) {
 	t.Setenv("VOICEVOX_MAX_CONCURRENCY", "5")
 	if _, err := LoadConfig(); err == nil {
 		t.Fatal("expected VOICEVOX_MAX_CONCURRENCY=5 rejected")
+	}
+	t.Setenv("VOICEVOX_MAX_CONCURRENCY", "2")
+	t.Setenv("VOICEVOX_MAX_WORKERS", "0")
+	if _, err := LoadConfig(); err == nil {
+		t.Fatal("expected VOICEVOX_MAX_WORKERS=0 rejected")
+	}
+	t.Setenv("VOICEVOX_MAX_WORKERS", "5")
+	if _, err := LoadConfig(); err == nil {
+		t.Fatal("expected VOICEVOX_MAX_WORKERS=5 rejected")
+	}
+	t.Setenv("VOICEVOX_MAX_WORKERS", "4")
+	if cfg, err := LoadConfig(); err != nil || cfg.VoicevoxMaxWorkers != 4 {
+		t.Fatalf("expected VOICEVOX_MAX_WORKERS=4 accepted, got workers=%d err=%v", cfg.VoicevoxMaxWorkers, err)
 	}
 }
 

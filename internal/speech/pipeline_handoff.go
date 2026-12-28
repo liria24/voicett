@@ -296,6 +296,9 @@ func (p *Pipeline) RestoreHandoffSessions(specs []HandoffSessionState) int {
 			p.ensureWorkerStartedLocked(sess)
 		}
 	}
+	if len(joinedGuilds) > 0 {
+		p.publishMonitoredSnapshotLocked()
+	}
 	p.mu.Unlock()
 
 	for _, gid := range joinedGuilds {

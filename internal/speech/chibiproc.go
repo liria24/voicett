@@ -82,8 +82,8 @@ func NewChibiSupervisor(cfg ChibiSupervisorConfig, logger *slog.Logger) *ChibiSu
 		initialCrashBackoff: cfg.InitialCrashBackoff,
 		maxCrashBackoff:     cfg.MaxCrashBackoff,
 		killGrace:           cfg.KillGrace,
-		maxIdleConns:        4,
-		maxIdleConnsPerHost: 2,
+		maxIdleConns:        8,
+		maxIdleConnsPerHost: 4,
 		httpTimeout:         defaultChibiHTTPTimeout,
 		euidFn:              cfg.euidFn,
 		testArgs:            cfg.testArgs,
@@ -98,7 +98,7 @@ func (s *ChibiSupervisor) BuildChildEnv() []string {
 	return buildBaseWorkerEnv(workerEnvOptions{
 		includeLCAll:   true,
 		skipJemalloc:   s.cfg.skipJemallocPreload,
-		jemallocArenas: 1,
+		jemallocArenas: 2,
 		goMemLimit:     "16MiB",
 		goGC:           "50",
 		extra: []string{

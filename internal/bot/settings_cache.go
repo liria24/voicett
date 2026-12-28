@@ -15,8 +15,8 @@ type userPrefCacheKey struct {
 }
 
 const (
-	maxGuildSettingsCache = 256
-	maxUserPrefsCache     = 1024
+	maxGuildSettingsCache = 2048
+	maxUserPrefsCache     = 8192
 )
 
 type guildCacheEntry struct {

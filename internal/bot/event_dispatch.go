@@ -6,6 +6,7 @@ import (
 	"math"
 	"runtime/debug"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/disgoorg/disgo/bot"
@@ -76,11 +77,13 @@ func (q *orderedEventQueue) pop() bot.Event {
 // bot.WithAsyncEventsEnabled) so it can:
 //  1. Gate and track in-flight Gateway events and their sequence numbers atomically under d.mu
 //     (with CloseAndWait), returning the contiguous completed sequence on timeout so no message is lost.
-//  2. Preserve strict FIFO arrival order for:
+//  2. Drop unmonitored GuildMessageCreate and unrelated non-bot GuildVoiceStateUpdate events lock-free
+//     on the Gateway hot path (recording sequence numbers without spawning goroutines or taking msgMu).
+//  3. Preserve strict FIFO arrival order for:
 //     - per-guild MESSAGE_CREATE bursts during RESUME and REST differential recovery (d.msgQueues[guildID])
-//     - all lifecycle & voice events (VOICE_STATE_UPDATE / VOICE_SERVER_UPDATE -> RESUMED,
-//     and READY -> GUILD_CREATE) on a single ordered queue (d.stateQueue) without blocking reads.
-//  3. Run interactive slash commands / components / modals / autocomplete concurrently.
+//     - per-guild VOICE_STATE_UPDATE / VOICE_SERVER_UPDATE (d.voiceQueues[guildID] in steady state)
+//     - global lifecycle barriers (READY / RESUMED / GUILD_* on d.stateQueue, draining active voiceQueues first)
+//  4. Run interactive slash commands / components / modals / autocomplete concurrently.
 type trackedEventDispatcher struct {
 	bot    *Bot
 	logger *slog.Logger
@@ -94,11 +97,16 @@ type trackedEventDispatcher struct {
 	drainDBCtx      context.Context
 	drainDBCancel   context.CancelFunc
 
+	restRecoveringCount atomic.Int32
+
 	msgMu     sync.Mutex
 	msgQueues map[snowflake.ID]*guildMsgQueue
 
-	stateMu    sync.Mutex
-	stateQueue orderedEventQueue
+	stateMu      sync.Mutex
+	stateQueue   orderedEventQueue
+	voiceQueues  map[snowflake.ID]*orderedEventQueue
+	voiceRunning int
+	voiceIdleCh  chan struct{}
 }
 
 var _ bot.EventListener = (*trackedEventDispatcher)(nil)
@@ -115,6 +123,7 @@ func newTrackedEventDispatcher(b *Bot, logger *slog.Logger) *trackedEventDispatc
 		drainDBCtx:    dbCtx,
 		drainDBCancel: dbCancel,
 		msgQueues:     make(map[snowflake.ID]*guildMsgQueue),
+		voiceQueues:   make(map[snowflake.ID]*orderedEventQueue),
 	}
 }
 
@@ -172,16 +181,59 @@ func (d *trackedEventDispatcher) recordSeq(seq int) {
 	d.mu.Unlock()
 }
 
+func (d *trackedEventDispatcher) canEarlyDropMessage(e *events.GuildMessageCreate) bool {
+	if e == nil || d.bot == nil || d.bot.pipeline == nil {
+		return false
+	}
+	if d.restRecoveringCount.Load() > 0 {
+		return false
+	}
+	return !d.bot.pipeline.IsChannelMonitoredFast(e.GuildID, e.ChannelID)
+}
+
+func (d *trackedEventDispatcher) canEarlyDropVoiceState(e *events.GuildVoiceStateUpdate) bool {
+	if e == nil || d.bot == nil || d.bot.pipeline == nil {
+		return false
+	}
+	if e.VoiceState.GuildID == 0 {
+		return true
+	}
+	botID := d.bot.pipeline.BotUserIDFast()
+	if botID == 0 || e.VoiceState.UserID == botID {
+		return false
+	}
+	return !d.bot.pipeline.HasGuildSessionFast(e.VoiceState.GuildID)
+}
+
 func (d *trackedEventDispatcher) OnEvent(event bot.Event) {
+	if d.bot != nil && d.bot.gcTuner != nil {
+		d.bot.gcTuner.ObserveEvent()
+	}
 	switch e := event.(type) {
 	case *events.GuildMessageCreate:
+		if d.canEarlyDropMessage(e) {
+			d.recordSeq(e.SequenceNumber())
+			return
+		}
 		if !d.tryAcquire(e.SequenceNumber()) {
 			return
 		}
 		d.enqueueGuildMessage(e)
-	case *events.GuildVoiceStateUpdate,
-		*events.VoiceServerUpdate,
-		*events.Ready,
+	case *events.GuildVoiceStateUpdate:
+		if d.canEarlyDropVoiceState(e) {
+			d.recordSeq(e.SequenceNumber())
+			return
+		}
+		if !d.tryAcquire(e.SequenceNumber()) {
+			return
+		}
+		d.enqueueVoiceEvent(e.VoiceState.GuildID, e)
+	case *events.VoiceServerUpdate:
+		if !d.tryAcquire(e.SequenceNumber()) {
+			return
+		}
+		d.enqueueVoiceEvent(e.GuildID, e)
+	case *events.Ready,
 		*events.Resumed,
 		*events.GuildReady,
 		*events.GuildJoin,
@@ -222,7 +274,10 @@ func (d *trackedEventDispatcher) BeginGuildRESTRecovery(guildID snowflake.ID) {
 		q = &guildMsgQueue{}
 		d.msgQueues[guildID] = q
 	}
-	q.recoveringREST = true
+	if !q.recoveringREST {
+		q.recoveringREST = true
+		d.restRecoveringCount.Add(1)
+	}
 	d.msgMu.Unlock()
 }
 
@@ -258,7 +313,10 @@ func (d *trackedEventDispatcher) FinishGuildRESTRecovery(guildID snowflake.ID, m
 			continue
 		}
 		q.running = true
-		q.recoveringREST = false
+		if q.recoveringREST {
+			q.recoveringREST = false
+			d.restRecoveringCount.Add(-1)
+		}
 		live = q.bufferedLive
 		q.bufferedLive = nil
 		d.msgMu.Unlock()
@@ -341,6 +399,54 @@ func (d *trackedEventDispatcher) drainGuildMessages(gid snowflake.ID, q *guildMs
 	}
 }
 
+func (d *trackedEventDispatcher) enqueueVoiceEvent(gid snowflake.ID, ev bot.Event) {
+	d.stateMu.Lock()
+	// When a lifecycle barrier (Ready/Resumed/Guild*) is active or queued, keep voice events
+	// behind it in stateQueue to preserve exact arrival ordering (e.g. VOICE_STATE_UPDATE -> RESUMED).
+	if gid == 0 || d.stateQueue.running || d.stateQueue.remaining() > 0 {
+		d.stateQueue.items = append(d.stateQueue.items, ev)
+		if !d.stateQueue.running {
+			d.stateQueue.running = true
+			go d.drainStateEvents()
+		}
+		d.stateMu.Unlock()
+		return
+	}
+	q := d.voiceQueues[gid]
+	if q == nil {
+		q = &orderedEventQueue{}
+		d.voiceQueues[gid] = q
+	}
+	q.items = append(q.items, ev)
+	if !q.running {
+		q.running = true
+		d.voiceRunning++
+		go d.drainGuildVoiceEvents(gid, q)
+	}
+	d.stateMu.Unlock()
+}
+
+func (d *trackedEventDispatcher) drainGuildVoiceEvents(gid snowflake.ID, q *orderedEventQueue) {
+	for {
+		d.stateMu.Lock()
+		if q.remaining() == 0 {
+			q.running = false
+			delete(d.voiceQueues, gid)
+			d.voiceRunning--
+			if d.voiceRunning == 0 && d.voiceIdleCh != nil {
+				close(d.voiceIdleCh)
+				d.voiceIdleCh = nil
+			}
+			d.stateMu.Unlock()
+			return
+		}
+		ev := q.pop()
+		d.stateMu.Unlock()
+
+		d.dispatchStateEvent(ev)
+	}
+}
+
 func (d *trackedEventDispatcher) enqueueStateEvent(ev bot.Event) {
 	d.stateMu.Lock()
 	d.stateQueue.items = append(d.stateQueue.items, ev)
@@ -354,6 +460,17 @@ func (d *trackedEventDispatcher) enqueueStateEvent(ev bot.Event) {
 func (d *trackedEventDispatcher) drainStateEvents() {
 	for {
 		d.stateMu.Lock()
+		// Drain all steady-state per-guild voice workers enqueued before this lifecycle barrier.
+		// Because d.stateQueue.running is true, no new items are routed to voiceQueues while waiting.
+		for d.voiceRunning > 0 {
+			if d.voiceIdleCh == nil {
+				d.voiceIdleCh = make(chan struct{})
+			}
+			waitCh := d.voiceIdleCh
+			d.stateMu.Unlock()
+			<-waitCh
+			d.stateMu.Lock()
+		}
 		if d.stateQueue.remaining() == 0 {
 			d.stateQueue.items = nil
 			d.stateQueue.head = 0
@@ -364,29 +481,33 @@ func (d *trackedEventDispatcher) drainStateEvents() {
 		ev := d.stateQueue.pop()
 		d.stateMu.Unlock()
 
-		seq := ev.SequenceNumber()
-		d.runRecovered(func() {
-			defer d.release(seq)
-			switch e := ev.(type) {
-			case *events.GuildVoiceStateUpdate:
-				d.bot.onGuildVoiceStateUpdate(e)
-			case *events.VoiceServerUpdate:
-				d.bot.onVoiceServerUpdate(e)
-			case *events.Ready:
-				d.bot.onReady(e)
-			case *events.Resumed:
-				d.bot.onResumed(e)
-			case *events.GuildReady:
-				d.bot.onGuildReady(e)
-			case *events.GuildJoin:
-				d.bot.onGuildJoin(e)
-			case *events.GuildUpdate:
-				d.bot.onGuildUpdate(e)
-			case *events.GuildLeave:
-				d.bot.onGuildLeave(e)
-			}
-		})
+		d.dispatchStateEvent(ev)
 	}
+}
+
+func (d *trackedEventDispatcher) dispatchStateEvent(ev bot.Event) {
+	seq := ev.SequenceNumber()
+	d.runRecovered(func() {
+		defer d.release(seq)
+		switch e := ev.(type) {
+		case *events.GuildVoiceStateUpdate:
+			d.bot.onGuildVoiceStateUpdate(e)
+		case *events.VoiceServerUpdate:
+			d.bot.onVoiceServerUpdate(e)
+		case *events.Ready:
+			d.bot.onReady(e)
+		case *events.Resumed:
+			d.bot.onResumed(e)
+		case *events.GuildReady:
+			d.bot.onGuildReady(e)
+		case *events.GuildJoin:
+			d.bot.onGuildJoin(e)
+		case *events.GuildUpdate:
+			d.bot.onGuildUpdate(e)
+		case *events.GuildLeave:
+			d.bot.onGuildLeave(e)
+		}
+	})
 }
 
 func (d *trackedEventDispatcher) goDetached(fn func()) {

@@ -123,6 +123,7 @@ func (p *Pipeline) joinInternal(
 			healthy := !existing.moving && existing.getConn() != nil && curStream != nil && !curStream.closed.Load()
 			if healthy {
 				existing.textChannelID = textChannelID
+				p.publishMonitoredSnapshotLocked()
 				if len(initialMembers) > 0 {
 					m := make(map[snowflake.ID]struct{}, len(initialMembers))
 					for uid := range initialMembers {
@@ -173,6 +174,7 @@ func (p *Pipeline) joinInternal(
 		sess.vcMembers[voiceChannelID] = m
 	}
 	p.sessions[guildID] = sess
+	p.publishMonitoredSnapshotLocked()
 	p.sessionSeq++
 	joinedCb := p.onSessionJoined
 	switchWait := p.switchAckWait
@@ -326,6 +328,7 @@ func (p *Pipeline) leaveSessionIfGen(guildID snowflake.ID, target *guildSession,
 
 func (p *Pipeline) stopSessionLocked(guildID snowflake.ID, sess *guildSession) {
 	delete(p.sessions, guildID)
+	p.publishMonitoredSnapshotLocked()
 	p.sessionSeq++
 	sess.skipGen.Add(1)
 	sess.cancel()

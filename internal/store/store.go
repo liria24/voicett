@@ -37,15 +37,15 @@ type pendingCacheTouch struct {
 const (
 	mainCacheSizeKB     = -256 // ~256 KiB per conn
 	mainMmapSizeBytes   = 0    // disable mmap so DB pages never pin cgroup file cache while idle
-	mainReaderMaxConns  = 2
+	mainReaderMaxConns  = 4
 	audioCacheSizeKB    = -128 // ~128 KiB per conn
-	audioReaderMaxConns = 2
+	audioReaderMaxConns = 4
 	readerConnMaxIdle   = 30 * time.Second
 )
 
 // Store manages two separated SQLite databases (voicett.db and audio_cache.db),
 // each split into a single-connection immediate-locking writer pool and a
-// bounded query_only reader pool (up to 2 concurrent readers, 1 warm idle closed after 30s).
+// bounded query_only reader pool (up to 4 concurrent readers, 1 warm idle closed after 30s).
 type Store struct {
 	dataDir string
 	main    dbPair

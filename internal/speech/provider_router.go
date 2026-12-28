@@ -15,7 +15,8 @@ import (
 )
 
 const (
-	cacheWriteQueueSize         = 64
+	cacheWriteQueueSize         = 256
+	cacheWriteBatchMax          = 16
 	synthFlightMaxBudget        = 2 * time.Minute
 	fallbackDirectTimeout       = 60 * time.Second
 	slowStreamTTFBThresholdMs   = 2500
@@ -156,16 +157,49 @@ func NewRouter(st store.AudioCacheStore, logger *slog.Logger, opts []RouterOptio
 }
 
 func (r *Router) runCacheWriter() {
-	for job := range r.cacheWriteCh {
+	batchStore, hasBatch := r.store.(store.AudioCacheBatchStore)
+	jobs := make([]cacheWriteJob, 0, cacheWriteBatchMax)
+	entries := make([]store.AudioCacheEntry, 0, cacheWriteBatchMax)
+	for first := range r.cacheWriteCh {
+		jobs = append(jobs[:0], first)
+		if hasBatch {
+			// Opportunistically drain already-queued writes without blocking
+			// so single small-scale writes incur zero batching delay.
+		drain:
+			for len(jobs) < cacheWriteBatchMax {
+				select {
+				case next, ok := <-r.cacheWriteCh:
+					if !ok {
+						break drain
+					}
+					jobs = append(jobs, next)
+				default:
+					break drain
+				}
+			}
+		}
+
 		wCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-		if err := r.store.PutAudioCache(wCtx, job.entry, r.maxCache); err != nil {
-			r.logger.Warn("failed to write tts_cache.db", slog.Any("err", err))
+		if len(jobs) == 1 || !hasBatch {
+			if err := r.store.PutAudioCache(wCtx, jobs[0].entry, r.maxCache); err != nil {
+				r.logger.Warn("failed to write tts_cache.db", slog.Any("err", err))
+			}
+		} else {
+			entries = entries[:0]
+			for i := range jobs {
+				entries = append(entries, jobs[i].entry)
+			}
+			if err := batchStore.PutAudioCacheBatch(wCtx, entries, r.maxCache); err != nil {
+				r.logger.Warn("failed to batch write tts_cache.db", slog.Int("batch_size", len(entries)), slog.Any("err", err))
+			}
 		}
 		cancel()
 
 		r.inFlightMu.Lock()
-		if cur, ok := r.inFlightWrites[job.entry.CacheKey]; ok && cur.seq == job.seq {
-			delete(r.inFlightWrites, job.entry.CacheKey)
+		for i := range jobs {
+			if cur, ok := r.inFlightWrites[jobs[i].entry.CacheKey]; ok && cur.seq == jobs[i].seq {
+				delete(r.inFlightWrites, jobs[i].entry.CacheKey)
+			}
 		}
 		r.inFlightMu.Unlock()
 	}
