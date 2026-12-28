@@ -4,6 +4,7 @@ on:
   pull_request:
   push:
     branches: [main]
+  workflow_dispatch:
 
 permissions:
   contents: read
@@ -20,6 +21,7 @@ jobs:
       backend: ${{ steps.detect.outputs.backend }}
       railway_iac: ${{ steps.detect.outputs.railway_iac }}
       web: ${{ steps.detect.outputs.web }}
+      web_deploy: ${{ steps.detect.outputs.web_deploy }}
     steps:
       - name: Detect changed scopes
         id: detect
@@ -44,6 +46,9 @@ jobs:
               echo "Failed to fetch PR files via API; failing open."
               fallback=true
             fi
+          elif [ "${EVENT_NAME}" = "workflow_dispatch" ]; then
+            echo "Manual workflow_dispatch triggered; running all scopes."
+            fallback=true
           else
             if [ -z "${PUSH_BEFORE}" ] || [ "${PUSH_BEFORE}" = "0000000000000000000000000000000000000000" ]; then
               fallback=true
@@ -71,6 +76,7 @@ jobs:
               echo "backend=true"
               echo "railway_iac=true"
               echo "web=true"
+              echo "web_deploy=true"
             } >> "${GITHUB_OUTPUT}"
             exit 0
           fi
@@ -78,6 +84,7 @@ jobs:
           backend=false
           railway_iac=false
           web=false
+          web_deploy=false
           while IFS= read -r f; do
             [ -z "${f}" ] && continue
             case "${f}" in
@@ -95,7 +102,14 @@ jobs:
                 web=true
                 ;;
             esac
-            if [ "${backend}" = "true" ] && [ "${railway_iac}" = "true" ] && [ "${web}" = "true" ]; then
+            case "${f}" in
+              web/AGENTS.md|web/tests/*)
+                ;;
+              web/*)
+                web_deploy=true
+                ;;
+            esac
+            if [ "${backend}" = "true" ] && [ "${railway_iac}" = "true" ] && [ "${web}" = "true" ] && [ "${web_deploy}" = "true" ]; then
               break
             fi
           done <<< "${files}"
@@ -104,8 +118,9 @@ jobs:
             echo "backend=${backend}"
             echo "railway_iac=${railway_iac}"
             echo "web=${web}"
+            echo "web_deploy=${web_deploy}"
           } >> "${GITHUB_OUTPUT}"
-          echo "Detected scopes: backend=${backend} railway_iac=${railway_iac} web=${web}"
+          echo "Detected scopes: backend=${backend} railway_iac=${railway_iac} web=${web} web_deploy=${web_deploy}"
 
   go-test:
     needs: detect-changes
@@ -359,6 +374,7 @@ jobs:
               assert.equal("OIDC_ALLOWED_SUBJECTS" in svc.variables, true, "OIDC_ALLOWED_SUBJECTS must be declared");
               assert.ok(Array.isArray(svc.build?.watchPatterns) && svc.build.watchPatterns.length > 0, "watchPatterns must restrict Railway deploys to backend paths");
               assert.equal(svc.build.watchPatterns.some((p) => p.includes("web")), false, "watchPatterns must not include web/");
+              assert.equal(svc.source?.checkSuites, true, "production service must wait for GitHub Actions CI before deploying");
             }
 
             // 2. Staging graph (on-demand dev bot + isolated benchmark runner)
@@ -528,3 +544,53 @@ jobs:
         with:
           scripts: typecheck check:wrangler test:worker test:a11y
           log-dir: ${{ runner.temp }}/web-verify
+      - name: Upload tested Worker build artifact
+        if: (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && github.ref == 'refs/heads/main' && needs.detect-changes.outputs.web_deploy == 'true'
+        uses: actions/upload-artifact@v7
+        with:
+          name: voicett-web-output
+          path: web/.output
+          include-hidden-files: true
+          if-no-files-found: error
+          retention-days: 1
+
+  deploy-web:
+    needs: [detect-changes, go-test, docker-cgo, railway-iac, web]
+    if: (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && github.ref == 'refs/heads/main' && needs.detect-changes.outputs.web_deploy == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    defaults:
+      run:
+        working-directory: web
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: '24'
+          package-manager-cache: false
+      - uses: oven-sh/setup-bun@v2
+      - name: Restore Bun package store
+        uses: actions/cache/restore@v6
+        with:
+          path: ~/.bun/install/cache
+          key: bun-install-cache-${{ runner.os }}-${{ hashFiles('web/bun.lock') }}
+          restore-keys: |
+            bun-install-cache-${{ runner.os }}-
+      - name: Install web dependencies
+        run: bun install --frozen-lockfile
+      - name: Download tested Worker build artifact
+        uses: actions/download-artifact@v8
+        with:
+          name: voicett-web-output
+          path: web/.output
+      - name: Verify tested Worker build artifact
+        run: |
+          test -f .output/server/wrangler.json
+          test -d .output/server/.vitehub/database/migrations/DB
+          test -d .output/public
+      - name: Apply production D1 migrations and deploy Worker
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          D1_MIGRATE_REMOTE: "1"
+        run: bun run deploy

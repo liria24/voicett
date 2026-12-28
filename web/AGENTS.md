@@ -68,6 +68,7 @@
 - **ローカル認証バイパス方針**: ローカル開発向けバイパスは `voicett` の認証構成（Discord OAuth + Bot Owner 判定）に合わせ、`import.meta.dev`・ループバック限定・明示オプトイン（`VOICETT_DEV_LOCAL_AUTH=1`）で Better Auth 実セッションを発行する最小構成とし、本番ビルドでは常に 404 で無効化します。
 - **Cloudflare 運用と Workers Previews セキュリティ境界**:
   - Cloudflare の確認・操作は `cf` CLI を優先し、`wrangler` は `cf` で代替できない操作および生成済み設定の検証に限定します。本番 D1 や本番設定への破壊的変更は明示確認なしに行わないでください。
+  - **本番デプロイの CI ゲート**: `voicett-web` 本番デプロイ（本番 D1 マイグレーション + `wrangler deploy`）は Workers Builds の `main` 自動トリガーではなく、`.github/workflows/ci.yml` の `deploy-web` ジョブが全テスト合格後に検証済み `.output` を用いて実行します（PR プレビューのみ Workers Builds を維持）。
   - **PR プレビュー環境（Workers Previews）の多層防御**:
     1. **エッジ認証**: `voicett-web` のプレビュー専用 Cloudflare Access アプリ（`preview_worker` 宛先 + オーナーメール限定ポリシー + Binding Cookie / `HttpOnly`）で未認証通信を Worker 到達前に遮断します。
     2. **アプリ側 Fail-Closed 検証**: `server/middleware/00-preview-guard.ts` が `VOICETT_ENV=preview` および `*.workers.dev` で `Cf-Access-Jwt-Assertion` の RS256 署名・`iss`・`aud`・許可メールを検証し、未設定・不正時は `403` で遮断します。`/mcp`・`/invite`・`/oauth/**` はプレビューで全面拒否します。

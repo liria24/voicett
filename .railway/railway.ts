@@ -62,6 +62,7 @@ export default defineRailway((ctx) => {
         const voicett = service("voicett", {
             source: github("liria24/voicett", {
                 branch: "main",
+                checkSuites: true,
             }),
             build: {
                 builder: "DOCKERFILE",

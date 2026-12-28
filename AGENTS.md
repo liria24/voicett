@@ -81,7 +81,7 @@
   - 追加インフラコストを増やさず単一コンテナ（オーバーラップなし）を維持しつつ、デプロイ時に VC 退室・発話途中切断・読み飛ばしを起こさない Gateway Session Handoff を前提とします。
   - シャットダウン順序・`/health` のドレイン応答・イベントディスパッチ・Voice 再接続・Uptime 監視を変更する際は、このハンドオフ不変条件を壊さないようにします。
 - **変更境界と権利表記の同期**
-  - バックエンド・Railway IaC・Web の CI/デプロイ境界を保ちます（`web/` の変更で Railway 再ビルドを起こさない）。
+  - バックエンド・Railway IaC・Web の CI/デプロイ境界を保ちます（`web/` の変更で Railway 再ビルドを起こさない）。本番デプロイは常にテスト合格後にのみ実行します（Railway 本番は `checkSuites: true` で Wait for CI を有効化、Cloudflare Workers 本番は `.github/workflows/ci.yml` の `deploy-web` が全チェック通過後に検証済み `.output` をデプロイ）。
   - 同梱モデルやサードパーティ依存を追加・更新した場合は、コンテナ内ライセンス・`THIRD_PARTY_NOTICES.md`・`/help` クレジット表記・CI 検証を必ず同期更新します。
 - **Railway / Docker の制約**
   - Railway V3 ビルダーと非互換な Dockerfile 構文（BuildKit cache mount 等）を使わないでください。
