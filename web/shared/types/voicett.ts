@@ -48,6 +48,25 @@ export interface TelemetryProviderSummary {
     vvm_evictions: number;
 }
 
+export interface TelemetryPrewarmSourceSummary {
+    attempts: number;
+    hits: number;
+    hit_rate: number;
+    skipped_guard: number;
+    skipped_cooldown: number;
+    errors: number;
+}
+
+export interface TelemetryPrewarmSummary {
+    attempts: number;
+    hits: number;
+    hit_rate: number;
+    skipped_guard: number;
+    skipped_cooldown: number;
+    errors: number;
+    by_source?: Record<string, TelemetryPrewarmSourceSummary>;
+}
+
 export interface TelemetryWindowSummary {
     window_start?: number;
     window_seconds?: number;
@@ -65,6 +84,7 @@ export interface TelemetryWindowSummary {
     peak_voicevox_rss_mb: number;
     peak_ojt_rss_mb: number;
     providers?: Record<string, TelemetryProviderSummary>;
+    prewarm?: TelemetryPrewarmSummary;
 }
 
 export interface TelemetryResponse {
@@ -169,6 +189,35 @@ export interface AdminPresenceResponse {
     live_warning?: string;
     updated_at?: string;
 }
+
+export type FeatureFlagRolloutScope = "guild" | "user";
+
+export interface FeatureFlagConfig {
+    enabled: boolean;
+    rollout_percent: number;
+    rollout_scope: FeatureFlagRolloutScope;
+    guild_overrides: Record<string, boolean>;
+    user_overrides: Record<string, boolean>;
+}
+
+export interface FeatureFlagItem {
+    key: string;
+    title: string;
+    description: string;
+    config: FeatureFlagConfig;
+    default_config: FeatureFlagConfig;
+    is_default: boolean;
+    runtime_gate_active: boolean;
+    runtime_gate_note?: string;
+    updated_at?: string;
+}
+
+export interface AdminFeatureFlagsResponse {
+    timestamp: string;
+    flags: FeatureFlagItem[];
+}
+
+export type FeatureFlagUpdatePayload = FeatureFlagConfig;
 
 export interface AdminOverviewResponse {
     timestamp: string;

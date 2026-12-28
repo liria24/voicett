@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import type { AdminOverviewResponse } from "~~/shared/types/voicett";
-import { formatBytes, formatNumber } from "~~/shared/utils/format";
+import { formatBytes, formatNumber, formatPercent } from "~~/shared/utils/format";
+import { buildPrewarmSummary } from "~~/shared/utils/prewarm-summary";
 
 import type { DistributionSegment } from "~/components/BarDistribution.vue";
 
@@ -17,6 +18,8 @@ interface RuntimeRow {
 }
 
 const rt = computed(() => props.overview?.telemetry.runtime ?? null);
+
+const prewarm24h = computed(() => buildPrewarmSummary(props.overview?.telemetry, "24h"));
 
 const cacheSegments = computed<DistributionSegment[]>(() => {
     const cache = props.overview?.store.audio_cache;
@@ -62,6 +65,11 @@ const runtimeRows = computed<RuntimeRow[]>(() => {
             { name: "Chibi-TTS", active: false, state: "-", memory: "-", detail: "-" },
         ];
     }
+    const voicevoxDetailBase = `${rt.value.voicevox_loaded_slots} / ${rt.value.residency.policy.max_slots} slots · ${rt.value.residency.policy.max_rss_mb} MB cap`;
+    const voicevoxDetail =
+        prewarm24h.value && prewarm24h.value.attempts > 0
+            ? `${voicevoxDetailBase} · ${formatPercent(prewarm24h.value.hitRate, 0)} prewarm hit`
+            : voicevoxDetailBase;
     return [
         {
             name: "Core",
@@ -77,7 +85,7 @@ const runtimeRows = computed<RuntimeRow[]>(() => {
             active: rt.value.voicevox_running,
             state: rt.value.voicevox_running ? "Running" : "Sleep",
             memory: rt.value.voicevox_running ? `${rt.value.voicevox_rss_mb.toFixed(1)} MB` : "-",
-            detail: `${rt.value.voicevox_loaded_slots} / ${rt.value.residency.policy.max_slots} slots · ${rt.value.residency.policy.max_rss_mb} MB cap`,
+            detail: voicevoxDetail,
         },
         {
             name: "Open JTalk",

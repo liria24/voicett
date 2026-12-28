@@ -5,6 +5,7 @@ import type {
     AdminChangelogListResponse,
     AdminChangelogMutationResponse,
     AdminDailyActivityResponse,
+    AdminFeatureFlagsResponse,
     AdminFeedbackListResponse,
     AdminFeedbackUpdateResponse,
     AdminGuildsResponse,
@@ -20,6 +21,7 @@ import type {
     ChangelogPatchPayload,
     ChangelogStatus,
     ChangelogUpsertPayload,
+    FeatureFlagUpdatePayload,
     FeedbackFilter,
     FeedbackStatus,
     HealthResponse,
@@ -464,6 +466,67 @@ export async function resetVoicettPresence(
     });
     invalidateVoicettReadPrefix(env, "presence");
     invalidateVoicettReadPrefix(env, "overview");
+    return data;
+}
+
+export async function fetchVoicettFlags(
+    env: EnvRecord,
+    opts?: VoicettRequestOptions,
+): Promise<AdminFeatureFlagsResponse> {
+    const resolved = opts ?? {};
+    return cachedVoicettRead(env, "flags", resolved, async (previous) => {
+        const { data, etag } = await requestVoicettJson<AdminFeatureFlagsResponse>(
+            env,
+            "/v1/admin/flags",
+            {
+                authenticated: true,
+                fetchImpl: resolved.fetchImpl,
+                token: resolved.token,
+                ifNoneMatch: previous?.etag,
+                cachedValue: previous?.value,
+            },
+        );
+        return { value: data, etag };
+    });
+}
+
+export async function updateVoicettFlag(
+    env: EnvRecord,
+    key: string,
+    payload: FeatureFlagUpdatePayload,
+    opts?: VoicettRequestOptions,
+): Promise<AdminFeatureFlagsResponse> {
+    const { data } = await requestVoicettJson<AdminFeatureFlagsResponse>(
+        env,
+        `/v1/admin/flags/${encodeURIComponent(key)}`,
+        {
+            method: "PUT",
+            body: payload,
+            authenticated: true,
+            fetchImpl: opts?.fetchImpl,
+            token: opts?.token,
+        },
+    );
+    invalidateVoicettReadPrefix(env, "flags");
+    return data;
+}
+
+export async function resetVoicettFlag(
+    env: EnvRecord,
+    key: string,
+    opts?: VoicettRequestOptions,
+): Promise<AdminFeatureFlagsResponse> {
+    const { data } = await requestVoicettJson<AdminFeatureFlagsResponse>(
+        env,
+        `/v1/admin/flags/${encodeURIComponent(key)}`,
+        {
+            method: "DELETE",
+            authenticated: true,
+            fetchImpl: opts?.fetchImpl,
+            token: opts?.token,
+        },
+    );
+    invalidateVoicettReadPrefix(env, "flags");
     return data;
 }
 

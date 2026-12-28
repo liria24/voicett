@@ -726,6 +726,12 @@ const guildsPending = computed(
             :cache-pending="seriesPending && rangeCacheSummary === null"
         />
 
+        <AdminUsagePrewarmSection
+            :overview="ov"
+            :range="selectedRange"
+            :pending="overviewPending"
+        />
+
         <AdminUsageGuildsTable
             :guilds="guilds?.guilds ?? []"
             :range="selectedRange"
