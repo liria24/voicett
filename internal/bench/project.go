@@ -271,8 +271,8 @@ func BuildProjections(c MeasuredCoefficients) ProjectionReport {
 
 		// Bot RAM: base per node + per-shard buffer + per-guild meta + active VCs.
 		vcRAMGoGB := (float64(t.avgVCs) / 100.0) * (c.VoiceRAMMiBPer100VC / 1024.0)
-		// C++ libdave state (~25 MiB per 100 VCs) is language-invariant.
-		vcNativeRAMGB := (float64(t.avgVCs) * 0.25) / 1024.0
+		// C++ libdave state (~25 MiB per 100 VCs with multi-peer MLS, capped at 75% of measured VC RAM) is language-invariant.
+		vcNativeRAMGB := min((float64(t.avgVCs)*0.25)/1024.0, vcRAMGoGB*0.75)
 		vcRAMRustGB := vcNativeRAMGB + max(0, vcRAMGoGB-vcNativeRAMGB)*0.25
 
 		goBotRAMGB := (float64(botNodes)*c.IdleBaselineMemMiB + float64(shards)*15.0 + float64(t.guilds)*0.0032)/1024.0 + vcRAMGoGB
