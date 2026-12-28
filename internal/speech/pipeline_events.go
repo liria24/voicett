@@ -82,6 +82,7 @@ func (p *Pipeline) HandleVoiceStateUpdate(vs discord.VoiceState, isBot bool) {
 				if sess.textChannelID == oldVC && sess.autoReadVCChat {
 					sess.textChannelID = newVC
 				}
+				p.publishMonitoredSnapshotLocked()
 				p.mu.Unlock()
 				return
 			}
@@ -140,6 +141,7 @@ func (p *Pipeline) HandleVoiceStateUpdate(vs discord.VoiceState, isBot bool) {
 			if sess.textChannelID == oldVC && sess.autoReadVCChat {
 				sess.textChannelID = newVC
 			}
+			p.publishMonitoredSnapshotLocked()
 			sess.moving = true
 			sess.moveGen++
 			myGen := sess.moveGen

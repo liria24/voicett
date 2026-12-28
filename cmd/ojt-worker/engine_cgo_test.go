@@ -21,7 +21,7 @@ func TestNativeEngineSynthesizeStreamAndLRUEviction(t *testing.T) {
 		}
 	}
 
-	engIface, err := openNativeEngine(dicDir, 1)
+	engIface, err := openNativeEngine(dicDir, 1, 2)
 	if err != nil {
 		t.Fatalf("openNativeEngine: %v", err)
 	}
@@ -40,8 +40,8 @@ func TestNativeEngineSynthesizeStreamAndLRUEviction(t *testing.T) {
 		t.Fatalf("first synthesis failed: started=%v len=%d err=%v", started, out.Len(), err)
 	}
 	validateStream(t, out.Bytes())
-	if eng.lru.Len() != 1 {
-		t.Fatalf("expected LRU len 1, got %d", eng.lru.Len())
+	if got := eng.cachedVoiceCount(); got != 1 {
+		t.Fatalf("expected LRU len 1, got %d", got)
 	}
 
 	// Loading a second voice with maxVoices=1 must evict the first.
@@ -55,16 +55,16 @@ func TestNativeEngineSynthesizeStreamAndLRUEviction(t *testing.T) {
 		t.Fatalf("second voice synthesis failed: len=%d err=%v", out.Len(), err)
 	}
 	validateStream(t, out.Bytes())
-	if eng.lru.Len() != 1 {
-		t.Fatalf("expected LRU capped at 1, got %d", eng.lru.Len())
+	if got := eng.cachedVoiceCount(); got != 1 {
+		t.Fatalf("expected LRU capped at 1, got %d", got)
 	}
-	if _, ok := eng.voices[meiNormal]; ok {
+	if eng.hasCachedVoice(meiNormal) {
 		t.Fatal("expected mei_normal evicted from LRU")
 	}
 
 	eng.UnloadVoices()
-	if eng.lru.Len() != 0 {
-		t.Fatalf("expected 0 cached voices after UnloadVoices, got %d", eng.lru.Len())
+	if got := eng.cachedVoiceCount(); got != 0 {
+		t.Fatalf("expected 0 cached voices after UnloadVoices, got %d", got)
 	}
 
 	origEvict := evictFilePageCacheFn

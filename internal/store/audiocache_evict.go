@@ -154,6 +154,7 @@ func (s *Store) queryMainBatch(
 
 type cacheEvictionState struct {
 	excludeKey        string
+	excludeSet        map[string]struct{}
 	maxBytes          int64
 	maxEntries        int
 	targetBytes       int64
@@ -206,11 +207,11 @@ func newCacheEvictionState(
 ) *cacheEvictionState {
 	targetBytes := maxBytes
 	if maxBytes >= evictHysteresisMinBytes {
-		targetBytes = max(int64(1), (maxBytes*98)/100)
+		targetBytes = max(int64(1), (maxBytes*95)/100)
 	}
 	targetEntries := maxEntries
 	if maxEntries >= evictHysteresisMinEntries {
-		targetEntries = max(1, (maxEntries*98)/100)
+		targetEntries = max(1, (maxEntries*95)/100)
 	}
 	windowBudget := max(int64(1), targetBytes/5)
 	windowEntryBudget := max(1, targetEntries/5)
@@ -236,6 +237,17 @@ func newCacheEvictionState(
 	}
 	heap.Init(&st.mainHeap)
 	return st
+}
+
+func (st *cacheEvictionState) isExcluded(key string) bool {
+	if key == st.excludeKey {
+		return true
+	}
+	if len(st.excludeSet) == 0 {
+		return false
+	}
+	_, ok := st.excludeSet[key]
+	return ok
 }
 
 func (st *cacheEvictionState) overCap() bool {
@@ -291,6 +303,9 @@ func (st *cacheEvictionState) promoteWindow(wc cacheCandidate) {
 }
 
 func (st *cacheEvictionState) pushMainDBCandidate(mc cacheCandidate) bool {
+	if st.isExcluded(mc.key) {
+		return false
+	}
 	if _, seen := st.mainSeenKeys[mc.key]; seen {
 		return false
 	}
@@ -400,6 +415,9 @@ func (s *Store) trimWindowAndAdmitTx(ctx context.Context, tx *sql.Tx, st *cacheE
 			st.winCurLast = wc.lastAccessedAt
 			st.winCurCreate = wc.createdAt
 			st.winCurKey = wc.key
+			if st.isExcluded(wc.key) {
+				continue
+			}
 			if !st.overCap() || !st.overWindowCap() {
 				st.deferredWin = append(st.deferredWin, wc)
 				continue
@@ -447,6 +465,9 @@ func (s *Store) evictWindowFallbackTx(ctx context.Context, tx *sql.Tx, st *cache
 		if !st.overCap() {
 			break
 		}
+		if st.isExcluded(wc.key) {
+			continue
+		}
 		st.markDeletedWindow(wc)
 	}
 	for st.overCap() && !st.winExhausted {
@@ -465,6 +486,9 @@ func (s *Store) evictWindowFallbackTx(ctx context.Context, tx *sql.Tx, st *cache
 			st.winCurLast = wc.lastAccessedAt
 			st.winCurCreate = wc.createdAt
 			st.winCurKey = wc.key
+			if st.isExcluded(wc.key) {
+				continue
+			}
 			if !st.overCap() {
 				break
 			}

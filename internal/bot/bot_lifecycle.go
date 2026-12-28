@@ -269,6 +269,8 @@ func (b *Bot) Start(ctx context.Context) error {
 		}
 	}
 
+	b.preloadPendingActiveSessions(bootCtx)
+
 	if err := client.OpenGateway(bootCtx); err != nil {
 		if b.shuttingDown.Load() {
 			return nil
@@ -380,6 +382,8 @@ func (b *Bot) Shutdown(ctx context.Context) error {
 		}
 		b.activeSessMu.Lock()
 		saveErr := b.store.SaveActiveSessions(ctx, rows)
+		b.pendingRestoreLoaded = false
+		b.pendingRestoreGuilds = nil
 		b.activeSessMu.Unlock()
 		if saveErr != nil {
 			b.logger.Warn("failed to persist active tts sessions on shutdown", slog.Any("err", saveErr))
@@ -455,7 +459,11 @@ func (b *Bot) Shutdown(ctx context.Context) error {
 		b.logger.Warn("openjtalk shutdown incomplete", slog.Any("err", err))
 	}
 
-	if b.vvSupervisor != nil {
+	if b.vvPool != nil {
+		if err := b.vvPool.Shutdown(ctx); err != nil {
+			b.logger.Warn("voicevox pool shutdown incomplete", slog.Any("err", err))
+		}
+	} else if b.vvSupervisor != nil {
 		if err := b.vvSupervisor.Shutdown(ctx); err != nil {
 			b.logger.Warn("voicevox supervisor shutdown incomplete", slog.Any("err", err))
 		}
@@ -527,6 +535,7 @@ func (b *Bot) runIdleMaintenance(gen uint64) {
 	if drainable, ok := b.sharedEnc.(speech.IdleDrainable); ok {
 		drainable.DrainIdle()
 	}
+	b.gcTuner.OnIdle()
 	runtime.GC()
 	debug.FreeOSMemory()
 	speech.LogCgroupMemoryDiagnostic(b.logger, "idle_maintenance")

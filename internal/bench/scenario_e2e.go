@@ -245,6 +245,12 @@ func RunE2EMixed(ctx context.Context, opts Options) ScenarioResult {
 	wg.Wait()
 	wallSec := time.Since(t0).Seconds()
 	summary := sampler.Stop()
+	vvRunningEnd := 0
+	vvMaxWorkers := 0
+	if pool := rt.bot.VoicevoxPool(); pool != nil {
+		vvRunningEnd = pool.RunningWorkers()
+		vvMaxWorkers = pool.MaxWorkers()
+	}
 
 	// Clean up stub VCs and measure post-idle teardown.
 	for i := 0; i < vcs; i++ {
@@ -269,14 +275,16 @@ func RunE2EMixed(ctx context.Context, opts Options) ScenarioResult {
 	res.LatencyMs = &lat
 	res.Errors = int(ttsErrors.Load())
 	res.Metrics = map[string]any{
-		"wall_sec":               round3(wallSec),
-		"tts_calls_completed":    calls,
-		"tts_cache_hits":         hits,
-		"tts_cache_hit_rate":     round3(hitRate),
-		"total_audio_sec":        round3(audioTotal),
-		"gateway_events_total":   gwEvents.Load(),
-		"gateway_events_per_sec": round3(float64(gwEvents.Load()) / max(wallSec, 1e-6)),
-		"active_engines":         len(avail),
+		"wall_sec":                 round3(wallSec),
+		"tts_calls_completed":      calls,
+		"tts_cache_hits":           hits,
+		"tts_cache_hit_rate":       round3(hitRate),
+		"total_audio_sec":          round3(audioTotal),
+		"gateway_events_total":     gwEvents.Load(),
+		"gateway_events_per_sec":   round3(float64(gwEvents.Load()) / max(wallSec, 1e-6)),
+		"active_engines":           len(avail),
+		"voicevox_max_workers":     vvMaxWorkers,
+		"voicevox_running_workers": vvRunningEnd,
 	}
 	return res
 }

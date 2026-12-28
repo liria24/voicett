@@ -52,6 +52,10 @@ func RunStoreCache(ctx context.Context, opts Options) (res ScenarioResult) {
 	res.Subcases = append(res.Subcases, scEvict)
 	res.Errors += scEvict.Errors
 
+	scBatchEvict := runAudioCacheBatchEvictSubcase(ctx, opts, evictWrites, 16)
+	res.Subcases = append(res.Subcases, scBatchEvict)
+	res.Errors += scBatchEvict.Errors
+
 	return res
 }
 
@@ -287,6 +291,86 @@ func runAudioCacheEvictSubcase(ctx context.Context, opts Options, writes int) Su
 	sc.Metrics = map[string]any{
 		"writes_completed": len(latMs),
 		"writes_per_sec":   round3(float64(len(latMs)) / max(wallSec, 1e-6)),
+		"wall_sec":         round3(wallSec),
+	}
+	return sc
+}
+
+func runAudioCacheBatchEvictSubcase(ctx context.Context, opts Options, writes int, batchSize int) SubcaseResult {
+	const (
+		blobSize = 8 * 1024
+	)
+	if batchSize < 2 {
+		batchSize = 16
+	}
+	capBytes := int64(min(max((writes*blobSize)/3, 128*1024), 2*1024*1024))
+	sc := SubcaseResult{
+		Name: "audio_cache_batch_eviction",
+		Params: map[string]any{
+			"writes":        writes,
+			"batch_size":    batchSize,
+			"blob_bytes":    blobSize,
+			"cache_cap_mib": round3(float64(capBytes) / (1024 * 1024)),
+		},
+	}
+
+	rt, err := openBenchRuntime(ctx, opts.DataDir, "cache-batch-evict", opts, 1)
+	if err != nil {
+		sc.Errors = 1
+		sc.Metrics = map[string]any{"error": err.Error()}
+		return sc
+	}
+	defer rt.cleanup()
+
+	blob := make([]byte, blobSize)
+	for i := range blob {
+		blob[i] = byte(i * 31)
+	}
+
+	batchLatMs := make([]float64, 0, (writes+batchSize-1)/batchSize)
+	now := time.Now().UTC()
+	completed := 0
+	sampler := StartResourceSampler(opts.SampleInterval)
+	t0 := time.Now()
+	for i := 0; i < writes; i += batchSize {
+		if ctx.Err() != nil {
+			break
+		}
+		end := min(i+batchSize, writes)
+		batch := make([]store.AudioCacheEntry, 0, end-i)
+		for j := i; j < end; j++ {
+			sum := sha256.Sum256([]byte(fmt.Sprintf("bench-batch-key-%d", j)))
+			key := hex.EncodeToString(sum[:])
+			batch = append(batch, store.AudioCacheEntry{
+				CacheKey:       key,
+				Provider:       speech.ProviderVoicevox,
+				StyleID:        speech.DefaultStyleID,
+				SpeedScale:     1.0,
+				TextHash:       key,
+				OpusBlob:       blob,
+				ByteSize:       int64(len(blob)),
+				LastAccessedAt: now.Add(time.Duration(j) * time.Second),
+				CreatedAt:      now.Add(time.Duration(j) * time.Second),
+			})
+		}
+		lt := time.Now()
+		if err := rt.store.PutAudioCacheBatch(ctx, batch, capBytes); err != nil {
+			sc.Errors++
+			continue
+		}
+		batchLatMs = append(batchLatMs, float64(time.Since(lt).Microseconds())/1000.0)
+		completed += len(batch)
+	}
+	wallSec := time.Since(t0).Seconds()
+	summary := sampler.Stop()
+	lat := SummarizeLatencies(batchLatMs)
+
+	sc.Summary = summary
+	sc.LatencyMs = &lat
+	sc.Metrics = map[string]any{
+		"writes_completed": completed,
+		"batches":          len(batchLatMs),
+		"writes_per_sec":   round3(float64(completed) / max(wallSec, 1e-6)),
 		"wall_sec":         round3(wallSec),
 	}
 	return sc

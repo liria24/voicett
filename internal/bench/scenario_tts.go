@@ -126,13 +126,20 @@ func runTTSSubcase(
 		}
 	}
 
-	// Hold a stub active VC so ResidencyController & idle stop match active production operation.
+	// Hold stub active VCs matching concurrency tier: c=1 keeps strictly 1 VC (small-scale check),
+	// while c>=2 joins c+1 VCs so VoicevoxPool burst guards reflect real multi-VC operation.
+	numVCs := 1
+	if concurrency > 1 {
+		numVCs = concurrency + 1
+	}
 	rt.bot.Pipeline().SetVoiceManager(noopVoiceMgr{}, snowflake.ID(1))
-	ready := make(chan error, 1)
-	if err := rt.bot.Pipeline().Join(ctx, snowflake.ID(1001), snowflake.ID(2001), snowflake.ID(3001), map[snowflake.ID]struct{}{snowflake.ID(42): {}}, func(e error) {
-		ready <- e
-	}); err == nil {
-		<-ready
+	for i := 0; i < numVCs; i++ {
+		ready := make(chan error, 1)
+		if err := rt.bot.Pipeline().Join(ctx, snowflake.ID(1001+i), snowflake.ID(2001+i), snowflake.ID(3001+i), map[snowflake.ID]struct{}{snowflake.ID(42): {}}, func(e error) {
+			ready <- e
+		}); err == nil {
+			<-ready
+		}
 	}
 
 	// Cold warmup call (measures cold spawn + model load time separately from steady-state throughput).
@@ -225,9 +232,17 @@ func runTTSSubcase(
 
 	wallSec := time.Since(wallStart).Seconds()
 	summary := sampler.Stop()
+	vvRunningEnd := 0
+	vvMaxWorkers := 0
+	if pool := rt.bot.VoicevoxPool(); pool != nil {
+		vvRunningEnd = pool.RunningWorkers()
+		vvMaxWorkers = pool.MaxWorkers()
+	}
 
-	// Measure post-exit residual memory after leaving VC and stopping workers.
-	rt.bot.Pipeline().Leave(ctx, snowflake.ID(1001))
+	// Measure post-exit residual memory after leaving all VCs and stopping all workers.
+	for i := 0; i < numVCs; i++ {
+		rt.bot.Pipeline().Leave(ctx, snowflake.ID(1001+i))
+	}
 	stopAllWorkersForBench(ctx, rt)
 	runtime.GC()
 	debug.FreeOSMemory()
@@ -255,6 +270,9 @@ func runTTSSubcase(
 		"effective_wall_rtf":         round3(wallRTF),
 		"throughput_audio_per_sec":   round3(throughputAudioSecPerWallSec),
 		"vcpu_sec_per_audio_sec":     round3(vcpuSecPerAudioSec),
+		"active_vcs":                 numVCs,
+		"voicevox_max_workers":       vvMaxWorkers,
+		"voicevox_running_workers":   vvRunningEnd,
 		"post_exit_cgroup_mem_mib":   round3(bytesToMiB(postExit.CgroupMemCurrentBytes)),
 		"post_exit_cgroup_file_mib":  round3(bytesToMiB(postExit.CgroupFileBytes)),
 		"post_exit_parent_pss_mib":   round3(postExit.Parent.PSSMiB),
@@ -401,7 +419,9 @@ func stopAllWorkersForBench(ctx context.Context, rt *benchRuntime) {
 			_ = sup.TryStopIfRunning(sCtx)
 		}
 	}
-	if sup := rt.bot.VoicevoxSupervisor(); sup != nil {
+	if pool := rt.bot.VoicevoxPool(); pool != nil {
+		_ = pool.TryStopAllIfRunning(sCtx)
+	} else if sup := rt.bot.VoicevoxSupervisor(); sup != nil {
 		_ = sup.TryStopIfRunning(sCtx)
 	}
 }

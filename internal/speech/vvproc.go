@@ -37,6 +37,8 @@ const (
 	DefaultVoicevoxThreads             = 6
 	MaxVoicevoxThreads                 = 8
 	DefaultVoicevoxMaxConcurrency      = 2
+	DefaultVoicevoxMaxWorkers          = 2
+	MaxVoicevoxWorkers                 = 4
 	DefaultVoicevoxMaxSlots            = 5
 	DefaultEmbeddedHTTPTimeout         = 70 * time.Second
 
@@ -45,27 +47,29 @@ const (
 
 // VoicevoxSupervisorConfig configures the embedded on-demand voicevox-go UNIX-socket subprocess.
 type VoicevoxSupervisorConfig struct {
-	BinaryPath          string
-	SocketPath          string
-	ModelsDir           string
-	OpenJTalkDicDir     string
-	VVMTier             string
-	VVMTierSet          bool
-	LazyCacheDir        string
-	LazyCacheMaxMB      int
-	MaxRSSMB            int
-	Threads             int
-	VVMBaseURL          string
-	IdleTTL             time.Duration
-	StopGrace           time.Duration
-	LogLevel            slog.Level
-	StartupTimeout      time.Duration
-	HealthPollInterval  time.Duration
-	InitialCrashBackoff time.Duration
-	MaxCrashBackoff     time.Duration
-	KillGrace           time.Duration
-	OnExit              func()
-	OnReady             func(ctx context.Context)
+	BinaryPath           string
+	SocketPath           string
+	ModelsDir            string
+	OpenJTalkDicDir      string
+	VVMTier              string
+	VVMTierSet           bool
+	LazyCacheDir         string
+	TmpDir               string
+	LazyCacheMaxMB       int
+	MaxRSSMB             int
+	Threads              int
+	VVMBaseURL           string
+	IdleTTL              time.Duration
+	StopGrace            time.Duration
+	LogLevel             slog.Level
+	StartupTimeout       time.Duration
+	HealthPollInterval   time.Duration
+	InitialCrashBackoff  time.Duration
+	MaxCrashBackoff      time.Duration
+	KillGrace            time.Duration
+	OnExit               func()
+	OnReady              func(ctx context.Context)
+	SharedPageCacheGuard func() bool
 
 	// Unexported test hooks (never set in production).
 	euidFn              func() int
@@ -105,6 +109,10 @@ func (s *VoicevoxSupervisor) peerState() SupervisorState {
 }
 
 func (s *VoicevoxSupervisor) evictPostExitPageCache() {
+	if s.cfg.SharedPageCacheGuard != nil && s.cfg.SharedPageCacheGuard() {
+		LogCgroupMemoryDiagnostic(s.logger, "voicevox_burst_worker_exited")
+		return
+	}
 	EvictFilePageCache(s.cfg.BinaryPath, false)
 	EvictGlobPageCache(
 		"/usr/local/lib/libvoicevox_core.so*",
@@ -186,6 +194,9 @@ func (s *VoicevoxSupervisor) ResolvedCacheDir() string {
 // ResolvedTmpDir returns an ephemeral temporary directory decoupled from persistent LazyCacheDir
 // so child process temp files never land on the persistent /data volume.
 func (s *VoicevoxSupervisor) ResolvedTmpDir() string {
+	if p := strings.TrimSpace(s.cfg.TmpDir); p != "" {
+		return p
+	}
 	euid := s.cfg.euidFn()
 	if euid == 0 {
 		return "/var/cache/voicevox/tmp"

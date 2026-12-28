@@ -92,11 +92,11 @@ func TestGuildSettingsDefaultAndPersistence(t *testing.T) {
 	if cacheVersion != 2 {
 		t.Fatalf("expected audio_cache.db schema_migrations version 2, got %d", cacheVersion)
 	}
-	if got := s.MainReader().Stats().MaxOpenConnections; got != 2 {
-		t.Fatalf("expected MainReader MaxOpenConnections=2, got %d", got)
+	if got := s.MainReader().Stats().MaxOpenConnections; got != mainReaderMaxConns {
+		t.Fatalf("expected MainReader MaxOpenConnections=%d, got %d", mainReaderMaxConns, got)
 	}
-	if got := s.CacheReader().Stats().MaxOpenConnections; got != 2 {
-		t.Fatalf("expected CacheReader MaxOpenConnections=2, got %d", got)
+	if got := s.CacheReader().Stats().MaxOpenConnections; got != audioReaderMaxConns {
+		t.Fatalf("expected CacheReader MaxOpenConnections=%d, got %d", audioReaderMaxConns, got)
 	}
 
 	errCh := make(chan error, 8)
@@ -561,9 +561,9 @@ func TestSQLitePageCacheAndReaderPoolLimits(t *testing.T) {
 		}
 	}{
 		{"voicett writer", 1, mainCacheSizeKB, s.MainWriter()},
-		{"voicett reader", 2, mainCacheSizeKB, s.MainReader()},
+		{"voicett reader", mainReaderMaxConns, mainCacheSizeKB, s.MainReader()},
 		{"audio_cache writer", 1, audioCacheSizeKB, s.CacheWriter()},
-		{"audio_cache reader", 2, audioCacheSizeKB, s.CacheReader()},
+		{"audio_cache reader", audioReaderMaxConns, audioCacheSizeKB, s.CacheReader()},
 	}
 	for _, p := range pools {
 		var cacheSize int

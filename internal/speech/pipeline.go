@@ -63,6 +63,11 @@ const (
 	defaultMaxChunkPlaybackDuration = 2 * time.Minute
 )
 
+type monitoredChannelPair struct {
+	vcID snowflake.ID
+	tcID snowflake.ID
+}
+
 type guildLockEntry struct {
 	mu   sync.Mutex
 	refs int
@@ -94,14 +99,17 @@ type Pipeline struct {
 	sameChannelOpenTimeout time.Duration
 	recoverBackoffs        []time.Duration
 
-	mgrMu     sync.RWMutex
-	voiceMgr  VoiceManager
-	botUserID snowflake.ID
-	inspector VoiceChannelInspector
+	mgrMu         sync.RWMutex
+	voiceMgr      VoiceManager
+	botUserID     snowflake.ID
+	botUserIDFast atomic.Uint64
+	inspector     VoiceChannelInspector
 
 	drainOnce sync.Once
 	drainCh   chan struct{}
 	draining  atomic.Bool
+
+	monitoredSnap atomic.Pointer[map[snowflake.ID]monitoredChannelPair]
 
 	handoffProbeMu sync.Mutex
 	handoffProbes  map[voice.Conn]chan error
@@ -123,7 +131,7 @@ func NewPipeline(synth Synthesizer, logger *slog.Logger) *Pipeline {
 	if logger == nil {
 		logger = slog.Default()
 	}
-	return &Pipeline{
+	p := &Pipeline{
 		synth:                  synth,
 		logger:                 logger.With(slog.String("component", "speech-pipeline")),
 		silenceFn:              func() time.Duration { return silenceFlushGrace },
@@ -144,6 +152,9 @@ func NewPipeline(synth Synthesizer, logger *slog.Logger) *Pipeline {
 		guildConnMu:            make(map[snowflake.ID]*guildLockEntry),
 		guildDisconnectAck:     make(map[snowflake.ID]chan struct{}),
 	}
+	empty := make(map[snowflake.ID]monitoredChannelPair)
+	p.monitoredSnap.Store(&empty)
+	return p
 }
 
 func (p *Pipeline) lockGuildConn(guildID snowflake.ID) func() {
@@ -324,7 +335,16 @@ func (p *Pipeline) SetVoiceManager(mgr VoiceManager, botUserID snowflake.ID) {
 	p.mgrMu.Lock()
 	p.voiceMgr = mgr
 	p.botUserID = botUserID
+	p.botUserIDFast.Store(uint64(botUserID))
 	p.mgrMu.Unlock()
+}
+
+// BotUserIDFast returns the cached bot user ID without acquiring mgrMu.
+func (p *Pipeline) BotUserIDFast() snowflake.ID {
+	if p == nil {
+		return 0
+	}
+	return snowflake.ID(p.botUserIDFast.Load())
 }
 
 // SetInspector binds a live Discord cache inspector for accurate Stage & occupancy checks.
@@ -346,6 +366,49 @@ func (p *Pipeline) getInspector() VoiceChannelInspector {
 	ins := p.inspector
 	p.mgrMu.RUnlock()
 	return ins
+}
+
+// publishMonitoredSnapshotLocked replaces the lock-free monitored channels map.
+// Caller MUST hold p.mu.Lock().
+func (p *Pipeline) publishMonitoredSnapshotLocked() {
+	snap := make(map[snowflake.ID]monitoredChannelPair, len(p.sessions))
+	for gid, sess := range p.sessions {
+		snap[gid] = monitoredChannelPair{
+			vcID: sess.voiceChannelID,
+			tcID: sess.textChannelID,
+		}
+	}
+	p.monitoredSnap.Store(&snap)
+}
+
+// HasGuildSessionFast reports whether guildID currently has an active VC session without acquiring p.mu.
+func (p *Pipeline) HasGuildSessionFast(guildID snowflake.ID) bool {
+	if p == nil || guildID == 0 {
+		return false
+	}
+	snap := p.monitoredSnap.Load()
+	if snap == nil || len(*snap) == 0 {
+		return false
+	}
+	_, ok := (*snap)[guildID]
+	return ok
+}
+
+// IsChannelMonitoredFast reports whether (guildID, channelID) could possibly be read by an active VC
+// session (matching either textChannelID or voiceChannelID) without acquiring any lock.
+func (p *Pipeline) IsChannelMonitoredFast(guildID, channelID snowflake.ID) bool {
+	if p == nil || guildID == 0 || channelID == 0 {
+		return false
+	}
+	snap := p.monitoredSnap.Load()
+	if snap == nil || len(*snap) == 0 {
+		return false
+	}
+	pair, ok := (*snap)[guildID]
+	if !ok {
+		return false
+	}
+	return ShouldMonitorChannel(pair.vcID, pair.tcID, channelID, true)
 }
 
 // ShouldMonitorChannel reports whether targetChID should be read/prewarmed for a session.

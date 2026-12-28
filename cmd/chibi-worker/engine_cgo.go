@@ -136,20 +136,47 @@ const (
 	chibiOpusComplexity = 3
 	chibiBatchFrames    = 20 // 400ms per batch flush
 	chibiBatchBufBytes  = 32 * 1024
+	chibiEncodePoolCap  = 8
 	defaultChibiVoiceID = "mio"
 )
 
+type chibiEncodeSlot struct {
+	opusEnc  *C.OpusEncoder
+	batchBuf []byte
+}
+
+func newChibiEncodeSlot() (*chibiEncodeSlot, error) {
+	var opusErr C.int
+	opusEnc := C.chibi_create_opus_encoder(chibiSampleRate, chibiOpusBitrate, chibiOpusComplexity, &opusErr)
+	if opusEnc == nil {
+		return nil, fmt.Errorf("failed to initialize Opus encoder (code=%d)", int(opusErr))
+	}
+	return &chibiEncodeSlot{
+		opusEnc:  opusEnc,
+		batchBuf: make([]byte, chibiBatchBufBytes),
+	}, nil
+}
+
+func (s *chibiEncodeSlot) close() {
+	if s == nil {
+		return
+	}
+	if s.opusEnc != nil {
+		C.opus_encoder_destroy(s.opusEnc)
+		s.opusEnc = nil
+	}
+}
+
 type nativeChibiWorkerEngine struct {
-	mu         sync.Mutex
+	mu         sync.RWMutex
 	closed     bool
 	ttsPath    string
 	yomiPath   string
 	wordsPath  string
 	ptr        *C.ChibiEngine
-	opusEnc    *C.OpusEncoder
+	encPool    chan *chibiEncodeSlot
 	sampleRate int
 	voices     []string
-	batchBuf   []byte
 }
 
 func chibiErr(op string, rc C.int, cErr *C.char) error {
@@ -193,23 +220,45 @@ func openNativeEngine(ttsPath, yomiPath, wordsPath string) (chibiWorkerEngine, e
 		}
 	}
 
-	var opusErr C.int
-	opusEnc := C.chibi_create_opus_encoder(chibiSampleRate, chibiOpusBitrate, chibiOpusComplexity, &opusErr)
-	if opusEnc == nil {
+	// Pre-create a single Opus encoder slot so single-request latency matches baseline with zero extra RAM;
+	// additional slots are created lazily on concurrent synthesis and bounded by chibiEncodePoolCap.
+	firstSlot, err := newChibiEncodeSlot()
+	if err != nil {
 		C.chibi_engine_close(eng)
-		return nil, fmt.Errorf("failed to initialize Opus encoder (code=%d)", int(opusErr))
+		return nil, err
 	}
+	pool := make(chan *chibiEncodeSlot, chibiEncodePoolCap)
+	pool <- firstSlot
 
 	return &nativeChibiWorkerEngine{
 		ttsPath:    ttsPath,
 		yomiPath:   yomiPath,
 		wordsPath:  wordsPath,
 		ptr:        eng,
-		opusEnc:    opusEnc,
+		encPool:    pool,
 		sampleRate: sr,
 		voices:     voices,
-		batchBuf:   make([]byte, chibiBatchBufBytes),
 	}, nil
+}
+
+func (e *nativeChibiWorkerEngine) acquireEncodeSlot() (*chibiEncodeSlot, error) {
+	select {
+	case slot := <-e.encPool:
+		return slot, nil
+	default:
+		return newChibiEncodeSlot()
+	}
+}
+
+func (e *nativeChibiWorkerEngine) releaseEncodeSlot(slot *chibiEncodeSlot) {
+	if slot == nil {
+		return
+	}
+	select {
+	case e.encPool <- slot:
+	default:
+		slot.close()
+	}
 }
 
 func (e *nativeChibiWorkerEngine) resolveVoiceIndex(want string) int {
@@ -240,8 +289,10 @@ func (e *nativeChibiWorkerEngine) SynthesizeStream(
 		return errors.New("empty synthesis text")
 	}
 
-	e.mu.Lock()
-	defer e.mu.Unlock()
+	// ChibiEngine is Send+Sync (immutable reads after open), so RLock allows parallel
+	// multi-core synthesis while Close() waits cleanly for all in-flight calls to finish.
+	e.mu.RLock()
+	defer e.mu.RUnlock()
 	if e.closed || e.ptr == nil {
 		return errors.New("engine is closed")
 	}
@@ -279,7 +330,13 @@ func (e *nativeChibiWorkerEngine) SynthesizeStream(
 	}
 	defer C.chibi_f32_free(outSamples, outLen)
 
-	if ctl := C.chibi_reset_opus_encoder(e.opusEnc); ctl != C.OPUS_OK {
+	slot, err := e.acquireEncodeSlot()
+	if err != nil {
+		return err
+	}
+	defer e.releaseEncodeSlot(slot)
+
+	if ctl := C.chibi_reset_opus_encoder(slot.opusEnc); ctl != C.OPUS_OK {
 		return fmt.Errorf("opus reset failed (code=%d)", int(ctl))
 	}
 
@@ -297,17 +354,17 @@ func (e *nativeChibiWorkerEngine) SynthesizeStream(
 		var written C.size_t
 		var frames C.size_t
 		encRC := C.chibi_encode_f32_24k_mono_batch(
-			e.opusEnc,
+			slot.opusEnc,
 			(*C.float)(unsafe.Pointer(&borrowed[offset])),
 			C.size_t(total-offset),
 			C.float(fGain),
 			C.size_t(chibiBatchFrames),
-			(*C.uchar)(unsafe.Pointer(&e.batchBuf[0])),
-			C.size_t(len(e.batchBuf)),
+			(*C.uchar)(unsafe.Pointer(&slot.batchBuf[0])),
+			C.size_t(len(slot.batchBuf)),
 			&written,
 			&frames,
 		)
-		runtime.KeepAlive(e.batchBuf)
+		runtime.KeepAlive(slot.batchBuf)
 		if encRC != 0 {
 			return fmt.Errorf("opus_encode_float failed (code=%d)", int(encRC))
 		}
@@ -315,7 +372,7 @@ func (e *nativeChibiWorkerEngine) SynthesizeStream(
 			return errors.New("opus float32 batch encode produced zero frames")
 		}
 		if written > 0 {
-			if err := writeChunk(e.batchBuf[:int(written)]); err != nil {
+			if err := writeChunk(slot.batchBuf[:int(written)]); err != nil {
 				return err
 			}
 		}
@@ -332,10 +389,15 @@ func (e *nativeChibiWorkerEngine) Close() error {
 	}
 	e.closed = true
 	ttsPath, yomiPath, wordsPath := e.ttsPath, e.yomiPath, e.wordsPath
-	if e.opusEnc != nil {
-		C.opus_encoder_destroy(e.opusEnc)
-		e.opusEnc = nil
+	for {
+		select {
+		case slot := <-e.encPool:
+			slot.close()
+		default:
+			goto drained
+		}
 	}
+drained:
 	if e.ptr != nil {
 		C.chibi_engine_close(e.ptr)
 		e.ptr = nil

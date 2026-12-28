@@ -54,6 +54,7 @@ func runBench(args []string) error {
 	fs.StringVar(&opts.DataDir, "data-dir", opts.DataDir, "isolated scratch directory (never point directly at production /data)")
 	fs.IntVar(&opts.VoicevoxThreads, "vv-threads", opts.VoicevoxThreads, "VOICEVOX CPU thread count")
 	fs.IntVar(&opts.VoicevoxMaxRSSMB, "vv-max-rss-mb", opts.VoicevoxMaxRSSMB, "VOICEVOX max RSS MiB budget")
+	fs.IntVar(&opts.VoicevoxMaxWorkers, "vv-max-workers", opts.VoicevoxMaxWorkers, "VOICEVOX max worker pool size (1..4)")
 	fs.StringVar(&opts.VoicevoxVVMTier, "vv-tier", opts.VoicevoxVVMTier, "VOICEVOX VVM tier (commercial, full, none)")
 	fs.BoolVar(&opts.SingleEngineMode, "single-engine", opts.SingleEngineMode, "enable SingleEngineMode mutual exclusion")
 	fs.IntVar(&opts.TTSIterations, "tts-iters", opts.TTSIterations, "synthesis calls per tts-matrix subcase")

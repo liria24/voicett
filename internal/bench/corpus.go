@@ -63,6 +63,7 @@ type Options struct {
 	SampleInterval      time.Duration
 	VoicevoxThreads     int
 	VoicevoxMaxRSSMB    int
+	VoicevoxMaxWorkers  int
 	VoicevoxVVMTier     string
 	SingleEngineMode    bool
 	TTSIterations       int
@@ -88,6 +89,7 @@ func DefaultOptions() Options {
 		SampleInterval:      time.Second,
 		VoicevoxThreads:     envIntOr("VOICEVOX_THREADS", speech.DefaultVoicevoxThreads),
 		VoicevoxMaxRSSMB:    envIntOr("VOICEVOX_MAX_RSS_MB", speech.DefaultVoicevoxMaxRSSMB),
+		VoicevoxMaxWorkers:  envIntOr("VOICEVOX_MAX_WORKERS", speech.DefaultVoicevoxMaxWorkers),
 		VoicevoxVVMTier:     cmp.Or(strings.TrimSpace(os.Getenv("VOICEVOX_VVM_TIER")), speech.DefaultVoicevoxVVMTier),
 		SingleEngineMode:    false,
 		TTSIterations:       8,
@@ -187,6 +189,11 @@ func openBenchRuntime(ctx context.Context, baseDir, name string, opts Options, m
 		vvLazyDir = filepath.Join(dir, "voicevox", "models")
 	}
 	vvBin := cmp.Or(strings.TrimSpace(os.Getenv("VOICEVOX_BIN")), speech.DefaultVoicevoxBin)
+	vvWorkers := opts.VoicevoxMaxWorkers
+	if vvWorkers <= 0 {
+		vvWorkers = speech.DefaultVoicevoxMaxWorkers
+	}
+	vvWorkers = min(max(vvWorkers, min(maxConc, speech.MaxVoicevoxWorkers)), speech.MaxVoicevoxWorkers)
 
 	bcfg := bot.Config{
 		Token:              "",
@@ -203,6 +210,7 @@ func openBenchRuntime(ctx context.Context, baseDir, name string, opts Options, m
 			MaxRSSMB:       opts.VoicevoxMaxRSSMB,
 			Threads:        opts.VoicevoxThreads,
 			MaxConcurrency: min(maxConc, 4),
+			MaxWorkers:     vvWorkers,
 			IdleTTL:        60 * time.Second,
 			StopGrace:      2 * time.Second,
 		},

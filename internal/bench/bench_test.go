@@ -180,7 +180,7 @@ func TestShortOfflineScenarios(t *testing.T) {
 	}
 
 	st := RunStoreCache(ctx, opts)
-	if st.Errors != 0 || len(st.Subcases) != 3 {
+	if st.Errors != 0 || len(st.Subcases) != 4 {
 		t.Fatalf("store-cache failed: %+v", st)
 	}
 }

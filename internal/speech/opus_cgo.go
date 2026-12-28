@@ -376,7 +376,7 @@ const (
 	defaultOpusComplexity      = 3
 	opusSignalVoice            = int(C.OPUS_SIGNAL_VOICE)
 	opusMaxBatchFrames         = 100 // 2s max per CGO call
-	opusEncoderPoolCap         = 4
+	opusEncoderPoolCap         = 16
 )
 
 func opusEncoderComplexity(enc *C.OpusEncoder) (int, error) {

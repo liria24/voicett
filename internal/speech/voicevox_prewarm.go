@@ -259,12 +259,24 @@ func (c *VoicevoxClient) UnloadAll(ctx context.Context) error {
 	if c.baseURL == "" {
 		return nil
 	}
-	if c.supervisor != nil {
+	var targets []*http.Client
+	if c.pool != nil {
+		for _, sup := range c.pool.RunningSupervisors() {
+			targets = append(targets, sup.HTTPClient())
+		}
+		if len(targets) == 0 {
+			return nil
+		}
+	} else if c.supervisor != nil {
 		if !c.supervisor.IsRunning() {
 			return nil
 		}
-	} else if c.wakeup != nil && !c.wakeup.IsRecentlyAwake() {
-		return nil
+		targets = []*http.Client{c.httpClient}
+	} else {
+		if c.wakeup != nil && !c.wakeup.IsRecentlyAwake() {
+			return nil
+		}
+		targets = []*http.Client{c.httpClient}
 	}
 
 	reqCtx, cancel := withDefaultTimeout(ctx, defaultVoicevoxControlRPCTimeout)
@@ -274,21 +286,37 @@ func (c *VoicevoxClient) UnloadAll(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	req, err := http.NewRequestWithContext(reqCtx, http.MethodPost, c.baseURL+"/v1/unload", bytes.NewReader(bodyBytes))
-	if err != nil {
-		return err
-	}
-	req.Header.Set("Content-Type", "application/json")
-	c.applyAuth(req)
+	var firstErr error
+	for _, client := range targets {
+		req, err := http.NewRequestWithContext(reqCtx, http.MethodPost, c.baseURL+"/v1/unload", bytes.NewReader(bodyBytes))
+		if err != nil {
+			if firstErr == nil {
+				firstErr = err
+			}
+			continue
+		}
+		req.Header.Set("Content-Type", "application/json")
+		c.applyAuth(req)
 
-	resp, err := c.httpClient.Do(req)
-	if err != nil {
-		return fmt.Errorf("voicevox /v1/unload: %w", err)
+		resp, err := client.Do(req)
+		if err != nil {
+			if firstErr == nil {
+				firstErr = fmt.Errorf("voicevox /v1/unload: %w", err)
+			}
+			continue
+		}
+		if resp.StatusCode != http.StatusOK {
+			body, _ := io.ReadAll(io.LimitReader(resp.Body, 1024))
+			drainAndCloseBody(resp.Body)
+			if firstErr == nil {
+				firstErr = fmt.Errorf("voicevox /v1/unload HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(body)))
+			}
+			continue
+		}
+		drainAndCloseBody(resp.Body)
 	}
-	defer drainAndCloseBody(resp.Body)
-	if resp.StatusCode != http.StatusOK {
-		body, _ := io.ReadAll(io.LimitReader(resp.Body, 1024))
-		return fmt.Errorf("voicevox /v1/unload HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(body)))
+	if firstErr != nil {
+		return firstErr
 	}
 	if c.prewarm != nil {
 		c.prewarm.Reset()
@@ -302,12 +330,25 @@ func (c *VoicevoxClient) UpdatePoolPolicy(ctx context.Context, policy VoicevoxPo
 	if c == nil || c.baseURL == "" {
 		return nil
 	}
-	if c.supervisor != nil {
+	var targets []*http.Client
+	if c.pool != nil {
+		for _, sup := range c.pool.RunningSupervisors() {
+			targets = append(targets, sup.HTTPClient())
+		}
+		if len(targets) == 0 {
+			return nil
+		}
+		policy = c.pool.PolicyForWorker(policy)
+	} else if c.supervisor != nil {
 		if !c.supervisor.IsRunning() {
 			return nil
 		}
-	} else if c.wakeup != nil && !c.wakeup.IsRecentlyAwake() {
-		return nil
+		targets = []*http.Client{c.httpClient}
+	} else {
+		if c.wakeup != nil && !c.wakeup.IsRecentlyAwake() {
+			return nil
+		}
+		targets = []*http.Client{c.httpClient}
 	}
 
 	reqCtx, cancel := withDefaultTimeout(ctx, defaultVoicevoxControlRPCTimeout)
@@ -317,28 +358,41 @@ func (c *VoicevoxClient) UpdatePoolPolicy(ctx context.Context, policy VoicevoxPo
 	if err != nil {
 		return fmt.Errorf("voicevox marshal /v1/pool/policy: %w", err)
 	}
-	req, err := http.NewRequestWithContext(reqCtx, http.MethodPut, c.baseURL+"/v1/pool/policy", bytes.NewReader(bodyBytes))
-	if err != nil {
-		return err
-	}
-	req.Header.Set("Content-Type", "application/json")
-	c.applyAuth(req)
-
-	resp, err := c.httpClient.Do(req)
-	if err != nil {
-		return fmt.Errorf("voicevox PUT /v1/pool/policy: %w", err)
-	}
-	defer drainAndCloseBody(resp.Body)
-
-	if resp.StatusCode == http.StatusNotFound || resp.StatusCode == http.StatusMethodNotAllowed {
-		if c.policyWarned.CompareAndSwap(false, true) {
-			c.logger.Debug("voicevox server does not support PUT /v1/pool/policy; ignoring dynamically", slog.Int("status", resp.StatusCode))
+	var firstErr error
+	for _, client := range targets {
+		req, err := http.NewRequestWithContext(reqCtx, http.MethodPut, c.baseURL+"/v1/pool/policy", bytes.NewReader(bodyBytes))
+		if err != nil {
+			if firstErr == nil {
+				firstErr = err
+			}
+			continue
 		}
-		return ErrPolicyUnsupported
+		req.Header.Set("Content-Type", "application/json")
+		c.applyAuth(req)
+
+		resp, err := client.Do(req)
+		if err != nil {
+			if firstErr == nil {
+				firstErr = fmt.Errorf("voicevox PUT /v1/pool/policy: %w", err)
+			}
+			continue
+		}
+		if resp.StatusCode == http.StatusNotFound || resp.StatusCode == http.StatusMethodNotAllowed {
+			drainAndCloseBody(resp.Body)
+			if c.policyWarned.CompareAndSwap(false, true) {
+				c.logger.Debug("voicevox server does not support PUT /v1/pool/policy; ignoring dynamically", slog.Int("status", resp.StatusCode))
+			}
+			return ErrPolicyUnsupported
+		}
+		if resp.StatusCode != http.StatusOK {
+			body, _ := io.ReadAll(io.LimitReader(resp.Body, 1024))
+			drainAndCloseBody(resp.Body)
+			if firstErr == nil {
+				firstErr = fmt.Errorf("voicevox PUT /v1/pool/policy HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(body)))
+			}
+			continue
+		}
+		drainAndCloseBody(resp.Body)
 	}
-	if resp.StatusCode != http.StatusOK {
-		body, _ := io.ReadAll(io.LimitReader(resp.Body, 1024))
-		return fmt.Errorf("voicevox PUT /v1/pool/policy HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(body)))
-	}
-	return nil
+	return firstErr
 }

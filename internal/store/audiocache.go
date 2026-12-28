@@ -29,8 +29,8 @@ const (
 	evictScanBatchSize         = 64
 	evictMainRefillBatches     = 4
 	evictDeleteBatchSize       = 500
-	evictHysteresisMinBytes    = 1 << 20 // enable 2% low-water target at >= 1 MiB
-	evictHysteresisMinEntries  = 256     // enable 2% low-water target at >= 256 entries
+	evictHysteresisMinBytes    = 1 << 20 // enable 5% low-water target at >= 1 MiB
+	evictHysteresisMinEntries  = 256     // enable 5% low-water target at >= 256 entries
 )
 
 // AudioCacheEntry represents a cached TTS Opus utterance in audio_cache.db.
@@ -210,10 +210,32 @@ func (s *Store) PutAudioCache(ctx context.Context, entry AudioCacheEntry, maxByt
 	return s.putAudioCache(ctx, entry, maxBytes, maxEntries)
 }
 
-func (s *Store) putAudioCache(ctx context.Context, entry AudioCacheEntry, maxBytes int64, maxEntries int) error {
-	if err := s.waitCacheReady(ctx); err != nil {
-		return err
+// PutAudioCacheBatch stores a batch of Opus blobs in a single SQLite IMMEDIATE transaction
+// and runs at most one eviction pass at the end of the batch, amortizing WAL fsyncs and eviction scans.
+func (s *Store) PutAudioCacheBatch(ctx context.Context, entries []AudioCacheEntry, maxBytes int64) error {
+	if len(entries) == 0 {
+		return nil
 	}
+	maxEntries := s.maxAudioCacheEntries
+	if maxEntries <= 0 {
+		maxEntries = MaxAudioCacheEntries
+	}
+	if len(entries) == 1 {
+		return s.putAudioCache(ctx, entries[0], maxBytes, maxEntries)
+	}
+	return s.putAudioCacheBatch(ctx, entries, maxBytes, maxEntries)
+}
+
+type normalizedCacheWrite struct {
+	entry            AudioCacheEntry
+	segment          string
+	now              time.Time
+	lastAccessed     time.Time
+	scoreUpdatedUnix int64
+	lastUnix         int64
+}
+
+func normalizeCacheWrite(entry AudioCacheEntry) normalizedCacheWrite {
 	now := entry.CreatedAt
 	if now.IsZero() {
 		now = time.Now().UTC()
@@ -234,7 +256,21 @@ func (s *Store) putAudioCache(ctx context.Context, entry AudioCacheEntry, maxByt
 	if !entry.ScoreUpdatedAt.IsZero() {
 		scoreUpdatedUnix = entry.ScoreUpdatedAt.Unix()
 	}
-	lastUnix := lastAccessed.Unix()
+	return normalizedCacheWrite{
+		entry:            entry,
+		segment:          segment,
+		now:              now,
+		lastAccessed:     lastAccessed,
+		scoreUpdatedUnix: scoreUpdatedUnix,
+		lastUnix:         lastAccessed.Unix(),
+	}
+}
+
+func (s *Store) putAudioCache(ctx context.Context, entry AudioCacheEntry, maxBytes int64, maxEntries int) error {
+	if err := s.waitCacheReady(ctx); err != nil {
+		return err
+	}
+	nw := normalizeCacheWrite(entry)
 
 	var touches map[string]pendingCacheTouch
 	var evictedKeys []string
@@ -248,7 +284,7 @@ func (s *Store) putAudioCache(ctx context.Context, entry AudioCacheEntry, maxByt
 		var total, windowBytes int64
 		var totalEntries, windowEntries int
 		var err error
-		_, insertedNew, total, windowBytes, totalEntries, windowEntries, err = s.upsertAudioCacheRowTx(ctx, tx, entry, segment, scoreUpdatedUnix, lastUnix, now.Unix())
+		_, insertedNew, total, windowBytes, totalEntries, windowEntries, err = s.upsertAudioCacheRowTx(ctx, tx, nw.entry, nw.segment, nw.scoreUpdatedUnix, nw.lastUnix, nw.now.Unix())
 		if err != nil {
 			return err
 		}
@@ -261,19 +297,19 @@ func (s *Store) putAudioCache(ctx context.Context, entry AudioCacheEntry, maxByt
 
 		// Flush buffered hits so LFU scores and recency timestamps are exact prior to eviction.
 		touches = s.takePendingTouches()
-		delete(touches, entry.CacheKey)
+		delete(touches, nw.entry.CacheKey)
 		if err := s.flushCacheTouchesTx(ctx, tx, touches); err != nil {
 			return fmt.Errorf("flush pending cache touches: %w", err)
 		}
 
-		evalNowUnix := lastUnix
+		evalNowUnix := nw.lastUnix
 		for _, pt := range touches {
 			if u := pt.lastAccessed.Unix(); u > evalNowUnix {
 				evalNowUnix = u
 			}
 		}
 
-		st := newCacheEvictionState(entry.CacheKey, maxBytes, maxEntries, total, windowBytes, totalEntries, windowEntries, evalNowUnix)
+		st := newCacheEvictionState(nw.entry.CacheKey, maxBytes, maxEntries, total, windowBytes, totalEntries, windowEntries, evalNowUnix)
 		if err := s.trimWindowAndAdmitTx(ctx, tx, st); err != nil {
 			return err
 		}
@@ -294,7 +330,123 @@ func (s *Store) putAudioCache(ctx context.Context, entry AudioCacheEntry, maxByt
 		return err
 	}
 
-	s.updateInMemoryCacheState(entry.CacheKey, insertedNew, lastAccessed, touches, evictedKeys)
+	s.updateInMemoryCacheState(nw.entry.CacheKey, insertedNew, nw.lastAccessed, touches, evictedKeys)
+	return nil
+}
+
+func (s *Store) putAudioCacheBatch(ctx context.Context, entries []AudioCacheEntry, maxBytes int64, maxEntries int) error {
+	if err := s.waitCacheReady(ctx); err != nil {
+		return err
+	}
+	writes := make([]normalizedCacheWrite, len(entries))
+	excludeSet := make(map[string]struct{}, len(entries))
+	var maxLastUnix int64
+	var maxLastTime time.Time
+	for i, e := range entries {
+		nw := normalizeCacheWrite(e)
+		writes[i] = nw
+		excludeSet[nw.entry.CacheKey] = struct{}{}
+		if nw.lastUnix > maxLastUnix {
+			maxLastUnix = nw.lastUnix
+		}
+		if nw.lastAccessed.After(maxLastTime) {
+			maxLastTime = nw.lastAccessed
+		}
+	}
+
+	var touches map[string]pendingCacheTouch
+	var evictedKeys []string
+	insertedKeys := make([]string, 0, len(writes))
+
+	s.flushMu.Lock()
+	defer s.flushMu.Unlock()
+
+	err := withImmediateTx(ctx, s.cache.writer, func(tx *sql.Tx) error {
+		var total, windowBytes int64
+		var totalEntries, windowEntries int
+		for i := range writes {
+			nw := writes[i]
+			_, insertedNew, t, wb, te, we, err := s.upsertAudioCacheRowTx(ctx, tx, nw.entry, nw.segment, nw.scoreUpdatedUnix, nw.lastUnix, nw.now.Unix())
+			if err != nil {
+				return err
+			}
+			if insertedNew {
+				insertedKeys = append(insertedKeys, nw.entry.CacheKey)
+			}
+			total, windowBytes, totalEntries, windowEntries = t, wb, te, we
+		}
+
+		needByteEvict := maxBytes > 0 && total > maxBytes
+		needEntryEvict := maxEntries > 0 && totalEntries > maxEntries
+		if !needByteEvict && !needEntryEvict {
+			return nil
+		}
+
+		touches = s.takePendingTouches()
+		for k := range excludeSet {
+			delete(touches, k)
+		}
+		if err := s.flushCacheTouchesTx(ctx, tx, touches); err != nil {
+			return fmt.Errorf("flush pending cache touches: %w", err)
+		}
+
+		evalNowUnix := maxLastUnix
+		for _, pt := range touches {
+			if u := pt.lastAccessed.Unix(); u > evalNowUnix {
+				evalNowUnix = u
+			}
+		}
+
+		st := newCacheEvictionState(writes[len(writes)-1].entry.CacheKey, maxBytes, maxEntries, total, windowBytes, totalEntries, windowEntries, evalNowUnix)
+		st.excludeSet = excludeSet
+		if err := s.trimWindowAndAdmitTx(ctx, tx, st); err != nil {
+			return err
+		}
+		if err := s.evictMainToCapTx(ctx, tx, st); err != nil {
+			return err
+		}
+		if err := s.evictWindowFallbackTx(ctx, tx, st); err != nil {
+			return err
+		}
+		if err := s.applyEvictionBatchesTx(ctx, tx, st); err != nil {
+			return err
+		}
+		evictedKeys = st.evictedKeys
+		return nil
+	})
+	if err != nil {
+		s.restorePendingTouches(touches)
+		return err
+	}
+
+	s.cacheKeysMu.Lock()
+	for _, k := range insertedKeys {
+		s.addKnownCacheKeyLocked(k)
+	}
+	for _, k := range evictedKeys {
+		s.removeKnownCacheKeyLocked(k)
+	}
+	s.cacheKeysMu.Unlock()
+
+	s.touchMu.Lock()
+	pruneRef := maxLastTime
+	for k, pt := range touches {
+		s.lastTouchSync[cacheKeyPrefix(k)] = pt.lastAccessed
+		if pt.lastAccessed.After(pruneRef) {
+			pruneRef = pt.lastAccessed
+		}
+	}
+	for i := range writes {
+		k := writes[i].entry.CacheKey
+		s.lastTouchSync[cacheKeyPrefix(k)] = writes[i].lastAccessed
+		delete(s.pendingTouch, k)
+	}
+	for _, k := range evictedKeys {
+		delete(s.pendingTouch, k)
+		delete(s.lastTouchSync, cacheKeyPrefix(k))
+	}
+	s.pruneTouchSyncLocked(pruneRef)
+	s.touchMu.Unlock()
 	return nil
 }
 

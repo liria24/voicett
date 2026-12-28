@@ -5,6 +5,7 @@ import (
 	"context"
 	"log/slog"
 	"os/exec"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -23,6 +24,7 @@ type OpenJTalkSupervisorConfig struct {
 	SocketPath          string
 	DicDir              string
 	VoiceDir            string
+	MaxSlots            int
 	IdleTTL             time.Duration
 	StopGrace           time.Duration
 	LogLevel            slog.Level
@@ -81,6 +83,12 @@ func NewOpenJTalkSupervisor(cfg OpenJTalkSupervisorConfig, logger *slog.Logger) 
 	cfg.BinaryPath = cmp.Or(strings.TrimSpace(cfg.BinaryPath), DefaultOpenJTalkWorkerBin)
 	cfg.DicDir = cmp.Or(strings.TrimSpace(cfg.DicDir), DefaultOpenJTalkDicDir)
 	cfg.VoiceDir = cmp.Or(strings.TrimSpace(cfg.VoiceDir), DefaultOpenJTalkVoiceDir)
+	if cfg.MaxSlots <= 0 {
+		cfg.MaxSlots = 2
+	}
+	if cfg.MaxSlots > 8 {
+		cfg.MaxSlots = 8
+	}
 	if cfg.IdleTTL <= 0 {
 		cfg.IdleTTL = DefaultOpenJTalkIdleTTL
 	}
@@ -105,8 +113,8 @@ func NewOpenJTalkSupervisor(cfg OpenJTalkSupervisorConfig, logger *slog.Logger) 
 		initialCrashBackoff: cfg.InitialCrashBackoff,
 		maxCrashBackoff:     cfg.MaxCrashBackoff,
 		killGrace:           cfg.KillGrace,
-		maxIdleConns:        4,
-		maxIdleConnsPerHost: 2,
+		maxIdleConns:        8,
+		maxIdleConnsPerHost: 4,
 		httpTimeout:         defaultOJTHTTPTimeout,
 		euidFn:              cfg.euidFn,
 		testArgs:            cfg.testArgs,
@@ -121,7 +129,7 @@ func (s *OpenJTalkSupervisor) BuildChildEnv() []string {
 	return buildBaseWorkerEnv(workerEnvOptions{
 		includeLCAll:   true,
 		skipJemalloc:   s.cfg.skipJemallocPreload,
-		jemallocArenas: 1,
+		jemallocArenas: 2,
 		goMemLimit:     "16MiB",
 		goGC:           "50",
 		extra: []string{
@@ -132,6 +140,7 @@ func (s *OpenJTalkSupervisor) BuildChildEnv() []string {
 			"OJT_DIC_DIR=" + s.cfg.DicDir,
 			"OJT_VOICE_DIR=" + s.cfg.VoiceDir,
 			"OJT_LRU_VOICES=2",
+			"OJT_MAX_SLOTS=" + strconv.Itoa(s.cfg.MaxSlots),
 			"OJT_LOG_LEVEL=" + slogLevelName(s.cfg.LogLevel),
 		},
 		testEnv: s.cfg.testEnv,
