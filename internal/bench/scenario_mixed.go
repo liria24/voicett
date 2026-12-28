@@ -6,8 +6,6 @@ import (
 	"encoding/json"
 	"fmt"
 	"math/rand/v2"
-	"runtime"
-	"runtime/debug"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -83,24 +81,29 @@ func RunMixed(ctx context.Context, opts Options) ScenarioResult {
 		name   string
 		weight float64
 	}
+	candidates := []struct {
+		name   string
+		weight float64
+		skip   bool
+	}{
+		{speech.ProviderVoicevox, 0.70, opts.SkipVoicevox},
+		{speech.ProviderChibi, 0.20, opts.SkipChibi},
+		{speech.ProviderOpenJTalk, 0.10, opts.SkipOpenJTalk},
+	}
 	var avail []weightedProvider
-	if !opts.SkipVoicevox && rt.bot.VoicevoxSupervisor() != nil && fileExists(rt.voicevoxBin) {
-		avail = append(avail, weightedProvider{speech.ProviderVoicevox, 0.70})
-	}
-	if !opts.SkipChibi && rt.bot.Chibi().UsingWorker() {
-		avail = append(avail, weightedProvider{speech.ProviderChibi, 0.20})
-	}
-	if !opts.SkipOpenJTalk && rt.bot.OpenJTalk().UsingWorker() {
-		avail = append(avail, weightedProvider{speech.ProviderOpenJTalk, 0.10})
+	var weightSum float64
+	for _, c := range candidates {
+		if !c.skip {
+			if ok, _ := rt.hasEngine(c.name); ok {
+				avail = append(avail, weightedProvider{c.name, c.weight})
+				weightSum += c.weight
+			}
+		}
 	}
 	if len(avail) == 0 {
 		res.Skipped = true
 		res.SkipNote = "no TTS worker binaries available for mixed scenario"
 		return res
-	}
-	var weightSum float64
-	for _, a := range avail {
-		weightSum += a.weight
 	}
 	pickProvider := func(r float64) string {
 		target := r * weightSum
@@ -114,14 +117,7 @@ func RunMixed(ctx context.Context, opts Options) ScenarioResult {
 		return avail[len(avail)-1].name
 	}
 
-	rt.bot.Pipeline().SetVoiceManager(noopVoiceMgr{}, snowflake.ID(1))
-	for i := 0; i < vcs; i++ {
-		ready := make(chan error, 1)
-		_ = rt.bot.Pipeline().Join(ctx, snowflake.ID(50000+i), snowflake.ID(60000+i), snowflake.ID(70000+i), map[snowflake.ID]struct{}{snowflake.ID(42): {}}, func(e error) {
-			ready <- e
-		})
-		<-ready
-	}
+	leaveVCs := rt.joinStubVCs(ctx, vcs, 50000, 60000, 70000)
 
 	for _, a := range avail {
 		_, _, _ = rt.bot.Router().Synthesize(ctx, buildBenchTTSRequest(a.name, "事前ウォームアップです", 100))
@@ -186,7 +182,7 @@ func RunMixed(ctx context.Context, opts Options) ScenarioResult {
 					req := buildBenchTTSRequest(p, txt, v)
 					lt := time.Now()
 					blob, hit, err := rt.bot.Router().Synthesize(runCtx, req)
-					elapsed := float64(time.Since(lt).Microseconds()) / 1000.0
+					elapsed := elapsedMs(lt)
 					if err != nil {
 						if runCtx.Err() == nil {
 							ttsErrors.Add(1)
@@ -262,13 +258,9 @@ func RunMixed(ctx context.Context, opts Options) ScenarioResult {
 	summary := sampler.Stop()
 	peakBytes := DirSizeBytes(rt.dataDir)
 
-	for i := 0; i < vcs; i++ {
-		rt.bot.Pipeline().Leave(ctx, snowflake.ID(50000+i))
-	}
-	stopAllWorkersForBench(ctx, rt)
-	runtime.GC()
-	debug.FreeOSMemory()
-	postExit := captureSample(0)
+	leaveVCs()
+	rt.stopAllWorkers(ctx)
+	postExit := capturePostExitSample()
 
 	calls := ttsCalls.Load()
 	hits := ttsCacheHits.Load()
@@ -285,19 +277,16 @@ func RunMixed(ctx context.Context, opts Options) ScenarioResult {
 	res.LatencyMs = &lat
 	res.Errors = int(ttsErrors.Load())
 	res.Metrics = map[string]any{
-		"wall_sec":                   round3(wallSec),
-		"tts_calls_completed":        calls,
-		"tts_cache_hits":             hits,
-		"tts_cache_hit_rate":         round3(hitRate),
-		"total_audio_sec":            round3(audioTotal),
-		"gateway_events_total":       gwEvents.Load(),
-		"gateway_events_per_sec":     round3(float64(gwEvents.Load()) / max(wallSec, 1e-6)),
-		"active_engines":             len(avail),
-		"volume_peak_bytes":          peakBytes,
-		"post_exit_cgroup_mem_mib":   round3(bytesToMiB(postExit.CgroupMemCurrentBytes)),
-		"post_exit_cgroup_file_mib":  round3(bytesToMiB(postExit.CgroupFileBytes)),
-		"post_exit_parent_pss_mib":   round3(postExit.Parent.PSSMiB),
-		"post_exit_children_running": len(postExit.Children),
+		"wall_sec":               round3(wallSec),
+		"tts_calls_completed":    calls,
+		"tts_cache_hits":         hits,
+		"tts_cache_hit_rate":     round3(hitRate),
+		"total_audio_sec":        round3(audioTotal),
+		"gateway_events_total":   gwEvents.Load(),
+		"gateway_events_per_sec": round3(float64(gwEvents.Load()) / max(wallSec, 1e-6)),
+		"active_engines":         len(avail),
+		"volume_peak_bytes":      peakBytes,
 	}
+	mergePostExitMetrics(res.Metrics, postExit, true)
 	return res
 }

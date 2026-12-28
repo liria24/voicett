@@ -20,14 +20,6 @@ var (
 	ErrFeatureFlagNotFound = errors.New("feature flag not found")
 )
 
-type featureFlagAPIError struct {
-	sentinel error
-	message  string
-}
-
-func (e featureFlagAPIError) Error() string { return e.message }
-func (e featureFlagAPIError) Unwrap() error { return e.sentinel }
-
 // FeatureFlagConfigPayload is the wire representation of a single feature flag's mutable settings.
 type FeatureFlagConfigPayload struct {
 	Enabled        bool            `json:"enabled"`
@@ -57,13 +49,7 @@ type AdminFeatureFlagsResponse struct {
 }
 
 // AdminFeatureFlagUpdateRequest is the decoded JSON payload for PUT /v1/admin/flags/{key}.
-type AdminFeatureFlagUpdateRequest struct {
-	Enabled        bool            `json:"enabled"`
-	RolloutPercent int             `json:"rollout_percent"`
-	RolloutScope   string          `json:"rollout_scope"`
-	GuildOverrides map[string]bool `json:"guild_overrides"`
-	UserOverrides  map[string]bool `json:"user_overrides"`
-}
+type AdminFeatureFlagUpdateRequest = FeatureFlagConfigPayload
 
 type featureFlagSnapshot struct {
 	flags           map[string]store.FeatureFlag
@@ -104,6 +90,20 @@ func toFeatureFlagConfigPayload(f store.FeatureFlag) FeatureFlagConfigPayload {
 	}
 }
 
+func mapStoreFeatureFlagError(err error, op string) error {
+	if errors.Is(err, store.ErrFeatureFlagNotFound) {
+		return adminAPIError{sentinel: ErrFeatureFlagNotFound, message: "unknown feature flag"}
+	}
+	if errors.Is(err, store.ErrFeatureFlagInvalidInput) {
+		msg := strings.TrimPrefix(err.Error(), store.ErrFeatureFlagInvalidInput.Error()+": ")
+		return adminAPIError{sentinel: ErrFeatureFlagBadRequest, message: msg}
+	}
+	if op != "" {
+		return fmt.Errorf("%s: %w", op, err)
+	}
+	return adminAPIError{sentinel: ErrFeatureFlagBadRequest, message: err.Error()}
+}
+
 func (b *Bot) loadFeatureFlags(ctx context.Context) {
 	if b.store == nil {
 		return
@@ -140,33 +140,28 @@ func (b *Bot) ensureFeatureFlagsLoaded(ctx context.Context) *featureFlagSnapshot
 	return newDefaultFeatureFlagSnapshot()
 }
 
-// canFeatureFlagEverMatch performs an O(1) lock-free check used on hot paths (such as TYPING_START)
-// to immediately bail out when a flag is disabled or at 0% with no allow overrides.
-func (b *Bot) canFeatureFlagEverMatch(key string) bool {
+func (b *Bot) lookupFeatureFlag(key string) (store.FeatureFlag, bool) {
 	if b == nil {
-		return false
+		return store.FeatureFlag{}, false
 	}
 	snap := b.flagsSnap.Load()
 	if snap == nil {
-		return false
+		return store.FeatureFlag{}, false
 	}
 	flag, ok := snap.flags[key]
-	if !ok {
-		return false
-	}
-	return flag.CanEverMatch()
+	return flag, ok
+}
+
+// canFeatureFlagEverMatch performs an O(1) lock-free check used on hot paths (such as TYPING_START)
+// to immediately bail out when a flag is disabled or at 0% with no allow overrides.
+func (b *Bot) canFeatureFlagEverMatch(key string) bool {
+	flag, ok := b.lookupFeatureFlag(key)
+	return ok && flag.CanEverMatch()
 }
 
 // isFeatureFlagEnabled evaluates a registered feature flag lock-free against the live atomic snapshot.
 func (b *Bot) isFeatureFlagEnabled(key string, guildID, userID snowflake.ID) bool {
-	if b == nil {
-		return false
-	}
-	snap := b.flagsSnap.Load()
-	if snap == nil {
-		return false
-	}
-	flag, ok := snap.flags[key]
+	flag, ok := b.lookupFeatureFlag(key)
 	if !ok {
 		return false
 	}
@@ -222,6 +217,23 @@ func (b *Bot) buildFeatureFlagsResponse(now time.Time, snap *featureFlagSnapshot
 	}
 }
 
+func (b *Bot) swapFeatureFlagLocked(now time.Time, flag store.FeatureFlag) AdminFeatureFlagsResponse {
+	prev := b.flagsSnap.Load()
+	var nextMap map[string]store.FeatureFlag
+	if prev != nil {
+		nextMap = cloneFlagMap(prev.flags)
+	} else {
+		nextMap = newDefaultFeatureFlagSnapshot().flags
+	}
+	nextMap[flag.Key] = flag.Clone()
+	nextSnap := &featureFlagSnapshot{
+		flags:           nextMap,
+		loadedFromStore: true,
+	}
+	b.flagsSnap.Store(nextSnap)
+	return b.buildFeatureFlagsResponse(now, nextSnap)
+}
+
 // AdminListFeatureFlags returns all registered feature flags with live configs, defaults, and runtime gate states.
 func (b *Bot) AdminListFeatureFlags(ctx context.Context) (AdminFeatureFlagsResponse, error) {
 	now := b.nowFn().UTC()
@@ -242,11 +254,7 @@ func (b *Bot) AdminUpdateFeatureFlag(ctx context.Context, key string, req AdminF
 	}
 	norm, err := store.NormalizeFeatureFlagInput(input)
 	if err != nil {
-		if errors.Is(err, store.ErrFeatureFlagNotFound) {
-			return AdminFeatureFlagsResponse{}, featureFlagAPIError{sentinel: ErrFeatureFlagNotFound, message: "unknown feature flag"}
-		}
-		msg := strings.TrimPrefix(err.Error(), store.ErrFeatureFlagInvalidInput.Error()+": ")
-		return AdminFeatureFlagsResponse{}, featureFlagAPIError{sentinel: ErrFeatureFlagBadRequest, message: msg}
+		return AdminFeatureFlagsResponse{}, mapStoreFeatureFlagError(err, "")
 	}
 
 	b.flagsMu.Lock()
@@ -257,32 +265,11 @@ func (b *Bot) AdminUpdateFeatureFlag(ctx context.Context, key string, req AdminF
 	if b.store != nil {
 		persisted, saveErr := b.store.UpsertFeatureFlag(ctx, input, now)
 		if saveErr != nil {
-			if errors.Is(saveErr, store.ErrFeatureFlagNotFound) {
-				return AdminFeatureFlagsResponse{}, featureFlagAPIError{sentinel: ErrFeatureFlagNotFound, message: "unknown feature flag"}
-			}
-			if errors.Is(saveErr, store.ErrFeatureFlagInvalidInput) {
-				msg := strings.TrimPrefix(saveErr.Error(), store.ErrFeatureFlagInvalidInput.Error()+": ")
-				return AdminFeatureFlagsResponse{}, featureFlagAPIError{sentinel: ErrFeatureFlagBadRequest, message: msg}
-			}
-			return AdminFeatureFlagsResponse{}, fmt.Errorf("persist feature flag: %w", saveErr)
+			return AdminFeatureFlagsResponse{}, mapStoreFeatureFlagError(saveErr, "persist feature flag")
 		}
 		saved = persisted
 	}
-
-	prev := b.flagsSnap.Load()
-	var nextMap map[string]store.FeatureFlag
-	if prev != nil {
-		nextMap = cloneFlagMap(prev.flags)
-	} else {
-		nextMap = newDefaultFeatureFlagSnapshot().flags
-	}
-	nextMap[saved.Key] = saved.Clone()
-	nextSnap := &featureFlagSnapshot{
-		flags:           nextMap,
-		loadedFromStore: true,
-	}
-	b.flagsSnap.Store(nextSnap)
-	return b.buildFeatureFlagsResponse(now, nextSnap), nil
+	return b.swapFeatureFlagLocked(now, saved), nil
 }
 
 // AdminResetFeatureFlag resets a registered feature flag to its default configuration and swaps it live.
@@ -290,7 +277,7 @@ func (b *Bot) AdminResetFeatureFlag(ctx context.Context, key string) (AdminFeatu
 	now := b.nowFn().UTC()
 	def, ok := store.LookupFeatureFlagDefinition(key)
 	if !ok {
-		return AdminFeatureFlagsResponse{}, featureFlagAPIError{sentinel: ErrFeatureFlagNotFound, message: "unknown feature flag"}
+		return AdminFeatureFlagsResponse{}, adminAPIError{sentinel: ErrFeatureFlagNotFound, message: "unknown feature flag"}
 	}
 
 	b.flagsMu.Lock()
@@ -300,26 +287,9 @@ func (b *Bot) AdminResetFeatureFlag(ctx context.Context, key string) (AdminFeatu
 	if b.store != nil {
 		persisted, err := b.store.ResetFeatureFlag(ctx, def.Key)
 		if err != nil {
-			if errors.Is(err, store.ErrFeatureFlagNotFound) {
-				return AdminFeatureFlagsResponse{}, featureFlagAPIError{sentinel: ErrFeatureFlagNotFound, message: "unknown feature flag"}
-			}
-			return AdminFeatureFlagsResponse{}, fmt.Errorf("reset feature flag: %w", err)
+			return AdminFeatureFlagsResponse{}, mapStoreFeatureFlagError(err, "reset feature flag")
 		}
 		resetFlag = persisted
 	}
-
-	prev := b.flagsSnap.Load()
-	var nextMap map[string]store.FeatureFlag
-	if prev != nil {
-		nextMap = cloneFlagMap(prev.flags)
-	} else {
-		nextMap = newDefaultFeatureFlagSnapshot().flags
-	}
-	nextMap[resetFlag.Key] = resetFlag.Clone()
-	nextSnap := &featureFlagSnapshot{
-		flags:           nextMap,
-		loadedFromStore: true,
-	}
-	b.flagsSnap.Store(nextSnap)
-	return b.buildFeatureFlagsResponse(now, nextSnap), nil
+	return b.swapFeatureFlagLocked(now, resetFlag), nil
 }

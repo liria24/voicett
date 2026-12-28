@@ -5,7 +5,6 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
-	"strings"
 	"time"
 )
 
@@ -37,17 +36,6 @@ func (s OfficialServerSettings) Configured() bool {
 	return s.GuildID != ""
 }
 
-func validateOptionalSnowflake(raw, field string) (string, error) {
-	v := strings.TrimSpace(raw)
-	if v == "" {
-		return "", nil
-	}
-	if !snowflakeDigitsPattern.MatchString(v) {
-		return "", fmt.Errorf("%w: %s must be a valid Discord ID", ErrOfficialServerInvalidInput, field)
-	}
-	return v, nil
-}
-
 // GetOfficialServerSettings returns the singleton official Discord server configuration.
 func (s *Store) GetOfficialServerSettings(ctx context.Context) (OfficialServerSettings, error) {
 	var (
@@ -75,18 +63,18 @@ func (s *Store) GetOfficialServerSettings(ctx context.Context) (OfficialServerSe
 
 // UpsertOfficialServerSettings validates and saves the official Discord server configuration.
 func (s *Store) UpsertOfficialServerSettings(ctx context.Context, input OfficialServerSettingsInput, now time.Time) (OfficialServerSettings, error) {
-	guildID, err := validateOptionalSnowflake(input.GuildID, "guild_id")
+	guildID, err := validateOptionalSnowflake(input.GuildID, "guild_id", ErrOfficialServerInvalidInput)
 	if err != nil {
 		return OfficialServerSettings{}, err
 	}
 	if guildID == "" {
 		return OfficialServerSettings{}, fmt.Errorf("%w: guild_id is required", ErrOfficialServerInvalidInput)
 	}
-	reviewChID, err := validateOptionalSnowflake(input.ReviewChannelID, "review_channel_id")
+	reviewChID, err := validateOptionalSnowflake(input.ReviewChannelID, "review_channel_id", ErrOfficialServerInvalidInput)
 	if err != nil {
 		return OfficialServerSettings{}, err
 	}
-	announceChID, err := validateOptionalSnowflake(input.AnnounceChannelID, "announce_channel_id")
+	announceChID, err := validateOptionalSnowflake(input.AnnounceChannelID, "announce_channel_id", ErrOfficialServerInvalidInput)
 	if err != nil {
 		return OfficialServerSettings{}, err
 	}
@@ -94,12 +82,7 @@ func (s *Store) UpsertOfficialServerSettings(ctx context.Context, input Official
 	if input.AutoCrosspost != nil {
 		autoCrosspost = *input.AutoCrosspost
 	}
-	if now.IsZero() {
-		now = time.Now().UTC()
-	} else {
-		now = now.UTC()
-	}
-	nowUnix := now.Unix()
+	nowUnix := utcNow(now).Unix()
 
 	err = withImmediateTx(ctx, s.MainWriter(), func(tx *sql.Tx) error {
 		_, execErr := tx.ExecContext(ctx, `

@@ -171,20 +171,21 @@ func (s *changelogState) Wait(ctx context.Context) {
 	}
 }
 
-func (b *Bot) publicChangelogURL() string {
+func (b *Bot) publicURLWithPath(suffix string) string {
 	raw := strings.TrimSpace(b.cfg.PublicBaseURL)
-	if raw == "" {
-		return ""
-	}
-	if strings.IndexFunc(raw, unicode.IsSpace) >= 0 {
+	if raw == "" || strings.IndexFunc(raw, unicode.IsSpace) >= 0 {
 		return ""
 	}
 	u, err := url.Parse(raw)
 	if err != nil || (u.Scheme != "https" && u.Scheme != "http") || u.Host == "" || u.User != nil || u.RawQuery != "" || u.Fragment != "" {
 		return ""
 	}
-	u.Path = strings.TrimRight(u.Path, "/") + "/changelog"
+	u.Path = strings.TrimRight(u.Path, "/") + suffix
 	return u.String()
+}
+
+func (b *Bot) publicChangelogURL() string {
+	return b.publicURLWithPath("/changelog")
 }
 
 func (b *Bot) invalidateChangelogCache() {

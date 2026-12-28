@@ -56,6 +56,16 @@ export function assertStagingEnvironment(env: string): void {
     }
 }
 
+function stringFlag(flags: Record<string, string | boolean>, key: string): string | undefined {
+    const val = flags[key];
+    return typeof val === "string" && val.trim() !== "" ? val.trim() : undefined;
+}
+
+function optionalRawFlag(flags: Record<string, string | boolean>, key: string): string | undefined {
+    const val = flags[key];
+    return typeof val === "string" ? val : undefined;
+}
+
 export function parseCLI(argv: string[]): ParsedCLI {
     const flags: Record<string, string | boolean> = {};
     const positionals: string[] = [];
@@ -68,9 +78,7 @@ export function parseCLI(argv: string[]): ParsedCLI {
         if (arg.startsWith("--")) {
             const eqIdx = arg.indexOf("=");
             if (eqIdx >= 0) {
-                const key = arg.slice(2, eqIdx);
-                const val = arg.slice(eqIdx + 1);
-                flags[key] = val;
+                flags[arg.slice(2, eqIdx)] = arg.slice(eqIdx + 1);
             } else {
                 const key = arg.slice(2);
                 const next = argv[i + 1];
@@ -88,14 +96,8 @@ export function parseCLI(argv: string[]): ParsedCLI {
 
     const rawGroup = positionals[0] ?? "help";
     const action = positionals[1] ?? "";
-    const project =
-        typeof flags.project === "string" && flags.project.trim() !== ""
-            ? flags.project.trim()
-            : (process.env.RAILWAY_PROJECT?.trim() || DEFAULT_PROJECT);
-    const environment =
-        typeof flags.environment === "string" && flags.environment.trim() !== ""
-            ? flags.environment.trim()
-            : STAGING_ENVIRONMENT;
+    const project = stringFlag(flags, "project") ?? (process.env.RAILWAY_PROJECT?.trim() || DEFAULT_PROJECT);
+    const environment = stringFlag(flags, "environment") ?? STAGING_ENVIRONMENT;
 
     if (rawGroup === "dev" || rawGroup === "bench" || rawGroup === "iac") {
         return { group: rawGroup, action, project, environment, flags };
@@ -233,17 +235,57 @@ function sanitizeFilenameSegment(raw: string): string {
     return cleaned || "run";
 }
 
+function currentGitBranch(runner: CommandRunner, cwd: string): string {
+    const res = runner.run(["git", "rev-parse", "--abbrev-ref", "HEAD"], { cwd });
+    return res.stdout.trim() || "worktree";
+}
+
+function listServiceDeployments(
+    runner: CommandRunner,
+    project: string,
+    service: string,
+    strict = false,
+): DeploymentRecord[] {
+    const cmd = buildRailwayScopedArgs(["deployment", "list", "--json"], project, STAGING_ENVIRONMENT, service);
+    const res = runner.run(cmd);
+    if (res.exitCode !== 0) {
+        if (strict) {
+            throw new Error(`Failed to list deployments for ${service}: ${res.stderr.trim() || res.stdout.trim()}`);
+        }
+        return [];
+    }
+    return parseDeploymentList(res.stdout);
+}
+
+function findDeployment(list: DeploymentRecord[], deploymentId: string): DeploymentRecord | undefined {
+    return deploymentId ? list.find((d) => d.id === deploymentId) : list[0];
+}
+
+function deployStagingService(
+    runner: CommandRunner,
+    project: string,
+    service: string,
+    cwd: string,
+    message: string,
+): string {
+    const upRes = runner.run(
+        buildRailwayScopedArgs(["up", "--detach", "--json", "-m", message], project, STAGING_ENVIRONMENT, service),
+        { cwd },
+    );
+    if (upRes.exitCode !== 0) {
+        throw new Error(`railway up failed: ${upRes.stderr.trim() || upRes.stdout.trim()}`);
+    }
+    return extractDeploymentIdFromUpOutput(upRes.stdout, upRes.stderr);
+}
+
 export function listActiveDeployments(
     runner: CommandRunner,
     project: string,
     service: string,
 ): DeploymentRecord[] {
-    const cmd = buildRailwayScopedArgs(["deployment", "list", "--json"], project, STAGING_ENVIRONMENT, service);
-    const res = runner.run(cmd);
-    if (res.exitCode !== 0) {
-        throw new Error(`Failed to list deployments for ${service}: ${res.stderr.trim() || res.stdout.trim()}`);
-    }
-    return parseDeploymentList(res.stdout).filter((d) => ACTIVE_DEPLOYMENT_STATUSES.has(d.status));
+    return listServiceDeployments(runner, project, service, true).filter((d) =>
+        ACTIVE_DEPLOYMENT_STATUSES.has(d.status),
+    );
 }
 
 export function stopDeploymentById(runner: CommandRunner, deploymentId: string): boolean {
@@ -278,6 +320,15 @@ export function stopServiceDeployments(runner: CommandRunner, project: string, s
     return stopped;
 }
 
+function stopAndReportService(runner: CommandRunner, project: string, service: string): void {
+    const stopped = stopServiceDeployments(runner, project, service);
+    console.log(
+        stopped.length > 0
+            ? `Stopped staging/${service} deployments: ${stopped.join(", ")}`
+            : `No active deployments running on staging/${service}.`,
+    );
+}
+
 function waitForDeploymentStatus(
     runner: CommandRunner,
     project: string,
@@ -287,17 +338,9 @@ function waitForDeploymentStatus(
 ): DeploymentRecord {
     const deadline = Date.now() + timeoutMs;
     while (Date.now() < deadline) {
-        const res = runner.run(
-            buildRailwayScopedArgs(["deployment", "list", "--json"], project, STAGING_ENVIRONMENT, service),
-        );
-        if (res.exitCode === 0) {
-            const list = parseDeploymentList(res.stdout);
-            const match = deploymentId ? list.find((d) => d.id === deploymentId) : list[0];
-            if (match) {
-                if (match.status === "SUCCESS" || TERMINAL_FAILED_STATUSES.has(match.status)) {
-                    return match;
-                }
-            }
+        const match = findDeployment(listServiceDeployments(runner, project, service), deploymentId);
+        if (match && (match.status === "SUCCESS" || TERMINAL_FAILED_STATUSES.has(match.status))) {
+            return match;
         }
         sleepMs(3000);
     }
@@ -316,10 +359,7 @@ function fetchDeploymentLogs(
         args.push("--deployment", deploymentId);
     }
     const res = runner.run(buildRailwayScopedArgs(args, project, STAGING_ENVIRONMENT, service));
-    if (res.exitCode !== 0) {
-        return "";
-    }
-    return res.stdout;
+    return res.exitCode === 0 ? res.stdout : "";
 }
 
 function waitForBenchCompletion(
@@ -334,21 +374,15 @@ function waitForBenchCompletion(
         if (hasBenchDoneMarker(logs)) {
             return logs;
         }
-        const listRes = runner.run(
-            buildRailwayScopedArgs(["deployment", "list", "--json"], project, STAGING_ENVIRONMENT, BENCH_SERVICE),
-        );
-        if (listRes.exitCode === 0) {
-            const list = parseDeploymentList(listRes.stdout);
-            const match = deploymentId ? list.find((d) => d.id === deploymentId) : list[0];
-            if (match && (match.status === "FAILED" || match.status === "CRASHED")) {
-                const finalLogs = fetchDeploymentLogs(runner, project, BENCH_SERVICE, deploymentId, 2000);
-                if (hasBenchDoneMarker(finalLogs)) {
-                    return finalLogs;
-                }
-                throw new Error(
-                    `voicett-bench deployment ${match.id} ended with status ${match.status}.\n${extractLogMessages(finalLogs).slice(-30).join("\n")}`,
-                );
+        const match = findDeployment(listServiceDeployments(runner, project, BENCH_SERVICE), deploymentId);
+        if (match && (match.status === "FAILED" || match.status === "CRASHED")) {
+            const finalLogs = fetchDeploymentLogs(runner, project, BENCH_SERVICE, deploymentId, 2000);
+            if (hasBenchDoneMarker(finalLogs)) {
+                return finalLogs;
             }
+            throw new Error(
+                `voicett-bench deployment ${match.id} ended with status ${match.status}.\n${extractLogMessages(finalLogs).slice(-30).join("\n")}`,
+            );
         }
         sleepMs(4000);
     }
@@ -446,32 +480,13 @@ function executeBenchRun(runner: CommandRunner, opts: BenchRunOptions): string {
 
     try {
         console.log(`Deploying ${opts.cwd} to staging/${BENCH_SERVICE} (label=${opts.label})...`);
-        const upRes = runner.run(
-            buildRailwayScopedArgs(
-                ["up", "--detach", "--json", "-m", `voicett-bench (${opts.label})`],
-                opts.project,
-                STAGING_ENVIRONMENT,
-                BENCH_SERVICE,
-            ),
-            { cwd: opts.cwd },
+        deploymentId = deployStagingService(
+            runner,
+            opts.project,
+            BENCH_SERVICE,
+            opts.cwd,
+            `voicett-bench (${opts.label})`,
         );
-        if (upRes.exitCode !== 0) {
-            throw new Error(`railway up failed: ${upRes.stderr.trim() || upRes.stdout.trim()}`);
-        }
-        deploymentId = extractDeploymentIdFromUpOutput(upRes.stdout, upRes.stderr);
-        if (!deploymentId) {
-            const latest = parseDeploymentList(
-                runner.run(
-                    buildRailwayScopedArgs(
-                        ["deployment", "list", "--json"],
-                        opts.project,
-                        STAGING_ENVIRONMENT,
-                        BENCH_SERVICE,
-                    ),
-                ).stdout,
-            )[0];
-            deploymentId = latest?.id ?? "";
-        }
         console.log(`Tracking staging/${BENCH_SERVICE} deployment ${deploymentId || "(latest)"}...`);
 
         const rawLogs = waitForBenchCompletion(runner, opts.project, deploymentId, 20 * 60 * 1000);
@@ -507,9 +522,10 @@ function executeBenchRun(runner: CommandRunner, opts: BenchRunOptions): string {
         writeFileSync(latestPath, readFileSync(outPath));
         console.log(`Saved benchmark report: ${outPath}`);
 
-        const costLines = extractLogMessages(rawLogs).filter((l) => l.startsWith("run-cost:"));
-        for (const line of costLines) {
-            console.log(line);
+        for (const line of extractLogMessages(rawLogs)) {
+            if (line.startsWith("run-cost:")) {
+                console.log(line);
+            }
         }
 
         if (prevSnapshot) {
@@ -531,11 +547,10 @@ function executeBenchRun(runner: CommandRunner, opts: BenchRunOptions): string {
 }
 
 function runBenchCompare(runner: CommandRunner, parsed: ParsedCLI, repoRoot: string): void {
-    const baseRef = typeof parsed.flags.base === "string" && parsed.flags.base ? parsed.flags.base : "main";
-    const scenario = typeof parsed.flags.scenario === "string" ? parsed.flags.scenario : undefined;
-    const duration = typeof parsed.flags.duration === "string" ? parsed.flags.duration : undefined;
-    const mixedDuration =
-        typeof parsed.flags["mixed-duration"] === "string" ? parsed.flags["mixed-duration"] : undefined;
+    const baseRef = stringFlag(parsed.flags, "base") ?? "main";
+    const scenario = optionalRawFlag(parsed.flags, "scenario");
+    const duration = optionalRawFlag(parsed.flags, "duration");
+    const mixedDuration = optionalRawFlag(parsed.flags, "mixed-duration");
 
     const revRes = runner.run(["git", "rev-parse", "--verify", baseRef], { cwd: repoRoot });
     if (revRes.exitCode !== 0) {
@@ -548,35 +563,10 @@ function runBenchCompare(runner: CommandRunner, parsed: ParsedCLI, repoRoot: str
         if (wtAdd.exitCode !== 0) {
             throw new Error(`git worktree add failed: ${wtAdd.stderr.trim()}`);
         }
-        const baseOut = executeBenchRun(runner, {
-            project: parsed.project,
-            cwd: wtDir,
-            repoRoot,
-            scenario,
-            duration,
-            mixedDuration,
-            label: `${baseRef}@${baseSha}`,
-            keepRunning: false,
-            noDiff: true,
-        });
-
-        const headBranchRes = runner.run(["git", "rev-parse", "--abbrev-ref", "HEAD"], { cwd: repoRoot });
-        const headLabel =
-            typeof parsed.flags.label === "string" && parsed.flags.label
-                ? parsed.flags.label
-                : headBranchRes.stdout.trim() || "worktree";
-
-        const headOut = executeBenchRun(runner, {
-            project: parsed.project,
-            cwd: repoRoot,
-            repoRoot,
-            scenario,
-            duration,
-            mixedDuration,
-            label: headLabel,
-            keepRunning: false,
-            noDiff: true,
-        });
+        const shared = { project: parsed.project, repoRoot, scenario, duration, mixedDuration, keepRunning: false, noDiff: true };
+        const baseOut = executeBenchRun(runner, { ...shared, cwd: wtDir, label: `${baseRef}@${baseSha}` });
+        const headLabel = stringFlag(parsed.flags, "label") ?? currentGitBranch(runner, repoRoot);
+        const headOut = executeBenchRun(runner, { ...shared, cwd: repoRoot, label: headLabel });
 
         console.log("");
         const cmpRes = runner.run(
@@ -619,6 +609,73 @@ Railway IaC (staging only):
 `);
 }
 
+function handleDevCommand(runner: CommandRunner, parsed: ParsedCLI, repoRoot: string): void {
+    switch (parsed.action) {
+        case "up":
+        case "deploy": {
+            console.log(`Deploying working tree to staging/${DEV_SERVICE}...`);
+            const depId = deployStagingService(runner, parsed.project, DEV_SERVICE, repoRoot, "staging dev deploy");
+            const finalDep = waitForDeploymentStatus(runner, parsed.project, DEV_SERVICE, depId, 10 * 60 * 1000);
+            if (finalDep.status !== "SUCCESS") {
+                throw new Error(`staging/${DEV_SERVICE} deployment ${finalDep.id} ended in ${finalDep.status}`);
+            }
+            console.log(
+                `staging/${DEV_SERVICE} is live (deployment ${finalDep.id}). Auto-stops after DEV_IDLE_SHUTDOWN=30m / DEV_MAX_UPTIME=2h, or run "bun run staging:stop".`,
+            );
+            return;
+        }
+        case "stop":
+            stopAndReportService(runner, parsed.project, DEV_SERVICE);
+            return;
+        case "status":
+            for (const svc of [DEV_SERVICE, BENCH_SERVICE]) {
+                const latest = listServiceDeployments(runner, parsed.project, svc)[0];
+                console.log(`staging/${svc}: ${latest ? `${latest.status} (${latest.id})` : "no deployments"}`);
+            }
+            return;
+        case "logs": {
+            const lines = optionalRawFlag(parsed.flags, "lines") ?? "200";
+            const res = runner.run(
+                buildRailwayScopedArgs(["logs", "--lines", lines], parsed.project, STAGING_ENVIRONMENT, DEV_SERVICE),
+                { inheritStdio: true },
+            );
+            if (res.exitCode !== 0) {
+                process.exit(res.exitCode);
+            }
+            return;
+        }
+        default:
+            throw new Error(`Unknown dev action "${parsed.action}". Expected: up, deploy, stop, status, logs`);
+    }
+}
+
+function handleBenchCommand(runner: CommandRunner, parsed: ParsedCLI, repoRoot: string): void {
+    switch (parsed.action) {
+        case "run":
+            executeBenchRun(runner, {
+                project: parsed.project,
+                cwd: repoRoot,
+                repoRoot,
+                scenario: optionalRawFlag(parsed.flags, "scenario"),
+                duration: optionalRawFlag(parsed.flags, "duration"),
+                mixedDuration: optionalRawFlag(parsed.flags, "mixed-duration"),
+                label: stringFlag(parsed.flags, "label") ?? currentGitBranch(runner, repoRoot),
+                outPath: optionalRawFlag(parsed.flags, "out"),
+                keepRunning: parsed.flags["keep-running"] === true,
+                noDiff: parsed.flags["no-diff"] === true,
+            });
+            return;
+        case "compare":
+            runBenchCompare(runner, parsed, repoRoot);
+            return;
+        case "stop":
+            stopAndReportService(runner, parsed.project, BENCH_SERVICE);
+            return;
+        default:
+            throw new Error(`Unknown bench action "${parsed.action}". Expected: run, compare, stop`);
+    }
+}
+
 export function main(argv: string[], runner: CommandRunner = new DefaultCommandRunner()): void {
     const parsed = parseCLI(argv);
     if (parsed.group === "help") {
@@ -629,109 +686,13 @@ export function main(argv: string[], runner: CommandRunner = new DefaultCommandR
     const repoRoot = resolve(process.cwd());
 
     if (parsed.group === "dev") {
-        switch (parsed.action) {
-            case "up":
-            case "deploy": {
-                console.log(`Deploying working tree to staging/${DEV_SERVICE}...`);
-                const upRes = runner.run(
-                    buildRailwayScopedArgs(
-                        ["up", "--detach", "--json", "-m", "staging dev deploy"],
-                        parsed.project,
-                        STAGING_ENVIRONMENT,
-                        DEV_SERVICE,
-                    ),
-                    { cwd: repoRoot },
-                );
-                if (upRes.exitCode !== 0) {
-                    throw new Error(`railway up failed: ${upRes.stderr.trim() || upRes.stdout.trim()}`);
-                }
-                const depId = extractDeploymentIdFromUpOutput(upRes.stdout, upRes.stderr);
-                const finalDep = waitForDeploymentStatus(runner, parsed.project, DEV_SERVICE, depId, 10 * 60 * 1000);
-                if (finalDep.status !== "SUCCESS") {
-                    throw new Error(`staging/${DEV_SERVICE} deployment ${finalDep.id} ended in ${finalDep.status}`);
-                }
-                console.log(
-                    `staging/${DEV_SERVICE} is live (deployment ${finalDep.id}). Auto-stops after DEV_IDLE_SHUTDOWN=30m / DEV_MAX_UPTIME=2h, or run "bun run staging:stop".`,
-                );
-                return;
-            }
-            case "stop": {
-                const stopped = stopServiceDeployments(runner, parsed.project, DEV_SERVICE);
-                console.log(
-                    stopped.length > 0
-                        ? `Stopped staging/${DEV_SERVICE} deployments: ${stopped.join(", ")}`
-                        : `No active deployments running on staging/${DEV_SERVICE}.`,
-                );
-                return;
-            }
-            case "status": {
-                for (const svc of [DEV_SERVICE, BENCH_SERVICE]) {
-                    const res = runner.run(
-                        buildRailwayScopedArgs(["deployment", "list", "--json"], parsed.project, STAGING_ENVIRONMENT, svc),
-                    );
-                    const latest = res.exitCode === 0 ? parseDeploymentList(res.stdout)[0] : undefined;
-                    console.log(
-                        `staging/${svc}: ${latest ? `${latest.status} (${latest.id})` : "no deployments"}`,
-                    );
-                }
-                return;
-            }
-            case "logs": {
-                const lines = typeof parsed.flags.lines === "string" ? parsed.flags.lines : "200";
-                const res = runner.run(
-                    buildRailwayScopedArgs(["logs", "--lines", lines], parsed.project, STAGING_ENVIRONMENT, DEV_SERVICE),
-                    { inheritStdio: true },
-                );
-                if (res.exitCode !== 0) {
-                    process.exit(res.exitCode);
-                }
-                return;
-            }
-            default:
-                throw new Error(`Unknown dev action "${parsed.action}". Expected: up, deploy, stop, status, logs`);
-        }
+        handleDevCommand(runner, parsed, repoRoot);
+        return;
     }
-
     if (parsed.group === "bench") {
-        switch (parsed.action) {
-            case "run": {
-                const branchRes = runner.run(["git", "rev-parse", "--abbrev-ref", "HEAD"], { cwd: repoRoot });
-                const defaultLabel = branchRes.stdout.trim() || "worktree";
-                executeBenchRun(runner, {
-                    project: parsed.project,
-                    cwd: repoRoot,
-                    repoRoot,
-                    scenario: typeof parsed.flags.scenario === "string" ? parsed.flags.scenario : undefined,
-                    duration: typeof parsed.flags.duration === "string" ? parsed.flags.duration : undefined,
-                    mixedDuration:
-                        typeof parsed.flags["mixed-duration"] === "string"
-                            ? parsed.flags["mixed-duration"]
-                            : undefined,
-                    label: typeof parsed.flags.label === "string" && parsed.flags.label ? parsed.flags.label : defaultLabel,
-                    outPath: typeof parsed.flags.out === "string" ? parsed.flags.out : undefined,
-                    keepRunning: parsed.flags["keep-running"] === true,
-                    noDiff: parsed.flags["no-diff"] === true,
-                });
-                return;
-            }
-            case "compare": {
-                runBenchCompare(runner, parsed, repoRoot);
-                return;
-            }
-            case "stop": {
-                const stopped = stopServiceDeployments(runner, parsed.project, BENCH_SERVICE);
-                console.log(
-                    stopped.length > 0
-                        ? `Stopped staging/${BENCH_SERVICE} deployments: ${stopped.join(", ")}`
-                        : `No active deployments running on staging/${BENCH_SERVICE}.`,
-                );
-                return;
-            }
-            default:
-                throw new Error(`Unknown bench action "${parsed.action}". Expected: run, compare, stop`);
-        }
+        handleBenchCommand(runner, parsed, repoRoot);
+        return;
     }
-
     if (parsed.group === "iac") {
         if (parsed.action !== "plan" && parsed.action !== "apply") {
             throw new Error(`Unknown iac action "${parsed.action}". Expected: plan, apply`);

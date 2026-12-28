@@ -193,6 +193,51 @@ func (s *resilientAudioSender) flushUtteranceTelemetry() {
 	s.utteranceUDPDrops = 0
 }
 
+func (s *resilientAudioSender) canPark(wp wakeableOpusProvider) bool {
+	return wp != nil && len(s.pendingFrame) == 0 && s.silentFrames == 0 && !s.sentSpeakingStart && !wp.HasUtterance()
+}
+
+func (s *resilientAudioSender) setSpeaking(flags voice.SpeakingFlags) (bool, error) {
+	setStart := time.Now()
+	ctx, cancel := context.WithTimeout(s.ctx, 5*time.Second)
+	err := s.conn.SetSpeaking(ctx, flags)
+	cancel()
+	if err != nil {
+		return false, err
+	}
+	return time.Since(setStart) >= setSpeakingRebaseThreshold, nil
+}
+
+func (s *resilientAudioSender) sendSilence(wp wakeableOpusProvider, udp voice.UDPConn) (bool, bool) {
+	if s.silentFrames > 0 {
+		if _, err := udp.Write(voice.SilenceAudioFrame); err != nil {
+			if isTransientVoiceErr(err) {
+				s.sentSpeakingStart = false
+			}
+			s.handleErr(err)
+			return false, true
+		}
+		s.silentFrames--
+		return false, false
+	}
+	resetPacer := false
+	if s.sentSpeakingStart && !s.sentSpeakingStop {
+		rebased, err := s.setSpeaking(voice.SpeakingFlagNone)
+		if err != nil {
+			s.handleErr(err)
+			return false, true
+		}
+		resetPacer = rebased
+		s.sentSpeakingStop = true
+		s.sentSpeakingStart = false
+	}
+	s.flushUtteranceTelemetry()
+	if obs, ok := s.opusProvider.(silenceFlushObserver); ok {
+		obs.NotifySilenceFlushed()
+	}
+	return s.canPark(wp), resetPacer
+}
+
 // send processes one 20ms tick and reports (park, resetPacer).
 // park is true only when completely idle and safe to enter the 0 Hz wait state.
 // resetPacer is true only on abnormal events (slow SetSpeaking >=5ms, reconnect/error,
@@ -203,7 +248,7 @@ func (s *resilientAudioSender) send(wp wakeableOpusProvider) (bool, bool) {
 	}
 
 	// Fast idle exit before invoking gw.Status() or dave.Ready() (which performs 2 CGO transitions into libdave).
-	if wp != nil && len(s.pendingFrame) == 0 && s.silentFrames == 0 && !s.sentSpeakingStart && !wp.HasUtterance() {
+	if s.canPark(wp) {
 		s.flushUtteranceTelemetry()
 		return true, false
 	}
@@ -234,56 +279,19 @@ func (s *resilientAudioSender) send(wp wakeableOpusProvider) (bool, bool) {
 	}
 
 	if len(opus) == 0 {
-		if s.silentFrames > 0 {
-			if _, err := udp.Write(voice.SilenceAudioFrame); err != nil {
-				if isTransientVoiceErr(err) {
-					s.sentSpeakingStart = false
-				}
-				s.handleErr(err)
-				return false, true
-			}
-			s.silentFrames--
-			return false, false
-		}
-		resetPacer := false
-		if s.sentSpeakingStart && !s.sentSpeakingStop {
-			setStart := time.Now()
-			ctx, cancel := context.WithTimeout(s.ctx, 5*time.Second)
-			err := s.conn.SetSpeaking(ctx, voice.SpeakingFlagNone)
-			cancel()
-			if err != nil {
-				s.handleErr(err)
-				return false, true
-			}
-			if time.Since(setStart) >= setSpeakingRebaseThreshold {
-				resetPacer = true
-			}
-			s.sentSpeakingStop = true
-			s.sentSpeakingStart = false
-		}
-		s.flushUtteranceTelemetry()
-		if obs, ok := s.opusProvider.(silenceFlushObserver); ok {
-			obs.NotifySilenceFlushed()
-		}
-		park := wp != nil && len(s.pendingFrame) == 0 && s.silentFrames == 0 && !s.sentSpeakingStart && !wp.HasUtterance()
-		return park, resetPacer
+		return s.sendSilence(wp, udp)
 	}
 
 	resetPacer := false
 	if !s.sentSpeakingStart {
-		setStart := time.Now()
-		ctx, cancel := context.WithTimeout(s.ctx, 5*time.Second)
-		err := s.conn.SetSpeaking(ctx, voice.SpeakingFlagMicrophone)
-		cancel()
+		rebased, err := s.setSpeaking(voice.SpeakingFlagMicrophone)
 		if err != nil {
 			// Retain the frame so brief reconnects do not clip the start of speech.
 			s.pendingFrame = opus
 			s.handleErr(err)
 			return false, true
 		}
-		if time.Since(setStart) >= setSpeakingRebaseThreshold {
-			resetPacer = true
-		}
+		resetPacer = rebased
 		s.sentSpeakingStart = true
 		s.sentSpeakingStop = false
 		s.silentFrames = 5

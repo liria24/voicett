@@ -8,6 +8,8 @@ import (
 	"log/slog"
 	"os"
 	"path/filepath"
+	"runtime"
+	"runtime/debug"
 	"strconv"
 	"strings"
 	"time"
@@ -286,6 +288,83 @@ func (noopVoiceMgr) Close(_ context.Context)              {}
 func fileExists(path string) bool {
 	fi, err := os.Stat(path)
 	return err == nil && !fi.IsDir()
+}
+
+func elapsedMs(start time.Time) float64 {
+	return float64(time.Since(start).Microseconds()) / 1000.0
+}
+
+func (rt *benchRuntime) hasEngine(provider string) (bool, string) {
+	switch provider {
+	case speech.ProviderVoicevox:
+		if rt.bot.VoicevoxSupervisor() == nil || !fileExists(rt.voicevoxBin) {
+			return false, "voicevox-go binary not found"
+		}
+	case speech.ProviderChibi:
+		if !rt.bot.Chibi().UsingWorker() {
+			return false, "chibi-worker binary not found"
+		}
+	case speech.ProviderOpenJTalk:
+		if !rt.bot.OpenJTalk().UsingWorker() {
+			return false, "ojt-worker binary not found"
+		}
+	}
+	return true, ""
+}
+
+func (rt *benchRuntime) joinStubVCs(ctx context.Context, count int, baseGuildID, baseChanID, baseTextID uint64) func() {
+	rt.bot.Pipeline().SetVoiceManager(noopVoiceMgr{}, snowflake.ID(1))
+	for i := range count {
+		ready := make(chan error, 1)
+		if err := rt.bot.Pipeline().Join(
+			ctx,
+			snowflake.ID(baseGuildID+uint64(i)),
+			snowflake.ID(baseChanID+uint64(i)),
+			snowflake.ID(baseTextID+uint64(i)),
+			map[snowflake.ID]struct{}{snowflake.ID(42): {}},
+			func(e error) { ready <- e },
+		); err == nil {
+			<-ready
+		}
+	}
+	return func() {
+		for i := range count {
+			rt.bot.Pipeline().Leave(ctx, snowflake.ID(baseGuildID+uint64(i)))
+		}
+	}
+}
+
+func (rt *benchRuntime) stopAllWorkers(ctx context.Context) {
+	sCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	if rt.bot.Chibi() != nil {
+		rt.bot.Chibi().UnloadNow()
+	}
+	if rt.bot.OpenJTalk() != nil {
+		if sup := rt.bot.OpenJTalk().Supervisor(); sup != nil {
+			_ = sup.TryStopIfRunning(sCtx)
+		}
+	}
+	if pool := rt.bot.VoicevoxPool(); pool != nil {
+		_ = pool.TryStopAllIfRunning(sCtx)
+	} else if sup := rt.bot.VoicevoxSupervisor(); sup != nil {
+		_ = sup.TryStopIfRunning(sCtx)
+	}
+}
+
+func capturePostExitSample() ResourceSample {
+	runtime.GC()
+	debug.FreeOSMemory()
+	return captureSample(0)
+}
+
+func mergePostExitMetrics(dst map[string]any, post ResourceSample, includeProcess bool) {
+	dst["post_exit_cgroup_mem_mib"] = round3(bytesToMiB(post.CgroupMemCurrentBytes))
+	dst["post_exit_cgroup_file_mib"] = round3(bytesToMiB(post.CgroupFileBytes))
+	if includeProcess {
+		dst["post_exit_parent_pss_mib"] = round3(post.Parent.PSSMiB)
+		dst["post_exit_children_running"] = len(post.Children)
+	}
 }
 
 // CleanScratchDir removes leftover voicett-bench scratch entries (run-*) from a dedicated

@@ -7,6 +7,8 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
+	"math"
 	"net"
 	"runtime"
 	"runtime/debug"
@@ -67,6 +69,55 @@ func RunPlayback(ctx context.Context, opts Options) (res ScenarioResult) {
 	return res
 }
 
+type streamPacingStats struct {
+	frames       int64
+	underruns    int64
+	jitterOver20 int64
+	maxGapMs     float64
+	jitterMs     []float64
+	err          error
+}
+
+func drainStreamAt20ms(ctx context.Context, st speech.OpusStream, stats *streamPacingStats) int {
+	ticker := time.NewTicker(20 * time.Millisecond)
+	defer ticker.Stop()
+	var lastFrameAt time.Time
+	uttFrames := 0
+	for {
+		select {
+		case <-ctx.Done():
+			return uttFrames
+		case <-ticker.C:
+			frame, ok, fErr := st.TryNextFrame()
+			if ok && len(frame) > 0 {
+				now := time.Now()
+				if !lastFrameAt.IsZero() {
+					gapMs := float64(now.Sub(lastFrameAt).Microseconds()) / 1000.0
+					stats.maxGapMs = max(stats.maxGapMs, gapMs)
+					dev := math.Abs(gapMs - 20.0)
+					stats.jitterMs = append(stats.jitterMs, dev)
+					if dev > 20.0 {
+						stats.jitterOver20++
+					}
+				}
+				lastFrameAt = now
+				uttFrames++
+				stats.frames++
+				continue
+			}
+			if errors.Is(fErr, io.EOF) {
+				return uttFrames
+			}
+			if fErr != nil {
+				stats.err = fErr
+				return uttFrames
+			}
+			// Stream still producing but missed this 20ms deadline -> audible audio underrun.
+			stats.underruns++
+		}
+	}
+}
+
 // runStreamPacingSubcase drives real VOICEVOX progressive streaming under a 20ms real-time
 // playback ticker (mirroring Discord VoiceAudioSender) to directly detect audio underruns/gaps.
 func runStreamPacingSubcase(ctx context.Context, opts Options) SubcaseResult {
@@ -87,19 +138,13 @@ func runStreamPacingSubcase(ctx context.Context, opts Options) SubcaseResult {
 	}
 	defer rt.cleanup()
 
-	if rt.bot.VoicevoxSupervisor() == nil || !fileExists(rt.voicevoxBin) {
+	if ok, skipNote := rt.hasEngine(speech.ProviderVoicevox); !ok {
 		sc.Skipped = true
-		sc.SkipNote = "voicevox-go binary not found"
+		sc.SkipNote = skipNote
 		return sc
 	}
 
-	rt.bot.Pipeline().SetVoiceManager(noopVoiceMgr{}, snowflake.ID(1))
-	ready := make(chan error, 1)
-	if err := rt.bot.Pipeline().Join(ctx, snowflake.ID(3001), snowflake.ID(3002), snowflake.ID(3003), map[snowflake.ID]struct{}{snowflake.ID(42): {}}, func(e error) {
-		ready <- e
-	}); err == nil {
-		<-ready
-	}
+	leaveVCs := rt.joinStubVCs(ctx, 1, 3001, 3002, 3003)
 
 	// Single warmup synthesis so steady-state streaming pacing isn't conflated with cold spawn.
 	if _, _, err := rt.bot.Router().Synthesize(ctx, buildBenchTTSRequest(speech.ProviderVoicevox, "ストリーミング事前準備です", 100)); err != nil {
@@ -110,13 +155,9 @@ func runStreamPacingSubcase(ctx context.Context, opts Options) SubcaseResult {
 
 	// Pick longer utterances from the tail of JapaneseCorpus so multi-slice progressive streaming runs.
 	var (
-		ttfbsMs      []float64
-		totalLatMs   []float64
-		jitterMs     []float64
-		totalFrames  int64
-		underruns    int64
-		jitterOver20 int64
-		maxGapMs     float64
+		ttfbsMs    []float64
+		totalLatMs []float64
+		pacing     streamPacingStats
 	)
 
 	sampler := StartResourceSampler(opts.SampleInterval)
@@ -138,72 +179,32 @@ func runStreamPacingSubcase(ctx context.Context, opts Options) SubcaseResult {
 			sc.Errors++
 			continue
 		}
-		ttfbsMs = append(ttfbsMs, float64(time.Since(t0).Microseconds())/1000.0)
+		ttfbsMs = append(ttfbsMs, elapsedMs(t0))
 
-		ticker := time.NewTicker(20 * time.Millisecond)
-		var lastFrameAt time.Time
-		uttFrames := 0
-	drainLoop:
-		for {
-			select {
-			case <-ctx.Done():
-				break drainLoop
-			case <-ticker.C:
-				frame, ok, fErr := st.TryNextFrame()
-				if ok && len(frame) > 0 {
-					now := time.Now()
-					if !lastFrameAt.IsZero() {
-						gapMs := float64(now.Sub(lastFrameAt).Microseconds()) / 1000.0
-						if gapMs > maxGapMs {
-							maxGapMs = gapMs
-						}
-						dev := gapMs - 20.0
-						if dev < 0 {
-							dev = -dev
-						}
-						jitterMs = append(jitterMs, dev)
-						if dev > 20.0 {
-							jitterOver20++
-						}
-					}
-					lastFrameAt = now
-					uttFrames++
-					totalFrames++
-					continue
-				}
-				if errors.Is(fErr, io.EOF) {
-					break drainLoop
-				}
-				if fErr != nil {
-					sc.Errors++
-					break drainLoop
-				}
-				// Stream still producing but missed this 20ms deadline -> audible audio underrun.
-				underruns++
-			}
-		}
-		ticker.Stop()
+		pacing.err = nil
+		uttFrames := drainStreamAt20ms(ctx, st, &pacing)
 		st.Close()
+		if pacing.err != nil {
+			sc.Errors++
+		}
 		if uttFrames == 0 {
 			sc.Errors++
 			continue
 		}
-		totalLatMs = append(totalLatMs, float64(time.Since(t0).Microseconds())/1000.0)
+		totalLatMs = append(totalLatMs, elapsedMs(t0))
 	}
 	summary := sampler.Stop()
 
-	rt.bot.Pipeline().Leave(ctx, snowflake.ID(3001))
-	stopAllWorkersForBench(ctx, rt)
-	runtime.GC()
-	debug.FreeOSMemory()
-	postExit := captureSample(0)
+	leaveVCs()
+	rt.stopAllWorkers(ctx)
+	postExit := capturePostExitSample()
 
 	ttfbSum := SummarizeLatencies(ttfbsMs)
 	latSum := SummarizeLatencies(totalLatMs)
-	jitSum := SummarizeLatencies(jitterMs)
+	jitSum := SummarizeLatencies(pacing.jitterMs)
 	var over20Pct float64
-	if totalFrames > 0 {
-		over20Pct = (float64(jitterOver20) / float64(totalFrames)) * 100.0
+	if pacing.frames > 0 {
+		over20Pct = (float64(pacing.jitterOver20) / float64(pacing.frames)) * 100.0
 	}
 
 	sc.Summary = summary
@@ -211,50 +212,34 @@ func runStreamPacingSubcase(ctx context.Context, opts Options) SubcaseResult {
 	sc.LatencyMs = &latSum
 	sc.JitterMs = &jitSum
 	sc.Metrics = map[string]any{
-		"frames_played":             totalFrames,
-		"underrun_count":            underruns,
-		"max_frame_gap_ms":          round3(maxGapMs),
-		"jitter_over_20ms_pct":      round3(over20Pct),
-		"post_exit_cgroup_mem_mib":  round3(bytesToMiB(postExit.CgroupMemCurrentBytes)),
-		"post_exit_cgroup_file_mib": round3(bytesToMiB(postExit.CgroupFileBytes)),
+		"frames_played":        pacing.frames,
+		"underrun_count":       pacing.underruns,
+		"max_frame_gap_ms":     round3(pacing.maxGapMs),
+		"jitter_over_20ms_pct": round3(over20Pct),
 	}
+	mergePostExitMetrics(sc.Metrics, postExit, false)
 	return sc
 }
 
-func runPlaybackFanoutSubcase(ctx context.Context, opts Options, vcCount int, dur time.Duration) SubcaseResult {
-	sc := SubcaseResult{
-		Name: fmt.Sprintf("fanout_%dvcs", vcCount),
-		Params: map[string]any{
-			"speaking_vcs": vcCount,
-			"duration_sec": dur.Seconds(),
-		},
-	}
+type fanoutSession struct {
+	sender voice.AudioSender
+	udp    *benchVoiceUDPConn
+	dave   godave.Session
+	prov   *loopingOpusProvider
+}
 
-	runtime.GC()
-	debug.FreeOSMemory()
-	preBaseline := captureSample(0)
-	baseMemMiB := preBaseline.Parent.PSSMiB
-	if preBaseline.CgroupAvailable && preBaseline.CgroupAnonBytes > 0 {
-		baseMemMiB = bytesToMiB(preBaseline.CgroupAnonBytes)
-	}
-
+func startBenchUDPSink() (*net.UDPConn, <-chan struct{}, error) {
 	sinkAddr, err := net.ResolveUDPAddr("udp4", "127.0.0.1:0")
 	if err != nil {
-		sc.Errors = 1
-		sc.Metrics = map[string]any{"error": err.Error()}
-		return sc
+		return nil, nil, err
 	}
 	sinkConn, err := net.ListenUDP("udp4", sinkAddr)
 	if err != nil {
-		sc.Errors = 1
-		sc.Metrics = map[string]any{"error": err.Error()}
-		return sc
+		return nil, nil, err
 	}
-	defer sinkConn.Close()
-
-	sinkDone := make(chan struct{})
+	done := make(chan struct{})
 	go func() {
-		defer close(sinkDone)
+		defer close(done)
 		buf := make([]byte, 2048)
 		for {
 			if _, err := sinkConn.Read(buf); err != nil {
@@ -262,40 +247,24 @@ func runPlaybackFanoutSubcase(ctx context.Context, opts Options, vcCount int, du
 			}
 		}
 	}()
+	return sinkConn, done, nil
+}
 
-	sampleOpusFrame := make([]byte, 60)
-	sampleOpusFrame[0] = 0x78
-	for i := 1; i < len(sampleOpusFrame); i++ {
-		sampleOpusFrame[i] = byte(i * 17)
-	}
-
-	logger := newBenchLogger(opts.Verbose)
-	targetAddr := sinkConn.LocalAddr().(*net.UDPAddr)
-
-	var (
-		framesSent   atomic.Int64
-		bytesSent    atomic.Int64
-		writeErrs    atomic.Int64
-		jitterOver5  atomic.Int64
-		jitterOver20 atomic.Int64
-		jitterMu     sync.Mutex
-		jitterMs     = make([]float64, 0, min(vcCount*int(dur.Seconds())*5, 100000))
-	)
-	const maxJitterSamples = 100000
-
-	type activeSession struct {
-		sender voice.AudioSender
-		udp    *benchVoiceUDPConn
-		dave   godave.Session
-		prov   *loopingOpusProvider
-	}
-
-	sessions := make([]*activeSession, 0, vcCount)
+func createFanoutSessions(
+	vcCount int,
+	targetAddr *net.UDPAddr,
+	logger *slog.Logger,
+	sampleOpusFrame []byte,
+	recordJitter func(float64),
+	framesSent, bytesSent, writeErrs *atomic.Int64,
+) ([]*fanoutSession, int, int) {
+	sessions := make([]*fanoutSession, 0, vcCount)
 	daveMaxProto := 0
-	for i := 0; i < vcCount; i++ {
+	dialErrs := 0
+	for i := range vcCount {
 		rawUDP, err := net.DialUDP("udp4", nil, targetAddr)
 		if err != nil {
-			sc.Errors++
+			dialErrs++
 			continue
 		}
 		var key [chacha20poly1305.KeySize]byte
@@ -303,13 +272,11 @@ func runPlaybackFanoutSubcase(ctx context.Context, opts Options, vcCount int, du
 		aead, err := chacha20poly1305.NewX(key[:])
 		if err != nil {
 			_ = rawUDP.Close()
-			sc.Errors++
+			dialErrs++
 			continue
 		}
 		daveSess := bot.NewBenchDAVESession(logger, godave.UserID(fmt.Sprintf("%d", 100000+i)))
-		if ver := daveSess.MaxSupportedProtocolVersion(); ver > daveMaxProto {
-			daveMaxProto = ver
-		}
+		daveMaxProto = max(daveMaxProto, daveSess.MaxSupportedProtocolVersion())
 		daveSess.SetChannelID(godave.ChannelID(200000 + i))
 		daveSess.AssignSsrcToCodec(uint32(1000+i), godave.CodecOpus)
 
@@ -326,22 +293,10 @@ func runPlaybackFanoutSubcase(ctx context.Context, opts Options, vcCount int, du
 			dave:               daveSess,
 			aead:               aead,
 			explicitReadyProbe: explicitReadyProbe,
-			recordJitter: func(absJitterMs float64) {
-				if absJitterMs > 5.0 {
-					jitterOver5.Add(1)
-				}
-				if absJitterMs > 20.0 {
-					jitterOver20.Add(1)
-				}
-				jitterMu.Lock()
-				if len(jitterMs) < maxJitterSamples {
-					jitterMs = append(jitterMs, absJitterMs)
-				}
-				jitterMu.Unlock()
-			},
-			framesSent: &framesSent,
-			bytesSent:  &bytesSent,
-			writeErrs:  &writeErrs,
+			recordJitter:       recordJitter,
+			framesSent:         framesSent,
+			bytesSent:          bytesSent,
+			writeErrs:          writeErrs,
 		}
 		vcConn := &benchVoiceConn{
 			guildID: snowflake.ID(10000 + i),
@@ -350,14 +305,78 @@ func runPlaybackFanoutSubcase(ctx context.Context, opts Options, vcCount int, du
 			gw:      &benchVoiceGateway{ssrc: uint32(1000 + i), daveProto: gwProto},
 		}
 		prov := &loopingOpusProvider{frame: sampleOpusFrame}
-		sender := speech.NewVoiceAudioSender(logger, prov, vcConn)
-		sessions = append(sessions, &activeSession{
-			sender: sender,
+		sessions = append(sessions, &fanoutSession{
+			sender: speech.NewVoiceAudioSender(logger, prov, vcConn),
 			udp:    udpWrap,
 			dave:   daveSess,
 			prov:   prov,
 		})
 	}
+	return sessions, daveMaxProto, dialErrs
+}
+
+func runPlaybackFanoutSubcase(ctx context.Context, opts Options, vcCount int, dur time.Duration) SubcaseResult {
+	sc := SubcaseResult{
+		Name: fmt.Sprintf("fanout_%dvcs", vcCount),
+		Params: map[string]any{
+			"speaking_vcs": vcCount,
+			"duration_sec": dur.Seconds(),
+		},
+	}
+
+	preBaseline := capturePostExitSample()
+	baseMemMiB := preBaseline.Parent.PSSMiB
+	if preBaseline.CgroupAvailable && preBaseline.CgroupAnonBytes > 0 {
+		baseMemMiB = bytesToMiB(preBaseline.CgroupAnonBytes)
+	}
+
+	sinkConn, sinkDone, err := startBenchUDPSink()
+	if err != nil {
+		sc.Errors = 1
+		sc.Metrics = map[string]any{"error": err.Error()}
+		return sc
+	}
+	defer sinkConn.Close()
+
+	sampleOpusFrame := make([]byte, 60)
+	sampleOpusFrame[0] = 0x78
+	for i := 1; i < len(sampleOpusFrame); i++ {
+		sampleOpusFrame[i] = byte(i * 17)
+	}
+
+	var (
+		framesSent   atomic.Int64
+		bytesSent    atomic.Int64
+		writeErrs    atomic.Int64
+		jitterOver5  atomic.Int64
+		jitterOver20 atomic.Int64
+		jitterMu     sync.Mutex
+		jitterMs     = make([]float64, 0, min(vcCount*int(dur.Seconds())*5, 100000))
+	)
+	const maxJitterSamples = 100000
+	recordJitter := func(absJitterMs float64) {
+		if absJitterMs > 5.0 {
+			jitterOver5.Add(1)
+		}
+		if absJitterMs > 20.0 {
+			jitterOver20.Add(1)
+		}
+		jitterMu.Lock()
+		if len(jitterMs) < maxJitterSamples {
+			jitterMs = append(jitterMs, absJitterMs)
+		}
+		jitterMu.Unlock()
+	}
+
+	sessions, daveMaxProto, dialErrs := createFanoutSessions(
+		vcCount,
+		sinkConn.LocalAddr().(*net.UDPAddr),
+		newBenchLogger(opts.Verbose),
+		sampleOpusFrame,
+		recordJitter,
+		&framesSent, &bytesSent, &writeErrs,
+	)
+	sc.Errors += dialErrs
 
 	runtime.GC()
 	debug.FreeOSMemory()
@@ -408,8 +427,7 @@ func runPlaybackFanoutSubcase(ctx context.Context, opts Options, vcCount int, du
 		if summary.CgroupAvailable && summary.AvgAnonMiB > 0 {
 			activeMem = summary.AvgAnonMiB
 		}
-		deltaMem := max(activeMem-baseMemMiB, 0)
-		memPer100 = deltaMem * scale
+		memPer100 = max(activeMem-baseMemMiB, 0) * scale
 		kbpsPerVC = (float64(totalBytes) * 8.0 / 1000.0) / max(wallSec*float64(len(sessions)), 1e-6)
 	}
 	if totalFrames > 0 {

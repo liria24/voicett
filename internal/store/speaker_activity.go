@@ -25,12 +25,7 @@ func (s *Store) ListGuildUserTTSActivity(ctx context.Context, guildID string, li
 	if gid == "" {
 		return nil, nil
 	}
-	if limit <= 0 {
-		limit = 64
-	}
-	if limit > 256 {
-		limit = 256
-	}
+	limit = clampListLimit(limit, 64, 256)
 	rows, err := s.MainReader().QueryContext(ctx, `SELECT
 		guild_id, user_id, ewma_score, utterance_count, last_used_at
 		FROM user_tts_activity

@@ -231,31 +231,23 @@ func compareFlatEntry(key string, b flatBenchEntry, hasB bool, h flatBenchEntry,
 		improved = append(improved, fmt.Sprintf("errors %d->%d", b.errors, h.errors))
 	}
 
-	row.TTFBp50Ms = diffLatencyP50(b.ttfb, h.ttfb, thresholdPct, 2.0)
+	row.TTFBp50Ms = diffLatencyField(b.ttfb, h.ttfb, func(l *LatencySummary) float64 { return l.P50Ms }, thresholdPct, 2.0)
 	track("ttfb_p50", row.TTFBp50Ms)
 
-	row.LatencyP50Ms = diffLatencyP50(b.latency, h.latency, thresholdPct, 2.0)
+	row.LatencyP50Ms = diffLatencyField(b.latency, h.latency, func(l *LatencySummary) float64 { return l.P50Ms }, thresholdPct, 2.0)
 	track("lat_p50", row.LatencyP50Ms)
 
-	row.LatencyP99Ms = diffLatencyP99(b.latency, h.latency, thresholdPct, 5.0)
+	row.LatencyP99Ms = diffLatencyField(b.latency, h.latency, func(l *LatencySummary) float64 { return l.P99Ms }, thresholdPct, 5.0)
 	track("lat_p99", row.LatencyP99Ms)
 
-	row.JitterP99Ms = diffLatencyP99(b.jitter, h.jitter, thresholdPct, 1.0)
+	row.JitterP99Ms = diffLatencyField(b.jitter, h.jitter, func(l *LatencySummary) float64 { return l.P99Ms }, thresholdPct, 1.0)
 	track("jitter_p99", row.JitterP99Ms)
 
-	bJ20, okBJ20 := metricFloat(b.metrics, "jitter_over_20ms_pct")
-	hJ20, okHJ20 := metricFloat(h.metrics, "jitter_over_20ms_pct")
-	if okBJ20 || okHJ20 {
-		row.JitterOver20Pct = diffLowerBetter(bJ20, okBJ20, hJ20, okHJ20, thresholdPct, 0.1)
-		track("jitter>20ms%", row.JitterOver20Pct)
-	}
+	row.JitterOver20Pct = diffMapMetric(b.metrics, h.metrics, "jitter_over_20ms_pct", 1.0, thresholdPct, 0.1, false)
+	track("jitter>20ms%", row.JitterOver20Pct)
 
-	bUnd, okBUnd := metricFloat(b.metrics, "underrun_count")
-	hUnd, okHUnd := metricFloat(h.metrics, "underrun_count")
-	if okBUnd || okHUnd {
-		row.UnderrunCount = diffLowerBetter(bUnd, okBUnd, hUnd, okHUnd, thresholdPct, 1.0)
-		track("underruns", row.UnderrunCount)
-	}
+	row.UnderrunCount = diffMapMetric(b.metrics, h.metrics, "underrun_count", 1.0, thresholdPct, 1.0, false)
+	track("underruns", row.UnderrunCount)
 
 	row.AvgVCPU = diffLowerBetter(b.summary.AvgVCPU, b.summary.SampleCount > 0, h.summary.AvgVCPU, h.summary.SampleCount > 0, thresholdPct, 0.01)
 	track("vcpu", row.AvgVCPU)
@@ -269,19 +261,11 @@ func compareFlatEntry(key string, b flatBenchEntry, hasB bool, h flatBenchEntry,
 	row.AvgFileMiB = diffLowerBetter(b.summary.AvgFileMiB, b.summary.CgroupAvailable, h.summary.AvgFileMiB, h.summary.CgroupAvailable, thresholdPct, 2.0)
 	row.RailwayUSDMonth = diffLowerBetter(b.summary.RailwayEquivMonthlyUSD, b.summary.SampleCount > 0, h.summary.RailwayEquivMonthlyUSD, h.summary.SampleCount > 0, thresholdPct, 0.05)
 
-	bPost, okBPost := metricFloat(b.metrics, "post_exit_cgroup_mem_mib")
-	hPost, okHPost := metricFloat(h.metrics, "post_exit_cgroup_mem_mib")
-	if okBPost && okHPost && (bPost > 0 || hPost > 0) {
-		row.PostExitMemMiB = diffLowerBetter(bPost, true, hPost, true, thresholdPct, 2.0)
-		track("post_exit_mem", row.PostExitMemMiB)
-	}
+	row.PostExitMemMiB = diffMapMetric(b.metrics, h.metrics, "post_exit_cgroup_mem_mib", 1.0, thresholdPct, 2.0, true)
+	track("post_exit_mem", row.PostExitMemMiB)
 
-	bVolB, okBVol := metricFloat(b.metrics, "volume_peak_bytes")
-	hVolB, okHVol := metricFloat(h.metrics, "volume_peak_bytes")
-	if okBVol && okHVol && (bVolB > 0 || hVolB > 0) {
-		row.VolumePeakMiB = diffLowerBetter(bVolB/(1024*1024), true, hVolB/(1024*1024), true, thresholdPct, 0.5)
-		track("volume_mib", row.VolumePeakMiB)
-	}
+	row.VolumePeakMiB = diffMapMetric(b.metrics, h.metrics, "volume_peak_bytes", 1.0/(1024*1024), thresholdPct, 0.5, true)
+	track("volume_mib", row.VolumePeakMiB)
 
 	switch {
 	case len(regressed) > 0 && len(improved) > 0:
@@ -299,23 +283,31 @@ func compareFlatEntry(key string, b flatBenchEntry, hasB bool, h flatBenchEntry,
 	return row
 }
 
-func diffLatencyP50(b, h *LatencySummary, thresholdPct, minAbsDelta float64) *MetricDelta {
-	hasB := b != nil && b.Count > 0
-	hasH := h != nil && h.Count > 0
-	if !hasB && !hasH {
+func diffMapMetric(
+	bMetrics, hMetrics map[string]any,
+	key string,
+	scale, thresholdPct, minAbsDelta float64,
+	requireBothPositive bool,
+) *MetricDelta {
+	bv, okB := metricFloat(bMetrics, key)
+	hv, okH := metricFloat(hMetrics, key)
+	if requireBothPositive {
+		if !okB || !okH || (bv <= 0 && hv <= 0) {
+			return nil
+		}
+		return diffLowerBetter(bv*scale, true, hv*scale, true, thresholdPct, minAbsDelta)
+	}
+	if !okB && !okH {
 		return nil
 	}
-	var bv, hv float64
-	if hasB {
-		bv = b.P50Ms
-	}
-	if hasH {
-		hv = h.P50Ms
-	}
-	return diffLowerBetter(bv, hasB, hv, hasH, thresholdPct, minAbsDelta)
+	return diffLowerBetter(bv*scale, okB, hv*scale, okH, thresholdPct, minAbsDelta)
 }
 
-func diffLatencyP99(b, h *LatencySummary, thresholdPct, minAbsDelta float64) *MetricDelta {
+func diffLatencyField(
+	b, h *LatencySummary,
+	pick func(*LatencySummary) float64,
+	thresholdPct, minAbsDelta float64,
+) *MetricDelta {
 	hasB := b != nil && b.Count > 0
 	hasH := h != nil && h.Count > 0
 	if !hasB && !hasH {
@@ -323,10 +315,10 @@ func diffLatencyP99(b, h *LatencySummary, thresholdPct, minAbsDelta float64) *Me
 	}
 	var bv, hv float64
 	if hasB {
-		bv = b.P99Ms
+		bv = pick(b)
 	}
 	if hasH {
-		hv = h.P99Ms
+		hv = pick(h)
 	}
 	return diffLowerBetter(bv, hasB, hv, hasH, thresholdPct, minAbsDelta)
 }

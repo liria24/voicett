@@ -95,14 +95,6 @@ type AdminPresenceUpdateRequest struct {
 	ActivityText *string `json:"activity_text,omitempty"`
 }
 
-type presenceAPIError struct {
-	sentinel error
-	message  string
-}
-
-func (e presenceAPIError) Error() string { return e.message }
-func (e presenceAPIError) Unwrap() error { return e.sentinel }
-
 func toBotPresencePayload(p store.BotPresence) BotPresencePayload {
 	return BotPresencePayload{
 		Status:       p.Status,
@@ -414,7 +406,7 @@ func (b *Bot) AdminUpdatePresence(ctx context.Context, req AdminPresenceUpdateRe
 	norm, err := store.NormalizeBotPresenceInput(input)
 	if err != nil {
 		msg := strings.TrimPrefix(err.Error(), store.ErrPresenceInvalidInput.Error()+": ")
-		return AdminPresenceResponse{}, presenceAPIError{sentinel: ErrPresenceBadRequest, message: msg}
+		return AdminPresenceResponse{}, adminAPIError{sentinel: ErrPresenceBadRequest, message: msg}
 	}
 
 	return b.applyPresenceMutation(ctx, now, func() (store.BotPresence, error) {
@@ -427,7 +419,7 @@ func (b *Bot) AdminUpdatePresence(ctx context.Context, req AdminPresenceUpdateRe
 		if saveErr != nil {
 			if errors.Is(saveErr, store.ErrPresenceInvalidInput) {
 				msg := strings.TrimPrefix(saveErr.Error(), store.ErrPresenceInvalidInput.Error()+": ")
-				return store.BotPresence{}, presenceAPIError{sentinel: ErrPresenceBadRequest, message: msg}
+				return store.BotPresence{}, adminAPIError{sentinel: ErrPresenceBadRequest, message: msg}
 			}
 			return store.BotPresence{}, fmt.Errorf("persist bot presence: %w", saveErr)
 		}

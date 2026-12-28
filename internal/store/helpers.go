@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"fmt"
+	"maps"
 	"strings"
 	"time"
 )
@@ -47,6 +48,23 @@ func clampListLimit(limit, def, maxVal int) int {
 		return def
 	}
 	return min(limit, maxVal)
+}
+
+func cloneBoolMap(src map[string]bool) map[string]bool {
+	dst := make(map[string]bool, len(src))
+	maps.Copy(dst, src)
+	return dst
+}
+
+func validateOptionalSnowflake(raw, field string, sentinel error) (string, error) {
+	v := strings.TrimSpace(raw)
+	if v == "" {
+		return "", nil
+	}
+	if !snowflakeDigitsPattern.MatchString(v) {
+		return "", fmt.Errorf("%w: %s must be a valid Discord ID", sentinel, field)
+	}
+	return v, nil
 }
 
 func execDeleteBool(ctx context.Context, execer sqlExecer, query string, args ...any) (bool, error) {
