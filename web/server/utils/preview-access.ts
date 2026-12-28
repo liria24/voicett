@@ -1,5 +1,12 @@
-import { isRecord, readEnvCsv, readEnvString } from "./env";
+import { readEnvCsv, readEnvString } from "./env";
 import type { EnvRecord } from "./env";
+import type { HttpFetchLike } from "./http-client";
+import {
+    audienceMatches,
+    createRsaJwksResolver,
+    parseJwtSegments,
+    verifyRs256Signature,
+} from "./jwt";
 
 const JWKS_CACHE_TTL_MS = 10 * 60_000;
 const JWKS_MIN_REFRESH_INTERVAL_MS = 15_000;
@@ -7,12 +14,7 @@ const CLOCK_SKEW_SECONDS = 60;
 const SNOWFLAKE_RE = /^\d{17,22}$/;
 const TEAM_DOMAIN_RE = /^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]*[a-z0-9])?)+$/i;
 
-export type AccessFetchLike = (input: string, init?: RequestInit) => Promise<Response>;
-
-interface CachedJwksEntry {
-    keys: readonly JsonWebKey[];
-    fetchedAtMs: number;
-}
+export type AccessFetchLike = HttpFetchLike;
 
 export type PreviewAccessVerificationResult =
     | { ok: true; email: string; sub: string }
@@ -20,10 +22,15 @@ export type PreviewAccessVerificationResult =
 
 // Stores only resolved plain JsonWebKey snapshots (never in-flight fetch Promises) to uphold
 // Cloudflare Workers per-request I/O isolation.
-const jwksCache = new Map<string, CachedJwksEntry>();
+const previewJwksResolver = createRsaJwksResolver({
+    ttlMs: JWKS_CACHE_TTL_MS,
+    minRefreshIntervalMs: JWKS_MIN_REFRESH_INTERVAL_MS,
+    failCooldownMs: JWKS_MIN_REFRESH_INTERVAL_MS,
+    userAgent: "voicett-web-preview-guard",
+});
 
 export function resetPreviewJwksCacheForTest(): void {
-    jwksCache.clear();
+    previewJwksResolver.resetForTest();
 }
 
 export function isPreviewEnvironment(env: EnvRecord): boolean {
@@ -106,110 +113,6 @@ export function resolvePreviewAccessConfig(env: EnvRecord): {
     return { teamDomain, expectedAud, allowedEmails };
 }
 
-function decodeBase64UrlToBytes(input: string): Uint8Array<ArrayBuffer> | null {
-    if (!/^[A-Za-z0-9_-]+$/.test(input)) {
-        return null;
-    }
-    const padded =
-        input.replaceAll("-", "+").replaceAll("_", "/") + "=".repeat((4 - (input.length % 4)) % 4);
-    try {
-        const binary = atob(padded);
-        const buffer = new ArrayBuffer(binary.length);
-        const bytes = new Uint8Array(buffer);
-        for (let i = 0; i < binary.length; i++) {
-            bytes[i] = binary.charCodeAt(i);
-        }
-        return bytes;
-    } catch {
-        return null;
-    }
-}
-
-function decodeJwtJsonPart(segment: string): Record<string, unknown> | null {
-    const bytes = decodeBase64UrlToBytes(segment);
-    if (!bytes) {
-        return null;
-    }
-    try {
-        const parsed: unknown = JSON.parse(new TextDecoder().decode(bytes));
-        return isRecord(parsed) ? parsed : null;
-    } catch {
-        return null;
-    }
-}
-
-function audienceMatches(aud: unknown, expectedAud: string): boolean {
-    if (typeof aud === "string") {
-        return aud === expectedAud;
-    }
-    if (Array.isArray(aud)) {
-        return aud.some((entry) => typeof entry === "string" && entry === expectedAud);
-    }
-    return false;
-}
-
-async function fetchJwksKeys(
-    teamDomain: string,
-    fetchImpl: AccessFetchLike,
-): Promise<readonly JsonWebKey[] | null> {
-    const url = `https://${teamDomain}/cdn-cgi/access/certs`;
-    try {
-        const res = await fetchImpl(url, {
-            method: "GET",
-            headers: {
-                Accept: "application/json",
-                "User-Agent": "voicett-web-preview-guard",
-            },
-        });
-        if (!res.ok) {
-            return null;
-        }
-        const raw: unknown = await res.json();
-        if (!isRecord(raw) || !Array.isArray(raw.keys)) {
-            return null;
-        }
-        const keys: JsonWebKey[] = [];
-        for (const item of raw.keys) {
-            if (
-                isRecord(item) &&
-                item.kty === "RSA" &&
-                typeof item.n === "string" &&
-                typeof item.e === "string"
-            ) {
-                keys.push(item);
-            }
-        }
-        return keys;
-    } catch {
-        return null;
-    }
-}
-
-async function resolveSigningJwk(
-    teamDomain: string,
-    kid: string,
-    nowMs: number,
-    fetchImpl: AccessFetchLike,
-): Promise<JsonWebKey | null> {
-    const cached = jwksCache.get(teamDomain);
-    if (cached && nowMs - cached.fetchedAtMs < JWKS_CACHE_TTL_MS) {
-        const match = cached.keys.find((key) => Reflect.get(key, "kid") === kid);
-        if (match) {
-            return match;
-        }
-        if (nowMs - cached.fetchedAtMs < JWKS_MIN_REFRESH_INTERVAL_MS) {
-            return null;
-        }
-    }
-
-    const freshKeys = await fetchJwksKeys(teamDomain, fetchImpl);
-    if (!freshKeys) {
-        return null;
-    }
-    jwksCache.set(teamDomain, { keys: freshKeys, fetchedAtMs: nowMs });
-    return freshKeys.find((key) => Reflect.get(key, "kid") === kid) ?? null;
-}
-
 /**
  * Cryptographically verifies a Cloudflare Access RS256 JWT (`Cf-Access-Jwt-Assertion` or
  * `CF_Authorization`) against the Zero Trust organization's public JWKS endpoint.
@@ -231,21 +134,11 @@ export async function verifyCloudflareAccessJwt(
         return { ok: false, reason: "invalid_config" };
     }
 
-    const parts = token.split(".");
-    if (parts.length !== 3) {
+    const parsed = parseJwtSegments(token);
+    if (!parsed) {
         return { ok: false, reason: "malformed_jwt" };
     }
-    const [headerB64, payloadB64, signatureB64] = parts;
-    if (!headerB64 || !payloadB64 || !signatureB64) {
-        return { ok: false, reason: "malformed_jwt" };
-    }
-
-    const header = decodeJwtJsonPart(headerB64);
-    const payload = decodeJwtJsonPart(payloadB64);
-    const signatureBytes = decodeBase64UrlToBytes(signatureB64);
-    if (!header || !payload || !signatureBytes) {
-        return { ok: false, reason: "malformed_jwt" };
-    }
+    const { headerB64, payloadB64, header, payload, signatureBytes } = parsed;
 
     if (header.alg !== "RS256" || typeof header.kid !== "string" || header.kid.trim() === "") {
         return { ok: false, reason: "unsupported_alg_or_kid" };
@@ -267,8 +160,13 @@ export async function verifyCloudflareAccessJwt(
     if (payload.exp <= nowSec - CLOCK_SKEW_SECONDS) {
         return { ok: false, reason: "token_expired" };
     }
-    if (typeof payload.nbf === "number" && payload.nbf > nowSec + CLOCK_SKEW_SECONDS) {
-        return { ok: false, reason: "token_not_yet_valid" };
+    if (payload.nbf !== undefined) {
+        if (typeof payload.nbf !== "number" || !Number.isFinite(payload.nbf)) {
+            return { ok: false, reason: "invalid_nbf" };
+        }
+        if (payload.nbf > nowSec + CLOCK_SKEW_SECONDS) {
+            return { ok: false, reason: "token_not_yet_valid" };
+        }
     }
 
     const rawEmail = typeof payload.email === "string" ? payload.email.trim().toLowerCase() : "";
@@ -281,31 +179,15 @@ export async function verifyCloudflareAccessJwt(
     }
 
     const fetchImpl: AccessFetchLike = options.fetchImpl ?? ((url, init) => fetch(url, init));
-    const jwk = await resolveSigningJwk(teamDomain, header.kid, nowMs, fetchImpl);
+    const jwksUrl = `https://${teamDomain}/cdn-cgi/access/certs`;
+    const jwk = await previewJwksResolver.resolveKey(jwksUrl, header.kid, nowMs, fetchImpl);
     if (!jwk) {
         return { ok: false, reason: "signing_key_not_found" };
     }
 
-    try {
-        const cryptoKey = await crypto.subtle.importKey(
-            "jwk",
-            jwk,
-            { name: "RSASSA-PKCS1-v1_5", hash: "SHA-256" },
-            false,
-            ["verify"],
-        );
-        const signingInput = new TextEncoder().encode(`${headerB64}.${payloadB64}`);
-        const valid = await crypto.subtle.verify(
-            "RSASSA-PKCS1-v1_5",
-            cryptoKey,
-            signatureBytes,
-            signingInput,
-        );
-        if (!valid) {
-            return { ok: false, reason: "invalid_signature" };
-        }
-    } catch {
-        return { ok: false, reason: "verify_error" };
+    const sigCheck = await verifyRs256Signature(jwk, headerB64, payloadB64, signatureBytes);
+    if (!sigCheck.ok) {
+        return sigCheck;
     }
 
     const sub = typeof payload.sub === "string" ? payload.sub : rawEmail;

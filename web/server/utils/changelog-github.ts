@@ -5,13 +5,14 @@ import type {
     AdminChangelogRunsResponse,
     ChangelogWorkflowRun,
 } from "../../shared/types/voicett";
+import { resolveEdgeCacheOrigin } from "./edge-cache";
 import { isRecord, readEnvString } from "./env";
 import type { EnvRecord } from "./env";
+import { cancelResponseBody, fetchJsonWithTimeout, fetchWithTimeout } from "./http-client";
 import {
     createGitHubUserAgentFetch,
     getCachedInstallationToken,
     resolveSourceControlConfig,
-    SOURCE_CONTROL_USER_AGENT,
 } from "./source-control-client";
 
 type GitHubFetchLike = NonNullable<Parameters<typeof createGitHubUserAgentFetch>[0]>;
@@ -19,6 +20,7 @@ type GitHubFetchLike = NonNullable<Parameters<typeof createGitHubUserAgentFetch>
 export const CHANGELOG_DRAFT_WORKFLOW_FILE = "changelog-draft.yml";
 
 const GITHUB_API_BASE = "https://api.github.com";
+const GITHUB_REQUEST_TIMEOUT_MS = 10_000;
 
 export function formatGitHubReleaseBody(
     entry: Pick<
@@ -72,8 +74,7 @@ async function resolveGitHubAuth(
     | {
           ok: true;
           token: string;
-          owner: string;
-          repo: string;
+          repoApiBase: string;
           repoFullName: string;
           readOnly: boolean;
           fetchFn: GitHubFetchLike;
@@ -86,25 +87,27 @@ async function resolveGitHubAuth(
     }
     const uaFetch = createGitHubUserAgentFetch(fetchImpl);
     const token = await getCachedInstallationToken(config, { fetchImpl: uaFetch });
+    const repoApiBase = `${GITHUB_API_BASE}/repos/${encodeURIComponent(config.repoOwner)}/${encodeURIComponent(config.repoName)}`;
     return {
         ok: true,
         token,
-        owner: config.repoOwner,
-        repo: config.repoName,
+        repoApiBase,
         repoFullName: config.repoFullName,
         readOnly: config.readOnly,
         fetchFn: uaFetch,
     };
 }
 
-function githubHeaders(token: string): Record<string, string> {
-    return {
+function githubHeaders(token: string, jsonBody = false): Record<string, string> {
+    const headers: Record<string, string> = {
         Authorization: `Bearer ${token}`,
         Accept: "application/vnd.github+json",
         "X-GitHub-Api-Version": "2022-11-28",
-        "User-Agent": SOURCE_CONTROL_USER_AGENT,
-        "Content-Type": "application/json",
     };
+    if (jsonBody) {
+        headers["Content-Type"] = "application/json";
+    }
+    return headers;
 }
 
 export async function dispatchChangelogDraftWorkflow(
@@ -119,7 +122,7 @@ export async function dispatchChangelogDraftWorkflow(
     if (auth.readOnly) {
         throw new Error("GitHub App integration is currently in read-only mode.");
     }
-    const url = `${GITHUB_API_BASE}/repos/${encodeURIComponent(auth.owner)}/${encodeURIComponent(auth.repo)}/actions/workflows/${encodeURIComponent(CHANGELOG_DRAFT_WORKFLOW_FILE)}/dispatches`;
+    const url = `${auth.repoApiBase}/actions/workflows/${encodeURIComponent(CHANGELOG_DRAFT_WORKFLOW_FILE)}/dispatches`;
     const inputs: Record<string, string> = {
         version: payload.version,
     };
@@ -130,20 +133,29 @@ export async function dispatchChangelogDraftWorkflow(
         inputs.from_ref = payload.from_ref.trim().slice(0, 128);
     }
 
-    const res = await auth.fetchFn(url, {
-        method: "POST",
-        headers: githubHeaders(auth.token),
-        body: JSON.stringify({
-            ref: "main",
-            inputs,
-        }),
-    });
-    if (!res.ok) {
-        const text = await res.text().catch(() => "");
-        throw new Error(
-            `GitHub workflow dispatch failed (HTTP ${res.status})${text ? `: ${text.slice(0, 200)}` : ""}`,
-        );
-    }
+    await fetchWithTimeout(
+        auth.fetchFn,
+        url,
+        {
+            method: "POST",
+            headers: githubHeaders(auth.token, true),
+            body: JSON.stringify({
+                ref: "main",
+                inputs,
+            }),
+        },
+        GITHUB_REQUEST_TIMEOUT_MS,
+        async (res) => {
+            if (!res.ok) {
+                const text = await res.text().catch(() => "");
+                throw new Error(
+                    `GitHub workflow dispatch failed (HTTP ${res.status})${text ? `: ${text.slice(0, 200)}` : ""}`,
+                );
+            }
+            await cancelResponseBody(res);
+        },
+    );
+
     return {
         dispatched: true,
         version: payload.version,
@@ -168,12 +180,17 @@ export async function fetchRecentChangelogWorkflowRuns(
         };
     }
     const perPage = Math.max(1, Math.min(20, Math.trunc(limit)));
-    const url = `${GITHUB_API_BASE}/repos/${encodeURIComponent(auth.owner)}/${encodeURIComponent(auth.repo)}/actions/workflows/${encodeURIComponent(CHANGELOG_DRAFT_WORKFLOW_FILE)}/runs?per_page=${perPage}`;
+    const url = `${auth.repoApiBase}/actions/workflows/${encodeURIComponent(CHANGELOG_DRAFT_WORKFLOW_FILE)}/runs?per_page=${perPage}`;
     try {
-        const res = await auth.fetchFn(url, {
-            method: "GET",
-            headers: githubHeaders(auth.token),
-        });
+        const res = await fetchJsonWithTimeout(
+            auth.fetchFn,
+            url,
+            {
+                method: "GET",
+                headers: githubHeaders(auth.token),
+            },
+            GITHUB_REQUEST_TIMEOUT_MS,
+        );
         if (!res.ok) {
             return {
                 configured: true,
@@ -183,7 +200,7 @@ export async function fetchRecentChangelogWorkflowRuns(
                 error: `GitHub Actions runs request returned HTTP ${res.status}.`,
             };
         }
-        const raw: unknown = await res.json();
+        const raw = res.data;
         const rawRuns = isRecord(raw) && Array.isArray(raw.workflow_runs) ? raw.workflow_runs : [];
         const runs: ChangelogWorkflowRun[] = [];
         for (const item of rawRuns) {
@@ -248,14 +265,12 @@ export async function syncChangelogToGitHubRelease(
         return { synced: false, warning: "GitHub App integration is in read-only mode." };
     }
 
-    const publicBaseUrl = readEnvString(env, "PUBLIC_BASE_URL") ?? "https://voicett.liria.me";
+    const publicBaseUrl = readEnvString(env, "PUBLIC_BASE_URL") ?? resolveEdgeCacheOrigin();
     const releaseTitle = entry.title_en.trim()
         ? `${entry.version}: ${entry.title_en.trim()}`
         : `${entry.version}: ${entry.title_ja.trim()}`;
     const releaseBody = formatGitHubReleaseBody(entry, auth.repoFullName, publicBaseUrl);
     const targetCommitish = entry.git_to_sha?.trim() || "main";
-    const repoBase = `${GITHUB_API_BASE}/repos/${encodeURIComponent(auth.owner)}/${encodeURIComponent(auth.repo)}`;
-    const headers = githubHeaders(auth.token);
 
     let existingReleaseId =
         entry.github_release_id && entry.github_release_id > 0 ? entry.github_release_id : 0;
@@ -263,15 +278,19 @@ export async function syncChangelogToGitHubRelease(
     // Look up existing release by tag if ID isn't persisted yet so retries stay idempotent.
     if (!existingReleaseId) {
         try {
-            const lookupRes = await auth.fetchFn(
-                `${repoBase}/releases/tags/${encodeURIComponent(entry.version)}`,
-                { method: "GET", headers },
+            const lookupRes = await fetchJsonWithTimeout(
+                auth.fetchFn,
+                `${auth.repoApiBase}/releases/tags/${encodeURIComponent(entry.version)}`,
+                { method: "GET", headers: githubHeaders(auth.token) },
+                GITHUB_REQUEST_TIMEOUT_MS,
             );
-            if (lookupRes.ok) {
-                const lookupRaw: unknown = await lookupRes.json();
-                if (isRecord(lookupRaw) && typeof lookupRaw.id === "number" && lookupRaw.id > 0) {
-                    existingReleaseId = lookupRaw.id;
-                }
+            if (
+                lookupRes.ok &&
+                isRecord(lookupRes.data) &&
+                typeof lookupRes.data.id === "number" &&
+                lookupRes.data.id > 0
+            ) {
+                existingReleaseId = lookupRes.data.id;
             }
         } catch {
             // Continue to create path below.
@@ -287,40 +306,45 @@ export async function syncChangelogToGitHubRelease(
         prerelease: false,
     };
 
+    const method = existingReleaseId > 0 ? "PATCH" : "POST";
+    const endpoint =
+        existingReleaseId > 0
+            ? `${auth.repoApiBase}/releases/${existingReleaseId}`
+            : `${auth.repoApiBase}/releases`;
+
     try {
-        let res: Response;
-        if (existingReleaseId > 0) {
-            res = await auth.fetchFn(`${repoBase}/releases/${existingReleaseId}`, {
-                method: "PATCH",
-                headers,
+        return await fetchWithTimeout(
+            auth.fetchFn,
+            endpoint,
+            {
+                method,
+                headers: githubHeaders(auth.token, true),
                 body: JSON.stringify(payload),
-            });
-        } else {
-            res = await auth.fetchFn(`${repoBase}/releases`, {
-                method: "POST",
-                headers,
-                body: JSON.stringify(payload),
-            });
-        }
-        if (!res.ok) {
-            const text = await res.text().catch(() => "");
-            return {
-                synced: false,
-                warning: `GitHub Release sync returned HTTP ${res.status}${text ? `: ${text.slice(0, 140)}` : ""}`,
-            };
-        }
-        const raw: unknown = await res.json();
-        const releaseId = isRecord(raw) && typeof raw.id === "number" ? raw.id : existingReleaseId;
-        const releaseUrl =
-            isRecord(raw) && typeof raw.html_url === "string"
-                ? raw.html_url
-                : `https://github.com/${auth.repoFullName}/releases/tag/${encodeURIComponent(entry.version)}`;
-        return {
-            synced: true,
-            releaseId,
-            releaseUrl,
-            syncedAt: new Date().toISOString(),
-        };
+            },
+            GITHUB_REQUEST_TIMEOUT_MS,
+            async (res) => {
+                if (!res.ok) {
+                    const text = await res.text().catch(() => "");
+                    return {
+                        synced: false,
+                        warning: `GitHub Release sync returned HTTP ${res.status}${text ? `: ${text.slice(0, 140)}` : ""}`,
+                    };
+                }
+                const raw: unknown = await res.json();
+                const releaseId =
+                    isRecord(raw) && typeof raw.id === "number" ? raw.id : existingReleaseId;
+                const releaseUrl =
+                    isRecord(raw) && typeof raw.html_url === "string"
+                        ? raw.html_url
+                        : `https://github.com/${auth.repoFullName}/releases/tag/${encodeURIComponent(entry.version)}`;
+                return {
+                    synced: true,
+                    releaseId,
+                    releaseUrl,
+                    syncedAt: new Date().toISOString(),
+                };
+            },
+        );
     } catch (err) {
         return {
             synced: false,

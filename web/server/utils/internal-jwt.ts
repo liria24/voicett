@@ -1,8 +1,21 @@
+import { HTTPError, readBody } from "vite-hub/server";
+import type { H3Event } from "vite-hub/server";
+
+import { setBoundedMapEntry } from "./edge-cache";
 import { isRecord, readEnvString } from "./env";
 import type { EnvRecord } from "./env";
+import type { HttpFetchLike } from "./http-client";
+import {
+    audienceMatches,
+    createRsaJwksResolver,
+    decodeBase64ToBytes,
+    parseJwtSegments,
+    verifyRs256Signature,
+} from "./jwt";
+import { getRuntimeEnv } from "./runtime-env";
 import { normalizePrivateKeyPem } from "./source-control/config";
 
-export type InternalJwtFetchLike = (input: string, init?: RequestInit) => Promise<Response>;
+export type InternalJwtFetchLike = HttpFetchLike;
 
 const GHA_OIDC_ISSUER = "https://token.actions.githubusercontent.com";
 const GHA_OIDC_JWKS_URL = "https://token.actions.githubusercontent.com/.well-known/jwks";
@@ -18,19 +31,17 @@ const JWKS_MIN_REFRESH_INTERVAL_MS = 15_000;
 const CLOCK_SKEW_SECONDS = 30;
 const MAX_REPLAY_JTI_ENTRIES = 512;
 
-interface CachedJwks {
-    keys: readonly JsonWebKey[];
-    fetchedAtMs: number;
-}
-
 // Workers-safe: store ONLY resolved plain values, never in-flight fetch Promises.
-const ghaJwksCache = new Map<string, CachedJwks>();
-const ghaJwksFailCooldown = new Map<string, number>();
+const ghaJwksResolver = createRsaJwksResolver({
+    ttlMs: JWKS_CACHE_TTL_MS,
+    minRefreshIntervalMs: JWKS_MIN_REFRESH_INTERVAL_MS,
+    failCooldownMs: JWKS_MIN_REFRESH_INTERVAL_MS,
+    userAgent: "voicett-web-oidc-verifier/1.0",
+});
 const seenBotSyncJtis = new Map<string, number>();
 
 export function resetInternalJwtCachesForTest(): void {
-    ghaJwksCache.clear();
-    ghaJwksFailCooldown.clear();
+    ghaJwksResolver.resetForTest();
     seenBotSyncJtis.clear();
 }
 
@@ -44,132 +55,13 @@ export function extractBearerToken(headers: Headers): string | null {
     return token && token.length > 0 ? token : null;
 }
 
-function decodeBase64UrlToBytes(input: string): Uint8Array<ArrayBuffer> | null {
-    if (!/^[A-Za-z0-9_-]+$/.test(input)) {
-        return null;
-    }
-    const padded =
-        input.replaceAll("-", "+").replaceAll("_", "/") + "=".repeat((4 - (input.length % 4)) % 4);
-    try {
-        const binary = atob(padded);
-        const buffer = new ArrayBuffer(binary.length);
-        const bytes = new Uint8Array(buffer);
-        for (let i = 0; i < binary.length; i++) {
-            bytes[i] = binary.charCodeAt(i);
-        }
-        return bytes;
-    } catch {
-        return null;
-    }
-}
-
 function decodePemSpkiToBytes(pem: string): Uint8Array<ArrayBuffer> | null {
     const normalized = normalizePrivateKeyPem(pem);
     const match = /-----BEGIN PUBLIC KEY-----([\s\S]+?)-----END PUBLIC KEY-----/.exec(normalized);
     if (!match?.[1]) {
         return null;
     }
-    const b64 = match[1].replaceAll(/\s+/g, "");
-    try {
-        const binary = atob(b64);
-        const buffer = new ArrayBuffer(binary.length);
-        const bytes = new Uint8Array(buffer);
-        for (let i = 0; i < binary.length; i++) {
-            bytes[i] = binary.charCodeAt(i);
-        }
-        return bytes;
-    } catch {
-        return null;
-    }
-}
-
-function decodeJwtJsonPart(segment: string): Record<string, unknown> | null {
-    const bytes = decodeBase64UrlToBytes(segment);
-    if (!bytes) {
-        return null;
-    }
-    try {
-        const parsed: unknown = JSON.parse(new TextDecoder().decode(bytes));
-        return isRecord(parsed) ? parsed : null;
-    } catch {
-        return null;
-    }
-}
-
-function audienceMatches(aud: unknown, expectedAud: string): boolean {
-    if (typeof aud === "string") {
-        return aud === expectedAud;
-    }
-    if (Array.isArray(aud)) {
-        return aud.some((entry) => typeof entry === "string" && entry === expectedAud);
-    }
-    return false;
-}
-
-async function fetchGitHubOidcJwks(
-    jwksUrl: string,
-    fetchImpl: InternalJwtFetchLike,
-): Promise<readonly JsonWebKey[] | null> {
-    try {
-        const res = await fetchImpl(jwksUrl, {
-            method: "GET",
-            headers: {
-                Accept: "application/json",
-                "User-Agent": "voicett-web-oidc-verifier/1.0",
-            },
-        });
-        if (!res.ok) {
-            return null;
-        }
-        const raw: unknown = await res.json();
-        if (!isRecord(raw) || !Array.isArray(raw.keys)) {
-            return null;
-        }
-        const keys: JsonWebKey[] = [];
-        for (const item of raw.keys) {
-            if (
-                isRecord(item) &&
-                item.kty === "RSA" &&
-                typeof item.n === "string" &&
-                typeof item.e === "string"
-            ) {
-                keys.push(item);
-            }
-        }
-        return keys;
-    } catch {
-        return null;
-    }
-}
-
-async function resolveGitHubOidcJwk(
-    jwksUrl: string,
-    kid: string,
-    nowMs: number,
-    fetchImpl: InternalJwtFetchLike,
-): Promise<JsonWebKey | null> {
-    const cached = ghaJwksCache.get(jwksUrl);
-    if (cached && nowMs - cached.fetchedAtMs < JWKS_CACHE_TTL_MS) {
-        const match = cached.keys.find((key) => Reflect.get(key, "kid") === kid);
-        if (match) {
-            return match;
-        }
-        if (nowMs - cached.fetchedAtMs < JWKS_MIN_REFRESH_INTERVAL_MS) {
-            return null;
-        }
-    }
-    const lastFailMs = ghaJwksFailCooldown.get(jwksUrl);
-    if (lastFailMs !== undefined && nowMs - lastFailMs < JWKS_MIN_REFRESH_INTERVAL_MS) {
-        return null;
-    }
-    const freshKeys = await fetchGitHubOidcJwks(jwksUrl, fetchImpl);
-    if (!freshKeys) {
-        ghaJwksFailCooldown.set(jwksUrl, nowMs);
-        return null;
-    }
-    ghaJwksFailCooldown.delete(jwksUrl);
-    ghaJwksCache.set(jwksUrl, { keys: freshKeys, fetchedAtMs: nowMs });
-    return freshKeys.find((key) => Reflect.get(key, "kid") === kid) ?? null;
+    return decodeBase64ToBytes(match[1].replaceAll(/\s+/g, ""));
 }
 
 export interface GitHubActionsOidcConfig {
@@ -221,20 +113,11 @@ export async function verifyGitHubActionsOidcJwt(
         fetchImpl?: InternalJwtFetchLike;
     },
 ): Promise<GitHubActionsOidcResult> {
-    const parts = token.split(".");
-    if (parts.length !== 3) {
+    const parsed = parseJwtSegments(token);
+    if (!parsed) {
         return { ok: false, reason: "malformed_jwt" };
     }
-    const [headerB64, payloadB64, signatureB64] = parts;
-    if (!headerB64 || !payloadB64 || !signatureB64) {
-        return { ok: false, reason: "malformed_jwt" };
-    }
-    const header = decodeJwtJsonPart(headerB64);
-    const payload = decodeJwtJsonPart(payloadB64);
-    const signatureBytes = decodeBase64UrlToBytes(signatureB64);
-    if (!header || !payload || !signatureBytes) {
-        return { ok: false, reason: "malformed_jwt" };
-    }
+    const { headerB64, payloadB64, header, payload, signatureBytes } = parsed;
     if (header.alg !== "RS256" || typeof header.kid !== "string" || !header.kid.trim()) {
         return { ok: false, reason: "unsupported_alg_or_kid" };
     }
@@ -277,7 +160,7 @@ export async function verifyGitHubActionsOidcJwt(
     }
 
     const fetchImpl: InternalJwtFetchLike = options?.fetchImpl ?? ((url, init) => fetch(url, init));
-    const jwk = await resolveGitHubOidcJwk(
+    const jwk = await ghaJwksResolver.resolveKey(
         options?.jwksUrl ?? GHA_OIDC_JWKS_URL,
         header.kid,
         nowMs,
@@ -287,26 +170,9 @@ export async function verifyGitHubActionsOidcJwt(
         return { ok: false, reason: "signing_key_not_found" };
     }
 
-    try {
-        const cryptoKey = await crypto.subtle.importKey(
-            "jwk",
-            jwk,
-            { name: "RSASSA-PKCS1-v1_5", hash: "SHA-256" },
-            false,
-            ["verify"],
-        );
-        const signingInput = new TextEncoder().encode(`${headerB64}.${payloadB64}`);
-        const valid = await crypto.subtle.verify(
-            "RSASSA-PKCS1-v1_5",
-            cryptoKey,
-            signatureBytes,
-            signingInput,
-        );
-        if (!valid) {
-            return { ok: false, reason: "invalid_signature" };
-        }
-    } catch {
-        return { ok: false, reason: "verify_error" };
+    const sigCheck = await verifyRs256Signature(jwk, headerB64, payloadB64, signatureBytes);
+    if (!sigCheck.ok) {
+        return sigCheck;
     }
 
     return {
@@ -340,20 +206,11 @@ export async function verifyBotSyncEs256Jwt(
         return { ok: false, reason: "invalid_public_key" };
     }
 
-    const parts = token.split(".");
-    if (parts.length !== 3) {
+    const parsed = parseJwtSegments(token);
+    if (!parsed || parsed.signatureBytes.length !== 64) {
         return { ok: false, reason: "malformed_jwt" };
     }
-    const [headerB64, payloadB64, signatureB64] = parts;
-    if (!headerB64 || !payloadB64 || !signatureB64) {
-        return { ok: false, reason: "malformed_jwt" };
-    }
-    const header = decodeJwtJsonPart(headerB64);
-    const payload = decodeJwtJsonPart(payloadB64);
-    const signatureBytes = decodeBase64UrlToBytes(signatureB64);
-    if (!header || !payload || !signatureBytes || signatureBytes.length !== 64) {
-        return { ok: false, reason: "malformed_jwt" };
-    }
+    const { headerB64, payloadB64, header, payload, signatureBytes } = parsed;
     if (header.alg !== "ES256") {
         return { ok: false, reason: "unsupported_alg" };
     }
@@ -394,14 +251,13 @@ export async function verifyBotSyncEs256Jwt(
         return { ok: false, reason: "missing_jti" };
     }
 
-    // Prune expired replay entries and reject reused jti within this isolate.
-    for (const [key, expSec] of seenBotSyncJtis) {
-        if (expSec <= nowSec - CLOCK_SKEW_SECONDS) {
-            seenBotSyncJtis.delete(key);
+    const replayCutoffMs = nowMs - CLOCK_SKEW_SECONDS * 1000;
+    const existingExpMs = seenBotSyncJtis.get(jti);
+    if (existingExpMs !== undefined) {
+        if (existingExpMs > replayCutoffMs) {
+            return { ok: false, reason: "replayed_jti" };
         }
-    }
-    if (seenBotSyncJtis.has(jti)) {
-        return { ok: false, reason: "replayed_jti" };
+        seenBotSyncJtis.delete(jti);
     }
 
     try {
@@ -426,12 +282,97 @@ export async function verifyBotSyncEs256Jwt(
         return { ok: false, reason: "verify_error" };
     }
 
-    if (seenBotSyncJtis.size >= MAX_REPLAY_JTI_ENTRIES) {
-        const oldest = seenBotSyncJtis.keys().next().value;
-        if (oldest) {
-            seenBotSyncJtis.delete(oldest);
-        }
+    const postVerifyExpMs = seenBotSyncJtis.get(jti);
+    if (postVerifyExpMs !== undefined && postVerifyExpMs > replayCutoffMs) {
+        return { ok: false, reason: "replayed_jti" };
     }
-    seenBotSyncJtis.set(jti, payload.exp);
+
+    setBoundedMapEntry(seenBotSyncJtis, jti, payload.exp * 1000, MAX_REPLAY_JTI_ENTRIES, {
+        nowMs: replayCutoffMs,
+        getExpiresAt: (expMs) => expMs,
+    });
     return { ok: true, sub, jti };
+}
+
+async function readInternalJsonObjectBody(event: H3Event): Promise<Record<string, unknown>> {
+    const rawBody: unknown = await readBody(event);
+    if (!isRecord(rawBody)) {
+        throw new HTTPError({ status: 400, message: "Request body must be a JSON object." });
+    }
+    return rawBody;
+}
+
+/**
+ * Verifies a GitHub Actions OIDC Bearer request and parses its JSON object body.
+ */
+export async function requireGitHubActionsOidcRequest(event: H3Event): Promise<{
+    env: EnvRecord;
+    verified: Extract<GitHubActionsOidcResult, { ok: true }>;
+    body: Record<string, unknown>;
+}> {
+    const env = getRuntimeEnv(event);
+    const oidcConfig = resolveGitHubActionsOidcConfig(env);
+    if (!oidcConfig) {
+        throw new HTTPError({
+            status: 503,
+            message: "GitHub Actions OIDC verification is not configured.",
+        });
+    }
+
+    const token = extractBearerToken(event.req.headers);
+    if (!token) {
+        throw new HTTPError({ status: 401, message: "Missing OIDC Bearer token." });
+    }
+    const verified = await verifyGitHubActionsOidcJwt(token, oidcConfig);
+    if (!verified.ok) {
+        throw new HTTPError({
+            status: 403,
+            message: `OIDC token rejected (${verified.reason}).`,
+        });
+    }
+
+    return {
+        env,
+        verified,
+        body: await readInternalJsonObjectBody(event),
+    };
+}
+
+/**
+ * Verifies a Go Bot ES256 sync Bearer request and parses its JSON object body.
+ */
+export async function requireBotSyncRequest(
+    event: H3Event,
+    expectedSubject: string,
+): Promise<{
+    env: EnvRecord;
+    verified: Extract<BotSyncJwtResult, { ok: true }>;
+    body: Record<string, unknown>;
+}> {
+    const env = getRuntimeEnv(event);
+    const publicKeyPem = readEnvString(env, "BOT_SYNC_PUBLIC_KEY");
+    if (!publicKeyPem) {
+        throw new HTTPError({
+            status: 503,
+            message: "BOT_SYNC_PUBLIC_KEY is not configured.",
+        });
+    }
+
+    const token = extractBearerToken(event.req.headers);
+    if (!token) {
+        throw new HTTPError({ status: 401, message: "Missing Bearer token." });
+    }
+    const verified = await verifyBotSyncEs256Jwt(token, publicKeyPem, { expectedSubject });
+    if (!verified.ok) {
+        throw new HTTPError({
+            status: 403,
+            message: `Bot sync token rejected (${verified.reason}).`,
+        });
+    }
+
+    return {
+        env,
+        verified,
+        body: await readInternalJsonObjectBody(event),
+    };
 }

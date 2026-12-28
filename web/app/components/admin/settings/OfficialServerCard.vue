@@ -3,11 +3,17 @@ import type {
     AdminOfficialServerResponse,
     AdminOfficialServerUpdatePayload,
     OfficialServerChannelOption,
+    OfficialServerChannelStatus,
     OfficialServerGuildOption,
 } from "~~/shared/types/voicett";
 import { formatDateTime, formatNumber } from "~~/shared/utils/format";
 
 const NONE_CHANNEL = "__none__";
+const ROLE_LABELS: Record<string, string> = {
+    owner: "Owner",
+    administrator: "Administrator",
+    manage_guild: "Manage Server",
+};
 
 const props = withDefaults(
     defineProps<{
@@ -44,7 +50,6 @@ const autoCrosspost = ref<boolean>(true);
 const hydrated = ref(false);
 
 const pickerOpen = ref(false);
-const guildSearch = ref("");
 const confirmDisconnect = ref(false);
 
 function toSelectValue(id: string | undefined): string {
@@ -81,23 +86,16 @@ const isDirty = computed(() => {
 });
 
 watch(
-    () => props.data,
-    (next) => {
+    [() => props.data, () => props.syncVersion],
+    ([next, nextSync], [, prevSync]) => {
         if (!next) {
             return;
         }
-        if (!hydrated.value || !isDirty.value) {
+        if (nextSync !== prevSync || !hydrated.value || !isDirty.value) {
             hydrateFromServer(next);
         }
     },
     { immediate: true },
-);
-
-watch(
-    () => props.syncVersion,
-    () => {
-        hydrateFromServer(props.data);
-    },
 );
 
 const eligibleGuilds = computed(() => props.data?.eligible_guilds ?? []);
@@ -111,18 +109,7 @@ const activeGuild = computed<OfficialServerGuildOption | null>(() => {
     if (fromList) {
         return fromList;
     }
-    if (props.data?.selected_guild?.id === gid) {
-        return props.data.selected_guild;
-    }
-    return null;
-});
-
-const filteredGuilds = computed(() => {
-    const q = guildSearch.value.trim().toLowerCase();
-    if (!q) {
-        return eligibleGuilds.value;
-    }
-    return eligibleGuilds.value.filter((g) => g.name.toLowerCase().includes(q) || g.id.includes(q));
+    return props.data?.selected_guild?.id === gid ? props.data.selected_guild : null;
 });
 
 const channelsForSelectedGuild = computed<OfficialServerChannelOption[]>(() => {
@@ -153,76 +140,53 @@ function formatChannelOptionLabel(ch: OfficialServerChannelOption, isAnnounce: b
     return missing.length > 0 ? `${base} (missing ${missing.join(", ")})` : base;
 }
 
-const reviewChannelItems = computed<Array<{ label: string; value: string }>>(() => {
+function buildChannelItems(
+    selectedVal: string,
+    isAnnounce: boolean,
+    savedStatus: OfficialServerChannelStatus | undefined,
+): Array<{ label: string; value: string }> {
     const items: Array<{ label: string; value: string }> = [
         { label: "None (disabled)", value: NONE_CHANNEL },
     ];
     const seen = new Set<string>();
     for (const ch of channelsForSelectedGuild.value) {
         seen.add(ch.id);
-        items.push({ label: formatChannelOptionLabel(ch, false), value: ch.id });
+        items.push({ label: formatChannelOptionLabel(ch, isAnnounce), value: ch.id });
     }
-    const currentVal = fromSelectValue(reviewChannelId.value);
+    const currentVal = fromSelectValue(selectedVal);
     if (currentVal && !seen.has(currentVal)) {
         const knownName =
-            props.data?.readiness.review_channel.channel_id === currentVal &&
-            props.data.readiness.review_channel.channel_name
-                ? `#${props.data.readiness.review_channel.channel_name}`
+            savedStatus?.channel_id === currentVal && savedStatus.channel_name
+                ? `#${savedStatus.channel_name}`
                 : currentVal;
         items.push({ label: `${knownName} (saved)`, value: currentVal });
     }
     return items;
-});
+}
 
-const announceChannelItems = computed<Array<{ label: string; value: string }>>(() => {
-    const items: Array<{ label: string; value: string }> = [
-        { label: "None (disabled)", value: NONE_CHANNEL },
-    ];
-    const seen = new Set<string>();
-    for (const ch of channelsForSelectedGuild.value) {
-        seen.add(ch.id);
-        items.push({ label: formatChannelOptionLabel(ch, true), value: ch.id });
-    }
-    const currentVal = fromSelectValue(announceChannelId.value);
-    if (currentVal && !seen.has(currentVal)) {
-        const knownName =
-            props.data?.readiness.announce_channel.channel_id === currentVal &&
-            props.data.readiness.announce_channel.channel_name
-                ? `#${props.data.readiness.announce_channel.channel_name}`
-                : currentVal;
-        items.push({ label: `${knownName} (saved)`, value: currentVal });
-    }
-    return items;
-});
+const reviewChannelItems = computed(() =>
+    buildChannelItems(reviewChannelId.value, false, props.data?.readiness.review_channel),
+);
 
-const selectedReviewChannel = computed<OfficialServerChannelOption | null>(() => {
-    const id = fromSelectValue(reviewChannelId.value);
+const announceChannelItems = computed(() =>
+    buildChannelItems(announceChannelId.value, true, props.data?.readiness.announce_channel),
+);
+
+function findSelectedChannel(selectVal: string): OfficialServerChannelOption | null {
+    const id = fromSelectValue(selectVal);
     return id ? (channelsForSelectedGuild.value.find((ch) => ch.id === id) ?? null) : null;
-});
+}
 
-const selectedAnnounceChannel = computed<OfficialServerChannelOption | null>(() => {
-    const id = fromSelectValue(announceChannelId.value);
-    return id ? (channelsForSelectedGuild.value.find((ch) => ch.id === id) ?? null) : null;
-});
+const selectedReviewChannel = computed(() => findSelectedChannel(reviewChannelId.value));
+const selectedAnnounceChannel = computed(() => findSelectedChannel(announceChannelId.value));
 
 function formatRoleLabel(role: OfficialServerGuildOption["permission_role"]): string {
-    switch (role) {
-        case "owner":
-            return "Owner";
-        case "administrator":
-            return "Administrator";
-        case "manage_guild":
-            return "Manage Server";
-        default:
-            return "Configured";
-    }
+    return ROLE_LABELS[role] ?? "Configured";
 }
 
 function handlePickGuild(guild: OfficialServerGuildOption): void {
     const changed = selectedGuildId.value !== guild.id;
     selectedGuildId.value = guild.id;
-    pickerOpen.value = false;
-    guildSearch.value = "";
     confirmDisconnect.value = false;
     if (changed) {
         if (props.data?.settings.guild_id === guild.id) {
@@ -280,133 +244,126 @@ interface ReadinessRow {
     note?: string;
 }
 
+function buildChannelReadinessRow(opts: {
+    label: string;
+    channelId: string;
+    selected: OfficialServerChannelOption | null;
+    saved: OfficialServerChannelStatus;
+    unsetNote: string;
+    savedReadyNote: string;
+    formatSelected: (
+        ch: OfficialServerChannelOption,
+        missing: string[],
+    ) => { detail: string; note: string };
+}): ReadinessRow {
+    if (!opts.channelId) {
+        return {
+            label: opts.label,
+            detail: "Not set",
+            dotClass: "bg-neutral-400 dark:bg-neutral-600",
+            note: opts.unsetNote,
+        };
+    }
+    if (opts.selected) {
+        const missing: string[] = [];
+        if (!opts.selected.can_view) {
+            missing.push("View Channel");
+        }
+        if (!opts.selected.can_send) {
+            missing.push("Send Messages");
+        }
+        const formatted = opts.formatSelected(opts.selected, missing);
+        return {
+            label: opts.label,
+            detail: formatted.detail,
+            dotClass: missing.length === 0 ? "bg-emerald-500" : "bg-amber-500",
+            note: formatted.note,
+        };
+    }
+    if (opts.saved.channel_id === opts.channelId) {
+        return {
+            label: opts.label,
+            detail: opts.saved.channel_name ? `#${opts.saved.channel_name}` : opts.channelId,
+            dotClass: opts.saved.ready ? "bg-emerald-500" : "bg-amber-500",
+            note:
+                opts.saved.warning ||
+                (opts.saved.missing_permissions.length > 0
+                    ? `Missing: ${opts.saved.missing_permissions.join(", ")}`
+                    : opts.savedReadyNote),
+        };
+    }
+    return {
+        label: opts.label,
+        detail: opts.channelId,
+        dotClass: "bg-amber-500",
+        note: "Channel not found in current server channel list.",
+    };
+}
+
 const readinessRows = computed<ReadinessRow[]>(() => {
     const d = props.data;
     if (!d) {
         return [];
     }
-    const rows: ReadinessRow[] = [];
-
-    rows.push({
-        label: "Discord gateway",
-        detail: d.discord_connected ? "Connected" : "Offline",
-        dotClass: d.discord_connected ? "bg-emerald-500" : "bg-amber-500",
-    });
-
-    if (!selectedGuildId.value) {
-        rows.push({
-            label: "Official server",
-            detail: "Not configured",
-            dotClass: "bg-neutral-400 dark:bg-neutral-600",
-        });
-    } else {
-        const joined = activeGuild.value?.bot_joined ?? d.readiness.guild_joined;
-        rows.push({
-            label: "Official server",
-            detail: joined ? activeGuild.value?.name || "Joined" : "Bot not in server",
-            dotClass: joined ? "bg-emerald-500" : "bg-rose-500",
-        });
-    }
-
-    const revId = fromSelectValue(reviewChannelId.value);
-    if (!revId) {
-        rows.push({
+    const rows: ReadinessRow[] = [
+        {
+            label: "Discord gateway",
+            detail: d.discord_connected ? "Connected" : "Offline",
+            dotClass: d.discord_connected ? "bg-emerald-500" : "bg-amber-500",
+        },
+        selectedGuildId.value
+            ? (() => {
+                  const joined = activeGuild.value?.bot_joined ?? d.readiness.guild_joined;
+                  return {
+                      label: "Official server",
+                      detail: joined ? activeGuild.value?.name || "Joined" : "Bot not in server",
+                      dotClass: joined ? "bg-emerald-500" : "bg-rose-500",
+                  };
+              })()
+            : {
+                  label: "Official server",
+                  detail: "Not configured",
+                  dotClass: "bg-neutral-400 dark:bg-neutral-600",
+              },
+        buildChannelReadinessRow({
             label: "Review channel",
-            detail: "Not set",
-            dotClass: "bg-neutral-400 dark:bg-neutral-600",
-            note: "AI draft reviews and Gemini failure alerts will stay in Web Admin only.",
-        });
-    } else if (selectedReviewChannel.value) {
-        const ch = selectedReviewChannel.value;
-        const missing: string[] = [];
-        if (!ch.can_view) {
-            missing.push("View Channel");
-        }
-        if (!ch.can_send) {
-            missing.push("Send Messages");
-        }
-        rows.push({
-            label: "Review channel",
-            detail: `#${ch.name}`,
-            dotClass: missing.length === 0 ? "bg-emerald-500" : "bg-amber-500",
-            note:
-                missing.length > 0
-                    ? `Missing bot permissions: ${missing.join(", ")}`
-                    : "Ready for draft reviews and failure alerts.",
-        });
-    } else if (d.readiness.review_channel.channel_id === revId) {
-        const st = d.readiness.review_channel;
-        rows.push({
-            label: "Review channel",
-            detail: st.channel_name ? `#${st.channel_name}` : revId,
-            dotClass: st.ready ? "bg-emerald-500" : "bg-amber-500",
-            note:
-                st.warning ||
-                (st.missing_permissions.length > 0
-                    ? `Missing: ${st.missing_permissions.join(", ")}`
-                    : "Ready for draft reviews and failure alerts."),
-        });
-    } else {
-        rows.push({
-            label: "Review channel",
-            detail: revId,
-            dotClass: "bg-amber-500",
-            note: "Channel not found in current server channel list.",
-        });
-    }
-
-    const annId = fromSelectValue(announceChannelId.value);
-    if (!annId) {
-        rows.push({
+            channelId: fromSelectValue(reviewChannelId.value),
+            selected: selectedReviewChannel.value,
+            saved: d.readiness.review_channel,
+            unsetNote: "AI draft reviews and Gemini failure alerts will stay in Web Admin only.",
+            savedReadyNote: "Ready for draft reviews and failure alerts.",
+            formatSelected: (ch, missing) => ({
+                detail: `#${ch.name}`,
+                note:
+                    missing.length > 0
+                        ? `Missing bot permissions: ${missing.join(", ")}`
+                        : "Ready for draft reviews and failure alerts.",
+            }),
+        }),
+        buildChannelReadinessRow({
             label: "Announcement channel",
-            detail: "Not set",
-            dotClass: "bg-neutral-400 dark:bg-neutral-600",
-            note: "Published updates will skip posting to Discord #announcements.",
-        });
-    } else if (selectedAnnounceChannel.value) {
-        const ch = selectedAnnounceChannel.value;
-        const missing: string[] = [];
-        if (!ch.can_view) {
-            missing.push("View Channel");
-        }
-        if (!ch.can_send) {
-            missing.push("Send Messages");
-        }
-        const isRegularTextWithCrosspost = autoCrosspost.value && ch.type !== "announcement";
-        rows.push({
-            label: "Announcement channel",
-            detail: ch.type === "announcement" ? `#${ch.name} (News)` : `#${ch.name}`,
-            dotClass: missing.length === 0 ? "bg-emerald-500" : "bg-amber-500",
-            note:
-                missing.length > 0
-                    ? `Missing bot permissions: ${missing.join(", ")}`
-                    : isRegularTextWithCrosspost
-                      ? "Standard text channel. Crosspost runs only on Discord Announcement channels."
-                      : autoCrosspost.value
-                        ? "Ready with automatic crosspost enabled."
-                        : "Ready (auto-crosspost disabled).",
-        });
-    } else if (d.readiness.announce_channel.channel_id === annId) {
-        const st = d.readiness.announce_channel;
-        rows.push({
-            label: "Announcement channel",
-            detail: st.channel_name ? `#${st.channel_name}` : annId,
-            dotClass: st.ready ? "bg-emerald-500" : "bg-amber-500",
-            note:
-                st.warning ||
-                (st.missing_permissions.length > 0
-                    ? `Missing: ${st.missing_permissions.join(", ")}`
-                    : "Ready for release announcements."),
-        });
-    } else {
-        rows.push({
-            label: "Announcement channel",
-            detail: annId,
-            dotClass: "bg-amber-500",
-            note: "Channel not found in current server channel list.",
-        });
-    }
-
+            channelId: fromSelectValue(announceChannelId.value),
+            selected: selectedAnnounceChannel.value,
+            saved: d.readiness.announce_channel,
+            unsetNote: "Published updates will skip posting to Discord #announcements.",
+            savedReadyNote: "Ready for release announcements.",
+            formatSelected: (ch, missing) => {
+                const isRegularTextWithCrosspost =
+                    autoCrosspost.value && ch.type !== "announcement";
+                return {
+                    detail: ch.type === "announcement" ? `#${ch.name} (News)` : `#${ch.name}`,
+                    note:
+                        missing.length > 0
+                            ? `Missing bot permissions: ${missing.join(", ")}`
+                            : isRegularTextWithCrosspost
+                              ? "Standard text channel. Crosspost runs only on Discord Announcement channels."
+                              : autoCrosspost.value
+                                ? "Ready with automatic crosspost enabled."
+                                : "Ready (auto-crosspost disabled).",
+                };
+            },
+        }),
+    ];
     return rows;
 });
 </script>
@@ -689,9 +646,7 @@ const readinessRows = computed<ReadinessRow[]>(() => {
             <div class="xl:sticky xl:top-6">
                 <AdminCard title="Delivery readiness">
                     <div v-if="props.loading && !props.data" class="space-y-3" aria-hidden="true">
-                        <USkeleton class="h-10 w-full rounded-lg" />
-                        <USkeleton class="h-10 w-full rounded-lg" />
-                        <USkeleton class="h-10 w-full rounded-lg" />
+                        <USkeleton v-for="n in 3" :key="n" class="h-10 w-full rounded-lg" />
                     </div>
 
                     <div v-else class="divide-y divide-neutral-100 dark:divide-neutral-900">
@@ -734,69 +689,11 @@ const readinessRows = computed<ReadinessRow[]>(() => {
             </div>
         </div>
 
-        <UModal
+        <AdminSettingsOfficialServerPickerModal
             v-model:open="pickerOpen"
-            title="Select official Discord server"
-            description="Only servers where voicett is currently installed and you hold Owner, Administrator, or Manage Server permissions are listed."
-            :ui="{ content: 'max-w-lg' }"
-        >
-            <template #body>
-                <div class="space-y-3">
-                    <UInput
-                        v-model="guildSearch"
-                        icon="i-ph-magnifying-glass"
-                        placeholder="Filter servers by name or ID..."
-                        size="sm"
-                        class="w-full"
-                    />
-
-                    <div
-                        v-if="filteredGuilds.length === 0"
-                        class="py-6 text-center text-[13px]/5 text-neutral-500 dark:text-neutral-400"
-                    >
-                        No matching servers found.
-                    </div>
-
-                    <ul
-                        v-else
-                        class="max-h-72 divide-y divide-neutral-100 overflow-y-auto dark:divide-neutral-900"
-                    >
-                        <li v-for="guild in filteredGuilds" :key="guild.id">
-                            <button
-                                type="button"
-                                class="flex w-full cursor-pointer items-center justify-between gap-3 py-2.5 text-left transition-colors duration-150 hover:bg-neutral-50 focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-neutral-950 dark:hover:bg-neutral-900/60 dark:focus-visible:outline-white"
-                                @click="handlePickGuild(guild)"
-                            >
-                                <div class="flex min-w-0 items-center gap-3">
-                                    <UAvatar :src="guild.icon_url" :alt="guild.name" size="sm" />
-                                    <div class="min-w-0">
-                                        <p
-                                            class="truncate text-[13px]/5 font-medium text-neutral-950 dark:text-white"
-                                        >
-                                            {{ guild.name }}
-                                        </p>
-                                        <p
-                                            class="flex items-center gap-x-2 text-[12px]/4 text-neutral-500 dark:text-neutral-400"
-                                        >
-                                            <code class="font-id">{{ guild.id }}</code>
-                                            <span aria-hidden="true">·</span>
-                                            <span>{{
-                                                formatRoleLabel(guild.permission_role)
-                                            }}</span>
-                                        </p>
-                                    </div>
-                                </div>
-
-                                <UIcon
-                                    v-if="selectedGuildId === guild.id"
-                                    name="i-ph-check"
-                                    class="size-4 shrink-0 text-neutral-950 dark:text-white"
-                                />
-                            </button>
-                        </li>
-                    </ul>
-                </div>
-            </template>
-        </UModal>
+            :guilds="eligibleGuilds"
+            :selected-guild-id="selectedGuildId"
+            @select="handlePickGuild"
+        />
     </div>
 </template>

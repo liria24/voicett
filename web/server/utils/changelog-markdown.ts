@@ -8,41 +8,13 @@ import type {
 } from "comark/core";
 import linkify from "comark/plugins/linkify";
 import security from "comark/plugins/security";
-import { renderHtmlFromDocument } from "comark/render/html";
 
+import { ALLOWED_CHANGELOG_TAGS } from "../../shared/constants/domain";
 import type { ChangelogMarkdownNode } from "../../shared/types/voicett";
 import { sanitizeExternalMarkdownHref } from "../../shared/utils/feedback-markdown";
 
-const ALLOWED_CHANGELOG_TAGS = [
-    "a",
-    "blockquote",
-    "br",
-    "code",
-    "del",
-    "em",
-    "h1",
-    "h2",
-    "h3",
-    "h4",
-    "h5",
-    "h6",
-    "hr",
-    "li",
-    "ol",
-    "p",
-    "pre",
-    "s",
-    "strong",
-    "sub",
-    "sup",
-    "table",
-    "tbody",
-    "td",
-    "th",
-    "thead",
-    "tr",
-    "ul",
-];
+const ALLOWED_CHANGELOG_TAG_LIST = [...ALLOWED_CHANGELOG_TAGS];
+const ALLOWED_CHANGELOG_TAG_SET = new Set<string>(ALLOWED_CHANGELOG_TAGS);
 
 const configureChangelogMarkdownIt: MarkdownExitPlugin = (md) => {
     // Disallow raw HTML blocks/inline tags so release notes cannot inject unverified HTML.
@@ -91,7 +63,7 @@ const changelogParser = createMarkdownParser({
         linkify(),
         changelogHardeningPlugin,
         security({
-            allowedTags: ALLOWED_CHANGELOG_TAGS,
+            allowedTags: ALLOWED_CHANGELOG_TAG_LIST,
             allowedProtocols: ["http", "https"],
             allowedLinkPrefixes: ["http://", "https://"],
             allowDataImages: false,
@@ -107,6 +79,9 @@ function sanitizeAstNode(node: ComarkNode): ChangelogMarkdownNode | null {
         return null;
     }
     const [tag, rawProps = {}, ...rawChildren] = node;
+    if (!ALLOWED_CHANGELOG_TAG_SET.has(tag)) {
+        return null;
+    }
     const safeProps: Record<string, unknown> = {};
 
     if (tag === "a") {
@@ -114,11 +89,15 @@ function sanitizeAstNode(node: ComarkNode): ChangelogMarkdownNode | null {
             typeof rawProps.href === "string" ? sanitizeExternalMarkdownHref(rawProps.href) : null;
         if (href) {
             safeProps.href = href;
+            if (typeof rawProps.title === "string" && rawProps.title.trim()) {
+                safeProps.title = rawProps.title.trim();
+            }
         }
-        if (typeof rawProps.title === "string" && rawProps.title.trim()) {
-            safeProps.title = rawProps.title.trim();
-        }
-    } else if (tag === "ol" && typeof rawProps.start === "number") {
+    } else if (
+        tag === "ol" &&
+        typeof rawProps.start === "number" &&
+        Number.isFinite(rawProps.start)
+    ) {
         safeProps.start = rawProps.start;
     }
 
@@ -152,8 +131,6 @@ export async function parseChangelogMarkdownNodes(
     }
     return out;
 }
-
-const ALLOWED_CHANGELOG_TAG_SET = new Set(ALLOWED_CHANGELOG_TAGS);
 
 function escapeHtmlText(raw: string): string {
     return raw
@@ -205,25 +182,9 @@ export function renderChangelogNodesToHtml(nodes: readonly ChangelogMarkdownNode
     return nodes.map(serializeAstNodeHtml).join("");
 }
 
+/**
+ * Parses and serializes changelog Markdown to safe HTML via the unified AST sanitizer/serializer.
+ */
 export async function renderChangelogMarkdownHtml(markdown: string): Promise<string> {
-    const trimmed = markdown.trim();
-    if (!trimmed) {
-        return "";
-    }
-    const doc: ComarkDocument = await changelogParser(trimmed);
-    return renderHtmlFromDocument(doc, {
-        components: {
-            a: async ([, attrs, ...children], { render }) => {
-                const safeHref =
-                    typeof attrs.href === "string"
-                        ? sanitizeExternalMarkdownHref(attrs.href)
-                        : null;
-                const inner = await render(children);
-                if (!safeHref) {
-                    return inner;
-                }
-                return `<a href="${escapeHtmlText(safeHref)}" rel="noopener noreferrer">${inner}</a>`;
-            },
-        },
-    });
+    return renderChangelogNodesToHtml(await parseChangelogMarkdownNodes(markdown));
 }

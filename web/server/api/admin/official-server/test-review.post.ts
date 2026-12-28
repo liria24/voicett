@@ -10,7 +10,7 @@ export default defineAdminApiHandler(
                 throw createAdminHttpError(
                     400,
                     "test_review_failed",
-                    err.message || "Unable to send test notification to review channel.",
+                    "Unable to send test notification to review channel.",
                 );
             }
             throw err;
