@@ -35,8 +35,4 @@ export {
     updateVoicettPresence,
     upsertVoicettChangelogBySlug,
 } from "./voicett/endpoints";
-export {
-    type FetchLike,
-    resetVoicettCacheForTest,
-    type VoicettRequestOptions,
-} from "./voicett/transport";
+export { resetVoicettCacheForTest, type VoicettRequestOptions } from "./voicett/transport";

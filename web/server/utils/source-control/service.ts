@@ -1,4 +1,4 @@
-import type { FetchLike as ForgeFetchLike, ForgeProvider } from "forges";
+import type { ForgeProvider } from "vite-hub/forge";
 
 import type {
     SecurityScannerStatus,
@@ -14,6 +14,7 @@ import type {
 import { sortSecurityAlertsBySeverity } from "../../../shared/utils/security-alerts";
 import { getEdgeCache } from "../edge-cache";
 import type { EnvRecord } from "../env";
+import type { FetchLike } from "../http-client";
 import {
     readSwrCache,
     resetSourceControlTierCacheForTest,
@@ -23,6 +24,7 @@ import {
 import {
     buildSnapshotCacheKey,
     createGitHubUserAgentFetch,
+    groupReposByOwner,
     resolveSourceControlConfig,
     SOURCE_CONTROL_CACHE_TTL_MS,
     SOURCE_CONTROL_DEGRADED_CACHE_TTL_MS,
@@ -40,7 +42,6 @@ import {
 import { fetchOwnerReposViaGraphQL } from "./github-graphql";
 import { fetchRepoActionsRunsRest, fetchRepoRestSecurityAlerts } from "./github-rest";
 import { aggregateScannerStatuses, getErrorName, sortCiRunsDesc, sortThreadsDesc } from "./mappers";
-import { fetchSingleRepoViaProvider } from "./provider-adapter";
 import {
     clearRepoCommonCaches,
     commonRepoCacheKey,
@@ -56,8 +57,7 @@ export interface FetchSourceControlOptions {
     revalidate?: boolean;
     nowMs?: number;
     waitUntil?: (promise: Promise<unknown>) => void;
-    provider?: ForgeProvider;
-    fetchImpl?: ForgeFetchLike;
+    fetchImpl?: FetchLike;
 }
 
 export interface CreateRepositoryIssueInput {
@@ -138,6 +138,274 @@ export async function readCachedSourceControlSnapshot(
     };
 }
 
+interface OwnerGroupFetchResult {
+    summariesByRepo: Map<string, SourceControlRepoSummary>;
+    pullRequests: SourceControlThreadItem[];
+    issues: SourceControlThreadItem[];
+    ciRuns: SourceControlCiRunItem[];
+    securityAlerts: SourceControlSecurityAlert[];
+    securitySources: SecurityScannerStatus[];
+    errors: string[];
+    rateLimit?: SourceControlRateLimit;
+}
+
+async function fetchOwnerGroupData(
+    ownerRepos: readonly RepoSlug[],
+    config: SourceControlConfig,
+    state: SourceControlThreadState,
+    fetchedAt: string,
+    nowMs: number,
+    fetchImpl: FetchLike,
+    edgeCache: Cache | null,
+    options?: FetchSourceControlOptions,
+): Promise<OwnerGroupFetchResult> {
+    const summariesByRepo = new Map<string, SourceControlRepoSummary>();
+    const pullRequests: SourceControlThreadItem[] = [];
+    const issues: SourceControlThreadItem[] = [];
+    const ciRuns: SourceControlCiRunItem[] = [];
+    const securityAlerts: SourceControlSecurityAlert[] = [];
+    const securitySources: SecurityScannerStatus[] = [];
+    const errors: string[] = [];
+
+    const firstRepo = ownerRepos[0]!;
+    let token: string;
+    let installationId: number;
+    try {
+        const auth = await getCachedInstallationAuth(config, {
+            fetchImpl: options?.fetchImpl,
+            waitUntil: options?.waitUntil,
+            nowMs,
+            repo: firstRepo,
+        });
+        token = auth.token;
+        installationId = auth.installationId;
+    } catch (err) {
+        console.warn(
+            "[source-control] failed to authenticate owner installation",
+            firstRepo.owner,
+            err,
+        );
+        const msg =
+            err instanceof SourceControlError && err.code === "github_app_not_installed"
+                ? err.message
+                : `Failed to authenticate for ${firstRepo.owner}`;
+        for (const repo of ownerRepos) {
+            summariesByRepo.set(repo.fullName, {
+                owner: repo.owner,
+                name: repo.name,
+                full_name: repo.fullName,
+                url: `https://github.com/${repo.fullName}`,
+                available: false,
+                error: msg,
+                pull_request_count: 0,
+                issue_count: 0,
+                security_alert_count: 0,
+            });
+            errors.push(`${repo.name}: ${msg}`);
+        }
+        return {
+            summariesByRepo,
+            pullRequests,
+            issues,
+            ciRuns,
+            securityAlerts,
+            securitySources,
+            errors,
+        };
+    }
+
+    const cachedCommonByRepo = new Map<string, CommonRepoSlice | null>();
+    if (options?.refresh === true) {
+        for (const repo of ownerRepos) {
+            cachedCommonByRepo.set(repo.fullName, null);
+        }
+    } else {
+        const loaded = await Promise.all(
+            ownerRepos.map(async (repo) => ({
+                fullName: repo.fullName,
+                slice: await readCommonRepoCache(
+                    commonRepoCacheKey(config.appId, repo.fullName),
+                    edgeCache,
+                    nowMs,
+                ),
+            })),
+        );
+        for (const entry of loaded) {
+            cachedCommonByRepo.set(entry.fullName, entry.slice);
+        }
+    }
+
+    const uncachedCommonRepos = ownerRepos.filter((repo) => !cachedCommonByRepo.get(repo.fullName));
+    const restFetchImpl = createConditionalGitHubRestFetch(
+        config.appId!,
+        installationId,
+        options?.fetchImpl,
+    );
+
+    const [gqlResult, restCommonList] = await Promise.all([
+        fetchOwnerReposViaGraphQL(
+            ownerRepos,
+            state,
+            uncachedCommonRepos.length > 0,
+            token,
+            fetchImpl,
+        ),
+        Promise.all(
+            uncachedCommonRepos.map(async (repo) => {
+                const [ciRes, codeScanRes, secretScanRes] = await Promise.all([
+                    fetchRepoActionsRunsRest(repo, token, restFetchImpl),
+                    fetchRepoRestSecurityAlerts(
+                        repo,
+                        "code_scanning",
+                        token,
+                        restFetchImpl,
+                        edgeCache,
+                        nowMs,
+                        options?.waitUntil,
+                    ),
+                    fetchRepoRestSecurityAlerts(
+                        repo,
+                        "secret",
+                        token,
+                        restFetchImpl,
+                        edgeCache,
+                        nowMs,
+                        options?.waitUntil,
+                    ),
+                ]);
+                return { repo, ciRes, codeScanRes, secretScanRes };
+            }),
+        ),
+    ]);
+
+    const restByRepo = new Map(restCommonList.map((entry) => [entry.repo.fullName, entry]));
+
+    for (const repo of ownerRepos) {
+        const gqlRepo = gqlResult.repos.get(repo.fullName);
+        const cachedCommon = cachedCommonByRepo.get(repo.fullName) ?? null;
+        const rest = restByRepo.get(repo.fullName);
+
+        const baseInfo: SourceControlRepoInfo = gqlRepo?.info ??
+            cachedCommon?.repo ?? {
+                owner: repo.owner,
+                name: repo.name,
+                full_name: repo.fullName,
+                url: `https://github.com/${repo.fullName}`,
+            };
+
+        const repoPrs = gqlRepo?.pullRequests ?? [];
+        const repoIssues = gqlRepo?.issues ?? [];
+        const repoErrs: string[] = [];
+        if (gqlResult.fatalError) {
+            repoErrs.push(gqlResult.fatalError);
+        }
+        if (gqlRepo?.error) {
+            repoErrs.push(gqlRepo.error);
+        }
+
+        let repoCiRuns: SourceControlCiRunItem[];
+        let repoAlerts: SourceControlSecurityAlert[];
+        let repoSources: SecurityScannerStatus[];
+        let ciOk: boolean;
+
+        if (cachedCommon && !rest) {
+            repoCiRuns = cachedCommon.ci_runs;
+            repoAlerts = cachedCommon.security_alerts;
+            repoSources = cachedCommon.security_sources;
+            ciOk = cachedCommon.ci_ok;
+        } else {
+            repoCiRuns = rest?.ciRes.runs ?? [];
+            ciOk = rest?.ciRes.ok ?? false;
+            if (rest?.ciRes.error) {
+                repoErrs.push(rest.ciRes.error);
+            }
+            repoAlerts = sortSecurityAlertsBySeverity([
+                ...(gqlRepo?.dependabotAlerts ?? []),
+                ...(rest?.codeScanRes.alerts ?? []),
+                ...(rest?.secretScanRes.alerts ?? []),
+            ]);
+            repoSources = [
+                gqlRepo?.dependabotStatus ?? {
+                    source: "github_dependabot",
+                    status: "unavailable",
+                    count: 0,
+                },
+                rest?.codeScanRes.status ?? {
+                    source: "github_code_scanning",
+                    status: "unavailable",
+                    count: 0,
+                },
+                rest?.secretScanRes.status ?? {
+                    source: "github_secret_scanning",
+                    status: "unavailable",
+                    count: 0,
+                },
+            ];
+
+            if (!gqlResult.fatalError && (!gqlRepo?.error || ciOk)) {
+                const hasCommonError =
+                    Boolean(gqlRepo?.error) ||
+                    Boolean(rest?.ciRes.error) ||
+                    repoSources.some((s) => s.status === "error");
+                writeCommonRepoCache(
+                    commonRepoCacheKey(config.appId, repo.fullName),
+                    {
+                        fetched_at: fetchedAt,
+                        repo: baseInfo,
+                        repo_ok: Boolean(gqlRepo && !gqlRepo.error),
+                        ci_runs: repoCiRuns,
+                        ci_ok: ciOk,
+                        ci_rate_limit: gqlResult.rateLimit,
+                        security_alerts: repoAlerts,
+                        security_sources: repoSources,
+                        errors: [],
+                    },
+                    hasCommonError
+                        ? SOURCE_CONTROL_DEGRADED_CACHE_TTL_MS
+                        : SOURCE_CONTROL_CACHE_TTL_MS,
+                    edgeCache,
+                    nowMs,
+                    options?.waitUntil,
+                );
+            }
+        }
+
+        const available = Boolean((gqlRepo && !gqlRepo.error) || ciOk);
+        const errorText = repoErrs.length > 0 ? repoErrs.join(" · ") : undefined;
+        if (errorText) {
+            errors.push(`${repo.name}: ${errorText}`);
+        }
+
+        summariesByRepo.set(repo.fullName, {
+            ...baseInfo,
+            available,
+            error: errorText,
+            pull_request_count: repoPrs.length,
+            issue_count: repoIssues.length,
+            security_alert_count: repoAlerts.length,
+            security_sources: repoSources,
+            latest_ci_state: repoCiRuns[0]?.state,
+        });
+
+        pullRequests.push(...repoPrs);
+        issues.push(...repoIssues);
+        ciRuns.push(...repoCiRuns);
+        securityAlerts.push(...repoAlerts);
+        securitySources.push(...repoSources);
+    }
+
+    return {
+        summariesByRepo,
+        pullRequests,
+        issues,
+        ciRuns,
+        securityAlerts,
+        securitySources,
+        errors,
+        rateLimit: gqlResult.rateLimit,
+    };
+}
+
 async function fetchLiveSourceControlSnapshot(
     env: EnvRecord,
     config: SourceControlConfig,
@@ -146,9 +414,25 @@ async function fetchLiveSourceControlSnapshot(
     options?: FetchSourceControlOptions,
 ): Promise<SourceControlSnapshot> {
     const fetchedAt = new Date(nowMs).toISOString();
-    const edgeCache = options?.provider || options?.fetchImpl ? null : getEdgeCache();
+    const edgeCache = options?.fetchImpl ? null : getEdgeCache();
+    const fetchImpl = createGitHubUserAgentFetch(options?.fetchImpl);
 
-    const allSummaries: SourceControlRepoSummary[] = [];
+    const groupResults = await Promise.all(
+        groupReposByOwner(config.repos).map((ownerRepos) =>
+            fetchOwnerGroupData(
+                ownerRepos,
+                config,
+                state,
+                fetchedAt,
+                nowMs,
+                fetchImpl,
+                edgeCache,
+                options,
+            ),
+        ),
+    );
+
+    const summaryByRepo = new Map<string, SourceControlRepoSummary>();
     const allPullRequests: SourceControlThreadItem[] = [];
     const allIssues: SourceControlThreadItem[] = [];
     const allCiRuns: SourceControlCiRunItem[] = [];
@@ -157,290 +441,24 @@ async function fetchLiveSourceControlSnapshot(
     const repoErrors: string[] = [];
     let rateLimit: SourceControlRateLimit | undefined;
 
-    if (options?.provider) {
-        const results = await Promise.all(
-            config.repos.map((repo) =>
-                fetchSingleRepoViaProvider(
-                    options.provider!,
-                    repo,
-                    state,
-                    fetchedAt,
-                    nowMs,
-                    options.refresh === true,
-                    config.appId,
-                ),
-            ),
-        );
-        for (const r of results) {
-            allSummaries.push(r.summary);
-            allPullRequests.push(...r.pullRequests);
-            allIssues.push(...r.issues);
-            allCiRuns.push(...r.ciRuns);
-            allSecurityAlerts.push(...r.securityAlerts);
-            allSecuritySources.push(...r.securitySources);
-            if (!rateLimit && r.rateLimit) {
-                rateLimit = r.rateLimit;
-            }
-            if (r.error) {
-                repoErrors.push(`${r.summary.name}: ${r.error}`);
-            }
+    for (const result of groupResults) {
+        for (const [key, summary] of result.summariesByRepo) {
+            summaryByRepo.set(key, summary);
         }
-    } else {
-        const fetchImpl = createGitHubUserAgentFetch(options?.fetchImpl);
-        const reposByOwner = new Map<string, RepoSlug[]>();
-        for (const repo of config.repos) {
-            const ownerKey = repo.owner.toLowerCase();
-            const bucket = reposByOwner.get(ownerKey) ?? [];
-            bucket.push(repo);
-            reposByOwner.set(ownerKey, bucket);
-        }
-
-        const summaryByRepo = new Map<string, SourceControlRepoSummary>();
-
-        await Promise.all(
-            Array.from(reposByOwner.values()).map(async (ownerRepos) => {
-                const firstRepo = ownerRepos[0]!;
-                let token: string;
-                let installationId: number;
-                try {
-                    const auth = await getCachedInstallationAuth(config, {
-                        fetchImpl: options?.fetchImpl,
-                        waitUntil: options?.waitUntil,
-                        nowMs,
-                        repo: firstRepo,
-                    });
-                    token = auth.token;
-                    installationId = auth.installationId;
-                } catch (err) {
-                    console.warn(
-                        "[source-control] failed to authenticate owner installation",
-                        firstRepo.owner,
-                        err,
-                    );
-                    const msg =
-                        err instanceof SourceControlError && err.code === "github_app_not_installed"
-                            ? err.message
-                            : `Failed to authenticate for ${firstRepo.owner}`;
-                    for (const repo of ownerRepos) {
-                        summaryByRepo.set(repo.fullName, {
-                            owner: repo.owner,
-                            name: repo.name,
-                            full_name: repo.fullName,
-                            url: `https://github.com/${repo.fullName}`,
-                            available: false,
-                            error: msg,
-                            pull_request_count: 0,
-                            issue_count: 0,
-                            security_alert_count: 0,
-                        });
-                        repoErrors.push(`${repo.name}: ${msg}`);
-                    }
-                    return;
-                }
-
-                const cachedCommonByRepo = new Map<string, CommonRepoSlice | null>();
-                if (options?.refresh === true) {
-                    for (const repo of ownerRepos) {
-                        cachedCommonByRepo.set(repo.fullName, null);
-                    }
-                } else {
-                    const loaded = await Promise.all(
-                        ownerRepos.map(async (repo) => ({
-                            fullName: repo.fullName,
-                            slice: await readCommonRepoCache(
-                                commonRepoCacheKey(config.appId, repo.fullName),
-                                edgeCache,
-                                nowMs,
-                            ),
-                        })),
-                    );
-                    for (const entry of loaded) {
-                        cachedCommonByRepo.set(entry.fullName, entry.slice);
-                    }
-                }
-
-                const uncachedCommonRepos = ownerRepos.filter(
-                    (repo) => !cachedCommonByRepo.get(repo.fullName),
-                );
-                const needDependabot = uncachedCommonRepos.length > 0;
-
-                const gqlPromise = fetchOwnerReposViaGraphQL(
-                    ownerRepos,
-                    state,
-                    needDependabot,
-                    token,
-                    fetchImpl,
-                );
-
-                const restFetchImpl = createConditionalGitHubRestFetch(
-                    config.appId!,
-                    installationId,
-                    options?.fetchImpl,
-                );
-
-                const restCommonPromise = Promise.all(
-                    uncachedCommonRepos.map(async (repo) => {
-                        const [ciRes, codeScanRes, secretScanRes] = await Promise.all([
-                            fetchRepoActionsRunsRest(repo, token, restFetchImpl),
-                            fetchRepoRestSecurityAlerts(
-                                repo,
-                                "code_scanning",
-                                token,
-                                restFetchImpl,
-                                edgeCache,
-                                nowMs,
-                                options?.waitUntil,
-                            ),
-                            fetchRepoRestSecurityAlerts(
-                                repo,
-                                "secret",
-                                token,
-                                restFetchImpl,
-                                edgeCache,
-                                nowMs,
-                                options?.waitUntil,
-                            ),
-                        ]);
-                        return { repo, ciRes, codeScanRes, secretScanRes };
-                    }),
-                );
-
-                const [gqlResult, restCommonList] = await Promise.all([
-                    gqlPromise,
-                    restCommonPromise,
-                ]);
-
-                if (gqlResult.rateLimit && !rateLimit) {
-                    rateLimit = gqlResult.rateLimit;
-                }
-
-                const restByRepo = new Map(
-                    restCommonList.map((entry) => [entry.repo.fullName, entry]),
-                );
-
-                for (const repo of ownerRepos) {
-                    const gqlRepo = gqlResult.repos.get(repo.fullName);
-                    const cachedCommon = cachedCommonByRepo.get(repo.fullName) ?? null;
-                    const rest = restByRepo.get(repo.fullName);
-
-                    const baseInfo: SourceControlRepoInfo = gqlRepo?.info ??
-                        cachedCommon?.repo ?? {
-                            owner: repo.owner,
-                            name: repo.name,
-                            full_name: repo.fullName,
-                            url: `https://github.com/${repo.fullName}`,
-                        };
-
-                    const prs = gqlRepo?.pullRequests ?? [];
-                    const issues = gqlRepo?.issues ?? [];
-                    const errors: string[] = [];
-                    if (gqlResult.fatalError) {
-                        errors.push(gqlResult.fatalError);
-                    }
-                    if (gqlRepo?.error) {
-                        errors.push(gqlRepo.error);
-                    }
-
-                    let ciRuns: SourceControlCiRunItem[];
-                    let secAlerts: SourceControlSecurityAlert[];
-                    let secSources: SecurityScannerStatus[];
-                    let ciOk: boolean;
-
-                    if (cachedCommon && !rest) {
-                        ciRuns = cachedCommon.ci_runs;
-                        secAlerts = cachedCommon.security_alerts;
-                        secSources = cachedCommon.security_sources;
-                        ciOk = cachedCommon.ci_ok;
-                    } else {
-                        ciRuns = rest?.ciRes.runs ?? [];
-                        ciOk = rest?.ciRes.ok ?? false;
-                        if (rest?.ciRes.error) {
-                            errors.push(rest.ciRes.error);
-                        }
-                        secAlerts = sortSecurityAlertsBySeverity([
-                            ...(gqlRepo?.dependabotAlerts ?? []),
-                            ...(rest?.codeScanRes.alerts ?? []),
-                            ...(rest?.secretScanRes.alerts ?? []),
-                        ]);
-                        secSources = [
-                            gqlRepo?.dependabotStatus ?? {
-                                source: "github_dependabot",
-                                status: "unavailable",
-                                count: 0,
-                            },
-                            rest?.codeScanRes.status ?? {
-                                source: "github_code_scanning",
-                                status: "unavailable",
-                                count: 0,
-                            },
-                            rest?.secretScanRes.status ?? {
-                                source: "github_secret_scanning",
-                                status: "unavailable",
-                                count: 0,
-                            },
-                        ];
-
-                        if (!gqlResult.fatalError && (!gqlRepo?.error || ciOk)) {
-                            const hasCommonError =
-                                Boolean(gqlRepo?.error) ||
-                                Boolean(rest?.ciRes.error) ||
-                                secSources.some((s) => s.status === "error");
-                            writeCommonRepoCache(
-                                commonRepoCacheKey(config.appId, repo.fullName),
-                                {
-                                    fetched_at: fetchedAt,
-                                    repo: baseInfo,
-                                    repo_ok: Boolean(gqlRepo && !gqlRepo.error),
-                                    ci_runs: ciRuns,
-                                    ci_ok: ciOk,
-                                    ci_rate_limit: gqlResult.rateLimit,
-                                    security_alerts: secAlerts,
-                                    security_sources: secSources,
-                                    errors: [],
-                                },
-                                hasCommonError
-                                    ? SOURCE_CONTROL_DEGRADED_CACHE_TTL_MS
-                                    : SOURCE_CONTROL_CACHE_TTL_MS,
-                                edgeCache,
-                                nowMs,
-                                options?.waitUntil,
-                            );
-                        }
-                    }
-
-                    const available = Boolean((gqlRepo && !gqlRepo.error) || ciOk);
-                    const errorText = errors.length > 0 ? errors.join(" · ") : undefined;
-                    if (errorText) {
-                        repoErrors.push(`${repo.name}: ${errorText}`);
-                    }
-
-                    summaryByRepo.set(repo.fullName, {
-                        ...baseInfo,
-                        available,
-                        error: errorText,
-                        pull_request_count: prs.length,
-                        issue_count: issues.length,
-                        security_alert_count: secAlerts.length,
-                        security_sources: secSources,
-                        latest_ci_state: ciRuns[0]?.state,
-                    });
-
-                    allPullRequests.push(...prs);
-                    allIssues.push(...issues);
-                    allCiRuns.push(...ciRuns);
-                    allSecurityAlerts.push(...secAlerts);
-                    allSecuritySources.push(...secSources);
-                }
-            }),
-        );
-
-        for (const repo of config.repos) {
-            const summary = summaryByRepo.get(repo.fullName);
-            if (summary) {
-                allSummaries.push(summary);
-            }
+        allPullRequests.push(...result.pullRequests);
+        allIssues.push(...result.issues);
+        allCiRuns.push(...result.ciRuns);
+        allSecurityAlerts.push(...result.securityAlerts);
+        allSecuritySources.push(...result.securitySources);
+        repoErrors.push(...result.errors);
+        if (!rateLimit && result.rateLimit) {
+            rateLimit = result.rateLimit;
         }
     }
+
+    const allSummaries = config.repos
+        .map((repo) => summaryByRepo.get(repo.fullName))
+        .filter((s): s is SourceControlRepoSummary => s !== undefined);
 
     sortThreadsDesc(allPullRequests);
     sortThreadsDesc(allIssues);
@@ -501,7 +519,7 @@ async function fetchLiveSourceControlSnapshot(
             ttlMs: isDegraded ? SOURCE_CONTROL_DEGRADED_CACHE_TTL_MS : SOURCE_CONTROL_CACHE_TTL_MS,
             staleGraceMs: SOURCE_CONTROL_STALE_GRACE_MS,
             env,
-            useEdgeCache: !options?.provider && !options?.fetchImpl,
+            useEdgeCache: !options?.fetchImpl,
             waitUntil: options?.waitUntil,
         });
     }
@@ -525,7 +543,7 @@ export async function fetchSourceControlSnapshot(
         url: `https://github.com/${config.repoFullName}`,
     };
 
-    if (!options?.provider && !config.configured) {
+    if (!config.configured) {
         return {
             configured: false,
             available: false,
@@ -563,7 +581,7 @@ export async function fetchSourceControlSnapshot(
             nowMs,
             staleGraceMs: SOURCE_CONTROL_STALE_GRACE_MS,
             env,
-            useEdgeCache: !options?.provider && !options?.fetchImpl,
+            useEdgeCache: !options?.fetchImpl,
             waitUntil: options?.waitUntil,
         });
         if (hit) {

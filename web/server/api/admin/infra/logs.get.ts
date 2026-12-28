@@ -1,6 +1,5 @@
-import { HTTPError } from "vite-hub/server";
-
-import { defineAdminApiHandler } from "../../../utils/admin-api";
+import { createAdminHttpError, defineAdminApiHandler } from "../../../utils/admin-api";
+import { requireOwnedRailwayDeploymentId } from "../../../utils/railway/infra-snapshot";
 import {
     fetchRailwayLogsSnapshot,
     normalizeInfraLogType,
@@ -8,73 +7,26 @@ import {
     normalizeLogLimit,
     normalizeOptionalIsoDate,
     validateDeploymentId,
-    verifyRailwayDeploymentOwnership,
-} from "../../../utils/infra/railway-infra";
+} from "../../../utils/railway/logs-snapshot";
 
 export default defineAdminApiHandler<Response>(
     async ({ env, query }) => {
-        const deploymentId = validateDeploymentId(query.get("deploymentId"));
-        if (!deploymentId) {
-            throw new HTTPError({
-                status: 400,
-                message: "A valid deploymentId is required.",
-                data: {
-                    error: "invalid_deployment_id",
-                    message: "A valid deploymentId is required.",
-                },
-            });
-        }
-
-        const ownership = await verifyRailwayDeploymentOwnership(env, deploymentId);
-        if (!ownership.ok) {
-            if (ownership.reason === "unconfigured") {
-                throw new HTTPError({
-                    status: 503,
-                    message: "Railway API is not configured.",
-                    data: {
-                        error: "railway_unconfigured",
-                        message: "Railway API is not configured.",
-                    },
-                });
-            }
-            if (ownership.reason === "forbidden") {
-                // Return 404 (not 403) to avoid cross-project existence oracle and auth-403 collision.
-                throw new HTTPError({
-                    status: 404,
-                    message: "Deployment was not found for the configured Railway service.",
-                    data: {
-                        error: "deployment_not_found",
-                        message: "Deployment was not found for the configured Railway service.",
-                    },
-                });
-            }
-            throw new HTTPError({
-                status: 502,
-                message: "Unable to verify Railway deployment ownership.",
-                data: {
-                    error: "deployment_check_failed",
-                    message: "Unable to verify Railway deployment ownership.",
-                },
-            });
-        }
-
-        const type = normalizeInfraLogType(query.get("type"));
-        const limit = normalizeLogLimit(query.get("limit"));
-        const filter = normalizeLogFilter(query.get("filter"));
-        const startDate = normalizeOptionalIsoDate(query.get("startDate"));
-        const endDate = normalizeOptionalIsoDate(query.get("endDate"));
-        const beforeDate = normalizeOptionalIsoDate(query.get("beforeDate"));
-        const afterDate = normalizeOptionalIsoDate(query.get("afterDate"));
+        const deploymentId = await requireOwnedRailwayDeploymentId(
+            env,
+            query.get("deploymentId"),
+            validateDeploymentId,
+            createAdminHttpError,
+        );
 
         const payload = await fetchRailwayLogsSnapshot(env, {
             deploymentId,
-            type,
-            limit,
-            filter,
-            startDate,
-            endDate,
-            beforeDate,
-            afterDate,
+            type: normalizeInfraLogType(query.get("type")),
+            limit: normalizeLogLimit(query.get("limit")),
+            filter: normalizeLogFilter(query.get("filter")),
+            startDate: normalizeOptionalIsoDate(query.get("startDate")),
+            endDate: normalizeOptionalIsoDate(query.get("endDate")),
+            beforeDate: normalizeOptionalIsoDate(query.get("beforeDate")),
+            afterDate: normalizeOptionalIsoDate(query.get("afterDate")),
         });
 
         // Return a raw Response so logs bypass weak ETag hashing and never cache on disk.

@@ -7,7 +7,7 @@ import {
     verifyCloudflareAccessJwt,
 } from "../utils/preview-access";
 import { getRuntimeEnv } from "../utils/runtime-env";
-import { extractPathnameFast } from "../utils/security-request";
+import { extractPathnameFast } from "../utils/security/request";
 
 const PREVIEW_DENY_HEADERS = {
     "Content-Type": "text/plain; charset=utf-8",

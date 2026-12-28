@@ -1,6 +1,7 @@
-import { HTTPError } from "vite-hub/server";
-
+import { FEATURE_FLAG_ROLLOUT_SCOPES } from "../../shared/constants/domain";
 import type { FeatureFlagRolloutScope, FeatureFlagUpdatePayload } from "../../shared/types/voicett";
+import { normalizeEnumOrNull } from "../../shared/utils/text";
+import { createAdminHttpError } from "./admin-api";
 import { isRecord } from "./env";
 import { VoicettApiError } from "./voicett-client";
 
@@ -10,11 +11,7 @@ export const MAX_FEATURE_FLAG_KEY_LEN = 64;
 export const MAX_FEATURE_FLAG_OVERRIDES = 100;
 
 function badRequest(code: string, message: string): never {
-    throw new HTTPError({
-        status: 400,
-        message,
-        data: { error: code, message },
-    });
+    throw createAdminHttpError(400, code, message);
 }
 
 export function normalizeFeatureFlagKey(raw: string | undefined): string | null {
@@ -38,14 +35,7 @@ export function parseFeatureFlagKeyParam(raw: string | undefined): string {
 }
 
 export function normalizeRolloutScope(raw: unknown): FeatureFlagRolloutScope | null {
-    if (typeof raw !== "string") {
-        return null;
-    }
-    const normalized = raw.trim().toLowerCase();
-    if (normalized === "guild" || normalized === "user") {
-        return normalized;
-    }
-    return null;
+    return normalizeEnumOrNull(raw, FEATURE_FLAG_ROLLOUT_SCOPES);
 }
 
 function parseOverrideMap(
@@ -134,36 +124,21 @@ export function parseFeatureFlagUpdateBody(
 export function mapFeatureFlagUpstreamError(err: unknown): never {
     if (err instanceof VoicettApiError) {
         if (err.status === 400) {
-            throw new HTTPError({
-                status: 400,
-                message: "Invalid feature flag configuration.",
-                data: {
-                    error: "invalid_request",
-                    message: "Invalid feature flag configuration.",
-                },
-            });
+            throw createAdminHttpError(
+                400,
+                "invalid_request",
+                "Invalid feature flag configuration.",
+            );
         }
         if (err.status === 404) {
-            throw new HTTPError({
-                status: 404,
-                message: "Feature flag not found.",
-                data: {
-                    error: "not_found",
-                    message: "Feature flag not found.",
-                },
-            });
+            throw createAdminHttpError(404, "not_found", "Feature flag not found.");
         }
         if (err.status === 503) {
-            throw new HTTPError({
-                status: 503,
-                message:
-                    "Bot is temporarily unavailable or restarting for deployment. Try again shortly.",
-                data: {
-                    error: "service_unavailable",
-                    message:
-                        "Bot is temporarily unavailable or restarting for deployment. Try again shortly.",
-                },
-            });
+            throw createAdminHttpError(
+                503,
+                "service_unavailable",
+                "Bot is temporarily unavailable or restarting for deployment. Try again shortly.",
+            );
         }
     }
     throw err;

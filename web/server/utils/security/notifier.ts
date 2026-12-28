@@ -1,16 +1,18 @@
+import { SECURITY_INCIDENT_SEVERITIES } from "../../../shared/constants/domain";
 import type {
     SecurityIncidentCategory,
     SecurityIncidentItem,
     SecurityIncidentSeverity,
     SecurityIncidentStatus,
-} from "../../shared/types/security";
-import { DEFAULT_EDGE_CACHE_ORIGIN } from "./edge-cache";
-import { readEnvString } from "./env";
-import type { EnvRecord } from "./env";
-import { cancelResponseBody, fetchWithTimeout } from "./http-client";
-import { resolvePublicOrigin } from "./origin";
-import { sanitizeBoundedText } from "./security-request";
-import type { FetchLike } from "./voicett-client";
+} from "../../../shared/types/security";
+import { normalizeEnum } from "../../../shared/utils/text";
+import { DEFAULT_EDGE_CACHE_ORIGIN } from "../edge-cache";
+import { readEnvString } from "../env";
+import type { EnvRecord } from "../env";
+import { cancelResponseBody, fetchWithTimeout } from "../http-client";
+import type { FetchLike } from "../http-client";
+import { resolvePublicOrigin } from "../origin";
+import { sanitizeBoundedText } from "./request";
 
 const WEBHOOK_TIMEOUT_MS = 5_000;
 
@@ -59,11 +61,11 @@ export function readSecurityWebhookUrl(env: EnvRecord): string | null {
 }
 
 export function readAlertMinSeverity(env: EnvRecord): SecurityIncidentSeverity {
-    const raw = (readEnvString(env, "SECURITY_ALERT_MIN_SEVERITY") ?? "").toLowerCase();
-    if (raw === "low" || raw === "medium" || raw === "high" || raw === "critical") {
-        return raw;
-    }
-    return "medium";
+    return normalizeEnum(
+        readEnvString(env, "SECURITY_ALERT_MIN_SEVERITY"),
+        SECURITY_INCIDENT_SEVERITIES,
+        "medium",
+    );
 }
 
 export function compareSeverity(a: SecurityIncidentSeverity, b: SecurityIncidentSeverity): number {

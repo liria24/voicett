@@ -22,12 +22,7 @@ export {
     makeRepoRef,
     resolveInstallationIdForRepo,
 } from "./source-control/github-auth";
-export {
-    aggregateScannerStatuses,
-    extractAdvisoryIds,
-    filterSourceControlSnapshot,
-    isDependencyPullRequest,
-} from "./source-control/mappers";
+export { aggregateScannerStatuses, filterSourceControlSnapshot } from "./source-control/mappers";
 export { invalidateSourceControlSnapshotCache } from "./source-control/repo-cache";
 export {
     type CreatedRepositoryIssue,

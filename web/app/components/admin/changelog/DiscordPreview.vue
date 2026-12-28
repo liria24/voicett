@@ -1,11 +1,10 @@
 <script setup lang="ts">
 import type { ChangelogCategory } from "~~/shared/types/voicett";
 import {
-    countCodePoints,
     extractChangelogLeadParagraph,
     normalizeChangelogVersion,
-    truncateCodePoints,
 } from "~~/shared/utils/changelog-text";
+import { countCodePoints, truncateCodePoints } from "~~/shared/utils/text";
 
 import type { SegmentedOption } from "~/components/SegmentedControl.vue";
 

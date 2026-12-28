@@ -64,3 +64,15 @@ export async function finalizePublishedChangelogWebAndGitHub(
     );
     return syncPublishedChangelogToGitHubAndPersist(env, entry);
 }
+
+export function withGitHubPublishSyncResult<T extends { item: AdminChangelogItem }>(
+    res: T,
+    gh: GitHubPublishSyncOutcome,
+): T & { github_synced: boolean; github_warning?: string } {
+    return {
+        ...res,
+        item: gh.item,
+        github_synced: gh.githubSynced,
+        ...(gh.githubWarning ? { github_warning: gh.githubWarning } : {}),
+    };
+}

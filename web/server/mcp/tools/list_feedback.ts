@@ -1,10 +1,10 @@
-import { defineMcpTool, McpToolError } from "vite-hub/mcp";
+import { defineMcpTool } from "vite-hub/mcp";
 import { z } from "zod";
 
 import { UNTRUSTED_USER_CONTENT_NOTICE } from "../../../shared/utils/prompt-injection";
 import { listEnrichedFeedback } from "../../utils/feedback-issues";
+import { withMcpVoicettError } from "../../utils/mcp-errors";
 import { getRuntimeEnv } from "../../utils/runtime-env";
-import { VoicettApiError } from "../../utils/voicett-client";
 
 export default defineMcpTool({
     title: "List User Feedback",
@@ -34,7 +34,7 @@ export default defineMcpTool({
     },
     async handler({ status, limit, refresh }, { event }) {
         const env = getRuntimeEnv(event);
-        try {
+        return withMcpVoicettError(async () => {
             const { flagged_count, ...payload } = await listEnrichedFeedback(env, status, limit, {
                 refresh,
             });
@@ -43,13 +43,6 @@ export default defineMcpTool({
                 prompt_injection_flagged_count: flagged_count,
                 ...payload,
             };
-        } catch (cause) {
-            if (cause instanceof VoicettApiError) {
-                throw new McpToolError("Unable to load feedback items from the voicett bot.", {
-                    cause,
-                });
-            }
-            throw cause;
-        }
+        }, "Unable to load feedback items from the voicett bot.");
     },
 });

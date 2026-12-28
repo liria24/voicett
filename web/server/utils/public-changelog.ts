@@ -17,15 +17,18 @@ import {
     changelogFeedCacheUrl,
     changelogHtmlCacheUrl,
     edgeCacheRequest as buildScopedEdgeCacheRequest,
-    getEdgeCache,
     scheduleWork,
     writeEdgeJsonCache,
 } from "./edge-cache";
 import { isRecord, readEnvString } from "./env";
 import type { EnvRecord } from "./env";
-import { extractPathnameFast } from "./security-request";
+import type { FetchLike } from "./http-client";
+import {
+    isCacheablePublicHtmlResponse,
+    isCacheablePublicHtmlUrl,
+    resolvePublicEdgeCache,
+} from "./public-html-cache";
 import { fetchVoicettChangelog } from "./voicett-client";
-import type { FetchLike } from "./voicett-client";
 
 export const PUBLIC_CHANGELOG_FRESH_TTL_MS = 5 * 60_000;
 const PUBLIC_CHANGELOG_EDGE_SWR_MS = 10 * 60_000;
@@ -33,30 +36,13 @@ const PUBLIC_CHANGELOG_D1_STALE_MAX_MS = 24 * 60 * 60_000;
 const SWR_REVALIDATE_COOLDOWN_MS = 15_000;
 const D1_CACHE_KEY = "published:v2";
 const MAX_D1_SNAPSHOT_BYTES = 1_500_000;
-const NON_CACHEABLE_CC_RE = /\b(?:private|no-store)\b/i;
 
 export function isCacheableChangelogHtmlUrl(rawUrl: string): boolean {
-    const qIdx = rawUrl.indexOf("?");
-    if (qIdx >= 0 && qIdx < rawUrl.length - 1) {
-        return false;
-    }
-    const pathname = extractPathnameFast(rawUrl);
-    return pathname === "/changelog" || pathname === "/changelog/";
+    return isCacheablePublicHtmlUrl(rawUrl, "/changelog");
 }
 
 export function isCacheableChangelogHtmlResponse(res: Response): boolean {
-    if (res.status !== 200) {
-        return false;
-    }
-    if (res.headers.get("x-changelog-cache") === "HIT" || res.headers.has("set-cookie")) {
-        return false;
-    }
-    const cacheControl = res.headers.get("cache-control");
-    if (cacheControl && NON_CACHEABLE_CC_RE.test(cacheControl)) {
-        return false;
-    }
-    const contentType = res.headers.get("content-type") ?? "";
-    return contentType.includes("text/html");
+    return isCacheablePublicHtmlResponse(res, "x-changelog-cache");
 }
 
 interface MemoryCacheEntry {
@@ -392,12 +378,7 @@ export async function fetchPublicChangelog(
 ): Promise<PublicChangelogResponse> {
     const nowMs = options?.nowMs ?? Date.now();
     const cacheKey = changelogEdgeCacheKey(env);
-    const edgeCache =
-        options?.edgeCache !== undefined
-            ? options.edgeCache
-            : options?.fetchImpl
-              ? null
-              : getEdgeCache();
+    const edgeCache = resolvePublicEdgeCache(options);
 
     if (!options?.forceRefresh) {
         const mem = memoryCache.get(cacheKey);
@@ -489,12 +470,7 @@ export async function refreshAndPurgePublicChangelogCaches(
     memoryCache.delete(cacheKey);
     swrRevalidateCooldown.delete(cacheKey);
 
-    const edgeCache =
-        options?.edgeCache !== undefined
-            ? options.edgeCache
-            : options?.fetchImpl
-              ? null
-              : getEdgeCache();
+    const edgeCache = resolvePublicEdgeCache(options);
 
     let freshPayload: PublicChangelogResponse | null = null;
     try {

@@ -1,22 +1,17 @@
-import { HTTPError } from "vite-hub/server";
-
-import { defineAdminApiHandler } from "../../../utils/admin-api";
+import { createAdminHttpError, defineAdminApiHandler } from "../../../utils/admin-api";
 import { scheduleWaitUntil } from "../../../utils/runtime-env";
-import { readSecurityWebhookUrl, sendDiscordSecurityAlert } from "../../../utils/security-notifier";
 import { recordSecurityEvent } from "../../../utils/security-store";
+import { readSecurityWebhookUrl, sendDiscordSecurityAlert } from "../../../utils/security/notifier";
 
 export default defineAdminApiHandler(
     async ({ event, env, owner }) => {
         const webhookUrl = readSecurityWebhookUrl(env);
         if (!webhookUrl) {
-            throw new HTTPError({
-                status: 400,
-                message: "SECURITY_WEBHOOK_URL is not configured or invalid.",
-                data: {
-                    error: "webhook_unconfigured",
-                    message: "SECURITY_WEBHOOK_URL is not configured or invalid.",
-                },
-            });
+            throw createAdminHttpError(
+                400,
+                "webhook_unconfigured",
+                "SECURITY_WEBHOOK_URL is not configured or invalid.",
+            );
         }
 
         const nowIso = new Date().toISOString().replace(/\.\d{3}Z$/, "Z");
@@ -72,14 +67,7 @@ export default defineAdminApiHandler(
                 friendlyMessage =
                     "Discord webhook is currently rate-limited. Please retry shortly.";
             }
-            throw new HTTPError({
-                status: 502,
-                message: friendlyMessage,
-                data: {
-                    error: "webhook_delivery_failed",
-                    message: friendlyMessage,
-                },
-            });
+            throw createAdminHttpError(502, "webhook_delivery_failed", friendlyMessage);
         }
 
         return { ok: true, status: result.status };

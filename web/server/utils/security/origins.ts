@@ -5,8 +5,7 @@ import { securityKnownOrigins, securityMonitorState } from "../../databases/defa
 import { executeDrizzleBatch, readAffectedRows, resolveAppDatabase, toAppDatabase } from "../d1";
 import type { VoicettDatabase, VoicettDatabaseInput } from "../d1";
 import type { EnvRecord } from "../env";
-import type { RequestNetworkInfo } from "../security-request";
-import type { FetchLike } from "../voicett/transport";
+import type { FetchLike } from "../http-client";
 import {
     clampString,
     emptyMonitorState,
@@ -14,6 +13,7 @@ import {
     readAllowedCountries,
 } from "./config-mappers";
 import { recordSecurityEvent, reportSecurityIncident, upsertSecurityIncident } from "./incidents";
+import type { RequestNetworkInfo } from "./request";
 import { invalidateSecuritySnapshotCache } from "./types";
 import type {
     BatchOriginObservationInput,

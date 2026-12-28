@@ -1,10 +1,8 @@
-import { HTTPError } from "vite-hub/server";
-
-import type {
-    AdminSecurityIncidentUpdateResponse,
-    SecurityIncidentStatus,
-} from "../../../../shared/types/security";
+import { SECURITY_INCIDENT_STATUSES } from "../../../../shared/constants/domain";
+import type { AdminSecurityIncidentUpdateResponse } from "../../../../shared/types/security";
+import { normalizeEnumOrNull } from "../../../../shared/utils/text";
 import {
+    createAdminHttpError,
     defineAdminApiHandler,
     readJsonObjectBody,
     requirePositiveSafeInt,
@@ -16,13 +14,6 @@ import {
 
 const MAX_RESOLUTION_NOTE_LENGTH = 500;
 
-const VALID_STATUSES = new Set<SecurityIncidentStatus>([
-    "open",
-    "acknowledged",
-    "resolved",
-    "false_positive",
-]);
-
 export default defineAdminApiHandler(
     async ({ event, env, owner }): Promise<AdminSecurityIncidentUpdateResponse> => {
         const body = await readJsonObjectBody(event);
@@ -33,64 +24,43 @@ export default defineAdminApiHandler(
             "Incident id must be a positive integer.",
         );
 
-        const rawStatus = typeof body.status === "string" ? body.status.trim().toLowerCase() : "";
-        if (!VALID_STATUSES.has(rawStatus as SecurityIncidentStatus)) {
-            throw new HTTPError({
-                status: 400,
-                message: "Status must be open, acknowledged, resolved, or false_positive.",
-                data: {
-                    error: "invalid_status",
-                    message: "Status must be open, acknowledged, resolved, or false_positive.",
-                },
-            });
+        const status = normalizeEnumOrNull(body.status, SECURITY_INCIDENT_STATUSES);
+        if (!status) {
+            throw createAdminHttpError(
+                400,
+                "invalid_status",
+                "Status must be open, acknowledged, resolved, or false_positive.",
+            );
         }
 
         const note =
             typeof body.resolution_note === "string" ? body.resolution_note.trim() : undefined;
         if (note !== undefined && note.length > MAX_RESOLUTION_NOTE_LENGTH) {
-            throw new HTTPError({
-                status: 400,
-                message: `Resolution note must be at most ${MAX_RESOLUTION_NOTE_LENGTH} characters.`,
-                data: {
-                    error: "invalid_resolution_note",
-                    message: `Resolution note must be at most ${MAX_RESOLUTION_NOTE_LENGTH} characters.`,
-                },
-            });
+            throw createAdminHttpError(
+                400,
+                "invalid_resolution_note",
+                `Resolution note must be at most ${MAX_RESOLUTION_NOTE_LENGTH} characters.`,
+            );
         }
 
         let result;
         try {
-            result = await updateSecurityIncidentStatus(
-                env,
-                id,
-                rawStatus as SecurityIncidentStatus,
-                owner.discordId,
-                note,
-            );
+            result = await updateSecurityIncidentStatus(env, id, status, owner.discordId, note);
         } catch (err) {
             if (err instanceof SecurityIncidentConflictError) {
-                throw new HTTPError({
-                    status: 409,
-                    message: err.message,
-                    data: {
-                        error: err.code,
-                        message: err.message,
-                        ...(err.activeIncidentId
-                            ? { active_incident_id: err.activeIncidentId }
-                            : {}),
-                    },
-                });
+                throw createAdminHttpError(
+                    409,
+                    err.code,
+                    err.message,
+                    err.activeIncidentId ? { active_incident_id: err.activeIncidentId } : undefined,
+                );
             }
             throw err;
         }
 
         const { incident, counts } = result;
         if (!incident) {
-            throw new HTTPError({
-                status: 404,
-                message: `Incident #${id} not found.`,
-                data: { error: "not_found", message: `Incident #${id} not found.` },
-            });
+            throw createAdminHttpError(404, "not_found", `Incident #${id} not found.`);
         }
 
         return {

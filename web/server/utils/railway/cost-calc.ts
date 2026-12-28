@@ -1,3 +1,4 @@
+import { COST_RANGES } from "../../../shared/constants/domain";
 import type {
     CostRange,
     RailwayCostBreakdownItem,
@@ -11,6 +12,7 @@ import {
     RAILWAY_MONTHLY_USD_PER_VCPU,
     RAILWAY_MONTHLY_USD_PER_VOLUME_GB,
 } from "../../../shared/utils/cost-summary";
+import { normalizeEnum } from "../../../shared/utils/text";
 import { isRecord } from "../env";
 
 export const ROLLING_RUN_RATE_WINDOW_MS = 7 * 24 * 3600 * 1000;
@@ -51,6 +53,24 @@ const RAILWAY_UNIT_META: Record<string, { label: string; unit: string; usdPerUni
     },
     NETWORK_TX_GB: { label: "Network egress", unit: "GB", usdPerUnit: 0.05 },
     NETWORK_RX_GB: { label: "Network ingress", unit: "GB", usdPerUnit: 0 },
+};
+
+const RANGE_WINDOW_MS: Record<CostRange, number> = {
+    "1h": 3600 * 1000,
+    "6h": 6 * 3600 * 1000,
+    "24h": 24 * 3600 * 1000,
+    "3d": 3 * 24 * 3600 * 1000,
+    "7d": 7 * 24 * 3600 * 1000,
+    "30d": 30 * 24 * 3600 * 1000,
+};
+
+const RANGE_SAMPLE_RATE_SECONDS: Record<CostRange, number> = {
+    "1h": 60,
+    "6h": 300,
+    "24h": 900,
+    "3d": 1800,
+    "7d": 3600,
+    "30d": 14400,
 };
 
 export interface CachedProjectMeta {
@@ -213,22 +233,14 @@ export function calculateRailwayRunRateBreakdown(params: {
         : Number.NaN;
     const cycleEndMs = params.meta?.cycle_end ? Date.parse(params.meta.cycle_end) : Number.NaN;
 
-    let effectiveStartMs: number;
-    if (hasRecent) {
-        const rollingStartMs = params.nowMs - ROLLING_RUN_RATE_WINDOW_MS;
-        effectiveStartMs = Number.isFinite(projectCreatedMs)
-            ? Math.max(rollingStartMs, projectCreatedMs)
-            : rollingStartMs;
-    } else if (Number.isFinite(cycleStartMs)) {
-        effectiveStartMs = Number.isFinite(projectCreatedMs)
-            ? Math.max(cycleStartMs, projectCreatedMs)
-            : cycleStartMs;
-    } else {
-        const fallbackStartMs = params.nowMs - cycleMs;
-        effectiveStartMs = Number.isFinite(projectCreatedMs)
-            ? Math.max(fallbackStartMs, projectCreatedMs)
-            : fallbackStartMs;
-    }
+    const baseStartMs = hasRecent
+        ? params.nowMs - ROLLING_RUN_RATE_WINDOW_MS
+        : Number.isFinite(cycleStartMs)
+          ? cycleStartMs
+          : params.nowMs - cycleMs;
+    const effectiveStartMs = Number.isFinite(projectCreatedMs)
+        ? Math.max(baseStartMs, projectCreatedMs)
+        : baseStartMs;
 
     const rawElapsedMs = Math.max(0, params.nowMs - effectiveStartMs);
     const maxObservedWindowMs = hasRecent ? ROLLING_RUN_RATE_WINDOW_MS : cycleMs;
@@ -433,52 +445,13 @@ export function parseDeployments(raw: unknown): RailwayDeploymentInfo[] {
 }
 
 export function normalizeRailwayRange(raw: string | undefined): CostRange {
-    switch ((raw ?? "").trim().toLowerCase()) {
-        case "1h":
-            return "1h";
-        case "6h":
-            return "6h";
-        case "3d":
-            return "3d";
-        case "7d":
-            return "7d";
-        case "30d":
-            return "30d";
-        default:
-            return "24h";
-    }
+    return normalizeEnum(raw, COST_RANGES, "24h");
 }
 
 export function windowMsForRange(range: CostRange): number {
-    switch (range) {
-        case "1h":
-            return 3600 * 1000;
-        case "6h":
-            return 6 * 3600 * 1000;
-        case "24h":
-            return 24 * 3600 * 1000;
-        case "3d":
-            return 3 * 24 * 3600 * 1000;
-        case "7d":
-            return 7 * 24 * 3600 * 1000;
-        case "30d":
-            return 30 * 24 * 3600 * 1000;
-    }
+    return RANGE_WINDOW_MS[range];
 }
 
 export function sampleRateForRange(range: CostRange): number {
-    switch (range) {
-        case "1h":
-            return 60;
-        case "6h":
-            return 300;
-        case "24h":
-            return 900;
-        case "3d":
-            return 1800;
-        case "7d":
-            return 3600;
-        case "30d":
-            return 14400;
-    }
+    return RANGE_SAMPLE_RATE_SECONDS[range];
 }

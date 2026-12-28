@@ -1,20 +1,14 @@
 import { defineMcpTool, McpToolError } from "vite-hub/mcp";
 import { z } from "zod";
 
-import type { BotActivityType, BotOnlineStatus } from "../../../shared/types/voicett";
-import { countCodePoints } from "../../../shared/utils/changelog-text";
+import { withMcpVoicettError } from "../../utils/mcp-errors";
 import {
-    MAX_BOT_PRESENCE_TEXT_LEN,
-    sanitizePresenceText,
-} from "../../../shared/utils/presence-text";
-import { checkPresenceDlp } from "../../utils/presence-validation";
+    checkPresenceDlp,
+    PresencePolicyError,
+    resolvePartialPresencePayload,
+} from "../../utils/presence-validation";
 import { getRuntimeEnv } from "../../utils/runtime-env";
-import {
-    fetchVoicettPresence,
-    resetVoicettPresence,
-    updateVoicettPresence,
-    VoicettApiError,
-} from "../../utils/voicett-client";
+import { resetVoicettPresence, updateVoicettPresence } from "../../utils/voicett-client";
 
 export default defineMcpTool({
     title: "Set Bot Presence",
@@ -52,120 +46,56 @@ export default defineMcpTool({
     async handler({ reset, status, activity_type, activity_text }, { event, caller }) {
         const env = getRuntimeEnv(event);
 
-        try {
-            if (reset) {
-                if (
-                    status !== undefined ||
-                    activity_type !== undefined ||
-                    activity_text !== undefined
-                ) {
+        return withMcpVoicettError(
+            async () => {
+                if (reset) {
+                    if (
+                        status !== undefined ||
+                        activity_type !== undefined ||
+                        activity_text !== undefined
+                    ) {
+                        throw new McpToolError(
+                            "Cannot combine reset=true with status, activity_type, or activity_text.",
+                        );
+                    }
+                    return await resetVoicettPresence(env);
+                }
+
+                let payload;
+                try {
+                    payload = await resolvePartialPresencePayload(env, {
+                        status,
+                        activity_type,
+                        activity_text,
+                    });
+                } catch (err) {
+                    if (err instanceof PresencePolicyError) {
+                        throw new McpToolError(err.message);
+                    }
+                    throw err;
+                }
+
+                const dlpHits = checkPresenceDlp({
+                    event,
+                    env,
+                    source: "mcp",
+                    actorId: caller?.discordId,
+                    activityText: payload.activity_text,
+                });
+                if (dlpHits.length > 0) {
                     throw new McpToolError(
-                        "Cannot combine reset=true with status, activity_type, or activity_text.",
+                        "Blocked bot presence update: message matched a sensitive secret or exfiltration pattern.",
                     );
                 }
-                return await resetVoicettPresence(env);
-            }
 
-            if (
-                status === undefined &&
-                activity_type === undefined &&
-                activity_text === undefined
-            ) {
-                throw new McpToolError(
-                    "Provide at least one of status, activity_type, or activity_text (or set reset=true).",
-                );
-            }
-
-            let nextStatus: BotOnlineStatus;
-            let nextType: BotActivityType;
-            let nextText: string;
-
-            const needsCurrent =
-                status === undefined ||
-                (activity_type === undefined && activity_text !== "") ||
-                (activity_text === undefined && activity_type !== "none");
-
-            if (needsCurrent) {
-                const current = await fetchVoicettPresence(env, { refresh: true });
-                nextStatus = status ?? current.presence.status;
-                const rawText =
-                    activity_text !== undefined ? activity_text : current.presence.activity_text;
-                nextText = sanitizePresenceText(rawText);
-
-                if (activity_type !== undefined) {
-                    nextType = activity_type;
-                } else if (nextText === "") {
-                    nextType = "none";
-                } else {
-                    nextType =
-                        current.presence.activity_type === "none"
-                            ? "custom"
-                            : current.presence.activity_type;
-                }
-            } else {
-                nextStatus = status;
-                nextText = sanitizePresenceText(activity_text ?? "");
-                nextType = activity_type ?? (nextText === "" ? "none" : "custom");
-            }
-
-            if (countCodePoints(nextText) > MAX_BOT_PRESENCE_TEXT_LEN) {
-                throw new McpToolError(
-                    `Status message must be at most ${MAX_BOT_PRESENCE_TEXT_LEN} characters.`,
-                );
-            }
-
-            if (nextType === "none") {
-                nextText = "";
-            } else if (nextText === "") {
-                if (activity_type !== undefined && activity_text !== "") {
-                    throw new McpToolError(
-                        `Provide a non-empty activity_text when setting activity_type to '${activity_type}', or use activity_type='none' to clear the activity.`,
-                    );
-                }
-                nextType = "none";
-            }
-
-            const dlpHits = checkPresenceDlp({
-                event,
-                env,
-                source: "mcp",
-                actorId: caller?.discordId,
-                activityText: nextText,
-            });
-            if (dlpHits.length > 0) {
-                throw new McpToolError(
-                    "Blocked bot presence update: message matched a sensitive secret or exfiltration pattern.",
-                );
-            }
-
-            return await updateVoicettPresence(env, {
-                status: nextStatus,
-                activity_type: nextType,
-                activity_text: nextText,
-            });
-        } catch (cause) {
-            if (cause instanceof McpToolError) {
-                throw cause;
-            }
-            if (cause instanceof VoicettApiError) {
-                if (cause.status === 429) {
-                    throw new McpToolError(
-                        "Presence updates are temporarily rate-limited. Wait a few seconds and retry.",
-                        { cause },
-                    );
-                }
-                if (cause.status === 400) {
-                    throw new McpToolError("Invalid bot presence parameters.", { cause });
-                }
-                if (cause.status === 503) {
-                    throw new McpToolError(
-                        "The voicett bot API is temporarily unavailable or restarting.",
-                        { cause },
-                    );
-                }
-                throw new McpToolError("Unable to update bot presence right now.", { cause });
-            }
-            throw cause;
-        }
+                return await updateVoicettPresence(env, payload);
+            },
+            "Unable to update bot presence right now.",
+            {
+                429: "Presence updates are temporarily rate-limited. Wait a few seconds and retry.",
+                400: "Invalid bot presence parameters.",
+                503: "The voicett bot API is temporarily unavailable or restarting.",
+            },
+        );
     },
 });

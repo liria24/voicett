@@ -1,4 +1,3 @@
-import { HTTPError } from "vite-hub/server";
 import type { H3Event } from "vite-hub/server";
 
 import type {
@@ -8,25 +7,21 @@ import type {
     ChangelogUpsertPayload,
 } from "../../shared/types/voicett";
 import {
-    countCodePoints,
     MAX_CHANGELOG_BODY_RUNES,
     MAX_CHANGELOG_TITLE_RUNES,
     normalizeChangelogCategories,
     normalizeChangelogVersion,
 } from "../../shared/utils/changelog-text";
-import { detectSensitiveSecretPatterns } from "../../shared/utils/prompt-injection";
+import { countCodePoints } from "../../shared/utils/text";
+import { createAdminHttpError } from "./admin-api";
 import type { EnvRecord } from "./env";
-import { scheduleSecurityIncident } from "./security-store";
+import { runOutboundDlpGuard } from "./security/dlp";
 import { normalizeChangelogStatus, VoicettApiError } from "./voicett-client";
 
 const GIT_SHA_RE = /^[0-9a-fA-F]{7,40}$/;
 
 function badRequest(code: string, message: string): never {
-    throw new HTTPError({
-        status: 400,
-        message,
-        data: { error: code, message },
-    });
+    throw createAdminHttpError(400, code, message);
 }
 
 function readOptionalString(
@@ -236,45 +231,29 @@ export function checkChangelogDlp(params: {
     actorId?: string;
     fields: readonly (string | undefined)[];
 }): string[] {
-    const hits = detectSensitiveSecretPatterns(...params.fields);
-    if (hits.length === 0) {
-        return hits;
-    }
     const secSource = params.source === "gha_oidc" ? "admin_api" : params.source;
     const label =
         params.source === "mcp" ? "MCP " : params.source === "gha_oidc" ? "GitHub Actions " : "";
-    scheduleSecurityIncident(
-        params.event,
-        params.env,
-        {
-            fingerprint: `dlp:${params.source}:changelog:${params.slugOrId}`,
-            category: "prompt_injection",
-            severity: "high",
-            title: `Blocked ${label}changelog write containing sensitive pattern (${params.slugOrId})`,
-            description: `Outbound changelog write for ${params.slugOrId} was blocked by DLP rules (${hits.join(", ")}).`,
-            evidence: {
-                target: params.slugOrId,
-                matched_rules: hits.join(", "),
-                source: params.source,
-                ...(params.actorId ? { actor: params.actorId } : {}),
-            },
-        },
-        {
-            source: secSource,
-            eventType: "dlp_changelog_blocked",
-            actorId: params.actorId,
-            path:
-                params.source === "mcp"
-                    ? "mcp:upsert_changelog"
-                    : params.source === "gha_oidc"
-                      ? "/api/internal/changelog/draft"
-                      : "/api/admin/changelog",
-            summary: `Blocked changelog write (${params.slugOrId}): ${hits.join(", ")}`,
-            metadata: { target: params.slugOrId, rules: hits },
-            alwaysRecordEvent: true,
-        },
-    );
-    return hits;
+    return runOutboundDlpGuard({
+        event: params.event,
+        env: params.env,
+        fields: params.fields,
+        fingerprint: `dlp:${params.source}:changelog:${params.slugOrId}`,
+        title: `Blocked ${label}changelog write containing sensitive pattern (${params.slugOrId})`,
+        descriptionPrefix: `Outbound changelog write for ${params.slugOrId} was blocked by DLP rules`,
+        evidence: { target: params.slugOrId, source: params.source },
+        source: secSource,
+        eventType: "dlp_changelog_blocked",
+        actorId: params.actorId,
+        path:
+            params.source === "mcp"
+                ? "mcp:upsert_changelog"
+                : params.source === "gha_oidc"
+                  ? "/api/internal/changelog/draft"
+                  : "/api/admin/changelog",
+        summaryPrefix: `Blocked changelog write (${params.slugOrId})`,
+        metadata: { target: params.slugOrId },
+    });
 }
 
 export function mapChangelogUpstreamError(
@@ -283,46 +262,24 @@ export function mapChangelogUpstreamError(
 ): never {
     if (err instanceof VoicettApiError) {
         if (err.status === 409) {
-            throw new HTTPError({
-                status: 409,
-                message:
-                    "A changelog entry for this version already exists or is already published.",
-                data: {
-                    error: "version_conflict",
-                    message:
-                        "A changelog entry for this version already exists or is already published.",
-                },
-            });
+            throw createAdminHttpError(
+                409,
+                "version_conflict",
+                "A changelog entry for this version already exists or is already published.",
+            );
         }
         if (err.status === 404) {
-            throw new HTTPError({
-                status: 404,
-                message: "Changelog entry was not found.",
-                data: {
-                    error: "not_found",
-                    message: "Changelog entry was not found.",
-                },
-            });
+            throw createAdminHttpError(404, "not_found", "Changelog entry was not found.");
         }
         if (err.status === 400) {
             if (action === "delete") {
-                throw new HTTPError({
-                    status: 400,
-                    message: "Cannot delete a published changelog entry. Archive it first.",
-                    data: {
-                        error: "cannot_delete_published",
-                        message: "Cannot delete a published changelog entry. Archive it first.",
-                    },
-                });
+                throw createAdminHttpError(
+                    400,
+                    "cannot_delete_published",
+                    "Cannot delete a published changelog entry. Archive it first.",
+                );
             }
-            throw new HTTPError({
-                status: 400,
-                message: "Invalid changelog entry fields.",
-                data: {
-                    error: "invalid_request",
-                    message: "Invalid changelog entry fields.",
-                },
-            });
+            throw createAdminHttpError(400, "invalid_request", "Invalid changelog entry fields.");
         }
     }
     throw err;

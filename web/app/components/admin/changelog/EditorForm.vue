@@ -9,12 +9,12 @@ import {
     CHANGELOG_CATEGORIES,
     MAX_CHANGELOG_BODY_RUNES,
     MAX_CHANGELOG_TITLE_RUNES,
-    countCodePoints,
     extractChangelogLeadParagraph,
     normalizeChangelogCategories,
     normalizeChangelogVersion,
     suggestNextPrideVersions,
 } from "~~/shared/utils/changelog-text";
+import { countCodePoints } from "~~/shared/utils/text";
 
 export interface ChangelogEditorSubmitPayload {
     id?: number;

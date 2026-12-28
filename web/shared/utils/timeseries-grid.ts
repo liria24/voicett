@@ -3,6 +3,7 @@ import {
     formatCalendarDayUtc,
     formatShortTime,
     formatSlotRange,
+    getCachedDateTimeFormatter,
     getTimeZoneShortLabel,
 } from "./format";
 
@@ -57,8 +58,6 @@ interface SlotAccum {
 const HOUR_SEC = 3600;
 const THREE_HOURS_SEC = 3 * HOUR_SEC;
 const DAY_SEC = 24 * HOUR_SEC;
-const MAX_DAY_FORMATTER_CACHE = 32;
-const localDayFormatterCache = new Map<string, Intl.DateTimeFormat>();
 const shortUtcDateFormatter = new Intl.DateTimeFormat("en-US", {
     month: "short",
     day: "numeric",
@@ -164,39 +163,13 @@ function finalizeSlot(startUnix: number, stepSeconds: number, acc: SlotAccum): T
     };
 }
 
-function getLocalDayKeyFormatter(timeZone: string): Intl.DateTimeFormat {
-    const hit = localDayFormatterCache.get(timeZone);
-    if (hit) {
-        return hit;
-    }
-    let fmt: Intl.DateTimeFormat;
-    try {
-        fmt = new Intl.DateTimeFormat("en-CA", {
-            timeZone,
-            year: "numeric",
-            month: "2-digit",
-            day: "2-digit",
-        });
-    } catch {
-        fmt = new Intl.DateTimeFormat("en-CA", {
-            timeZone: "UTC",
-            year: "numeric",
-            month: "2-digit",
-            day: "2-digit",
-        });
-    }
-    if (localDayFormatterCache.size >= MAX_DAY_FORMATTER_CACHE) {
-        const first = localDayFormatterCache.keys().next().value;
-        if (first !== undefined) {
-            localDayFormatterCache.delete(first);
-        }
-    }
-    localDayFormatterCache.set(timeZone, fmt);
-    return fmt;
-}
-
 function formatIsoDayInZone(ms: number, timeZone: string): string {
-    const parts = getLocalDayKeyFormatter(timeZone).formatToParts(new Date(ms));
+    const fmt = getCachedDateTimeFormatter(
+        `isoDay:${timeZone}`,
+        { timeZone, year: "numeric", month: "2-digit", day: "2-digit" },
+        "en-CA",
+    );
+    const parts = fmt.formatToParts(new Date(ms));
     let year = "1970";
     let month = "01";
     let day = "01";

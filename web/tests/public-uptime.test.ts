@@ -3,6 +3,7 @@ import { beforeEach, describe, expect, test } from "vitest";
 
 import { uptimeHtmlCacheUrl } from "../server/utils/edge-cache";
 import type { EnvRecord } from "../server/utils/env";
+import type { FetchLike } from "../server/utils/http-client";
 import {
     MONITOR_STATE_MAX_AGE_SECONDS,
     PUBLIC_UPTIME_FRESH_TTL_MS,
@@ -14,7 +15,6 @@ import {
 } from "../server/utils/public-uptime";
 import { runUptimeCronCheck } from "../server/utils/uptime-monitor";
 import { resetVoicettCacheForTest } from "../server/utils/voicett-client";
-import type { FetchLike } from "../server/utils/voicett-client";
 import { PUBLIC_I18N_CONFIG } from "../shared/constants/i18n";
 import { openMigratedTestD1 } from "./helpers/sqlite-d1";
 import type { SqliteTestD1 } from "./helpers/sqlite-d1";

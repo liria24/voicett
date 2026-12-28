@@ -1,7 +1,12 @@
-import { HTTPError } from "vite-hub/server";
-
-import { defineAdminApiHandler, readJsonObjectBody } from "../../utils/admin-api";
-import { finalizePublishedChangelogWebAndGitHub } from "../../utils/changelog-publish-sync";
+import {
+    createAdminHttpError,
+    defineAdminApiHandler,
+    readJsonObjectBody,
+} from "../../utils/admin-api";
+import {
+    finalizePublishedChangelogWebAndGitHub,
+    withGitHubPublishSyncResult,
+} from "../../utils/changelog-publish-sync";
 import {
     checkChangelogDlp,
     mapChangelogUpstreamError,
@@ -23,27 +28,18 @@ export default defineAdminApiHandler(
             fields: [payload.title_ja, payload.body_ja, payload.title_en, payload.body_en],
         });
         if (dlpHits.length > 0) {
-            throw new HTTPError({
-                status: 400,
-                message: "Changelog content matched a sensitive secret or exfiltration pattern.",
-                data: {
-                    error: "dlp_blocked",
-                    message:
-                        "Changelog content matched a sensitive secret or exfiltration pattern.",
-                },
-            });
+            throw createAdminHttpError(
+                400,
+                "dlp_blocked",
+                "Changelog content matched a sensitive secret or exfiltration pattern.",
+            );
         }
 
         try {
             const res = await createVoicettChangelog(env, payload);
             if (res.item.status === "published") {
                 const gh = await finalizePublishedChangelogWebAndGitHub(env, res.item);
-                return {
-                    ...res,
-                    item: gh.item,
-                    github_synced: gh.githubSynced,
-                    ...(gh.githubWarning ? { github_warning: gh.githubWarning } : {}),
-                };
+                return withGitHubPublishSyncResult(res, gh);
             }
             return res;
         } catch (err) {

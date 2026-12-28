@@ -6,8 +6,8 @@ import type {
     BotOnlineStatus,
     BotPresenceUpdatePayload,
 } from "~~/shared/types/voicett";
-import { countCodePoints } from "~~/shared/utils/changelog-text";
 import { MAX_BOT_PRESENCE_TEXT_LEN, sanitizePresenceText } from "~~/shared/utils/presence-text";
+import { countCodePoints } from "~~/shared/utils/text";
 
 const props = withDefaults(
     defineProps<{

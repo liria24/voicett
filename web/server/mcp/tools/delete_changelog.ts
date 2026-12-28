@@ -1,8 +1,9 @@
-import { defineMcpTool, McpToolError } from "vite-hub/mcp";
+import { defineMcpTool } from "vite-hub/mcp";
 import { z } from "zod";
 
+import { withMcpVoicettError } from "../../utils/mcp-errors";
 import { getRuntimeEnv } from "../../utils/runtime-env";
-import { deleteVoicettChangelog, VoicettApiError } from "../../utils/voicett-client";
+import { deleteVoicettChangelog } from "../../utils/voicett-client";
 
 export default defineMcpTool({
     title: "Delete Changelog Entry",
@@ -19,23 +20,14 @@ export default defineMcpTool({
     },
     async handler({ id }, { event }) {
         const env = getRuntimeEnv(event);
-        try {
+        return withMcpVoicettError(
             // Published entries cannot be deleted (Go returns 400), so public /changelog caches are unaffected.
-            return await deleteVoicettChangelog(env, id);
-        } catch (cause) {
-            if (cause instanceof VoicettApiError) {
-                if (cause.status === 404) {
-                    throw new McpToolError(`Changelog entry #${id} was not found.`, { cause });
-                }
-                if (cause.status === 400) {
-                    throw new McpToolError(
-                        "Cannot delete a published changelog entry. Archive it first with set_changelog_status.",
-                        { cause },
-                    );
-                }
-                throw new McpToolError("Unable to delete changelog entry right now.", { cause });
-            }
-            throw cause;
-        }
+            () => deleteVoicettChangelog(env, id),
+            "Unable to delete changelog entry right now.",
+            {
+                404: `Changelog entry #${id} was not found.`,
+                400: "Cannot delete a published changelog entry. Archive it first with set_changelog_status.",
+            },
+        );
     },
 });

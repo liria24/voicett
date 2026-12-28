@@ -30,6 +30,7 @@ import {
 } from "../server/utils/source-control-client";
 import { openMigratedTestD1 } from "./helpers/sqlite-d1";
 import type { SqliteTestD1 } from "./helpers/sqlite-d1";
+import { getTestRsaPkcs8Pem } from "./helpers/test-crypto";
 
 function createTestEnv(overrides?: EnvRecord): EnvRecord {
     return {
@@ -64,25 +65,7 @@ function createMockD1(): {
     return { db, sqlite, rows };
 }
 
-async function generateTestRsaPkcs8Pem(): Promise<string> {
-    const pair = await crypto.subtle.generateKey(
-        {
-            name: "RSASSA-PKCS1-v1_5",
-            modulusLength: 1024,
-            publicExponent: new Uint8Array([1, 0, 1]),
-            hash: "SHA-256",
-        },
-        true,
-        ["sign", "verify"],
-    );
-    const pkcs8 = await crypto.subtle.exportKey("pkcs8", pair.privateKey);
-    const bytes = new Uint8Array(pkcs8);
-    let bin = "";
-    for (const b of bytes) {
-        bin += String.fromCharCode(b);
-    }
-    return `-----BEGIN PRIVATE KEY-----\n${btoa(bin)}\n-----END PRIVATE KEY-----`;
-}
+const generateTestRsaPkcs8Pem = getTestRsaPkcs8Pem;
 
 describe("Source Control config, multi-repo GraphQL, and 3-tier SWR cache", () => {
     beforeEach(() => {
@@ -151,76 +134,202 @@ describe("Source Control config, multi-repo GraphQL, and 3-tier SWR cache", () =
         expect(snap.repos.length).toBe(3);
     });
 
-    test("fetches PRs, Issues, Dependency PRs, CI runs, and Security Alerts across multiple repos via forges/fake", async () => {
-        const provider = fake({
-            seed: {
-                repos: [
-                    { repo: "liria24/voicett", defaultBranch: "main" },
-                    { repo: "liry24/voicevox-go", defaultBranch: "main" },
-                ],
-                threads: [
-                    {
-                        repo: "liria24/voicett",
-                        kind: "pull_request",
-                        number: 18,
-                        title: "Bump drizzle-orm from 1.0.0-rc.5 to 1.0.0-rc.6",
-                        author: "dependabot[bot]",
-                        labels: ["dependencies"],
-                        checks: [{ name: "web", state: "success" }],
-                    },
-                    {
-                        repo: "liry24/voicevox-go",
-                        kind: "pull_request",
-                        number: 4,
-                        title: "Optimize ONNX session reuse",
-                        isDraft: true,
-                        author: "liry24",
-                        checks: [{ name: "go-test", state: "failure" }],
-                    },
-                    {
-                        repo: "liria24/voicett",
-                        kind: "issue",
-                        number: 20,
-                        title: "Voice glitch on reconnect",
-                        labels: ["bug"],
-                    },
-                ],
-                runs: [
-                    {
-                        repo: "liria24/voicett",
-                        name: "CI",
-                        branch: "main",
-                        sha: "abcdef1234567890",
-                        state: "success",
-                    },
-                ],
-                securityAlerts: [
-                    {
-                        repo: "liria24/voicett",
-                        kind: "dependency",
-                        title: "GHSA-aaaa-bbbb-cccc Prototype pollution in foo",
-                        severity: "high",
-                        package: { ecosystem: "npm", name: "foo", fixedIn: "2.0.1" },
-                    },
-                    {
-                        repo: "liry24/voicevox-go",
-                        kind: "code_scanning",
-                        title: "Potential unsafe pointer",
-                        severity: "critical",
-                    },
-                ],
-            },
-        });
-
+    test("fetches PRs, Issues, Dependency PRs, CI runs, and Security Alerts across multiple repos via GraphQL + REST", async () => {
+        const pem = await generateTestRsaPkcs8Pem();
         const env = createTestEnv({
+            FORGES_GITHUB_PRIVATE_KEY: pem,
             FORGES_GITHUB_REPOS: "liria24/voicett,liry24/voicevox-go",
         });
+
+        const mockFetch = async (
+            input: string | URL | Request,
+            init?: RequestInit,
+        ): Promise<Response> => {
+            const url =
+                typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+            if (url.includes("/repos/liry24/voicevox-go/installation")) {
+                return new Response(JSON.stringify({ id: 222222 }), { status: 200 });
+            }
+            if (url.includes("/app/installations/987654/access_tokens")) {
+                return new Response(
+                    JSON.stringify({ token: "ghs_liria24", expires_at: "2026-12-23T14:00:00Z" }),
+                    { status: 201 },
+                );
+            }
+            if (url.includes("/app/installations/222222/access_tokens")) {
+                return new Response(
+                    JSON.stringify({ token: "ghs_liry24", expires_at: "2026-12-23T14:00:00Z" }),
+                    { status: 201 },
+                );
+            }
+            if (url === "https://api.github.com/graphql") {
+                const auth = new Headers(init?.headers).get("authorization");
+                if (auth === "Bearer ghs_liria24") {
+                    return new Response(
+                        JSON.stringify({
+                            data: {
+                                r0: {
+                                    nameWithOwner: "liria24/voicett",
+                                    url: "https://github.com/liria24/voicett",
+                                    visibility: "PUBLIC",
+                                    defaultBranchRef: { name: "main" },
+                                    openIssues: { totalCount: 1 },
+                                    pullRequests: {
+                                        nodes: [
+                                            {
+                                                number: 18,
+                                                title: "Bump drizzle-orm from 1.0.0-rc.5 to 1.0.0-rc.6",
+                                                state: "OPEN",
+                                                isDraft: false,
+                                                url: "https://github.com/liria24/voicett/pull/18",
+                                                author: { login: "dependabot[bot]" },
+                                                labels: { nodes: [{ name: "dependencies" }] },
+                                                reviews: { nodes: [] },
+                                                commits: {
+                                                    nodes: [
+                                                        {
+                                                            commit: {
+                                                                statusCheckRollup: {
+                                                                    state: "SUCCESS",
+                                                                    contexts: { totalCount: 1 },
+                                                                },
+                                                            },
+                                                        },
+                                                    ],
+                                                },
+                                            },
+                                        ],
+                                    },
+                                    issues: {
+                                        nodes: [
+                                            {
+                                                number: 20,
+                                                title: "Voice glitch on reconnect",
+                                                state: "OPEN",
+                                                url: "https://github.com/liria24/voicett/issues/20",
+                                                labels: { nodes: [{ name: "bug" }] },
+                                            },
+                                        ],
+                                    },
+                                    vulnerabilityAlerts: {
+                                        nodes: [
+                                            {
+                                                id: "VA_1",
+                                                number: 1,
+                                                createdAt: "2026-12-23T11:00:00Z",
+                                                securityVulnerability: {
+                                                    severity: "HIGH",
+                                                    firstPatchedVersion: { identifier: "2.0.1" },
+                                                    package: { name: "foo", ecosystem: "NPM" },
+                                                    advisory: {
+                                                        ghsaId: "GHSA-aaaa-bbbb-cccc",
+                                                        summary: "Prototype pollution in foo",
+                                                        identifiers: [
+                                                            {
+                                                                type: "GHSA",
+                                                                value: "GHSA-aaaa-bbbb-cccc",
+                                                            },
+                                                        ],
+                                                    },
+                                                },
+                                            },
+                                        ],
+                                    },
+                                },
+                            },
+                        }),
+                        { status: 200 },
+                    );
+                }
+                return new Response(
+                    JSON.stringify({
+                        data: {
+                            r0: {
+                                nameWithOwner: "liry24/voicevox-go",
+                                url: "https://github.com/liry24/voicevox-go",
+                                visibility: "PUBLIC",
+                                defaultBranchRef: { name: "main" },
+                                openIssues: { totalCount: 0 },
+                                pullRequests: {
+                                    nodes: [
+                                        {
+                                            number: 4,
+                                            title: "Optimize ONNX session reuse",
+                                            state: "OPEN",
+                                            isDraft: true,
+                                            url: "https://github.com/liry24/voicevox-go/pull/4",
+                                            author: { login: "liry24" },
+                                            labels: { nodes: [] },
+                                            reviews: { nodes: [] },
+                                            commits: {
+                                                nodes: [
+                                                    {
+                                                        commit: {
+                                                            statusCheckRollup: {
+                                                                state: "FAILURE",
+                                                                contexts: { totalCount: 1 },
+                                                            },
+                                                        },
+                                                    },
+                                                ],
+                                            },
+                                        },
+                                    ],
+                                },
+                                issues: { nodes: [] },
+                                vulnerabilityAlerts: { nodes: [] },
+                            },
+                        },
+                    }),
+                    { status: 200 },
+                );
+            }
+            if (url.includes("/repos/liria24/voicett/actions/runs")) {
+                return new Response(
+                    JSON.stringify({
+                        workflow_runs: [
+                            {
+                                id: 1001,
+                                name: "CI",
+                                head_branch: "main",
+                                head_sha: "abcdef1234567890",
+                                status: "completed",
+                                conclusion: "success",
+                            },
+                        ],
+                    }),
+                    { status: 200 },
+                );
+            }
+            if (url.includes("/repos/liry24/voicevox-go/code-scanning/alerts")) {
+                return new Response(
+                    JSON.stringify([
+                        {
+                            number: 7,
+                            state: "open",
+                            rule: {
+                                security_severity_level: "critical",
+                                description: "Potential unsafe pointer",
+                            },
+                            html_url:
+                                "https://github.com/liry24/voicevox-go/security/code-scanning/7",
+                            created_at: "2026-12-23T11:30:00Z",
+                        },
+                    ]),
+                    { status: 200 },
+                );
+            }
+            if (url.includes("/actions/runs")) {
+                return new Response(JSON.stringify({ workflow_runs: [] }), { status: 200 });
+            }
+            return new Response(JSON.stringify({ message: "not enabled" }), { status: 404 });
+        };
 
         const nowMs = Date.parse("2026-12-23T12:00:00Z");
         const snap = await fetchSourceControlSnapshot(env, {
             state: "open",
             nowMs,
-            provider,
+            fetchImpl: mockFetch,
         });
 
         expect(snap.configured).toBe(true);
@@ -241,7 +350,7 @@ describe("Source Control config, multi-repo GraphQL, and 3-tier SWR cache", () =
         const cached = await fetchSourceControlSnapshot(env, {
             state: "open",
             nowMs: nowMs + 30_000,
-            provider,
+            fetchImpl: mockFetch,
         });
         expect(cached.cached).toBe(true);
     });
@@ -807,7 +916,8 @@ describe("Source Control config, multi-repo GraphQL, and 3-tier SWR cache", () =
         expect(codeScanCalls).toBe(2);
     });
 
-    test("aligns provider open_issues_count (WB-L11), recalculates filtered security_sources (WB-M15), and invalidates D1/Edge on createRepositoryIssue (WB-M10)", async () => {
+    test("aligns open_issues_count (WB-L11), recalculates filtered security_sources (WB-M15), and invalidates D1/Edge on createRepositoryIssue (WB-M10)", async () => {
+        const pem = await generateTestRsaPkcs8Pem();
         const { db, rows } = createMockD1();
         const provider = fake({
             seed: {
@@ -815,37 +925,147 @@ describe("Source Control config, multi-repo GraphQL, and 3-tier SWR cache", () =
                     { repo: "liria24/voicett", defaultBranch: "main" },
                     { repo: "liry24/voicevox-go", defaultBranch: "main" },
                 ],
-                threads: [
-                    { repo: "liria24/voicett", kind: "pull_request", number: 1, title: "PR 1" },
-                    { repo: "liria24/voicett", kind: "issue", number: 2, title: "Issue 1" },
-                ],
-                securityAlerts: [
-                    {
-                        repo: "liria24/voicett",
-                        kind: "dependency",
-                        title: "GHSA-1111-2222-3333 Vuln A",
-                        severity: "high",
-                    },
-                    {
-                        repo: "liry24/voicevox-go",
-                        kind: "code_scanning",
-                        title: "Code alert B",
-                        severity: "critical",
-                    },
-                ],
             },
         });
 
         const env = createTestEnv({
+            FORGES_GITHUB_PRIVATE_KEY: pem,
             FORGES_GITHUB_REPOS: "liria24/voicett,liry24/voicevox-go",
             DB: db,
         });
         const nowMs = Date.parse("2026-12-23T12:00:00Z");
 
+        const mockFetch = async (
+            input: string | URL | Request,
+            init?: RequestInit,
+        ): Promise<Response> => {
+            const url =
+                typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+            if (url.includes("/repos/liry24/voicevox-go/installation")) {
+                return new Response(JSON.stringify({ id: 222222 }), { status: 200 });
+            }
+            if (url.includes("/app/installations/987654/access_tokens")) {
+                return new Response(
+                    JSON.stringify({ token: "ghs_liria24", expires_at: "2026-12-23T14:00:00Z" }),
+                    { status: 201 },
+                );
+            }
+            if (url.includes("/app/installations/222222/access_tokens")) {
+                return new Response(
+                    JSON.stringify({ token: "ghs_liry24", expires_at: "2026-12-23T14:00:00Z" }),
+                    { status: 201 },
+                );
+            }
+            if (url === "https://api.github.com/graphql") {
+                const auth = new Headers(init?.headers).get("authorization");
+                if (auth === "Bearer ghs_liria24") {
+                    return new Response(
+                        JSON.stringify({
+                            data: {
+                                r0: {
+                                    nameWithOwner: "liria24/voicett",
+                                    url: "https://github.com/liria24/voicett",
+                                    defaultBranchRef: { name: "main" },
+                                    openIssues: { totalCount: 1 },
+                                    pullRequests: {
+                                        nodes: [
+                                            {
+                                                number: 1,
+                                                title: "PR 1",
+                                                state: "OPEN",
+                                                isDraft: false,
+                                                url: "https://github.com/liria24/voicett/pull/1",
+                                                labels: { nodes: [] },
+                                                reviews: { nodes: [] },
+                                                commits: { nodes: [] },
+                                            },
+                                        ],
+                                    },
+                                    issues: {
+                                        nodes: [
+                                            {
+                                                number: 2,
+                                                title: "Issue 1",
+                                                state: "OPEN",
+                                                url: "https://github.com/liria24/voicett/issues/2",
+                                                labels: { nodes: [] },
+                                            },
+                                        ],
+                                    },
+                                    vulnerabilityAlerts: {
+                                        nodes: [
+                                            {
+                                                id: "VA_A",
+                                                number: 1,
+                                                createdAt: "2026-12-23T11:00:00Z",
+                                                securityVulnerability: {
+                                                    severity: "HIGH",
+                                                    package: { name: "pkg", ecosystem: "NPM" },
+                                                    advisory: {
+                                                        ghsaId: "GHSA-1111-2222-3333",
+                                                        summary: "Vuln A",
+                                                        identifiers: [
+                                                            {
+                                                                type: "GHSA",
+                                                                value: "GHSA-1111-2222-3333",
+                                                            },
+                                                        ],
+                                                    },
+                                                },
+                                            },
+                                        ],
+                                    },
+                                },
+                            },
+                        }),
+                        { status: 200 },
+                    );
+                }
+                return new Response(
+                    JSON.stringify({
+                        data: {
+                            r0: {
+                                nameWithOwner: "liry24/voicevox-go",
+                                url: "https://github.com/liry24/voicevox-go",
+                                defaultBranchRef: { name: "main" },
+                                openIssues: { totalCount: 0 },
+                                pullRequests: { nodes: [] },
+                                issues: { nodes: [] },
+                                vulnerabilityAlerts: { nodes: [] },
+                            },
+                        },
+                    }),
+                    { status: 200 },
+                );
+            }
+            if (url.includes("/repos/liry24/voicevox-go/code-scanning/alerts")) {
+                return new Response(
+                    JSON.stringify([
+                        {
+                            number: 2,
+                            state: "open",
+                            rule: {
+                                security_severity_level: "critical",
+                                description: "Code alert B",
+                            },
+                            html_url:
+                                "https://github.com/liry24/voicevox-go/security/code-scanning/2",
+                            created_at: "2026-12-23T11:30:00Z",
+                        },
+                    ]),
+                    { status: 200 },
+                );
+            }
+            if (url.includes("/actions/runs")) {
+                return new Response(JSON.stringify({ workflow_runs: [] }), { status: 200 });
+            }
+            return new Response(JSON.stringify({ message: "not enabled" }), { status: 404 });
+        };
+
         const snap = await fetchSourceControlSnapshot(env, {
             state: "open",
             nowMs,
-            provider,
+            fetchImpl: mockFetch,
         });
 
         // WB-L11: open_issues_count excludes PRs (1 issue, not 2).

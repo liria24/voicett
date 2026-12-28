@@ -1,6 +1,7 @@
 import { afterEach, describe, expect, test, vi } from "vitest";
 
 import type { EnvRecord } from "../server/utils/env";
+import type { FetchLike } from "../server/utils/http-client";
 import {
     INVITE_STATE_COOKIE_NAME,
     buildDiscordInviteUrl,
@@ -11,7 +12,6 @@ import {
     verifySignedInviteState,
 } from "../server/utils/invite-oauth";
 import { resolvePublicOrigin, resolveTrustedOrigins } from "../server/utils/origin";
-import type { FetchLike } from "../server/utils/voicett-client";
 
 describe("Discord invite OAuth & domain-agnostic origin", () => {
     const env: EnvRecord = {
@@ -34,9 +34,10 @@ describe("Discord invite OAuth & domain-agnostic origin", () => {
         expect(await verifySignedInviteState(env, state, state)).toBe(true);
         // Mismatched cookie
         expect(await verifySignedInviteState(env, state, `${state}x`)).toBe(false);
-        // Tampered sealed ciphertext
-        const lastChar = state.at(-1) === "A" ? "B" : "A";
-        const tampered = `${state.slice(0, -1)}${lastChar}`;
+        // Tampered sealed ciphertext (mutate a guaranteed non-padding payload char)
+        const tamperIndex = state.length - 2;
+        const flippedChar = state.charAt(tamperIndex) === "A" ? "B" : "A";
+        const tampered = `${state.slice(0, tamperIndex)}${flippedChar}${state.slice(tamperIndex + 1)}`;
         expect(await verifySignedInviteState(env, tampered, tampered)).toBe(false);
         // Key rotation via VITEHUB_SECRET_PREVIOUS keeps in-flight invites valid
         const rotatedEnv: EnvRecord = {

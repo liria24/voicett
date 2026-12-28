@@ -1,5 +1,3 @@
-import type { FetchLike as ForgeFetchLike } from "forges";
-
 import type {
     SecurityAlertSource,
     SecurityScannerStatus,
@@ -9,6 +7,7 @@ import type {
 } from "../../../shared/types/source-control";
 import { isRecord } from "../env";
 import { fetchJsonWithTimeout } from "../http-client";
+import type { FetchLike } from "../http-client";
 import { SOURCE_CONTROL_TIMEOUT_MS } from "./config";
 import type { RepoSlug } from "./config";
 import { collectAdvisoryIdsFromString, mapWorkflowRunState, normalizeSeverity } from "./mappers";
@@ -17,7 +16,7 @@ import { isScannerCachedUnavailable, markScannerUnavailable } from "./repo-cache
 export async function fetchRepoActionsRunsRest(
     repo: RepoSlug,
     token: string,
-    fetchImpl: ForgeFetchLike,
+    fetchImpl: FetchLike,
 ): Promise<{ runs: SourceControlCiRunItem[]; ok: boolean; error?: string }> {
     try {
         const res = await fetchJsonWithTimeout(
@@ -112,7 +111,7 @@ export async function fetchRepoRestSecurityAlerts(
     repo: RepoSlug,
     kind: "code_scanning" | "secret",
     token: string,
-    fetchImpl: ForgeFetchLike,
+    fetchImpl: FetchLike,
     edgeCache: Cache | null,
     nowMs: number,
     waitUntilFn?: (promise: Promise<unknown>) => void,

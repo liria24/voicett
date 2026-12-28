@@ -1,15 +1,15 @@
 import { beforeEach, describe, expect, test } from "vitest";
 
 import type { EnvRecord } from "../server/utils/env";
+import type { FetchLike } from "../server/utils/http-client";
 import {
-    createRailwayLogSseResponse,
     fetchRailwayInfraSnapshot,
-    fetchRailwayLogsSnapshot,
     resetRailwayInfraCacheForTest,
     verifyRailwayDeploymentOwnership,
-} from "../server/utils/infra/railway-infra";
-import type { RailwayWebSocketLike } from "../server/utils/infra/railway-infra";
-import type { FetchLike } from "../server/utils/voicett-client";
+} from "../server/utils/railway/infra-snapshot";
+import { fetchRailwayLogsSnapshot } from "../server/utils/railway/logs-snapshot";
+import { createRailwayLogSseResponse } from "../server/utils/railway/logs-stream";
+import type { RailwayWebSocketLike } from "../server/utils/railway/logs-stream";
 
 const TEST_ENV: EnvRecord = {
     RAILWAY_API_TOKEN: "rw-test-token",

@@ -1,8 +1,9 @@
-import { defineMcpTool, McpToolError } from "vite-hub/mcp";
+import { defineMcpTool } from "vite-hub/mcp";
 import { z } from "zod";
 
+import { withMcpVoicettError } from "../../utils/mcp-errors";
 import { getRuntimeEnv } from "../../utils/runtime-env";
-import { updateVoicettFeedbackStatus, VoicettApiError } from "../../utils/voicett-client";
+import { updateVoicettFeedbackStatus } from "../../utils/voicett-client";
 
 export default defineMcpTool({
     title: "Update Feedback Status",
@@ -20,19 +21,13 @@ export default defineMcpTool({
     },
     async handler({ id, status }, { event }) {
         const env = getRuntimeEnv(event);
-        try {
-            return await updateVoicettFeedbackStatus(env, id, status);
-        } catch (cause) {
-            if (cause instanceof VoicettApiError) {
-                if (cause.status === 404) {
-                    throw new McpToolError(`Feedback #${id} was not found.`, { cause });
-                }
-                if (cause.status === 400) {
-                    throw new McpToolError("Invalid feedback ID or status.", { cause });
-                }
-                throw new McpToolError("Unable to update feedback status right now.", { cause });
-            }
-            throw cause;
-        }
+        return withMcpVoicettError(
+            () => updateVoicettFeedbackStatus(env, id, status),
+            "Unable to update feedback status right now.",
+            {
+                404: `Feedback #${id} was not found.`,
+                400: "Invalid feedback ID or status.",
+            },
+        );
     },
 });

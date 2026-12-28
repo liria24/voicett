@@ -3,18 +3,12 @@ import type {
     CloudflareIntegrationStatus,
     CloudflareWorkerBindingSummary,
 } from "../../../shared/types/infra";
-import { fetchCloudflareCostSnapshot } from "../cost/cloudflare-api";
-import {
-    edgeCacheRequest,
-    getEdgeCache,
-    setBoundedMapEntry,
-    touchLruMapEntry,
-    writeEdgeJsonCache,
-} from "../edge-cache";
+import { createTwoTierCache, getEdgeCache } from "../edge-cache";
 import { isRecord, readEnvString, readOidcBinding } from "../env";
 import type { EnvRecord } from "../env";
 import { fetchJsonWithTimeout } from "../http-client";
-import type { FetchLike } from "../voicett/transport";
+import type { FetchLike } from "../http-client";
+import { fetchCloudflareCostSnapshot } from "./cost-api";
 
 const CLOUDFLARE_API_BASE = "https://api.cloudflare.com/client/v4";
 const CLOUDFLARE_INFRA_CACHE_PREFIX = "/__internal-cache/cloudflare-infra-v1";
@@ -34,85 +28,14 @@ interface CachedCloudflareWorkerSettings {
     bindings: CloudflareWorkerBindingSummary[];
 }
 
-interface MemoryCacheEntry<T> {
-    value: T;
-    expiresAt: number;
-}
-
-const settingsMemoryCache = new Map<string, MemoryCacheEntry<CachedCloudflareWorkerSettings>>();
-
-function cfSettingsEdgeRequest(cacheKey: string): Request {
-    return edgeCacheRequest(CLOUDFLARE_INFRA_CACHE_PREFIX, "settings", cacheKey);
-}
-
-function setBoundedSettingsCache(
-    key: string,
-    entry: MemoryCacheEntry<CachedCloudflareWorkerSettings>,
-    nowMs: number,
-): void {
-    setBoundedMapEntry(settingsMemoryCache, key, entry, MAX_SETTINGS_CACHE_ENTRIES, {
-        nowMs,
-        getExpiresAt: (v) => v.expiresAt,
-    });
-}
-
-async function readSettingsCache(
-    edgeCache: Cache | null,
-    cacheKey: string,
-    nowMs: number,
-): Promise<CachedCloudflareWorkerSettings | null> {
-    const mem = settingsMemoryCache.get(cacheKey);
-    if (mem) {
-        if (mem.expiresAt > nowMs) {
-            touchLruMapEntry(settingsMemoryCache, cacheKey, mem);
-            return mem.value;
-        }
-        settingsMemoryCache.delete(cacheKey);
-    }
-    if (edgeCache) {
-        try {
-            const cachedRes = await edgeCache.match(cfSettingsEdgeRequest(cacheKey));
-            if (cachedRes) {
-                const raw: unknown = await cachedRes.json();
-                if (
-                    isRecord(raw) &&
-                    "value" in raw &&
-                    typeof raw.expiresAt === "number" &&
-                    raw.expiresAt > nowMs
-                ) {
-                    const value = raw.value as CachedCloudflareWorkerSettings;
-                    setBoundedSettingsCache(cacheKey, { value, expiresAt: raw.expiresAt }, nowMs);
-                    return value;
-                }
-            }
-        } catch {
-            // Fall through to live fetch on edge cache read errors.
-        }
-    }
-    return null;
-}
-
-function writeSettingsCache(
-    edgeCache: Cache | null,
-    cacheKey: string,
-    value: CachedCloudflareWorkerSettings,
-    ttlMs: number,
-    nowMs: number,
-    waitUntil?: (promise: Promise<unknown>) => void,
-): void {
-    const expiresAt = nowMs + ttlMs;
-    setBoundedSettingsCache(cacheKey, { value, expiresAt }, nowMs);
-    writeEdgeJsonCache(
-        edgeCache,
-        cfSettingsEdgeRequest(cacheKey),
-        { value, expiresAt },
-        Math.max(1, Math.floor(ttlMs / 1000)),
-        waitUntil,
-    );
-}
+const settingsCache = createTwoTierCache<CachedCloudflareWorkerSettings>({
+    prefix: CLOUDFLARE_INFRA_CACHE_PREFIX,
+    namespace: "settings",
+    maxEntries: MAX_SETTINGS_CACHE_ENTRIES,
+});
 
 export function resetCloudflareInfraCacheForTest(): void {
-    settingsMemoryCache.clear();
+    settingsCache.clear();
 }
 
 function readOptString(val: unknown): string | null {
@@ -297,11 +220,7 @@ export async function fetchCloudflareInfraSnapshot(
 
     const cacheKey = `${accountId}:${scriptName}`;
     const edgeCache = options?.fetchImpl ? null : getEdgeCache();
-    let settings: CachedCloudflareWorkerSettings | null = null;
-
-    if (!options?.refresh) {
-        settings = await readSettingsCache(edgeCache, cacheKey, nowMs);
-    }
+    let settings = options?.refresh ? null : await settingsCache.read(edgeCache, cacheKey, nowMs);
 
     if (!settings) {
         const fetchImpl = options?.fetchImpl ?? fetch;
@@ -378,7 +297,7 @@ export async function fetchCloudflareInfraSnapshot(
             settingsAvailable ||
             (settingsRes !== null && (settingsRes.status === 401 || settingsRes.status === 403))
         ) {
-            writeSettingsCache(
+            settingsCache.write(
                 edgeCache,
                 cacheKey,
                 settings,
@@ -387,11 +306,7 @@ export async function fetchCloudflareInfraSnapshot(
                 options?.waitUntil,
             );
         } else {
-            setBoundedSettingsCache(
-                cacheKey,
-                { value: settings, expiresAt: nowMs + 15_000 },
-                nowMs,
-            );
+            settingsCache.writeMemory(cacheKey, settings, nowMs + 15_000, nowMs);
         }
     }
 

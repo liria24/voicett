@@ -2,6 +2,7 @@ import { setBoundedMapEntry } from "../edge-cache";
 import { readEnvString } from "../env";
 import type { EnvRecord } from "../env";
 import { cancelResponseBody, fetchWithTimeout } from "../http-client";
+import type { FetchLike } from "../http-client";
 import {
     acquireVoicettAuthToken,
     clearVoicettAuthCache,
@@ -14,10 +15,6 @@ const DEFAULT_TIMEOUT_MS = 6000;
 export const VOICETT_READ_CACHE_TTL_MS = 10_000;
 export const VOICETT_NEGATIVE_CACHE_TTL_MS = 4_000;
 const MAX_READ_CACHE_ENTRIES = 128;
-
-export interface FetchLike {
-    (input: RequestInfo | URL, init?: RequestInit): Promise<Response>;
-}
 
 export interface VoicettRequestOptions {
     fetchImpl?: FetchLike;

@@ -2,19 +2,18 @@ import { APIError } from "better-auth/api";
 import { defineAuth } from "vite-hub/auth";
 import { authDatabase } from "vite-hub/auth/database";
 import { mcpOAuth } from "vite-hub/auth/mcp";
-import { getRuntimeContext } from "vite-hub/runtime";
 
 import { readDiscordClientId, readDiscordClientSecret } from "./utils/env";
 import { resolveTrustedOrigins } from "./utils/origin";
 import { extractUserDiscordId, isBotOwner } from "./utils/owner";
-import { getRuntimeEnv } from "./utils/runtime-env";
-import { extractRequestNetworkInfo, securityBurstTracker } from "./utils/security-request";
-import type { RequestLike } from "./utils/security-request";
+import { createWaitUntil, getRuntimeEnv, scheduleWaitUntil } from "./utils/runtime-env";
 import {
     recordOwnerSignInSecurity,
     reportSecurityIncident,
     upsertSecurityIncident,
 } from "./utils/security-store";
+import { extractRequestNetworkInfo, securityBurstTracker } from "./utils/security/request";
+import type { RequestLike } from "./utils/security/request";
 
 const DISCORD_SCOPES = ["identify"];
 // Keep cookieCache enabled: `@vite-hub/auth` requires `mcpOAuth(...)` inline inside `defineAuth`
@@ -40,19 +39,6 @@ interface DiscordProfileInput {
 
 const AUTH_DENIED_WINDOW_MS = 10 * 60_000;
 
-function scheduleRequestBackground(request: RequestLike | undefined, work: Promise<unknown>): void {
-    const safe = work.catch(() => undefined);
-    if (request instanceof Request) {
-        try {
-            getRuntimeContext(request).waitUntil(safe);
-            return;
-        } catch {
-            // Fall through when Standard Context is unavailable.
-        }
-    }
-    void safe;
-}
-
 async function recordOwnerSignInAnomaly(
     discordId: string,
     request: RequestLike | undefined,
@@ -65,7 +51,7 @@ async function recordOwnerSignInAnomaly(
 async function mapDiscordProfileToUser(profile: DiscordProfileInput, request?: RequestLike) {
     const env = getRuntimeEnv(request);
     const allowed = await isBotOwner(env, profile.id, {
-        waitUntil: (promise) => scheduleRequestBackground(request, promise),
+        waitUntil: createWaitUntil(request),
     });
     if (!allowed) {
         const net = extractRequestNetworkInfo(request);
@@ -74,7 +60,7 @@ async function mapDiscordProfileToUser(profile: DiscordProfileInput, request?: R
             AUTH_DENIED_WINDOW_MS,
         );
         const severity = hits >= 3 ? "high" : "medium";
-        scheduleRequestBackground(
+        scheduleWaitUntil(
             request,
             reportSecurityIncident(
                 env,
@@ -110,7 +96,7 @@ async function mapDiscordProfileToUser(profile: DiscordProfileInput, request?: R
         });
     }
 
-    scheduleRequestBackground(request, recordOwnerSignInAnomaly(profile.id, request));
+    scheduleWaitUntil(request, recordOwnerSignInAnomaly(profile.id, request));
 
     const displayName =
         profile.global_name?.trim() || profile.username?.trim() || `Owner ${profile.id}`;
@@ -133,11 +119,11 @@ async function allowBotOwnerAccess(
     }
     const env = getRuntimeEnv(request);
     const allowed = await isBotOwner(env, discordId, {
-        waitUntil: (promise) => scheduleRequestBackground(request, promise),
+        waitUntil: createWaitUntil(request),
     });
     if (!allowed) {
         const net = extractRequestNetworkInfo(request);
-        scheduleRequestBackground(
+        scheduleWaitUntil(
             request,
             upsertSecurityIncident(env, {
                 fingerprint: `auth:policy_denied:${discordId}`,

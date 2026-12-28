@@ -1,3 +1,4 @@
+import { COST_RANGES } from "../../../shared/constants/domain";
 import type {
     CloudflareCostBreakdownItem,
     CloudflareD1Stats,
@@ -8,6 +9,7 @@ import type {
 } from "../../../shared/types/cloudflare";
 import type { CostRange } from "../../../shared/types/railway";
 import { formatBytes, formatCompactNumber } from "../../../shared/utils/format";
+import { normalizeEnum } from "../../../shared/utils/text";
 import { isRecord } from "../env";
 
 export const DAY_MS = 24 * 3600 * 1000;
@@ -22,68 +24,51 @@ export interface CloudflareRangeSpec {
     limit: number;
 }
 
+const CLOUDFLARE_RANGE_SPECS: Record<CostRange, CloudflareRangeSpec> = {
+    "1h": {
+        windowMs: 3600 * 1000,
+        dimension: "datetimeMinute",
+        orderBy: "datetimeMinute_ASC",
+        limit: 100,
+    },
+    "6h": {
+        windowMs: 6 * 3600 * 1000,
+        dimension: "datetimeFiveMinutes",
+        orderBy: "datetimeFiveMinutes_ASC",
+        limit: 100,
+    },
+    "24h": {
+        windowMs: 24 * 3600 * 1000,
+        dimension: "datetimeHour",
+        orderBy: "datetimeHour_ASC",
+        limit: 48,
+    },
+    "3d": {
+        windowMs: 3 * 24 * 3600 * 1000,
+        dimension: "datetimeHour",
+        orderBy: "datetimeHour_ASC",
+        limit: 96,
+    },
+    "7d": {
+        windowMs: 7 * 24 * 3600 * 1000,
+        dimension: "datetimeHour",
+        orderBy: "datetimeHour_ASC",
+        limit: 200,
+    },
+    "30d": {
+        windowMs: 30 * 24 * 3600 * 1000,
+        dimension: "date",
+        orderBy: "date_ASC",
+        limit: 40,
+    },
+};
+
 export function normalizeCloudflareRange(raw: string | undefined): CostRange {
-    switch ((raw ?? "").trim().toLowerCase()) {
-        case "1h":
-            return "1h";
-        case "6h":
-            return "6h";
-        case "3d":
-            return "3d";
-        case "7d":
-            return "7d";
-        case "30d":
-            return "30d";
-        default:
-            return "24h";
-    }
+    return normalizeEnum(raw, COST_RANGES, "24h");
 }
 
 export function cloudflareRangeSpec(range: CostRange): CloudflareRangeSpec {
-    switch (range) {
-        case "1h":
-            return {
-                windowMs: 3600 * 1000,
-                dimension: "datetimeMinute",
-                orderBy: "datetimeMinute_ASC",
-                limit: 100,
-            };
-        case "6h":
-            return {
-                windowMs: 6 * 3600 * 1000,
-                dimension: "datetimeFiveMinutes",
-                orderBy: "datetimeFiveMinutes_ASC",
-                limit: 100,
-            };
-        case "24h":
-            return {
-                windowMs: 24 * 3600 * 1000,
-                dimension: "datetimeHour",
-                orderBy: "datetimeHour_ASC",
-                limit: 48,
-            };
-        case "3d":
-            return {
-                windowMs: 3 * 24 * 3600 * 1000,
-                dimension: "datetimeHour",
-                orderBy: "datetimeHour_ASC",
-                limit: 96,
-            };
-        case "7d":
-            return {
-                windowMs: 7 * 24 * 3600 * 1000,
-                dimension: "datetimeHour",
-                orderBy: "datetimeHour_ASC",
-                limit: 200,
-            };
-        case "30d":
-            return {
-                windowMs: 30 * 24 * 3600 * 1000,
-                dimension: "date",
-                orderBy: "date_ASC",
-                limit: 40,
-            };
-    }
+    return CLOUDFLARE_RANGE_SPECS[range];
 }
 
 export function resolvePlan(raw: string | undefined): CloudflareWorkersPlan {

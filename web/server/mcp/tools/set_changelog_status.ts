@@ -1,10 +1,14 @@
-import { defineMcpTool, McpToolError } from "vite-hub/mcp";
+import { defineMcpTool } from "vite-hub/mcp";
 import { z } from "zod";
 
-import { syncPublishedChangelogToGitHubAndPersist } from "../../utils/changelog-publish-sync";
+import {
+    syncPublishedChangelogToGitHubAndPersist,
+    withGitHubPublishSyncResult,
+} from "../../utils/changelog-publish-sync";
+import { withMcpVoicettError } from "../../utils/mcp-errors";
 import { refreshAndPurgePublicChangelogCaches } from "../../utils/public-changelog";
 import { getRuntimeEnv } from "../../utils/runtime-env";
-import { updateVoicettChangelog, VoicettApiError } from "../../utils/voicett-client";
+import { updateVoicettChangelog } from "../../utils/voicett-client";
 
 export default defineMcpTool({
     title: "Set Changelog Status",
@@ -22,30 +26,21 @@ export default defineMcpTool({
     },
     async handler({ id, status }, { event }) {
         const env = getRuntimeEnv(event);
-        try {
-            const res = await updateVoicettChangelog(env, id, { status });
-            await refreshAndPurgePublicChangelogCaches(env);
-            if (res.transitioned_to_published === true) {
-                const gh = await syncPublishedChangelogToGitHubAndPersist(env, res.item);
-                return {
-                    ...res,
-                    item: gh.item,
-                    github_synced: gh.githubSynced,
-                    ...(gh.githubWarning ? { github_warning: gh.githubWarning } : {}),
-                };
-            }
-            return res;
-        } catch (cause) {
-            if (cause instanceof VoicettApiError) {
-                if (cause.status === 404) {
-                    throw new McpToolError(`Changelog entry #${id} was not found.`, { cause });
+        return withMcpVoicettError(
+            async () => {
+                const res = await updateVoicettChangelog(env, id, { status });
+                await refreshAndPurgePublicChangelogCaches(env);
+                if (res.transitioned_to_published === true) {
+                    const gh = await syncPublishedChangelogToGitHubAndPersist(env, res.item);
+                    return withGitHubPublishSyncResult(res, gh);
                 }
-                if (cause.status === 400) {
-                    throw new McpToolError("Invalid changelog ID or status.", { cause });
-                }
-                throw new McpToolError("Unable to update changelog status right now.", { cause });
-            }
-            throw cause;
-        }
+                return res;
+            },
+            "Unable to update changelog status right now.",
+            {
+                404: `Changelog entry #${id} was not found.`,
+                400: "Invalid changelog ID or status.",
+            },
+        );
     },
 });

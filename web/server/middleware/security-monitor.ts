@@ -1,6 +1,7 @@
 import { defineHandler } from "vite-hub/server";
 
 import { getRuntimeEnv } from "../utils/runtime-env";
+import { scheduleSecurityIncident } from "../utils/security-store";
 import {
     classifyEdgeProbeSeverity,
     classifyHighRiskProbePath,
@@ -9,8 +10,7 @@ import {
     extractRequestNetworkInfo,
     securityBurstTracker,
     shouldSampleBurstIncident,
-} from "../utils/security-request";
-import { scheduleSecurityIncident } from "../utils/security-store";
+} from "../utils/security/request";
 
 const PROBE_WINDOW_MS = 5 * 60_000;
 

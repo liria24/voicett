@@ -8,20 +8,48 @@ import type {
     AdminFeedbackListResponse,
     FeedbackFilter,
 } from "../../shared/types/voicett";
-import {
-    assessPromptInjection,
-    detectSensitiveSecretPatterns,
-} from "../../shared/utils/prompt-injection";
+import { assessPromptInjection } from "../../shared/utils/prompt-injection";
 import { feedbackIssues } from "../databases/default";
 import { executeDrizzleBatch, readAffectedRows, resolveAppDatabase } from "./d1";
 import type { EnvRecord } from "./env";
-import { scheduleSecurityIncident } from "./security-store";
+import { runOutboundDlpGuard } from "./security/dlp";
 import { createRepositoryIssue, resolveSourceControlConfig } from "./source-control-client";
 import { fetchVoicettFeedback, updateVoicettFeedbackStatus } from "./voicett-client";
 
 const PENDING_ISSUE_NUMBER = 0;
 const PENDING_ISSUE_TITLE = "__pending__";
 export const PENDING_ISSUE_RESERVATION_TTL_SECONDS = 60;
+export const FEEDBACK_ISSUE_MAX_TITLE_LENGTH = 256;
+export const FEEDBACK_ISSUE_MAX_BODY_LENGTH = 16_000;
+export const FEEDBACK_ISSUE_MAX_LABELS = 10;
+export const FEEDBACK_ISSUE_MAX_LABEL_LENGTH = 50;
+
+/**
+ * Normalizes, deduplicates, and caps outbound GitHub issue labels shared between Admin API and MCP.
+ */
+export function normalizeFeedbackIssueLabels(raw: unknown): string[] {
+    if (!Array.isArray(raw)) {
+        return [];
+    }
+    const labels: string[] = [];
+    for (const entry of raw) {
+        if (typeof entry !== "string") {
+            continue;
+        }
+        const cleaned = entry.trim();
+        if (
+            cleaned.length > 0 &&
+            cleaned.length <= FEEDBACK_ISSUE_MAX_LABEL_LENGTH &&
+            !labels.includes(cleaned)
+        ) {
+            labels.push(cleaned);
+        }
+        if (labels.length >= FEEDBACK_ISSUE_MAX_LABELS) {
+            break;
+        }
+    }
+    return labels;
+}
 
 export type FeedbackIssueReservationResult =
     | { status: "reserved" }
@@ -380,39 +408,25 @@ export function checkFeedbackIssueDlp(params: {
     actorId?: string;
     clientName?: string;
 }): string[] {
-    const hits = detectSensitiveSecretPatterns(params.title, params.body);
-    if (hits.length === 0) {
-        return hits;
-    }
-    scheduleSecurityIncident(
-        params.event,
-        params.env,
-        {
-            fingerprint: `dlp:${params.source}:feedback_issue:${params.feedbackId}`,
-            category: "prompt_injection",
-            severity: "high",
-            title: `Blocked ${params.source === "mcp" ? "MCP " : ""}GitHub issue containing sensitive pattern (feedback #${params.feedbackId})`,
-            description: `Outbound GitHub issue creation for feedback #${params.feedbackId} was blocked by DLP rules (${hits.join(", ")}).`,
-            evidence: {
-                feedback_id: params.feedbackId,
-                matched_rules: hits.join(", "),
-                source: params.source,
-                ...(params.clientName ? { client: params.clientName } : {}),
-                ...(params.actorId ? { actor: params.actorId } : {}),
-            },
-        },
-        {
+    return runOutboundDlpGuard({
+        event: params.event,
+        env: params.env,
+        fields: [params.title, params.body],
+        fingerprint: `dlp:${params.source}:feedback_issue:${params.feedbackId}`,
+        title: `Blocked ${params.source === "mcp" ? "MCP " : ""}GitHub issue containing sensitive pattern (feedback #${params.feedbackId})`,
+        descriptionPrefix: `Outbound GitHub issue creation for feedback #${params.feedbackId} was blocked by DLP rules`,
+        evidence: {
+            feedback_id: params.feedbackId,
             source: params.source,
-            eventType: "dlp_issue_blocked",
-            actorId: params.actorId,
-            path:
-                params.source === "mcp" ? "mcp:create_feedback_issue" : "/api/admin/feedback/issue",
-            summary: `Blocked issue creation for feedback #${params.feedbackId}: ${hits.join(", ")}`,
-            metadata: { feedback_id: params.feedbackId, rules: hits, client: params.clientName },
-            alwaysRecordEvent: true,
+            ...(params.clientName ? { client: params.clientName } : {}),
         },
-    );
-    return hits;
+        source: params.source,
+        eventType: "dlp_issue_blocked",
+        actorId: params.actorId,
+        path: params.source === "mcp" ? "mcp:create_feedback_issue" : "/api/admin/feedback/issue",
+        summaryPrefix: `Blocked issue creation for feedback #${params.feedbackId}`,
+        metadata: { feedback_id: params.feedbackId, client: params.clientName },
+    });
 }
 
 export interface CreateFeedbackIssueWorkflowInput {

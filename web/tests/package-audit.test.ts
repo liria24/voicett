@@ -1,7 +1,7 @@
-import { fake } from "forges/fake";
 import { beforeEach, describe, expect, test } from "vitest";
 
 import type { EnvRecord } from "../server/utils/env";
+import type { FetchLike } from "../server/utils/http-client";
 import {
     MAX_REGISTRY_MEMORY_ENTRIES,
     REGISTRY_NEGATIVE_CACHE_TTL_MS,
@@ -22,12 +22,13 @@ import {
     readCachedSourceControlPackagesSnapshot,
     resetPackageAuditCacheForTest,
 } from "../server/utils/package-audit";
-import type { FetchLike } from "../server/utils/voicett-client";
+import { resetSourceControlCacheForTest } from "../server/utils/source-control-client";
 import type { SourceControlSecurityAlert } from "../shared/types/source-control";
 import {
     mergeAndDeduplicateSecurityAlerts,
     sortSecurityAlertsBySeverity,
 } from "../shared/utils/security-alerts";
+import { getTestRsaPkcs8Pem } from "./helpers/test-crypto";
 
 const SAMPLE_GO_MOD = `module github.com/liria24/voicett
 
@@ -82,17 +83,71 @@ rev = "7c87b42"
 version = "1.0.140"
 `;
 
-const TEST_ENV: EnvRecord = {
-    FORGES_GITHUB_APP_ID: "123456",
-    FORGES_GITHUB_PRIVATE_KEY:
-        "-----BEGIN PRIVATE KEY-----\nMIIBVQIBADANBgkqhkiG9w0BAQEFAASCAT8wggE7AgEAAkEA\n-----END PRIVATE KEY-----",
-    FORGES_GITHUB_INSTALLATION_ID: "987654",
-    FORGES_GITHUB_REPOS: "liria24/voicett,liry24/voicevox_core",
-};
+async function createTestEnv(overrides?: EnvRecord): Promise<EnvRecord> {
+    return {
+        FORGES_GITHUB_APP_ID: "123456",
+        FORGES_GITHUB_PRIVATE_KEY: await getTestRsaPkcs8Pem(),
+        FORGES_GITHUB_INSTALLATION_ID: "987654",
+        FORGES_GITHUB_REPOS: "liria24/voicett,liry24/voicevox_core",
+        ...overrides,
+    };
+}
+
+interface RepoManifestFiles {
+    goMod?: string;
+    rootPkg?: string;
+    webPkg?: string;
+    cargoToml?: string;
+}
+
+function createManifestFetchStub(
+    filesByRepo: Record<string, RepoManifestFiles>,
+    delegate: FetchLike,
+    options?: { onGraphql?: () => void },
+): FetchLike {
+    return async (input, init) => {
+        const url =
+            typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+        if (url.includes("/access_tokens")) {
+            const futureExpiry = new Date(Date.now() + 50 * 60 * 1000).toISOString();
+            return new Response(
+                JSON.stringify({ token: "ghs_test_manifest", expires_at: futureExpiry }),
+                { status: 201 },
+            );
+        }
+        if (url.endsWith("/installation")) {
+            return new Response(JSON.stringify({ id: 777777 }), { status: 200 });
+        }
+        if (url === "https://api.github.com/graphql") {
+            options?.onGraphql?.();
+            const body = JSON.parse(String(init?.body ?? "{}")) as { query?: string };
+            const query = body.query ?? "";
+            const data: Record<string, Record<string, { text: string } | null>> = {};
+            const repoRe = /r(\d+):\s*repository\(owner:\s*"([^"]+)",\s*name:\s*"([^"]+)"\)/g;
+            for (const match of query.matchAll(repoRe)) {
+                const alias = `r${match[1]}`;
+                const fullName = `${match[2]}/${match[3]}`;
+                const files = filesByRepo[fullName];
+                if (!files) {
+                    continue;
+                }
+                data[alias] = {
+                    goMod: files.goMod !== undefined ? { text: files.goMod } : null,
+                    rootPkg: files.rootPkg !== undefined ? { text: files.rootPkg } : null,
+                    webPkg: files.webPkg !== undefined ? { text: files.webPkg } : null,
+                    cargoToml: files.cargoToml !== undefined ? { text: files.cargoToml } : null,
+                };
+            }
+            return new Response(JSON.stringify({ data }), { status: 200 });
+        }
+        return delegate(input, init);
+    };
+}
 
 describe("Package audit & OSV.dev scanner (Go, npm, Cargo)", () => {
     beforeEach(() => {
         resetPackageAuditCacheForTest();
+        resetSourceControlCacheForTest();
     });
 
     test("parses go.mod direct and indirect dependencies", () => {
@@ -213,25 +268,11 @@ describe("Package audit & OSV.dev scanner (Go, npm, Cargo)", () => {
     });
 
     test("audits Go, npm, and Cargo manifests across repos via registries and OSV.dev with caching", async () => {
-        const provider = fake({
-            seed: {
-                repos: [{ repo: "liria24/voicett" }, { repo: "liry24/voicevox_core" }],
-                files: [
-                    { repo: "liria24/voicett", path: "go.mod", content: SAMPLE_GO_MOD },
-                    { repo: "liria24/voicett", path: "package.json", content: SAMPLE_ROOT_PKG },
-                    { repo: "liria24/voicett", path: "web/package.json", content: SAMPLE_WEB_PKG },
-                    {
-                        repo: "liry24/voicevox_core",
-                        path: "Cargo.toml",
-                        content: SAMPLE_CARGO_TOML,
-                    },
-                ],
-            },
-        });
+        const testEnv = await createTestEnv();
 
         let osvEcosystems: string[] = [];
         let fetchCalls = 0;
-        const mockFetch: FetchLike = async (input, init) => {
+        const registryFetch: FetchLike = async (input, init) => {
             fetchCalls++;
             const url =
                 typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
@@ -328,10 +369,23 @@ describe("Package audit & OSV.dev scanner (Go, npm, Cargo)", () => {
             return new Response(JSON.stringify({}), { status: 404 });
         };
 
+        const mockFetch = createManifestFetchStub(
+            {
+                "liria24/voicett": {
+                    goMod: SAMPLE_GO_MOD,
+                    rootPkg: SAMPLE_ROOT_PKG,
+                    webPkg: SAMPLE_WEB_PKG,
+                },
+                "liry24/voicevox_core": {
+                    cargoToml: SAMPLE_CARGO_TOML,
+                },
+            },
+            registryFetch,
+        );
+
         const nowMs = Date.parse("2026-12-23T12:00:00Z");
-        const snap = await fetchSourceControlPackagesSnapshot(TEST_ENV, {
+        const snap = await fetchSourceControlPackagesSnapshot(testEnv, {
             nowMs,
-            provider,
             fetchImpl: mockFetch,
         });
 
@@ -348,9 +402,8 @@ describe("Package audit & OSV.dev scanner (Go, npm, Cargo)", () => {
         expect(anyhow?.update_kind).toBe("patch");
 
         const callsAfterFirst = fetchCalls;
-        const cached = await fetchSourceControlPackagesSnapshot(TEST_ENV, {
+        const cached = await fetchSourceControlPackagesSnapshot(testEnv, {
             nowMs: nowMs + 60_000,
-            provider,
             fetchImpl: mockFetch,
         });
         expect(cached.cached).toBe(true);
@@ -808,23 +861,12 @@ replace ( // replacements
         for (let i = 0; i < 15; i++) {
             pkgDeps[`pkg-${i}`] = "1.0.0";
         }
-        const provider = fake({
-            seed: {
-                repos: [{ repo: "liria24/voicett" }],
-                files: [
-                    {
-                        repo: "liria24/voicett",
-                        path: "package.json",
-                        content: JSON.stringify({ dependencies: pkgDeps }),
-                    },
-                ],
-            },
-        });
+        const pkgManifestJson = JSON.stringify({ dependencies: pkgDeps });
 
         let externalFetches = 0;
         let pkg0Fetches = 0;
         let pkg1Fetches = 0;
-        const mockFetch: FetchLike = async (input) => {
+        const registryFetch: FetchLike = async (input) => {
             externalFetches++;
             const url =
                 typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
@@ -841,19 +883,27 @@ replace ( // replacements
             }
             return new Response(JSON.stringify({ version: "1.1.0" }), { status: 200 });
         };
+        const mockFetch = createManifestFetchStub(
+            { "liria24/voicett": { rootPkg: pkgManifestJson } },
+            registryFetch,
+            {
+                onGraphql: () => {
+                    externalFetches++;
+                },
+            },
+        );
 
         const nowMs = Date.parse("2026-12-23T12:00:00Z");
-        const singleRepoEnv: EnvRecord = { ...TEST_ENV, FORGES_GITHUB_REPOS: "liria24/voicett" };
+        const singleRepoEnv = await createTestEnv({ FORGES_GITHUB_REPOS: "liria24/voicett" });
         const budgeted = await fetchSourceControlPackagesSnapshot(singleRepoEnv, {
             nowMs,
-            provider,
             fetchImpl: mockFetch,
             edgeCache: mockEdgeCache,
             maxSubrequests: 14,
             refresh: true,
         });
         expect(budgeted.truncated_lookups).toBe(true);
-        // Combined subrequests (external fetches + edge match + edge put) stays strictly <= 14.
+        // Combined subrequests (manifest GraphQL + OSV + registry + edge match + edge put) stays strictly <= 14.
         expect(externalFetches + edgeMatches + edgePuts).toBeLessThanOrEqual(14);
         // pkg-0 (404) is negative-cached for 1h, while pkg-1 (500) is NOT negative-cached.
         expect(pkg0Fetches).toBe(1);
@@ -861,7 +911,6 @@ replace ( // replacements
 
         await fetchSourceControlPackagesSnapshot(singleRepoEnv, {
             nowMs: nowMs + 10 * 60 * 1000, // 10m < 1h negative TTL
-            provider,
             fetchImpl: mockFetch,
             edgeCache: mockEdgeCache,
             maxRegistryLookups: 5,
@@ -874,7 +923,6 @@ replace ( // replacements
         // After 1h negative TTL expires, pkg-0 (404) is re-queried.
         await fetchSourceControlPackagesSnapshot(singleRepoEnv, {
             nowMs: nowMs + REGISTRY_NEGATIVE_CACHE_TTL_MS + 1_000,
-            provider,
             fetchImpl: mockFetch,
             edgeCache: mockEdgeCache,
             maxRegistryLookups: 5,
@@ -898,22 +946,13 @@ replace ( // replacements
                 ),
             );
         }
-        const bigProvider = fake({
-            seed: {
-                repos: [{ repo: "liria24/voicett" }],
-                files: [
-                    {
-                        repo: "liria24/voicett",
-                        path: "package.json",
-                        content: JSON.stringify({ dependencies: manyDeps }),
-                    },
-                ],
-            },
-        });
+        const bigFetch = createManifestFetchStub(
+            { "liria24/voicett": { rootPkg: JSON.stringify({ dependencies: manyDeps }) } },
+            registryFetch,
+        );
         await fetchSourceControlPackagesSnapshot(singleRepoEnv, {
             nowMs,
-            provider: bigProvider,
-            fetchImpl: mockFetch,
+            fetchImpl: bigFetch,
             edgeCache: mockEdgeCache,
             maxRegistryLookups: MAX_REGISTRY_MEMORY_ENTRIES + 20,
             maxSubrequests: 2000,
@@ -925,34 +964,32 @@ replace ( // replacements
 
         // Original shortExpiry (nowMs + 5_000) is honored, NOT extended to nowMs + 6h.
         let refetchedAfterShortExpiry = false;
-        const expiryCheckFetch: FetchLike = async (input) => {
-            const url =
-                typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
-            if (url === "https://api.osv.dev/v1/querybatch") {
-                return new Response(JSON.stringify({ results: [] }), { status: 200 });
-            }
-            refetchedAfterShortExpiry = true;
-            return new Response(JSON.stringify({ version: "1.3.0" }), { status: 200 });
-        };
-        const smallProvider = fake({
-            seed: {
-                repos: [{ repo: "liria24/voicett" }],
-                files: [
-                    {
-                        repo: "liria24/voicett",
-                        path: "package.json",
-                        content: JSON.stringify({
-                            dependencies: {
-                                [`edge-pkg-${MAX_REGISTRY_MEMORY_ENTRIES + 19}`]: "1.0.0",
-                            },
-                        }),
-                    },
-                ],
+        const expiryCheckFetch = createManifestFetchStub(
+            {
+                "liria24/voicett": {
+                    rootPkg: JSON.stringify({
+                        dependencies: {
+                            [`edge-pkg-${MAX_REGISTRY_MEMORY_ENTRIES + 19}`]: "1.0.0",
+                        },
+                    }),
+                },
             },
-        });
+            async (input) => {
+                const url =
+                    typeof input === "string"
+                        ? input
+                        : input instanceof URL
+                          ? input.href
+                          : input.url;
+                if (url === "https://api.osv.dev/v1/querybatch") {
+                    return new Response(JSON.stringify({ results: [] }), { status: 200 });
+                }
+                refetchedAfterShortExpiry = true;
+                return new Response(JSON.stringify({ version: "1.3.0" }), { status: 200 });
+            },
+        );
         await fetchSourceControlPackagesSnapshot(singleRepoEnv, {
             nowMs: shortExpiry + 1_000,
-            provider: smallProvider,
             fetchImpl: expiryCheckFetch,
             edgeCache: mockEdgeCache,
             refresh: true,
@@ -966,58 +1003,58 @@ replace ( // replacements
     });
 
     test("does not trigger background revalidation on cache-only stale read unless revalidate: true (WP-H04) and recalculates filtered summary (WB-M15)", async () => {
-        const provider = fake({
-            seed: {
-                repos: [{ repo: "liria24/voicett" }, { repo: "liry24/voicevox_core" }],
-                files: [
-                    { repo: "liria24/voicett", path: "go.mod", content: SAMPLE_GO_MOD },
-                    {
-                        repo: "liry24/voicevox_core",
-                        path: "Cargo.toml",
-                        content: SAMPLE_CARGO_TOML,
-                    },
-                ],
+        const testEnv = await createTestEnv();
+        const mockFetch = createManifestFetchStub(
+            {
+                "liria24/voicett": { goMod: SAMPLE_GO_MOD },
+                "liry24/voicevox_core": { cargoToml: SAMPLE_CARGO_TOML },
             },
-        });
-        const mockFetch: FetchLike = async (input, init) => {
-            const url =
-                typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
-            if (url === "https://api.osv.dev/v1/querybatch") {
-                const payload = JSON.parse(String(init?.body)) as {
-                    queries: Array<{ package: { name: string } }>;
-                };
+            async (input, init) => {
+                const url =
+                    typeof input === "string"
+                        ? input
+                        : input instanceof URL
+                          ? input.href
+                          : input.url;
+                if (url === "https://api.osv.dev/v1/querybatch") {
+                    const payload = JSON.parse(String(init?.body)) as {
+                        queries: Array<{ package: { name: string } }>;
+                    };
+                    return new Response(
+                        JSON.stringify({
+                            results: payload.queries.map((q) =>
+                                q.package.name === "anyhow"
+                                    ? { vulns: [{ id: "RUSTSEC-2026-0001" }] }
+                                    : {},
+                            ),
+                        }),
+                        { status: 200 },
+                    );
+                }
+                if (url.includes("/v1/vulns/")) {
+                    return new Response(
+                        JSON.stringify({
+                            id: "RUSTSEC-2026-0001",
+                            database_specific: { severity: "HIGH" },
+                        }),
+                        { status: 200 },
+                    );
+                }
+                if (url.includes("proxy.golang.org")) {
+                    return new Response(JSON.stringify({ Version: "v2.0.0" }), { status: 200 });
+                }
                 return new Response(
-                    JSON.stringify({
-                        results: payload.queries.map((q) =>
-                            q.package.name === "anyhow"
-                                ? { vulns: [{ id: "RUSTSEC-2026-0001" }] }
-                                : {},
-                        ),
-                    }),
-                    { status: 200 },
+                    JSON.stringify({ name: "anyhow", vers: "1.0.99", yanked: false }),
+                    {
+                        status: 200,
+                    },
                 );
-            }
-            if (url.includes("/v1/vulns/")) {
-                return new Response(
-                    JSON.stringify({
-                        id: "RUSTSEC-2026-0001",
-                        database_specific: { severity: "HIGH" },
-                    }),
-                    { status: 200 },
-                );
-            }
-            if (url.includes("proxy.golang.org")) {
-                return new Response(JSON.stringify({ Version: "v2.0.0" }), { status: 200 });
-            }
-            return new Response(JSON.stringify({ name: "anyhow", vers: "1.0.99", yanked: false }), {
-                status: 200,
-            });
-        };
+            },
+        );
 
         const nowMs = Date.parse("2026-12-23T12:00:00Z");
-        const snap = await fetchSourceControlPackagesSnapshot(TEST_ENV, {
+        const snap = await fetchSourceControlPackagesSnapshot(testEnv, {
             nowMs,
-            provider,
             fetchImpl: mockFetch,
         });
 
@@ -1036,7 +1073,7 @@ replace ( // replacements
 
         // WP-H04: Stale read via readCachedSourceControlPackagesSnapshot does NOT trigger waitUntil by default.
         let scheduledBackground = 0;
-        const staleHit = await readCachedSourceControlPackagesSnapshot(TEST_ENV, {
+        const staleHit = await readCachedSourceControlPackagesSnapshot(testEnv, {
             nowMs: nowMs + 7 * 60 * 60 * 1000, // stale (>6h, <48h)
             waitUntil: () => {
                 scheduledBackground++;
@@ -1073,28 +1110,7 @@ replace ( // replacements
     });
 
     test("surfaces GraphQL manifest errors and records full owner/name/path in manifests_read (WB-M11)", async () => {
-        const pair = await crypto.subtle.generateKey(
-            {
-                name: "RSASSA-PKCS1-v1_5",
-                modulusLength: 1024,
-                publicExponent: new Uint8Array([1, 0, 1]),
-                hash: "SHA-256",
-            },
-            true,
-            ["sign", "verify"],
-        );
-        const pkcs8 = new Uint8Array(await crypto.subtle.exportKey("pkcs8", pair.privateKey));
-        let bin = "";
-        for (const b of pkcs8) {
-            bin += String.fromCharCode(b);
-        }
-        const pem = `-----BEGIN PRIVATE KEY-----\n${btoa(bin)}\n-----END PRIVATE KEY-----`;
-        const env: EnvRecord = {
-            FORGES_GITHUB_APP_ID: "123456",
-            FORGES_GITHUB_PRIVATE_KEY: pem,
-            FORGES_GITHUB_INSTALLATION_ID: "987654",
-            FORGES_GITHUB_REPOS: "liria24/voicett",
-        };
+        const env = await createTestEnv({ FORGES_GITHUB_REPOS: "liria24/voicett" });
         const mockFetch: FetchLike = async (input) => {
             const url =
                 typeof input === "string" ? input : input instanceof URL ? input.href : input.url;

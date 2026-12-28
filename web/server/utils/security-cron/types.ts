@@ -4,9 +4,9 @@ import type {
     SourceControlSnapshot,
 } from "../../../shared/types/source-control";
 import type { EnvRecord } from "../env";
+import type { FetchLike } from "../http-client";
 import type { ReportEventMeta, SecurityIncidentInput } from "../security-store";
 import type { RunUptimeCronResult } from "../uptime-monitor";
-import type { FetchLike } from "../voicett/transport";
 
 export const GO_POLL_INTERVAL_SEC = 5 * 60;
 export const INFRA_CHECK_INTERVAL_SEC = 15 * 60;

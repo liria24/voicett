@@ -6,8 +6,8 @@ import { z } from "zod";
 import { isRecord, readDiscordClientId, readDiscordClientSecret } from "./env";
 import type { EnvRecord } from "./env";
 import { fetchJsonWithTimeout } from "./http-client";
+import type { FetchLike } from "./http-client";
 import { resolvePublicOrigin } from "./origin";
-import type { FetchLike } from "./voicett-client";
 
 export const INVITE_STATE_COOKIE_NAME = "voicett_invite_state";
 const INVITE_STATE_PURPOSE = "voicett:invite-state";

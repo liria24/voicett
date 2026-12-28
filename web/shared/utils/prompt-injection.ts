@@ -1,3 +1,4 @@
+import { SECRET_PATTERN_SOURCES } from "../constants/domain";
 import type { PromptInjectionAssessment, PromptInjectionRiskLevel } from "../types/security";
 
 interface DetectionRule {
@@ -70,35 +71,13 @@ const PROMPT_INJECTION_RULES: readonly DetectionRule[] = [
 ];
 
 const SENSITIVE_SECRET_RULES: readonly { id: string; pattern: RegExp }[] = [
-    {
-        id: "private_key_pem",
-        pattern: /-----BEGIN\s+(?:RSA\s+|EC\s+|OPENSSH\s+)?PRIVATE\s+KEY-----/,
-    },
-    {
-        id: "github_token",
-        pattern: /\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{20,}\b|\bgithub_pat_[A-Za-z0-9_]{30,}\b/,
-    },
-    {
-        id: "discord_webhook_url",
-        pattern:
-            /https:\/\/(?:canary\.|ptb\.)?discord(?:app)?\.com\/api\/webhooks\/\d+\/[A-Za-z0-9_-]{20,}/i,
-    },
-    {
-        id: "discord_bot_token",
-        pattern: /\b[MN][A-Za-z0-9_-]{23,28}\.[A-Za-z0-9_-]{6}\.[A-Za-z0-9_-]{27,}\b/,
-    },
-    {
-        id: "jwt_bearer_token",
-        pattern: /\beyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b/,
-    },
-    {
-        id: "aws_access_key",
-        pattern: /\bAKIA[0-9A-Z]{16}\b/,
-    },
-    {
-        id: "markdown_image_exfil",
-        pattern: MARKDOWN_IMAGE_EXFIL_RE,
-    },
+    { id: "private_key_pem", pattern: SECRET_PATTERN_SOURCES.privateKeyHeader },
+    { id: "github_token", pattern: SECRET_PATTERN_SOURCES.githubToken },
+    { id: "discord_webhook_url", pattern: SECRET_PATTERN_SOURCES.discordWebhookUrl },
+    { id: "discord_bot_token", pattern: SECRET_PATTERN_SOURCES.discordBotToken },
+    { id: "jwt_bearer_token", pattern: SECRET_PATTERN_SOURCES.jwtBearerToken },
+    { id: "aws_access_key", pattern: SECRET_PATTERN_SOURCES.awsAccessKey },
+    { id: "markdown_image_exfil", pattern: MARKDOWN_IMAGE_EXFIL_RE },
 ];
 
 function scoreToRiskLevel(score: number): PromptInjectionRiskLevel {

@@ -1,14 +1,13 @@
-import type { ForgeProvider } from "forges";
-
 import { isRecord } from "../env";
 import { escapeGraphqlString, fetchJsonWithTimeout } from "../http-client";
-import { SOURCE_CONTROL_USER_AGENT } from "../source-control/config";
-import type { RepoSlug, SourceControlConfig } from "../source-control/config";
-import { getCachedInstallationToken, makeRepoRef } from "../source-control/github-auth";
-import type { FetchLike } from "../voicett/transport";
+import type { FetchLike } from "../http-client";
+import { groupReposByOwner, SOURCE_CONTROL_USER_AGENT } from "../source-control/config";
+import type { SourceControlConfig } from "../source-control/config";
+import { getCachedInstallationToken } from "../source-control/github-auth";
 import { SWR_WRITE_SUBREQUEST_RESERVE } from "./budget-cache";
 import type { SubrequestBudget } from "./budget-cache";
-import { parseCargoToml, parseGoMod, parsePackageJson } from "./manifest-parsers";
+import { parseCargoToml } from "./cargo-toml";
+import { parseGoMod, parsePackageJson } from "./manifest-parsers";
 import type { ParsedManifestDependency } from "./manifest-parsers";
 
 const GITHUB_MANIFEST_TIMEOUT_MS = 10_000;
@@ -38,16 +37,8 @@ export async function fetchRepoManifestsViaGraphQL(
     const parsed: ParsedManifestDependency[] = [];
     const errors: string[] = [];
 
-    const reposByOwner = new Map<string, RepoSlug[]>();
-    for (const repo of config.repos) {
-        const key = repo.owner.toLowerCase();
-        const list = reposByOwner.get(key) ?? [];
-        list.push(repo);
-        reposByOwner.set(key, list);
-    }
-
     await Promise.all(
-        Array.from(reposByOwner.values()).map(async (ownerRepos) => {
+        groupReposByOwner(config.repos).map(async (ownerRepos) => {
             const firstRepo = ownerRepos[0]!;
             let token: string;
             try {
@@ -151,50 +142,6 @@ export async function fetchRepoManifestsViaGraphQL(
             }
         }),
     );
-
-    return { manifestsRead, parsed, errors };
-}
-
-export async function fetchRepoManifestsViaProvider(
-    config: SourceControlConfig,
-    provider: ForgeProvider,
-): Promise<ManifestReadResult> {
-    const manifestsRead: string[] = [];
-    const parsed: ParsedManifestDependency[] = [];
-    const errors: string[] = [];
-
-    const tasks = config.repos.flatMap((repo) => {
-        const repoRef = makeRepoRef(provider, repo.owner, repo.name);
-        return MANIFEST_SPECS.map(async (spec) => {
-            try {
-                const file = await provider.contents.getFile(repoRef, spec.path, {
-                    as: "text",
-                    metadata: false,
-                });
-                if (file.encoding === "utf-8") {
-                    return { repo, spec, content: file.content };
-                }
-                return null;
-            } catch {
-                return null;
-            }
-        });
-    });
-
-    const settled = await Promise.all(tasks);
-    for (const hit of settled) {
-        if (!hit) {
-            continue;
-        }
-        manifestsRead.push(`${hit.repo.fullName}/${hit.spec.path}`);
-        if (hit.spec.kind === "gomod") {
-            parsed.push(...parseGoMod(hit.content, hit.repo.fullName));
-        } else if (hit.spec.kind === "cargotoml") {
-            parsed.push(...parseCargoToml(hit.content, hit.spec.path, hit.repo.fullName));
-        } else {
-            parsed.push(...parsePackageJson(hit.content, hit.spec.path, hit.repo.fullName));
-        }
-    }
 
     return { manifestsRead, parsed, errors };
 }

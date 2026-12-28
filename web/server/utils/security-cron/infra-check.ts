@@ -3,13 +3,13 @@ import { and, eq, inArray } from "drizzle-orm";
 import { securityIncidents } from "../../databases/default";
 import type { VoicettDatabase } from "../d1";
 import type { EnvRecord } from "../env";
-import { fetchRailwayCostSnapshot } from "../railway-client";
+import type { FetchLike } from "../http-client";
+import { fetchRailwayCostSnapshot } from "../railway/cost-api";
 import {
     readRailwayMemoryPressureMiB,
     readRailwayMonthlyThresholdConfig,
     resolveOpenIncidentsByFingerprint,
 } from "../security-store";
-import type { FetchLike } from "../voicett/transport";
 import { RESTART_LOOP_WINDOW_SEC } from "./types";
 import type { TriggerFn } from "./types";
 import { countRecentRestarts } from "./uptime-check";

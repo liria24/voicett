@@ -1,7 +1,4 @@
-import type { SecurityAlert, Thread } from "forges";
-
 import type {
-    SecurityAlertKind,
     SecurityAlertSource,
     SecurityScannerStatus,
     SecuritySeverity,
@@ -11,7 +8,6 @@ import type {
     SourceControlSnapshot,
     SourceControlThreadItem,
 } from "../../../shared/types/source-control";
-import { isRecord } from "../env";
 
 const DEPENDENCY_BOT_LOGINS = new Set([
     "dependabot[bot]",
@@ -51,31 +47,6 @@ export function isDependencyPrFields(params: {
     return false;
 }
 
-export function isDependencyPullRequest(thread: Thread): boolean {
-    return isDependencyPrFields({
-        kind: thread.kind === "pull_request" ? "pull_request" : "issue",
-        authorLogin: thread.author?.login,
-        authorIsBot: thread.author?.isBotHint,
-        labels: thread.labels,
-        title: thread.title,
-    });
-}
-
-export function mapAlertKindToSource(kind: SecurityAlertKind): SecurityAlertSource {
-    switch (kind) {
-        case "dependency":
-            return "github_dependabot";
-        case "code_scanning":
-            return "github_code_scanning";
-        case "secret":
-            return "github_secret_scanning";
-        case "advisory":
-            return "github_advisory";
-        default:
-            return "github_advisory";
-    }
-}
-
 export function collectAdvisoryIdsFromString(input: string | undefined, target: Set<string>): void {
     if (!input) {
         return;
@@ -87,30 +58,6 @@ export function collectAdvisoryIdsFromString(input: string | undefined, target: 
     for (const match of matches) {
         target.add(match.toUpperCase());
     }
-}
-
-export function extractAdvisoryIds(alert: SecurityAlert): string[] {
-    const ids = new Set<string>();
-    collectAdvisoryIdsFromString(alert.title, ids);
-    collectAdvisoryIdsFromString(alert.url, ids);
-    if (isRecord(alert.raw)) {
-        if (typeof alert.raw.ghsa_id === "string") {
-            collectAdvisoryIdsFromString(alert.raw.ghsa_id, ids);
-        }
-        if (typeof alert.raw.cve_id === "string") {
-            collectAdvisoryIdsFromString(alert.raw.cve_id, ids);
-        }
-        if (isRecord(alert.raw.security_advisory)) {
-            const adv = alert.raw.security_advisory;
-            if (typeof adv.ghsa_id === "string") {
-                collectAdvisoryIdsFromString(adv.ghsa_id, ids);
-            }
-            if (typeof adv.cve_id === "string") {
-                collectAdvisoryIdsFromString(adv.cve_id, ids);
-            }
-        }
-    }
-    return Array.from(ids);
 }
 
 export function normalizeSeverity(raw: unknown): SecuritySeverity {
@@ -176,26 +123,6 @@ export function mapWorkflowRunState(status: unknown, conclusion: unknown): Sourc
 
 export function getErrorName(err: unknown): string {
     return err instanceof Error ? err.name : "";
-}
-
-export function getErrorStatus(err: unknown): number | undefined {
-    if (isRecord(err) && typeof err.status === "number") {
-        return err.status;
-    }
-    return undefined;
-}
-
-export function isUnavailableAlertError(err: unknown): boolean {
-    const name = getErrorName(err);
-    const status = getErrorStatus(err);
-    return (
-        name === "ForbiddenError" ||
-        name === "InsufficientScopeError" ||
-        name === "NotFoundError" ||
-        name === "UnsupportedOperationError" ||
-        status === 403 ||
-        status === 404
-    );
 }
 
 export function sortThreadsDesc(items: SourceControlThreadItem[]): SourceControlThreadItem[] {

@@ -2,6 +2,7 @@ import { definePlugin } from "nitro";
 import { deleteUnusedMcpClients } from "vite-hub/auth/mcp";
 import { runWithCloudflareEnv } from "vite-hub/env/server";
 
+import { planScheduledCronWarmups, pruneExpiredAuthRows } from "../utils/cron-maintenance";
 import { resolveAppDatabase, resolveRawD1Binding } from "../utils/d1";
 import { isRecord } from "../utils/env";
 import type { EnvRecord } from "../utils/env";
@@ -14,11 +15,7 @@ import {
     fetchSourceControlSnapshot,
     resolveSourceControlConfig,
 } from "../utils/source-control-client";
-import {
-    planScheduledCronWarmups,
-    pruneExpiredAuthRows,
-    runUptimeCronCheck,
-} from "../utils/uptime-monitor";
+import { runUptimeCronCheck } from "../utils/uptime-monitor";
 
 export default definePlugin((nitro) => {
     nitro.hooks.hook("cloudflare:scheduled", async ({ controller, env, context }) => {
@@ -77,12 +74,12 @@ export default definePlugin((nitro) => {
                         const outcome = settled[i];
                         const task = maintenanceTasks[i];
                         if (outcome?.status === "rejected" && task) {
-                            console.warn(`[uptime-cron] ${task.label} failed`, outcome.reason);
+                            console.warn(`[scheduled-cron] ${task.label} failed`, outcome.reason);
                         }
                     }
                 }
             } catch (err) {
-                console.error("[uptime-cron] failed to record scheduled health check", err);
+                console.error("[scheduled-cron] failed to record scheduled health check", err);
             }
 
             if (uptimeResult?.skipped === "duplicate_minute") {
@@ -113,7 +110,10 @@ export default definePlugin((nitro) => {
                             nowMs: controller.scheduledTime,
                             waitUntil,
                         }).catch((err: unknown) => {
-                            console.warn("[uptime-cron] source-control cache warmup failed", err);
+                            console.warn(
+                                "[scheduled-cron] source-control cache warmup failed",
+                                err,
+                            );
                             return undefined;
                         })) ?? undefined;
                 }
@@ -125,7 +125,7 @@ export default definePlugin((nitro) => {
                             nowMs: controller.scheduledTime,
                             waitUntil,
                         }).catch((err: unknown) => {
-                            console.warn("[uptime-cron] package-audit cache warmup failed", err);
+                            console.warn("[scheduled-cron] package-audit cache warmup failed", err);
                             return undefined;
                         })) ?? undefined;
                 }
@@ -138,7 +138,7 @@ export default definePlugin((nitro) => {
                 sourceControlSnapshot: warmedSourceControl,
                 packagesSnapshot: warmedPackages,
             }).catch((err: unknown) => {
-                console.error("[uptime-cron] security cron checks failed", err);
+                console.error("[scheduled-cron] security cron checks failed", err);
             });
         });
     });

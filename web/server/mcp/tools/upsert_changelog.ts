@@ -6,13 +6,21 @@ import {
     MAX_CHANGELOG_TITLE_RUNES,
     normalizeChangelogVersion,
 } from "../../../shared/utils/changelog-text";
-import { finalizePublishedChangelogWebAndGitHub } from "../../utils/changelog-publish-sync";
+import { countCodePoints } from "../../../shared/utils/text";
+import {
+    finalizePublishedChangelogWebAndGitHub,
+    withGitHubPublishSyncResult,
+} from "../../utils/changelog-publish-sync";
 import { checkChangelogDlp } from "../../utils/changelog-validation";
+import { withMcpVoicettError } from "../../utils/mcp-errors";
 import { refreshAndPurgePublicChangelogCaches } from "../../utils/public-changelog";
 import { getRuntimeEnv } from "../../utils/runtime-env";
-import { upsertVoicettChangelogBySlug, VoicettApiError } from "../../utils/voicett-client";
+import { upsertVoicettChangelogBySlug } from "../../utils/voicett-client";
 
 const CATEGORY_ENUM = z.enum(["feature", "improvement", "fix", "announcement"]);
+
+const maxTitleRunes = (v: string) => countCodePoints(v) <= MAX_CHANGELOG_TITLE_RUNES;
+const maxBodyRunes = (v: string) => countCodePoints(v) <= MAX_CHANGELOG_BODY_RUNES;
 
 export default defineMcpTool({
     title: "Upsert Changelog Entry",
@@ -54,26 +62,34 @@ export default defineMcpTool({
             .string()
             .trim()
             .min(1)
-            .max(MAX_CHANGELOG_TITLE_RUNES)
+            .refine(maxTitleRunes, {
+                message: `title_ja must be at most ${MAX_CHANGELOG_TITLE_RUNES} characters.`,
+            })
             .describe("Required natural Japanese headline for Discord & Web (no internal jargon)."),
         body_ja: z
             .string()
             .trim()
             .min(1)
-            .max(MAX_CHANGELOG_BODY_RUNES)
+            .refine(maxBodyRunes, {
+                message: `body_ja must be at most ${MAX_CHANGELOG_BODY_RUNES} characters.`,
+            })
             .describe(
                 "Required structured Japanese Markdown release notes. Start with a concise 1-2 sentence lead paragraph (auto-extracted for Discord /join and Atom summary) followed by sections/bullets.",
             ),
         title_en: z
             .string()
             .trim()
-            .max(MAX_CHANGELOG_TITLE_RUNES)
+            .refine(maxTitleRunes, {
+                message: `title_en must be at most ${MAX_CHANGELOG_TITLE_RUNES} characters.`,
+            })
             .optional()
             .describe("Optional natural English headline."),
         body_en: z
             .string()
             .trim()
-            .max(MAX_CHANGELOG_BODY_RUNES)
+            .refine(maxBodyRunes, {
+                message: `body_en must be at most ${MAX_CHANGELOG_BODY_RUNES} characters.`,
+            })
             .optional()
             .describe("Optional structured English Markdown release notes."),
         git_from_ref: z
@@ -103,7 +119,7 @@ export default defineMcpTool({
         idempotentHint: true,
         openWorldHint: false,
     },
-    async handler(input, { event }) {
+    async handler(input, { event, caller }) {
         const env = getRuntimeEnv(event);
         const version = normalizeChangelogVersion(input.version);
         if (!version) {
@@ -115,6 +131,7 @@ export default defineMcpTool({
             env,
             source: "mcp",
             slugOrId: version,
+            actorId: caller?.discordId,
             fields: [input.title_ja, input.body_ja, input.title_en, input.body_en],
         });
         if (dlpHits.length > 0) {
@@ -123,48 +140,39 @@ export default defineMcpTool({
             );
         }
 
-        try {
-            const payload = {
-                title_ja: input.title_ja,
-                body_ja: input.body_ja,
-                ...(input.categories !== undefined ? { categories: input.categories } : {}),
-                ...(input.status !== undefined ? { status: input.status } : {}),
-                ...(input.notify_on_join !== undefined
-                    ? { notify_on_join: input.notify_on_join }
-                    : {}),
-                ...(input.title_en !== undefined ? { title_en: input.title_en } : {}),
-                ...(input.body_en !== undefined ? { body_en: input.body_en } : {}),
-                ...(input.git_from_ref !== undefined ? { git_from_ref: input.git_from_ref } : {}),
-                ...(input.git_to_sha !== undefined ? { git_to_sha: input.git_to_sha } : {}),
-                ...(input.notify_review === true ? { notify_review: true } : {}),
-            };
-            const res = await upsertVoicettChangelogBySlug(env, version, payload);
-            if (res.transitioned_to_published === true) {
-                const gh = await finalizePublishedChangelogWebAndGitHub(env, res.item);
-                return {
-                    ...res,
-                    item: gh.item,
-                    github_synced: gh.githubSynced,
-                    ...(gh.githubWarning ? { github_warning: gh.githubWarning } : {}),
+        return withMcpVoicettError(
+            async () => {
+                const payload = {
+                    title_ja: input.title_ja,
+                    body_ja: input.body_ja,
+                    ...(input.categories !== undefined ? { categories: input.categories } : {}),
+                    ...(input.status !== undefined ? { status: input.status } : {}),
+                    ...(input.notify_on_join !== undefined
+                        ? { notify_on_join: input.notify_on_join }
+                        : {}),
+                    ...(input.title_en !== undefined ? { title_en: input.title_en } : {}),
+                    ...(input.body_en !== undefined ? { body_en: input.body_en } : {}),
+                    ...(input.git_from_ref !== undefined
+                        ? { git_from_ref: input.git_from_ref }
+                        : {}),
+                    ...(input.git_to_sha !== undefined ? { git_to_sha: input.git_to_sha } : {}),
+                    ...(input.notify_review === true ? { notify_review: true } : {}),
                 };
-            }
-            if (!(res.created && res.item.status !== "published")) {
-                await refreshAndPurgePublicChangelogCaches(env);
-            }
-            return res;
-        } catch (cause) {
-            if (cause instanceof VoicettApiError) {
-                if (cause.status === 409) {
-                    throw new McpToolError("A changelog entry with this version already exists.", {
-                        cause,
-                    });
+                const res = await upsertVoicettChangelogBySlug(env, version, payload);
+                if (res.transitioned_to_published === true) {
+                    const gh = await finalizePublishedChangelogWebAndGitHub(env, res.item);
+                    return withGitHubPublishSyncResult(res, gh);
                 }
-                if (cause.status === 400) {
-                    throw new McpToolError("Invalid changelog entry fields.", { cause });
+                if (!(res.created && res.item.status !== "published")) {
+                    await refreshAndPurgePublicChangelogCaches(env);
                 }
-                throw new McpToolError("Unable to save changelog entry right now.", { cause });
-            }
-            throw cause;
-        }
+                return res;
+            },
+            "Unable to save changelog entry right now.",
+            {
+                409: "A changelog entry with this version already exists.",
+                400: "Invalid changelog entry fields.",
+            },
+        );
     },
 });

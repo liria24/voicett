@@ -2,16 +2,18 @@ import { HTTPError } from "vite-hub/server";
 
 import type { AdminFeedbackIssueCreateResponse } from "../../../../shared/types/voicett";
 import {
+    createAdminHttpError,
     defineAdminApiHandler,
     readJsonObjectBody,
     requirePositiveSafeInt,
 } from "../../../utils/admin-api";
-import { createFeedbackIssueWorkflow } from "../../../utils/feedback-issues";
+import {
+    createFeedbackIssueWorkflow,
+    FEEDBACK_ISSUE_MAX_BODY_LENGTH,
+    FEEDBACK_ISSUE_MAX_TITLE_LENGTH,
+    normalizeFeedbackIssueLabels,
+} from "../../../utils/feedback-issues";
 import { SourceControlError } from "../../../utils/source-control-client";
-
-const MAX_TITLE_LENGTH = 256;
-const MAX_BODY_LENGTH = 16_000;
-const MAX_LABELS = 10;
 
 export default defineAdminApiHandler(
     async ({ event, env, owner, waitUntil }): Promise<AdminFeedbackIssueCreateResponse> => {
@@ -24,43 +26,24 @@ export default defineAdminApiHandler(
         );
 
         const title = typeof body.title === "string" ? body.title.trim() : "";
-        if (!title || title.length > MAX_TITLE_LENGTH) {
-            throw new HTTPError({
-                status: 400,
-                message: `Issue title must be between 1 and ${MAX_TITLE_LENGTH} characters.`,
-                data: {
-                    error: "invalid_title",
-                    message: `Issue title must be between 1 and ${MAX_TITLE_LENGTH} characters.`,
-                },
-            });
+        if (!title || title.length > FEEDBACK_ISSUE_MAX_TITLE_LENGTH) {
+            throw createAdminHttpError(
+                400,
+                "invalid_title",
+                `Issue title must be between 1 and ${FEEDBACK_ISSUE_MAX_TITLE_LENGTH} characters.`,
+            );
         }
 
         const issueBody = typeof body.body === "string" ? body.body : "";
-        if (issueBody.length > MAX_BODY_LENGTH) {
-            throw new HTTPError({
-                status: 400,
-                message: `Issue body must be at most ${MAX_BODY_LENGTH} characters.`,
-                data: {
-                    error: "invalid_body_length",
-                    message: `Issue body must be at most ${MAX_BODY_LENGTH} characters.`,
-                },
-            });
+        if (issueBody.length > FEEDBACK_ISSUE_MAX_BODY_LENGTH) {
+            throw createAdminHttpError(
+                400,
+                "invalid_body_length",
+                `Issue body must be at most ${FEEDBACK_ISSUE_MAX_BODY_LENGTH} characters.`,
+            );
         }
 
-        const labels: string[] = [];
-        if (Array.isArray(body.labels)) {
-            for (const entry of body.labels) {
-                if (typeof entry === "string") {
-                    const cleaned = entry.trim();
-                    if (cleaned.length > 0 && cleaned.length <= 50 && !labels.includes(cleaned)) {
-                        labels.push(cleaned);
-                    }
-                }
-                if (labels.length >= MAX_LABELS) {
-                    break;
-                }
-            }
-        }
+        const labels = normalizeFeedbackIssueLabels(body.labels);
 
         try {
             const result = await createFeedbackIssueWorkflow({
@@ -77,49 +60,37 @@ export default defineAdminApiHandler(
             });
 
             if (result.status === "dlp_blocked") {
+                const hits = result.hits.join(", ");
                 throw new HTTPError({
                     status: 422,
-                    message: `Issue content matched sensitive DLP rules (${result.hits.join(", ")}). Remove secrets or external tracking images before creating an issue.`,
+                    message: `Issue content matched sensitive DLP rules (${hits}). Remove secrets or external tracking images before creating an issue.`,
                     data: {
                         error: "dlp_blocked",
-                        message: `Issue content matched sensitive DLP rules (${result.hits.join(", ")}).`,
+                        message: `Issue content matched sensitive DLP rules (${hits}).`,
                     },
                 });
             }
             if (result.status === "already_linked") {
                 const existing = result.linkedIssue;
-                throw new HTTPError({
-                    status: 409,
-                    message: `Feedback #${feedbackId} is already linked to issue #${existing.issue_number}.`,
-                    data: {
-                        error: "issue_already_exists",
-                        message: `Feedback #${feedbackId} is already linked to issue #${existing.issue_number}.`,
-                        linked_issue: existing,
-                    },
-                });
+                throw createAdminHttpError(
+                    409,
+                    "issue_already_exists",
+                    `Feedback #${feedbackId} is already linked to issue #${existing.issue_number}.`,
+                    { linked_issue: existing },
+                );
             }
             if (result.status === "in_progress") {
-                throw new HTTPError({
-                    status: 409,
-                    message: `GitHub issue creation is already in progress for feedback #${feedbackId}. Please wait a moment and retry.`,
-                    data: {
-                        error: "issue_creation_in_progress",
-                        message: `GitHub issue creation is already in progress for feedback #${feedbackId}. Please wait a moment and retry.`,
-                    },
-                });
+                throw createAdminHttpError(
+                    409,
+                    "issue_creation_in_progress",
+                    `GitHub issue creation is already in progress for feedback #${feedbackId}. Please wait a moment and retry.`,
+                );
             }
 
             return result.response;
         } catch (err) {
             if (err instanceof SourceControlError) {
-                throw new HTTPError({
-                    status: err.status,
-                    message: err.message,
-                    data: {
-                        error: err.code,
-                        message: err.message,
-                    },
-                });
+                throw createAdminHttpError(err.status, err.code, err.message);
             }
             throw err;
         }

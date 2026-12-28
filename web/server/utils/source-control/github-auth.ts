@@ -1,4 +1,3 @@
-import type { FetchLike as ForgeFetchLike } from "forges";
 import {
     conditionalFetch,
     forgeErrorStatus,
@@ -8,12 +7,9 @@ import {
 } from "vite-hub/forge";
 import type { ForgeProvider, ForgeResponseCache, GitHubProvider, RepoRef } from "vite-hub/forge";
 
-import {
-    edgeCacheRequest,
-    getEdgeCache,
-    setBoundedMapEntry,
-    writeEdgeJsonCache,
-} from "../edge-cache";
+import { createTwoTierCache, getEdgeCache } from "../edge-cache";
+import { isRecord } from "../env";
+import type { FetchLike } from "../http-client";
 import {
     createGitHubUserAgentFetch,
     SOURCE_CONTROL_CACHE_PREFIX,
@@ -28,12 +24,20 @@ const MAX_AUTH_CACHE_ENTRIES = 64;
 const REST_CONDITIONAL_CACHE_MAX_SIZE = 2 * 1024 * 1024;
 const REST_CONDITIONAL_CACHE_MAX_ENTRY_SIZE = 512 * 1024;
 
-interface MemoryCacheEntry<T> {
-    value: T;
-    expiresAt: number;
-}
-
-const installationIdCache = new Map<string, MemoryCacheEntry<number>>();
+// Public installation IDs only; installation access tokens are never written to Edge Cache.
+const installationIdCache = createTwoTierCache<number>({
+    prefix: SOURCE_CONTROL_CACHE_PREFIX,
+    namespace: "install-id",
+    maxEntries: MAX_AUTH_CACHE_ENTRIES,
+    validateValue: (value): value is number => typeof value === "number" && value > 0,
+    parseLegacy: (raw) =>
+        isRecord(raw) &&
+        typeof raw.id === "number" &&
+        raw.id > 0 &&
+        typeof raw.expiresAt === "number"
+            ? { value: raw.id, expiresAt: raw.expiresAt }
+            : null,
+});
 let restConditionalCache: ForgeResponseCache = createRestConditionalCache();
 
 function createRestConditionalCache(): ForgeResponseCache {
@@ -59,15 +63,15 @@ function readStatusFromForgeError(err: unknown): number | undefined {
     return undefined;
 }
 
-function normalizeCustomFetch(fetchImpl?: ForgeFetchLike): ForgeFetchLike | undefined {
+function normalizeCustomFetch(fetchImpl?: FetchLike): FetchLike | undefined {
     if (!fetchImpl || fetchImpl === fetch) {
         return undefined;
     }
     return fetchImpl;
 }
 
-function toForgeFetch(fetchImpl?: ForgeFetchLike): typeof fetch | undefined {
-    return normalizeCustomFetch(fetchImpl) as typeof fetch | undefined;
+function toForgeFetch(fetchImpl?: FetchLike): typeof fetch | undefined {
+    return normalizeCustomFetch(fetchImpl);
 }
 
 /**
@@ -78,10 +82,10 @@ function toForgeFetch(fetchImpl?: ForgeFetchLike): typeof fetch | undefined {
 export function createConditionalGitHubRestFetch(
     appId: number,
     installationId: number,
-    baseFetch?: ForgeFetchLike,
-): ForgeFetchLike {
+    baseFetch?: FetchLike,
+): FetchLike {
     const uaFetch = createGitHubUserAgentFetch(normalizeCustomFetch(baseFetch));
-    return conditionalFetch(uaFetch as typeof fetch, {
+    return conditionalFetch(uaFetch, {
         identity: `app:${appId}:${installationId}`,
         cache: restConditionalCache,
     });
@@ -97,7 +101,7 @@ export async function resolveInstallationIdForRepo(
     config: SourceControlConfig,
     repo: RepoSlug,
     options?: {
-        fetchImpl?: ForgeFetchLike;
+        fetchImpl?: FetchLike;
         waitUntil?: (promise: Promise<unknown>) => void;
         nowMs?: number;
         timeoutMs?: number;
@@ -118,39 +122,13 @@ export async function resolveInstallationIdForRepo(
 
     const nowMs = options?.nowMs ?? Date.now();
     const cacheKey = `${config.appId}:${repo.owner.toLowerCase()}`;
-    const mem = installationIdCache.get(cacheKey);
-    if (mem && mem.expiresAt > nowMs) {
-        return mem.value;
-    }
-
     const customFetch = normalizeCustomFetch(options?.fetchImpl);
     const edgeCache =
         options?.edgeCache !== undefined ? options.edgeCache : customFetch ? null : getEdgeCache();
-    const edgeReq = edgeCacheRequest(SOURCE_CONTROL_CACHE_PREFIX, "install-id", cacheKey);
-    if (edgeCache) {
-        try {
-            const cachedRes = await edgeCache.match(edgeReq);
-            if (cachedRes) {
-                const raw: unknown = await cachedRes.json();
-                const parsed = raw as { id?: unknown; expiresAt?: unknown };
-                if (
-                    typeof parsed.id === "number" &&
-                    parsed.id > 0 &&
-                    typeof parsed.expiresAt === "number" &&
-                    parsed.expiresAt > nowMs
-                ) {
-                    setBoundedMapEntry(
-                        installationIdCache,
-                        cacheKey,
-                        { value: parsed.id, expiresAt: parsed.expiresAt },
-                        MAX_AUTH_CACHE_ENTRIES,
-                    );
-                    return parsed.id;
-                }
-            }
-        } catch {
-            // Fall through to live lookup.
-        }
+
+    const cachedId = await installationIdCache.read(edgeCache, cacheKey, nowMs);
+    if (cachedId !== null) {
+        return cachedId;
     }
 
     const creds = githubAppCredentials({
@@ -182,19 +160,12 @@ export async function resolveInstallationIdForRepo(
         );
     }
 
-    const expiresAt = nowMs + INSTALLATION_ID_CACHE_TTL_MS;
-    setBoundedMapEntry(
-        installationIdCache,
-        cacheKey,
-        { value: installationId, expiresAt },
-        MAX_AUTH_CACHE_ENTRIES,
-    );
-
-    writeEdgeJsonCache(
+    installationIdCache.write(
         edgeCache,
-        edgeReq,
-        { id: installationId, expiresAt },
-        Math.floor(INSTALLATION_ID_CACHE_TTL_MS / 1000),
+        cacheKey,
+        installationId,
+        INSTALLATION_ID_CACHE_TTL_MS,
+        nowMs,
         options?.waitUntil,
     );
 
@@ -211,7 +182,7 @@ export async function getCachedInstallationTokenForId(
     privateKey: string,
     installationId: number,
     options?: {
-        fetchImpl?: ForgeFetchLike;
+        fetchImpl?: FetchLike;
         waitUntil?: (promise: Promise<unknown>) => void;
         timeoutMs?: number;
         refresh?: boolean;
@@ -245,7 +216,7 @@ export async function getCachedInstallationTokenForId(
 export async function getCachedInstallationAuth(
     config: SourceControlConfig,
     options?: {
-        fetchImpl?: ForgeFetchLike;
+        fetchImpl?: FetchLike;
         waitUntil?: (promise: Promise<unknown>) => void;
         nowMs?: number;
         timeoutMs?: number;
@@ -278,7 +249,7 @@ export async function getCachedInstallationAuth(
 export async function getCachedInstallationToken(
     config: SourceControlConfig,
     options?: {
-        fetchImpl?: ForgeFetchLike;
+        fetchImpl?: FetchLike;
         waitUntil?: (promise: Promise<unknown>) => void;
         nowMs?: number;
         timeoutMs?: number;
@@ -295,7 +266,7 @@ export async function createSourceControlProvider(
     options?: {
         readOnly?: boolean;
         timeoutMs?: number;
-        fetchImpl?: ForgeFetchLike;
+        fetchImpl?: FetchLike;
         waitUntil?: (promise: Promise<unknown>) => void;
         repo?: RepoSlug;
     },
