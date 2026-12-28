@@ -15,13 +15,13 @@ import (
 	"github.com/liria24/voicett/internal/speech"
 )
 
-// RunTTSMatrix benchmarks Open JTalk, Chibi-TTS, and VOICEVOX across concurrency levels,
-// measuring real RTF, vCPU-sec per audio-sec, TTFB, cgroup anon/file memory, post-exit page cache,
-// and canonical vol75 cache-hit Opus rescaling.
-func RunTTSMatrix(ctx context.Context, opts Options) (res ScenarioResult) {
+// RunTTS benchmarks Open JTalk, Chibi-TTS, and VOICEVOX across concurrency levels,
+// measuring cold spawn latency, streaming TTFA, total latency, wall RTF, vCPU-sec per audio-sec,
+// cgroup anon/file memory, post-exit page cache release, and canonical vol75 cache-hit rescale.
+func RunTTS(ctx context.Context, opts Options) (res ScenarioResult) {
 	concs := opts.Concurrencies
 	if len(concs) == 0 {
-		concs = []int{1, 2, 4}
+		concs = []int{1, 2}
 	}
 	iters := opts.TTSIterations
 	if iters < 2 {
@@ -29,7 +29,7 @@ func RunTTSMatrix(ctx context.Context, opts Options) (res ScenarioResult) {
 	}
 
 	res = ScenarioResult{
-		Name: "tts-matrix",
+		Name: "tts",
 		Params: map[string]any{
 			"iterations_per_case": iters,
 			"concurrencies":       concs,
@@ -44,7 +44,6 @@ func RunTTSMatrix(ctx context.Context, opts Options) (res ScenarioResult) {
 		res.Summary = overallSampler.Stop()
 	}()
 
-	// 1. Open JTalk matrix (verifies B2 single-mutex worker serialization).
 	if !opts.SkipOpenJTalk {
 		for _, c := range concs {
 			sc := runTTSSubcase(ctx, opts, speech.ProviderOpenJTalk, fmt.Sprintf("openjtalk_c%d", c), c, iters, false)
@@ -53,7 +52,6 @@ func RunTTSMatrix(ctx context.Context, opts Options) (res ScenarioResult) {
 		}
 	}
 
-	// 2. Chibi-TTS matrix (verifies B1 single-mutex worker serialization despite Rust Send+Sync engine).
 	if !opts.SkipChibi {
 		for _, c := range concs {
 			sc := runTTSSubcase(ctx, opts, speech.ProviderChibi, fmt.Sprintf("chibi_c%d", c), c, iters, false)
@@ -62,7 +60,6 @@ func RunTTSMatrix(ctx context.Context, opts Options) (res ScenarioResult) {
 		}
 	}
 
-	// 3. VOICEVOX matrix (buffered + streaming + canonical vol75 rescale hit).
 	if !opts.SkipVoicevox {
 		for _, c := range concs {
 			sc := runTTSSubcase(ctx, opts, speech.ProviderVoicevox, fmt.Sprintf("voicevox_c%d", c), c, iters, true)

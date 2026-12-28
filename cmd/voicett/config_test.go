@@ -369,3 +369,53 @@ func TestLoadConfigPublicBaseURL(t *testing.T) {
 		}
 	}
 }
+
+func TestLoadConfigDevAutoStop(t *testing.T) {
+	t.Setenv("VOICEVOX_MODE", "embedded")
+	t.Setenv("VOICEVOX_VVM_TIER", "commercial")
+	t.Setenv("OIDC_ISSUER", "")
+	t.Setenv("DEV_IDLE_SHUTDOWN", "")
+	t.Setenv("DEV_MAX_UPTIME", "")
+
+	cfg, err := LoadConfig()
+	if err != nil {
+		t.Fatalf("LoadConfig default dev auto-stop: %v", err)
+	}
+	if cfg.DevIdleShutdown != 0 || cfg.DevMaxUptime != 0 {
+		t.Fatalf("expected disabled dev auto-stop by default, got idle=%s max=%s", cfg.DevIdleShutdown, cfg.DevMaxUptime)
+	}
+
+	t.Setenv("DEV_IDLE_SHUTDOWN", "30m")
+	t.Setenv("DEV_MAX_UPTIME", "7200")
+	cfg, err = LoadConfig()
+	if err != nil {
+		t.Fatalf("LoadConfig explicit dev auto-stop: %v", err)
+	}
+	if cfg.DevIdleShutdown != 30*time.Minute || cfg.DevMaxUptime != 2*time.Hour {
+		t.Fatalf("unexpected dev auto-stop durations: idle=%s max=%s", cfg.DevIdleShutdown, cfg.DevMaxUptime)
+	}
+
+	for _, zeroVal := range []string{"0", "0s", "off", "false", "disabled"} {
+		t.Setenv("DEV_IDLE_SHUTDOWN", zeroVal)
+		t.Setenv("DEV_MAX_UPTIME", zeroVal)
+		cfg, err = LoadConfig()
+		if err != nil {
+			t.Fatalf("expected %q to disable dev auto-stop, got err=%v", zeroVal, err)
+		}
+		if cfg.DevIdleShutdown != 0 || cfg.DevMaxUptime != 0 {
+			t.Fatalf("expected %q to produce 0 duration, got idle=%s max=%s", zeroVal, cfg.DevIdleShutdown, cfg.DevMaxUptime)
+		}
+	}
+
+	t.Setenv("DEV_IDLE_SHUTDOWN", "-5m")
+	t.Setenv("DEV_MAX_UPTIME", "")
+	if _, err := LoadConfig(); err == nil {
+		t.Fatal("expected negative DEV_IDLE_SHUTDOWN rejected")
+	}
+
+	t.Setenv("DEV_IDLE_SHUTDOWN", "")
+	t.Setenv("DEV_MAX_UPTIME", "notaduration")
+	if _, err := LoadConfig(); err == nil {
+		t.Fatal("expected invalid DEV_MAX_UPTIME rejected")
+	}
+}

@@ -394,7 +394,7 @@ jobs:
           while IFS= read -r f; do
             [ -z "${f}" ] && continue
             case "${f}" in
-              .railway/*|package.json|bun.lock|.github/workflows/ci.yml|.github/workflows/railway-config.yml)
+              .railway/*|scripts/railway-staging*|package.json|bun.lock|.github/workflows/ci.yml|.github/workflows/railway-config.yml)
                 should_run=true
                 break
                 ;;
@@ -422,28 +422,71 @@ jobs:
           node --experimental-strip-types --input-type=module -e '
             import assert from "node:assert/strict";
             import mod from "./.railway/railway.ts";
-            const g = await mod({});
-            if (!g || !Array.isArray(g.resources)) throw new Error("invalid graph");
-            assert.equal(g.name, "voicett", "project must be voicett");
-            const names = g.resources.map((r) => `${r.type}:${r.name}`);
-            console.log("Evaluated resources:", names.join(", "));
-            assert.deepEqual(names, ["volume:voicett-data", "service:voicett"]);
-            const svc = g.resources.find((r) => r.type === "service" && r.name === "voicett");
-            assert.ok(svc, "missing service:voicett");
-            assert.equal("TTS_DISCORD_TOKEN" in svc.variables, false, "legacy TTS_DISCORD_TOKEN must not be used");
-            assert.equal("DISCORD_TOKEN" in svc.variables, true, "DISCORD_TOKEN must be declared");
-            assert.deepEqual(svc.variables.GOMEMLIMIT, { type: "literal", value: "64MiB" }, "GOMEMLIMIT must be 64MiB");
-            assert.deepEqual(svc.variables.MALLOC_ARENA_MAX, { type: "literal", value: "2" }, "MALLOC_ARENA_MAX must be 2");
-            assert.deepEqual(svc.variables.VOICEVOX_VVM_TIER, { type: "literal", value: "commercial" }, "VOICEVOX_VVM_TIER must be commercial");
-            assert.equal(svc.deploy?.drainingSeconds, 60, "deploy.drainingSeconds must be 60 for zero-cut utterance drain");
-            assert.equal(svc.deploy?.overlapSeconds, 0, "deploy.overlapSeconds must be 0 to prevent Gateway session conflict");
-            assert.deepEqual(svc.variables.RAILWAY_DEPLOYMENT_DRAINING_SECONDS, { type: "literal", value: "60" }, "RAILWAY_DEPLOYMENT_DRAINING_SECONDS must be 60");
-            assert.deepEqual(svc.variables.OIDC_AUDIENCE, { type: "literal", value: "https://voicett-api.internal" }, "OIDC_AUDIENCE must be declared");
-            assert.equal("OIDC_ISSUER" in svc.variables, true, "OIDC_ISSUER must be declared");
-            assert.equal("OIDC_ALLOWED_SUBJECTS" in svc.variables, true, "OIDC_ALLOWED_SUBJECTS must be declared");
-            assert.ok(Array.isArray(svc.build?.watchPatterns) && svc.build.watchPatterns.length > 0, "watchPatterns must restrict Railway deploys to backend paths");
-            assert.equal(svc.build.watchPatterns.some((p) => p.includes("web")), false, "watchPatterns must not include web/");
+
+            // 1. Production graph (default {} and explicit "production")
+            for (const ctx of [{}, { environment: "production" }]) {
+              const g = await mod(ctx);
+              if (!g || !Array.isArray(g.resources)) throw new Error("invalid production graph");
+              assert.equal(g.name, "voicett", "project must be voicett");
+              const names = g.resources.map((r) => `${r.type}:${r.name}`);
+              console.log("Evaluated production resources:", names.join(", "));
+              assert.deepEqual(names, ["volume:voicett-data", "service:voicett"]);
+              const svc = g.resources.find((r) => r.type === "service" && r.name === "voicett");
+              assert.ok(svc, "missing production service:voicett");
+              assert.equal("TTS_DISCORD_TOKEN" in svc.variables, false, "legacy TTS_DISCORD_TOKEN must not be used");
+              assert.equal("DISCORD_TOKEN" in svc.variables, true, "DISCORD_TOKEN must be declared");
+              assert.equal("DEV_IDLE_SHUTDOWN" in svc.variables, false, "production must not enable DEV_IDLE_SHUTDOWN");
+              assert.equal("DEV_MAX_UPTIME" in svc.variables, false, "production must not enable DEV_MAX_UPTIME");
+              assert.deepEqual(svc.variables.GOMEMLIMIT, { type: "literal", value: "64MiB" }, "GOMEMLIMIT must be 64MiB");
+              assert.deepEqual(svc.variables.MALLOC_ARENA_MAX, { type: "literal", value: "2" }, "MALLOC_ARENA_MAX must be 2");
+              assert.deepEqual(svc.variables.VOICEVOX_VVM_TIER, { type: "literal", value: "commercial" }, "VOICEVOX_VVM_TIER must be commercial");
+              assert.equal(svc.deploy?.drainingSeconds, 60, "deploy.drainingSeconds must be 60 for zero-cut utterance drain");
+              assert.equal(svc.deploy?.overlapSeconds, 0, "deploy.overlapSeconds must be 0 to prevent Gateway session conflict");
+              assert.equal(svc.deploy?.sleepApplication, false, "production must not sleep");
+              assert.deepEqual(svc.variables.RAILWAY_DEPLOYMENT_DRAINING_SECONDS, { type: "literal", value: "60" }, "RAILWAY_DEPLOYMENT_DRAINING_SECONDS must be 60");
+              assert.deepEqual(svc.variables.OIDC_AUDIENCE, { type: "literal", value: "https://voicett-api.internal" }, "OIDC_AUDIENCE must be declared");
+              assert.equal("OIDC_ISSUER" in svc.variables, true, "OIDC_ISSUER must be declared");
+              assert.equal("OIDC_ALLOWED_SUBJECTS" in svc.variables, true, "OIDC_ALLOWED_SUBJECTS must be declared");
+              assert.ok(Array.isArray(svc.build?.watchPatterns) && svc.build.watchPatterns.length > 0, "watchPatterns must restrict Railway deploys to backend paths");
+              assert.equal(svc.build.watchPatterns.some((p) => p.includes("web")), false, "watchPatterns must not include web/");
+            }
+
+            // 2. Staging graph (on-demand dev bot + isolated benchmark runner)
+            const sg = await mod({ environment: "staging" });
+            assert.equal(sg.name, "voicett", "staging project must be voicett");
+            const sNames = sg.resources.map((r) => `${r.type}:${r.name}`);
+            console.log("Evaluated staging resources:", sNames.join(", "));
+            assert.deepEqual(sNames, [
+              "volume:voicett-staging-data",
+              "volume:voicett-bench-data",
+              "service:voicett",
+              "service:voicett-bench",
+            ]);
+            const sBot = sg.resources.find((r) => r.type === "service" && r.name === "voicett");
+            assert.ok(sBot, "missing staging service:voicett");
+            assert.equal(sBot.source, undefined, "staging bot must not auto-deploy from GitHub");
+            assert.equal(sBot.deploy?.healthcheckPath, "/health", "staging bot must keep /health for Handoff verification");
+            assert.equal(sBot.deploy?.drainingSeconds, 60, "staging bot drainingSeconds must match production");
+            assert.equal(sBot.deploy?.overlapSeconds, 0, "staging bot overlapSeconds must be 0");
+            assert.equal(sBot.deploy?.sleepApplication, true, "staging bot must enable Serverless sleepApplication");
+            assert.equal(sBot.deploy?.restartPolicyType, "NEVER", "staging bot must not restart after idle auto-shutdown");
+            assert.deepEqual(sBot.variables.DEV_IDLE_SHUTDOWN, { type: "literal", value: "30m" });
+            assert.deepEqual(sBot.variables.DEV_MAX_UPTIME, { type: "literal", value: "2h" });
+
+            const sBench = sg.resources.find((r) => r.type === "service" && r.name === "voicett-bench");
+            assert.ok(sBench, "missing staging service:voicett-bench");
+            assert.equal(sBench.source, undefined, "staging voicett-bench must not auto-deploy from GitHub");
+            assert.equal("DISCORD_TOKEN" in sBench.variables, false, "voicett-bench must never receive DISCORD_TOKEN");
+            assert.equal(sBench.deploy?.startCommand, "/usr/local/bin/voicett-bench");
+            assert.equal(sBench.deploy?.healthcheckPath, undefined, "one-shot voicett-bench must not configure healthcheckPath");
+            assert.equal(sBench.deploy?.sleepApplication, true, "voicett-bench must enable Serverless sleepApplication");
+            assert.equal(sBench.deploy?.restartPolicyType, "NEVER", "voicett-bench must exit once without restart");
+            assert.deepEqual(sBench.variables.BENCH_DATA_DIR, { type: "literal", value: "/data/bench-tmp" });
+            assert.deepEqual(sBench.variables.BENCH_NDJSON, { type: "literal", value: "true" });
           '
+      - name: Test local Railway staging CLI helpers
+        if: steps.detect.outputs.run == 'true'
+        run: bun test scripts/railway-staging.test.ts
 
   web:
     runs-on: ubuntu-latest

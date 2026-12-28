@@ -25,3 +25,4 @@ bin/
 railway-plan.json
 .railway/.cac-migration.json
 coverage.out
+.bench-results/

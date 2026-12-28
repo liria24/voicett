@@ -23,7 +23,11 @@ import (
 type SuiteReport struct {
 	SchemaVersion int              `json:"schema_version"`
 	GeneratedAt   string           `json:"generated_at_utc"`
+	Label         string           `json:"label,omitempty"`
+	GitCommit     string           `json:"git_commit,omitempty"`
+	Environment   string           `json:"environment,omitempty"`
 	Host          HostInfo         `json:"host"`
+	RunCost       *RunCostSummary  `json:"run_cost,omitempty"`
 	Scenarios     []ScenarioResult `json:"scenarios"`
 }
 
@@ -58,51 +62,48 @@ type SubcaseResult struct {
 
 // Options controls benchmark execution parameters.
 type Options struct {
-	DataDir              string
-	Duration             time.Duration
-	SampleInterval       time.Duration
-	VoicevoxThreads      int
-	VoicevoxMaxRSSMB     int
-	VoicevoxMaxWorkers   int
-	VoicevoxVVMTier      string
-	VoicevoxLazyCacheDir string
-	EnableJoinPrewarm    bool
-	SingleEngineMode     bool
-	TTSIterations        int
-	Concurrencies        []int
-	GatewayRates         []int
-	VoiceVCs             []int
-	StoreGuilds          int
-	StoreUsers           int
-	E2EVCs               int
-	E2EDutyCycle         float64
-	E2EGatewayEventsSec  int
-	SkipVoicevox         bool
-	SkipChibi            bool
-	SkipOpenJTalk        bool
-	Verbose              bool
+	DataDir               string
+	Duration              time.Duration
+	SampleInterval        time.Duration
+	VoicevoxThreads       int
+	VoicevoxMaxRSSMB      int
+	VoicevoxMaxWorkers    int
+	VoicevoxVVMTier       string
+	VoicevoxLazyCacheDir  string
+	SingleEngineMode      bool
+	TTSIterations         int
+	Concurrencies         []int
+	VoiceVCs              []int
+	StoreGuilds           int
+	StoreUsers            int
+	MixedVCs              int
+	MixedDutyCycle        float64
+	MixedGatewayEventsSec int
+	SkipVoicevox          bool
+	SkipChibi             bool
+	SkipOpenJTalk         bool
+	Verbose               bool
 }
 
-// DefaultOptions returns reproducible defaults sized for quick Railway ssh runs.
+// DefaultOptions returns fast, reproducible defaults tailored for Railway staging/voicett-bench runs.
 func DefaultOptions() Options {
 	return Options{
-		DataDir:             filepath.Join(os.TempDir(), "voicett-bench"),
-		Duration:            15 * time.Second,
-		SampleInterval:      time.Second,
-		VoicevoxThreads:     envIntOr("VOICEVOX_THREADS", speech.DefaultVoicevoxThreads),
-		VoicevoxMaxRSSMB:    envIntOr("VOICEVOX_MAX_RSS_MB", speech.DefaultVoicevoxMaxRSSMB),
-		VoicevoxMaxWorkers:  envIntOr("VOICEVOX_MAX_WORKERS", speech.DefaultVoicevoxMaxWorkers),
-		VoicevoxVVMTier:     cmp.Or(strings.TrimSpace(os.Getenv("VOICEVOX_VVM_TIER")), speech.DefaultVoicevoxVVMTier),
-		SingleEngineMode:    false,
-		TTSIterations:       8,
-		Concurrencies:       []int{1, 2, 4},
-		GatewayRates:        []int{1000, 5000, 15000},
-		VoiceVCs:            []int{10, 50, 150},
-		StoreGuilds:         1000,
-		StoreUsers:          4000,
-		E2EVCs:              40,
-		E2EDutyCycle:        0.20,
-		E2EGatewayEventsSec: 2000,
+		DataDir:               filepath.Join(os.TempDir(), "voicett-bench"),
+		Duration:              10 * time.Second,
+		SampleInterval:        time.Second,
+		VoicevoxThreads:       envIntOr("VOICEVOX_THREADS", speech.DefaultVoicevoxThreads),
+		VoicevoxMaxRSSMB:      envIntOr("VOICEVOX_MAX_RSS_MB", speech.DefaultVoicevoxMaxRSSMB),
+		VoicevoxMaxWorkers:    envIntOr("VOICEVOX_MAX_WORKERS", speech.DefaultVoicevoxMaxWorkers),
+		VoicevoxVVMTier:       cmp.Or(strings.TrimSpace(os.Getenv("VOICEVOX_VVM_TIER")), speech.DefaultVoicevoxVVMTier),
+		SingleEngineMode:      false,
+		TTSIterations:         6,
+		Concurrencies:         []int{1, 2},
+		VoiceVCs:              []int{10, 50},
+		StoreGuilds:           250,
+		StoreUsers:            1000,
+		MixedVCs:              20,
+		MixedDutyCycle:        0.20,
+		MixedGatewayEventsSec: 500,
 	}
 }
 
@@ -176,7 +177,7 @@ func openBenchRuntime(ctx context.Context, baseDir, name string, opts Options, m
 	if err != nil {
 		return nil, fmt.Errorf("mkdtemp bench dir: %w", err)
 	}
-	// Match production 0710 traverse permissions so unprivileged child workers can traverse when UID=0.
+	// Match production 0755 traverse permissions so unprivileged child workers can traverse when UID=0.
 	_ = os.Chmod(dir, 0o755)
 
 	st, err := store.Open(ctx, dir)
@@ -201,10 +202,11 @@ func openBenchRuntime(ctx context.Context, baseDir, name string, opts Options, m
 	vvWorkers = min(max(vvWorkers, min(maxConc, speech.MaxVoicevoxWorkers)), speech.MaxVoicevoxWorkers)
 
 	bcfg := bot.Config{
-		Token:              "",
-		DataDir:            dir,
-		PublicBaseURL:      "https://bench.local",
-		DisableJoinPrewarm: !opts.EnableJoinPrewarm,
+		Token:                "",
+		DataDir:              dir,
+		PublicBaseURL:        "https://bench.local",
+		DisableJoinPrewarm:   true,
+		DisableTypingPrewarm: true,
 		Voicevox: bot.VoicevoxConfig{
 			Mode:           speech.VoicevoxModeEmbedded,
 			Bin:            vvBin,
@@ -284,4 +286,72 @@ func (noopVoiceMgr) Close(_ context.Context)              {}
 func fileExists(path string) bool {
 	fi, err := os.Stat(path)
 	return err == nil && !fi.IsDir()
+}
+
+// CleanScratchDir removes leftover voicett-bench scratch entries (run-*) from a dedicated
+// scratch directory. It refuses root or direct /data paths as a safety guard.
+func CleanScratchDir(baseDir string) error {
+	clean := filepath.Clean(strings.TrimSpace(baseDir))
+	if clean == "" || clean == "." || clean == "/" || clean == "/data" {
+		return fmt.Errorf("refusing to clean unsafe scratch dir %q", baseDir)
+	}
+	entries, err := os.ReadDir(clean)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil
+		}
+		return err
+	}
+	for _, entry := range entries {
+		name := entry.Name()
+		if strings.HasPrefix(name, "run-") {
+			if rmErr := os.RemoveAll(filepath.Join(clean, name)); rmErr != nil {
+				return rmErr
+			}
+		}
+	}
+	return nil
+}
+
+// DirSizeBytes returns the total size in bytes of all regular files under dir (0 if missing).
+func DirSizeBytes(dir string) int64 {
+	clean := filepath.Clean(strings.TrimSpace(dir))
+	if clean == "" {
+		return 0
+	}
+	var total int64
+	_ = filepath.WalkDir(clean, func(_ string, d os.DirEntry, err error) error {
+		if err != nil || d == nil || d.IsDir() {
+			return nil
+		}
+		if fi, statErr := d.Info(); statErr == nil {
+			total += fi.Size()
+		}
+		return nil
+	})
+	return total
+}
+
+func metricFloat(m map[string]any, key string) (float64, bool) {
+	if m == nil {
+		return 0, false
+	}
+	raw, ok := m[key]
+	if !ok || raw == nil {
+		return 0, false
+	}
+	switch v := raw.(type) {
+	case float64:
+		return v, true
+	case float32:
+		return float64(v), true
+	case int:
+		return float64(v), true
+	case int64:
+		return float64(v), true
+	case uint64:
+		return float64(v), true
+	default:
+		return 0, false
+	}
 }

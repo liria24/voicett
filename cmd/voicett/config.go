@@ -64,6 +64,8 @@ type AppConfig struct {
 	SingleEngineMode         bool
 	PrewarmOnJoin            bool
 	PrewarmOnTyping          bool
+	DevIdleShutdown          time.Duration
+	DevMaxUptime             time.Duration
 	ShutdownTimeout          time.Duration
 	LogLevel                 slog.Level
 }
@@ -221,6 +223,15 @@ func LoadConfig() (AppConfig, error) {
 		vvLazyCacheDir = filepath.Join(dataDir, "voicevox", "models")
 	}
 
+	devIdleShutdown, err := parseOptionalDurationEnv("DEV_IDLE_SHUTDOWN")
+	if err != nil {
+		return AppConfig{}, err
+	}
+	devMaxUptime, err := parseOptionalDurationEnv("DEV_MAX_UPTIME")
+	if err != nil {
+		return AppConfig{}, err
+	}
+
 	return AppConfig{
 		HTTPAddr:                 port,
 		DataDir:                  dataDir,
@@ -269,6 +280,8 @@ func LoadConfig() (AppConfig, error) {
 		SingleEngineMode:         parseBoolEnvDefault(os.Getenv("SINGLE_ENGINE_MODE"), true),
 		PrewarmOnJoin:            parseBoolEnvDefault(os.Getenv("PREWARM_ON_JOIN"), true),
 		PrewarmOnTyping:          parseBoolEnvDefault(os.Getenv("PREWARM_ON_TYPING"), true),
+		DevIdleShutdown:          devIdleShutdown,
+		DevMaxUptime:             devMaxUptime,
 		ShutdownTimeout:          shutdownTimeout,
 		LogLevel:                 parseLogLevel(os.Getenv("LOG_LEVEL")),
 	}, nil
@@ -413,6 +426,31 @@ func parseDurationEnv(key string, def time.Duration) (time.Duration, error) {
 	}
 	if d <= 0 {
 		return 0, fmt.Errorf("invalid %s %q: must be positive", key, raw)
+	}
+	return d, nil
+}
+
+func parseOptionalDurationEnv(key string) (time.Duration, error) {
+	raw := strings.TrimSpace(os.Getenv(key))
+	if raw == "" {
+		return 0, nil
+	}
+	switch strings.ToLower(raw) {
+	case "0", "0s", "off", "false", "disabled":
+		return 0, nil
+	}
+	var d time.Duration
+	if secs, err := strconv.Atoi(raw); err == nil {
+		d = time.Duration(secs) * time.Second
+	} else {
+		var parseErr error
+		d, parseErr = time.ParseDuration(raw)
+		if parseErr != nil {
+			return 0, fmt.Errorf("invalid %s %q: %w", key, raw, parseErr)
+		}
+	}
+	if d < 0 {
+		return 0, fmt.Errorf("invalid %s %q: must be non-negative", key, raw)
 	}
 	return d, nil
 }

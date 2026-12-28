@@ -12,3 +12,6 @@ dist
 coverage.out
 package.json
 bun.lock
+.bench-results
+scripts
+docs

@@ -244,6 +244,9 @@ func (d *trackedEventDispatcher) OnEvent(event bot.Event) {
 		if !d.tryAcquire(e.SequenceNumber()) {
 			return
 		}
+		if d.bot != nil {
+			d.bot.touchActivity()
+		}
 		d.enqueueGuildMessage(e)
 	case *events.GuildMemberTypingStart:
 		d.recordSeq(e.SequenceNumber())
@@ -277,15 +280,27 @@ func (d *trackedEventDispatcher) OnEvent(event bot.Event) {
 		d.enqueueStateEvent(event)
 	case *events.ApplicationCommandInteractionCreate:
 		d.recordSeq(e.SequenceNumber())
+		if d.bot != nil {
+			d.bot.touchActivity()
+		}
 		d.goDetached(func() { d.bot.handleCommand(e) })
 	case *events.ComponentInteractionCreate:
 		d.recordSeq(e.SequenceNumber())
+		if d.bot != nil {
+			d.bot.touchActivity()
+		}
 		d.goDetached(func() { d.bot.handleComponent(e) })
 	case *events.ModalSubmitInteractionCreate:
 		d.recordSeq(e.SequenceNumber())
+		if d.bot != nil {
+			d.bot.touchActivity()
+		}
 		d.goDetached(func() { d.bot.handleModalSubmit(e) })
 	case *events.AutocompleteInteractionCreate:
 		d.recordSeq(e.SequenceNumber())
+		if d.bot != nil {
+			d.bot.touchActivity()
+		}
 		d.goDetached(func() { d.bot.onAutocomplete(e) })
 	default:
 		if event != nil {

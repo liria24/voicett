@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -21,13 +22,15 @@ import (
 	"golang.org/x/crypto/chacha20poly1305"
 )
 
-// RunVoiceFanout benchmarks N concurrent speaking voice sessions using production
-// NewVoiceAudioSender (20ms 50Hz pacing), real DAVE sessions (libdave CGO when enabled),
-// XChaCha20-Poly1305 transport encryption, and loopback UDP sockets (verifying B7 & B9).
-func RunVoiceFanout(ctx context.Context, opts Options) (res ScenarioResult) {
+// RunPlayback measures user-audible playback smoothness and audio-dropout risk:
+//  1. stream_pacing: real streaming VOICEVOX synthesis consumed at strict 20ms (50Hz) real-time
+//     pacing, recording TTFA, underrun/dropout counts, max inter-frame gap, and jitter.
+//  2. fanout_<N>vcs: N concurrent speaking sessions through production NewVoiceAudioSender,
+//     DAVE E2EE, and XChaCha20-Poly1305 UDP transport, recording 20ms pacing jitter and per-VC cost.
+func RunPlayback(ctx context.Context, opts Options) (res ScenarioResult) {
 	counts := opts.VoiceVCs
 	if len(counts) == 0 {
-		counts = []int{10, 50, 150}
+		counts = []int{10, 50}
 	}
 	dur := opts.Duration
 	if dur <= 0 {
@@ -35,7 +38,7 @@ func RunVoiceFanout(ctx context.Context, opts Options) (res ScenarioResult) {
 	}
 
 	res = ScenarioResult{
-		Name: "voice-fanout",
+		Name: "playback",
 		Params: map[string]any{
 			"vc_counts":    counts,
 			"duration_sec": dur.Seconds(),
@@ -47,20 +50,180 @@ func RunVoiceFanout(ctx context.Context, opts Options) (res ScenarioResult) {
 		res.Summary = overall.Stop()
 	}()
 
+	if !opts.SkipVoicevox {
+		scStream := runStreamPacingSubcase(ctx, opts)
+		res.Subcases = append(res.Subcases, scStream)
+		res.Errors += scStream.Errors
+	}
+
 	for _, n := range counts {
 		if ctx.Err() != nil {
 			break
 		}
-		sc := runVoiceFanoutSubcase(ctx, opts, n, dur)
+		sc := runPlaybackFanoutSubcase(ctx, opts, n, dur)
 		res.Subcases = append(res.Subcases, sc)
 		res.Errors += sc.Errors
 	}
 	return res
 }
 
-func runVoiceFanoutSubcase(ctx context.Context, opts Options, vcCount int, dur time.Duration) SubcaseResult {
+// runStreamPacingSubcase drives real VOICEVOX progressive streaming under a 20ms real-time
+// playback ticker (mirroring Discord VoiceAudioSender) to directly detect audio underruns/gaps.
+func runStreamPacingSubcase(ctx context.Context, opts Options) SubcaseResult {
+	const utterances = 4
 	sc := SubcaseResult{
-		Name: fmt.Sprintf("speaking_%dvcs", vcCount),
+		Name: "stream_pacing",
+		Params: map[string]any{
+			"provider":   speech.ProviderVoicevox,
+			"utterances": utterances,
+		},
+	}
+
+	rt, err := openBenchRuntime(ctx, opts.DataDir, "stream-pacing", opts, 2)
+	if err != nil {
+		sc.Errors = 1
+		sc.Metrics = map[string]any{"error": err.Error()}
+		return sc
+	}
+	defer rt.cleanup()
+
+	if rt.bot.VoicevoxSupervisor() == nil || !fileExists(rt.voicevoxBin) {
+		sc.Skipped = true
+		sc.SkipNote = "voicevox-go binary not found"
+		return sc
+	}
+
+	rt.bot.Pipeline().SetVoiceManager(noopVoiceMgr{}, snowflake.ID(1))
+	ready := make(chan error, 1)
+	if err := rt.bot.Pipeline().Join(ctx, snowflake.ID(3001), snowflake.ID(3002), snowflake.ID(3003), map[snowflake.ID]struct{}{snowflake.ID(42): {}}, func(e error) {
+		ready <- e
+	}); err == nil {
+		<-ready
+	}
+
+	// Single warmup synthesis so steady-state streaming pacing isn't conflated with cold spawn.
+	if _, _, err := rt.bot.Router().Synthesize(ctx, buildBenchTTSRequest(speech.ProviderVoicevox, "ストリーミング事前準備です", 100)); err != nil {
+		sc.Errors = 1
+		sc.Metrics = map[string]any{"warmup_error": err.Error()}
+		return sc
+	}
+
+	// Pick longer utterances from the tail of JapaneseCorpus so multi-slice progressive streaming runs.
+	var (
+		ttfbsMs      []float64
+		totalLatMs   []float64
+		jitterMs     []float64
+		totalFrames  int64
+		underruns    int64
+		jitterOver20 int64
+		maxGapMs     float64
+	)
+
+	sampler := StartResourceSampler(opts.SampleInterval)
+	for i := 0; i < utterances; i++ {
+		if ctx.Err() != nil {
+			break
+		}
+		base := JapaneseCorpus[len(JapaneseCorpus)-1-(i%len(JapaneseCorpus))]
+		req := buildBenchTTSRequest(speech.ProviderVoicevox, fmt.Sprintf("%s、%d", base, i+1), 100)
+
+		t0 := time.Now()
+		st, _, err := rt.bot.Router().SynthesizeStream(ctx, req)
+		if err != nil {
+			sc.Errors++
+			continue
+		}
+		if err := st.WaitPrebuffer(ctx, 1); err != nil {
+			st.Close()
+			sc.Errors++
+			continue
+		}
+		ttfbsMs = append(ttfbsMs, float64(time.Since(t0).Microseconds())/1000.0)
+
+		ticker := time.NewTicker(20 * time.Millisecond)
+		var lastFrameAt time.Time
+		uttFrames := 0
+	drainLoop:
+		for {
+			select {
+			case <-ctx.Done():
+				break drainLoop
+			case <-ticker.C:
+				frame, ok, fErr := st.TryNextFrame()
+				if ok && len(frame) > 0 {
+					now := time.Now()
+					if !lastFrameAt.IsZero() {
+						gapMs := float64(now.Sub(lastFrameAt).Microseconds()) / 1000.0
+						if gapMs > maxGapMs {
+							maxGapMs = gapMs
+						}
+						dev := gapMs - 20.0
+						if dev < 0 {
+							dev = -dev
+						}
+						jitterMs = append(jitterMs, dev)
+						if dev > 20.0 {
+							jitterOver20++
+						}
+					}
+					lastFrameAt = now
+					uttFrames++
+					totalFrames++
+					continue
+				}
+				if errors.Is(fErr, io.EOF) {
+					break drainLoop
+				}
+				if fErr != nil {
+					sc.Errors++
+					break drainLoop
+				}
+				// Stream still producing but missed this 20ms deadline -> audible audio underrun.
+				underruns++
+			}
+		}
+		ticker.Stop()
+		st.Close()
+		if uttFrames == 0 {
+			sc.Errors++
+			continue
+		}
+		totalLatMs = append(totalLatMs, float64(time.Since(t0).Microseconds())/1000.0)
+	}
+	summary := sampler.Stop()
+
+	rt.bot.Pipeline().Leave(ctx, snowflake.ID(3001))
+	stopAllWorkersForBench(ctx, rt)
+	runtime.GC()
+	debug.FreeOSMemory()
+	postExit := captureSample(0)
+
+	ttfbSum := SummarizeLatencies(ttfbsMs)
+	latSum := SummarizeLatencies(totalLatMs)
+	jitSum := SummarizeLatencies(jitterMs)
+	var over20Pct float64
+	if totalFrames > 0 {
+		over20Pct = (float64(jitterOver20) / float64(totalFrames)) * 100.0
+	}
+
+	sc.Summary = summary
+	sc.TTFBMs = &ttfbSum
+	sc.LatencyMs = &latSum
+	sc.JitterMs = &jitSum
+	sc.Metrics = map[string]any{
+		"frames_played":             totalFrames,
+		"underrun_count":            underruns,
+		"max_frame_gap_ms":          round3(maxGapMs),
+		"jitter_over_20ms_pct":      round3(over20Pct),
+		"post_exit_cgroup_mem_mib":  round3(bytesToMiB(postExit.CgroupMemCurrentBytes)),
+		"post_exit_cgroup_file_mib": round3(bytesToMiB(postExit.CgroupFileBytes)),
+	}
+	return sc
+}
+
+func runPlaybackFanoutSubcase(ctx context.Context, opts Options, vcCount int, dur time.Duration) SubcaseResult {
+	sc := SubcaseResult{
+		Name: fmt.Sprintf("fanout_%dvcs", vcCount),
 		Params: map[string]any{
 			"speaking_vcs": vcCount,
 			"duration_sec": dur.Seconds(),
@@ -75,7 +238,6 @@ func runVoiceFanoutSubcase(ctx context.Context, opts Options, vcCount int, dur t
 		baseMemMiB = bytesToMiB(preBaseline.CgroupAnonBytes)
 	}
 
-	// Open one loopback UDP sink and drain incoming packets so kernel recv buffers never stall writes.
 	sinkAddr, err := net.ResolveUDPAddr("udp4", "127.0.0.1:0")
 	if err != nil {
 		sc.Errors = 1
@@ -101,9 +263,8 @@ func runVoiceFanoutSubcase(ctx context.Context, opts Options, vcCount int, dur t
 		}
 	}()
 
-	// Deterministic 60-byte Opus payload matching 24kbps VOIP mono 20ms frames.
 	sampleOpusFrame := make([]byte, 60)
-	sampleOpusFrame[0] = 0x78 // valid Opus TOC byte
+	sampleOpusFrame[0] = 0x78
 	for i := 1; i < len(sampleOpusFrame); i++ {
 		sampleOpusFrame[i] = byte(i * 17)
 	}
@@ -152,9 +313,6 @@ func runVoiceFanoutSubcase(ctx context.Context, opts Options, vcCount int, dur t
 		daveSess.SetChannelID(godave.ChannelID(200000 + i))
 		daveSess.AssignSsrcToCodec(uint32(1000+i), godave.CodecOpus)
 
-		// If the session is a real libdave session without a live MLS epoch, Ready() may return false.
-		// Gate AudioSender with protocol version 0 when unready so 50Hz transmission stays active,
-		// while explicitly exercising dave.Ready() + dave.Encrypt() CGO transitions inside Write().
 		gwProto := 0
 		explicitReadyProbe := true
 		if daveSess.MaxSupportedProtocolVersion() > 0 && daveSess.Ready() {
@@ -204,11 +362,9 @@ func runVoiceFanoutSubcase(ctx context.Context, opts Options, vcCount int, dur t
 	runtime.GC()
 	debug.FreeOSMemory()
 
-	// Start all senders slightly staggered over 20ms so timers mirror realistic desynchronized VCs.
 	for _, s := range sessions {
 		s.sender.Open()
 	}
-	// Let all senders settle into steady 50Hz speaking state before sampling.
 	time.Sleep(200 * time.Millisecond)
 	framesSent.Store(0)
 	bytesSent.Store(0)
@@ -292,9 +448,7 @@ func (p *loopingOpusProvider) ProvideOpusFrame() ([]byte, error) {
 	return p.frame, nil
 }
 
-func (p *loopingOpusProvider) Close() {
-	p.closed.Store(true)
-}
+func (p *loopingOpusProvider) Close() { p.closed.Store(true) }
 
 type benchVoiceGateway struct {
 	voice.Gateway
@@ -362,7 +516,6 @@ func (u *benchVoiceUDPConn) Write(p []byte) (int, error) {
 	u.lastWriteAt = now
 
 	if u.explicitReadyProbe && u.dave != nil {
-		// Mirror resilientAudioSender's per-tick dave.Ready() CGO transition.
 		_ = u.dave.Ready()
 	}
 
@@ -376,7 +529,6 @@ func (u *benchVoiceUDPConn) Write(p []byte) (int, error) {
 		}
 	}
 
-	// Build 12-byte RTP header + AEAD_XChaCha20_Poly1305_RTPSize transport packet (matching Discord voice).
 	u.seq++
 	u.timestamp += 960
 	u.nonceCounter++

@@ -142,6 +142,8 @@ type Bot struct {
 	appID                atomic.Uint64
 	appSynced            atomic.Bool
 	shuttingDown         atomic.Bool
+	skipHandoff          atomic.Bool
+	lastActivityUnixNano atomic.Int64
 	bootCancel           context.CancelFunc
 	telCancel            context.CancelFunc
 	telDone              chan struct{}
@@ -467,6 +469,7 @@ func NewBot(cfg Config, st *store.Store, az *authz.Authorizer, logger *slog.Logg
 	predictor = newSpeakerPredictor(activityStore, func() time.Time { return b.nowFn() }, l)
 	b.predictor = predictor
 	b.flagsSnap.Store(newDefaultFeatureFlagSnapshot())
+	b.lastActivityUnixNano.Store(b.nowFn().UnixNano())
 	b.security = security.NewTracker(func() time.Time { return b.nowFn() })
 	b.prewarmCoord = newPrewarmCoordinator(
 		stack.pipeline,
@@ -487,6 +490,7 @@ func NewBot(cfg Config, st *store.Store, az *authz.Authorizer, logger *slog.Logg
 		b.handleQueueNextPrewarm(guildID, next)
 	})
 	stack.pipeline.SetOnSessionJoined(func(guildID snowflake.ID) {
+		b.touchActivity()
 		b.cancelIdleMaintenance()
 		for _, p := range idleManaged {
 			p.CancelIdleStop()
@@ -498,6 +502,7 @@ func NewBot(cfg Config, st *store.Store, az *authz.Authorizer, logger *slog.Logg
 		stack.telemetry.ObserveGuildSessionJoined(guildID.String())
 	})
 	stack.pipeline.SetOnAllSessionsClosed(func(ctx context.Context) {
+		b.touchActivity()
 		b.cancelAllPrewarms()
 		b.gcTuner.OnSessionsChanged(0)
 		stack.residency.OnSessionsChanged(0)
@@ -508,6 +513,7 @@ func NewBot(cfg Config, st *store.Store, az *authz.Authorizer, logger *slog.Logg
 		b.scheduleIdleMaintenance()
 	})
 	stack.pipeline.SetOnSessionLeft(func(guildID snowflake.ID) {
+		b.touchActivity()
 		b.cancelGuildPrewarms(guildID)
 		b.lastSeen.DeleteGuild(guildID)
 		active := stack.pipeline.ActiveSessionCount()
@@ -534,6 +540,43 @@ func NewBot(cfg Config, st *store.Store, az *authz.Authorizer, logger *slog.Logg
 	})
 
 	return b
+}
+
+func (b *Bot) touchActivity() {
+	if b == nil {
+		return
+	}
+	b.lastActivityUnixNano.Store(b.nowFn().UnixNano())
+}
+
+// DisableHandoffOnShutdown configures the next Shutdown call to disconnect VCs and Gateway
+// cleanly without writing handoff.json or active_sessions (used by dev/staging auto-stop).
+func (b *Bot) DisableHandoffOnShutdown() {
+	if b == nil {
+		return
+	}
+	b.skipHandoff.Store(true)
+}
+
+// ActiveSessionCount returns the number of currently active voice channel sessions.
+func (b *Bot) ActiveSessionCount() int {
+	if b == nil || b.pipeline == nil {
+		return 0
+	}
+	return b.pipeline.ActiveSessionCount()
+}
+
+// LastActivityAt returns the timestamp of the last recorded interaction, monitored message,
+// or voice session transition.
+func (b *Bot) LastActivityAt() time.Time {
+	if b == nil {
+		return time.Time{}
+	}
+	ns := b.lastActivityUnixNano.Load()
+	if ns == 0 {
+		return b.startedAt
+	}
+	return time.Unix(0, ns)
 }
 
 // Catalog returns the speaker catalog managed by this Bot.

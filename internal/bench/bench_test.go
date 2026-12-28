@@ -2,7 +2,6 @@ package bench
 
 import (
 	"context"
-	"strings"
 	"testing"
 	"time"
 )
@@ -73,121 +72,42 @@ func TestSummarizeSamplesAndRailwayCost(t *testing.T) {
 	}
 }
 
-func TestExtractCoefficientsAndProject(t *testing.T) {
-	rep := SuiteReport{
-		SchemaVersion: 1,
-		Scenarios: []ScenarioResult{
-			{
-				Name:    "idle",
-				Summary: ResourceSummary{AvgMemMiB: 40},
-			},
-			{
-				Name: "tts-matrix",
-				Subcases: []SubcaseResult{
-					{
-						Name:    "voicevox_c2",
-						Summary: ResourceSummary{PeakMemMiB: 720, ChildByComm: map[string]ChildSummary{"voicevox-go": {PeakPSSMiB: 680}}},
-						Metrics: map[string]any{"vcpu_sec_per_audio_sec": 0.62},
-					},
-					{
-						Name:    "chibi_c2",
-						Summary: ResourceSummary{ChildByComm: map[string]ChildSummary{"chibi-worker": {PeakPSSMiB: 220}}},
-						Metrics: map[string]any{"vcpu_sec_per_audio_sec": 0.24},
-					},
-					{
-						Name:    "openjtalk_c2",
-						Summary: ResourceSummary{ChildByComm: map[string]ChildSummary{"ojt-worker": {PeakPSSMiB: 110}}},
-						Metrics: map[string]any{"vcpu_sec_per_audio_sec": 0.04},
-					},
-				},
-			},
-			{
-				Name: "gateway-storm",
-				Subcases: []SubcaseResult{
-					{
-						Name:    "current_5000eps",
-						Metrics: map[string]any{"vcpu_per_10k_events_sec": 0.90, "go_gc_cpu_share_pct": 22.0},
-					},
-					{
-						Name:    "prefilter_5000eps",
-						Metrics: map[string]any{"vcpu_per_10k_events_sec": 0.25},
-					},
-				},
-			},
-			{
-				Name: "voice-fanout",
-				Subcases: []SubcaseResult{
-					{
-						Name:    "speaking_50vcs",
-						Metrics: map[string]any{"vcpu_per_100_speaking_vc": 0.12, "mem_mib_per_100_vc": 55.0, "go_gc_cpu_share_pct": 8.0},
-					},
-				},
-			},
-		},
-	}
-
-	c := ExtractCoefficients(rep, 1.05, 1.0)
-	if c.Sources["voicevox_vcpu_per_audio_sec"] != "measured:voicevox_c2" {
-		t.Fatalf("unexpected voicevox source: %q", c.Sources["voicevox_vcpu_per_audio_sec"])
-	}
-	if c.GWCurrentVCPUPer10kEPS <= c.GWPrefiltVCPUPer10kEPS {
-		t.Fatalf("expected current gateway vcpu > prefilter: %+v", c)
-	}
-	pr := BuildProjections(c)
-	if len(pr.Projections) != 3 {
-		t.Fatalf("expected 3 projection tiers, got %d", len(pr.Projections))
-	}
-	for _, p := range pr.Projections {
-		if p.RailwayRustLower >= p.RailwayGoCurrent {
-			t.Fatalf("expected Rust lower bound < Go current for %s: %+v", p.TierName, p)
-		}
-		if p.RailwayGoTuned > p.RailwayGoCurrent {
-			t.Fatalf("expected Go tuned <= Go current for %s: %+v", p.TierName, p)
-		}
-	}
-	md := FormatProjectionMarkdown(pr)
-	if !strings.Contains(md, "Mega-Scale (100k guilds)") {
-		t.Fatalf("expected Mega-Scale tier in markdown output:\n%s", md)
-	}
-}
-
 func TestShortOfflineScenarios(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
 
 	opts := DefaultOptions()
 	opts.DataDir = t.TempDir()
-	opts.Duration = 400 * time.Millisecond
+	opts.Duration = 350 * time.Millisecond
 	opts.SampleInterval = 150 * time.Millisecond
-	opts.GatewayRates = []int{200}
 	opts.VoiceVCs = []int{2}
 	opts.StoreGuilds = 30
 	opts.StoreUsers = 60
+	opts.SkipVoicevox = true
 
 	idle := RunIdle(ctx, opts)
 	if idle.Errors != 0 || idle.Summary.SampleCount < 2 {
 		t.Fatalf("idle failed: %+v", idle)
 	}
 
-	gw := RunGatewayStorm(ctx, opts)
-	if gw.Errors != 0 || len(gw.Subcases) != 3 {
-		t.Fatalf("gateway-storm failed: %+v", gw)
+	pb := RunPlayback(ctx, opts)
+	if pb.Errors != 0 || len(pb.Subcases) != 1 || pb.Subcases[0].Name != "fanout_2vcs" {
+		t.Fatalf("playback failed: %+v", pb)
 	}
 
-	vc := RunVoiceFanout(ctx, opts)
-	if vc.Errors != 0 || len(vc.Subcases) != 1 {
-		t.Fatalf("voice-fanout failed: %+v", vc)
+	vol := RunVolume(ctx, opts)
+	if vol.Errors != 0 || len(vol.Subcases) != 2 {
+		t.Fatalf("volume failed: %+v", vol)
+	}
+	if v, ok := metricFloat(vol.Subcases[1].Metrics, "volume_peak_bytes"); !ok || v <= 0 {
+		t.Fatalf("expected positive volume_peak_bytes on audio_cache_io, got %+v", vol.Subcases[1].Metrics)
 	}
 
-	st := RunStoreCache(ctx, opts)
-	if st.Errors != 0 || len(st.Subcases) != 4 {
-		t.Fatalf("store-cache failed: %+v", st)
-	}
-
-	pwOpts := opts
-	pwOpts.SkipVoicevox = true
-	pw := RunPrewarm(ctx, pwOpts)
-	if pw.Errors != 0 || len(pw.Subcases) != 1 {
-		t.Fatalf("prewarm offline failed: %+v", pw)
+	mixOpts := opts
+	mixOpts.SkipChibi = true
+	mixOpts.SkipOpenJTalk = true
+	mix := RunMixed(ctx, mixOpts)
+	if !mix.Skipped {
+		t.Fatalf("expected mixed to skip cleanly when all TTS engines skipped, got %+v", mix)
 	}
 }

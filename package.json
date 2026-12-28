@@ -2,6 +2,17 @@
     "name": "voicett",
     "private": true,
     "type": "module",
+    "scripts": {
+        "staging:up": "bun run scripts/railway-staging.ts dev up",
+        "staging:stop": "bun run scripts/railway-staging.ts dev stop",
+        "staging:status": "bun run scripts/railway-staging.ts dev status",
+        "staging:logs": "bun run scripts/railway-staging.ts dev logs",
+        "staging:iac:plan": "bun run scripts/railway-staging.ts iac plan",
+        "staging:iac:apply": "bun run scripts/railway-staging.ts iac apply",
+        "bench:run": "bun run scripts/railway-staging.ts bench run",
+        "bench:compare": "bun run scripts/railway-staging.ts bench compare",
+        "bench:stop": "bun run scripts/railway-staging.ts bench stop"
+    },
     "devDependencies": {
         "railway": "^3.26.0"
     },
