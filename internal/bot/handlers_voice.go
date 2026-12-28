@@ -47,6 +47,7 @@ func (b *Bot) handleVoiceReroll(e *events.ComponentInteractionCreate) {
 		b.replyComponentEphemeral(e, m.ErrGenericSave)
 		return
 	}
+	b.handleVoiceChangePrewarm(*e.GuildID(), updatedReq)
 	_ = e.UpdateMessage(discord.NewMessageUpdateV2(b.buildVoiceCardForRequest(loc, updatedReq, guildCfg, newSource, e.User().EffectiveAvatarURL(), notice)...))
 }
 
@@ -105,6 +106,7 @@ func (b *Bot) switchUserProviderFromComponent(ctx context.Context, loc i18n.Loca
 		b.replyComponentEphemeral(e, notice)
 		return
 	}
+	b.handleVoiceChangePrewarm(*e.GuildID(), updatedReq)
 	_ = e.UpdateMessage(discord.NewMessageUpdateV2(b.buildVoiceCardForRequest(loc, updatedReq, guildCfg, newSource, e.User().EffectiveAvatarURL(), notice)...))
 }
 
@@ -132,6 +134,9 @@ func (b *Bot) handleVoiceReset(e *events.ComponentInteractionCreate) {
 	if err != nil {
 		b.replyComponentEphemeral(e, notice)
 		return
+	}
+	if source != "guild_auto_pending" {
+		b.handleVoiceChangePrewarm(*e.GuildID(), req)
 	}
 	_ = e.UpdateMessage(discord.NewMessageUpdateV2(b.buildVoiceCardForRequest(loc, req, guildCfg, source, e.User().EffectiveAvatarURL(), notice)...))
 }
@@ -190,6 +195,7 @@ func (b *Bot) handleVoiceSelectVoice(e *events.ComponentInteractionCreate) {
 		b.replyComponentEphemeral(e, notice)
 		return
 	}
+	b.handleVoiceChangePrewarm(*e.GuildID(), updatedReq)
 	_ = e.UpdateMessage(discord.NewMessageUpdateV2(b.buildVoiceCardForRequest(loc, updatedReq, guildCfg, newSource, e.User().EffectiveAvatarURL(), notice)...))
 }
 
@@ -314,5 +320,6 @@ func (b *Bot) handleVoiceEditModalSubmit(e *events.ModalSubmitInteractionCreate)
 		b.replyModalEphemeral(e, notice)
 		return
 	}
+	b.handleVoiceChangePrewarm(*e.GuildID(), updatedReq)
 	b.respondModalCardUpdate(e, b.buildVoiceCardForRequest(loc, updatedReq, guildCfg, newSource, e.User().EffectiveAvatarURL(), notice))
 }

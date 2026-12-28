@@ -144,6 +144,9 @@ func (b *Bot) handleVoiceCommand(e *events.ApplicationCommandInteractionCreate, 
 		b.editDeferred(e, err.Error())
 		return
 	}
+	if voiceOpt != nil {
+		b.handleVoiceChangePrewarm(*e.GuildID(), req)
+	}
 	b.editDeferredV2(e, b.buildVoiceCardForRequest(loc, req, guildCfg, source, avatarURL, notice))
 }
 

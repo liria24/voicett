@@ -89,6 +89,9 @@ type Server struct {
 	adminPresenceGetFn         atomic.Pointer[func(context.Context) (any, error)]
 	adminPresenceUpdateFn      atomic.Pointer[func(context.Context, []byte) (any, error)]
 	adminPresenceResetFn       atomic.Pointer[func(context.Context) (any, error)]
+	adminFlagsListFn           atomic.Pointer[func(context.Context) (any, error)]
+	adminFlagsUpdateFn         atomic.Pointer[func(context.Context, string, []byte) (any, error)]
+	adminFlagsResetFn          atomic.Pointer[func(context.Context, string) (any, error)]
 	adminSecurityFn            atomic.Pointer[func(context.Context) (any, error)]
 	secTracker                 atomic.Pointer[security.Tracker]
 	lastAuthWarnNs             atomic.Int64
@@ -247,6 +250,33 @@ func (s *Server) SetAdminPresenceResetProvider(fn func(context.Context) (any, er
 	s.adminPresenceResetFn.Store(&fn)
 }
 
+// SetAdminFlagsListProvider registers the handler backing GET /v1/admin/flags.
+func (s *Server) SetAdminFlagsListProvider(fn func(context.Context) (any, error)) {
+	if fn == nil {
+		s.adminFlagsListFn.Store(nil)
+		return
+	}
+	s.adminFlagsListFn.Store(&fn)
+}
+
+// SetAdminFlagsUpdateProvider registers the handler backing PUT /v1/admin/flags/{key}.
+func (s *Server) SetAdminFlagsUpdateProvider(fn func(context.Context, string, []byte) (any, error)) {
+	if fn == nil {
+		s.adminFlagsUpdateFn.Store(nil)
+		return
+	}
+	s.adminFlagsUpdateFn.Store(&fn)
+}
+
+// SetAdminFlagsResetProvider registers the handler backing DELETE /v1/admin/flags/{key}.
+func (s *Server) SetAdminFlagsResetProvider(fn func(context.Context, string) (any, error)) {
+	if fn == nil {
+		s.adminFlagsResetFn.Store(nil)
+		return
+	}
+	s.adminFlagsResetFn.Store(&fn)
+}
+
 // SetAdminSecurityProvider registers the handler backing GET /v1/admin/security.
 func (s *Server) SetAdminSecurityProvider(fn func(context.Context) (any, error)) {
 	if fn == nil {
@@ -345,6 +375,9 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /v1/admin/presence", s.handleAdminPresenceGet)
 	mux.HandleFunc("PUT /v1/admin/presence", s.handleAdminPresenceUpdate)
 	mux.HandleFunc("DELETE /v1/admin/presence", s.handleAdminPresenceReset)
+	mux.HandleFunc("GET /v1/admin/flags", s.handleAdminFlagsList)
+	mux.HandleFunc("PUT /v1/admin/flags/{key}", s.handleAdminFlagsUpdate)
+	mux.HandleFunc("DELETE /v1/admin/flags/{key}", s.handleAdminFlagsReset)
 	mux.HandleFunc("GET /v1/admin/security", s.handleAdminSecurity)
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.RequestURI != "*" {

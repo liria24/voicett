@@ -12,6 +12,7 @@ import (
 	"github.com/disgoorg/disgo/bot"
 	"github.com/disgoorg/disgo/events"
 	"github.com/disgoorg/snowflake/v2"
+	"github.com/liria24/voicett/internal/store"
 )
 
 const queueCompactThreshold = 64
@@ -205,6 +206,31 @@ func (d *trackedEventDispatcher) canEarlyDropVoiceState(e *events.GuildVoiceStat
 	return !d.bot.pipeline.HasGuildSessionFast(e.VoiceState.GuildID)
 }
 
+func (d *trackedEventDispatcher) shouldDispatchTypingPrewarm(e *events.GuildMemberTypingStart) bool {
+	if e == nil || d.bot == nil || d.bot.pipeline == nil || d.bot.shuttingDown.Load() {
+		return false
+	}
+	if d.bot.cfg.DisableTypingPrewarm {
+		return false
+	}
+	if !d.bot.canFeatureFlagEverMatch(store.FlagPrewarmTyping) {
+		return false
+	}
+	if e.GuildID == 0 || e.ChannelID == 0 || e.UserID == 0 {
+		return false
+	}
+	if e.Member.User.Bot || e.UserID == d.bot.pipeline.BotUserIDFast() {
+		return false
+	}
+	if !d.bot.pipeline.IsChannelMonitoredFast(e.GuildID, e.ChannelID) {
+		return false
+	}
+	if !d.bot.isFeatureFlagEnabled(store.FlagPrewarmTyping, e.GuildID, e.UserID) {
+		return false
+	}
+	return d.bot.prewarmCoord.AllowTypingPrewarm(e.GuildID, e.UserID)
+}
+
 func (d *trackedEventDispatcher) OnEvent(event bot.Event) {
 	if d.bot != nil && d.bot.gcTuner != nil {
 		d.bot.gcTuner.ObserveEvent()
@@ -219,6 +245,12 @@ func (d *trackedEventDispatcher) OnEvent(event bot.Event) {
 			return
 		}
 		d.enqueueGuildMessage(e)
+	case *events.GuildMemberTypingStart:
+		d.recordSeq(e.SequenceNumber())
+		if d.shouldDispatchTypingPrewarm(e) {
+			gid, cid, uid := e.GuildID, e.ChannelID, e.UserID
+			d.goDetached(func() { d.bot.handleTypingPrewarm(gid, cid, uid) })
+		}
 	case *events.GuildVoiceStateUpdate:
 		if d.canEarlyDropVoiceState(e) {
 			d.recordSeq(e.SequenceNumber())

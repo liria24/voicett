@@ -60,6 +60,14 @@ func (c *TelemetryCollector) FlushWindow(ctx context.Context) error {
 		}
 	}
 
+	prewarmSnaps := make(map[string]prewarmSnapshot, len(knownPrewarmSources))
+	var totalPrewarmActivity int64
+	for _, src := range knownPrewarmSources {
+		ps := c.prewarms[src].swap()
+		prewarmSnaps[src] = ps
+		totalPrewarmActivity += ps.activityCount()
+	}
+
 	c.guildMu.Lock()
 	if len(c.activeGuilds) > 0 {
 		c.creditActiveGuildsLocked(now)
@@ -85,7 +93,7 @@ func (c *TelemetryCollector) FlushWindow(ctx context.Context) error {
 	c.guildMu.Unlock()
 
 	// Silent-when-idle invariant: zero DB writes and zero log lines when inactive.
-	if peakActive == 0 && totalReqs == 0 && evictions == 0 && len(guildRows) == 0 {
+	if peakActive == 0 && totalReqs == 0 && evictions == 0 && len(guildRows) == 0 && totalPrewarmActivity == 0 {
 		return nil
 	}
 
@@ -119,7 +127,7 @@ func (c *TelemetryCollector) FlushWindow(ctx context.Context) error {
 			PeakOJTRSSMB:      peakOJT,
 		})
 	}
-	if len(rows) == 0 {
+	if len(rows) == 0 && (peakActive > 0 || len(guildRows) > 0) {
 		rows = append(rows, store.TelemetryRollupRow{
 			WindowStart:       oldStart,
 			WindowSeconds:     windowSec,
@@ -131,25 +139,55 @@ func (c *TelemetryCollector) FlushWindow(ctx context.Context) error {
 		})
 	}
 
+	prewarmRows := make([]store.PrewarmTelemetryRollupRow, 0, len(knownPrewarmSources))
+	for _, src := range knownPrewarmSources {
+		ps := prewarmSnaps[src]
+		if ps.activityCount() == 0 {
+			continue
+		}
+		prewarmRows = append(prewarmRows, store.PrewarmTelemetryRollupRow{
+			WindowStart:     oldStart,
+			Source:          src,
+			Attempts:        ps.attempts,
+			Hits:            ps.hits,
+			SkippedGuard:    ps.skippedGuard,
+			SkippedCooldown: ps.skippedCooldown,
+			Errors:          ps.errors,
+		})
+	}
+
 	var firstErr error
 	rollupFailed := false
 	if c.store != nil {
-		if err := c.store.InsertTelemetryRollup(ctx, rows); err != nil {
-			c.logger.Warn("failed to persist tts telemetry rollup", slog.Any("err", err))
-			firstErr = err
-			rollupFailed = true
-			// Restore swapped window counters so transient SQLite errors (e.g. SQLITE_BUSY) do not lose telemetry.
-			for _, name := range knownTelemetryProviders {
-				c.providers[name].restore(snaps[name])
+		if len(rows) > 0 {
+			if err := c.store.InsertTelemetryRollup(ctx, rows); err != nil {
+				c.logger.Warn("failed to persist tts telemetry rollup", slog.Any("err", err))
+				firstErr = err
+				rollupFailed = true
+				// Restore swapped window counters so transient SQLite errors (e.g. SQLITE_BUSY) do not lose telemetry.
+				for _, name := range knownTelemetryProviders {
+					c.providers[name].restore(snaps[name])
+				}
+				if evictions > 0 {
+					c.windowEvictions.Add(evictions)
+				}
+				updateAtomicMaxInt64(&c.peakActiveVCs, peakActive)
+				updateAtomicMaxFloat64(&c.peakParentRSS, peakParent)
+				updateAtomicMaxFloat64(&c.peakVoicevoxRSS, peakVV)
+				updateAtomicMaxFloat64(&c.peakOJTRSS, peakOJT)
+				c.windowStartUnix.CompareAndSwap(newStart, oldStart)
 			}
-			if evictions > 0 {
-				c.windowEvictions.Add(evictions)
+		}
+		if len(prewarmRows) > 0 {
+			if err := c.store.InsertPrewarmTelemetryRollup(ctx, prewarmRows); err != nil {
+				c.logger.Warn("failed to persist prewarm telemetry rollup", slog.Any("err", err))
+				if firstErr == nil {
+					firstErr = err
+				}
+				for _, src := range knownPrewarmSources {
+					c.prewarms[src].restore(prewarmSnaps[src])
+				}
 			}
-			updateAtomicMaxInt64(&c.peakActiveVCs, peakActive)
-			updateAtomicMaxFloat64(&c.peakParentRSS, peakParent)
-			updateAtomicMaxFloat64(&c.peakVoicevoxRSS, peakVV)
-			updateAtomicMaxFloat64(&c.peakOJTRSS, peakOJT)
-			c.windowStartUnix.CompareAndSwap(newStart, oldStart)
 		}
 		if len(guildRows) > 0 {
 			if err := c.store.UpsertGuildUsageDaily(ctx, guildRows); err != nil {
@@ -205,12 +243,22 @@ func (c *TelemetryCollector) FlushWindow(ctx context.Context) error {
 			if _, err := c.store.PruneTelemetryRollup(ctx, cutoff); err != nil {
 				c.logger.Warn("failed to prune old tts telemetry rollups", slog.Any("err", err))
 			}
+			if _, err := c.store.PrunePrewarmTelemetryRollup(ctx, cutoff); err != nil {
+				c.logger.Warn("failed to prune old prewarm telemetry rollups", slog.Any("err", err))
+			}
 			dailyDays := max(c.retentionDays, 370)
 			dailyCutoff := now.Add(-time.Duration(dailyDays) * 24 * time.Hour)
 			if _, err := c.store.PruneGuildUsageDaily(ctx, dailyCutoff.UTC().Format("2006-01-02")); err != nil {
 				c.logger.Warn("failed to prune old guild usage daily rows", slog.Any("err", err))
 			}
+			if c.onDailyPrune != nil {
+				c.onDailyPrune(ctx, cutoff)
+			}
 		}
+	}
+
+	if c.onFlush != nil {
+		c.onFlush(ctx)
 	}
 
 	if rollupFailed {

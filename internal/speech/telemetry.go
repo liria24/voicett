@@ -259,6 +259,91 @@ func (c *providerCounters) read() providerSnapshot {
 	return snap
 }
 
+const (
+	PrewarmSourceJoinPredict = "join_predict"
+	PrewarmSourceVCJoin      = "vc_join"
+	PrewarmSourceTyping      = "typing"
+	PrewarmSourceVoiceChange = "voice_change"
+	PrewarmSourceQueueNext   = "queue_next"
+)
+
+var knownPrewarmSources = []string{
+	PrewarmSourceJoinPredict,
+	PrewarmSourceVCJoin,
+	PrewarmSourceTyping,
+	PrewarmSourceVoiceChange,
+	PrewarmSourceQueueNext,
+}
+
+type prewarmCounters struct {
+	attempts        atomic.Int64
+	hits            atomic.Int64
+	skippedGuard    atomic.Int64
+	skippedCooldown atomic.Int64
+	errors          atomic.Int64
+}
+
+type prewarmSnapshot struct {
+	attempts        int64
+	hits            int64
+	skippedGuard    int64
+	skippedCooldown int64
+	errors          int64
+}
+
+func (c *prewarmCounters) swap() prewarmSnapshot {
+	return prewarmSnapshot{
+		attempts:        c.attempts.Swap(0),
+		hits:            c.hits.Swap(0),
+		skippedGuard:    c.skippedGuard.Swap(0),
+		skippedCooldown: c.skippedCooldown.Swap(0),
+		errors:          c.errors.Swap(0),
+	}
+}
+
+func (c *prewarmCounters) restore(s prewarmSnapshot) {
+	c.attempts.Add(s.attempts)
+	c.hits.Add(s.hits)
+	c.skippedGuard.Add(s.skippedGuard)
+	c.skippedCooldown.Add(s.skippedCooldown)
+	c.errors.Add(s.errors)
+}
+
+func (c *prewarmCounters) read() prewarmSnapshot {
+	return prewarmSnapshot{
+		attempts:        c.attempts.Load(),
+		hits:            c.hits.Load(),
+		skippedGuard:    c.skippedGuard.Load(),
+		skippedCooldown: c.skippedCooldown.Load(),
+		errors:          c.errors.Load(),
+	}
+}
+
+func (s prewarmSnapshot) activityCount() int64 {
+	return s.attempts + s.hits + s.skippedGuard + s.skippedCooldown + s.errors
+}
+
+// TelemetryPrewarmSourceSummary captures predictive prewarm metrics for a single trigger source.
+type TelemetryPrewarmSourceSummary struct {
+	Attempts        int64   `json:"attempts"`
+	Hits            int64   `json:"hits"`
+	HitRate         float64 `json:"hit_rate"`
+	SkippedGuard    int64   `json:"skipped_guard"`
+	SkippedCooldown int64   `json:"skipped_cooldown"`
+	Errors          int64   `json:"errors"`
+}
+
+// TelemetryPrewarmSummary aggregates predictive prewarm effectiveness across all trigger sources.
+type TelemetryPrewarmSummary struct {
+	Attempts        int64                                    `json:"attempts"`
+	Hits            int64                                    `json:"hits"`
+	HitRate         float64                                  `json:"hit_rate"`
+	SkippedGuard    int64                                    `json:"skipped_guard"`
+	SkippedCooldown int64                                    `json:"skipped_cooldown"`
+	Errors          int64                                    `json:"errors"`
+	BySource        map[string]TelemetryPrewarmSourceSummary `json:"by_source,omitempty"`
+}
+
 // TelemetryProviderSummary aggregates telemetry statistics for a single provider or overall window.
 type TelemetryProviderSummary struct {
 	Requests     int64   `json:"requests"`
@@ -293,6 +378,7 @@ type TelemetryWindowSummary struct {
 	PeakVoicevoxRSSMB float64                             `json:"peak_voicevox_rss_mb"`
 	PeakOJTRSSMB      float64                             `json:"peak_ojt_rss_mb"`
 	Providers         map[string]TelemetryProviderSummary `json:"providers,omitempty"`
+	Prewarm           *TelemetryPrewarmSummary            `json:"prewarm,omitempty"`
 }
 
 // TelemetryRuntimeSnapshot captures current sleep-safe process RSS and residency state.
@@ -363,6 +449,8 @@ type TelemetryCollectorConfig struct {
 	RollupInterval      time.Duration
 	RetentionDays       int
 	ReadRSS             func(pid int) (float64, error)
+	OnFlush             func(ctx context.Context)
+	OnDailyPrune        func(ctx context.Context, cutoff time.Time)
 }
 
 // TelemetryCollector tracks lock-free per-provider TTS metrics, samples RSS strictly without
@@ -379,8 +467,11 @@ type TelemetryCollector struct {
 	rollupInterval time.Duration
 	retentionDays  int
 	readRSS        func(pid int) (float64, error)
+	onFlush        func(ctx context.Context)
+	onDailyPrune   func(ctx context.Context, cutoff time.Time)
 
 	providers map[string]*providerCounters
+	prewarms  map[string]*prewarmCounters
 
 	currentActiveVCs atomic.Int64
 	peakActiveVCs    atomic.Int64
@@ -446,6 +537,10 @@ func NewTelemetryCollector(cfg TelemetryCollectorConfig) *TelemetryCollector {
 	for _, name := range knownTelemetryProviders {
 		providers[name] = &providerCounters{}
 	}
+	prewarms := make(map[string]*prewarmCounters, len(knownPrewarmSources))
+	for _, src := range knownPrewarmSources {
+		prewarms[src] = &prewarmCounters{}
+	}
 
 	vvMetrics := cfg.VoicevoxMetrics
 	if vvMetrics == nil && cfg.VoicevoxSupervisor != nil {
@@ -468,13 +563,58 @@ func NewTelemetryCollector(cfg TelemetryCollectorConfig) *TelemetryCollector {
 		rollupInterval:     rollupInterval,
 		retentionDays:      retentionDays,
 		readRSS:            readRSS,
+		onFlush:            cfg.OnFlush,
+		onDailyPrune:       cfg.OnDailyPrune,
 		providers:          providers,
+		prewarms:           prewarms,
 		guildPending:       make(map[guildDayKey]*guildUsagePending),
 		activeGuilds:       make(map[string]time.Time),
 		flushedGuildsByDay: make(map[string]map[string]struct{}),
 	}
 	c.windowStartUnix.Store(truncateWindowStart(nowFn().UTC(), rollupInterval).Unix())
 	return c
+}
+
+func (c *TelemetryCollector) prewarmCountersFor(source string) *prewarmCounters {
+	if c == nil {
+		return nil
+	}
+	return c.prewarms[strings.TrimSpace(source)]
+}
+
+// RecordPrewarmAttempt records a predictive/lookahead prewarm dispatch for source.
+func (c *TelemetryCollector) RecordPrewarmAttempt(source string) {
+	if pc := c.prewarmCountersFor(source); pc != nil {
+		pc.attempts.Add(1)
+	}
+}
+
+// RecordPrewarmHit records a confirmed synthesis matching a prior prewarm from source.
+func (c *TelemetryCollector) RecordPrewarmHit(source string) {
+	if pc := c.prewarmCountersFor(source); pc != nil {
+		pc.hits.Add(1)
+	}
+}
+
+// RecordPrewarmSkippedGuard records a prewarm suppressed by engine-safety/busy/rate guards.
+func (c *TelemetryCollector) RecordPrewarmSkippedGuard(source string) {
+	if pc := c.prewarmCountersFor(source); pc != nil {
+		pc.skippedGuard.Add(1)
+	}
+}
+
+// RecordPrewarmSkippedCooldown records a prewarm suppressed by style/debounce cooldown.
+func (c *TelemetryCollector) RecordPrewarmSkippedCooldown(source string) {
+	if pc := c.prewarmCountersFor(source); pc != nil {
+		pc.skippedCooldown.Add(1)
+	}
+}
+
+// RecordPrewarmError records a failed prewarm execution for source.
+func (c *TelemetryCollector) RecordPrewarmError(source string) {
+	if pc := c.prewarmCountersFor(source); pc != nil {
+		pc.errors.Add(1)
+	}
 }
 
 func (c *TelemetryCollector) countersFor(provider string) *providerCounters {

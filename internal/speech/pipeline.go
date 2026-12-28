@@ -124,6 +124,7 @@ type Pipeline struct {
 	onAllSessionsClosed func(ctx context.Context)
 	onSessionJoined     func(guildID snowflake.ID)
 	onSessionLeft       func(guildID snowflake.ID)
+	onNextQueuedTask    func(guildID snowflake.ID, next UtteranceTask)
 }
 
 // NewPipeline creates a voice speech Pipeline.
@@ -289,6 +290,21 @@ func (p *Pipeline) SetOnSessionLeft(fn func(guildID snowflake.ID)) {
 	p.mu.Lock()
 	p.onSessionLeft = fn
 	p.mu.Unlock()
+}
+
+// SetOnNextQueuedTask registers a non-destructive lookahead hook invoked asynchronously during the
+// final chunk playback of the current utterance when another task is already queued behind it.
+func (p *Pipeline) SetOnNextQueuedTask(fn func(guildID snowflake.ID, next UtteranceTask)) {
+	p.mu.Lock()
+	p.onNextQueuedTask = fn
+	p.mu.Unlock()
+}
+
+func (p *Pipeline) getOnNextQueuedTask() func(guildID snowflake.ID, next UtteranceTask) {
+	p.mu.RLock()
+	fn := p.onNextQueuedTask
+	p.mu.RUnlock()
+	return fn
 }
 
 // ActiveSessions returns a snapshot of all currently connected guild VC sessions.

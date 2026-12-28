@@ -206,6 +206,39 @@ var mainMigrations = []migration{
 			);`,
 		},
 	},
+	{
+		version: 7,
+		stmts: []string{
+			`CREATE TABLE IF NOT EXISTS user_tts_activity (
+				guild_id TEXT NOT NULL,
+				user_id TEXT NOT NULL,
+				ewma_score REAL NOT NULL DEFAULT 0,
+				utterance_count INTEGER NOT NULL DEFAULT 0,
+				last_used_at INTEGER NOT NULL,
+				PRIMARY KEY (guild_id, user_id)
+			);`,
+			`CREATE INDEX IF NOT EXISTS idx_user_tts_activity_guild_recent ON user_tts_activity (guild_id, last_used_at DESC);`,
+			`CREATE TABLE IF NOT EXISTS prewarm_telemetry_rollup (
+				window_start INTEGER NOT NULL,
+				source TEXT NOT NULL,
+				attempts INTEGER NOT NULL DEFAULT 0,
+				hits INTEGER NOT NULL DEFAULT 0,
+				skipped_guard INTEGER NOT NULL DEFAULT 0,
+				skipped_cooldown INTEGER NOT NULL DEFAULT 0,
+				errors INTEGER NOT NULL DEFAULT 0,
+				PRIMARY KEY (window_start, source)
+			);`,
+			`CREATE TABLE IF NOT EXISTS feature_flags (
+				flag_key TEXT PRIMARY KEY,
+				enabled INTEGER NOT NULL DEFAULT 1,
+				rollout_percent INTEGER NOT NULL DEFAULT 0,
+				rollout_scope TEXT NOT NULL DEFAULT 'guild',
+				guild_overrides_json TEXT NOT NULL DEFAULT '{}',
+				user_overrides_json TEXT NOT NULL DEFAULT '{}',
+				updated_at INTEGER NOT NULL
+			);`,
+		},
+	},
 }
 
 var audioCacheMigrations = []migration{

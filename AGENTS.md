@@ -96,9 +96,12 @@
   - Railway の従量課金実態に合わせるため、単一プロセスの RSS ではなく **Linux cgroup v2（`cpu.stat` / `memory.current` / `memory.stat` の匿名メモリ＋ファイルページキャッシュ）**、プロセス別 `/proc/<pid>/smaps_rollup`（親 Go 層 vs 子 TTS ワーカー按分）、および Go `runtime/metrics`（GC CPU・ヒープ）を同時採取します。
 - **標準実測・キャリブレーション手順**
   1. 対象ブランチを隔離した `bench` 環境へデプロイし、`/health` 正常起動を確認します。
-  2. `railway ssh --environment bench --service voicett -- /usr/local/bin/voicett-bench --scenario all --json-out - > bench.json` 等で各シナリオ（`idle` / `tts-matrix` / `gateway-storm` / `voice-fanout` / `store-cache` / `e2e-mixed`）を実測します（本番同等の Volume I/O を見る場合のみ `--data-dir /data/bench-tmp` を使用し終了時自動削除を確認します）。
+  2. `railway ssh --environment bench --service voicett -- /usr/local/bin/voicett-bench --scenario all --json-out - > bench.json` 等で各シナリオ（`idle` / `tts-matrix` / `gateway-storm` / `voice-fanout` / `store-cache` / `e2e-mixed` / `prewarm` 等）を実測します（本番同等の Volume I/O を見る場合のみ `--data-dir /data/bench-tmp` を使用し終了時自動削除を確認します）。
   3. 連続運転シナリオ（`e2e-mixed`）の UTC 実行区間と `railway metrics --environment bench --service voicett --raw --cpu --memory --json` を突合してキャリブレーション係数（Railway メトリクス ÷ cgroup 実測値）を確認します。
-  4. `voicett-bench project --input bench.json --calib-cpu <係数> --calib-mem <係数>` で大規模運用時のコスト外挿を更新し、検証終了後に `bench` 環境を削除します。
+  4. `voicett-bench project --input bench.json --calib-cpu <係数> --calib-mem <係数>` で大規模運用時のコスト外挿を更新し、検証終了後に `bench` 環境（および付随サービス・ボリューム）を必ず削除します。
+- **ベンチマーク消費コストの報告（必須）**
+  - Railway 上でベンチマークを実行した際は、パフォーマンス比較結果とあわせて **そのベンチマーク実行自体で消費した Railway 上のコスト** を必ず報告してください（PR 説明文およびユーザーへの完了報告の双方に記載）。
+  - 報告には計測対象区間（開始〜終了 UTC と稼働時間）、消費したリソース量（vCPU・メモリ・ボリューム・Egress の実績または `railway usage` / RailQL メトリクスに基づく算出根拠）、および推計消費額（USD）を含めます。課金集計の反映遅延等で最終請求額が未確定な場合は、実測メトリクスと Railway 単価から算出した推計額および実行前後の `usage` 差分を明記してください。
 
 ## 言語・テスト規約
 

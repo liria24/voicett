@@ -71,9 +71,10 @@ type VoicevoxClient struct {
 	catalogSyncInitialBackoff time.Duration
 	catalogSyncMaxBackoff     time.Duration
 
-	activityMu   sync.Mutex
-	inFlight     int
-	lastActivity time.Time
+	activityMu    sync.Mutex
+	inFlight      int
+	synthInFlight int
+	lastActivity  time.Time
 }
 
 // VoicevoxOption customizes VoicevoxClient.
@@ -251,15 +252,55 @@ func (c *VoicevoxClient) activeInFlight() int {
 	return n
 }
 
+// IsAwake reports whether any voicevox-go worker is currently running (embedded) or recently awake (remote)
+// without ever waking a sleeping process or server.
+func (c *VoicevoxClient) IsAwake() bool {
+	if c == nil || c.baseURL == "" {
+		return false
+	}
+	if c.pool != nil {
+		return c.pool.IsAnyRunning()
+	}
+	if c.supervisor != nil {
+		return c.supervisor.IsRunning()
+	}
+	return c.wakeup != nil && c.wakeup.IsRecentlyAwake()
+}
+
+// IsBusy reports whether any real synthesis RPC is currently in flight (excluding prewarms).
+func (c *VoicevoxClient) IsBusy() bool {
+	if c == nil {
+		return false
+	}
+	c.activityMu.Lock()
+	busy := c.synthInFlight > 0
+	c.activityMu.Unlock()
+	return busy
+}
+
 func (c *VoicevoxClient) beginActivity() func() {
+	return c.beginActivityKind(false)
+}
+
+func (c *VoicevoxClient) beginSynthActivity() func() {
+	return c.beginActivityKind(true)
+}
+
+func (c *VoicevoxClient) beginActivityKind(synth bool) func() {
 	c.activityMu.Lock()
 	c.inFlight++
+	if synth {
+		c.synthInFlight++
+	}
 	c.lastActivity = c.nowFn()
 	c.activityMu.Unlock()
 	return func() {
 		c.activityMu.Lock()
 		if c.inFlight > 0 {
 			c.inFlight--
+		}
+		if synth && c.synthInFlight > 0 {
+			c.synthInFlight--
 		}
 		c.lastActivity = c.nowFn()
 		c.activityMu.Unlock()
@@ -354,7 +395,7 @@ func (c *VoicevoxClient) SynthesizeRaw(ctx context.Context, req SynthesisRequest
 	if c.supervisor == nil && c.beforeLoad != nil && (c.wakeup == nil || !c.wakeup.IsRecentlyAwake()) {
 		c.beforeLoad(ctx)
 	}
-	endActivity := c.beginActivity()
+	endActivity := c.beginSynthActivity()
 	defer endActivity()
 
 	targetSup := c.supervisor
@@ -434,7 +475,7 @@ func (c *VoicevoxClient) SynthesizeStream(ctx context.Context, req SynthesisRequ
 	if c.supervisor == nil && c.beforeLoad != nil && (c.wakeup == nil || !c.wakeup.IsRecentlyAwake()) {
 		c.beforeLoad(ctx)
 	}
-	endActivity := c.beginActivity()
+	endActivity := c.beginSynthActivity()
 	defer endActivity()
 
 	targetSup := c.supervisor

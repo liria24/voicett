@@ -183,4 +183,11 @@ func TestShortOfflineScenarios(t *testing.T) {
 	if st.Errors != 0 || len(st.Subcases) != 4 {
 		t.Fatalf("store-cache failed: %+v", st)
 	}
+
+	pwOpts := opts
+	pwOpts.SkipVoicevox = true
+	pw := RunPrewarm(ctx, pwOpts)
+	if pw.Errors != 0 || len(pw.Subcases) != 1 {
+		t.Fatalf("prewarm offline failed: %+v", pw)
+	}
 }

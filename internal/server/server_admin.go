@@ -196,6 +196,7 @@ func (s *Server) handleAdminFeedbackUpdate(w http.ResponseWriter, r *http.Reques
 const (
 	maxChangelogBodyBytes = 64 * 1024
 	maxPresenceBodyBytes  = 4 * 1024
+	maxFlagsBodyBytes     = 16 * 1024
 )
 
 func (s *Server) readBoundedJSONBody(w http.ResponseWriter, r *http.Request, maxBytes int64) ([]byte, bool) {
@@ -441,6 +442,76 @@ func (s *Server) handleAdminPresenceReset(w http.ResponseWriter, r *http.Request
 	}
 	s.invalidateSnapCachePrefix("presence")
 	s.invalidateSnapCachePrefix("overview")
+	writeJSONForRequest(w, r, http.StatusOK, res, false)
+}
+
+func (s *Server) handleAdminFlagsList(w http.ResponseWriter, r *http.Request) {
+	if !s.authenticateAdminOIDC(w, r) {
+		return
+	}
+	fnPtr := s.adminFlagsListFn.Load()
+	if fnPtr == nil || *fnPtr == nil {
+		writeJSONError(w, http.StatusServiceUnavailable, "admin_unavailable", "admin flags provider is not configured")
+		return
+	}
+	s.serveCachedAdminJSON(w, r, "flags", adminSnapTTL, "failed to load feature flags", *fnPtr)
+}
+
+func (s *Server) handleAdminFlagsUpdate(w http.ResponseWriter, r *http.Request) {
+	if !s.authenticateAdminOIDC(w, r) {
+		return
+	}
+	if s.isDraining() {
+		writeJSONError(w, http.StatusServiceUnavailable, "draining", "server is draining for deployment")
+		return
+	}
+	fnPtr := s.adminFlagsUpdateFn.Load()
+	if fnPtr == nil || *fnPtr == nil {
+		writeJSONError(w, http.StatusServiceUnavailable, "admin_unavailable", "admin flags update provider is not configured")
+		return
+	}
+	key := strings.TrimSpace(r.PathValue("key"))
+	if key == "" {
+		writeJSONError(w, http.StatusBadRequest, "invalid_key", "feature flag key is required")
+		return
+	}
+	body, ok := s.readBoundedJSONBody(w, r, maxFlagsBodyBytes)
+	if !ok {
+		return
+	}
+	res, err := (*fnPtr)(r.Context(), key, body)
+	if err != nil {
+		s.writeAdminMutationError(w, "admin feature flag update", err, "failed to update feature flag")
+		return
+	}
+	s.invalidateSnapCachePrefix("flags")
+	writeJSONForRequest(w, r, http.StatusOK, res, false)
+}
+
+func (s *Server) handleAdminFlagsReset(w http.ResponseWriter, r *http.Request) {
+	if !s.authenticateAdminOIDC(w, r) {
+		return
+	}
+	if s.isDraining() {
+		writeJSONError(w, http.StatusServiceUnavailable, "draining", "server is draining for deployment")
+		return
+	}
+	fnPtr := s.adminFlagsResetFn.Load()
+	if fnPtr == nil || *fnPtr == nil {
+		writeJSONError(w, http.StatusServiceUnavailable, "admin_unavailable", "admin flags reset provider is not configured")
+		return
+	}
+	key := strings.TrimSpace(r.PathValue("key"))
+	if key == "" {
+		writeJSONError(w, http.StatusBadRequest, "invalid_key", "feature flag key is required")
+		return
+	}
+	res, err := (*fnPtr)(r.Context(), key)
+	if err != nil {
+		s.writeAdminMutationError(w, "admin feature flag reset", err, "failed to reset feature flag")
+		return
+	}
+	s.invalidateSnapCachePrefix("flags")
 	writeJSONForRequest(w, r, http.StatusOK, res, false)
 }
 

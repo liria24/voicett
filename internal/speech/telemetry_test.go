@@ -434,3 +434,127 @@ func TestTelemetryWeightedP50DailyUnionAndSampleInFlightDedup(t *testing.T) {
 		t.Fatalf("expected 1 deduplicated probe call, got %d", got)
 	}
 }
+
+type failingPrewarmTelemetryStore struct {
+	store.TelemetryStore
+	failPrewarm atomic.Bool
+}
+
+func (f *failingPrewarmTelemetryStore) InsertPrewarmTelemetryRollup(ctx context.Context, rows []store.PrewarmTelemetryRollupRow) error {
+	if f.failPrewarm.Load() {
+		return errors.New("SQLITE_BUSY: simulated prewarm rollup write error")
+	}
+	return f.TelemetryStore.InsertPrewarmTelemetryRollup(ctx, rows)
+}
+
+func TestTelemetryPrewarmRollupSilentIdleAndErrorRestore(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	rawStore, err := store.Open(ctx, t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rawStore.Close(ctx)
+	st := &failingPrewarmTelemetryStore{TelemetryStore: rawStore}
+
+	now := time.Date(2026, 12, 23, 12, 0, 0, 0, time.UTC)
+	var flushHookCalls, pruneHookCalls atomic.Int32
+	col := NewTelemetryCollector(TelemetryCollectorConfig{
+		Store: st,
+		Now:   func() time.Time { return now },
+		OnFlush: func(context.Context) {
+			flushHookCalls.Add(1)
+		},
+		OnDailyPrune: func(context.Context, time.Time) {
+			pruneHookCalls.Add(1)
+		},
+	})
+
+	// 1. Silent-when-idle: zero prewarm rows and zero OnFlush invocations when completely idle.
+	if err := col.FlushWindow(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if flushHookCalls.Load() != 0 || pruneHookCalls.Load() != 0 {
+		t.Fatalf("expected zero flush/prune hooks while idle, got flush=%d prune=%d", flushHookCalls.Load(), pruneHookCalls.Load())
+	}
+	snapIdle, err := col.Snapshot(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if snapIdle.CurrentWindow.Prewarm != nil || snapIdle.Last24h.Prewarm != nil || snapIdle.Last7d.Prewarm != nil {
+		t.Fatalf("expected nil Prewarm summaries when idle, got cur=%+v 24h=%+v 7d=%+v", snapIdle.CurrentWindow.Prewarm, snapIdle.Last24h.Prewarm, snapIdle.Last7d.Prewarm)
+	}
+
+	// Seed an expired 100d row and a 3d historical row.
+	if err := rawStore.InsertPrewarmTelemetryRollup(ctx, []store.PrewarmTelemetryRollupRow{
+		{WindowStart: now.Add(-100 * 24 * time.Hour).Unix(), Source: PrewarmSourceTyping, Attempts: 5, Hits: 2},
+		{WindowStart: now.Add(-3 * 24 * time.Hour).Unix(), Source: PrewarmSourceJoinPredict, Attempts: 10, Hits: 8},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// 2. Record live prewarm metrics and verify current_window summary.
+	col.RecordPrewarmAttempt(PrewarmSourceTyping)
+	col.RecordPrewarmAttempt(PrewarmSourceTyping)
+	col.RecordPrewarmHit(PrewarmSourceTyping)
+	col.RecordPrewarmSkippedGuard(PrewarmSourceTyping)
+	col.RecordPrewarmSkippedCooldown(PrewarmSourceVCJoin)
+	col.RecordPrewarmError(PrewarmSourceQueueNext)
+	col.RecordPrewarmAttempt("unknown_source_ignored")
+
+	snapLive, err := col.Snapshot(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pw := snapLive.CurrentWindow.Prewarm
+	if pw == nil || pw.Attempts != 2 || pw.Hits != 1 || pw.HitRate != 0.5 || pw.SkippedGuard != 1 || pw.SkippedCooldown != 1 || pw.Errors != 1 {
+		t.Fatalf("unexpected live current_window prewarm summary: %+v", pw)
+	}
+
+	// 3. Transient prewarm rollup write failure restores counters without losing data.
+	st.failPrewarm.Store(true)
+	now = now.Add(time.Hour)
+	if err := col.FlushWindow(ctx); err == nil {
+		t.Fatal("expected error when InsertPrewarmTelemetryRollup fails")
+	}
+	snapAfterErr, err := col.Snapshot(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if snapAfterErr.CurrentWindow.Prewarm == nil || snapAfterErr.CurrentWindow.Prewarm.Attempts != 2 || snapAfterErr.CurrentWindow.Prewarm.Hits != 1 {
+		t.Fatalf("expected restored prewarm counters after failed flush, got %+v", snapAfterErr.CurrentWindow.Prewarm)
+	}
+
+	// 4. Retry succeeds, prunes >90d row, invokes hooks, and reflects in 24h vs 7d summaries.
+	st.failPrewarm.Store(false)
+	if err := col.FlushWindow(ctx); err != nil {
+		t.Fatalf("recovery FlushWindow failed: %v", err)
+	}
+	if flushHookCalls.Load() == 0 || pruneHookCalls.Load() == 0 {
+		t.Fatalf("expected OnFlush and OnDailyPrune hooks to run, got flush=%d prune=%d", flushHookCalls.Load(), pruneHookCalls.Load())
+	}
+
+	rowsAll, err := rawStore.QueryPrewarmTelemetryRollup(ctx, now.Add(-120*24*time.Hour))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, r := range rowsAll {
+		if r.WindowStart < now.Add(-90*24*time.Hour).Unix() {
+			t.Fatalf("expected >90d prewarm rollup to be pruned, still present: %+v", r)
+		}
+	}
+
+	snapPersisted, err := col.Snapshot(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if snapPersisted.CurrentWindow.Prewarm != nil {
+		t.Fatalf("expected empty current_window prewarm after flush, got %+v", snapPersisted.CurrentWindow.Prewarm)
+	}
+	if snapPersisted.Last24h.Prewarm == nil || snapPersisted.Last24h.Prewarm.Attempts != 2 || snapPersisted.Last24h.Prewarm.Hits != 1 {
+		t.Fatalf("unexpected last_24h prewarm: %+v", snapPersisted.Last24h.Prewarm)
+	}
+	if snapPersisted.Last7d.Prewarm == nil || snapPersisted.Last7d.Prewarm.Attempts != 12 || snapPersisted.Last7d.Prewarm.Hits != 9 || snapPersisted.Last7d.Prewarm.HitRate != 0.75 {
+		t.Fatalf("unexpected last_7d prewarm: %+v", snapPersisted.Last7d.Prewarm)
+	}
+}

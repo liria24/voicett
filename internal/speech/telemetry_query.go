@@ -36,7 +36,12 @@ func (c *TelemetryCollector) Snapshot(ctx context.Context) (TelemetryResponse, e
 
 	var last24h, last7d TelemetryWindowSummary
 	if c.store != nil {
-		rows7d, err := c.store.QueryTelemetryRollup(ctx, now.Add(-7*24*time.Hour))
+		since7d := now.Add(-7 * 24 * time.Hour)
+		rows7d, err := c.store.QueryTelemetryRollup(ctx, since7d)
+		if err != nil {
+			return TelemetryResponse{}, err
+		}
+		prewarm7d, err := c.store.QueryPrewarmTelemetryRollup(ctx, since7d)
 		if err != nil {
 			return TelemetryResponse{}, err
 		}
@@ -47,8 +52,16 @@ func (c *TelemetryCollector) Snapshot(ctx context.Context) (TelemetryResponse, e
 				rows24h = append(rows24h, r)
 			}
 		}
+		var prewarm24h []store.PrewarmTelemetryRollupRow
+		for _, r := range prewarm7d {
+			if r.WindowStart >= cutoff24h {
+				prewarm24h = append(prewarm24h, r)
+			}
+		}
 		last24h = aggregateRollupRows(rows24h)
+		last24h.Prewarm = aggregatePrewarmRollupRows(prewarm24h)
 		last7d = aggregateRollupRows(rows7d)
+		last7d.Prewarm = aggregatePrewarmRollupRows(prewarm7d)
 	}
 
 	return TelemetryResponse{
@@ -115,7 +128,89 @@ func (c *TelemetryCollector) currentWindowSummary(now time.Time) TelemetryWindow
 	}
 	sum.P50Ms = estimatePercentileMs(totalHist, 0.50)
 	sum.P95Ms = estimatePercentileMs(totalHist, 0.95)
+	sum.Prewarm = c.currentPrewarmSummary()
 	return sum
+}
+
+func computeHitRate(hits, attempts int64) float64 {
+	if attempts <= 0 || hits <= 0 {
+		return 0
+	}
+	rate := float64(hits) / float64(attempts)
+	if rate > 1 {
+		rate = 1
+	}
+	return round3(rate)
+}
+
+func (c *TelemetryCollector) currentPrewarmSummary() *TelemetryPrewarmSummary {
+	var out TelemetryPrewarmSummary
+	bySource := make(map[string]TelemetryPrewarmSourceSummary)
+	for _, src := range knownPrewarmSources {
+		pc := c.prewarms[src]
+		if pc == nil {
+			continue
+		}
+		s := pc.read()
+		if s.activityCount() == 0 {
+			continue
+		}
+		bySource[src] = TelemetryPrewarmSourceSummary{
+			Attempts:        s.attempts,
+			Hits:            s.hits,
+			HitRate:         computeHitRate(s.hits, s.attempts),
+			SkippedGuard:    s.skippedGuard,
+			SkippedCooldown: s.skippedCooldown,
+			Errors:          s.errors,
+		}
+		out.Attempts += s.attempts
+		out.Hits += s.hits
+		out.SkippedGuard += s.skippedGuard
+		out.SkippedCooldown += s.skippedCooldown
+		out.Errors += s.errors
+	}
+	if len(bySource) == 0 {
+		return nil
+	}
+	out.HitRate = computeHitRate(out.Hits, out.Attempts)
+	out.BySource = bySource
+	return &out
+}
+
+func aggregatePrewarmRollupRows(rows []store.PrewarmTelemetryRollupRow) *TelemetryPrewarmSummary {
+	if len(rows) == 0 {
+		return nil
+	}
+	var out TelemetryPrewarmSummary
+	bySource := make(map[string]TelemetryPrewarmSourceSummary)
+	for _, r := range rows {
+		if r.Attempts == 0 && r.Hits == 0 && r.SkippedGuard == 0 && r.SkippedCooldown == 0 && r.Errors == 0 {
+			continue
+		}
+		ps := bySource[r.Source]
+		ps.Attempts += r.Attempts
+		ps.Hits += r.Hits
+		ps.SkippedGuard += r.SkippedGuard
+		ps.SkippedCooldown += r.SkippedCooldown
+		ps.Errors += r.Errors
+		bySource[r.Source] = ps
+
+		out.Attempts += r.Attempts
+		out.Hits += r.Hits
+		out.SkippedGuard += r.SkippedGuard
+		out.SkippedCooldown += r.SkippedCooldown
+		out.Errors += r.Errors
+	}
+	if len(bySource) == 0 {
+		return nil
+	}
+	for src, ps := range bySource {
+		ps.HitRate = computeHitRate(ps.Hits, ps.Attempts)
+		bySource[src] = ps
+	}
+	out.HitRate = computeHitRate(out.Hits, out.Attempts)
+	out.BySource = bySource
+	return &out
 }
 
 func latencyWeightForRow(requests, cacheHits, errors, p50Ms int64) int64 {

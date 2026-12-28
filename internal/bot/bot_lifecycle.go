@@ -58,6 +58,7 @@ func (b *Bot) Start(ctx context.Context) error {
 
 	speech.LogMountTypes(b.logger, "/", "/var/cache", os.TempDir(), b.cfg.DataDir)
 	speech.LogCgroupMemoryDiagnostic(b.logger, "startup")
+	b.loadFeatureFlags(bootCtx)
 
 	telCtx, telCancel := context.WithCancel(ctx)
 	telDone := make(chan struct{})
@@ -118,14 +119,16 @@ func (b *Bot) Start(ctx context.Context) error {
 	}
 
 	initialPresence := b.loadInitialPresence(bootCtx)
+	intents := gateway.IntentGuilds |
+		gateway.IntentGuildVoiceStates |
+		gateway.IntentGuildMessages |
+		gateway.IntentMessageContent
+	if !b.cfg.DisableTypingPrewarm {
+		intents |= gateway.IntentGuildMessageTyping
+	}
 	gwOpts := []gateway.ConfigOpt{
 		gateway.WithCompression(gateway.CompressionZlibPayload),
-		gateway.WithIntents(
-			gateway.IntentGuilds,
-			gateway.IntentGuildVoiceStates,
-			gateway.IntentGuildMessages,
-			gateway.IntentMessageContent,
-		),
+		gateway.WithIntents(intents),
 		gateway.WithPresenceOpts(buildGatewayPresenceOpts(initialPresence)...),
 	}
 	if resuming {
@@ -448,6 +451,9 @@ func (b *Bot) Shutdown(ctx context.Context) error {
 		case <-ctx.Done():
 		}
 	}
+	if err := b.predictor.FlushAll(ctx); err != nil {
+		b.logger.Warn("speaker activity flush on shutdown failed", slog.Any("err", err))
+	}
 	if err := b.telemetry.FlushWindow(ctx); err != nil {
 		b.logger.Warn("tts telemetry flush on shutdown failed", slog.Any("err", err))
 	}
@@ -529,6 +535,7 @@ func (b *Bot) runIdleMaintenance(gen uint64) {
 	}
 	if b.store != nil {
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		_ = b.predictor.FlushAll(ctx)
 		b.store.IdleMaintenance(ctx)
 		cancel()
 	}

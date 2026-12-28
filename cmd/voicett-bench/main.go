@@ -47,7 +47,7 @@ func runBench(args []string) error {
 		allowWithToken  bool
 		printProjection bool
 	)
-	fs.StringVar(&scenarioCSV, "scenario", "all", "comma-separated scenarios: all, idle, tts-matrix, gateway-storm, voice-fanout, store-cache, e2e-mixed")
+	fs.StringVar(&scenarioCSV, "scenario", "all", "comma-separated scenarios: all, idle, tts-matrix, gateway-storm, voice-fanout, store-cache, e2e-mixed, prewarm")
 	fs.DurationVar(&opts.Duration, "duration", opts.Duration, "per-subcase steady-state measurement duration (e.g. 15s, 2m)")
 	fs.DurationVar(&e2eDuration, "e2e-duration", 0, "optional duration override for e2e-mixed calibration run (e.g. 3m)")
 	fs.DurationVar(&opts.SampleInterval, "sample-interval", opts.SampleInterval, "cgroup/proc sampling interval")
@@ -152,6 +152,8 @@ func runBench(args []string) error {
 				e2eOpts.Duration = e2eDuration
 			}
 			sc = bench.RunE2EMixed(ctx, e2eOpts)
+		case "prewarm":
+			sc = bench.RunPrewarm(ctx, opts)
 		}
 		report.Scenarios = append(report.Scenarios, sc)
 		printScenarioLine(out, sc)
@@ -241,7 +243,7 @@ func runProject(args []string) error {
 }
 
 func resolveScenarios(csv string) ([]string, error) {
-	all := []string{"idle", "tts-matrix", "gateway-storm", "voice-fanout", "store-cache", "e2e-mixed"}
+	all := []string{"idle", "tts-matrix", "gateway-storm", "voice-fanout", "store-cache", "e2e-mixed", "prewarm"}
 	allowed := map[string]bool{
 		"idle":          true,
 		"tts-matrix":    true,
@@ -249,6 +251,7 @@ func resolveScenarios(csv string) ([]string, error) {
 		"voice-fanout":  true,
 		"store-cache":   true,
 		"e2e-mixed":     true,
+		"prewarm":       true,
 	}
 	parts := strings.Split(csv, ",")
 	var out []string
@@ -321,6 +324,9 @@ func printScenarioLine(w *os.File, sc bench.ScenarioResult) {
 		}
 		if v, ok := sub.Metrics["vcpu_per_100_speaking_vc"]; ok {
 			extra += fmt.Sprintf(" vcpu/100vc=%v", v)
+		}
+		if sub.TTFBMs != nil && sub.TTFBMs.Count > 0 {
+			extra += fmt.Sprintf(" ttfb_p50=%.1fms", sub.TTFBMs.P50Ms)
 		}
 		if sub.LatencyMs != nil && sub.LatencyMs.Count > 0 {
 			extra += fmt.Sprintf(" p50=%.1fms p99=%.1fms", sub.LatencyMs.P50Ms, sub.LatencyMs.P99Ms)

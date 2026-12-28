@@ -25,6 +25,7 @@ func TestLoadConfigVoicevoxModeAndDefaults(t *testing.T) {
 	t.Setenv("CHIBI_WORKER_BIN", "")
 	t.Setenv("SINGLE_ENGINE_MODE", "")
 	t.Setenv("PREWARM_ON_JOIN", "")
+	t.Setenv("PREWARM_ON_TYPING", "")
 	t.Setenv("OPEN_JTALK_WORKER_BIN", "")
 	t.Setenv("OPEN_JTALK_IDLE_TTL", "")
 	t.Setenv("OPEN_JTALK_STOP_GRACE", "")
@@ -80,6 +81,12 @@ func TestLoadConfigVoicevoxModeAndDefaults(t *testing.T) {
 	if !cfg.PrewarmOnJoin {
 		t.Fatal("expected PREWARM_ON_JOIN default true")
 	}
+	if !cfg.PrewarmOnTyping {
+		t.Fatal("expected PREWARM_ON_TYPING default true")
+	}
+	if cfg.BotConfig().DisableTypingPrewarm {
+		t.Fatal("expected BotConfig().DisableTypingPrewarm=false by default")
+	}
 	if cfg.OpenJTalkWorkerBin != speech.DefaultOpenJTalkWorkerBin {
 		t.Fatalf("unexpected OpenJTalkWorkerBin: %q", cfg.OpenJTalkWorkerBin)
 	}
@@ -107,9 +114,13 @@ func TestLoadConfigVoicevoxModeAndDefaults(t *testing.T) {
 	t.Setenv("VOICEVOX_MAX_WORKERS", "3")
 	t.Setenv("SINGLE_ENGINE_MODE", "false")
 	t.Setenv("PREWARM_ON_JOIN", "false")
+	t.Setenv("PREWARM_ON_TYPING", "false")
 	cfg, err = LoadConfig()
 	if err != nil {
 		t.Fatalf("LoadConfig explicit override: %v", err)
+	}
+	if cfg.PrewarmOnTyping || !cfg.BotConfig().DisableTypingPrewarm {
+		t.Fatal("expected PREWARM_ON_TYPING=false to disable typing prewarm in BotConfig")
 	}
 	if cfg.DiscordToken != "bot-tok" || cfg.VoicevoxMode != speech.VoicevoxModeEmbedded {
 		t.Fatalf("unexpected token/mode: %+v", cfg)

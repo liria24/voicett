@@ -62,6 +62,7 @@ export default defineRailway(() => {
             VOICEVOX_MAX_RSS_MB: preserve(),
             SINGLE_ENGINE_MODE: preserve(),
             PREWARM_ON_JOIN: preserve(),
+            PREWARM_ON_TYPING: preserve(),
             PUBLIC_BASE_URL: preserve(),
         },
     });

@@ -1026,3 +1026,124 @@ func TestAdminPresenceEndpointsAuthDrainingRateLimitAndCacheInvalidation(t *test
 		}
 	}
 }
+
+func TestAdminFlagsEndpoints(t *testing.T) {
+	var (
+		draining atomic.Bool
+		listRev  atomic.Int32
+	)
+	srv := NewServer(Config{
+		OIDCVerifier: stubVerifier{validToken: "oidc-jwt"},
+		HealthMetaProvider: func() HealthMeta {
+			return HealthMeta{Draining: draining.Load()}
+		},
+	}, nil, nil)
+	srv.SetAdminFlagsListProvider(func(_ context.Context) (any, error) {
+		return map[string]any{"rev": listRev.Add(1)}, nil
+	})
+	srv.SetAdminFlagsUpdateProvider(func(_ context.Context, key string, raw []byte) (any, error) {
+		if key == "unknown.flag" {
+			return nil, ErrNotFound
+		}
+		if strings.Contains(string(raw), `"bad"`) {
+			return nil, ErrBadRequest
+		}
+		return map[string]any{"key": key, "updated": true}, nil
+	})
+	srv.SetAdminFlagsResetProvider(func(_ context.Context, key string) (any, error) {
+		if key == "unknown.flag" {
+			return nil, ErrNotFound
+		}
+		return map[string]any{"key": key, "reset": true}, nil
+	})
+
+	// Unauthenticated rejected with 401.
+	recNoAuth := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(recNoAuth, httptest.NewRequest(http.MethodGet, "/v1/admin/flags", nil))
+	if recNoAuth.Code != http.StatusUnauthorized {
+		t.Fatalf("expected 401 without OIDC token, got %d", recNoAuth.Code)
+	}
+
+	getRev := func() int {
+		req := httptest.NewRequest(http.MethodGet, "/v1/admin/flags", nil)
+		req.Header.Set("Authorization", "Bearer oidc-jwt")
+		rec := httptest.NewRecorder()
+		srv.Handler().ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("GET /v1/admin/flags: expected 200, got %d", rec.Code)
+		}
+		var out struct {
+			Rev int `json:"rev"`
+		}
+		_ = json.Unmarshal(rec.Body.Bytes(), &out)
+		return out.Rev
+	}
+
+	if r1 := getRev(); r1 != 1 {
+		t.Fatalf("expected flags rev=1, got %d", r1)
+	}
+	if rCached := getRev(); rCached != 1 {
+		t.Fatalf("expected cached flags rev=1, got %d", rCached)
+	}
+
+	// PUT invalid JSON -> 400, provider ErrBadRequest -> 400, ErrNotFound -> 404.
+	reqBadJSON := httptest.NewRequest(http.MethodPut, "/v1/admin/flags/prewarm.typing", strings.NewReader(`{bad`))
+	reqBadJSON.Header.Set("Authorization", "Bearer oidc-jwt")
+	recBadJSON := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(recBadJSON, reqBadJSON)
+	if recBadJSON.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 on invalid JSON, got %d", recBadJSON.Code)
+	}
+
+	reqBadReq := httptest.NewRequest(http.MethodPut, "/v1/admin/flags/prewarm.typing", strings.NewReader(`{"rollout_scope":"bad"}`))
+	reqBadReq.Header.Set("Authorization", "Bearer oidc-jwt")
+	recBadReq := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(recBadReq, reqBadReq)
+	if recBadReq.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 on ErrBadRequest, got %d", recBadReq.Code)
+	}
+
+	reqNotFound := httptest.NewRequest(http.MethodPut, "/v1/admin/flags/unknown.flag", strings.NewReader(`{"enabled":true}`))
+	reqNotFound.Header.Set("Authorization", "Bearer oidc-jwt")
+	recNotFound := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(recNotFound, reqNotFound)
+	if recNotFound.Code != http.StatusNotFound {
+		t.Fatalf("expected 404 on ErrNotFound, got %d", recNotFound.Code)
+	}
+
+	// Valid PUT invalidates flags snapshot cache.
+	reqPut := httptest.NewRequest(http.MethodPut, "/v1/admin/flags/prewarm.typing", strings.NewReader(`{"enabled":true,"rollout_percent":10,"rollout_scope":"guild"}`))
+	reqPut.Header.Set("Authorization", "Bearer oidc-jwt")
+	recPut := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(recPut, reqPut)
+	if recPut.Code != http.StatusOK {
+		t.Fatalf("expected 200 on valid PUT, got %d", recPut.Code)
+	}
+	if rAfterPut := getRev(); rAfterPut != 2 {
+		t.Fatalf("expected invalidated flags rev=2, got %d", rAfterPut)
+	}
+
+	// Valid DELETE invalidates flags snapshot cache.
+	reqDel := httptest.NewRequest(http.MethodDelete, "/v1/admin/flags/prewarm.typing", nil)
+	reqDel.Header.Set("Authorization", "Bearer oidc-jwt")
+	recDel := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(recDel, reqDel)
+	if recDel.Code != http.StatusOK {
+		t.Fatalf("expected 200 on DELETE, got %d", recDel.Code)
+	}
+	if rAfterDel := getRev(); rAfterDel != 3 {
+		t.Fatalf("expected invalidated flags rev=3, got %d", rAfterDel)
+	}
+
+	// Draining returns 503 for PUT and DELETE.
+	draining.Store(true)
+	for _, method := range []string{http.MethodPut, http.MethodDelete} {
+		req := httptest.NewRequest(method, "/v1/admin/flags/prewarm.typing", strings.NewReader(`{"enabled":true}`))
+		req.Header.Set("Authorization", "Bearer oidc-jwt")
+		rec := httptest.NewRecorder()
+		srv.Handler().ServeHTTP(rec, req)
+		if rec.Code != http.StatusServiceUnavailable {
+			t.Fatalf("%s while draining: expected 503, got %d", method, rec.Code)
+		}
+	}
+}

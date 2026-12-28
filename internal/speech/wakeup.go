@@ -409,6 +409,16 @@ func (q *GuildQueue) Snapshot() []UtteranceTask {
 	return out
 }
 
+// Peek returns the oldest queued item without removing it, or (UtteranceTask{}, false) if empty.
+func (q *GuildQueue) Peek() (UtteranceTask, bool) {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	if len(q.items) == 0 {
+		return UtteranceTask{}, false
+	}
+	return q.items[0], true
+}
+
 // Pop removes and returns the oldest queued item, or (UtteranceTask{}, false) if empty.
 func (q *GuildQueue) Pop() (UtteranceTask, bool) {
 	q.mu.Lock()

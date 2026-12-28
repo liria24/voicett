@@ -858,3 +858,94 @@ func TestPipelineJustInTimePrefetchSkipsNextChunkOnEarlySkip(t *testing.T) {
 		t.Fatalf("expected JiT prefetch NOT to synthesize c2 on early skip, got calls=%v", calls)
 	}
 }
+
+func TestGuildQueuePeekAndPipelineNextQueuedLookahead(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+
+	// 1. GuildQueue.Peek is non-destructive and tracks Push/PushFront/Pop order.
+	q := NewGuildQueue(4)
+	if _, ok := q.Peek(); ok {
+		t.Fatal("expected empty queue Peek to return false")
+	}
+	q.Push(UtteranceTask{Request: SynthesisRequest{Provider: ProviderVoicevox, StyleID: 3, Text: "first"}})
+	q.Push(UtteranceTask{Request: SynthesisRequest{Provider: ProviderVoicevox, StyleID: 8, Text: "second"}})
+	peeked, ok := q.Peek()
+	if !ok || peeked.Request.StyleID != 3 || q.Len() != 2 {
+		t.Fatalf("Peek = (%+v, %v) len=%d, want StyleID=3 len=2", peeked, ok, q.Len())
+	}
+
+	// 2. Final chunk playback invokes onNextQueuedTask with queued task N+1 without popping it.
+	shortBlob := makeDummyOpusLE32(5) // 100ms <= chunkPrefetchLead -> fires immediately
+	synth := &sequenceBlockingSynth{
+		onSynth: func(_ context.Context, _ SynthesisRequest) ([]byte, bool, error) {
+			return shortBlob, false, nil
+		},
+	}
+	p := NewPipeline(synth, nil)
+	p.silenceFn = func() time.Duration { return 0 }
+
+	lookaheadCh := make(chan UtteranceTask, 2)
+	p.SetOnNextQueuedTask(func(gid snowflake.ID, next UtteranceTask) {
+		if gid == 960 {
+			lookaheadCh <- next
+		}
+	})
+
+	sessCtx, sessCancel := context.WithCancel(ctx)
+	defer sessCancel()
+	sess := &guildSession{
+		guildID:        960,
+		voiceChannelID: 961,
+		textChannelID:  962,
+		queue:          NewGuildQueue(MaxGuildQueueSize),
+		ctx:            sessCtx,
+		cancel:         sessCancel,
+		stream:         newSessionOpusProvider(),
+	}
+	sess.queue.Push(UtteranceTask{
+		Request: SynthesisRequest{Provider: ProviderVoicevox, StyleID: 14, Text: "queued next"},
+		Chunks:  []string{"queued next"},
+	})
+
+	done := make(chan error, 1)
+	go func() {
+		done <- p.playOne(ctx, sess, UtteranceTask{
+			Request: SynthesisRequest{Provider: ProviderVoicevox, StyleID: 3, Text: "current"},
+			Chunks:  []string{"current"},
+		})
+	}()
+
+	// Wait for SetUtterance and consume all frames naturally.
+	go func() {
+		<-sess.stream.Wake()
+		for {
+			if _, err := sess.stream.ProvideOpusFrame(); err != nil {
+				return
+			}
+		}
+	}()
+
+	select {
+	case next := <-lookaheadCh:
+		if next.Request.Provider != ProviderVoicevox || next.Request.StyleID != 14 {
+			t.Fatalf("unexpected lookahead task: %+v", next)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for onNextQueuedTask lookahead callback")
+	}
+
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("playOne returned error: %v", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for playOne")
+	}
+
+	// Crucial invariant: Peek must NOT pop the queued task so BeginDrain/Handoff/worker still sees it.
+	if sess.queue.Len() != 1 {
+		t.Fatalf("expected queued task to remain in queue after lookahead, got len=%d", sess.queue.Len())
+	}
+}
