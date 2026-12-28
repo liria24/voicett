@@ -203,6 +203,7 @@ FROM builder-deps AS builder
 COPY . .
 
 RUN CGO_ENABLED=1 go build -tags nochibi -trimpath -ldflags="-s -w" -o /out/voicett ./cmd/voicett \
+ && CGO_ENABLED=1 go build -tags nochibi -trimpath -ldflags="-s -w" -o /out/voicett-bench ./cmd/voicett-bench \
  && CGO_ENABLED=1 go build -trimpath -ldflags="-s -w" -o /out/ojt-worker ./cmd/ojt-worker \
  && CGO_ENABLED=1 go build -trimpath -ldflags="-s -w" -o /out/chibi-worker ./cmd/chibi-worker
 
@@ -242,6 +243,7 @@ COPY THIRD_PARTY_NOTICES.md /usr/share/licenses/voicett/THIRD_PARTY_NOTICES.md
 FROM runtime-base AS runtime
 
 COPY --from=builder /out/voicett /usr/local/bin/voicett
+COPY --from=builder /out/voicett-bench /usr/local/bin/voicett-bench
 COPY --from=builder /out/ojt-worker /usr/local/bin/ojt-worker
 COPY --from=builder /out/chibi-worker /usr/local/bin/chibi-worker
 COPY --from=builder /usr/local/lib/libdave.so /usr/local/lib/libdave.so

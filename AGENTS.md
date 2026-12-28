@@ -86,6 +86,20 @@
   - Voice 接続の切断・再接続・リカバリはライブラリ任せにせず、切断完了の確認・セッション再構築・一貫したロック順序を厳守します。
   - 子プロセスの死活監視は OS スレッド移動や権限降格の影響を受けやすい機構に頼らず、確実なライフサイクル通知手段（標準入力パイプ等）を使います。
 
+## パフォーマンス検証・コスト実測規約
+
+- **本番隔離と安全原則**
+  - コスト試算やボトルネック検証はコードの静的分析だけに頼らず、**Railway 上の独立した一時環境（例: `bench`）** で実測します。本番コンテナへ `railway ssh` して負荷試験を実行してはいけません。
+  - 検証環境は本番と同一リージョン・同一 `Dockerfile` で構築し、**`DISCORD_TOKEN` を未設定（空）** にして Discord 本番への接続を遮断します。検証終了後は一時環境および付随ボリュームを必ず削除または停止してください。
+- **計測バイナリと採取指標**
+  - 通常バイナリ（`/usr/local/bin/voicett`）のサイズ・ページキャッシュに影響を与えないよう、計測ハーネスは別バイナリ **`/usr/local/bin/voicett-bench`** として分離します（`DISCORD_TOKEN` 設定環境や `/data` 直下指定では安全ガードにより実行を拒否します）。
+  - Railway の従量課金実態に合わせるため、単一プロセスの RSS ではなく **Linux cgroup v2（`cpu.stat` / `memory.current` / `memory.stat` の匿名メモリ＋ファイルページキャッシュ）**、プロセス別 `/proc/<pid>/smaps_rollup`（親 Go 層 vs 子 TTS ワーカー按分）、および Go `runtime/metrics`（GC CPU・ヒープ）を同時採取します。
+- **標準実測・キャリブレーション手順**
+  1. 対象ブランチを隔離した `bench` 環境へデプロイし、`/health` 正常起動を確認します。
+  2. `railway ssh --environment bench --service voicett -- /usr/local/bin/voicett-bench --scenario all --json-out - > bench.json` 等で各シナリオ（`idle` / `tts-matrix` / `gateway-storm` / `voice-fanout` / `store-cache` / `e2e-mixed`）を実測します（本番同等の Volume I/O を見る場合のみ `--data-dir /data/bench-tmp` を使用し終了時自動削除を確認します）。
+  3. 連続運転シナリオ（`e2e-mixed`）の UTC 実行区間と `railway metrics --environment bench --service voicett --raw --cpu --memory --json` を突合してキャリブレーション係数（Railway メトリクス ÷ cgroup 実測値）を確認します。
+  4. `voicett-bench project --input bench.json --calib-cpu <係数> --calib-mem <係数>` で大規模運用時のコスト外挿を更新し、検証終了後に `bench` 環境を削除します。
+
 ## 言語・テスト規約
 
 - TypeScript（`.railway/railway.ts`, `web/` 等）では `any` を絶対に使用しないでください。
