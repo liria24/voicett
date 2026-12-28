@@ -313,19 +313,19 @@ type benchVoiceConn struct {
 	gw      voice.Gateway
 }
 
-func (c *benchVoiceConn) GuildID() snowflake.ID                         { return c.guildID }
-func (c *benchVoiceConn) UDP() voice.UDPConn                            { return c.udp }
-func (c *benchVoiceConn) DAVE() godave.Session                          { return c.dave }
-func (c *benchVoiceConn) Gateway() voice.Gateway                        { return c.gw }
+func (c *benchVoiceConn) GuildID() snowflake.ID                                  { return c.guildID }
+func (c *benchVoiceConn) UDP() voice.UDPConn                                     { return c.udp }
+func (c *benchVoiceConn) DAVE() godave.Session                                   { return c.dave }
+func (c *benchVoiceConn) Gateway() voice.Gateway                                 { return c.gw }
 func (c *benchVoiceConn) SetSpeaking(context.Context, voice.SpeakingFlags) error { return nil }
-func (c *benchVoiceConn) Close(context.Context)                         {}
+func (c *benchVoiceConn) Close(context.Context)                                  {}
 
 type benchVoiceUDPConn struct {
 	voice.UDPConn
-	conn               *net.UDPConn
-	ssrc               uint32
-	dave               godave.Session
-	aead               interface {
+	conn *net.UDPConn
+	ssrc uint32
+	dave godave.Session
+	aead interface {
 		Seal(dst, nonce, plaintext, additionalData []byte) []byte
 		NonceSize() int
 		Overhead() int

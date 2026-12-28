@@ -29,31 +29,31 @@ type SuiteReport struct {
 
 // ScenarioResult holds the metrics for one top-level benchmark scenario.
 type ScenarioResult struct {
-	Name      string           `json:"name"`
-	Skipped   bool             `json:"skipped,omitempty"`
-	SkipNote  string           `json:"skip_note,omitempty"`
-	Params    map[string]any   `json:"params,omitempty"`
-	Summary   ResourceSummary  `json:"resources"`
-	Metrics   map[string]any   `json:"metrics,omitempty"`
-	Subcases  []SubcaseResult  `json:"subcases,omitempty"`
-	LatencyMs *LatencySummary  `json:"latency_ms,omitempty"`
-	TTFBMs    *LatencySummary  `json:"ttfb_ms,omitempty"`
-	JitterMs  *LatencySummary  `json:"jitter_ms,omitempty"`
-	Errors    int              `json:"errors"`
+	Name      string          `json:"name"`
+	Skipped   bool            `json:"skipped,omitempty"`
+	SkipNote  string          `json:"skip_note,omitempty"`
+	Params    map[string]any  `json:"params,omitempty"`
+	Summary   ResourceSummary `json:"resources"`
+	Metrics   map[string]any  `json:"metrics,omitempty"`
+	Subcases  []SubcaseResult `json:"subcases,omitempty"`
+	LatencyMs *LatencySummary `json:"latency_ms,omitempty"`
+	TTFBMs    *LatencySummary `json:"ttfb_ms,omitempty"`
+	JitterMs  *LatencySummary `json:"jitter_ms,omitempty"`
+	Errors    int             `json:"errors"`
 }
 
 // SubcaseResult holds metrics for a parameterized sub-benchmark (e.g. voicevox_c2).
 type SubcaseResult struct {
-	Name       string          `json:"name"`
-	Skipped    bool            `json:"skipped,omitempty"`
-	SkipNote   string          `json:"skip_note,omitempty"`
-	Params     map[string]any  `json:"params,omitempty"`
-	Summary    ResourceSummary `json:"resources"`
-	Metrics    map[string]any  `json:"metrics,omitempty"`
-	LatencyMs  *LatencySummary `json:"latency_ms,omitempty"`
-	TTFBMs     *LatencySummary `json:"ttfb_ms,omitempty"`
-	JitterMs   *LatencySummary `json:"jitter_ms,omitempty"`
-	Errors     int             `json:"errors"`
+	Name      string          `json:"name"`
+	Skipped   bool            `json:"skipped,omitempty"`
+	SkipNote  string          `json:"skip_note,omitempty"`
+	Params    map[string]any  `json:"params,omitempty"`
+	Summary   ResourceSummary `json:"resources"`
+	Metrics   map[string]any  `json:"metrics,omitempty"`
+	LatencyMs *LatencySummary `json:"latency_ms,omitempty"`
+	TTFBMs    *LatencySummary `json:"ttfb_ms,omitempty"`
+	JitterMs  *LatencySummary `json:"jitter_ms,omitempty"`
+	Errors    int             `json:"errors"`
 }
 
 // Options controls benchmark execution parameters.

@@ -5,8 +5,8 @@ package bench
 import "os"
 
 func isCgroupV2Available() bool { return false }
-func readCgroupMemMax() int64  { return 0 }
-func readCPUModel() string     { return "" }
+func readCgroupMemMax() int64   { return 0 }
+func readCPUModel() string      { return "" }
 func readRailwayRegion() string {
 	return os.Getenv("RAILWAY_REPLICA_REGION")
 }

@@ -29,25 +29,25 @@ type MeasuredCoefficients struct {
 
 // TierProjection compares monthly cost across Go (current), Go (optimized B1/B4/B8), and Rust (lower bound).
 type TierProjection struct {
-	TierName          string  `json:"tier_name"`
-	Guilds            int     `json:"guilds"`
-	Shards            int     `json:"shards"`
-	AvgVCs            int     `json:"avg_vcs"`
-	PeakVCs           int     `json:"peak_vcs"`
-	CacheHitRate      float64 `json:"cache_hit_rate"`
-	TTSNativeVCPU     float64 `json:"tts_native_vcpu"`
-	TTSNativeRAMGB    float64 `json:"tts_native_ram_gb"`
-	EgressGB          float64 `json:"egress_gb"`
-	RailwayGoCurrent  float64 `json:"railway_go_current_usd"`
-	RailwayGoTuned    float64 `json:"railway_go_tuned_usd"`
-	RailwayRustLower  float64 `json:"railway_rust_lower_usd"`
-	RailwayRustDelta  float64 `json:"railway_rust_delta_usd"`
-	RailwayRustPct    float64 `json:"railway_rust_pct"`
-	VPSGoCurrent      float64 `json:"vps_go_current_usd"`
-	VPSGoTuned        float64 `json:"vps_go_tuned_usd"`
-	VPSRustLower      float64 `json:"vps_rust_lower_usd"`
-	VPSRustDelta      float64 `json:"vps_rust_delta_usd"`
-	VPSRustPct        float64 `json:"vps_rust_pct"`
+	TierName         string  `json:"tier_name"`
+	Guilds           int     `json:"guilds"`
+	Shards           int     `json:"shards"`
+	AvgVCs           int     `json:"avg_vcs"`
+	PeakVCs          int     `json:"peak_vcs"`
+	CacheHitRate     float64 `json:"cache_hit_rate"`
+	TTSNativeVCPU    float64 `json:"tts_native_vcpu"`
+	TTSNativeRAMGB   float64 `json:"tts_native_ram_gb"`
+	EgressGB         float64 `json:"egress_gb"`
+	RailwayGoCurrent float64 `json:"railway_go_current_usd"`
+	RailwayGoTuned   float64 `json:"railway_go_tuned_usd"`
+	RailwayRustLower float64 `json:"railway_rust_lower_usd"`
+	RailwayRustDelta float64 `json:"railway_rust_delta_usd"`
+	RailwayRustPct   float64 `json:"railway_rust_pct"`
+	VPSGoCurrent     float64 `json:"vps_go_current_usd"`
+	VPSGoTuned       float64 `json:"vps_go_tuned_usd"`
+	VPSRustLower     float64 `json:"vps_rust_lower_usd"`
+	VPSRustDelta     float64 `json:"vps_rust_delta_usd"`
+	VPSRustPct       float64 `json:"vps_rust_pct"`
 }
 
 // ProjectionReport packages extracted coefficients and large-scale tier projections.
@@ -275,8 +275,8 @@ func BuildProjections(c MeasuredCoefficients) ProjectionReport {
 		vcNativeRAMGB := min((float64(t.avgVCs)*0.25)/1024.0, vcRAMGoGB*0.75)
 		vcRAMRustGB := vcNativeRAMGB + max(0, vcRAMGoGB-vcNativeRAMGB)*0.25
 
-		goBotRAMGB := (float64(botNodes)*c.IdleBaselineMemMiB + float64(shards)*15.0 + float64(t.guilds)*0.0032)/1024.0 + vcRAMGoGB
-		rsBotRAMGB := (float64(botNodes)*8.0 + float64(shards)*2.5 + float64(t.guilds)*0.0010)/1024.0 + vcRAMRustGB
+		goBotRAMGB := (float64(botNodes)*c.IdleBaselineMemMiB+float64(shards)*15.0+float64(t.guilds)*0.0032)/1024.0 + vcRAMGoGB
+		rsBotRAMGB := (float64(botNodes)*8.0+float64(shards)*2.5+float64(t.guilds)*0.0010)/1024.0 + vcRAMRustGB
 
 		calcRailway := func(vcpu, ramGB float64) float64 {
 			return vcpu*RailwayMonthlyUSDPerVCPU + ramGB*RailwayMonthlyUSDPerGB + totalEgressGB*RailwayMonthlyUSDPerEgress + t.dbCostUSD

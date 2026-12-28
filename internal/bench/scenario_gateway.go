@@ -276,13 +276,13 @@ func runGatewayStormSubcase(
 	sc.Summary = summary
 	sc.Errors = int(errCount.Load())
 	sc.Metrics = map[string]any{
-		"events_processed":         n,
-		"achieved_events_per_sec":  round3(achievedRate),
-		"vcpu_per_10k_events_sec":  round3(vcpuPer10k),
-		"cpu_usec_per_event":       round3(usPerEvent),
-		"go_gc_cpu_share_pct":      round3(summary.GoGCCPUShareOfParent * 100.0),
-		"go_gc_cycles_delta":       summary.GoGCCyclesDelta,
-		"go_peak_goroutines":       summary.GoPeakGoroutines,
+		"events_processed":        n,
+		"achieved_events_per_sec": round3(achievedRate),
+		"vcpu_per_10k_events_sec": round3(vcpuPer10k),
+		"cpu_usec_per_event":      round3(usPerEvent),
+		"go_gc_cpu_share_pct":     round3(summary.GoGCCPUShareOfParent * 100.0),
+		"go_gc_cycles_delta":      summary.GoGCCyclesDelta,
+		"go_peak_goroutines":      summary.GoPeakGoroutines,
 	}
 	return sc
 }

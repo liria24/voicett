@@ -10,14 +10,14 @@ import (
 )
 
 const (
-	defaultBaseGCPercent        = 100
-	boostGCPercentWithMemLimit  = 400
-	boostGCPercentNoMemLimit    = 300
-	gcBoostMinActiveVCs         = 2
-	gcBoostRateHighEPS          = 100.0
-	gcBoostRateLowEPS           = 25.0
-	gcRateSampleMask            = 0xFF // inspect rate every 256 Gateway events
-	gcRateMinWindow             = 50 * time.Millisecond
+	defaultBaseGCPercent       = 100
+	boostGCPercentWithMemLimit = 400
+	boostGCPercentNoMemLimit   = 300
+	gcBoostMinActiveVCs        = 2
+	gcBoostRateHighEPS         = 100.0
+	gcBoostRateLowEPS          = 25.0
+	gcRateSampleMask           = 0xFF // inspect rate every 256 Gateway events
+	gcRateMinWindow            = 50 * time.Millisecond
 )
 
 // gcTuner dynamically relaxes GOGC during multi-VC or high Gateway-event bursts and restores
