@@ -72,7 +72,7 @@ func BuildVoiceEditModal(loc i18n.Locale, req speech.SynthesisRequest, currentSc
 	return discord.NewModalCreate(CustomIDModalVoiceEdit, m.VoiceModalTitle, comps...)
 }
 
-func BuildSettingsEditModal(loc i18n.Locale, cfg GuildSettingsView, voiceOptions []discord.StringSelectMenuOption) discord.ModalCreate {
+func BuildSettingsEditModal(loc i18n.Locale, cfg store.GuildSettings, voiceOptions []discord.StringSelectMenuOption) discord.ModalCreate {
 	m := i18n.Catalog(loc)
 	comps := []discord.LayoutComponent{providerRadioLabel(m.SettingsModalProviderLbl, cfg.DefaultProvider)}
 	if lbl, ok := optionalVoiceSelectLabel(m.SettingsModalVoiceLbl, "", m.VoiceModalVoiceKeepPH, voiceOptions); ok {

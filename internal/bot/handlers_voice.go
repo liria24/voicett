@@ -29,7 +29,7 @@ func (b *Bot) handleVoiceEditOpen(e *events.ComponentInteractionCreate) {
 		b.replyComponentEphemeral(e, m.ErrGenericLoad)
 		return
 	}
-	_, scope, _ := resolveEditableUserScopeLocale(loc, source, guildStr)
+	_, scope, _ := resolveEditableUserScope(loc, source, guildStr)
 	voiceOpts := b.buildVoiceSelectOptions(loc, req.Provider, req.VoiceID, req.StyleID)
 	_ = e.Modal(ttsui.BuildVoiceEditModal(loc, req, scope, voiceOpts))
 }
@@ -41,7 +41,7 @@ func (b *Bot) handleVoiceReroll(e *events.ComponentInteractionCreate) {
 	defer cancel()
 	guildStr := e.GuildID().String()
 	userStr := e.User().ID.String()
-	updatedReq, guildCfg, newSource, notice, err := b.rerollUserRandomVoiceLocale(ctx, loc, guildStr, userStr)
+	updatedReq, guildCfg, newSource, notice, err := b.rerollUserRandomVoice(ctx, loc, guildStr, userStr)
 	if err != nil {
 		b.logger.Error("failed to reroll random voice", slog.String("guild_id", guildStr), slog.String("user_id", userStr), slog.Any("err", err))
 		b.replyComponentEphemeral(e, m.ErrGenericSave)
@@ -84,22 +84,16 @@ func (b *Bot) switchUserProviderFromComponent(ctx context.Context, loc i18n.Loca
 		b.replyComponentEphemeral(e, m.ErrGenericLoad)
 		return
 	}
-	prefGuildID, _, scopeLabel := resolveEditableUserScopeLocale(loc, source, guildStr)
+	prefGuildID, _, scopeLabel := resolveEditableUserScope(loc, source, guildStr)
 	if toggleNext {
 		target = ttsui.NextProvider(req.Provider)
 	}
 	newPref := applyUserProviderSwitch(prefGuildID, userStr, req, target)
-	if err := b.requireStore(); err != nil {
+	if err := b.saveUserPref(ctx, newPref); err != nil {
 		b.logger.Error("failed to switch user provider", slog.String("guild_id", guildStr), slog.String("user_id", userStr), slog.Any("err", err))
 		b.replyComponentEphemeral(e, m.ErrGenericSave)
 		return
 	}
-	if err := b.store.UpsertUserPref(ctx, newPref); err != nil {
-		b.logger.Error("failed to switch user provider", slog.String("guild_id", guildStr), slog.String("user_id", userStr), slog.Any("err", err))
-		b.replyComponentEphemeral(e, m.ErrGenericSave)
-		return
-	}
-	b.invalidateUserPref(newPref.GuildID, userStr)
 	notice := fmt.Sprintf(m.VoiceNoticeProviderFmt, ttsui.FormatProviderName(newPref.Provider), scopeLabel)
 	updatedReq, guildCfg, newSource, err := b.resolveUserSynthesisRequest(ctx, guildStr, userStr)
 	if err != nil {
@@ -124,7 +118,7 @@ func (b *Bot) handleVoiceReset(e *events.ComponentInteractionCreate) {
 	}
 	guildStr := e.GuildID().String()
 	userStr := e.User().ID.String()
-	notice, err := b.resetUserVoicePrefLocale(ctx, loc, guildStr, userStr, scope)
+	notice, err := b.resetUserVoicePref(ctx, loc, guildStr, userStr, scope)
 	if err != nil {
 		b.logger.Error("failed to reset voice pref from component", slog.String("guild_id", guildStr), slog.String("user_id", userStr), slog.Any("err", err))
 		b.replyComponentEphemeral(e, m.ErrGenericDelete)
@@ -167,14 +161,9 @@ func (b *Bot) handleVoiceSelectVoice(e *events.ComponentInteractionCreate) {
 		b.replyComponentEphemeral(e, "⚠️ "+err.Error())
 		return
 	}
-	prefGuildID, _, scopeLabel := resolveEditableUserScopeLocale(loc, source, guildStr)
+	prefGuildID, _, scopeLabel := resolveEditableUserScope(loc, source, guildStr)
 	pitch, alpha := adaptUserPitchAndAlpha(req, targetProvider)
-	if err := b.requireStore(); err != nil {
-		b.logger.Error("failed to save voice pref from select", slog.String("guild_id", guildStr), slog.String("user_id", userStr), slog.Any("err", err))
-		b.replyComponentEphemeral(e, m.ErrGenericSave)
-		return
-	}
-	if err := b.store.UpsertUserPref(ctx, store.UserPref{
+	if err := b.saveUserPref(ctx, store.UserPref{
 		GuildID:    prefGuildID,
 		UserID:     userStr,
 		Provider:   targetProvider,
@@ -188,7 +177,6 @@ func (b *Bot) handleVoiceSelectVoice(e *events.ComponentInteractionCreate) {
 		b.replyComponentEphemeral(e, m.ErrGenericSave)
 		return
 	}
-	b.invalidateUserPref(prefGuildID, userStr)
 	notice := fmt.Sprintf(m.VoiceNoticeVoiceFmt, voiceLabel, scopeLabel)
 	updatedReq, guildCfg, newSource, err := b.resolveUserSynthesisRequest(ctx, guildStr, userStr)
 	if err != nil {
@@ -264,7 +252,7 @@ func (b *Bot) handleVoiceEditModalSubmit(e *events.ModalSubmitInteractionCreate)
 	}
 	nativePitch = speech.DenormalizePitchFromScale(targetProvider, normPitch)
 
-	pitch, alphaPtr, err := validateVoiceSetParamsLocale(loc, targetProvider, &nativePitch, alphaOpt)
+	pitch, alphaPtr, err := validateVoiceSetParams(loc, targetProvider, &nativePitch, alphaOpt)
 	if err != nil {
 		b.replyModalEphemeral(e, "⚠️ "+err.Error())
 		return
@@ -281,12 +269,7 @@ func (b *Bot) handleVoiceEditModalSubmit(e *events.ModalSubmitInteractionCreate)
 		scopeLabel = m.VoiceScopeGuild
 	}
 
-	if err := b.requireStore(); err != nil {
-		b.logger.Error("failed to save voice pref from modal", slog.String("guild_id", guildStr), slog.String("user_id", userStr), slog.Any("err", err))
-		b.replyModalEphemeral(e, m.ErrGenericSave)
-		return
-	}
-	if err := b.store.UpsertUserPref(ctx, store.UserPref{
+	if err := b.saveUserPref(ctx, store.UserPref{
 		GuildID:    prefGuildID,
 		UserID:     userStr,
 		Provider:   targetProvider,
@@ -301,7 +284,6 @@ func (b *Bot) handleVoiceEditModalSubmit(e *events.ModalSubmitInteractionCreate)
 		b.replyModalEphemeral(e, m.ErrGenericSave)
 		return
 	}
-	b.invalidateUserPref(prefGuildID, userStr)
 	clearOverrideFailed := false
 	if scope == "global" {
 		if _, delErr := b.store.DeleteUserPref(ctx, guildStr, userStr); delErr != nil {

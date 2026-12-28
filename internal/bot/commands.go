@@ -112,24 +112,7 @@ func (b *Bot) handleJoinCommand(e *events.ApplicationCommandInteractionCreate, d
 		textChID = optCh.ID
 	}
 
-	initialMembers := make(map[snowflake.ID]struct{})
-	memberStates := make([]vcMemberVoiceState, 0, 8)
-	for memberVS := range e.Client().Caches.VoiceStates(guildID) {
-		if memberVS.ChannelID == nil || *memberVS.ChannelID != vcID || memberVS.UserID == e.Client().ID() {
-			continue
-		}
-		if m, mOK := e.Client().Caches.Member(guildID, memberVS.UserID); mOK && m.User.Bot {
-			continue
-		}
-		initialMembers[memberVS.UserID] = struct{}{}
-		memberStates = append(memberStates, vcMemberVoiceState{
-			UserID:   memberVS.UserID,
-			SelfMute: memberVS.SelfMute,
-			Mute:     memberVS.GuildMute,
-			SelfDeaf: memberVS.SelfDeaf,
-			Deaf:     memberVS.GuildDeaf,
-		})
-	}
+	initialMembers, memberStates := collectVCMembers(e.Client(), guildID, vcID)
 	if _, hasCaller := initialMembers[e.User().ID]; !hasCaller {
 		memberStates = append(memberStates, vcMemberVoiceState{
 			UserID:   e.User().ID,
@@ -190,7 +173,7 @@ func (b *Bot) handleJoinCommand(e *events.ApplicationCommandInteractionCreate, d
 
 	b.pipeline.SetAutoReadVCChat(guildID, cfg.AutoReadTextInVoice)
 
-	panel := ttsui.BuildJoinPanelComponents(guildLoc, vcID, textChID, toGuildSettingsView(cfg), botAvatarURL(e.Client()), changelogPlan.notice)
+	panel := ttsui.BuildJoinPanelComponents(guildLoc, vcID, textChID, cfg, botAvatarURL(e.Client()), changelogPlan.notice)
 	err := e.CreateMessage(discord.NewMessageCreateV2(panel...).WithAllowedMentions(&discord.AllowedMentions{}))
 	if err != nil {
 		b.logger.Warn("failed to send /join control panel", slog.String("guild_id", guildID.String()), slog.Any("err", err))
@@ -354,17 +337,11 @@ func (b *Bot) handleSettingsCommand(e *events.ApplicationCommandInteractionCreat
 		cfg.Locale = parsedLang
 	}
 
-	if err := b.requireStore(); err != nil {
+	if err := b.saveGuildSettings(ctx, cfg); err != nil {
 		b.logger.Error("failed to save guild settings", slog.String("guild_id", guildID), slog.Any("err", err))
 		b.editDeferred(e, m.ErrGenericSave)
 		return
 	}
-	if err := b.store.UpsertGuildSettings(ctx, cfg); err != nil {
-		b.logger.Error("failed to save guild settings", slog.String("guild_id", guildID), slog.Any("err", err))
-		b.editDeferred(e, m.ErrGenericSave)
-		return
-	}
-	b.invalidateGuildSettings(guildID)
 	if hasAutoRead && e.GuildID() != nil {
 		b.pipeline.SetAutoReadVCChat(*e.GuildID(), cfg.AutoReadTextInVoice)
 	}
@@ -406,7 +383,7 @@ func (b *Bot) handleDictCommand(e *events.ApplicationCommandInteractionCreate, d
 		word := strings.TrimSpace(data.String("word"))
 		reading := data.String("reading")
 
-		saved, err := b.saveDictEntryLocale(ctx, loc, guildID, userID, word, reading, false, -1)
+		saved, err := b.saveDictEntry(ctx, loc, guildID, userID, word, reading, false, -1)
 		if err != nil {
 			b.editDeferred(e, err.Error())
 			return
@@ -419,36 +396,12 @@ func (b *Bot) handleDictCommand(e *events.ApplicationCommandInteractionCreate, d
 			b.editDeferred(e, m.ErrDictPerm)
 			return
 		}
-		rawTarget := strings.TrimSpace(data.String("word"))
-		entries, err := b.listDictEntries(ctx, guildID)
-		if err != nil {
-			b.logger.Error("failed to list dict entries for remove", slog.String("guild_id", guildID), slog.Any("err", err))
-			b.editDeferred(e, m.ErrGenericList)
-			return
-		}
-		target, errMsg := b.resolveDictRemovalTargetLocale(loc, entries, rawTarget, canManage)
+		notice, errMsg := b.executeDictRemove(ctx, loc, e.GuildID(), e.User().ID, strings.TrimSpace(data.String("word")), canManage)
 		if errMsg != "" {
-			if errMsg == m.ErrDictRegexPerm {
-				b.recordPermDenied(e.GuildID(), e.User().ID, "dict_remove_regex")
-			}
 			b.editDeferred(e, errMsg)
 			return
 		}
-		if target == nil {
-			b.editDeferred(e, fmt.Sprintf(m.DictErrNotFoundFmt, rawTarget))
-			return
-		}
-		found, err := b.removeDictEntry(ctx, guildID, userID, target.EntryID)
-		if err != nil {
-			b.logger.Error("failed to delete dict entry", slog.String("guild_id", guildID), slog.Int64("entry_id", target.EntryID), slog.Any("err", err))
-			b.editDeferred(e, m.ErrGenericDelete)
-			return
-		}
-		if !found {
-			b.editDeferred(e, fmt.Sprintf(m.DictErrNotFoundFmt, rawTarget))
-			return
-		}
-		b.editDeferred(e, fmt.Sprintf(m.DictNoticeRemovedFmt, target.EntryID, target.Pattern, target.Replacement))
+		b.editDeferred(e, notice)
 
 	case "list":
 		entries, err := b.listDictEntries(ctx, guildID)
@@ -457,18 +410,43 @@ func (b *Bot) handleDictCommand(e *events.ApplicationCommandInteractionCreate, d
 			b.editDeferred(e, m.ErrGenericList)
 			return
 		}
-		b.editDeferredV2(e, ttsui.BuildDictListComponents(loc, toDictEntryViews(entries), 0, canManage, guildCfg.AllowMemberDict, ""))
+		b.editDeferredV2(e, ttsui.BuildDictListComponents(loc, entries, 0, canManage, guildCfg.AllowMemberDict, ""))
 
 	default:
 		b.editDeferred(e, m.ErrUnsupportedSubcmd)
 	}
 }
 
-func (b *Bot) resolveDictRemovalTarget(entries []store.DictEntry, raw string, canManage bool) (*store.DictEntry, string) {
-	return b.resolveDictRemovalTargetLocale(i18n.LocaleJA, entries, raw, canManage)
+func (b *Bot) executeDictRemove(ctx context.Context, loc i18n.Locale, guildID *snowflake.ID, userID snowflake.ID, rawTarget string, canManage bool) (notice string, errMsg string) {
+	m := i18n.Catalog(loc)
+	guildStr := guildID.String()
+	entries, err := b.listDictEntries(ctx, guildStr)
+	if err != nil {
+		b.logger.Error("failed to list dict entries for remove", slog.String("guild_id", guildStr), slog.Any("err", err))
+		return "", m.ErrGenericList
+	}
+	target, resolveErr := b.resolveDictRemovalTarget(loc, entries, rawTarget, canManage)
+	if resolveErr != "" {
+		if resolveErr == m.ErrDictRegexPerm {
+			b.recordPermDenied(guildID, userID, "dict_remove_regex")
+		}
+		return "", resolveErr
+	}
+	if target == nil {
+		return "", fmt.Sprintf(m.DictErrNotFoundFmt, rawTarget)
+	}
+	found, err := b.removeDictEntry(ctx, guildStr, userID.String(), target.EntryID)
+	if err != nil {
+		b.logger.Error("failed to delete dict entry", slog.String("guild_id", guildStr), slog.Int64("entry_id", target.EntryID), slog.Any("err", err))
+		return "", m.ErrGenericDelete
+	}
+	if !found {
+		return "", fmt.Sprintf(m.DictErrNotFoundFmt, rawTarget)
+	}
+	return fmt.Sprintf(m.DictNoticeRemovedFmt, target.EntryID, target.Pattern, target.Replacement), ""
 }
 
-func (b *Bot) resolveDictRemovalTargetLocale(loc i18n.Locale, entries []store.DictEntry, raw string, canManage bool) (*store.DictEntry, string) {
+func (b *Bot) resolveDictRemovalTarget(loc i18n.Locale, entries []store.DictEntry, raw string, canManage bool) (*store.DictEntry, string) {
 	m := i18n.Catalog(loc)
 	trimmed := strings.TrimSpace(raw)
 	if trimmed == "" {
@@ -512,11 +490,7 @@ func (b *Bot) resolveDictRemovalTargetLocale(loc i18n.Locale, entries []store.Di
 	return nil, ""
 }
 
-func (b *Bot) saveDictEntry(ctx context.Context, guildID, userID, pattern, replacement string, isRegex bool, priority int) (store.DictEntry, error) {
-	return b.saveDictEntryLocale(ctx, i18n.LocaleJA, guildID, userID, pattern, replacement, isRegex, priority)
-}
-
-func (b *Bot) saveDictEntryLocale(ctx context.Context, loc i18n.Locale, guildID, userID, pattern, replacement string, isRegex bool, priority int) (store.DictEntry, error) {
+func (b *Bot) saveDictEntry(ctx context.Context, loc i18n.Locale, guildID, userID, pattern, replacement string, isRegex bool, priority int) (store.DictEntry, error) {
 	m := i18n.Catalog(loc)
 	preservePriority := priority < 0
 	if preservePriority {

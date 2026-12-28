@@ -6,6 +6,7 @@ import (
 	"log/slog"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/disgoorg/disgo/discord"
@@ -49,25 +50,37 @@ type voiceSearchEntry struct {
 	rawProv   string
 }
 
-func (b *Bot) invalidateVoiceSearchIndex() {
-	b.voiceSearchMu.Lock()
-	b.voiceSearchDef = nil
-	b.voiceSearchIdx = nil
-	b.voiceSearchAt = time.Time{}
-	b.voiceSearchMu.Unlock()
+// voiceSearchIndex caches the pre-lowercased cross-engine autocomplete index with a 30s TTL.
+type voiceSearchIndex struct {
+	mu       sync.RWMutex
+	synced   bool
+	builtAt  time.Time
+	defaults []discord.AutocompleteChoice
+	entries  []voiceSearchEntry
 }
 
-func (b *Bot) ensureVoiceSearchIndex() ([]discord.AutocompleteChoice, []voiceSearchEntry) {
-	synced := b.catalog.IsSynced()
-	now := b.nowFn()
-	b.voiceSearchMu.RLock()
-	if len(b.voiceSearchIdx) > 0 && b.voiceSearchSynced == synced && now.Sub(b.voiceSearchAt) < 30*time.Second {
-		def := b.voiceSearchDef
-		idx := b.voiceSearchIdx
-		b.voiceSearchMu.RUnlock()
-		return def, idx
+func newVoiceSearchIndex() *voiceSearchIndex {
+	return &voiceSearchIndex{}
+}
+
+func (idx *voiceSearchIndex) Invalidate() {
+	idx.mu.Lock()
+	idx.defaults = nil
+	idx.entries = nil
+	idx.builtAt = time.Time{}
+	idx.mu.Unlock()
+}
+
+func (idx *voiceSearchIndex) Ensure(catalog *speech.SpeakerCatalog, now time.Time) ([]discord.AutocompleteChoice, []voiceSearchEntry) {
+	synced := catalog.IsSynced()
+	idx.mu.RLock()
+	if len(idx.entries) > 0 && idx.synced == synced && now.Sub(idx.builtAt) < 30*time.Second {
+		def := idx.defaults
+		entries := idx.entries
+		idx.mu.RUnlock()
+		return def, entries
 	}
-	b.voiceSearchMu.RUnlock()
+	idx.mu.RUnlock()
 
 	vvLabel := ttsui.FormatProviderName(speech.ProviderVoicevox)
 	vvLabelLower := strings.ToLower(vvLabel)
@@ -76,7 +89,7 @@ func (b *Bot) ensureVoiceSearchIndex() ([]discord.AutocompleteChoice, []voiceSea
 	ojtLabel := ttsui.FormatProviderName(speech.ProviderOpenJTalk)
 	ojtLabelLower := strings.ToLower(ojtLabel)
 
-	groups := b.catalog.Speakers()
+	groups := catalog.Speakers()
 	def := make([]discord.AutocompleteChoice, 0, 25)
 	vvLimit := min(13, len(groups))
 	for i := 0; i < vvLimit && len(def) < 25; i++ {
@@ -86,82 +99,76 @@ func (b *Bot) ensureVoiceSearchIndex() ([]discord.AutocompleteChoice, []voiceSea
 			Value: encodeCrossEngineVoiceValue(speech.ProviderVoicevox, "", st.ID),
 		})
 	}
-	chibiVoices := speech.ChibiVoices()
-	for _, v := range chibiVoices {
+	appendDefault := func(provider, label, id, name string) {
 		if len(def) >= 25 {
-			break
+			return
 		}
 		def = append(def, discord.AutocompleteChoiceString{
-			Name:  clampChoiceName(fmt.Sprintf("%s — %s", v.Name, chibiLabel)),
-			Value: encodeCrossEngineVoiceValue(speech.ProviderChibi, v.ID, 0),
+			Name:  clampChoiceName(fmt.Sprintf("%s — %s", name, label)),
+			Value: encodeCrossEngineVoiceValue(provider, id, 0),
 		})
 	}
+	chibiVoices := speech.ChibiVoices()
 	ojtVoices := speech.OpenJTalkVoices()
+	for _, v := range chibiVoices {
+		appendDefault(speech.ProviderChibi, chibiLabel, v.ID, v.Name)
+	}
 	for _, v := range ojtVoices {
-		if len(def) >= 25 {
-			break
-		}
-		def = append(def, discord.AutocompleteChoiceString{
-			Name:  clampChoiceName(fmt.Sprintf("%s — %s", v.Name, ojtLabel)),
-			Value: encodeCrossEngineVoiceValue(speech.ProviderOpenJTalk, v.ID, 0),
-		})
+		appendDefault(speech.ProviderOpenJTalk, ojtLabel, v.ID, v.Name)
 	}
 
-	allStyles := b.catalog.All()
-	idx := make([]voiceSearchEntry, 0, len(allStyles)+len(chibiVoices)+len(ojtVoices))
+	allStyles := catalog.All()
+	entries := make([]voiceSearchEntry, 0, len(allStyles)+len(chibiVoices)+len(ojtVoices))
 	for _, st := range allStyles {
 		dn := st.DisplayName()
-		idStr := strconv.Itoa(st.ID)
-		idx = append(idx, voiceSearchEntry{
+		entries = append(entries, voiceSearchEntry{
 			choice: discord.AutocompleteChoiceString{
 				Name:  clampChoiceName(fmt.Sprintf("%s — %s", dn, vvLabel)),
 				Value: encodeCrossEngineVoiceValue(speech.ProviderVoicevox, "", st.ID),
 			},
 			nameLower: strings.ToLower(dn),
-			idLower:   idStr,
+			idLower:   strconv.Itoa(st.ID),
 			provLower: vvLabelLower,
 			rawProv:   speech.ProviderVoicevox,
 		})
 	}
-	for _, v := range chibiVoices {
-		idx = append(idx, voiceSearchEntry{
+	appendEntry := func(provider, label, labelLower, id, name string) {
+		entries = append(entries, voiceSearchEntry{
 			choice: discord.AutocompleteChoiceString{
-				Name:  clampChoiceName(fmt.Sprintf("%s — %s", v.Name, chibiLabel)),
-				Value: encodeCrossEngineVoiceValue(speech.ProviderChibi, v.ID, 0),
+				Name:  clampChoiceName(fmt.Sprintf("%s — %s", name, label)),
+				Value: encodeCrossEngineVoiceValue(provider, id, 0),
 			},
-			nameLower: strings.ToLower(v.Name),
-			idLower:   strings.ToLower(v.ID),
-			provLower: chibiLabelLower,
-			rawProv:   speech.ProviderChibi,
+			nameLower: strings.ToLower(name),
+			idLower:   strings.ToLower(id),
+			provLower: labelLower,
+			rawProv:   provider,
 		})
+	}
+	for _, v := range chibiVoices {
+		appendEntry(speech.ProviderChibi, chibiLabel, chibiLabelLower, v.ID, v.Name)
 	}
 	for _, v := range ojtVoices {
-		idx = append(idx, voiceSearchEntry{
-			choice: discord.AutocompleteChoiceString{
-				Name:  clampChoiceName(fmt.Sprintf("%s — %s", v.Name, ojtLabel)),
-				Value: encodeCrossEngineVoiceValue(speech.ProviderOpenJTalk, v.ID, 0),
-			},
-			nameLower: strings.ToLower(v.Name),
-			idLower:   strings.ToLower(v.ID),
-			provLower: ojtLabelLower,
-			rawProv:   speech.ProviderOpenJTalk,
-		})
+		appendEntry(speech.ProviderOpenJTalk, ojtLabel, ojtLabelLower, v.ID, v.Name)
 	}
 
-	b.voiceSearchMu.Lock()
-	b.voiceSearchSynced = synced
-	b.voiceSearchAt = now
-	b.voiceSearchDef = def
-	b.voiceSearchIdx = idx
-	b.voiceSearchMu.Unlock()
-	return def, idx
+	idx.mu.Lock()
+	idx.synced = synced
+	idx.builtAt = now
+	idx.defaults = def
+	idx.entries = entries
+	idx.mu.Unlock()
+	return def, entries
+}
+
+func (b *Bot) invalidateVoiceSearchIndex() {
+	b.voiceSearch.Invalidate()
 }
 
 func (b *Bot) searchCrossEngineVoices(query string, limit int) []discord.AutocompleteChoice {
 	if limit <= 0 || limit > 25 {
 		limit = 25
 	}
-	def, idx := b.ensureVoiceSearchIndex()
+	def, idx := b.voiceSearch.Ensure(b.catalog, b.nowFn())
 	q := strings.ToLower(strings.TrimSpace(query))
 	if q == "" {
 		if len(def) <= limit {
@@ -198,11 +205,7 @@ func (b *Bot) searchCrossEngineVoices(query string, limit int) []discord.Autocom
 	return append(prefixMatches, otherMatches...)
 }
 
-func (b *Bot) parseCrossEngineVoiceSelection(raw string) (provider, voiceID string, styleID int, label string, err error) {
-	return b.parseCrossEngineVoiceSelectionLocale(i18n.LocaleJA, raw)
-}
-
-func (b *Bot) parseCrossEngineVoiceSelectionLocale(loc i18n.Locale, raw string) (provider, voiceID string, styleID int, label string, err error) {
+func (b *Bot) parseCrossEngineVoiceSelection(loc i18n.Locale, raw string) (provider, voiceID string, styleID int, label string, err error) {
 	m := i18n.Catalog(loc)
 	trimmed := strings.TrimSpace(raw)
 	if trimmed == "" {
@@ -335,17 +338,13 @@ func (b *Bot) onAutocomplete(e *events.AutocompleteInteractionCreate) {
 		guildID := e.GuildID().String()
 		canManage := hasManageGuild(e.Member())
 		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-		choices := b.dictRemoveAutocompleteChoicesLocale(ctx, i18n.ResolveUserLocale(e.Locale()), guildID, query, canManage)
+		choices := b.dictRemoveAutocompleteChoices(ctx, i18n.ResolveUserLocale(e.Locale()), guildID, query, canManage)
 		cancel()
 		_ = e.AutocompleteResult(choices)
 	}
 }
 
-func (b *Bot) dictRemoveAutocompleteChoices(ctx context.Context, guildID, query string, canManage bool) []discord.AutocompleteChoice {
-	return b.dictRemoveAutocompleteChoicesLocale(ctx, i18n.LocaleJA, guildID, query, canManage)
-}
-
-func (b *Bot) dictRemoveAutocompleteChoicesLocale(ctx context.Context, loc i18n.Locale, guildID, query string, canManage bool) []discord.AutocompleteChoice {
+func (b *Bot) dictRemoveAutocompleteChoices(ctx context.Context, loc i18n.Locale, guildID, query string, canManage bool) []discord.AutocompleteChoice {
 	if b.store == nil || guildID == "" {
 		return nil
 	}

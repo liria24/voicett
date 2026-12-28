@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"log/slog"
 	"strings"
+	"sync"
 	"time"
 	"unicode/utf8"
 
@@ -20,6 +21,63 @@ const (
 	feedbackMinMessageRunes = 5
 	feedbackCooldown        = 30 * time.Second
 )
+
+type feedbackLimiter struct {
+	mu        sync.Mutex
+	cooldowns map[snowflake.ID]time.Time
+}
+
+func newFeedbackLimiter() *feedbackLimiter {
+	return &feedbackLimiter{
+		cooldowns: make(map[snowflake.ID]time.Time),
+	}
+}
+
+func (l *feedbackLimiter) TryReserve(userID snowflake.ID, now time.Time) (time.Time, int) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if l.cooldowns == nil {
+		l.cooldowns = make(map[snowflake.ID]time.Time)
+	}
+	if last, ok := l.cooldowns[userID]; ok {
+		rem := feedbackCooldown - now.Sub(last)
+		if rem > 0 {
+			secs := int(rem.Seconds())
+			if rem%time.Second > 0 {
+				secs++
+			}
+			return time.Time{}, max(1, secs)
+		}
+		delete(l.cooldowns, userID)
+	}
+	if len(l.cooldowns) > 1024 {
+		for uid, ts := range l.cooldowns {
+			if now.Sub(ts) >= feedbackCooldown {
+				delete(l.cooldowns, uid)
+			}
+		}
+	}
+	l.cooldowns[userID] = now
+	return now, 0
+}
+
+func (l *feedbackLimiter) Rollback(userID snowflake.ID, reservedAt time.Time) {
+	if reservedAt.IsZero() {
+		return
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if cur, ok := l.cooldowns[userID]; ok && cur.Equal(reservedAt) {
+		delete(l.cooldowns, userID)
+	}
+}
+
+func (l *feedbackLimiter) HasActive(userID snowflake.ID) bool {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	_, ok := l.cooldowns[userID]
+	return ok
+}
 
 func (b *Bot) handleFeedbackCommand(e *events.ApplicationCommandInteractionCreate, loc i18n.Locale) {
 	if err := e.Modal(ttsui.BuildFeedbackModal(loc)); err != nil {
@@ -45,7 +103,7 @@ func (b *Bot) handleFeedbackModalSubmit(e *events.ModalSubmitInteractionCreate) 
 	guildID := *e.GuildID()
 	user := e.User()
 
-	_, userMsg, err := b.submitFeedbackLocale(ctx, loc, guildID, user.ID, formatFeedbackAuthor(user), category, rawMessage)
+	_, userMsg, err := b.submitFeedback(ctx, loc, guildID, user.ID, formatFeedbackAuthor(user), category, rawMessage)
 	if err != nil {
 		b.logger.Error("failed to persist user feedback",
 			slog.String("guild_id", guildID.String()),
@@ -59,17 +117,6 @@ func (b *Bot) handleFeedbackModalSubmit(e *events.ModalSubmitInteractionCreate) 
 }
 
 func (b *Bot) submitFeedback(
-	ctx context.Context,
-	guildID snowflake.ID,
-	userID snowflake.ID,
-	userName string,
-	category string,
-	rawMessage string,
-) (store.FeedbackEntry, string, error) {
-	return b.submitFeedbackLocale(ctx, i18n.LocaleJA, guildID, userID, userName, category, rawMessage)
-}
-
-func (b *Bot) submitFeedbackLocale(
 	ctx context.Context,
 	loc i18n.Locale,
 	guildID snowflake.ID,
@@ -94,7 +141,7 @@ func (b *Bot) submitFeedbackLocale(
 		return store.FeedbackEntry{}, fmt.Sprintf(m.FeedbackErrMaxLenFmt, store.MaxFeedbackMessageRunes), nil
 	}
 
-	reservedAt, waitSec := b.tryReserveFeedbackCooldown(userID)
+	reservedAt, waitSec := b.feedbackLimiter.TryReserve(userID, b.nowFn())
 	if waitSec > 0 {
 		b.security.RecordFeedbackCooldownHit(guildID.String(), userID.String())
 		return store.FeedbackEntry{}, fmt.Sprintf(m.FeedbackErrCooldownFmt, waitSec), nil
@@ -115,7 +162,7 @@ func (b *Bot) submitFeedbackLocale(
 		CreatedAt: b.nowFn().UTC(),
 	})
 	if err != nil {
-		b.rollbackFeedbackCooldown(userID, reservedAt)
+		b.feedbackLimiter.Rollback(userID, reservedAt)
 		return store.FeedbackEntry{}, "", err
 	}
 
@@ -126,49 +173,6 @@ func (b *Bot) submitFeedbackLocale(
 		slog.String("guild_id", saved.GuildID),
 	)
 	return saved, m.FeedbackSuccess, nil
-}
-
-func (b *Bot) tryReserveFeedbackCooldown(userID snowflake.ID) (time.Time, int) {
-	now := b.nowFn()
-	b.feedbackMu.Lock()
-	defer b.feedbackMu.Unlock()
-	if b.feedbackCooldowns == nil {
-		b.feedbackCooldowns = make(map[snowflake.ID]time.Time)
-	}
-	if last, ok := b.feedbackCooldowns[userID]; ok {
-		rem := feedbackCooldown - now.Sub(last)
-		if rem > 0 {
-			secs := int(rem.Seconds())
-			if rem%time.Second > 0 {
-				secs++
-			}
-			if secs < 1 {
-				secs = 1
-			}
-			return time.Time{}, secs
-		}
-		delete(b.feedbackCooldowns, userID)
-	}
-	if len(b.feedbackCooldowns) > 1024 {
-		for uid, ts := range b.feedbackCooldowns {
-			if now.Sub(ts) >= feedbackCooldown {
-				delete(b.feedbackCooldowns, uid)
-			}
-		}
-	}
-	b.feedbackCooldowns[userID] = now
-	return now, 0
-}
-
-func (b *Bot) rollbackFeedbackCooldown(userID snowflake.ID, reservedAt time.Time) {
-	if reservedAt.IsZero() {
-		return
-	}
-	b.feedbackMu.Lock()
-	defer b.feedbackMu.Unlock()
-	if cur, ok := b.feedbackCooldowns[userID]; ok && cur.Equal(reservedAt) {
-		delete(b.feedbackCooldowns, userID)
-	}
 }
 
 func formatFeedbackAuthor(u discord.User) string {

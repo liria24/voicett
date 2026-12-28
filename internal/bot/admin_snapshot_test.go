@@ -8,6 +8,7 @@ import (
 	"github.com/disgoorg/disgo/discord"
 	"github.com/disgoorg/snowflake/v2"
 	"github.com/liria24/voicett/internal/authz"
+	"github.com/liria24/voicett/internal/i18n"
 	"github.com/liria24/voicett/internal/store"
 )
 
@@ -97,10 +98,10 @@ func TestAdminSnapshotsAndOwnerSync(t *testing.T) {
 
 	b.SecurityTracker().SetBootID("test-boot")
 	b.recordDMRejected(ownerID, "slash")
-	if _, err := b.saveDictEntry(ctx, "12345", ownerID.String(), "[", "bad", true, 100); err == nil {
+	if _, err := b.saveDictEntry(ctx, i18n.LocaleJA, "12345", ownerID.String(), "[", "bad", true, 100); err == nil {
 		t.Fatalf("expected invalid regex error")
 	}
-	if _, err := b.saveDictEntry(ctx, "12345", ownerID.String(), "test", "テスト", false, 100); err != nil {
+	if _, err := b.saveDictEntry(ctx, i18n.LocaleJA, "12345", ownerID.String(), "test", "テスト", false, 100); err != nil {
 		t.Fatalf("saveDictEntry valid: %v", err)
 	}
 	secSnap, err := b.AdminSecuritySnapshot(ctx)

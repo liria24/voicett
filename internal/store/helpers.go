@@ -35,6 +35,20 @@ func boolToInt(v bool) int {
 	return 0
 }
 
+func utcNow(t time.Time) time.Time {
+	if t.IsZero() {
+		return time.Now().UTC()
+	}
+	return t.UTC()
+}
+
+func clampListLimit(limit, def, maxVal int) int {
+	if limit <= 0 {
+		return def
+	}
+	return min(limit, maxVal)
+}
+
 func execDeleteBool(ctx context.Context, execer sqlExecer, query string, args ...any) (bool, error) {
 	res, err := execer.ExecContext(ctx, query, args...)
 	if err != nil {

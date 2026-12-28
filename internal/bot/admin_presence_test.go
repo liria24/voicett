@@ -139,7 +139,7 @@ func TestAdminPresenceLifecycleSyncRateLimitAndOverview(t *testing.T) {
 	)
 	b.healthy.Store(true)
 	b.clientReady.Store(true)
-	b.applyPresenceFn = func(_ context.Context, p store.BotPresence) (bool, error) {
+	b.presence.applyFn = func(_ context.Context, p store.BotPresence) (bool, error) {
 		if forceErr != nil {
 			return false, forceErr
 		}
@@ -216,7 +216,7 @@ func TestAdminPresenceLifecycleSyncRateLimitAndOverview(t *testing.T) {
 	connected = true
 	b.clientReady.Store(true)
 	b.syncPendingPresence(ctx, nil, false)
-	if b.presencePending.Load() {
+	if b.presence.pending.Load() {
 		t.Fatal("expected syncPendingPresence to clear pending flag")
 	}
 	if len(pushedList) != 2 || pushedList[1].Status != store.PresenceStatusIdle || pushedList[1].ActivityType != store.PresenceActivityNone {
@@ -306,7 +306,7 @@ func TestAdminPresenceOnResumedHandoffReIdentifyAndNonBlockingReads(t *testing.T
 	sendStarted := make(chan struct{})
 	releaseSend := make(chan struct{})
 	var pushed []store.BotPresence
-	b.applyPresenceFn = func(_ context.Context, p store.BotPresence) (bool, error) {
+	b.presence.applyFn = func(_ context.Context, p store.BotPresence) (bool, error) {
 		select {
 		case <-sendStarted:
 		default:
@@ -366,7 +366,7 @@ func TestAdminPresenceOnResumedHandoffReIdentifyAndNonBlockingReads(t *testing.T
 	}
 
 	// 3. After post-boot divergence, re-IDENTIFY onReady detects divergence even when pending=false.
-	if b.presencePending.Load() {
+	if b.presence.pending.Load() {
 		t.Fatal("expected presencePending=false after live apply")
 	}
 	if !b.shouldSyncPresenceOnReady() {
@@ -379,11 +379,11 @@ func TestAdminPresenceOnResumedHandoffReIdentifyAndNonBlockingReads(t *testing.T
 
 	// 4. onResumed flushes pending presence asynchronously.
 	resumedPushed := make(chan store.BotPresence, 1)
-	b.applyPresenceFn = func(_ context.Context, p store.BotPresence) (bool, error) {
+	b.presence.applyFn = func(_ context.Context, p store.BotPresence) (bool, error) {
 		resumedPushed <- p
 		return true, nil
 	}
-	b.presencePending.Store(true)
+	b.presence.pending.Store(true)
 	b.onResumed(nil)
 	select {
 	case p := <-resumedPushed:
@@ -394,10 +394,10 @@ func TestAdminPresenceOnResumedHandoffReIdentifyAndNonBlockingReads(t *testing.T
 		t.Fatal("expected onResumed to flush pending presence")
 	}
 	deadline := time.Now().Add(time.Second)
-	for time.Now().Before(deadline) && b.presencePending.Load() {
+	for time.Now().Before(deadline) && b.presence.pending.Load() {
 		time.Sleep(5 * time.Millisecond)
 	}
-	if b.presencePending.Load() {
+	if b.presence.pending.Load() {
 		t.Fatal("expected presencePending cleared after onResumed flush")
 	}
 

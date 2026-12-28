@@ -3,19 +3,11 @@ package bot
 import (
 	"context"
 	"errors"
-	"log/slog"
-	"net/url"
 	"strings"
-	"sync/atomic"
 	"time"
-	"unicode"
 
-	"github.com/liria24/voicett/internal/i18n"
 	"github.com/liria24/voicett/internal/store"
-	ttsui "github.com/liria24/voicett/internal/ui"
 )
-
-const maxGuildChangelogSeenCache = 2048
 
 var (
 	// ErrChangelogNotFound reports that no changelog entry matched the requested ID.
@@ -25,11 +17,6 @@ var (
 	// ErrChangelogConflict maps duplicate version/slug creation/update attempts or overwriting published releases.
 	ErrChangelogConflict = errors.New("changelog version conflict")
 )
-
-type guildChangelogCursor struct {
-	seq     int64
-	existed bool
-}
 
 // AdminChangelogItem represents one changelog entry serialized for OIDC-protected Admin APIs.
 type AdminChangelogItem struct {
@@ -196,320 +183,6 @@ func toAdminChangelogItem(ent store.ChangelogEntry) AdminChangelogItem {
 	}
 }
 
-func (b *Bot) publicChangelogURL() string {
-	raw := strings.TrimSpace(b.cfg.PublicBaseURL)
-	if raw == "" {
-		return ""
-	}
-	if strings.IndexFunc(raw, unicode.IsSpace) >= 0 {
-		return ""
-	}
-	u, err := url.Parse(raw)
-	if err != nil || (u.Scheme != "https" && u.Scheme != "http") || u.Host == "" || u.User != nil || u.RawQuery != "" || u.Fragment != "" {
-		return ""
-	}
-	u.Path = strings.TrimRight(u.Path, "/") + "/changelog"
-	return u.String()
-}
-
-func (b *Bot) invalidateChangelogCache() {
-	b.changelogMu.Lock()
-	b.changelogGen++
-	b.changelogLoaded = false
-	b.publishedChangelog = nil
-	b.latestPublishSeq = 0
-	b.changelogMu.Unlock()
-}
-
-func (b *Bot) evictGuildChangelogSeen(guildID string) {
-	b.guildChangelogMu.Lock()
-	b.guildChangelogGen++
-	delete(b.guildChangelogSeen, guildID)
-	b.guildChangelogMu.Unlock()
-}
-
-func (b *Bot) listPublishedChangelogCached(ctx context.Context) ([]store.ChangelogEntry, int64, error) {
-	b.changelogMu.RLock()
-	if b.changelogLoaded {
-		entries := b.publishedChangelog
-		latest := b.latestPublishSeq
-		b.changelogMu.RUnlock()
-		return entries, latest, nil
-	}
-	gen := b.changelogGen
-	b.changelogMu.RUnlock()
-
-	if b.store == nil {
-		return nil, 0, nil
-	}
-	entries, err := b.store.ListPublishedChangelog(ctx, 200)
-	if err != nil {
-		return nil, 0, err
-	}
-	var latest int64
-	for _, ent := range entries {
-		if ent.PublishSeq > latest {
-			latest = ent.PublishSeq
-		}
-	}
-	b.changelogMu.Lock()
-	if b.changelogGen == gen {
-		b.publishedChangelog = entries
-		b.latestPublishSeq = latest
-		b.changelogLoaded = true
-	}
-	b.changelogMu.Unlock()
-	return entries, latest, nil
-}
-
-func (b *Bot) getGuildChangelogSeen(ctx context.Context, guildID string) (guildChangelogCursor, error) {
-	b.guildChangelogMu.Lock()
-	if b.guildChangelogSeen != nil {
-		if cur, ok := b.guildChangelogSeen[guildID]; ok {
-			b.guildChangelogMu.Unlock()
-			return cur, nil
-		}
-	}
-	gen := b.guildChangelogGen
-	b.guildChangelogMu.Unlock()
-
-	if b.store == nil {
-		return guildChangelogCursor{}, nil
-	}
-	seq, existed, err := b.store.GetGuildChangelogSeen(ctx, guildID)
-	if err != nil {
-		return guildChangelogCursor{}, err
-	}
-	cur := guildChangelogCursor{seq: seq, existed: existed}
-	b.guildChangelogMu.Lock()
-	if b.guildChangelogGen == gen {
-		if b.guildChangelogSeen == nil {
-			b.guildChangelogSeen = make(map[string]guildChangelogCursor)
-		}
-		if len(b.guildChangelogSeen) >= maxGuildChangelogSeenCache {
-			clear(b.guildChangelogSeen)
-		}
-		b.guildChangelogSeen[guildID] = cur
-	}
-	b.guildChangelogMu.Unlock()
-	return cur, nil
-}
-
-func (b *Bot) setGuildChangelogSeenMemory(guildID string, seq int64) {
-	b.guildChangelogMu.Lock()
-	b.guildChangelogGen++
-	if b.guildChangelogSeen == nil {
-		b.guildChangelogSeen = make(map[string]guildChangelogCursor)
-	}
-	if len(b.guildChangelogSeen) >= maxGuildChangelogSeenCache {
-		clear(b.guildChangelogSeen)
-	}
-	cur := b.guildChangelogSeen[guildID]
-	if !cur.existed || seq > cur.seq {
-		b.guildChangelogSeen[guildID] = guildChangelogCursor{seq: seq, existed: true}
-	}
-	b.guildChangelogMu.Unlock()
-}
-
-func (b *Bot) rollbackGuildChangelogSeenMemory(guildID string, expectedSeq int64, prev guildChangelogCursor) {
-	b.guildChangelogMu.Lock()
-	b.guildChangelogGen++
-	if b.guildChangelogSeen != nil {
-		if cur, ok := b.guildChangelogSeen[guildID]; ok && cur.existed && cur.seq == expectedSeq {
-			if prev.existed {
-				b.guildChangelogSeen[guildID] = prev
-			} else {
-				delete(b.guildChangelogSeen, guildID)
-			}
-		}
-	}
-	b.guildChangelogMu.Unlock()
-}
-
-func (b *Bot) waitChangelogTasks(ctx context.Context) {
-	done := make(chan struct{})
-	go func() {
-		b.changelogWG.Wait()
-		close(done)
-	}()
-	timer := time.NewTimer(2 * time.Second)
-	defer timer.Stop()
-	select {
-	case <-done:
-	case <-ctx.Done():
-	case <-timer.C:
-	}
-}
-
-func localizeChangelogEntryView(loc i18n.Locale, ent store.ChangelogEntry) ttsui.ChangelogEntryView {
-	title := ent.TitleJA
-	lead := ent.LeadJA()
-	fallback := false
-	if loc == i18n.LocaleEN {
-		if strings.TrimSpace(ent.TitleEN) != "" {
-			title = ent.TitleEN
-		} else {
-			fallback = true
-		}
-		if enLead := ent.LeadEN(); enLead != "" {
-			lead = enLead
-		} else {
-			fallback = true
-		}
-	}
-	var pubAt time.Time
-	if ent.PublishedAt != nil {
-		pubAt = *ent.PublishedAt
-	} else {
-		pubAt = ent.UpdatedAt
-	}
-	return ttsui.ChangelogEntryView{
-		Slug:         ent.Slug,
-		Version:      ent.Version,
-		Categories:   append([]string(nil), ent.Categories...),
-		Title:        title,
-		Lead:         lead,
-		FallbackToJA: fallback,
-		PublishedAt:  pubAt,
-	}
-}
-
-func (b *Bot) listLocalizedChangelogViews(ctx context.Context, loc i18n.Locale) ([]ttsui.ChangelogEntryView, error) {
-	entries, _, err := b.listPublishedChangelogCached(ctx)
-	if err != nil {
-		return nil, err
-	}
-	views := make([]ttsui.ChangelogEntryView, 0, len(entries))
-	for _, ent := range entries {
-		views = append(views, localizeChangelogEntryView(loc, ent))
-	}
-	return views, nil
-}
-
-type joinChangelogPlan struct {
-	notice     *ttsui.JoinChangelogNotice
-	commit     func()
-	rollback   func()
-	needsWrite bool
-}
-
-// prepareJoinChangelogNotice determines whether unread notify_on_join release notes should be
-// attached to a /join control panel.
-//   - First-ever /join in a guild (no state row): returns no notice, records latestPublishSeq on commit.
-//   - Existing guild with seen < latestPublishSeq: attaches up to 3 unread notify_on_join items.
-//   - Already caught up or zero published entries: no notice and zero DB writes.
-func (b *Bot) prepareJoinChangelogNotice(ctx context.Context, guildID string, loc i18n.Locale) joinChangelogPlan {
-	if b.store == nil {
-		return joinChangelogPlan{}
-	}
-	entries, latestSeq, err := b.listPublishedChangelogCached(ctx)
-	if err != nil {
-		b.logger.Warn("failed to load published changelog for /join", slog.String("guild_id", guildID), slog.Any("err", err))
-		return joinChangelogPlan{}
-	}
-	if latestSeq <= 0 || len(entries) == 0 {
-		return joinChangelogPlan{}
-	}
-
-	prev, err := b.getGuildChangelogSeen(ctx, guildID)
-	if err != nil {
-		b.logger.Warn("failed to load guild changelog cursor for /join", slog.String("guild_id", guildID), slog.Any("err", err))
-		return joinChangelogPlan{}
-	}
-	if prev.existed && prev.seq >= latestSeq {
-		return joinChangelogPlan{}
-	}
-
-	commitDone := make(chan struct{})
-	var commitStarted atomic.Bool
-	var committed atomic.Bool
-	var aborted atomic.Bool
-
-	commit := func() {
-		if !commitStarted.CompareAndSwap(false, true) {
-			return
-		}
-		if aborted.Load() {
-			close(commitDone)
-			return
-		}
-		b.setGuildChangelogSeenMemory(guildID, latestSeq)
-		b.changelogWG.Add(1)
-		go func(gid string, seq int64) {
-			defer b.changelogWG.Done()
-			defer close(commitDone)
-			if aborted.Load() {
-				return
-			}
-			wCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-			defer cancel()
-			if wErr := b.store.UpsertGuildChangelogSeen(wCtx, gid, seq, b.nowFn().UTC()); wErr != nil {
-				b.logger.Warn("failed to persist guild changelog cursor", slog.String("guild_id", gid), slog.Int64("seq", seq), slog.Any("err", wErr))
-				return
-			}
-			committed.Store(true)
-		}(guildID, latestSeq)
-	}
-	rollback := func() {
-		aborted.Store(true)
-		b.rollbackGuildChangelogSeenMemory(guildID, latestSeq, prev)
-		if !commitStarted.Load() {
-			return
-		}
-		b.changelogWG.Add(1)
-		go func(gid string, expectedSeq int64, p guildChangelogCursor) {
-			defer b.changelogWG.Done()
-			<-commitDone
-			if !committed.Load() {
-				return
-			}
-			wCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-			defer cancel()
-			if rErr := b.store.RollbackGuildChangelogSeen(wCtx, gid, expectedSeq, p.seq, p.existed, b.nowFn().UTC()); rErr != nil {
-				b.logger.Warn("failed to rollback guild changelog cursor", slog.String("guild_id", gid), slog.Any("err", rErr))
-			}
-		}(guildID, latestSeq, prev)
-	}
-
-	if !prev.existed {
-		// New guild first /join: silently mark latest published entry as seen without spamming past history.
-		return joinChangelogPlan{
-			commit:     commit,
-			rollback:   rollback,
-			needsWrite: true,
-		}
-	}
-
-	matched := make([]ttsui.ChangelogEntryView, 0, ttsui.JoinChangelogMaxItems)
-	totalMatched := 0
-	for _, ent := range entries {
-		if !ent.NotifyOnJoin || ent.PublishSeq <= prev.seq {
-			continue
-		}
-		totalMatched++
-		if len(matched) < ttsui.JoinChangelogMaxItems {
-			matched = append(matched, localizeChangelogEntryView(loc, ent))
-		}
-	}
-	if totalMatched == 0 {
-		return joinChangelogPlan{
-			commit:     commit,
-			rollback:   rollback,
-			needsWrite: true,
-		}
-	}
-	return joinChangelogPlan{
-		notice: &ttsui.JoinChangelogNotice{
-			Entries:       matched,
-			OverflowCount: max(0, totalMatched-len(matched)),
-			ChangelogURL:  b.publicChangelogURL(),
-		},
-		commit:     commit,
-		rollback:   rollback,
-		needsWrite: true,
-	}
-}
-
 type changelogAPIError struct {
 	sentinel error
 	message  string
@@ -536,6 +209,56 @@ func mapStoreChangelogError(err error) error {
 		return changelogAPIError{sentinel: ErrChangelogBadRequest, message: msg}
 	}
 	return err
+}
+
+type changelogMutationOpts struct {
+	created           bool
+	transitioned      bool
+	notifyReview      bool
+	skipDiscordNotify bool
+}
+
+func (b *Bot) finishChangelogMutation(ctx context.Context, now time.Time, ent store.ChangelogEntry, opts changelogMutationOpts) (AdminChangelogMutationResponse, error) {
+	b.invalidateChangelogCache()
+
+	var (
+		crossposted bool
+		discordWarn string
+	)
+	if !opts.skipDiscordNotify {
+		if opts.transitioned {
+			ent, crossposted, discordWarn = b.postOrUpdateChangelogAnnouncement(ctx, ent, false)
+			if ent.ReviewMessageID != "" {
+				ent, _ = b.postOrUpdateChangelogReview(ctx, ent, "Web admin")
+			}
+		} else if opts.notifyReview && ent.Status == store.ChangelogStatusDraft {
+			ent, discordWarn = b.postOrUpdateChangelogReview(ctx, ent, "")
+		}
+	}
+
+	return b.buildChangelogMutationResponse(ctx, now, ent, opts.created, opts.transitioned, crossposted, discordWarn)
+}
+
+func (b *Bot) buildChangelogMutationResponse(
+	ctx context.Context,
+	now time.Time,
+	ent store.ChangelogEntry,
+	created, transitioned, crossposted bool,
+	discordWarn string,
+) (AdminChangelogMutationResponse, error) {
+	counts, err := b.store.CountChangelog(ctx)
+	if err != nil {
+		return AdminChangelogMutationResponse{}, err
+	}
+	return AdminChangelogMutationResponse{
+		Timestamp:               now.Format(time.RFC3339),
+		Created:                 created,
+		TransitionedToPublished: transitioned,
+		Crossposted:             crossposted,
+		DiscordWarning:          discordWarn,
+		Item:                    toAdminChangelogItem(ent),
+		Counts:                  counts,
+	}, nil
 }
 
 // AdminListChangelog returns changelog entries for OIDC-protected GET /v1/admin/changelog.
@@ -593,32 +316,11 @@ func (b *Bot) AdminCreateChangelog(ctx context.Context, req AdminChangelogUpsert
 	if err != nil {
 		return AdminChangelogMutationResponse{}, mapStoreChangelogError(err)
 	}
-	b.invalidateChangelogCache()
-
-	var (
-		crossposted bool
-		discordWarn string
-	)
-	transitioned := created.Status == store.ChangelogStatusPublished
-	if transitioned {
-		created, crossposted, discordWarn = b.postOrUpdateChangelogAnnouncement(ctx, created, false)
-	} else if req.NotifyReview && created.Status == store.ChangelogStatusDraft {
-		created, discordWarn = b.postOrUpdateChangelogReview(ctx, created, "")
-	}
-
-	counts, err := b.store.CountChangelog(ctx)
-	if err != nil {
-		return AdminChangelogMutationResponse{}, err
-	}
-	return AdminChangelogMutationResponse{
-		Timestamp:               now.Format(time.RFC3339),
-		Created:                 true,
-		TransitionedToPublished: transitioned,
-		Crossposted:             crossposted,
-		DiscordWarning:          discordWarn,
-		Item:                    toAdminChangelogItem(created),
-		Counts:                  counts,
-	}, nil
+	return b.finishChangelogMutation(ctx, now, created, changelogMutationOpts{
+		created:      true,
+		transitioned: created.Status == store.ChangelogStatusPublished,
+		notifyReview: req.NotifyReview,
+	})
 }
 
 // AdminUpsertChangelogBySlug creates or updates a changelog entry idempotently by version/slug.
@@ -627,7 +329,6 @@ func (b *Bot) AdminUpsertChangelogBySlug(ctx context.Context, slug string, req A
 	if b.store == nil {
 		return AdminChangelogMutationResponse{}, ErrChangelogBadRequest
 	}
-
 	entry, created, prevStatus, err := b.store.UpsertChangelogBySlug(ctx, slug, store.ChangelogSlugUpsertInput{
 		Categories:        req.Categories,
 		Status:            req.Status,
@@ -643,35 +344,11 @@ func (b *Bot) AdminUpsertChangelogBySlug(ctx context.Context, slug string, req A
 	if err != nil {
 		return AdminChangelogMutationResponse{}, mapStoreChangelogError(err)
 	}
-	b.invalidateChangelogCache()
-
-	var (
-		crossposted bool
-		discordWarn string
-	)
-	transitioned := prevStatus != store.ChangelogStatusPublished && entry.Status == store.ChangelogStatusPublished
-	if transitioned {
-		entry, crossposted, discordWarn = b.postOrUpdateChangelogAnnouncement(ctx, entry, false)
-		if entry.ReviewMessageID != "" {
-			entry, _ = b.postOrUpdateChangelogReview(ctx, entry, "Web admin")
-		}
-	} else if req.NotifyReview && entry.Status == store.ChangelogStatusDraft {
-		entry, discordWarn = b.postOrUpdateChangelogReview(ctx, entry, "")
-	}
-
-	counts, err := b.store.CountChangelog(ctx)
-	if err != nil {
-		return AdminChangelogMutationResponse{}, err
-	}
-	return AdminChangelogMutationResponse{
-		Timestamp:               now.Format(time.RFC3339),
-		Created:                 created,
-		TransitionedToPublished: transitioned,
-		Crossposted:             crossposted,
-		DiscordWarning:          discordWarn,
-		Item:                    toAdminChangelogItem(entry),
-		Counts:                  counts,
-	}, nil
+	return b.finishChangelogMutation(ctx, now, entry, changelogMutationOpts{
+		created:      created,
+		transitioned: prevStatus != store.ChangelogStatusPublished && entry.Status == store.ChangelogStatusPublished,
+		notifyReview: req.NotifyReview,
+	})
 }
 
 // AdminUpdateChangelog partially updates an existing changelog entry by ID.
@@ -715,33 +392,10 @@ func (b *Bot) AdminUpdateChangelog(ctx context.Context, id int64, req AdminChang
 	if updated == nil {
 		return AdminChangelogMutationResponse{}, ErrChangelogNotFound
 	}
-	b.invalidateChangelogCache()
-
-	resultEnt := *updated
-	var (
-		crossposted bool
-		discordWarn string
-	)
-	transitioned := prevStatus != store.ChangelogStatusPublished && resultEnt.Status == store.ChangelogStatusPublished
-	if !req.SkipDiscordNotify && transitioned {
-		resultEnt, crossposted, discordWarn = b.postOrUpdateChangelogAnnouncement(ctx, resultEnt, false)
-		if resultEnt.ReviewMessageID != "" {
-			resultEnt, _ = b.postOrUpdateChangelogReview(ctx, resultEnt, "Web admin")
-		}
-	}
-
-	counts, err := b.store.CountChangelog(ctx)
-	if err != nil {
-		return AdminChangelogMutationResponse{}, err
-	}
-	return AdminChangelogMutationResponse{
-		Timestamp:               now.Format(time.RFC3339),
-		TransitionedToPublished: transitioned,
-		Crossposted:             crossposted,
-		DiscordWarning:          discordWarn,
-		Item:                    toAdminChangelogItem(resultEnt),
-		Counts:                  counts,
-	}, nil
+	return b.finishChangelogMutation(ctx, now, *updated, changelogMutationOpts{
+		transitioned:      prevStatus != store.ChangelogStatusPublished && updated.Status == store.ChangelogStatusPublished,
+		skipDiscordNotify: req.SkipDiscordNotify,
+	})
 }
 
 // AdminSyncChangelogDiscord explicitly edits the existing official #announcements Discord message
@@ -766,17 +420,7 @@ func (b *Bot) AdminSyncChangelogDiscord(ctx context.Context, id int64) (AdminCha
 	}
 	syncedEnt, crossposted, warn := b.postOrUpdateChangelogAnnouncement(ctx, *ent, true)
 	b.invalidateChangelogCache()
-	counts, err := b.store.CountChangelog(ctx)
-	if err != nil {
-		return AdminChangelogMutationResponse{}, err
-	}
-	return AdminChangelogMutationResponse{
-		Timestamp:      now.Format(time.RFC3339),
-		Crossposted:    crossposted,
-		DiscordWarning: warn,
-		Item:           toAdminChangelogItem(syncedEnt),
-		Counts:         counts,
-	}, nil
+	return b.buildChangelogMutationResponse(ctx, now, syncedEnt, false, false, crossposted, warn)
 }
 
 // AdminNotifyChangelogDraftFailure posts a Gemini draft generation failure alert to the official review channel.

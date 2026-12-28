@@ -250,23 +250,23 @@ func TestComponentsV2CardsAndModalsConstraints(t *testing.T) {
 	}{
 		{
 			name:      "join panel with avatar",
-			comps:     ttsui.BuildJoinPanelComponents(i18n.LocaleJA, 200, 300, toGuildSettingsView(cfg), avatar, nil),
+			comps:     ttsui.BuildJoinPanelComponents(i18n.LocaleJA, 200, 300, cfg, avatar, nil),
 			wantTypes: []string{`"type":25`, `"type":26`, `"type":11`, `"size":4`, ttsui.CustomIDJoinOpenVoice, ttsui.CustomIDJoinSkipAll, ttsui.CustomIDJoinOpenChangelog},
 		},
 		{
 			name:      "join panel without avatar omits Section",
-			comps:     ttsui.BuildJoinPanelComponents(i18n.LocaleJA, 200, 300, toGuildSettingsView(cfg), "", nil),
+			comps:     ttsui.BuildJoinPanelComponents(i18n.LocaleJA, 200, 300, cfg, "", nil),
 			wantTypes: []string{`"type":25`, `"type":26`, ttsui.CustomIDJoinOpenVoice},
 			noSection: true,
 		},
 		{
 			name:      "voice card with avatar",
-			comps:     ttsui.BuildVoiceCard(i18n.LocaleJA, req, toGuildSettingsView(cfg), "guild_override", "メイ（ノーマル）", avatar, "", voiceOpts, nil, 0, nil),
+			comps:     ttsui.BuildVoiceCard(i18n.LocaleJA, req, cfg, "guild_override", "メイ（ノーマル）", avatar, "", voiceOpts, nil, 0, nil),
 			wantTypes: []string{`"type":24`, `"type":25`, `"type":26`, `"type":11`},
 		},
 		{
 			name:      "voice card without avatar omits Section",
-			comps:     ttsui.BuildVoiceCard(i18n.LocaleJA, req, toGuildSettingsView(cfg), "global_pref", "メイ（ノーマル）", "", "", voiceOpts, nil, 0, nil),
+			comps:     ttsui.BuildVoiceCard(i18n.LocaleJA, req, cfg, "global_pref", "メイ（ノーマル）", "", "", voiceOpts, nil, 0, nil),
 			wantTypes: []string{`"type":24`, `"type":25`, `"type":26`},
 			noSection: true,
 		},
@@ -275,7 +275,7 @@ func TestComponentsV2CardsAndModalsConstraints(t *testing.T) {
 			comps: ttsui.BuildVoiceCard(
 				i18n.LocaleJA,
 				speech.SynthesisRequest{Provider: speech.ProviderVoicevox, StyleID: 3, SpeedScale: 1.0, PitchScale: 0.075},
-				toGuildSettingsView(cfg), "global_pref", "ずんだもん（ノーマル） (ID: 3)", avatar, "",
+				cfg, "global_pref", "ずんだもん（ノーマル） (ID: 3)", avatar, "",
 				[]discord.StringSelectMenuOption{discord.NewStringSelectMenuOption("ノーマル", "3").WithDefault(true)},
 				[]discord.StringSelectMenuOption{discord.NewStringSelectMenuOption("ずんだもん", "3").WithDefault(true)},
 				30,
@@ -290,27 +290,27 @@ func TestComponentsV2CardsAndModalsConstraints(t *testing.T) {
 		},
 		{
 			name:      "dict list member allowed",
-			comps:     ttsui.BuildDictListComponents(i18n.LocaleJA, toDictEntryViews(manyEntries[:5]), 0, false, true, ""),
+			comps:     ttsui.BuildDictListComponents(i18n.LocaleJA, manyEntries[:5], 0, false, true, ""),
 			wantTypes: []string{`"type":24`, `"type":25`, `"type":26`, ttsui.CustomIDDictAddPrefix},
 		},
 		{
 			name:      "dict list member readonly",
-			comps:     ttsui.BuildDictListComponents(i18n.LocaleJA, toDictEntryViews(manyEntries[:5]), 0, false, false, ""),
+			comps:     ttsui.BuildDictListComponents(i18n.LocaleJA, manyEntries[:5], 0, false, false, ""),
 			wantTypes: []string{`"type":24`},
 		},
 		{
 			name:      "dict list 25 entries page 1",
-			comps:     ttsui.BuildDictListComponents(i18n.LocaleJA, toDictEntryViews(manyEntries), 1, true, true, ""),
+			comps:     ttsui.BuildDictListComponents(i18n.LocaleJA, manyEntries, 1, true, true, ""),
 			wantTypes: []string{`"type":24`, `"type":25`, `"type":26`},
 		},
 		{
 			name:      "settings card admin",
-			comps:     ttsui.BuildSettingsCard(i18n.LocaleJA, toGuildSettingsView(cfg), "メイ（ノーマル）", avatar, true, "", voiceOpts, nil, 0, nil),
+			comps:     ttsui.BuildSettingsCard(i18n.LocaleJA, cfg, "メイ（ノーマル）", avatar, true, "", voiceOpts, nil, 0, nil),
 			wantTypes: []string{`"type":11`, `"size":4`},
 		},
 		{
 			name:      "settings card readonly no avatar",
-			comps:     ttsui.BuildSettingsCard(i18n.LocaleJA, toGuildSettingsView(cfg), "メイ（ノーマル）", "", false, "", voiceOpts, nil, 0, nil),
+			comps:     ttsui.BuildSettingsCard(i18n.LocaleJA, cfg, "メイ（ノーマル）", "", false, "", voiceOpts, nil, 0, nil),
 			noSection: true,
 		},
 		{
@@ -353,7 +353,7 @@ func TestComponentsV2CardsAndModalsConstraints(t *testing.T) {
 	modals := []discord.ModalCreate{
 		ttsui.BuildVoiceEditModal(i18n.LocaleJA, req, "global", voiceOpts),
 		ttsui.BuildVoiceEditModal(i18n.LocaleJA, speech.SynthesisRequest{Provider: speech.ProviderVoicevox, StyleID: 3, SpeedScale: 1.0}, "guild", voiceOpts),
-		ttsui.BuildSettingsEditModal(i18n.LocaleJA, toGuildSettingsView(cfg), voiceOpts),
+		ttsui.BuildSettingsEditModal(i18n.LocaleJA, cfg, voiceOpts),
 		ttsui.BuildDictAddModal(i18n.LocaleJA, 0, true),
 		ttsui.BuildDictAddModal(i18n.LocaleJA, 0, false),
 		ttsui.BuildDictRemoveModal(i18n.LocaleJA, 0),
@@ -448,14 +448,14 @@ func TestParseVoiceSelectionAndValidationAndAutocomplete(t *testing.T) {
 	// M-4: VOICEVOX rejects out-of-range pitch and any alpha rather than silently rounding/dropping.
 	badPitch := 1.0
 	alpha := 0.55
-	if _, _, err := validateVoiceSetParams(speech.ProviderVoicevox, &badPitch, nil); err == nil {
+	if _, _, err := validateVoiceSetParams(i18n.LocaleJA, speech.ProviderVoicevox, &badPitch, nil); err == nil {
 		t.Fatal("M-4: expected VOICEVOX pitch > 0.15 rejected")
 	}
-	if _, _, err := validateVoiceSetParams(speech.ProviderVoicevox, nil, &alpha); err == nil {
+	if _, _, err := validateVoiceSetParams(i18n.LocaleJA, speech.ProviderVoicevox, nil, &alpha); err == nil {
 		t.Fatal("M-4: expected VOICEVOX alpha rejected")
 	}
 	okPitch := 0.10
-	if p, a, err := validateVoiceSetParams(speech.ProviderVoicevox, &okPitch, nil); err != nil || p != 0.10 || a != nil {
+	if p, a, err := validateVoiceSetParams(i18n.LocaleJA, speech.ProviderVoicevox, &okPitch, nil); err != nil || p != 0.10 || a != nil {
 		t.Fatalf("expected valid VOICEVOX pitch accepted, got p=%v a=%v err=%v", p, a, err)
 	}
 
@@ -1139,19 +1139,19 @@ func TestChibiTTSValidationSelectionAndResolution(t *testing.T) {
 	// Pitch bounds [-6.0, +6.0] accepted; out-of-range and alpha rejected.
 	for _, p := range []float64{-6.0, 0.0, 3.5, 6.0} {
 		val := p
-		gotPitch, gotAlpha, err := validateVoiceSetParams(speech.ProviderChibi, &val, nil)
+		gotPitch, gotAlpha, err := validateVoiceSetParams(i18n.LocaleJA, speech.ProviderChibi, &val, nil)
 		if err != nil || gotPitch != p || gotAlpha != nil {
 			t.Fatalf("validateVoiceSetParams(chibi, %v) = (%v, %v, %v), want (%v, nil, nil)", p, gotPitch, gotAlpha, err, p)
 		}
 	}
 	for _, bad := range []float64{-6.1, 6.1, 12.0} {
 		val := bad
-		if _, _, err := validateVoiceSetParams(speech.ProviderChibi, &val, nil); err == nil {
+		if _, _, err := validateVoiceSetParams(i18n.LocaleJA, speech.ProviderChibi, &val, nil); err == nil {
 			t.Fatalf("expected Chibi pitch %v rejected", bad)
 		}
 	}
 	alpha := 0.55
-	if _, _, err := validateVoiceSetParams(speech.ProviderChibi, nil, &alpha); err == nil {
+	if _, _, err := validateVoiceSetParams(i18n.LocaleJA, speech.ProviderChibi, nil, &alpha); err == nil {
 		t.Fatal("expected alpha rejected for Chibi-TTS")
 	}
 
@@ -1287,17 +1287,17 @@ func TestChibiTTSComponentsV2AndModals(t *testing.T) {
 	}{
 		{
 			name:  "voice card chibi",
-			comps: ttsui.BuildVoiceCard(i18n.LocaleJA, req, toGuildSettingsView(cfg), "global_pref", "ヤマト（男性・標準）", avatar, "", voiceOpts, nil, 0, nil),
+			comps: ttsui.BuildVoiceCard(i18n.LocaleJA, req, cfg, "global_pref", "ヤマト（男性・標準）", avatar, "", voiceOpts, nil, 0, nil),
 			must:  []string{"Chibi-TTS", ttsui.CustomIDVoiceSelectProvider, ttsui.CustomIDVoiceSelect},
 		},
 		{
 			name:  "settings card chibi admin",
-			comps: ttsui.BuildSettingsCard(i18n.LocaleJA, toGuildSettingsView(cfg), "ヤマト（男性・標準）", avatar, true, "", voiceOpts, nil, 0, nil),
+			comps: ttsui.BuildSettingsCard(i18n.LocaleJA, cfg, "ヤマト（男性・標準）", avatar, true, "", voiceOpts, nil, 0, nil),
 			must:  []string{"Chibi-TTS", ttsui.CustomIDSettingsSelectProvider, ttsui.CustomIDSettingsSelectVoice},
 		},
 		{
 			name:  "settings card chibi readonly",
-			comps: ttsui.BuildSettingsCard(i18n.LocaleJA, toGuildSettingsView(cfg), "ヤマト（男性・標準）", avatar, false, "", voiceOpts, nil, 0, nil),
+			comps: ttsui.BuildSettingsCard(i18n.LocaleJA, cfg, "ヤマト（男性・標準）", avatar, false, "", voiceOpts, nil, 0, nil),
 			must:  []string{"Chibi-TTS"},
 		},
 	}
@@ -1342,7 +1342,7 @@ func TestChibiTTSComponentsV2AndModals(t *testing.T) {
 		}
 	}
 
-	settingsModal := ttsui.BuildSettingsEditModal(i18n.LocaleJA, toGuildSettingsView(cfg), voiceOpts)
+	settingsModal := ttsui.BuildSettingsEditModal(i18n.LocaleJA, cfg, voiceOpts)
 	settingsModalRaw, err := json.Marshal(settingsModal)
 	if err != nil {
 		t.Fatalf("marshal settings modal: %v", err)
@@ -1852,11 +1852,11 @@ func TestCrossEngineVoiceSearchAndPatch(t *testing.T) {
 	}
 
 	// Parse prefixed, display-name, and speaker-name inputs.
-	prov, vID, sID, _, err := b.parseCrossEngineVoiceSelection("chibi:yamato")
+	prov, vID, sID, _, err := b.parseCrossEngineVoiceSelection(i18n.LocaleJA, "chibi:yamato")
 	if err != nil || prov != speech.ProviderChibi || vID != "yamato" {
 		t.Fatalf("parse chibi:yamato failed: prov=%s vID=%s err=%v", prov, vID, err)
 	}
-	prov, _, sID, _, err = b.parseCrossEngineVoiceSelection("ずんだもん")
+	prov, _, sID, _, err = b.parseCrossEngineVoiceSelection(i18n.LocaleJA, "ずんだもん")
 	if err != nil || prov != speech.ProviderVoicevox || sID != 3 {
 		t.Fatalf("parse speaker name failed: prov=%s sID=%d err=%v", prov, sID, err)
 	}
@@ -1870,7 +1870,7 @@ func TestCrossEngineVoiceSearchAndPatch(t *testing.T) {
 		t.Fatal(err)
 	}
 	newVoice := "chibi:yamato"
-	updated, _, src, notice, err := b.patchUserVoice(ctx, "g-patch", "u-patch", &newVoice, nil)
+	updated, _, src, notice, err := b.patchUserVoice(ctx, i18n.LocaleJA, "g-patch", "u-patch", &newVoice, nil)
 	if err != nil {
 		t.Fatalf("patchUserVoice voice only: %v", err)
 	}
@@ -1880,7 +1880,7 @@ func TestCrossEngineVoiceSearchAndPatch(t *testing.T) {
 
 	// Patch speed only preserves voice and pitch.
 	newSpeed := 1.55
-	updated2, _, _, _, err := b.patchUserVoice(ctx, "g-patch", "u-patch", nil, &newSpeed)
+	updated2, _, _, _, err := b.patchUserVoice(ctx, i18n.LocaleJA, "g-patch", "u-patch", nil, &newSpeed)
 	if err != nil {
 		t.Fatalf("patchUserVoice speed only: %v", err)
 	}
@@ -1901,11 +1901,11 @@ func TestDictMemberPermissionsAndAutocomplete(t *testing.T) {
 	b := NewBot(Config{}, st, nil, nil)
 	defer func() { _ = b.Shutdown(ctx) }()
 
-	plain, err := b.saveDictEntry(ctx, "g-dict", "u1", "VRChat", "ブイアールチャット", false, 100)
+	plain, err := b.saveDictEntry(ctx, i18n.LocaleJA, "g-dict", "u1", "VRChat", "ブイアールチャット", false, 100)
 	if err != nil {
 		t.Fatalf("save plain dict entry: %v", err)
 	}
-	regexEnt, err := b.saveDictEntry(ctx, "g-dict", "admin", `w{3,}`, "わらわら", true, 200)
+	regexEnt, err := b.saveDictEntry(ctx, i18n.LocaleJA, "g-dict", "admin", `w{3,}`, "わらわら", true, 200)
 	if err != nil {
 		t.Fatalf("save regex dict entry: %v", err)
 	}
@@ -1915,22 +1915,22 @@ func TestDictMemberPermissionsAndAutocomplete(t *testing.T) {
 	}
 
 	// Regular member can remove plain word by name or ID.
-	if got, errMsg := b.resolveDictRemovalTarget(entries, "VRChat", false); errMsg != "" || got == nil || got.EntryID != plain.EntryID {
+	if got, errMsg := b.resolveDictRemovalTarget(i18n.LocaleJA, entries, "VRChat", false); errMsg != "" || got == nil || got.EntryID != plain.EntryID {
 		t.Fatalf("member remove plain by word failed: got=%+v errMsg=%q", got, errMsg)
 	}
-	if got, errMsg := b.resolveDictRemovalTarget(entries, fmt.Sprintf("#%d", plain.EntryID), false); errMsg != "" || got == nil || got.EntryID != plain.EntryID {
+	if got, errMsg := b.resolveDictRemovalTarget(i18n.LocaleJA, entries, fmt.Sprintf("#%d", plain.EntryID), false); errMsg != "" || got == nil || got.EntryID != plain.EntryID {
 		t.Fatalf("member remove plain by #id failed: got=%+v errMsg=%q", got, errMsg)
 	}
 	// Regular member CANNOT remove regex rule.
 	wantRegexPerm := i18n.Catalog(i18n.LocaleJA).ErrDictRegexPerm
-	if got, errMsg := b.resolveDictRemovalTarget(entries, regexEnt.Pattern, false); got != nil || errMsg != wantRegexPerm {
+	if got, errMsg := b.resolveDictRemovalTarget(i18n.LocaleJA, entries, regexEnt.Pattern, false); got != nil || errMsg != wantRegexPerm {
 		t.Fatalf("expected member regex delete rejected, got=%+v errMsg=%q", got, errMsg)
 	}
-	if got, errMsg := b.resolveDictRemovalTarget(entries, strconv.FormatInt(regexEnt.EntryID, 10), false); got != nil || errMsg != wantRegexPerm {
+	if got, errMsg := b.resolveDictRemovalTarget(i18n.LocaleJA, entries, strconv.FormatInt(regexEnt.EntryID, 10), false); got != nil || errMsg != wantRegexPerm {
 		t.Fatalf("expected member regex delete by ID rejected, got=%+v errMsg=%q", got, errMsg)
 	}
 	// Admin CAN remove regex rule.
-	if got, errMsg := b.resolveDictRemovalTarget(entries, regexEnt.Pattern, true); errMsg != "" || got == nil || got.EntryID != regexEnt.EntryID {
+	if got, errMsg := b.resolveDictRemovalTarget(i18n.LocaleJA, entries, regexEnt.Pattern, true); errMsg != "" || got == nil || got.EntryID != regexEnt.EntryID {
 		t.Fatalf("expected admin regex delete allowed, got=%+v errMsg=%q", got, errMsg)
 	}
 }
@@ -2096,7 +2096,7 @@ func TestLazyRandomVoiceAssignmentImmutabilityOverrideAndReroll(t *testing.T) {
 	}
 
 	// Reroll picks a different voice and keeps IsAuto=true when no manual global pref exists.
-	rerolled, _, srcReroll, notice, err := b.rerollUserRandomVoice(ctx, guildID, "u1")
+	rerolled, _, srcReroll, notice, err := b.rerollUserRandomVoice(ctx, i18n.LocaleJA, guildID, "u1")
 	if err != nil || srcReroll != "guild_auto_assigned" || rerolled.VoiceID == u1Voice || !strings.Contains(notice, "引き直しました") {
 		t.Fatalf("unexpected reroll result: voice=%q (was %q) src=%q notice=%q err=%v", rerolled.VoiceID, u1Voice, srcReroll, notice, err)
 	}
@@ -2104,7 +2104,7 @@ func TestLazyRandomVoiceAssignmentImmutabilityOverrideAndReroll(t *testing.T) {
 	// BOT-09: Manual /voice override for a guild_auto_assigned user saves scoped to the current guild
 	// (guild_override, IsAuto=false) without silently overwriting global guild_id="".
 	manualVoice := "chibi:yamato"
-	_, _, srcManual, _, err := b.patchUserVoice(ctx, guildID, "u2", &manualVoice, nil)
+	_, _, srcManual, _, err := b.patchUserVoice(ctx, i18n.LocaleJA, guildID, "u2", &manualVoice, nil)
 	if err != nil || srcManual != "guild_override" {
 		t.Fatalf("manual patch for guild_auto_assigned user failed: src=%q err=%v", srcManual, err)
 	}
@@ -2137,7 +2137,7 @@ func TestLazyRandomVoiceAssignmentImmutabilityOverrideAndReroll(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	uGlobReroll, _, srcUGlobReroll, _, err := b.rerollUserRandomVoice(ctx, guildID, "u-global")
+	uGlobReroll, _, srcUGlobReroll, _, err := b.rerollUserRandomVoice(ctx, i18n.LocaleJA, guildID, "u-global")
 	if err != nil || srcUGlobReroll != "guild_override" || uGlobReroll.Provider != speech.ProviderOpenJTalk {
 		t.Fatalf("expected guild_override on reroll with manual global pref, got req=%+v src=%q err=%v", uGlobReroll, srcUGlobReroll, err)
 	}
@@ -2147,7 +2147,7 @@ func TestLazyRandomVoiceAssignmentImmutabilityOverrideAndReroll(t *testing.T) {
 	}
 
 	// Card renders (自動割り当て) indicator and reroll button.
-	card := ttsui.BuildVoiceCard(i18n.LocaleJA, rerolled, toGuildSettingsView(cfg), "guild_auto_assigned", "メイ（ノーマル）", "", "", nil, nil, 0, nil)
+	card := ttsui.BuildVoiceCard(i18n.LocaleJA, rerolled, cfg, "guild_auto_assigned", "メイ（ノーマル）", "", "", nil, nil, 0, nil)
 	rawCard, _ := json.Marshal(card)
 	if !strings.Contains(string(rawCard), "自動割り当て") || !strings.Contains(string(rawCard), ttsui.CustomIDVoiceReroll) {
 		t.Fatalf("expected voice card to show auto-assign indicator and reroll button: %s", string(rawCard))
@@ -2216,17 +2216,17 @@ func TestFeedbackSubmissionValidationCooldownAndAdminAPI(t *testing.T) {
 	})
 
 	// Too short rejected without setting cooldown.
-	if _, msg, err := b.submitFeedback(ctx, guildID, userID, "alice", store.FeedbackCategoryBug, "abc"); err != nil || !strings.Contains(msg, "5 文字以上") {
+	if _, msg, err := b.submitFeedback(ctx, i18n.LocaleJA, guildID, userID, "alice", store.FeedbackCategoryBug, "abc"); err != nil || !strings.Contains(msg, "5 文字以上") {
 		t.Fatalf("expected short feedback rejected, got msg=%q err=%v", msg, err)
 	}
 
 	// Too long (> 2000 runes) rejected without setting cooldown.
-	if _, msg, err := b.submitFeedback(ctx, guildID, userID, "alice", store.FeedbackCategoryBug, strings.Repeat("あ", store.MaxFeedbackMessageRunes+1)); err != nil || !strings.Contains(msg, "2000 文字以内") {
+	if _, msg, err := b.submitFeedback(ctx, i18n.LocaleJA, guildID, userID, "alice", store.FeedbackCategoryBug, strings.Repeat("あ", store.MaxFeedbackMessageRunes+1)); err != nil || !strings.Contains(msg, "2000 文字以内") {
 		t.Fatalf("expected oversized feedback rejected, got msg=%q err=%v", msg, err)
 	}
 
 	// Valid Markdown submission with CRLF newlines succeeds and normalizes line endings.
-	saved, msg, err := b.submitFeedback(ctx, guildID, userID, "Alice (@alice)", store.FeedbackCategoryBug, "## 再現手順\r\n- VC 切断後に再接続ができません\r\n`err`")
+	saved, msg, err := b.submitFeedback(ctx, i18n.LocaleJA, guildID, userID, "Alice (@alice)", store.FeedbackCategoryBug, "## 再現手順\r\n- VC 切断後に再接続ができません\r\n`err`")
 	if err != nil || saved.ID <= 0 || !strings.Contains(msg, "送信しました") {
 		t.Fatalf("expected feedback saved, got saved=%+v msg=%q err=%v", saved, msg, err)
 	}
@@ -2235,13 +2235,13 @@ func TestFeedbackSubmissionValidationCooldownAndAdminAPI(t *testing.T) {
 	}
 
 	// Immediate second submission hits 30s cooldown.
-	if _, msg2, err := b.submitFeedback(ctx, guildID, userID, "Alice (@alice)", store.FeedbackCategoryFeature, "別のフィードバック本文です"); err != nil || !strings.Contains(msg2, "お待ちください") {
+	if _, msg2, err := b.submitFeedback(ctx, i18n.LocaleJA, guildID, userID, "Alice (@alice)", store.FeedbackCategoryFeature, "別のフィードバック本文です"); err != nil || !strings.Contains(msg2, "お待ちください") {
 		t.Fatalf("expected cooldown message, got msg=%q err=%v", msg2, err)
 	}
 
 	// After 31 seconds cooldown expires.
 	now = now.Add(31 * time.Second)
-	saved2, _, err := b.submitFeedback(ctx, guildID, userID, "Alice (@alice)", store.FeedbackCategoryFeature, "別のフィードバック本文です")
+	saved2, _, err := b.submitFeedback(ctx, i18n.LocaleJA, guildID, userID, "Alice (@alice)", store.FeedbackCategoryFeature, "別のフィードバック本文です")
 	if err != nil || saved2.ID <= saved.ID {
 		t.Fatalf("expected second feedback saved after cooldown, got %+v err=%v", saved2, err)
 	}
@@ -2268,13 +2268,13 @@ func TestTTSRejectsNaNAndInfParams(t *testing.T) {
 	t.Parallel()
 	nan := math.NaN()
 	inf := math.Inf(1)
-	if _, _, err := validateVoiceSetParams(speech.ProviderOpenJTalk, &nan, nil); err == nil {
+	if _, _, err := validateVoiceSetParams(i18n.LocaleJA, speech.ProviderOpenJTalk, &nan, nil); err == nil {
 		t.Fatal("expected NaN pitch rejected")
 	}
-	if _, _, err := validateVoiceSetParams(speech.ProviderOpenJTalk, &inf, nil); err == nil {
+	if _, _, err := validateVoiceSetParams(i18n.LocaleJA, speech.ProviderOpenJTalk, &inf, nil); err == nil {
 		t.Fatal("expected Inf pitch rejected")
 	}
-	if _, _, err := validateVoiceSetParams(speech.ProviderOpenJTalk, nil, &nan); err == nil {
+	if _, _, err := validateVoiceSetParams(i18n.LocaleJA, speech.ProviderOpenJTalk, nil, &nan); err == nil {
 		t.Fatal("expected NaN alpha rejected")
 	}
 
@@ -2287,10 +2287,10 @@ func TestTTSRejectsNaNAndInfParams(t *testing.T) {
 	b := NewBot(Config{Voicevox: VoicevoxConfig{Mode: speech.VoicevoxModeRemote}}, st, nil, nil)
 	defer func() { _ = b.Shutdown(ctx) }()
 
-	if _, _, _, _, err := b.patchUserVoice(ctx, "g1", "u1", nil, &nan); err == nil {
+	if _, _, _, _, err := b.patchUserVoice(ctx, i18n.LocaleJA, "g1", "u1", nil, &nan); err == nil {
 		t.Fatal("expected NaN speed rejected by patchUserVoice")
 	}
-	if _, _, _, _, err := b.patchUserVoice(ctx, "g1", "u1", nil, &inf); err == nil {
+	if _, _, _, _, err := b.patchUserVoice(ctx, i18n.LocaleJA, "g1", "u1", nil, &inf); err == nil {
 		t.Fatal("expected Inf speed rejected by patchUserVoice")
 	}
 }

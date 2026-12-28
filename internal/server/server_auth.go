@@ -31,17 +31,29 @@ func (s *Server) logAuthWarnRateLimited(msg string, path string, err error) {
 	}
 }
 
+func (s *Server) recordAuthFailure(r *http.Request, code string) {
+	if tr := s.secTracker.Load(); tr != nil {
+		tr.RecordHTTPAuthFailure(r.URL.Path, code)
+	}
+}
+
+func (s *Server) requireBearerToken(w http.ResponseWriter, r *http.Request) (string, bool) {
+	token, ok := extractBearerToken(r)
+	if !ok {
+		s.recordAuthFailure(r, "missing_bearer")
+		writeJSONError(w, http.StatusUnauthorized, "missing_bearer", "Authorization: Bearer token is required")
+		return "", false
+	}
+	return token, true
+}
+
 func (s *Server) authenticateAdminOIDC(w http.ResponseWriter, r *http.Request) bool {
 	if s.cfg.OIDCVerifier == nil {
 		writeJSONError(w, http.StatusServiceUnavailable, "oidc_unavailable", "OIDC authentication is not configured")
 		return false
 	}
-	token, ok := extractBearerToken(r)
+	token, ok := s.requireBearerToken(w, r)
 	if !ok {
-		if tr := s.secTracker.Load(); tr != nil {
-			tr.RecordHTTPAuthFailure(r.URL.Path, "missing_bearer")
-		}
-		writeJSONError(w, http.StatusUnauthorized, "missing_bearer", "Authorization: Bearer token is required")
 		return false
 	}
 	if _, err := s.cfg.OIDCVerifier.Verify(r.Context(), token); err != nil {
@@ -50,9 +62,7 @@ func (s *Server) authenticateAdminOIDC(w http.ResponseWriter, r *http.Request) b
 			writeJSONError(w, http.StatusServiceUnavailable, "jwks_unavailable", "OIDC verification temporarily unavailable")
 			return false
 		}
-		if tr := s.secTracker.Load(); tr != nil {
-			tr.RecordHTTPAuthFailure(r.URL.Path, "invalid_token")
-		}
+		s.recordAuthFailure(r, "invalid_token")
 		s.logAuthWarnRateLimited("admin oidc auth rejected", r.URL.Path, err)
 		writeJSONError(w, http.StatusUnauthorized, "invalid_token", "OIDC authorization failed")
 		return false
@@ -67,12 +77,8 @@ func (s *Server) authenticateTelemetry(w http.ResponseWriter, r *http.Request) b
 		writeJSONError(w, http.StatusServiceUnavailable, "auth_unavailable", "telemetry authentication is not configured")
 		return false
 	}
-	token, ok := extractBearerToken(r)
+	token, ok := s.requireBearerToken(w, r)
 	if !ok {
-		if tr := s.secTracker.Load(); tr != nil {
-			tr.RecordHTTPAuthFailure(r.URL.Path, "missing_bearer")
-		}
-		writeJSONError(w, http.StatusUnauthorized, "missing_bearer", "Authorization: Bearer token is required")
 		return false
 	}
 	if s.cfg.OIDCVerifier != nil {
@@ -93,9 +99,7 @@ func (s *Server) authenticateTelemetry(w http.ResponseWriter, r *http.Request) b
 		}
 		return true
 	}
-	if tr := s.secTracker.Load(); tr != nil {
-		tr.RecordHTTPAuthFailure(r.URL.Path, "invalid_token")
-	}
+	s.recordAuthFailure(r, "invalid_token")
 	writeJSONError(w, http.StatusUnauthorized, "invalid_token", "telemetry authorization failed")
 	return false
 }

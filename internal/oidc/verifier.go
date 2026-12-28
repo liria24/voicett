@@ -17,6 +17,7 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -294,7 +295,7 @@ func (v *Verifier) validateClaims(c jwtClaims) (VerifiedClaims, error) {
 	}
 
 	auds, err := parseAudiences(c.Aud)
-	if err != nil || !containsString(auds, v.audience) {
+	if err != nil || !slices.Contains(auds, v.audience) {
 		return VerifiedClaims{}, fmt.Errorf("%w: audience mismatch", ErrInvalidClaims)
 	}
 
@@ -351,15 +352,6 @@ func parseAudiences(raw json.RawMessage) ([]string, error) {
 		return list, nil
 	}
 	return nil, errors.New("invalid aud format")
-}
-
-func containsString(list []string, target string) bool {
-	for _, item := range list {
-		if item == target {
-			return true
-		}
-	}
-	return false
 }
 
 // Warmup proactively fetches and caches the remote JWKS so the first incoming
@@ -507,28 +499,26 @@ func (v *Verifier) refreshJWKS(ctx context.Context) (keySet, error) {
 	}
 }
 
+func isCompatibleKey(k cachedKey, alg string) bool {
+	return (k.alg == "" || k.alg == alg) && isKeyTypeCompatible(k.pub, alg)
+}
+
 func lookupCompatibleKey(keys keySet, kid, alg string) (cachedKey, bool) {
 	if kid != "" {
 		k, ok := keys.byKid[kid]
-		if !ok {
-			return cachedKey{}, false
-		}
-		if k.alg != "" && k.alg != alg {
-			return cachedKey{}, false
-		}
-		return k, isKeyTypeCompatible(k.pub, alg)
+		return k, ok && isCompatibleKey(k, alg)
 	}
 	// If the JWT omitted kid, accept only when there is a single unambiguous compatible key.
 	var match cachedKey
 	matches := 0
 	for _, k := range keys.byKid {
-		if (k.alg == "" || k.alg == alg) && isKeyTypeCompatible(k.pub, alg) {
+		if isCompatibleKey(k, alg) {
 			match = k
 			matches++
 		}
 	}
 	for _, k := range keys.anon {
-		if (k.alg == "" || k.alg == alg) && isKeyTypeCompatible(k.pub, alg) {
+		if isCompatibleKey(k, alg) {
 			match = k
 			matches++
 		}

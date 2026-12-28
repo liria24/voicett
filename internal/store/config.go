@@ -542,48 +542,36 @@ func (s *Store) GetCatalogMeta(ctx context.Context) (*CatalogMeta, error) {
 	return &meta, nil
 }
 
+func upsertCatalogMetaTx(ctx context.Context, tx *sql.Tx, meta CatalogMeta, ts int64) error {
+	if _, err := tx.ExecContext(ctx,
+		`INSERT INTO catalog_meta (id, vvm_tier, bin_fingerprint, synced_at)
+		 VALUES (1, ?, ?, ?)
+		 ON CONFLICT(id) DO UPDATE SET
+		   vvm_tier = excluded.vvm_tier,
+		   bin_fingerprint = excluded.bin_fingerprint,
+		   synced_at = excluded.synced_at;`,
+		meta.VVMTier, meta.BinFingerprint, ts,
+	); err != nil {
+		return fmt.Errorf("upsert catalog meta: %w", err)
+	}
+	return nil
+}
+
 // UpsertCatalogMeta writes the embedded voicevox-go catalog metadata singleton row.
 func (s *Store) UpsertCatalogMeta(ctx context.Context, meta CatalogMeta) error {
-	now := meta.SyncedAt
-	if now.IsZero() {
-		now = time.Now().UTC()
-	}
+	ts := utcNow(meta.SyncedAt).Unix()
 	return withImmediateTx(ctx, s.main.writer, func(tx *sql.Tx) error {
-		_, err := tx.ExecContext(ctx,
-			`INSERT INTO catalog_meta (id, vvm_tier, bin_fingerprint, synced_at)
-			 VALUES (1, ?, ?, ?)
-			 ON CONFLICT(id) DO UPDATE SET
-			   vvm_tier = excluded.vvm_tier,
-			   bin_fingerprint = excluded.bin_fingerprint,
-			   synced_at = excluded.synced_at;`,
-			meta.VVMTier, meta.BinFingerprint, now.Unix(),
-		)
-		return err
+		return upsertCatalogMetaTx(ctx, tx, meta, ts)
 	})
 }
 
 // ReplaceSpeakerCatalogWithMeta atomically replaces speaker_catalog and updates catalog_meta.
 func (s *Store) ReplaceSpeakerCatalogWithMeta(ctx context.Context, entries []SpeakerCatalogEntry, meta CatalogMeta) error {
-	now := meta.SyncedAt
-	if now.IsZero() {
-		now = time.Now().UTC()
-	}
-	ts := now.Unix()
+	ts := utcNow(meta.SyncedAt).Unix()
 	return withImmediateTx(ctx, s.main.writer, func(tx *sql.Tx) error {
 		if err := replaceSpeakerCatalogTx(ctx, tx, entries, ts); err != nil {
 			return err
 		}
-		if _, err := tx.ExecContext(ctx,
-			`INSERT INTO catalog_meta (id, vvm_tier, bin_fingerprint, synced_at)
-			 VALUES (1, ?, ?, ?)
-			 ON CONFLICT(id) DO UPDATE SET
-			   vvm_tier = excluded.vvm_tier,
-			   bin_fingerprint = excluded.bin_fingerprint,
-			   synced_at = excluded.synced_at;`,
-			meta.VVMTier, meta.BinFingerprint, ts,
-		); err != nil {
-			return fmt.Errorf("upsert catalog meta: %w", err)
-		}
-		return nil
+		return upsertCatalogMetaTx(ctx, tx, meta, ts)
 	})
 }

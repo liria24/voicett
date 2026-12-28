@@ -10,7 +10,6 @@ import (
 	"time"
 
 	"github.com/disgoorg/disgo/bot"
-	"github.com/disgoorg/disgo/discord"
 	"github.com/disgoorg/snowflake/v2"
 	"github.com/liria24/voicett/internal/appemoji"
 	"github.com/liria24/voicett/internal/authz"
@@ -152,41 +151,19 @@ type Bot struct {
 	idleMaintMu          sync.Mutex
 	idleMaintTimer       *time.Timer
 	idleMaintGen         uint64
-	feedbackMu           sync.Mutex
-	feedbackCooldowns    map[snowflake.ID]time.Time
-	changelogMu          sync.RWMutex
-	changelogLoaded      bool
-	changelogGen         uint64
-	publishedChangelog   []store.ChangelogEntry
-	latestPublishSeq     int64
-	guildChangelogMu     sync.Mutex
-	guildChangelogGen    uint64
-	guildChangelogSeen   map[string]guildChangelogCursor
-	changelogWG          sync.WaitGroup
+	feedbackLimiter      *feedbackLimiter
+	changelog            *changelogState
 	officialPermMu       sync.Mutex
 	officialPermCache    map[string]userGuildPermCacheEntry
 	webSyncSigner        *es256SyncSigner
 	webSyncHTTP          *http.Client
-	presenceSendMu       sync.Mutex
-	presenceMu           sync.Mutex
-	presenceLoaded       bool
-	initialPresenceSet   bool
-	initialPresence      store.BotPresence
-	presence             store.BotPresence
-	presenceGen          uint64
-	presenceUpdates      []time.Time
-	presencePending      atomic.Bool
-	applyPresenceFn      func(context.Context, store.BotPresence) (bool, error)
+	presence             *presenceController
 	flagsMu              sync.Mutex
 	flagsSnap            atomic.Pointer[featureFlagSnapshot]
 	activeSessMu         sync.Mutex
 	pendingRestoreLoaded bool
 	pendingRestoreGuilds map[string]struct{}
-	voiceSearchMu        sync.RWMutex
-	voiceSearchSynced    bool
-	voiceSearchAt        time.Time
-	voiceSearchDef       []discord.AutocompleteChoice
-	voiceSearchIdx       []voiceSearchEntry
+	voiceSearch          *voiceSearchIndex
 	healthy              atomic.Bool
 	predictor            *speakerPredictor
 	prewarmCoord         *prewarmCoordinator
@@ -426,35 +403,38 @@ func NewBot(cfg Config, st *store.Store, az *authz.Authorizer, logger *slog.Logg
 	)
 
 	b := &Bot{
-		cfg:               cfg,
-		store:             st,
-		authz:             az,
-		emojis:            appemoji.NewRegistry(l),
-		catalog:           stack.catalog,
-		prewarm:           stack.prewarm,
-		vvPool:            stack.vvPool,
-		vvSupervisor:      stack.vvSupervisor,
-		wakeup:            stack.wakeup,
-		voicevox:          stack.voicevox,
-		chibi:             stack.chibi,
-		openjtalk:         stack.openjtalk,
-		residency:         stack.residency,
-		telemetry:         stack.telemetry,
-		router:            stack.router,
-		sharedEnc:         stack.sharedEnc,
-		dictCache:         stack.dictCache,
-		settingsCache:     newTTSSettingsCache(),
-		guildMeta:         newGuildMetaCache(),
-		pipeline:          stack.pipeline,
-		logger:            l,
-		nowFn:             time.Now,
-		startedAt:         time.Now().UTC(),
-		feedbackCooldowns: make(map[snowflake.ID]time.Time),
-		webSyncHTTP:       &http.Client{Timeout: 12 * time.Second},
-		msgDedup:          newMessageDedup(maxProcessedMessageIDs),
-		lastSeen:          newLastSeenTracker(),
-		gcTuner:           newGCTuner(),
-		handoff:           newHandoffCoordinator(),
+		cfg:             cfg,
+		store:           st,
+		authz:           az,
+		emojis:          appemoji.NewRegistry(l),
+		catalog:         stack.catalog,
+		prewarm:         stack.prewarm,
+		vvPool:          stack.vvPool,
+		vvSupervisor:    stack.vvSupervisor,
+		wakeup:          stack.wakeup,
+		voicevox:        stack.voicevox,
+		chibi:           stack.chibi,
+		openjtalk:       stack.openjtalk,
+		residency:       stack.residency,
+		telemetry:       stack.telemetry,
+		router:          stack.router,
+		sharedEnc:       stack.sharedEnc,
+		dictCache:       stack.dictCache,
+		settingsCache:   newTTSSettingsCache(),
+		guildMeta:       newGuildMetaCache(),
+		pipeline:        stack.pipeline,
+		logger:          l,
+		nowFn:           time.Now,
+		startedAt:       time.Now().UTC(),
+		feedbackLimiter: newFeedbackLimiter(),
+		changelog:       newChangelogState(),
+		presence:        newPresenceController(),
+		voiceSearch:     newVoiceSearchIndex(),
+		webSyncHTTP:     &http.Client{Timeout: 12 * time.Second},
+		msgDedup:        newMessageDedup(maxProcessedMessageIDs),
+		lastSeen:        newLastSeenTracker(),
+		gcTuner:         newGCTuner(),
+		handoff:         newHandoffCoordinator(),
 	}
 	if signer, err := newES256SyncSigner(cfg.WebSyncSigningPrivateKey); err != nil {
 		l.Warn("invalid WEB_SYNC_SIGNING_PRIVATE_KEY; Discord-triggered Web post-publish sync disabled", slog.Any("err", err))

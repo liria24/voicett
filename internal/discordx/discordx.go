@@ -29,25 +29,25 @@ func SelfAvatarURL(client *bot.Client) string {
 	return ""
 }
 
+func replyEphemeral(send func(discord.MessageCreate) error, logger *slog.Logger, logMsg, content string) {
+	if err := send(discord.NewMessageCreate().WithContent(content).WithEphemeral(true)); err != nil && logger != nil {
+		logger.Debug(logMsg, slog.Any("err", err))
+	}
+}
+
 // ReplyEphemeral sends an ephemeral plain-text reply to a slash command interaction.
 func ReplyEphemeral(e *events.ApplicationCommandInteractionCreate, logger *slog.Logger, content string) {
-	if err := e.CreateMessage(discord.NewMessageCreate().WithContent(content).WithEphemeral(true)); err != nil && logger != nil {
-		logger.Debug("failed to send ephemeral reply", slog.Any("err", err))
-	}
+	replyEphemeral(func(msg discord.MessageCreate) error { return e.CreateMessage(msg) }, logger, "failed to send ephemeral reply", content)
 }
 
 // ReplyComponentEphemeral sends an ephemeral plain-text reply to a component interaction.
 func ReplyComponentEphemeral(e *events.ComponentInteractionCreate, logger *slog.Logger, content string) {
-	if err := e.CreateMessage(discord.NewMessageCreate().WithContent(content).WithEphemeral(true)); err != nil && logger != nil {
-		logger.Debug("failed to send component ephemeral reply", slog.Any("err", err))
-	}
+	replyEphemeral(func(msg discord.MessageCreate) error { return e.CreateMessage(msg) }, logger, "failed to send component ephemeral reply", content)
 }
 
 // ReplyModalEphemeral sends an ephemeral plain-text reply to a modal submit interaction.
 func ReplyModalEphemeral(e *events.ModalSubmitInteractionCreate, logger *slog.Logger, content string) {
-	if err := e.CreateMessage(discord.NewMessageCreate().WithContent(content).WithEphemeral(true)); err != nil && logger != nil {
-		logger.Debug("failed to send modal ephemeral reply", slog.Any("err", err))
-	}
+	replyEphemeral(func(msg discord.MessageCreate) error { return e.CreateMessage(msg) }, logger, "failed to send modal ephemeral reply", content)
 }
 
 // EditDeferred updates a deferred slash command response with plain text, logging errors at level.

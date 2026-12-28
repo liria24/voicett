@@ -17,12 +17,18 @@ import (
 	ttsui "github.com/liria24/voicett/internal/ui"
 )
 
+func (b *Bot) requireManageGuildComponent(e *events.ComponentInteractionCreate, loc i18n.Locale, action string) bool {
+	if hasManageGuild(e.Member()) {
+		return true
+	}
+	b.recordPermDenied(e.GuildID(), e.User().ID, action)
+	b.replyComponentEphemeral(e, i18n.Catalog(loc).ErrManageRequired)
+	return false
+}
+
 func (b *Bot) handleSettingsEditOpen(e *events.ComponentInteractionCreate) {
 	loc := i18n.ResolveUserLocale(e.Locale())
-	m := i18n.Catalog(loc)
-	if !hasManageGuild(e.Member()) {
-		b.recordPermDenied(e.GuildID(), e.User().ID, "settings_edit")
-		b.replyComponentEphemeral(e, m.ErrManageRequired)
+	if !b.requireManageGuildComponent(e, loc, "settings_edit") {
 		return
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
@@ -31,18 +37,16 @@ func (b *Bot) handleSettingsEditOpen(e *events.ComponentInteractionCreate) {
 	cfg, err := b.loadGuildSettings(ctx, guildStr)
 	if err != nil {
 		b.logger.Error("failed to load guild settings for modal", slog.String("guild_id", guildStr), slog.Any("err", err))
-		b.replyComponentEphemeral(e, m.ErrGenericLoad)
+		b.replyComponentEphemeral(e, i18n.Catalog(loc).ErrGenericLoad)
 		return
 	}
 	voiceOpts := b.buildVoiceSelectOptions(loc, cfg.DefaultProvider, cfg.DefaultVoiceID, cfg.StyleID)
-	_ = e.Modal(ttsui.BuildSettingsEditModal(loc, toGuildSettingsView(cfg), voiceOpts))
+	_ = e.Modal(ttsui.BuildSettingsEditModal(loc, cfg, voiceOpts))
 }
 
 func (b *Bot) handleSettingsOpenProfile(e *events.ComponentInteractionCreate) {
 	loc := i18n.ResolveUserLocale(e.Locale())
-	if !hasManageGuild(e.Member()) {
-		b.recordPermDenied(e.GuildID(), e.User().ID, "settings_profile")
-		b.replyComponentEphemeral(e, i18n.Catalog(loc).ErrManageRequired)
+	if !b.requireManageGuildComponent(e, loc, "settings_profile") {
 		return
 	}
 	_ = e.CreateMessage(discord.NewMessageCreateV2(
@@ -69,9 +73,7 @@ func (b *Bot) handleProfileModalSubmit(e *events.ModalSubmitInteractionCreate) {
 
 func (b *Bot) handleSettingsToggleProvider(e *events.ComponentInteractionCreate) {
 	loc := i18n.ResolveUserLocale(e.Locale())
-	if !hasManageGuild(e.Member()) {
-		b.recordPermDenied(e.GuildID(), e.User().ID, "settings_provider")
-		b.replyComponentEphemeral(e, i18n.Catalog(loc).ErrManageRequired)
+	if !b.requireManageGuildComponent(e, loc, "settings_provider") {
 		return
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
@@ -81,10 +83,7 @@ func (b *Bot) handleSettingsToggleProvider(e *events.ComponentInteractionCreate)
 
 func (b *Bot) handleSettingsSelectProvider(e *events.ComponentInteractionCreate) {
 	loc := i18n.ResolveUserLocale(e.Locale())
-	m := i18n.Catalog(loc)
-	if !hasManageGuild(e.Member()) {
-		b.recordPermDenied(e.GuildID(), e.User().ID, "settings_provider")
-		b.replyComponentEphemeral(e, m.ErrManageRequired)
+	if !b.requireManageGuildComponent(e, loc, "settings_provider") {
 		return
 	}
 	d, ok := e.Data.(discord.StringSelectMenuInteractionData)
@@ -92,7 +91,7 @@ func (b *Bot) handleSettingsSelectProvider(e *events.ComponentInteractionCreate)
 		return
 	}
 	if !isValidProvider(d.Values[0]) {
-		b.replyComponentEphemeral(e, m.ErrInvalidProvider)
+		b.replyComponentEphemeral(e, i18n.Catalog(loc).ErrInvalidProvider)
 		return
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
@@ -113,17 +112,11 @@ func (b *Bot) switchGuildProviderFromComponent(ctx context.Context, loc i18n.Loc
 		target = ttsui.NextProvider(cfg.DefaultProvider)
 	}
 	applyGuildProviderSwitch(&cfg, target)
-	if err := b.requireStore(); err != nil {
+	if err := b.saveGuildSettings(ctx, cfg); err != nil {
 		b.logger.Error("failed to switch guild provider", slog.String("guild_id", guildStr), slog.Any("err", err))
 		b.replyComponentEphemeral(e, m.ErrGenericSave)
 		return
 	}
-	if err := b.store.UpsertGuildSettings(ctx, cfg); err != nil {
-		b.logger.Error("failed to switch guild provider", slog.String("guild_id", guildStr), slog.Any("err", err))
-		b.replyComponentEphemeral(e, m.ErrGenericSave)
-		return
-	}
-	b.invalidateGuildSettings(guildStr)
 	notice := fmt.Sprintf(m.SettingsNoticeProviderFmt, ttsui.FormatProviderName(cfg.DefaultProvider))
 	_ = e.UpdateMessage(discord.NewMessageUpdateV2(b.buildSettingsCardForConfig(loc, cfg, botAvatarURL(e.Client()), true, notice)...))
 }
@@ -131,9 +124,7 @@ func (b *Bot) switchGuildProviderFromComponent(ctx context.Context, loc i18n.Loc
 func (b *Bot) handleSettingsSelectVoice(e *events.ComponentInteractionCreate) {
 	loc := i18n.ResolveUserLocale(e.Locale())
 	m := i18n.Catalog(loc)
-	if !hasManageGuild(e.Member()) {
-		b.recordPermDenied(e.GuildID(), e.User().ID, "settings_voice")
-		b.replyComponentEphemeral(e, m.ErrManageRequired)
+	if !b.requireManageGuildComponent(e, loc, "settings_voice") {
 		return
 	}
 	d, ok := e.Data.(discord.StringSelectMenuInteractionData)
@@ -164,17 +155,11 @@ func (b *Bot) handleSettingsSelectVoice(e *events.ComponentInteractionCreate) {
 	} else {
 		cfg.DefaultVoiceID = voiceID
 	}
-	if err := b.requireStore(); err != nil {
+	if err := b.saveGuildSettings(ctx, cfg); err != nil {
 		b.logger.Error("failed to save guild settings from select", slog.String("guild_id", guildStr), slog.Any("err", err))
 		b.replyComponentEphemeral(e, m.ErrGenericSave)
 		return
 	}
-	if err := b.store.UpsertGuildSettings(ctx, cfg); err != nil {
-		b.logger.Error("failed to save guild settings from select", slog.String("guild_id", guildStr), slog.Any("err", err))
-		b.replyComponentEphemeral(e, m.ErrGenericSave)
-		return
-	}
-	b.invalidateGuildSettings(guildStr)
 	notice := fmt.Sprintf(m.SettingsNoticeVoiceFmt, voiceLabel)
 	_ = e.UpdateMessage(discord.NewMessageUpdateV2(b.buildSettingsCardForConfig(loc, cfg, botAvatarURL(e.Client()), true, notice)...))
 }
@@ -239,17 +224,11 @@ func (b *Bot) handleSettingsEditModalSubmit(e *events.ModalSubmitInteractionCrea
 	cfg.ReadVCMembersOnly = slices.Contains(selectedOpts, "vc_members_only")
 	cfg.AllowMemberDict = slices.Contains(selectedOpts, "allow_member_dict")
 
-	if err := b.requireStore(); err != nil {
+	if err := b.saveGuildSettings(ctx, cfg); err != nil {
 		b.logger.Error("failed to save guild settings from modal", slog.String("guild_id", guildStr), slog.Any("err", err))
 		b.replyModalEphemeral(e, m.ErrGenericSave)
 		return
 	}
-	if err := b.store.UpsertGuildSettings(ctx, cfg); err != nil {
-		b.logger.Error("failed to save guild settings from modal", slog.String("guild_id", guildStr), slog.Any("err", err))
-		b.replyModalEphemeral(e, m.ErrGenericSave)
-		return
-	}
-	b.invalidateGuildSettings(guildStr)
 	b.pipeline.SetAutoReadVCChat(guildID, cfg.AutoReadTextInVoice)
 	b.respondModalCardUpdate(e, b.buildSettingsCardForConfig(loc, cfg, botAvatarURL(e.Client()), true, m.SettingsNoticeUpdated))
 }

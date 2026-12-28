@@ -225,7 +225,7 @@ func (c *handoffCoordinator) setSavedAt(t time.Time) {
 }
 
 func (b *Bot) onResumed(e *events.Resumed) {
-	if !b.shuttingDown.Load() && b.presencePending.Load() {
+	if !b.shuttingDown.Load() && b.presence.pending.Load() {
 		var client *bot.Client
 		if e != nil {
 			client = e.Client()

@@ -6,7 +6,6 @@ import (
 	"sync"
 
 	"github.com/liria24/voicett/internal/store"
-	ttsui "github.com/liria24/voicett/internal/ui"
 )
 
 type userPrefCacheKey struct {
@@ -227,36 +226,4 @@ func (c *ttsSettingsCache) InvalidateUser(guildID, userID string) {
 		}
 	}
 	c.mu.Unlock()
-}
-
-func toGuildSettingsView(cfg store.GuildSettings) ttsui.GuildSettingsView {
-	return ttsui.GuildSettingsView{
-		DefaultProvider:     cfg.DefaultProvider,
-		DefaultVoiceID:      cfg.DefaultVoiceID,
-		AutoAssignVoice:     cfg.AutoAssignVoice,
-		StyleID:             cfg.StyleID,
-		SpeedScale:          cfg.SpeedScale,
-		VolumePercent:       cfg.VolumePercent,
-		AutoReadTextInVoice: cfg.AutoReadTextInVoice,
-		ReadVCMembersOnly:   cfg.ReadVCMembersOnly,
-		AllowMemberDict:     cfg.AllowMemberDict,
-		Locale:              cfg.Locale,
-	}
-}
-
-func toDictEntryViews(entries []store.DictEntry) []ttsui.DictEntryView {
-	if len(entries) == 0 {
-		return nil
-	}
-	views := make([]ttsui.DictEntryView, len(entries))
-	for i, e := range entries {
-		views[i] = ttsui.DictEntryView{
-			EntryID:     e.EntryID,
-			Pattern:     e.Pattern,
-			IsRegex:     e.IsRegex,
-			Replacement: e.Replacement,
-			Priority:    e.Priority,
-		}
-	}
-	return views
 }

@@ -36,52 +36,52 @@ func (b *Bot) checkDictComponentPerm(ctx context.Context, loc i18n.Locale, e *ev
 }
 
 func (b *Bot) handleDictAddOpen(e *events.ComponentInteractionCreate) {
-	loc := i18n.ResolveUserLocale(e.Locale())
-	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-	defer cancel()
-	customID, _ := componentCustomID(e)
-	page, _ := strconv.Atoi(strings.TrimPrefix(customID, ttsui.CustomIDDictAddPrefix))
-	canManage, ok := b.checkDictComponentPerm(ctx, loc, e, "dict_add_open")
-	if !ok {
-		return
-	}
-	_ = e.Modal(ttsui.BuildDictAddModal(loc, page, canManage))
+	b.openDictModal(e, ttsui.CustomIDDictAddPrefix, "dict_add_open", true)
 }
 
 func (b *Bot) handleDictRemoveOpen(e *events.ComponentInteractionCreate) {
+	b.openDictModal(e, ttsui.CustomIDDictRemovePrefix, "dict_remove_open", false)
+}
+
+func (b *Bot) openDictModal(e *events.ComponentInteractionCreate, prefix, action string, isAdd bool) {
 	loc := i18n.ResolveUserLocale(e.Locale())
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
 	customID, _ := componentCustomID(e)
-	page, _ := strconv.Atoi(strings.TrimPrefix(customID, ttsui.CustomIDDictRemovePrefix))
-	if _, ok := b.checkDictComponentPerm(ctx, loc, e, "dict_remove_open"); !ok {
+	page, _ := strconv.Atoi(strings.TrimPrefix(customID, prefix))
+	canManage, ok := b.checkDictComponentPerm(ctx, loc, e, action)
+	if !ok {
+		return
+	}
+	if isAdd {
+		_ = e.Modal(ttsui.BuildDictAddModal(loc, page, canManage))
 		return
 	}
 	_ = e.Modal(ttsui.BuildDictRemoveModal(loc, page))
 }
 
 func (b *Bot) handleDictPage(e *events.ComponentInteractionCreate) {
-	loc := i18n.ResolveUserLocale(e.Locale())
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-	defer cancel()
-	customID, _ := componentCustomID(e)
-	page, err := strconv.Atoi(strings.TrimPrefix(customID, ttsui.CustomIDDictPagePrefix))
-	if err != nil {
-		page = 0
-	}
-	b.updateDictListPage(ctx, loc, e, e.GuildID().String(), page, hasManageGuild(e.Member()), "")
+	b.handleDictListAction(e, ttsui.CustomIDDictPagePrefix, false)
 }
 
 func (b *Bot) handleDictRefresh(e *events.ComponentInteractionCreate) {
+	b.handleDictListAction(e, ttsui.CustomIDDictRefreshPrefix, true)
+}
+
+func (b *Bot) handleDictListAction(e *events.ComponentInteractionCreate, prefix string, refreshed bool) {
 	loc := i18n.ResolveUserLocale(e.Locale())
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	customID, _ := componentCustomID(e)
-	page, err := strconv.Atoi(strings.TrimPrefix(customID, ttsui.CustomIDDictRefreshPrefix))
+	page, err := strconv.Atoi(strings.TrimPrefix(customID, prefix))
 	if err != nil {
 		page = 0
 	}
-	b.updateDictListPage(ctx, loc, e, e.GuildID().String(), page, hasManageGuild(e.Member()), i18n.Catalog(loc).DictNoticeRefreshed)
+	notice := ""
+	if refreshed {
+		notice = i18n.Catalog(loc).DictNoticeRefreshed
+	}
+	b.updateDictListPage(ctx, loc, e, e.GuildID().String(), page, hasManageGuild(e.Member()), notice)
 }
 
 func (b *Bot) updateDictListPage(ctx context.Context, loc i18n.Locale, e *events.ComponentInteractionCreate, guildStr string, page int, canManage bool, notice string) {
@@ -98,7 +98,34 @@ func (b *Bot) updateDictListPage(ctx context.Context, loc i18n.Locale, e *events
 		b.replyComponentEphemeral(e, m.ErrGenericList)
 		return
 	}
-	_ = e.UpdateMessage(discord.NewMessageUpdateV2(ttsui.BuildDictListComponents(loc, toDictEntryViews(entries), page, canManage, guildCfg.AllowMemberDict, notice)...))
+	_ = e.UpdateMessage(discord.NewMessageUpdateV2(ttsui.BuildDictListComponents(loc, entries, page, canManage, guildCfg.AllowMemberDict, notice)...))
+}
+
+func (b *Bot) checkDictModalPerm(ctx context.Context, loc i18n.Locale, e *events.ModalSubmitInteractionCreate, action string) (canManage, allowMemberDict, ok bool) {
+	m := i18n.Catalog(loc)
+	guildStr := e.GuildID().String()
+	canManage = hasManageGuild(e.Member())
+	guildCfg, err := b.loadGuildSettings(ctx, guildStr)
+	if err != nil {
+		b.logger.Error("failed to load guild settings on "+action, slog.String("guild_id", guildStr), slog.Any("err", err))
+		b.replyModalEphemeral(e, m.ErrGenericLoad)
+		return false, false, false
+	}
+	if !canManage && !guildCfg.AllowMemberDict {
+		b.recordPermDenied(e.GuildID(), e.User().ID, action)
+		b.replyModalEphemeral(e, m.ErrDictPerm)
+		return false, false, false
+	}
+	return canManage, guildCfg.AllowMemberDict, true
+}
+
+func (b *Bot) refreshDictModalCard(ctx context.Context, loc i18n.Locale, e *events.ModalSubmitInteractionCreate, guildStr string, page int, canManage, allowMemberDict bool, notice string) {
+	entries, err := b.listDictEntries(ctx, guildStr)
+	if err != nil {
+		b.replyModalEphemeral(e, notice)
+		return
+	}
+	b.respondModalCardUpdate(e, ttsui.BuildDictListComponents(loc, entries, page, canManage, allowMemberDict, notice))
 }
 
 func (b *Bot) handleDictAddModalSubmit(e *events.ModalSubmitInteractionCreate) {
@@ -106,21 +133,12 @@ func (b *Bot) handleDictAddModalSubmit(e *events.ModalSubmitInteractionCreate) {
 	m := i18n.Catalog(loc)
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
+	canManage, allowMemberDict, ok := b.checkDictModalPerm(ctx, loc, e, "dict_add_modal")
+	if !ok {
+		return
+	}
 	guildStr := e.GuildID().String()
 	userStr := e.User().ID.String()
-	canManage := hasManageGuild(e.Member())
-
-	guildCfg, err := b.loadGuildSettings(ctx, guildStr)
-	if err != nil {
-		b.logger.Error("failed to load guild settings on dict add modal", slog.String("guild_id", guildStr), slog.Any("err", err))
-		b.replyModalEphemeral(e, m.ErrGenericLoad)
-		return
-	}
-	if !canManage && !guildCfg.AllowMemberDict {
-		b.recordPermDenied(e.GuildID(), e.User().ID, "dict_add_modal")
-		b.replyModalEphemeral(e, m.ErrDictPerm)
-		return
-	}
 	page, _ := strconv.Atoi(strings.TrimPrefix(e.Data.CustomID, ttsui.CustomIDModalDictAddPrefix))
 	pattern := strings.TrimSpace(e.Data.Text("pattern"))
 	replacement := e.Data.Text("replacement")
@@ -139,7 +157,7 @@ func (b *Bot) handleDictAddModalSubmit(e *events.ModalSubmitInteractionCreate) {
 		}
 	}
 
-	saved, err := b.saveDictEntryLocale(ctx, loc, guildStr, userStr, pattern, replacement, isRegex, priority)
+	saved, err := b.saveDictEntry(ctx, loc, guildStr, userStr, pattern, replacement, isRegex, priority)
 	if err != nil {
 		b.replyModalEphemeral(e, err.Error())
 		return
@@ -149,68 +167,22 @@ func (b *Bot) handleDictAddModalSubmit(e *events.ModalSubmitInteractionCreate) {
 		kind = m.DictKindRegex
 	}
 	notice := fmt.Sprintf(m.DictNoticeAddedModalFmt, saved.EntryID, kind, saved.Pattern, saved.Replacement)
-	entries, err := b.listDictEntries(ctx, guildStr)
-	if err != nil {
-		b.replyModalEphemeral(e, notice)
-		return
-	}
-	b.respondModalCardUpdate(e, ttsui.BuildDictListComponents(loc, toDictEntryViews(entries), page, canManage, guildCfg.AllowMemberDict, notice))
+	b.refreshDictModalCard(ctx, loc, e, guildStr, page, canManage, allowMemberDict, notice)
 }
 
 func (b *Bot) handleDictRemoveModalSubmit(e *events.ModalSubmitInteractionCreate) {
 	loc := i18n.ResolveUserLocale(e.Locale())
-	m := i18n.Catalog(loc)
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
-	guildStr := e.GuildID().String()
-	canManage := hasManageGuild(e.Member())
-
-	guildCfg, err := b.loadGuildSettings(ctx, guildStr)
-	if err != nil {
-		b.logger.Error("failed to load guild settings on dict remove modal", slog.String("guild_id", guildStr), slog.Any("err", err))
-		b.replyModalEphemeral(e, m.ErrGenericLoad)
-		return
-	}
-	if !canManage && !guildCfg.AllowMemberDict {
-		b.recordPermDenied(e.GuildID(), e.User().ID, "dict_remove_modal")
-		b.replyModalEphemeral(e, m.ErrDictPerm)
+	canManage, allowMemberDict, ok := b.checkDictModalPerm(ctx, loc, e, "dict_remove_modal")
+	if !ok {
 		return
 	}
 	page, _ := strconv.Atoi(strings.TrimPrefix(e.Data.CustomID, ttsui.CustomIDModalDictRemovePrefix))
-	rawTarget := strings.TrimSpace(e.Data.Text("target"))
-	entries, err := b.listDictEntries(ctx, guildStr)
-	if err != nil {
-		b.logger.Error("failed to list dict entries on remove modal", slog.String("guild_id", guildStr), slog.Any("err", err))
-		b.replyModalEphemeral(e, m.ErrGenericList)
-		return
-	}
-	target, errMsg := b.resolveDictRemovalTargetLocale(loc, entries, rawTarget, canManage)
+	notice, errMsg := b.executeDictRemove(ctx, loc, e.GuildID(), e.User().ID, strings.TrimSpace(e.Data.Text("target")), canManage)
 	if errMsg != "" {
-		if errMsg == m.ErrDictRegexPerm {
-			b.recordPermDenied(e.GuildID(), e.User().ID, "dict_remove_regex")
-		}
 		b.replyModalEphemeral(e, errMsg)
 		return
 	}
-	if target == nil {
-		b.replyModalEphemeral(e, fmt.Sprintf(m.DictErrNotFoundFmt, rawTarget))
-		return
-	}
-	found, err := b.removeDictEntry(ctx, guildStr, e.User().ID.String(), target.EntryID)
-	if err != nil {
-		b.logger.Error("failed to remove dict entry from modal", slog.String("guild_id", guildStr), slog.Int64("entry_id", target.EntryID), slog.Any("err", err))
-		b.replyModalEphemeral(e, m.ErrGenericDelete)
-		return
-	}
-	if !found {
-		b.replyModalEphemeral(e, fmt.Sprintf(m.DictErrNotFoundFmt, rawTarget))
-		return
-	}
-	notice := fmt.Sprintf(m.DictNoticeRemovedFmt, target.EntryID, target.Pattern, target.Replacement)
-	updatedEntries, err := b.listDictEntries(ctx, guildStr)
-	if err != nil {
-		b.replyModalEphemeral(e, notice)
-		return
-	}
-	b.respondModalCardUpdate(e, ttsui.BuildDictListComponents(loc, toDictEntryViews(updatedEntries), page, canManage, guildCfg.AllowMemberDict, notice))
+	b.refreshDictModalCard(ctx, loc, e, e.GuildID().String(), page, canManage, allowMemberDict, notice)
 }

@@ -30,11 +30,7 @@ func isFiniteFloat(v float64) bool {
 	return !math.IsNaN(v) && !math.IsInf(v, 0)
 }
 
-func validateVoiceSetParams(provider string, pitchOpt *float64, alphaOpt *float64) (float64, *float64, error) {
-	return validateVoiceSetParamsLocale(i18n.LocaleJA, provider, pitchOpt, alphaOpt)
-}
-
-func validateVoiceSetParamsLocale(loc i18n.Locale, provider string, pitchOpt *float64, alphaOpt *float64) (float64, *float64, error) {
+func validateVoiceSetParams(loc i18n.Locale, provider string, pitchOpt *float64, alphaOpt *float64) (float64, *float64, error) {
 	m := i18n.Catalog(loc)
 	if pitchOpt != nil && !isFiniteFloat(*pitchOpt) {
 		return 0, nil, fmt.Errorf("%s", m.VoiceErrPitchFinite)
@@ -139,7 +135,7 @@ func (b *Bot) handleVoiceCommand(e *events.ApplicationCommandInteractionCreate, 
 		return
 	}
 
-	req, guildCfg, source, notice, err := b.patchUserVoiceLocale(ctx, loc, guildID, userID, voiceOpt, speedOpt)
+	req, guildCfg, source, notice, err := b.patchUserVoice(ctx, loc, guildID, userID, voiceOpt, speedOpt)
 	if err != nil {
 		b.editDeferred(e, err.Error())
 		return
@@ -150,11 +146,7 @@ func (b *Bot) handleVoiceCommand(e *events.ApplicationCommandInteractionCreate, 
 	b.editDeferredV2(e, b.buildVoiceCardForRequest(loc, req, guildCfg, source, avatarURL, notice))
 }
 
-func (b *Bot) patchUserVoice(ctx context.Context, guildID, userID string, voiceOpt *string, speedOpt *float64) (speech.SynthesisRequest, store.GuildSettings, string, string, error) {
-	return b.patchUserVoiceLocale(ctx, i18n.LocaleJA, guildID, userID, voiceOpt, speedOpt)
-}
-
-func (b *Bot) patchUserVoiceLocale(ctx context.Context, loc i18n.Locale, guildID, userID string, voiceOpt *string, speedOpt *float64) (speech.SynthesisRequest, store.GuildSettings, string, string, error) {
+func (b *Bot) patchUserVoice(ctx context.Context, loc i18n.Locale, guildID, userID string, voiceOpt *string, speedOpt *float64) (speech.SynthesisRequest, store.GuildSettings, string, string, error) {
 	m := i18n.Catalog(loc)
 	req, origCfg, source, err := b.resolveUserSynthesisRequest(ctx, guildID, userID)
 	if err != nil {
@@ -162,7 +154,7 @@ func (b *Bot) patchUserVoiceLocale(ctx context.Context, loc i18n.Locale, guildID
 		return speech.SynthesisRequest{}, store.GuildSettings{}, "", "", fmt.Errorf("%s", m.ErrGenericLoad)
 	}
 
-	prefGuildID, _, scopeLabel := resolveEditableUserScopeLocale(loc, source, guildID)
+	prefGuildID, _, scopeLabel := resolveEditableUserScope(loc, source, guildID)
 
 	next := store.UserPref{
 		GuildID:    prefGuildID,
@@ -178,7 +170,7 @@ func (b *Bot) patchUserVoiceLocale(ctx context.Context, loc i18n.Locale, guildID
 
 	var parts []string
 	if voiceOpt != nil {
-		provider, voiceID, styleID, label, parseErr := b.parseCrossEngineVoiceSelectionLocale(loc, *voiceOpt)
+		provider, voiceID, styleID, label, parseErr := b.parseCrossEngineVoiceSelection(loc, *voiceOpt)
 		if parseErr != nil {
 			return speech.SynthesisRequest{}, store.GuildSettings{}, "", "", fmt.Errorf("⚠️ %s", parseErr.Error())
 		}
@@ -196,36 +188,23 @@ func (b *Bot) patchUserVoiceLocale(ctx context.Context, loc i18n.Locale, guildID
 		parts = append(parts, fmt.Sprintf(m.VoicePartSpeedFmt, next.SpeedScale))
 	}
 
-	if err := b.requireStore(); err != nil {
+	if err := b.saveUserPref(ctx, next); err != nil {
 		b.logger.Error("failed to save user voice pref", slog.String("guild_id", guildID), slog.String("user_id", userID), slog.Any("err", err))
 		return speech.SynthesisRequest{}, store.GuildSettings{}, "", "", fmt.Errorf("%s", m.ErrGenericSave)
 	}
-	if err := b.store.UpsertUserPref(ctx, next); err != nil {
-		b.logger.Error("failed to save user voice pref", slog.String("guild_id", guildID), slog.String("user_id", userID), slog.Any("err", err))
-		return speech.SynthesisRequest{}, store.GuildSettings{}, "", "", fmt.Errorf("%s", m.ErrGenericSave)
-	}
-	b.invalidateUserPref(prefGuildID, userID)
 
 	updatedReq, guildCfg, newSource, err := b.resolveUserSynthesisRequest(ctx, guildID, userID)
 	if err != nil {
 		b.logger.Warn("failed to reload user voice pref after patch", slog.String("guild_id", guildID), slog.String("user_id", userID), slog.Any("err", err))
 		guildCfg = origCfg
-		updatedReq = speech.NormalizeRequest(speech.SynthesisRequest{
-			Provider:      next.Provider,
-			VoiceID:       next.VoiceID,
-			StyleID:       next.StyleID,
-			SpeedScale:    next.SpeedScale,
-			PitchScale:    next.PitchScale,
-			AlphaScale:    next.AlphaScale,
-			VolumePercent: origCfg.VolumePercent,
-		})
+		updatedReq = userPrefToRequest(next, origCfg.VolumePercent)
 		newSource = source
 	}
 	notice := fmt.Sprintf(m.VoiceNoticePatchedFmt, scopeLabel, strings.Join(parts, " / "))
 	return updatedReq, guildCfg, newSource, notice, nil
 }
 
-func (b *Bot) resetUserVoicePrefLocale(ctx context.Context, loc i18n.Locale, guildID, userID, scope string) (string, error) {
+func (b *Bot) resetUserVoicePref(ctx context.Context, loc i18n.Locale, guildID, userID, scope string) (string, error) {
 	m := i18n.Catalog(loc)
 	if err := b.requireStore(); err != nil {
 		return "", err

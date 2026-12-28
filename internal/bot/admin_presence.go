@@ -6,6 +6,8 @@ import (
 	"fmt"
 	"log/slog"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/disgoorg/disgo/bot"
@@ -19,6 +21,45 @@ const (
 	presenceRateLimitWindow = 20 * time.Second
 	presenceSendTimeout     = 5 * time.Second
 )
+
+// presenceController owns desired bot presence state, rate-limit window, reconnect sync flags,
+// and serialized Discord Gateway presence updates.
+type presenceController struct {
+	sendMu     sync.Mutex
+	mu         sync.Mutex
+	loaded     bool
+	initialSet bool
+	initial    store.BotPresence
+	current    store.BotPresence
+	gen        uint64
+	updates    []time.Time
+	pending    atomic.Bool
+	applyFn    func(context.Context, store.BotPresence) (bool, error)
+}
+
+func newPresenceController() *presenceController {
+	return &presenceController{}
+}
+
+func (c *presenceController) hasRateBudgetLocked(now time.Time) bool {
+	cutoff := now.Add(-presenceRateLimitWindow)
+	kept := c.updates[:0]
+	for _, ts := range c.updates {
+		if ts.After(cutoff) {
+			kept = append(kept, ts)
+		}
+	}
+	c.updates = kept
+	return len(c.updates) < presenceRateLimitMax
+}
+
+func (c *presenceController) setPendingIfGen(gen uint64, pending bool) {
+	c.mu.Lock()
+	if c.gen == gen {
+		c.pending.Store(pending)
+	}
+	c.mu.Unlock()
+}
 
 var (
 	// ErrPresenceBadRequest indicates invalid bot presence parameters.
@@ -140,49 +181,43 @@ func (b *Bot) loadInitialPresence(ctx context.Context) store.BotPresence {
 		}
 	}
 
-	b.presenceMu.Lock()
-	b.initialPresence = p
-	b.initialPresenceSet = true
-	if !b.presenceLoaded {
-		b.presence = p
-		b.presenceLoaded = true
+	pc := b.presence
+	pc.mu.Lock()
+	pc.initial = p
+	pc.initialSet = true
+	if !pc.loaded {
+		pc.current = p
+		pc.loaded = true
 	}
-	b.presenceMu.Unlock()
+	pc.mu.Unlock()
 	return p
 }
 
 func (b *Bot) currentPresence(ctx context.Context) (store.BotPresence, error) {
-	b.presenceMu.Lock()
-	if b.presenceLoaded {
-		p := b.presence
-		b.presenceMu.Unlock()
+	pc := b.presence
+	pc.mu.Lock()
+	if pc.loaded {
+		p := pc.current
+		pc.mu.Unlock()
 		return p, nil
 	}
-	b.presenceMu.Unlock()
+	pc.mu.Unlock()
 
-	if b.store == nil {
-		def := store.DefaultBotPresence()
-		b.presenceMu.Lock()
-		if !b.presenceLoaded {
-			b.presence = def
-			b.presenceLoaded = true
+	loaded := store.DefaultBotPresence()
+	if b.store != nil {
+		var err error
+		loaded, err = b.store.GetBotPresence(ctx)
+		if err != nil {
+			return store.BotPresence{}, err
 		}
-		p := b.presence
-		b.presenceMu.Unlock()
-		return p, nil
 	}
-
-	loaded, err := b.store.GetBotPresence(ctx)
-	if err != nil {
-		return store.BotPresence{}, err
+	pc.mu.Lock()
+	if !pc.loaded {
+		pc.current = loaded
+		pc.loaded = true
 	}
-	b.presenceMu.Lock()
-	if !b.presenceLoaded {
-		b.presence = loaded
-		b.presenceLoaded = true
-	}
-	p := b.presence
-	b.presenceMu.Unlock()
+	p := pc.current
+	pc.mu.Unlock()
 	return p, nil
 }
 
@@ -195,29 +230,13 @@ func (b *Bot) currentPresencePayload(ctx context.Context) *BotPresencePayload {
 	return &payload
 }
 
-func (b *Bot) hasPresenceRateBudgetLocked(now time.Time) bool {
-	cutoff := now.Add(-presenceRateLimitWindow)
-	kept := b.presenceUpdates[:0]
-	for _, ts := range b.presenceUpdates {
-		if ts.After(cutoff) {
-			kept = append(kept, ts)
-		}
-	}
-	b.presenceUpdates = kept
-	return len(b.presenceUpdates) < presenceRateLimitMax
-}
-
-func (b *Bot) recordPresenceUpdateLocked(now time.Time) {
-	b.presenceUpdates = append(b.presenceUpdates, now)
-}
-
 func (b *Bot) isDiscordConnected() bool {
 	return b.clientReady.Load() && b.healthy.Load()
 }
 
 func (b *Bot) applyPresenceLive(ctx context.Context, p store.BotPresence) (bool, error) {
-	if b.applyPresenceFn != nil {
-		return b.applyPresenceFn(ctx, p)
+	if b.presence.applyFn != nil {
+		return b.presence.applyFn(ctx, p)
 	}
 	b.mu.Lock()
 	client := b.client
@@ -248,12 +267,13 @@ func (b *Bot) shouldSyncPresenceOnReady() bool {
 	if b.shuttingDown.Load() {
 		return false
 	}
-	if b.presencePending.Load() {
+	pc := b.presence
+	if pc.pending.Load() {
 		return true
 	}
-	b.presenceMu.Lock()
-	diverged := b.initialPresenceSet && b.presenceLoaded && !presenceContentEqual(b.presence, b.initialPresence)
-	b.presenceMu.Unlock()
+	pc.mu.Lock()
+	diverged := pc.initialSet && pc.loaded && !presenceContentEqual(pc.current, pc.initial)
+	pc.mu.Unlock()
 	return diverged
 }
 
@@ -264,19 +284,20 @@ func (b *Bot) syncPendingPresence(ctx context.Context, client *bot.Client, force
 	if b.shuttingDown.Load() {
 		return
 	}
-	b.presenceSendMu.Lock()
-	defer b.presenceSendMu.Unlock()
+	pc := b.presence
+	pc.sendMu.Lock()
+	defer pc.sendMu.Unlock()
 	if b.shuttingDown.Load() {
 		return
 	}
 
-	b.presenceMu.Lock()
-	pending := b.presencePending.Load()
-	diverged := forceIfDiverged && b.initialPresenceSet && b.presenceLoaded && !presenceContentEqual(b.presence, b.initialPresence)
-	loaded := b.presenceLoaded
-	p := b.presence
-	gen := b.presenceGen
-	b.presenceMu.Unlock()
+	pc.mu.Lock()
+	pending := pc.pending.Load()
+	diverged := forceIfDiverged && pc.initialSet && pc.loaded && !presenceContentEqual(pc.current, pc.initial)
+	loaded := pc.loaded
+	p := pc.current
+	gen := pc.gen
+	pc.mu.Unlock()
 
 	if !pending && !diverged {
 		return
@@ -288,23 +309,21 @@ func (b *Bot) syncPendingPresence(ctx context.Context, client *bot.Client, force
 			b.logger.Warn("failed to load pending bot presence on reconnect", slog.Any("err", err))
 			return
 		}
-		b.presenceMu.Lock()
-		gen = b.presenceGen
-		p = b.presence
-		b.presenceMu.Unlock()
+		pc.mu.Lock()
+		gen = pc.gen
+		p = pc.current
+		pc.mu.Unlock()
 	}
 
 	var (
 		applied  bool
 		applyErr error
 	)
-	if b.applyPresenceFn != nil {
-		applied, applyErr = b.applyPresenceFn(ctx, p)
+	if pc.applyFn != nil {
+		applied, applyErr = pc.applyFn(ctx, p)
 	} else {
 		if client == nil {
-			b.mu.Lock()
-			client = b.client
-			b.mu.Unlock()
+			client = b.discordClient()
 		}
 		applied, applyErr = b.sendPresenceToClient(ctx, client, p)
 	}
@@ -313,11 +332,7 @@ func (b *Bot) syncPendingPresence(ctx context.Context, client *bot.Client, force
 		return
 	}
 	if applied {
-		b.presenceMu.Lock()
-		if b.presenceGen == gen {
-			b.presencePending.Store(false)
-		}
-		b.presenceMu.Unlock()
+		pc.setPendingIfGen(gen, false)
 	}
 }
 
@@ -333,7 +348,7 @@ func (b *Bot) buildPresenceResponse(now time.Time, p store.BotPresence, appliedL
 		IsDefault:        p.IsDefault(),
 		DiscordConnected: b.isDiscordConnected(),
 		AppliedLive:      appliedLive,
-		PendingSync:      b.presencePending.Load(),
+		PendingSync:      b.presence.pending.Load(),
 		LiveWarning:      liveWarning,
 		UpdatedAt:        updatedAt,
 	}
@@ -347,8 +362,37 @@ func (b *Bot) AdminGetPresence(ctx context.Context) (AdminPresenceResponse, erro
 		return AdminPresenceResponse{}, err
 	}
 	connected := b.isDiscordConnected()
-	pending := b.presencePending.Load()
+	pending := b.presence.pending.Load()
 	return b.buildPresenceResponse(now, p, connected && !pending, ""), nil
+}
+
+func (b *Bot) applyPresenceMutation(ctx context.Context, now time.Time, persist func() (store.BotPresence, error)) (AdminPresenceResponse, error) {
+	pc := b.presence
+	pc.sendMu.Lock()
+	defer pc.sendMu.Unlock()
+
+	pc.mu.Lock()
+	allowed := pc.hasRateBudgetLocked(now)
+	pc.mu.Unlock()
+	if !allowed {
+		return AdminPresenceResponse{}, ErrPresenceRateLimited
+	}
+
+	saved, err := persist()
+	if err != nil {
+		return AdminPresenceResponse{}, err
+	}
+
+	pc.mu.Lock()
+	pc.updates = append(pc.updates, now)
+	pc.current = saved
+	pc.loaded = true
+	pc.gen++
+	gen := pc.gen
+	pc.mu.Unlock()
+
+	applied, liveWarning := b.pushPresenceAndTrack(ctx, saved, gen)
+	return b.buildPresenceResponse(now, saved, applied, liveWarning), nil
 }
 
 // AdminUpdatePresence persists a new bot presence configuration and pushes it live to Discord.
@@ -373,83 +417,41 @@ func (b *Bot) AdminUpdatePresence(ctx context.Context, req AdminPresenceUpdateRe
 		return AdminPresenceResponse{}, presenceAPIError{sentinel: ErrPresenceBadRequest, message: msg}
 	}
 
-	b.presenceSendMu.Lock()
-	defer b.presenceSendMu.Unlock()
-
-	b.presenceMu.Lock()
-	allowed := b.hasPresenceRateBudgetLocked(now)
-	b.presenceMu.Unlock()
-	if !allowed {
-		return AdminPresenceResponse{}, ErrPresenceRateLimited
-	}
-
-	saved := norm
-	saved.UpdatedAt = time.Unix(now.Unix(), 0).UTC()
-	if b.store != nil {
+	return b.applyPresenceMutation(ctx, now, func() (store.BotPresence, error) {
+		saved := norm
+		saved.UpdatedAt = time.Unix(now.Unix(), 0).UTC()
+		if b.store == nil {
+			return saved, nil
+		}
 		persisted, saveErr := b.store.UpsertBotPresence(ctx, input, now)
 		if saveErr != nil {
 			if errors.Is(saveErr, store.ErrPresenceInvalidInput) {
 				msg := strings.TrimPrefix(saveErr.Error(), store.ErrPresenceInvalidInput.Error()+": ")
-				return AdminPresenceResponse{}, presenceAPIError{sentinel: ErrPresenceBadRequest, message: msg}
+				return store.BotPresence{}, presenceAPIError{sentinel: ErrPresenceBadRequest, message: msg}
 			}
-			return AdminPresenceResponse{}, fmt.Errorf("persist bot presence: %w", saveErr)
+			return store.BotPresence{}, fmt.Errorf("persist bot presence: %w", saveErr)
 		}
-		saved = persisted
-	}
-
-	b.presenceMu.Lock()
-	b.recordPresenceUpdateLocked(now)
-	b.presence = saved
-	b.presenceLoaded = true
-	b.presenceGen++
-	gen := b.presenceGen
-	b.presenceMu.Unlock()
-
-	applied, liveWarning := b.pushPresenceAndTrack(ctx, saved, gen)
-	return b.buildPresenceResponse(now, saved, applied, liveWarning), nil
+		return persisted, nil
+	})
 }
 
 // AdminResetPresence deletes any custom presence override and restores the default status live.
 func (b *Bot) AdminResetPresence(ctx context.Context) (AdminPresenceResponse, error) {
 	now := b.nowFn().UTC()
-
-	b.presenceSendMu.Lock()
-	defer b.presenceSendMu.Unlock()
-
-	b.presenceMu.Lock()
-	allowed := b.hasPresenceRateBudgetLocked(now)
-	b.presenceMu.Unlock()
-	if !allowed {
-		return AdminPresenceResponse{}, ErrPresenceRateLimited
-	}
-
-	if b.store != nil {
-		if err := b.store.ResetBotPresence(ctx); err != nil {
-			return AdminPresenceResponse{}, fmt.Errorf("reset bot presence: %w", err)
+	return b.applyPresenceMutation(ctx, now, func() (store.BotPresence, error) {
+		if b.store != nil {
+			if err := b.store.ResetBotPresence(ctx); err != nil {
+				return store.BotPresence{}, fmt.Errorf("reset bot presence: %w", err)
+			}
 		}
-	}
-	def := store.DefaultBotPresence()
-
-	b.presenceMu.Lock()
-	b.recordPresenceUpdateLocked(now)
-	b.presence = def
-	b.presenceLoaded = true
-	b.presenceGen++
-	gen := b.presenceGen
-	b.presenceMu.Unlock()
-
-	applied, liveWarning := b.pushPresenceAndTrack(ctx, def, gen)
-	return b.buildPresenceResponse(now, def, applied, liveWarning), nil
+		return store.DefaultBotPresence(), nil
+	})
 }
 
 func (b *Bot) pushPresenceAndTrack(ctx context.Context, p store.BotPresence, gen uint64) (bool, string) {
 	applied, applyErr := b.applyPresenceLive(ctx, p)
 	if applyErr != nil {
-		b.presenceMu.Lock()
-		if b.presenceGen == gen {
-			b.presencePending.Store(true)
-		}
-		b.presenceMu.Unlock()
+		b.presence.setPendingIfGen(gen, true)
 		b.logger.Warn("failed to apply bot presence to Discord gateway",
 			slog.String("status", p.Status),
 			slog.String("activity_type", p.ActivityType),
@@ -458,17 +460,9 @@ func (b *Bot) pushPresenceAndTrack(ctx context.Context, p store.BotPresence, gen
 		return false, "Saved, but Discord gateway presence update did not complete. It will retry automatically on reconnect."
 	}
 	if !applied {
-		b.presenceMu.Lock()
-		if b.presenceGen == gen {
-			b.presencePending.Store(true)
-		}
-		b.presenceMu.Unlock()
+		b.presence.setPendingIfGen(gen, true)
 		return false, "Saved, but Discord is not currently connected. The status will apply automatically once connected."
 	}
-	b.presenceMu.Lock()
-	if b.presenceGen == gen {
-		b.presencePending.Store(false)
-	}
-	b.presenceMu.Unlock()
+	b.presence.setPendingIfGen(gen, false)
 	return true, ""
 }

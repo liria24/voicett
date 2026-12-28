@@ -17,61 +17,48 @@ import (
 
 const queueCompactThreshold = 64
 
+type fifoQueue[T any] struct {
+	items []T
+	head  int
+}
+
+func (q *fifoQueue[T]) push(v T) {
+	q.items = append(q.items, v)
+}
+
+func (q *fifoQueue[T]) remaining() int {
+	return len(q.items) - q.head
+}
+
+func (q *fifoQueue[T]) pop() T {
+	var zero T
+	ev := q.items[q.head]
+	q.items[q.head] = zero
+	q.head++
+	if q.head == len(q.items) {
+		q.items = nil
+		q.head = 0
+	} else if q.head >= queueCompactThreshold && q.head*2 >= len(q.items) {
+		rem := len(q.items) - q.head
+		next := make([]T, rem)
+		copy(next, q.items[q.head:])
+		q.items = next
+		q.head = 0
+	}
+	return ev
+}
+
 type guildMsgQueue struct {
-	items          []*events.GuildMessageCreate
-	head           int
+	fifoQueue[*events.GuildMessageCreate]
 	running        bool
 	recoveringREST bool
 	bufferedLive   []*events.GuildMessageCreate
 	idleCh         chan struct{}
 }
 
-func (q *guildMsgQueue) remaining() int {
-	return len(q.items) - q.head
-}
-
-func (q *guildMsgQueue) pop() *events.GuildMessageCreate {
-	ev := q.items[q.head]
-	q.items[q.head] = nil
-	q.head++
-	if q.head == len(q.items) {
-		q.items = nil
-		q.head = 0
-	} else if q.head >= queueCompactThreshold && q.head*2 >= len(q.items) {
-		rem := len(q.items) - q.head
-		next := make([]*events.GuildMessageCreate, rem)
-		copy(next, q.items[q.head:])
-		q.items = next
-		q.head = 0
-	}
-	return ev
-}
-
 type orderedEventQueue struct {
-	items   []bot.Event
-	head    int
+	fifoQueue[bot.Event]
 	running bool
-}
-
-func (q *orderedEventQueue) remaining() int {
-	return len(q.items) - q.head
-}
-
-func (q *orderedEventQueue) pop() bot.Event {
-	ev := q.items[q.head]
-	q.items[q.head] = nil
-	q.head++
-	if q.head == len(q.items) {
-		q.items = nil
-		q.head = 0
-	} else if q.head >= queueCompactThreshold && q.head*2 >= len(q.items) {
-		rem := len(q.items) - q.head
-		next := make([]bot.Event, rem)
-		copy(next, q.items[q.head:])
-		q.items = next
-		q.head = 0
-	}
-	return ev
 }
 
 // trackedEventDispatcher is registered as a synchronous disgo EventListener (without

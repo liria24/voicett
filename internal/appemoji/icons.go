@@ -42,8 +42,8 @@ func newRoundedBadge(bg color.RGBA) *image.RGBA {
 		for x := 0; x < iconSize; x++ {
 			fx := float64(x) + 0.5
 			fy := float64(y) + 0.5
-			cx := clamp(fx, pad+radius, iconSize-pad-radius)
-			cy := clamp(fy, pad+radius, iconSize-pad-radius)
+			cx := min(max(fx, pad+radius), iconSize-pad-radius)
+			cy := min(max(fy, pad+radius), iconSize-pad-radius)
 			dist := math.Hypot(fx-cx, fy-cy)
 			if dist <= radius {
 				img.SetRGBA(x, y, bg)
@@ -54,16 +54,6 @@ func newRoundedBadge(bg color.RGBA) *image.RGBA {
 		}
 	}
 	return img
-}
-
-func clamp(v, lo, hi float64) float64 {
-	if v < lo {
-		return lo
-	}
-	if v > hi {
-		return hi
-	}
-	return v
 }
 
 func fillCircle(img *image.RGBA, cx, cy, r float64, c color.RGBA) {
@@ -96,8 +86,8 @@ func fillRoundedRect(img *image.RGBA, x0, y0, x1, y1, r float64, c color.RGBA) {
 			}
 			fx := float64(x) + 0.5
 			fy := float64(y) + 0.5
-			cx := clamp(fx, x0+r, x1-r)
-			cy := clamp(fy, y0+r, y1-r)
+			cx := min(max(fx, x0+r), x1-r)
+			cy := min(max(fy, y0+r), y1-r)
 			d := math.Hypot(fx-cx, fy-cy)
 			if d <= r {
 				blendPixel(img, x, y, c, 1.0)
@@ -122,7 +112,7 @@ func fillSegment(img *image.RGBA, x0, y0, x1, y1, radius float64, c color.RGBA) 
 			py := float64(y) + 0.5
 			t := 0.0
 			if lenSq > 0 {
-				t = clamp(((px-x0)*dx+(py-y0)*dy)/lenSq, 0, 1)
+				t = min(max(((px-x0)*dx+(py-y0)*dy)/lenSq, 0), 1)
 			}
 			projX := x0 + t*dx
 			projY := y0 + t*dy
