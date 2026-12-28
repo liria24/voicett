@@ -204,6 +204,110 @@ static inline int rescale_opus_mono_packet(
 	return 0;
 }
 
+static inline int rescale_opus_mono_chunk(
+	OpusDecoder *dec,
+	OpusEncoder *enc,
+	int frame_samples,
+	int max_decode_samples,
+	const unsigned char *in_buf,
+	size_t in_len,
+	int64_t scale_q15,
+	opus_int16 *acc_buf,
+	int *acc_len,
+	unsigned char *out_buf,
+	size_t out_cap,
+	size_t *in_consumed,
+	size_t *out_written,
+	size_t *out_frames
+) {
+	const size_t max_pkt = 4000;
+	// A single 120ms Opus packet plus residual acc (< frame_samples) can emit at most 6 20ms frames.
+	const size_t max_single_pkt_out = 6 * (4 + max_pkt);
+	opus_int16 dec_pcm[5760];
+	size_t in_pos = 0;
+	size_t out_pos = 0;
+	size_t frames = 0;
+
+	if (dec == NULL || enc == NULL || frame_samples <= 0 || frame_samples > 960 || max_decode_samples <= 0 || max_decode_samples > 5760) {
+		return -1004;
+	}
+	if (in_buf == NULL || acc_buf == NULL || acc_len == NULL || out_buf == NULL || in_consumed == NULL || out_written == NULL || out_frames == NULL) {
+		return -1002;
+	}
+	int acc = *acc_len;
+	if (acc < 0 || acc >= frame_samples) {
+		return -1004;
+	}
+	if (out_cap < max_single_pkt_out) {
+		return -1003;
+	}
+
+	while (in_pos < in_len) {
+		if (out_pos > 0 && out_pos + max_single_pkt_out > out_cap) {
+			break;
+		}
+		if (in_pos + 4 > in_len) {
+			*acc_len = acc;
+			*in_consumed = in_pos;
+			*out_written = out_pos;
+			*out_frames = frames;
+			return -1001;
+		}
+		uint32_t pkt_len = read_le32(in_buf + in_pos);
+		if (pkt_len == 0 || pkt_len > max_pkt || in_pos + 4 + pkt_len > in_len) {
+			*acc_len = acc;
+			*in_consumed = in_pos;
+			*out_written = out_pos;
+			*out_frames = frames;
+			return -1002;
+		}
+		int n_dec = opus_decode(dec, in_buf + in_pos + 4, (opus_int32)pkt_len, dec_pcm, max_decode_samples, 0);
+		if (n_dec < 0) {
+			*acc_len = acc;
+			*in_consumed = in_pos;
+			*out_written = out_pos;
+			*out_frames = frames;
+			return n_dec;
+		}
+		in_pos += 4 + pkt_len;
+
+		for (int i = 0; i < n_dec; i++) {
+			if (scale_q15 <= 0) {
+				acc_buf[acc++] = 0;
+			} else {
+				acc_buf[acc++] = scale_sample_q15(dec_pcm[i], scale_q15);
+			}
+			if (acc == frame_samples) {
+				if (out_pos + 4 + max_pkt > out_cap) {
+					*acc_len = 0;
+					*in_consumed = in_pos;
+					*out_written = out_pos;
+					*out_frames = frames;
+					return -1003;
+				}
+				opus_int32 n_enc = opus_encode(enc, acc_buf, frame_samples, out_buf + out_pos + 4, (opus_int32)max_pkt);
+				if (n_enc < 0) {
+					*acc_len = 0;
+					*in_consumed = in_pos;
+					*out_written = out_pos;
+					*out_frames = frames;
+					return (int)n_enc;
+				}
+				write_le32(out_buf + out_pos, (uint32_t)n_enc);
+				out_pos += 4 + (size_t)n_enc;
+				frames++;
+				acc = 0;
+			}
+		}
+	}
+
+	*acc_len = acc;
+	*in_consumed = in_pos;
+	*out_written = out_pos;
+	*out_frames = frames;
+	return 0;
+}
+
 static inline int flush_opus_mono_acc(
 	OpusEncoder *enc,
 	int frame_samples,
@@ -875,6 +979,88 @@ func (r *cgoOpusFrameRescaler) RescaleFrame(pkt []byte) ([][]byte, error) {
 		pos += pktLen
 	}
 	return frames, nil
+}
+
+const (
+	streamingRescaleChunkScratchInitCap = 36 * 1024 // >= 24,024B worst-case single packet, fits ~200 VOIP frames in 1 CGO call
+	streamingRescaleChunkScratchMaxCap  = 64 * 1024
+)
+
+var streamingRescaleChunkScratchPool = sync.Pool{
+	New: func() any {
+		buf := make([]byte, streamingRescaleChunkScratchInitCap)
+		return &buf
+	},
+}
+
+// RescaleLE32Chunk decodes, gain-scales, and re-encodes an entire LE32 Opus slice in one
+// (or minimal) CGO transitions using a pooled scratch buffer, returning dstLE32 appended
+// with the encoded LE32 frames and the total output frame count.
+func (r *cgoOpusFrameRescaler) RescaleLE32Chunk(inLE32 []byte, dstLE32 []byte) ([]byte, int, error) {
+	if len(inLE32) == 0 {
+		return dstLE32, 0, nil
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.closed || r.dec == nil || r.enc == nil {
+		return dstLE32, 0, errOpusFrameRescalerClosed
+	}
+
+	bufPtr := streamingRescaleChunkScratchPool.Get().(*[]byte)
+	scratch := *bufPtr
+	if len(scratch) < streamingRescaleChunkScratchInitCap {
+		scratch = make([]byte, streamingRescaleChunkScratchInitCap)
+	}
+	defer func() {
+		if cap(scratch) <= streamingRescaleChunkScratchMaxCap {
+			*bufPtr = scratch[:cap(scratch)]
+			streamingRescaleChunkScratchPool.Put(bufPtr)
+		}
+	}()
+
+	totalFrames := 0
+	for inPos := 0; inPos < len(inLE32); {
+		var consumed, written, frames C.size_t
+		rc := C.rescale_opus_mono_chunk(
+			r.dec,
+			r.enc,
+			C.int(r.frameSamples),
+			C.int(r.maxDecodeSamples),
+			(*C.uchar)(unsafe.Pointer(&inLE32[inPos])),
+			C.size_t(len(inLE32)-inPos),
+			C.int64_t(r.scaleQ15),
+			&r.accBuf[0],
+			&r.accLen,
+			(*C.uchar)(unsafe.Pointer(&scratch[0])),
+			C.size_t(len(scratch)),
+			&consumed,
+			&written,
+			&frames,
+		)
+		runtime.KeepAlive(inLE32)
+		runtime.KeepAlive(r)
+		runtime.KeepAlive(scratch)
+
+		if written > 0 {
+			w := int(written)
+			if len(dstLE32) == 0 && rc == 0 && inPos+int(consumed) == len(inLE32) {
+				// Exact-sized single allocation for whole-slice / cached-blob conversion.
+				dstLE32 = make([]byte, w)
+				copy(dstLE32, scratch[:w])
+			} else {
+				dstLE32 = append(dstLE32, scratch[:w]...)
+			}
+			totalFrames += int(frames)
+		}
+		if rc != 0 {
+			return dstLE32, totalFrames, fmt.Errorf("%s chunk failed: code %d", r.label, int(rc))
+		}
+		if consumed == 0 {
+			return dstLE32, totalFrames, fmt.Errorf("%s chunk made zero progress", r.label)
+		}
+		inPos += int(consumed)
+	}
+	return dstLE32, totalFrames, nil
 }
 
 func (r *cgoOpusFrameRescaler) Flush() ([]byte, error) {

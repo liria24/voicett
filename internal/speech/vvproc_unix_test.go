@@ -200,3 +200,25 @@ func TestPrepareRuntimeDirsPreservesDataTraverseAndDecouplesTmp(t *testing.T) {
 		}
 	}
 }
+
+func TestF5_ConfigureChildProcAttrSetsPgid(t *testing.T) {
+	t.Parallel()
+
+	cmdNoDrop := exec.Command("/bin/true")
+	configureChildProcAttr(cmdNoDrop, false)
+	if cmdNoDrop.SysProcAttr == nil || !cmdNoDrop.SysProcAttr.Setpgid {
+		t.Fatalf("expected Setpgid=true even when dropPrivileges=false, got %+v", cmdNoDrop.SysProcAttr)
+	}
+	if cmdNoDrop.SysProcAttr.Credential != nil {
+		t.Fatalf("expected nil Credential when dropPrivileges=false, got %+v", cmdNoDrop.SysProcAttr.Credential)
+	}
+
+	cmdDrop := exec.Command("/bin/true")
+	configureChildProcAttr(cmdDrop, true)
+	if cmdDrop.SysProcAttr == nil || !cmdDrop.SysProcAttr.Setpgid {
+		t.Fatalf("expected Setpgid=true when dropPrivileges=true, got %+v", cmdDrop.SysProcAttr)
+	}
+	if cmdDrop.SysProcAttr.Credential == nil || cmdDrop.SysProcAttr.Credential.Uid != VoicevoxUID || cmdDrop.SysProcAttr.Credential.Gid != VoicevoxGID {
+		t.Fatalf("expected Credential {%d:%d}, got %+v", VoicevoxUID, VoicevoxGID, cmdDrop.SysProcAttr.Credential)
+	}
+}

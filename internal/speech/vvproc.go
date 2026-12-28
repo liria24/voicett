@@ -58,6 +58,7 @@ type VoicevoxSupervisorConfig struct {
 	LazyCacheMaxMB       int
 	MaxRSSMB             int
 	Threads              int
+	ThreadsSet           bool
 	VVMBaseURL           string
 	IdleTTL              time.Duration
 	StopGrace            time.Duration
@@ -126,6 +127,29 @@ func (s *VoicevoxSupervisor) evictPostExitPageCache() {
 	LogCgroupMemoryDiagnostic(s.logger, "voicevox_worker_exited")
 }
 
+// parseCgroupCPUMax parses Linux cgroup v2 cpu.max ("<quota> <period>") and returns
+// the integer vCPU ceiling (at least 1) when an explicit numeric quota is configured.
+// Returns (0, false) when quota is "max" or unparseable.
+func parseCgroupCPUMax(raw string) (int, bool) {
+	fields := strings.Fields(strings.TrimSpace(raw))
+	if len(fields) < 2 || fields[0] == "max" {
+		return 0, false
+	}
+	quota, err := strconv.ParseInt(fields[0], 10, 64)
+	if err != nil || quota <= 0 {
+		return 0, false
+	}
+	period, err := strconv.ParseInt(fields[1], 10, 64)
+	if err != nil || period <= 0 {
+		return 0, false
+	}
+	cpus := int((quota + period - 1) / period)
+	if cpus < 1 {
+		cpus = 1
+	}
+	return cpus, true
+}
+
 // NewVoicevoxSupervisor creates a supervisor wired to an HTTP client dialing over the configured UNIX socket.
 func NewVoicevoxSupervisor(cfg VoicevoxSupervisorConfig, logger *slog.Logger) *VoicevoxSupervisor {
 	cfg.BinaryPath = cmp.Or(strings.TrimSpace(cfg.BinaryPath), DefaultVoicevoxBin)
@@ -139,6 +163,11 @@ func NewVoicevoxSupervisor(cfg VoicevoxSupervisorConfig, logger *slog.Logger) *V
 	}
 	if cfg.Threads < 1 || cfg.Threads > MaxVoicevoxThreads {
 		cfg.Threads = DefaultVoicevoxThreads
+	}
+	if !cfg.ThreadsSet && cfg.Threads == DefaultVoicevoxThreads {
+		if limit, ok := detectCgroupCPULimit(); ok && limit < cfg.Threads {
+			cfg.Threads = limit
+		}
 	}
 	if cfg.IdleTTL <= 0 {
 		cfg.IdleTTL = DefaultVoicevoxIdleTTL

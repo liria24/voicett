@@ -38,6 +38,10 @@ func (g *handoffRecordingGateway) DaveProtocolVersion() int {
 	return int(g.daveProto.Load())
 }
 
+func (g *handoffRecordingGateway) Status() voice.Status {
+	return voice.StatusReady
+}
+
 type handoffRecordingUDP struct {
 	voice.UDPConn
 	mu     sync.Mutex

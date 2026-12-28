@@ -56,6 +56,7 @@ type VoicevoxConfig struct {
 	VVMBaseURL     string
 	MaxRSSMB       int
 	Threads        int
+	ThreadsSet     bool
 	MaxConcurrency int
 	MaxWorkers     int
 	IdleTTL        time.Duration
@@ -282,6 +283,7 @@ func buildSpeechStack(
 				LazyCacheDir:    cfg.Voicevox.LazyCacheDir,
 				MaxRSSMB:        cfg.Voicevox.MaxRSSMB,
 				Threads:         cfg.Voicevox.Threads,
+				ThreadsSet:      cfg.Voicevox.ThreadsSet,
 				VVMBaseURL:      cfg.Voicevox.VVMBaseURL,
 				IdleTTL:         cfg.Voicevox.IdleTTL,
 				StopGrace:       cfg.Voicevox.StopGrace,

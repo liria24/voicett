@@ -71,10 +71,11 @@ type VoicevoxClient struct {
 	catalogSyncInitialBackoff time.Duration
 	catalogSyncMaxBackoff     time.Duration
 
-	activityMu    sync.Mutex
-	inFlight      int
-	synthInFlight int
-	lastActivity  time.Time
+	activityMu       sync.Mutex
+	inFlight         int
+	synthInFlight    int
+	lastActivity     time.Time
+	lastUnderrunNano atomic.Int64
 }
 
 // VoicevoxOption customizes VoicevoxClient.
@@ -643,6 +644,38 @@ func (c *VoicevoxClient) postV1TTSOn(ctx context.Context, httpClient *http.Clien
 	return opusBlob, modelID, nil
 }
 
+// ObserveStreamUnderrun records the timestamp of a streaming playback underrun so subsequent
+// utterances within adaptiveUnderrunBoostCooldown automatically prebuffer 48 frames (960 ms).
+func (c *VoicevoxClient) ObserveStreamUnderrun() {
+	if c == nil {
+		return
+	}
+	c.lastUnderrunNano.Store(c.nowFn().UnixNano())
+}
+
+func (c *VoicevoxClient) hasRecentUnderrun() bool {
+	if c == nil {
+		return false
+	}
+	last := c.lastUnderrunNano.Load()
+	if last == 0 {
+		return false
+	}
+	now := c.nowFn().UnixNano()
+	return now >= last && time.Duration(now-last) < adaptiveUnderrunBoostCooldown
+}
+
+// likelyMultiSentenceInternalSplit reports whether text exceeds voicevox-go's internal chunk
+// merge cap (68 runes) and contains an internal sentence boundary, which causes voicevox-go
+// to emit Chunk 1 as a single 195-frame (2.08 s) batch requiring a 48-frame prebuffer margin.
+func likelyMultiSentenceInternalSplit(text string) bool {
+	if utf8.RuneCountInString(text) <= voicevoxInternalSplitMergeCapRunes {
+		return false
+	}
+	trimmed := strings.TrimRight(text, "。！？!?．.\r\n \t")
+	return strings.ContainsAny(trimmed, "。！？!?．\n")
+}
+
 func (c *VoicevoxClient) postV1TTSStreamOn(ctx context.Context, httpClient *http.Client, norm SynthesisRequest, onFrame func([]byte) error) (string, bool, error) {
 	reqCtx, cancel := withDefaultTimeout(ctx, synthFlightMaxBudget)
 	defer cancel()
@@ -672,7 +705,10 @@ func (c *VoicevoxClient) postV1TTSStreamOn(ctx context.Context, httpClient *http
 				return
 			}
 			target := streamPrebufferFastFrames
-			if firstSliceMs > adaptivePrebufferSlowSliceMs || (c.pool == nil && c.activeInFlight() >= 2) {
+			if firstSliceMs > adaptivePrebufferSlowSliceMs ||
+				c.activeInFlight() >= 2 ||
+				c.hasRecentUnderrun() ||
+				likelyMultiSentenceInternalSplit(norm.Text) {
 				target = streamPrebufferSafeFrames
 			}
 			setPrebuffer(target)

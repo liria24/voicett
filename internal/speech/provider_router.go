@@ -816,7 +816,21 @@ func (r *Router) enqueueCacheWrite(
 	r.inFlightMu.Unlock()
 }
 
+// ObserveStreamUnderrun forwards streaming playback underrun feedback to the target provider
+// so adaptive prebuffering can temporarily widen its safety margin without background timers.
+func (r *Router) ObserveStreamUnderrun(provider string) {
+	if r == nil {
+		return
+	}
+	if p, ok := r.providers[provider]; ok {
+		if obs, ok := p.(providerUnderrunObserver); ok {
+			obs.ObserveStreamUnderrun()
+		}
+	}
+}
+
 var (
 	_ Synthesizer          = (*Router)(nil)
 	_ StreamingSynthesizer = (*Router)(nil)
+	_ UnderrunObserver     = (*Router)(nil)
 )

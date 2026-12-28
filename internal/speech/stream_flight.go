@@ -98,6 +98,17 @@ func (s *readyOpusStream) TryNextFrame() ([]byte, bool, error) {
 	return frame, true, nil
 }
 
+func (s *readyOpusStream) drainRawLE32() ([]byte, bool, <-chan struct{}, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed || s.offset >= len(s.raw) {
+		return nil, true, closedSignalCh, nil
+	}
+	chunk := s.raw[s.offset:len(s.raw):len(s.raw)]
+	s.offset = len(s.raw)
+	return chunk, true, closedSignalCh, nil
+}
+
 func (s *readyOpusStream) UpstreamDone() <-chan struct{} {
 	return closedSignalCh
 }
@@ -149,17 +160,32 @@ type streamFlight struct {
 
 func newStreamFlight(ctx context.Context, cancel context.CancelFunc, runeCount int, start time.Time, nowFn func() time.Time) *streamFlight {
 	f := &streamFlight{
-		ctx:      ctx,
-		cancel:   cancel,
-		waiters:  1,
-		done:     make(chan struct{}),
-		start:    start,
-		nowFn:    nowFn,
-		raw:      make([]byte, 0, initialStreamBufCap(runeCount)),
-		notifyCh: make(chan struct{}),
+		ctx:     ctx,
+		cancel:  cancel,
+		waiters: 1,
+		done:    make(chan struct{}),
+		start:   start,
+		nowFn:   nowFn,
+		raw:     make([]byte, 0, initialStreamBufCap(runeCount)),
 	}
 	f.lastProgressNano.Store(start.UnixNano())
 	return f
+}
+
+func (f *streamFlight) waitChLocked() <-chan struct{} {
+	if f.doneClosed {
+		return closedSignalCh
+	}
+	if f.notifyCh == nil {
+		f.notifyCh = make(chan struct{})
+	}
+	return f.notifyCh
+}
+
+func (f *streamFlight) broadcastLocked() chan struct{} {
+	ch := f.notifyCh
+	f.notifyCh = nil
+	return ch
 }
 
 func (f *streamFlight) setPrebufferTarget(target int) {
@@ -171,8 +197,7 @@ func (f *streamFlight) setPrebufferTarget(target int) {
 	frames := f.frames
 	var ch chan struct{}
 	if !f.doneClosed {
-		ch = f.notifyCh
-		f.notifyCh = make(chan struct{})
+		ch = f.broadcastLocked()
 	}
 	f.mu.Unlock()
 	if ch != nil {
@@ -211,11 +236,12 @@ func (f *streamFlight) appendFrame(pkt []byte) error {
 	f.frames++
 	frames := f.frames
 	f.lastProgressNano.Store(now.UnixNano())
-	ch := f.notifyCh
-	f.notifyCh = make(chan struct{})
+	ch := f.broadcastLocked()
 	f.mu.Unlock()
 
-	close(ch)
+	if ch != nil {
+		close(ch)
+	}
 
 	target := f.effectivePrebufferTarget(streamPrebufferFrames)
 	if frames >= target && f.prebufferReached.CompareAndSwap(false, true) {
@@ -236,11 +262,12 @@ func (f *streamFlight) setBlob(blob []byte) {
 	f.raw = blob
 	f.frames = frames
 	f.lastProgressNano.Store(now.UnixNano())
-	ch := f.notifyCh
-	f.notifyCh = make(chan struct{})
+	ch := f.broadcastLocked()
 	f.mu.Unlock()
 
-	close(ch)
+	if ch != nil {
+		close(ch)
+	}
 
 	if frames > 0 && f.prebufferReached.CompareAndSwap(false, true) {
 		f.ttfbMs.Store(max(now.Sub(f.start).Milliseconds(), 0))
@@ -269,9 +296,11 @@ func (f *streamFlight) markDone(err error) {
 	f.mu.Lock()
 	f.err = err
 	f.doneClosed = true
-	ch := f.notifyCh
+	ch := f.broadcastLocked()
 	f.mu.Unlock()
-	close(ch)
+	if ch != nil {
+		close(ch)
+	}
 }
 
 func (f *streamFlight) snapshotResult() ([]byte, error) {
@@ -392,7 +421,11 @@ func (r *flightStreamReader) WaitPrebuffer(ctx context.Context, minFrames int) e
 		if done && err == nil {
 			rawSnap = f.raw
 		}
-		notifyCh := f.notifyCh
+		effMin := f.effectivePrebufferTarget(minFrames)
+		var notifyCh <-chan struct{}
+		if !done && frames < effMin {
+			notifyCh = f.waitChLocked()
+		}
 		f.mu.Unlock()
 
 		if done {
@@ -414,7 +447,6 @@ func (r *flightStreamReader) WaitPrebuffer(ctx context.Context, minFrames int) e
 			r.recordFollowerOutcome(nil, rawSnap, 0)
 			return nil
 		}
-		effMin := f.effectivePrebufferTarget(minFrames)
 		if frames >= effMin {
 			// Defer follower telemetry until stream completion/error/Close so mid-stream failures
 			// and actual played/streamed audio duration are recorded accurately.
@@ -495,6 +527,45 @@ func (r *flightStreamReader) TryNextFrame() ([]byte, bool, error) {
 		r.emitFollowerTelemetry(nil, nil, int64(max(framesRead, totalFrames)*opusFrameDurationMs))
 	}
 	return nil, false, io.EOF
+}
+
+// drainRawLE32 atomically snapshots all unread LE32 bytes from the flight without copying,
+// returning (chunk, done, waitCh, err). When chunk is empty and !done, waitCh closes on the
+// next upstream append or completion.
+func (r *flightStreamReader) drainRawLE32() ([]byte, bool, <-chan struct{}, error) {
+	if r.closed.Load() {
+		return nil, true, closedSignalCh, nil
+	}
+	r.mu.Lock()
+	if r.closed.Load() {
+		r.mu.Unlock()
+		return nil, true, closedSignalCh, nil
+	}
+
+	f := r.flight
+	f.mu.Lock()
+	if r.offset < len(f.raw) {
+		chunk := f.raw[r.offset:len(f.raw):len(f.raw)]
+		r.offset = len(f.raw)
+		r.framesRead = f.frames
+		done := f.doneClosed
+		f.mu.Unlock()
+		r.mu.Unlock()
+		return chunk, done, nil, nil
+	}
+	done := f.doneClosed
+	err := f.err
+	var waitCh <-chan struct{}
+	if !done {
+		waitCh = f.waitChLocked()
+	}
+	f.mu.Unlock()
+	r.mu.Unlock()
+
+	if !done {
+		return nil, false, waitCh, nil
+	}
+	return nil, true, closedSignalCh, err
 }
 
 func (r *flightStreamReader) UpstreamDone() <-chan struct{} {
@@ -777,10 +848,27 @@ func (s *rescaledFlightStream) Close() {
 
 var _ OpusStream = (*rescaledFlightStream)(nil)
 
+type rawLE32ChunkDrainer interface {
+	drainRawLE32() (chunk []byte, done bool, waitCh <-chan struct{}, err error)
+}
+
+type chunkOpusFrameRescaler interface {
+	OpusFrameRescaler
+	RescaleLE32Chunk(inLE32 []byte, dstLE32 []byte) ([]byte, int, error)
+}
+
+func appendLE32OpusFrame(dst, pkt []byte) []byte {
+	var hdr [4]byte
+	binary.LittleEndian.PutUint32(hdr[:], uint32(len(pkt)))
+	dst = append(dst, hdr[:]...)
+	dst = append(dst, pkt...)
+	return dst
+}
+
 // streamingRescaleStream wraps an OpusStream (a live canonical vol100 streamFlight reader
-// or a cached readyOpusStream) and rescales Opus packets frame-by-frame inside TryNextFrame(),
-// eliminating full-utterance wait latency while preserving 100% cross-guild canonical vol100
-// synthesis and cache sharing and accurate leader/follower telemetry.
+// or a cached readyOpusStream) and rescales Opus slices off the 20ms playback hot path into
+// a flat LE32 []byte buffer via batch CGO calls, keeping TryNextFrame() zero-CGO and zero-alloc
+// while preserving cross-guild canonical vol100 cache sharing and leader/follower telemetry.
 type streamingRescaleStream struct {
 	inner              OpusStream
 	flightReader       *flightStreamReader
@@ -788,14 +876,19 @@ type streamingRescaleStream struct {
 
 	closeOnce       sync.Once
 	closed          atomic.Bool
+	closedCh        chan struct{}
 	committed       atomic.Bool
 	leaderErrLogged atomic.Bool
 
 	mu            sync.Mutex
 	stopAfterFunc func() bool
 	rescaler      OpusFrameRescaler
-	pending       [][]byte
+	outRaw        []byte
+	outOffset     int
+	outFrames     int
 	framesEmitted int
+	pumpStarted   bool
+	pumpRunning   bool
 	flushed       bool
 	rescaleErr    error
 }
@@ -814,6 +907,7 @@ func newStreamingRescaleStream(
 		inner:              inner,
 		flightReader:       rd,
 		onLeaderRescaleErr: onLeaderRescaleErr,
+		closedCh:           make(chan struct{}),
 		rescaler:           rescaler,
 	}
 	if ctx != nil && ctx.Done() != nil {
@@ -843,15 +937,145 @@ func (s *streamingRescaleStream) reportRescaleError(err error) {
 	}
 }
 
+// BufferedFrames returns the number of already-rescaled unread frames ready for zero-CGO playback.
+func (s *streamingRescaleStream) BufferedFrames() int {
+	s.mu.Lock()
+	avail := s.outFrames - s.framesEmitted
+	s.mu.Unlock()
+	if avail < 0 {
+		return 0
+	}
+	return avail
+}
+
+func (s *streamingRescaleStream) finishPumpAndCloseRescaler() {
+	s.mu.Lock()
+	s.pumpRunning = false
+	rescaler := s.rescaler
+	s.rescaler = nil
+	s.mu.Unlock()
+	if rescaler != nil {
+		rescaler.Close()
+	}
+}
+
+func (s *streamingRescaleStream) pumpBatchOnce(drainer rawLE32ChunkDrainer, batchRescaler chunkOpusFrameRescaler) (<-chan struct{}, bool) {
+	if s.closed.Load() {
+		return nil, true
+	}
+	chunk, done, waitCh, upErr := drainer.drainRawLE32()
+	if len(chunk) > 0 {
+		rescaled, nFrames, rErr := batchRescaler.RescaleLE32Chunk(chunk, nil)
+		s.mu.Lock()
+		if !s.closed.Load() && len(rescaled) > 0 {
+			if len(s.outRaw) == 0 {
+				s.outRaw = rescaled
+			} else {
+				s.outRaw = append(s.outRaw, rescaled...)
+			}
+			s.outFrames += nFrames
+		}
+		if rErr != nil {
+			s.rescaleErr = rErr
+			s.mu.Unlock()
+			s.reportRescaleError(rErr)
+			return nil, true
+		}
+		s.mu.Unlock()
+		return nil, false
+	}
+	if upErr != nil {
+		s.mu.Lock()
+		s.rescaleErr = upErr
+		s.mu.Unlock()
+		if s.flightReader != nil && s.flightReader.joined {
+			s.flightReader.recordFollowerOutcome(upErr, nil, 0)
+		}
+		return nil, true
+	}
+	if done {
+		flushedPkt, fErr := batchRescaler.Flush()
+		s.mu.Lock()
+		s.flushed = true
+		if fErr != nil {
+			s.rescaleErr = fErr
+			s.mu.Unlock()
+			s.reportRescaleError(fErr)
+			return nil, true
+		}
+		if !s.closed.Load() && len(flushedPkt) > 0 {
+			s.outRaw = appendLE32OpusFrame(s.outRaw, flushedPkt)
+			s.outFrames++
+		}
+		s.mu.Unlock()
+		return nil, true
+	}
+	return waitCh, false
+}
+
+func (s *streamingRescaleStream) runPump(drainer rawLE32ChunkDrainer, batchRescaler chunkOpusFrameRescaler, waitCh <-chan struct{}) {
+	defer s.finishPumpAndCloseRescaler()
+	for {
+		if waitCh != nil {
+			select {
+			case <-s.closedCh:
+				return
+			case <-waitCh:
+			}
+		}
+		for {
+			if s.closed.Load() {
+				return
+			}
+			nextWait, finished := s.pumpBatchOnce(drainer, batchRescaler)
+			if finished {
+				return
+			}
+			if nextWait != nil {
+				waitCh = nextWait
+				break
+			}
+		}
+	}
+}
+
 func (s *streamingRescaleStream) WaitPrebuffer(ctx context.Context, minFrames int) error {
 	if s.closed.Load() {
 		return context.Canceled
 	}
 	err := s.inner.WaitPrebuffer(ctx, minFrames)
-	if err == nil {
-		s.committed.Store(true)
+	if err != nil {
+		return err
 	}
-	return err
+	s.committed.Store(true)
+
+	drainer, okDrain := s.inner.(rawLE32ChunkDrainer)
+	s.mu.Lock()
+	batchRescaler, okBatch := s.rescaler.(chunkOpusFrameRescaler)
+	canPump := okDrain && okBatch && !s.closed.Load() && !s.pumpStarted && !s.flushed && s.rescaleErr == nil
+	if canPump {
+		s.pumpStarted = true
+		s.pumpRunning = true
+	}
+	s.mu.Unlock()
+
+	if canPump {
+		for {
+			waitCh, finished := s.pumpBatchOnce(drainer, batchRescaler)
+			if finished || s.closed.Load() {
+				s.finishPumpAndCloseRescaler()
+				break
+			}
+			if waitCh != nil {
+				go s.runPump(drainer, batchRescaler, waitCh)
+				break
+			}
+		}
+	}
+	if s.closed.Load() {
+		return context.Canceled
+	}
+	return nil
 }
 
 func (s *streamingRescaleStream) TryNextFrame() ([]byte, bool, error) {
@@ -863,13 +1087,24 @@ func (s *streamingRescaleStream) TryNextFrame() ([]byte, bool, error) {
 		s.mu.Unlock()
 		return nil, false, io.EOF
 	}
-	if len(s.pending) > 0 {
-		pkt := s.pending[0]
-		s.pending[0] = nil
-		s.pending = s.pending[1:]
+	if s.outOffset < len(s.outRaw) {
+		if s.outOffset+4 > len(s.outRaw) {
+			s.outOffset = len(s.outRaw)
+			s.mu.Unlock()
+			return nil, false, io.ErrUnexpectedEOF
+		}
+		pktLen := int(binary.LittleEndian.Uint32(s.outRaw[s.outOffset : s.outOffset+4]))
+		s.outOffset += 4
+		if pktLen <= 0 || pktLen > maxOpusPacketBytes || s.outOffset+pktLen > len(s.outRaw) {
+			s.outOffset = len(s.outRaw)
+			s.mu.Unlock()
+			return nil, false, io.ErrUnexpectedEOF
+		}
+		frame := s.outRaw[s.outOffset : s.outOffset+pktLen : s.outOffset+pktLen]
+		s.outOffset += pktLen
 		s.framesEmitted++
 		s.mu.Unlock()
-		return pkt, true, nil
+		return frame, true, nil
 	}
 	if s.rescaleErr != nil {
 		err := s.rescaleErr
@@ -877,10 +1112,19 @@ func (s *streamingRescaleStream) TryNextFrame() ([]byte, bool, error) {
 		return nil, false, err
 	}
 	if s.flushed {
+		emitted := s.framesEmitted
 		s.mu.Unlock()
+		if s.flightReader != nil && s.flightReader.joined {
+			s.flightReader.recordFollowerOutcome(nil, nil, int64(emitted*opusFrameDurationMs))
+		}
 		return nil, false, io.EOF
 	}
+	if s.pumpStarted {
+		s.mu.Unlock()
+		return nil, false, nil
+	}
 
+	// Synchronous fallback when WaitPrebuffer was bypassed (unit tests) or rescaler does not support batch chunks.
 	for {
 		rawPkt, ok, err := s.inner.TryNextFrame()
 		if !ok {
@@ -905,6 +1149,7 @@ func (s *streamingRescaleStream) TryNextFrame() ([]byte, bool, error) {
 					return nil, false, fErr
 				}
 				if len(flushedPkt) > 0 {
+					s.outFrames++
 					s.framesEmitted++
 				}
 				emitted := s.framesEmitted
@@ -954,9 +1199,10 @@ func (s *streamingRescaleStream) TryNextFrame() ([]byte, bool, error) {
 			return nil, false, rErr
 		}
 		if len(outPkts) > 0 {
-			if len(outPkts) > 1 {
-				s.pending = append(s.pending, outPkts[1:]...)
+			for _, extra := range outPkts[1:] {
+				s.outRaw = appendLE32OpusFrame(s.outRaw, extra)
 			}
+			s.outFrames += len(outPkts)
 			s.framesEmitted++
 			s.mu.Unlock()
 			return outPkts[0], true, nil
@@ -989,12 +1235,17 @@ func (s *streamingRescaleStream) LastUpstreamProgressUnixNano() int64 {
 func (s *streamingRescaleStream) Close() {
 	s.closeOnce.Do(func() {
 		s.closed.Store(true)
+		close(s.closedCh)
 		s.mu.Lock()
 		stop := s.stopAfterFunc
 		s.stopAfterFunc = nil
-		s.pending = nil
-		rescaler := s.rescaler
-		s.rescaler = nil
+		s.outRaw = nil
+		s.outOffset = 0
+		var rescaler OpusFrameRescaler
+		if !s.pumpRunning {
+			rescaler = s.rescaler
+			s.rescaler = nil
+		}
 		emitted := s.framesEmitted
 		rescaleErr := s.rescaleErr
 		s.mu.Unlock()
@@ -1019,3 +1270,4 @@ func (s *streamingRescaleStream) Close() {
 }
 
 var _ OpusStream = (*streamingRescaleStream)(nil)
+var _ bufferedFrameCounter = (*streamingRescaleStream)(nil)

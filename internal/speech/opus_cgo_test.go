@@ -4,10 +4,14 @@ package speech
 
 import (
 	"bytes"
+	"context"
 	"encoding/binary"
+	"errors"
+	"io"
 	"math"
 	"sync"
 	"testing"
+	"time"
 )
 
 func countLE32OpusFrames(t *testing.T, blob []byte) int {
@@ -594,4 +598,198 @@ func TestCGOStreamingOpusFrameRescalerParityAndLifecycle(t *testing.T) {
 	if len(enc2.dec24kPool) != 0 || len(enc2.mono24kPool) != 0 {
 		t.Fatalf("expected closed owner pools to remain empty, got dec=%d enc=%d", len(enc2.dec24kPool), len(enc2.mono24kPool))
 	}
+}
+
+func TestF3_StreamingRescaleBatchParityAndZeroAllocHotPath(t *testing.T) {
+	enc := NewOpusEncoder().(*cgoOpusEncoder)
+	defer func() { _ = enc.Close() }()
+
+	// Synthesize 60 frames (1.2s) of 24kHz mono Opus sine audio.
+	const totalFrames = 60
+	samples := make([]float32, totalFrames*opusFrameSamples24k)
+	for i := range samples {
+		samples[i] = 0.5 * float32(math.Sin(2*math.Pi*440*float64(i)/float64(chibiOpusSampleRate)))
+	}
+	blob24, err := enc.EncodeFloat32_24kMono(samples, 1.0)
+	if err != nil {
+		t.Fatalf("EncodeFloat32_24kMono: %v", err)
+	}
+
+	want, err := enc.RescaleOpus24kMono(blob24, 0.75)
+	if err != nil {
+		t.Fatalf("RescaleOpus24kMono: %v", err)
+	}
+
+	// 1. Cached readyOpusStream via WaitPrebuffer -> single-shot batch CGO -> bit-for-bit parity + 0 alloc TryNextFrame.
+	fr, err := enc.NewFrameRescaler24kMono(0.75)
+	if err != nil {
+		t.Fatalf("NewFrameRescaler24kMono: %v", err)
+	}
+	rs := newStreamingRescaleStream(context.Background(), newReadyOpusStream(blob24, time.Now()), fr, nil)
+	if err := rs.WaitPrebuffer(context.Background(), 24); err != nil {
+		t.Fatalf("WaitPrebuffer: %v", err)
+	}
+	if gotBuf := rs.BufferedFrames(); gotBuf != totalFrames {
+		t.Fatalf("expected BufferedFrames() == %d after single-shot WaitPrebuffer, got %d", totalFrames, gotBuf)
+	}
+
+	var got []byte
+	var hdr [4]byte
+	for {
+		pkt, ok, tErr := rs.TryNextFrame()
+		if ok {
+			binary.LittleEndian.PutUint32(hdr[:], uint32(len(pkt)))
+			got = append(got, hdr[:]...)
+			got = append(got, pkt...)
+			continue
+		}
+		if errors.Is(tErr, io.EOF) {
+			break
+		}
+		t.Fatalf("unexpected TryNextFrame result: ok=%v err=%v", ok, tErr)
+	}
+	rs.Close()
+	if !bytes.Equal(got, want) {
+		t.Fatalf("F3-v2 batch streamingRescaleStream mismatch vs RescaleOpus24kMono: got=%dB want=%dB", len(got), len(want))
+	}
+
+	// 2. Verify 20ms hot-path TryNextFrame() performs strictly 0 allocations.
+	frHot, err := enc.NewFrameRescaler24kMono(0.75)
+	if err != nil {
+		t.Fatalf("NewFrameRescaler24kMono(hot): %v", err)
+	}
+	rsHot := newStreamingRescaleStream(context.Background(), newReadyOpusStream(blob24, time.Now()), frHot, nil)
+	if err := rsHot.WaitPrebuffer(context.Background(), 24); err != nil {
+		t.Fatalf("WaitPrebuffer(hot): %v", err)
+	}
+	allocs := testing.AllocsPerRun(totalFrames, func() {
+		_, _, _ = rsHot.TryNextFrame()
+	})
+	rsHot.Close()
+	if allocs != 0 {
+		t.Fatalf("expected 0 allocs/op on streamingRescaleStream.TryNextFrame() hot path, got %.2f", allocs)
+	}
+
+	// 3. Multi-slice live streamFlight reader -> background pump produces exact bit-for-bit parity.
+	now := time.Now()
+	flight := newStreamFlight(context.Background(), func() {}, 40, now, time.Now)
+	router := NewRouter(nil, nil, nil)
+	rd := newFlightStreamReader(router, context.Background(), "f3-test", flight, false, "", ProviderVoicevox, now)
+	frLive, err := enc.NewFrameRescaler24kMono(0.75)
+	if err != nil {
+		t.Fatalf("NewFrameRescaler24kMono(live): %v", err)
+	}
+	rsLive := newStreamingRescaleStream(context.Background(), rd, frLive, nil)
+
+	// Extract packets from blob24 and push in 2 slices (25 + 35).
+	var pkts [][]byte
+	for pos := 0; pos < len(blob24); {
+		pLen := int(binary.LittleEndian.Uint32(blob24[pos : pos+4]))
+		pos += 4
+		pkts = append(pkts, blob24[pos:pos+pLen])
+		pos += pLen
+	}
+	for _, pkt := range pkts[:25] {
+		if err := flight.appendFrame(pkt); err != nil {
+			t.Fatalf("appendFrame slice0: %v", err)
+		}
+	}
+	if err := rsLive.WaitPrebuffer(context.Background(), 24); err != nil {
+		t.Fatalf("WaitPrebuffer(live): %v", err)
+	}
+
+	go func() {
+		time.Sleep(15 * time.Millisecond)
+		for _, pkt := range pkts[25:] {
+			_ = flight.appendFrame(pkt)
+		}
+		flight.finalizeBuffer(nil)
+		flight.markDone(nil)
+	}()
+
+	var gotLive []byte
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		pkt, ok, tErr := rsLive.TryNextFrame()
+		if ok {
+			binary.LittleEndian.PutUint32(hdr[:], uint32(len(pkt)))
+			gotLive = append(gotLive, hdr[:]...)
+			gotLive = append(gotLive, pkt...)
+			continue
+		}
+		if errors.Is(tErr, io.EOF) {
+			break
+		}
+		if tErr != nil {
+			t.Fatalf("rsLive.TryNextFrame err: %v", tErr)
+		}
+		time.Sleep(2 * time.Millisecond)
+	}
+	rsLive.Close()
+	if !bytes.Equal(gotLive, want) {
+		t.Fatalf("F3-v2 live multi-slice streamingRescaleStream mismatch: got=%dB want=%dB", len(gotLive), len(want))
+	}
+}
+
+func BenchmarkStreamingRescale(b *testing.B) {
+	enc := NewOpusEncoder().(*cgoOpusEncoder)
+	defer func() { _ = enc.Close() }()
+
+	const totalFrames = 100
+	samples := make([]float32, totalFrames*opusFrameSamples24k)
+	for i := range samples {
+		samples[i] = 0.5 * float32(math.Sin(2*math.Pi*440*float64(i)/float64(chibiOpusSampleRate)))
+	}
+	blob24, err := enc.EncodeFloat32_24kMono(samples, 1.0)
+	if err != nil {
+		b.Fatalf("EncodeFloat32_24kMono: %v", err)
+	}
+
+	b.Run("Batch100Frames", func(b *testing.B) {
+		b.ReportAllocs()
+		b.ResetTimer()
+		for i := 0; i < b.N; i++ {
+			fr, rErr := enc.NewFrameRescaler24kMono(0.75)
+			if rErr != nil {
+				b.Fatal(rErr)
+			}
+			rs := newStreamingRescaleStream(context.Background(), newReadyOpusStream(blob24, time.Now()), fr, nil)
+			if wErr := rs.WaitPrebuffer(context.Background(), 24); wErr != nil {
+				b.Fatal(wErr)
+			}
+			for {
+				_, ok, tErr := rs.TryNextFrame()
+				if !ok {
+					if errors.Is(tErr, io.EOF) {
+						break
+					}
+					b.Fatalf("TryNextFrame: %v", tErr)
+				}
+			}
+			rs.Close()
+		}
+	})
+
+	b.Run("TryNextFrameHotPath", func(b *testing.B) {
+		fr, rErr := enc.NewFrameRescaler24kMono(0.75)
+		if rErr != nil {
+			b.Fatal(rErr)
+		}
+		rs := newStreamingRescaleStream(context.Background(), newReadyOpusStream(blob24, time.Now()), fr, nil)
+		if wErr := rs.WaitPrebuffer(context.Background(), 24); wErr != nil {
+			b.Fatal(wErr)
+		}
+		defer rs.Close()
+
+		b.ReportAllocs()
+		b.ResetTimer()
+		for i := 0; i < b.N; i++ {
+			_, ok, _ := rs.TryNextFrame()
+			if !ok {
+				rs.mu.Lock()
+				rs.outOffset = 0
+				rs.mu.Unlock()
+			}
+		}
+	})
 }

@@ -297,6 +297,19 @@ func TestVCStatePrewarmMutedJoinAndRateLimit(t *testing.T) {
 		t.Fatalf("expected 0 prewarms on unmuted VC join, got %d", prewarmCount.Load())
 	}
 
+	// calledCh fires inside the mock HTTP handler before the client goroutine finishes reading
+	// the response and releases specSem; wait for the slot to drain before firing the next
+	// sequential event so it isn't dropped by the intentional concurrency=1 burst guard.
+	waitSpeculativeSlotIdle := func() {
+		t.Helper()
+		select {
+		case b.prewarmCoord.specSem <- struct{}{}:
+			<-b.prewarmCoord.specSem
+		case <-time.After(2 * time.Second):
+			t.Fatal("timed out waiting for speculative prewarm slot to release")
+		}
+	}
+
 	// 2. Toggle unmuted -> muted in same VC -> triggers vc_join prewarm #1.
 	b.onGuildVoiceStateUpdate(&events.GuildVoiceStateUpdate{
 		GenericGuildVoiceState: &events.GenericGuildVoiceState{
@@ -312,6 +325,7 @@ func TestVCStatePrewarmMutedJoinAndRateLimit(t *testing.T) {
 	case <-time.After(2 * time.Second):
 		t.Fatal("timed out waiting for mute-toggle vc_join prewarm")
 	}
+	waitSpeculativeSlotIdle()
 
 	// 3. Muted join by user 2 -> triggers vc_join prewarm #2.
 	b.onGuildVoiceStateUpdate(&events.GuildVoiceStateUpdate{
@@ -327,6 +341,7 @@ func TestVCStatePrewarmMutedJoinAndRateLimit(t *testing.T) {
 	case <-time.After(2 * time.Second):
 		t.Fatal("timed out waiting for muted-join vc_join prewarm")
 	}
+	waitSpeculativeSlotIdle()
 
 	// 4. Third muted join within 5s -> blocked by per-guild vc_join rate limit (2 / 5s).
 	b.onGuildVoiceStateUpdate(&events.GuildVoiceStateUpdate{

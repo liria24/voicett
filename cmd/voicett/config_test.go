@@ -180,9 +180,13 @@ func TestLoadConfigValidationErrors(t *testing.T) {
 	if _, err := LoadConfig(); err == nil {
 		t.Fatal("expected VOICEVOX_THREADS=9 rejected")
 	}
+	t.Setenv("VOICEVOX_THREADS", "")
+	if cfg, err := LoadConfig(); err != nil || cfg.VoicevoxThreadsSet || cfg.BotConfig().Voicevox.ThreadsSet {
+		t.Fatalf("expected empty VOICEVOX_THREADS to leave ThreadsSet=false, got set=%v err=%v", cfg.VoicevoxThreadsSet, err)
+	}
 	t.Setenv("VOICEVOX_THREADS", "8")
-	if cfg, err := LoadConfig(); err != nil || cfg.VoicevoxThreads != 8 {
-		t.Fatalf("expected VOICEVOX_THREADS=8 accepted, got threads=%d err=%v", cfg.VoicevoxThreads, err)
+	if cfg, err := LoadConfig(); err != nil || cfg.VoicevoxThreads != 8 || !cfg.VoicevoxThreadsSet || !cfg.BotConfig().Voicevox.ThreadsSet {
+		t.Fatalf("expected VOICEVOX_THREADS=8 accepted with ThreadsSet=true, got threads=%d set=%v err=%v", cfg.VoicevoxThreads, cfg.VoicevoxThreadsSet, err)
 	}
 	t.Setenv("VOICEVOX_THREADS", "1")
 	t.Setenv("VOICEVOX_MAX_CONCURRENCY", "0")
