@@ -8,9 +8,9 @@ export {
     resetPackageAuditCacheForTest,
     SubrequestBudget,
 } from "./package-audit/budget-cache";
+export { parseCargoToml } from "./package-audit/cargo-toml";
 export { computeCvssBaseScore, mapOsvSeverity } from "./package-audit/cvss";
 export {
-    parseCargoToml,
     type ParsedManifestDependency,
     parseGoMod,
     parsePackageJson,

@@ -1,7 +1,8 @@
 import type { H3Event } from "vite-hub/server";
 
-import type { SecurityIncidentSeverity } from "../../shared/types/security";
-import { isRecord } from "./env";
+import type { SecurityIncidentSeverity } from "../../../shared/types/security";
+import { setBoundedMapEntry, touchLruMapEntry } from "../edge-cache";
+import { isRecord } from "../env";
 
 export interface RequestLike {
     readonly headers: Headers;
@@ -180,37 +181,22 @@ export class SecurityBurstTracker {
     record(key: string, windowMs: number, nowMs = Date.now()): number {
         const existing = this.windows.get(key);
         if (!existing || nowMs >= existing.expiresAtMs) {
-            this.windows.delete(key);
-            this.windows.set(key, { count: 1, expiresAtMs: nowMs + windowMs });
-            this.evictIfNeeded(nowMs);
+            setBoundedMapEntry(
+                this.windows,
+                key,
+                { count: 1, expiresAtMs: nowMs + windowMs },
+                MAX_BURST_ENTRIES,
+                { nowMs, getExpiresAt: (v) => v.expiresAtMs },
+            );
             return 1;
         }
         existing.count += 1;
-        this.windows.delete(key);
-        this.windows.set(key, existing);
+        touchLruMapEntry(this.windows, key, existing);
         return existing.count;
     }
 
     reset(): void {
         this.windows.clear();
-    }
-
-    private evictIfNeeded(nowMs: number): void {
-        if (this.windows.size <= MAX_BURST_ENTRIES) {
-            return;
-        }
-        for (const [k, v] of this.windows) {
-            if (nowMs >= v.expiresAtMs) {
-                this.windows.delete(k);
-            }
-        }
-        while (this.windows.size > MAX_BURST_ENTRIES) {
-            const oldest = this.windows.keys().next().value;
-            if (oldest === undefined) {
-                break;
-            }
-            this.windows.delete(oldest);
-        }
     }
 }
 

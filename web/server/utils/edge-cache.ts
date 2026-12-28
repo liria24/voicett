@@ -1,5 +1,7 @@
 import { resolvePublicUrl } from "vite-hub/runtime";
 
+import { isRecord } from "./env";
+
 const FALLBACK_EDGE_CACHE_ORIGIN = "https://voicett.liria.me";
 
 /**
@@ -159,4 +161,152 @@ export function writeEdgeJsonCache(
         ),
         waitUntil,
     );
+}
+
+export interface TwoTierCacheOptions<T> {
+    prefix: string;
+    namespace: string;
+    maxEntries: number;
+    validateValue?: (value: unknown) => value is T;
+    /** Optional fallback parser for legacy unwrapped Edge Cache payloads during rolling deploys. */
+    parseLegacy?: (raw: unknown, nowMs: number) => { value: T; expiresAt: number } | null;
+}
+
+export interface TwoTierCache<T> {
+    readMemory(key: string, nowMs: number): T | null;
+    read(edgeCache: Cache | null, key: string, nowMs: number): Promise<T | null>;
+    writeMemory(key: string, value: T, expiresAt: number, nowMs: number): void;
+    write(
+        edgeCache: Cache | null,
+        key: string,
+        value: T,
+        ttlMs: number,
+        nowMs: number,
+        waitUntil?: (promise: Promise<unknown>) => void,
+    ): void;
+    writeUntil(
+        edgeCache: Cache | null,
+        key: string,
+        value: T,
+        expiresAt: number,
+        nowMs: number,
+        waitUntil?: (promise: Promise<unknown>) => void,
+    ): void;
+    delete(key: string): void;
+    deleteMatching(predicate: (key: string) => boolean): void;
+    clear(): void;
+    readonly size: number;
+}
+
+/**
+ * Creates a bounded isolate-memory LRU + Cloudflare Edge Cache wrapper storing plain resolved
+ * `{ value, expiresAt }` JSON objects only (never Promises/singleflight, never secret tokens).
+ */
+export function createTwoTierCache<T>(options: TwoTierCacheOptions<T>): TwoTierCache<T> {
+    const map = new Map<string, { value: T; expiresAt: number }>();
+
+    const storeMemory = (key: string, value: T, expiresAt: number, nowMs: number): void => {
+        setBoundedMapEntry(map, key, { value, expiresAt }, options.maxEntries, {
+            nowMs,
+            getExpiresAt: (entry) => entry.expiresAt,
+        });
+    };
+
+    const readMemory = (key: string, nowMs: number): T | null => {
+        const hit = map.get(key);
+        if (!hit) {
+            return null;
+        }
+        if (hit.expiresAt > nowMs) {
+            touchLruMapEntry(map, key, hit);
+            return hit.value;
+        }
+        map.delete(key);
+        return null;
+    };
+
+    const writeUntil = (
+        edgeCache: Cache | null,
+        key: string,
+        value: T,
+        expiresAt: number,
+        nowMs: number,
+        waitUntil?: (promise: Promise<unknown>) => void,
+    ): void => {
+        if (expiresAt <= nowMs) {
+            return;
+        }
+        storeMemory(key, value, expiresAt, nowMs);
+        writeEdgeJsonCache(
+            edgeCache,
+            edgeCacheRequest(options.prefix, options.namespace, key),
+            { value, expiresAt },
+            Math.max(1, Math.floor((expiresAt - nowMs) / 1000)),
+            waitUntil,
+        );
+    };
+
+    return {
+        readMemory,
+        async read(edgeCache, key, nowMs) {
+            const mem = readMemory(key, nowMs);
+            if (mem !== null) {
+                return mem;
+            }
+            if (!edgeCache) {
+                return null;
+            }
+            try {
+                const cachedRes = await edgeCache.match(
+                    edgeCacheRequest(options.prefix, options.namespace, key),
+                );
+                if (!cachedRes) {
+                    return null;
+                }
+                const raw: unknown = await cachedRes.json();
+                if (isRecord(raw) && "value" in raw && typeof raw.expiresAt === "number") {
+                    if (
+                        raw.expiresAt > nowMs &&
+                        (!options.validateValue || options.validateValue(raw.value))
+                    ) {
+                        const value = raw.value as T;
+                        storeMemory(key, value, raw.expiresAt, nowMs);
+                        return value;
+                    }
+                    return null;
+                }
+                if (options.parseLegacy) {
+                    const legacy = options.parseLegacy(raw, nowMs);
+                    if (legacy && legacy.expiresAt > nowMs) {
+                        storeMemory(key, legacy.value, legacy.expiresAt, nowMs);
+                        return legacy.value;
+                    }
+                }
+            } catch {
+                // Fall through to live fetch on Edge Cache read errors.
+            }
+            return null;
+        },
+        writeMemory: storeMemory,
+        write(edgeCache, key, value, ttlMs, nowMs, waitUntil) {
+            writeUntil(edgeCache, key, value, nowMs + ttlMs, nowMs, waitUntil);
+        },
+        writeUntil,
+        delete(key) {
+            map.delete(key);
+        },
+        deleteMatching(predicate) {
+            for (const key of map.keys()) {
+                if (predicate(key)) {
+                    map.delete(key);
+                }
+            }
+        },
+        clear() {
+            map.clear();
+        },
+        get size() {
+            return map.size;
+        },
+    };
 }

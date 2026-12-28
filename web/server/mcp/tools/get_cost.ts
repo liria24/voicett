@@ -1,8 +1,8 @@
 import { defineMcpTool } from "vite-hub/mcp";
 import { z } from "zod";
 
-import { fetchCloudflareCostSnapshot } from "../../utils/cloudflare-client";
-import { fetchRailwayCostSnapshot } from "../../utils/railway-client";
+import { fetchCloudflareCostSnapshot } from "../../utils/cloudflare/cost-api";
+import { fetchRailwayCostSnapshot } from "../../utils/railway/cost-api";
 import { getRequestContext } from "../../utils/runtime-env";
 
 export default defineMcpTool({

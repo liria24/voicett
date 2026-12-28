@@ -1,11 +1,6 @@
-import { useAuth } from "vite-hub/auth/server";
 import { defineHandler, HTTPError } from "vite-hub/server";
 
-import {
-    buildBetterAuthSessionSetCookieHeader,
-    buildExpiredCookieHeader,
-    isSameOriginDevRequest,
-} from "../../utils/dev-local-auth";
+import { isSameOriginDevRequest } from "../../utils/dev-local-auth";
 import { isBotOwner } from "../../utils/owner";
 import {
     extractCloudflareAccessJwt,
@@ -15,6 +10,7 @@ import {
     verifyCloudflareAccessJwt,
 } from "../../utils/preview-access";
 import { getRequestContext } from "../../utils/runtime-env";
+import { mintOwnerBetterAuthSessionResponse } from "../../utils/session-minter";
 
 /**
  * Preview-only session minter backed by a cryptographically verified Cloudflare Access RS256 JWT.
@@ -79,58 +75,15 @@ export default defineHandler(async (event) => {
         });
     }
 
-    const auth = useAuth(event);
-    const ctx = await auth.$context;
-    const email = `${ownerDiscordId}@users.discord.invalid`;
     const localPart = verified.email.split("@")[0]?.trim() || "Preview Owner";
-    const displayName = `${localPart.slice(0, 48)} (Preview)`;
-
-    const existing = await ctx.internalAdapter.findUserByEmail(email);
-    let userId: string;
-    if (existing) {
-        userId = existing.user.id;
-        const currentDiscordId: unknown = Reflect.get(existing.user, "discordId");
-        if (currentDiscordId !== ownerDiscordId) {
-            await ctx.internalAdapter.updateUser(userId, { discordId: ownerDiscordId });
-        }
-    } else {
-        const created = await ctx.internalAdapter.createUser(
-            {
-                email,
-                emailVerified: true,
-                name: displayName,
-                discordId: ownerDiscordId,
-            },
-            { method: "cf-access-preview" },
-        );
-        userId = created.id;
-    }
-
-    const session = await ctx.internalAdapter.createSession(userId);
-    const sessionTokenCookie = await buildBetterAuthSessionSetCookieHeader({
-        cookieName: ctx.authCookies.sessionToken.name,
-        token: session.token,
-        secret: ctx.secret,
-        attributes: {
-            ...ctx.authCookies.sessionToken.attributes,
-            maxAge: ctx.sessionConfig.expiresIn,
+    return mintOwnerBetterAuthSessionResponse({
+        event,
+        ownerDiscordId,
+        displayName: `${localPart.slice(0, 48)} (Preview)`,
+        createMethod: "cf-access-preview",
+        extraHeaders: {
+            "Cache-Control": "private, no-store",
+            "X-Robots-Tag": "noindex, nofollow, noarchive",
         },
-    });
-    const clearSessionDataCookie = buildExpiredCookieHeader(
-        ctx.authCookies.sessionData.name,
-        ctx.authCookies.sessionData.attributes,
-    );
-
-    const headers = new Headers({
-        "Cache-Control": "private, no-store",
-        "X-Robots-Tag": "noindex, nofollow, noarchive",
-        "Content-Type": "application/json; charset=utf-8",
-    });
-    headers.append("Set-Cookie", sessionTokenCookie);
-    headers.append("Set-Cookie", clearSessionDataCookie);
-
-    return new Response(JSON.stringify({ ok: true }), {
-        status: 200,
-        headers,
     });
 });

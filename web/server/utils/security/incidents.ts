@@ -13,17 +13,13 @@ import {
 } from "../../../shared/utils/security-suppression";
 import { securityIncidents } from "../../databases/default";
 import { executeDrizzleBatch, isUniqueConstraintError, resolveAppDatabase } from "../d1";
+import type { VoicettDatabase } from "../d1";
 import type { EnvRecord } from "../env";
+import type { FetchLike } from "../http-client";
 import { scheduleWaitUntil } from "../runtime-env";
 import {
-    compareSeverity,
-    readAlertMinSeverity,
-    sendDiscordSecurityAlert,
-    shouldNotifyIncident,
-} from "../security-notifier";
-import type { FetchLike } from "../voicett/transport";
-import {
     aggregateCounts,
+    buildIncidentCountsQuery,
     buildInsertEventQuery,
     clampString,
     emptyIncidentCounts,
@@ -32,6 +28,12 @@ import {
     serializeBoundedJson,
     toIso,
 } from "./config-mappers";
+import {
+    compareSeverity,
+    readAlertMinSeverity,
+    sendDiscordSecurityAlert,
+    shouldNotifyIncident,
+} from "./notifier";
 import { invalidateSecuritySnapshotCache, SecurityIncidentConflictError } from "./types";
 import type {
     ReportEventMeta,
@@ -66,6 +68,38 @@ function fingerprintMatchCondition(candidates: readonly string[]) {
     return candidates.length === 1
         ? eq(securityIncidents.fingerprint, candidates[0]!)
         : inArray(securityIncidents.fingerprint, [...candidates]);
+}
+
+async function incrementActiveIncident(
+    db: VoicettDatabase,
+    existing: SecurityIncidentDbRow,
+    params: {
+        severity: SecurityIncidentInput["severity"];
+        title: string;
+        description: string;
+        evidenceJson: string | null;
+        nowSec: number;
+    },
+): Promise<{ row: SecurityIncidentDbRow | undefined; escalated: boolean }> {
+    const prevSev = normalizeIncidentSeverity(existing.severity);
+    const nextSev = compareSeverity(params.severity, prevSev) > 0 ? params.severity : prevSev;
+    const escalated = compareSeverity(nextSev, prevSev) > 0;
+    const [updated] = await db
+        .update(securityIncidents)
+        .set({
+            severity: nextSev,
+            // On severity escalation, reopen acknowledged incidents and clear lastNotifiedAt
+            // so a transient webhook failure or tick cap never permanently drops the escalation alert.
+            ...(escalated ? { status: "open", lastNotifiedAt: null } : {}),
+            title: params.title,
+            description: params.description,
+            evidenceJson: sql`COALESCE(${params.evidenceJson}, ${securityIncidents.evidenceJson})`,
+            occurrenceCount: sql`${securityIncidents.occurrenceCount} + 1`,
+            lastSeenAt: params.nowSec,
+        })
+        .where(eq(securityIncidents.id, existing.id))
+        .returning();
+    return { row: updated, escalated };
 }
 
 export interface UpsertSecurityIncidentResult {
@@ -133,26 +167,13 @@ export async function upsertSecurityIncident(
         let escalated = false;
 
         if (existing) {
-            const prevSev = normalizeIncidentSeverity(existing.severity);
-            const nextSev = compareSeverity(input.severity, prevSev) > 0 ? input.severity : prevSev;
-            escalated = compareSeverity(nextSev, prevSev) > 0;
-
-            const [updated] = await db
-                .update(securityIncidents)
-                .set({
-                    severity: nextSev,
-                    // On severity escalation, reopen acknowledged incidents and clear lastNotifiedAt
-                    // so a transient webhook failure or tick cap never permanently drops the escalation alert.
-                    ...(escalated ? { status: "open", lastNotifiedAt: null } : {}),
-                    title,
-                    description,
-                    evidenceJson: sql`COALESCE(${evidenceJson}, ${securityIncidents.evidenceJson})`,
-                    occurrenceCount: sql`${securityIncidents.occurrenceCount} + 1`,
-                    lastSeenAt: nowSec,
-                })
-                .where(eq(securityIncidents.id, existing.id))
-                .returning();
-            row = updated;
+            ({ row, escalated } = await incrementActiveIncident(db, existing, {
+                severity: input.severity,
+                title,
+                description,
+                evidenceJson,
+                nowSec,
+            }));
         } else {
             const [falsePositive] = await db
                 .select()
@@ -259,24 +280,13 @@ export async function upsertSecurityIncident(
                     .orderBy(desc(securityIncidents.id))
                     .limit(1);
                 if (raced) {
-                    const prevSev = normalizeIncidentSeverity(raced.severity);
-                    const nextSev =
-                        compareSeverity(input.severity, prevSev) > 0 ? input.severity : prevSev;
-                    escalated = compareSeverity(nextSev, prevSev) > 0;
-                    const [updated] = await db
-                        .update(securityIncidents)
-                        .set({
-                            severity: nextSev,
-                            ...(escalated ? { status: "open", lastNotifiedAt: null } : {}),
-                            title,
-                            description,
-                            evidenceJson: sql`COALESCE(${evidenceJson}, ${securityIncidents.evidenceJson})`,
-                            occurrenceCount: sql`${securityIncidents.occurrenceCount} + 1`,
-                            lastSeenAt: nowSec,
-                        })
-                        .where(eq(securityIncidents.id, raced.id))
-                        .returning();
-                    row = updated;
+                    ({ row, escalated } = await incrementActiveIncident(db, raced, {
+                        severity: input.severity,
+                        title,
+                        description,
+                        evidenceJson,
+                        nowSec,
+                    }));
                 }
             }
         }
@@ -538,16 +548,7 @@ export async function updateSecurityIncidentStatus(
         metadata: cleanNote ? { status, note: cleanNote } : { status },
         incidentId: id,
     });
-    const countsQuery = db
-        .select({
-            status: securityIncidents.status,
-            severity: securityIncidents.severity,
-            cnt: sql<number>`COUNT(*)`.as("cnt"),
-        })
-        .from(securityIncidents)
-        .groupBy(securityIncidents.status, securityIncidents.severity);
-
-    const [, countRows] = await db.batch([eventQuery, countsQuery]);
+    const [, countRows] = await db.batch([eventQuery, buildIncidentCountsQuery(db)]);
 
     return {
         incident: mapIncidentRow(updated),

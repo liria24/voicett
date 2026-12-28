@@ -14,6 +14,7 @@ import {
 import { securityIncidents } from "../../databases/default";
 import type { VoicettDatabase } from "../d1";
 import type { EnvRecord } from "../env";
+import type { FetchLike } from "../http-client";
 import {
     fetchSourceControlPackagesSnapshot,
     readCachedSourceControlPackagesSnapshot,
@@ -23,7 +24,6 @@ import {
     fetchSourceControlSnapshot,
     readCachedSourceControlSnapshot,
 } from "../source-control-client";
-import type { FetchLike } from "../voicett/transport";
 import type { TriggerFn } from "./types";
 
 export async function checkSupplyChainAlerts(params: {

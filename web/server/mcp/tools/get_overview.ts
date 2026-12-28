@@ -1,8 +1,9 @@
-import { defineMcpTool, McpToolError } from "vite-hub/mcp";
+import { defineMcpTool } from "vite-hub/mcp";
 import { z } from "zod";
 
+import { withMcpVoicettError } from "../../utils/mcp-errors";
 import { getRuntimeEnv } from "../../utils/runtime-env";
-import { fetchVoicettOverviewEnvelope, VoicettApiError } from "../../utils/voicett-client";
+import { fetchVoicettOverviewEnvelope } from "../../utils/voicett-client";
 
 export default defineMcpTool({
     title: "Get Bot Overview",
@@ -21,13 +22,9 @@ export default defineMcpTool({
     },
     async handler({ refresh }, { event }) {
         const env = getRuntimeEnv(event);
-        try {
-            return await fetchVoicettOverviewEnvelope(env, { refresh });
-        } catch (cause) {
-            if (cause instanceof VoicettApiError) {
-                throw new McpToolError("Unable to reach the voicett bot API right now.", { cause });
-            }
-            throw cause;
-        }
+        return withMcpVoicettError(
+            () => fetchVoicettOverviewEnvelope(env, { refresh }),
+            "Unable to reach the voicett bot API right now.",
+        );
     },
 });

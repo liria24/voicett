@@ -1,6 +1,8 @@
-import { HTTPError } from "vite-hub/server";
-
-import { defineAdminApiHandler, readJsonObjectBody } from "../../utils/admin-api";
+import {
+    createAdminHttpError,
+    defineAdminApiHandler,
+    readJsonObjectBody,
+} from "../../utils/admin-api";
 import {
     checkPresenceDlp,
     mapPresenceUpstreamError,
@@ -21,14 +23,11 @@ export default defineAdminApiHandler(
             activityText: payload.activity_text,
         });
         if (dlpHits.length > 0) {
-            throw new HTTPError({
-                status: 400,
-                message: "Status message matched a sensitive secret or exfiltration pattern.",
-                data: {
-                    error: "dlp_blocked",
-                    message: "Status message matched a sensitive secret or exfiltration pattern.",
-                },
-            });
+            throw createAdminHttpError(
+                400,
+                "dlp_blocked",
+                "Status message matched a sensitive secret or exfiltration pattern.",
+            );
         }
 
         try {

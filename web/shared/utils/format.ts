@@ -15,14 +15,116 @@ const KNOWN_TZ_SHORT_LABELS: Readonly<Record<string, string>> = {
     "Asia/Taipei": "CST",
 };
 
+const TZ_FORMATTER_PRESETS = {
+    dateTime: {
+        month: "short",
+        day: "numeric",
+        hour: "2-digit",
+        minute: "2-digit",
+        hour12: false,
+    },
+    clockTime: {
+        hour: "2-digit",
+        minute: "2-digit",
+        hour12: false,
+    },
+    logTimeMs: {
+        hour: "2-digit",
+        minute: "2-digit",
+        second: "2-digit",
+        fractionalSecondDigits: 3,
+        hour12: false,
+    },
+    shortDate: {
+        month: "short",
+        day: "numeric",
+    },
+    shortDateHour: {
+        month: "short",
+        day: "numeric",
+        hour: "2-digit",
+        hour12: false,
+    },
+} as const satisfies Record<string, Intl.DateTimeFormatOptions>;
+
+type TzFormatterKind = keyof typeof TZ_FORMATTER_PRESETS;
+
+const PROVIDER_LABELS: Readonly<Record<string, string>> = {
+    voicevox: "VOICEVOX",
+    chibi: "Chibi-TTS",
+    openjtalk: "Open JTalk",
+};
+
+const TIER_LABELS: Readonly<Record<string, string>> = {
+    sleep: "Sleep",
+    eco: "Eco",
+    warm: "Warm",
+    scale: "Scale",
+};
+
+const DEPLOYMENT_STATUS_LABELS: Readonly<Record<string, string>> = {
+    SUCCESS: "Success",
+    DEPLOYING: "Deploying",
+    BUILDING: "Building",
+    INITIALIZING: "Initializing",
+    FAILED: "Failed",
+    CRASHED: "Crashed",
+    REMOVED: "Removed",
+    SLEEPING: "Sleeping",
+};
+
+const FEEDBACK_CATEGORY_LABELS: Readonly<Record<string, string>> = {
+    bug: "Bug report",
+    feature: "Feature request",
+};
+
+const RAILWAY_PLAN_LABELS: Readonly<Record<string, string>> = {
+    FREE: "Free",
+    TRIAL: "Trial",
+    HOBBY: "Hobby",
+    PRO: "Pro",
+    ENTERPRISE: "Enterprise",
+};
+
+const SECURITY_SEVERITY_LABELS: Readonly<Record<string, string>> = {
+    critical: "Critical",
+    high: "High",
+    medium: "Medium",
+    low: "Low",
+};
+
+const SECURITY_SOURCE_LABELS: Readonly<Record<string, string>> = {
+    github_dependabot: "Dependabot",
+    github_code_scanning: "Code Scanning",
+    github_secret_scanning: "Secret Scanning",
+    github_advisory: "Advisory",
+    osv: "OSV.dev",
+};
+
+const PACKAGE_UPDATE_KIND_LABELS: Readonly<Record<string, string>> = {
+    major: "Major",
+    minor: "Minor",
+    patch: "Patch",
+    prerelease: "Prerelease",
+    up_to_date: "Up to date",
+};
+
+const PACKAGE_ECOSYSTEM_LABELS: Readonly<Record<string, string>> = {
+    go: "Go",
+    npm: "npm",
+    cargo: "Cargo",
+    "crates.io": "Cargo",
+};
+
 function normalizeTimeZone(timeZone?: string): string {
     const trimmed = timeZone?.trim();
     return trimmed && trimmed.length > 0 ? trimmed : "UTC";
 }
 
-function getCachedFormatter(
+export function getCachedDateTimeFormatter(
     cacheKey: string,
     options: Intl.DateTimeFormatOptions,
+    locale = "en-US",
 ): Intl.DateTimeFormat {
     const hit = formatterCache.get(cacheKey);
     if (hit) {
@@ -30,9 +132,9 @@ function getCachedFormatter(
     }
     let fmt: Intl.DateTimeFormat;
     try {
-        fmt = new Intl.DateTimeFormat("en-US", options);
+        fmt = new Intl.DateTimeFormat(locale, options);
     } catch {
-        fmt = new Intl.DateTimeFormat("en-US", { ...options, timeZone: "UTC" });
+        fmt = new Intl.DateTimeFormat(locale, { ...options, timeZone: "UTC" });
     }
     if (formatterCache.size >= MAX_FORMATTER_CACHE_ENTRIES) {
         const firstKey = formatterCache.keys().next().value;
@@ -44,72 +146,26 @@ function getCachedFormatter(
     return fmt;
 }
 
+function getTzFormatter(kind: TzFormatterKind, timeZone?: string): Intl.DateTimeFormat {
+    const tz = normalizeTimeZone(timeZone);
+    return getCachedDateTimeFormatter(`${kind}:${tz}`, {
+        ...TZ_FORMATTER_PRESETS[kind],
+        timeZone: tz,
+    });
+}
+
 export function getTimeZoneShortLabel(timeZone?: string, refDate = new Date()): string {
     const tz = normalizeTimeZone(timeZone);
     const known = KNOWN_TZ_SHORT_LABELS[tz];
     if (known) {
         return known;
     }
-    const fmt = getCachedFormatter(`tzName:${tz}`, {
+    const fmt = getCachedDateTimeFormatter(`tzName:${tz}`, {
         timeZone: tz,
         timeZoneName: "short",
     });
     const part = fmt.formatToParts(refDate).find((p) => p.type === "timeZoneName")?.value;
     return part && part.trim().length > 0 ? part.trim() : tz;
-}
-
-function getDateTimeFormatter(timeZone?: string): Intl.DateTimeFormat {
-    const tz = normalizeTimeZone(timeZone);
-    return getCachedFormatter(`dateTime:${tz}`, {
-        month: "short",
-        day: "numeric",
-        hour: "2-digit",
-        minute: "2-digit",
-        hour12: false,
-        timeZone: tz,
-    });
-}
-
-function getClockTimeFormatter(timeZone?: string): Intl.DateTimeFormat {
-    const tz = normalizeTimeZone(timeZone);
-    return getCachedFormatter(`clockTime:${tz}`, {
-        hour: "2-digit",
-        minute: "2-digit",
-        hour12: false,
-        timeZone: tz,
-    });
-}
-
-function getLogTimeMsFormatter(timeZone?: string): Intl.DateTimeFormat {
-    const tz = normalizeTimeZone(timeZone);
-    return getCachedFormatter(`logTimeMs:${tz}`, {
-        hour: "2-digit",
-        minute: "2-digit",
-        second: "2-digit",
-        fractionalSecondDigits: 3,
-        hour12: false,
-        timeZone: tz,
-    });
-}
-
-function getShortDateFormatter(timeZone?: string): Intl.DateTimeFormat {
-    const tz = normalizeTimeZone(timeZone);
-    return getCachedFormatter(`shortDate:${tz}`, {
-        month: "short",
-        day: "numeric",
-        timeZone: tz,
-    });
-}
-
-function getShortDateHourFormatter(timeZone?: string): Intl.DateTimeFormat {
-    const tz = normalizeTimeZone(timeZone);
-    return getCachedFormatter(`shortDateHour:${tz}`, {
-        month: "short",
-        day: "numeric",
-        hour: "2-digit",
-        hour12: false,
-        timeZone: tz,
-    });
 }
 
 const calendarDateUtcFormatter = new Intl.DateTimeFormat("en-US", {
@@ -198,7 +254,7 @@ export function formatDateTime(iso: string | undefined, timeZone?: string): stri
         return iso;
     }
     const tz = normalizeTimeZone(timeZone);
-    return `${getDateTimeFormatter(tz).format(d)} ${getTimeZoneShortLabel(tz, d)}`;
+    return `${getTzFormatter("dateTime", tz).format(d)} ${getTimeZoneShortLabel(tz, d)}`;
 }
 
 export function formatClockTime(iso: string | undefined, timeZone?: string): string {
@@ -209,7 +265,7 @@ export function formatClockTime(iso: string | undefined, timeZone?: string): str
     if (Number.isNaN(d.getTime())) {
         return "";
     }
-    return getClockTimeFormatter(timeZone).format(d);
+    return getTzFormatter("clockTime", timeZone).format(d);
 }
 
 export function formatLogTimeMs(iso: string | undefined, timeZone?: string): string {
@@ -220,7 +276,7 @@ export function formatLogTimeMs(iso: string | undefined, timeZone?: string): str
     if (Number.isNaN(d.getTime())) {
         return iso;
     }
-    return getLogTimeMsFormatter(timeZone).format(d);
+    return getTzFormatter("logTimeMs", timeZone).format(d);
 }
 
 export function formatShortTime(
@@ -233,12 +289,12 @@ export function formatShortTime(
         return "";
     }
     if (range === "1h" || range === "6h" || range === "24h") {
-        return getClockTimeFormatter(timeZone).format(d);
+        return getTzFormatter("clockTime", timeZone).format(d);
     }
     if (range === "30d") {
-        return getShortDateFormatter(timeZone).format(d);
+        return getTzFormatter("shortDate", timeZone).format(d);
     }
-    return getShortDateHourFormatter(timeZone).format(d);
+    return getTzFormatter("shortDateHour", timeZone).format(d);
 }
 
 export function formatSlotRange(
@@ -253,11 +309,12 @@ export function formatSlotRange(
         return "";
     }
     if (range === "30d") {
-        return `${getShortDateFormatter(tz).format(start)} (${getTimeZoneShortLabel(tz, start)})`;
+        return `${getTzFormatter("shortDate", tz).format(start)} (${getTimeZoneShortLabel(tz, start)})`;
     }
     const end = new Date((startUnix + Math.max(60, stepSeconds)) * 1000);
     const tzLabel = getTimeZoneShortLabel(tz, start);
-    return `${getShortDateFormatter(tz).format(start)}, ${getClockTimeFormatter(tz).format(start)}–${getClockTimeFormatter(tz).format(end)} ${tzLabel}`;
+    const clockFmt = getTzFormatter("clockTime", tz);
+    return `${getTzFormatter("shortDate", tz).format(start)}, ${clockFmt.format(start)}–${clockFmt.format(end)} ${tzLabel}`;
 }
 
 export function formatCalendarDayUtc(dayIso: string): string {
@@ -283,35 +340,16 @@ export function formatHourRange(startUnix: number, endUnix: number, timeZone?: s
         return "";
     }
     const tz = normalizeTimeZone(timeZone);
-    return `${getShortDateFormatter(tz).format(start)}, ${getClockTimeFormatter(tz).format(start)}-${getClockTimeFormatter(tz).format(end)} ${getTimeZoneShortLabel(tz, start)}`;
+    const clockFmt = getTzFormatter("clockTime", tz);
+    return `${getTzFormatter("shortDate", tz).format(start)}, ${clockFmt.format(start)}-${clockFmt.format(end)} ${getTimeZoneShortLabel(tz, start)}`;
 }
 
 export function formatProviderName(provider: string): string {
-    switch (provider.toLowerCase()) {
-        case "voicevox":
-            return "VOICEVOX";
-        case "chibi":
-            return "Chibi-TTS";
-        case "openjtalk":
-            return "Open JTalk";
-        default:
-            return provider;
-    }
+    return PROVIDER_LABELS[provider.toLowerCase()] ?? provider;
 }
 
 export function formatTierLabel(tier: string): string {
-    switch (tier.toLowerCase()) {
-        case "sleep":
-            return "Sleep";
-        case "eco":
-            return "Eco";
-        case "warm":
-            return "Warm";
-        case "scale":
-            return "Scale";
-        default:
-            return tier || "Unknown";
-    }
+    return TIER_LABELS[tier.toLowerCase()] ?? (tier || "Unknown");
 }
 
 export function formatDeploymentStatus(status: string | undefined): string {
@@ -319,61 +357,25 @@ export function formatDeploymentStatus(status: string | undefined): string {
         return "Unknown";
     }
     const upper = status.toUpperCase();
-    switch (upper) {
-        case "SUCCESS":
-            return "Success";
-        case "DEPLOYING":
-            return "Deploying";
-        case "BUILDING":
-            return "Building";
-        case "INITIALIZING":
-            return "Initializing";
-        case "FAILED":
-            return "Failed";
-        case "CRASHED":
-            return "Crashed";
-        case "REMOVED":
-            return "Removed";
-        case "SLEEPING":
-            return "Sleeping";
-        default:
-            return upper.charAt(0) + upper.slice(1).toLowerCase();
-    }
+    return DEPLOYMENT_STATUS_LABELS[upper] ?? upper.charAt(0) + upper.slice(1).toLowerCase();
 }
 
 export function formatFeedbackCategory(category: string): string {
-    switch (category.toLowerCase()) {
-        case "bug":
-            return "Bug report";
-        case "feature":
-            return "Feature request";
-        default:
-            return "Other";
-    }
+    return FEEDBACK_CATEGORY_LABELS[category.toLowerCase()] ?? "Other";
 }
 
 export function formatRailwayPlan(plan: string | null | undefined): string | undefined {
     if (!plan) {
         return undefined;
     }
-    switch (plan.trim().toUpperCase()) {
-        case "FREE":
-            return "Free";
-        case "TRIAL":
-            return "Trial";
-        case "HOBBY":
-            return "Hobby";
-        case "PRO":
-            return "Pro";
-        case "ENTERPRISE":
-            return "Enterprise";
-        default: {
-            const cleaned = plan.trim();
-            return cleaned
-                ? cleaned.charAt(0).toUpperCase() + cleaned.slice(1).toLowerCase()
-                : undefined;
-        }
+    const cleaned = plan.trim();
+    if (!cleaned) {
+        return undefined;
     }
+    return (
+        RAILWAY_PLAN_LABELS[cleaned.toUpperCase()] ??
+        cleaned.charAt(0).toUpperCase() + cleaned.slice(1).toLowerCase()
+    );
 }
 
 export function formatCycleRange(
@@ -389,7 +391,7 @@ export function formatCycleRange(
     if (Number.isNaN(start.getTime()) || Number.isNaN(end.getTime())) {
         return undefined;
     }
-    const fmt = getShortDateFormatter(timeZone);
+    const fmt = getTzFormatter("shortDate", timeZone);
     return `${fmt.format(start)} – ${fmt.format(end)}`;
 }
 
@@ -441,70 +443,23 @@ export function formatRelativeTime(
     if (diffDays < 30) {
         return `${diffDays}d ago`;
     }
-    return getShortDateFormatter(timeZone).format(new Date(ts));
+    return getTzFormatter("shortDate", timeZone).format(new Date(ts));
 }
 
 export function formatSecuritySeverity(severity: string): string {
-    switch (severity.toLowerCase()) {
-        case "critical":
-            return "Critical";
-        case "high":
-            return "High";
-        case "medium":
-            return "Medium";
-        case "low":
-            return "Low";
-        default:
-            return "Unknown";
-    }
+    return SECURITY_SEVERITY_LABELS[severity.toLowerCase()] ?? "Unknown";
 }
 
 export function formatSecuritySource(source: string): string {
-    switch (source) {
-        case "github_dependabot":
-            return "Dependabot";
-        case "github_code_scanning":
-            return "Code Scanning";
-        case "github_secret_scanning":
-            return "Secret Scanning";
-        case "github_advisory":
-            return "Advisory";
-        case "osv":
-            return "OSV.dev";
-        default:
-            return source;
-    }
+    return SECURITY_SOURCE_LABELS[source] ?? source;
 }
 
 export function formatPackageUpdateKind(kind: string): string {
-    switch (kind) {
-        case "major":
-            return "Major";
-        case "minor":
-            return "Minor";
-        case "patch":
-            return "Patch";
-        case "prerelease":
-            return "Prerelease";
-        case "up_to_date":
-            return "Up to date";
-        default:
-            return "Unknown";
-    }
+    return PACKAGE_UPDATE_KIND_LABELS[kind] ?? "Unknown";
 }
 
 export function formatPackageEcosystem(ecosystem: string): string {
-    switch (ecosystem.toLowerCase()) {
-        case "go":
-            return "Go";
-        case "npm":
-            return "npm";
-        case "cargo":
-        case "crates.io":
-            return "Cargo";
-        default:
-            return ecosystem;
-    }
+    return PACKAGE_ECOSYSTEM_LABELS[ecosystem.toLowerCase()] ?? ecosystem;
 }
 
 export function formatRepoShortName(fullName: string): string {

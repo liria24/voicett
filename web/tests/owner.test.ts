@@ -1,8 +1,8 @@
 import { beforeEach, describe, expect, test } from "vitest";
 
 import type { EnvRecord } from "../server/utils/env";
+import type { FetchLike } from "../server/utils/http-client";
 import { isBotOwner, resetOwnerCacheForTest, resolveBotOwnerIds } from "../server/utils/owner";
-import type { FetchLike } from "../server/utils/voicett-client";
 
 function jsonResponse(body: unknown, status = 200): Response {
     return new Response(JSON.stringify(body), {

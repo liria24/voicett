@@ -1,6 +1,7 @@
 import { beforeEach, describe, expect, test } from "vitest";
 
 import type { EnvRecord } from "../server/utils/env";
+import type { FetchLike } from "../server/utils/http-client";
 import {
     VoicettApiError,
     acquireVoicettAuthToken,
@@ -26,7 +27,6 @@ import {
     updateVoicettPresence,
     upsertVoicettChangelogBySlug,
 } from "../server/utils/voicett-client";
-import type { FetchLike } from "../server/utils/voicett-client";
 
 function makeJwt(expUnixSec: number, sub = "worker"): string {
     const encode = (obj: object) =>

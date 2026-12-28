@@ -7,6 +7,7 @@ import { isRecord } from "./env";
 import type { EnvRecord } from "./env";
 import { extractUserDiscordId, isBotOwner } from "./owner";
 import { createWaitUntil, getRuntimeEnv, scheduleWaitUntil } from "./runtime-env";
+import { recordSecurityEvent, scheduleSecurityIncident } from "./security-store";
 import {
     AUTH_401_BURST_THRESHOLD,
     classifyAuth401BurstSeverity,
@@ -14,12 +15,31 @@ import {
     extractRequestNetworkInfo,
     securityBurstTracker,
     shouldSampleBurstIncident,
-} from "./security-request";
-import { recordSecurityEvent, scheduleSecurityIncident } from "./security-store";
+} from "./security/request";
 import { VoicettApiError } from "./voicett-client";
 
 const ADMIN_401_WINDOW_MS = 5 * 60_000;
 const POSITIVE_INT_STRING_RE = /^[1-9]\d*$/;
+
+/**
+ * Constructs a standardized JSON `HTTPError` with matching top-level and `data` error fields.
+ */
+export function createAdminHttpError(
+    status: number,
+    error: string,
+    message: string,
+    extra?: Record<string, unknown>,
+): HTTPError {
+    return new HTTPError({
+        status,
+        message,
+        data: {
+            error,
+            message,
+            ...extra,
+        },
+    });
+}
 
 /**
  * Strictly parses a positive safe integer from a JSON number or canonical base-10 numeric string.
@@ -46,14 +66,7 @@ export function parsePositiveSafeInt(raw: unknown): number | null {
 export function requirePositiveSafeInt(raw: unknown, errorCode: string, message: string): number {
     const id = parsePositiveSafeInt(raw);
     if (id === null) {
-        throw new HTTPError({
-            status: 400,
-            message,
-            data: {
-                error: errorCode,
-                message,
-            },
-        });
+        throw createAdminHttpError(400, errorCode, message);
     }
     return id;
 }
@@ -80,18 +93,10 @@ export async function readJsonObjectBody(event: H3Event): Promise<Record<string,
     try {
         body = await event.req.json();
     } catch {
-        throw new HTTPError({
-            status: 400,
-            message: "Request body must be valid JSON.",
-            data: { error: "invalid_json", message: "Request body must be valid JSON." },
-        });
+        throw createAdminHttpError(400, "invalid_json", "Request body must be valid JSON.");
     }
     if (!isRecord(body)) {
-        throw new HTTPError({
-            status: 400,
-            message: "Expected JSON object.",
-            data: { error: "invalid_body", message: "Expected JSON object." },
-        });
+        throw createAdminHttpError(400, "invalid_body", "Expected JSON object.");
     }
     return body;
 }
@@ -216,14 +221,11 @@ export function defineAdminApiHandler<T>(
                     summary: `Rejected non-owner access to ${net.path ?? "/api/admin/*"}`,
                 },
             );
-            throw new HTTPError({
-                status: 403,
-                message: "This account does not have bot owner access.",
-                data: {
-                    error: "forbidden",
-                    message: "This account does not have bot owner access.",
-                },
-            });
+            throw createAdminHttpError(
+                403,
+                "forbidden",
+                "This account does not have bot owner access.",
+            );
         }
 
         const owner: OwnerProfile = {
@@ -292,14 +294,7 @@ export function defineAdminApiHandler<T>(
                 throw err;
             }
             const status = err instanceof VoicettApiError ? 502 : 500;
-            throw new HTTPError({
-                status,
-                message: fallbackError.message,
-                data: {
-                    error: fallbackError.error,
-                    message: fallbackError.message,
-                },
-            });
+            throw createAdminHttpError(status, fallbackError.error, fallbackError.message);
         }
     });
 }

@@ -1,5 +1,3 @@
-import type { ForgeProvider } from "forges";
-
 import type {
     PackageAuditSummary,
     PackageDependencyItem,
@@ -9,10 +7,10 @@ import type {
 } from "../../../shared/types/source-control";
 import { getEdgeCache } from "../edge-cache";
 import type { EnvRecord } from "../env";
+import type { FetchLike } from "../http-client";
 import { readSwrCache, scheduleSwrRevalidation, writeSwrCache } from "../source-control-cache";
 import { resolveSourceControlConfig } from "../source-control/config";
 import type { SourceControlConfig } from "../source-control/config";
-import type { FetchLike } from "../voicett/transport";
 import {
     MAX_PACKAGE_AUDIT_SUBREQUESTS,
     MAX_REGISTRY_LOOKUPS,
@@ -22,7 +20,7 @@ import {
 } from "./budget-cache";
 import type { RegistryLookupResult } from "./budget-cache";
 import type { ParsedManifestDependency } from "./manifest-parsers";
-import { fetchRepoManifestsViaGraphQL, fetchRepoManifestsViaProvider } from "./manifests-loader";
+import { fetchRepoManifestsViaGraphQL } from "./manifests-loader";
 import { queryOsvVulnerabilities } from "./osv-client";
 import { lookupLatestVersion, registryPageUrl } from "./registry-client";
 import { classifyPackageUpdate } from "./semver";
@@ -46,12 +44,13 @@ export interface FetchSourceControlPackagesOptions {
     revalidate?: boolean;
     nowMs?: number;
     waitUntil?: (promise: Promise<unknown>) => void;
-    provider?: ForgeProvider;
     fetchImpl?: FetchLike;
     edgeCache?: Cache | null;
     maxRegistryLookups?: number;
     maxSubrequests?: number;
 }
+
+type DirectManifestDependency = ParsedManifestDependency & { section: "direct" | "dev" };
 
 function emptyPackageSummary(): PackageAuditSummary {
     return {
@@ -97,45 +96,28 @@ export function summarizeDependencies(
     deps: readonly PackageDependencyItem[],
     osvCount: number,
 ): PackageAuditSummary {
-    let major = 0;
-    let minor = 0;
-    let patch = 0;
-    let prerelease = 0;
-    let upToDate = 0;
-    let unknown = 0;
+    const counts: Record<PackageUpdateKind, number> = {
+        major: 0,
+        minor: 0,
+        patch: 0,
+        prerelease: 0,
+        up_to_date: 0,
+        unknown: 0,
+    };
 
     for (const dep of deps) {
-        switch (dep.update_kind) {
-            case "major":
-                major++;
-                break;
-            case "minor":
-                minor++;
-                break;
-            case "patch":
-                patch++;
-                break;
-            case "prerelease":
-                prerelease++;
-                break;
-            case "up_to_date":
-                upToDate++;
-                break;
-            default:
-                unknown++;
-                break;
-        }
+        counts[dep.update_kind]++;
     }
 
     return {
         total_direct: deps.length,
-        outdated: major + minor + patch,
-        major,
-        minor,
-        patch,
-        prerelease,
-        up_to_date: upToDate,
-        unknown,
+        outdated: counts.major + counts.minor + counts.patch,
+        major: counts.major,
+        minor: counts.minor,
+        patch: counts.patch,
+        prerelease: counts.prerelease,
+        up_to_date: counts.up_to_date,
+        unknown: counts.unknown,
         osv_vulnerabilities: osvCount,
     };
 }
@@ -191,6 +173,139 @@ export async function readCachedSourceControlPackagesSnapshot(
     };
 }
 
+async function resolveRegistryLookups(
+    directDeps: readonly DirectManifestDependency[],
+    fetchImpl: FetchLike,
+    options: {
+        edgeCache: Cache | null;
+        nowMs: number;
+        waitUntil?: (promise: Promise<unknown>) => void;
+        budget: SubrequestBudget;
+        maxRegistryLookups: number;
+    },
+): Promise<{ lookupByKey: Map<string, RegistryLookupResult>; truncated: boolean }> {
+    const uniqueByKey = new Map<
+        string,
+        { key: string; ecosystem: PackageEcosystem; name: string; isDirect: boolean }
+    >();
+    for (const dep of directDeps) {
+        const key = `${dep.ecosystem}:${dep.name}`;
+        const existing = uniqueByKey.get(key);
+        if (existing) {
+            if (dep.section === "direct") {
+                existing.isDirect = true;
+            }
+        } else {
+            uniqueByKey.set(key, {
+                key,
+                ecosystem: dep.ecosystem,
+                name: dep.name,
+                isDirect: dep.section === "direct",
+            });
+        }
+    }
+
+    const lookupByKey = new Map<string, RegistryLookupResult>();
+    const uncached: Array<{
+        key: string;
+        ecosystem: PackageEcosystem;
+        name: string;
+        isDirect: boolean;
+    }> = [];
+
+    for (const entry of uniqueByKey.values()) {
+        const memHit = readRegistryItemMemory(entry.key, options.nowMs);
+        if (memHit) {
+            lookupByKey.set(entry.key, memHit);
+        } else {
+            uncached.push(entry);
+        }
+    }
+
+    uncached.sort((a, b) => {
+        if (a.isDirect !== b.isDirect) {
+            return a.isDirect ? -1 : 1;
+        }
+        return a.ecosystem.localeCompare(b.ecosystem) || a.name.localeCompare(b.name);
+    });
+
+    const toLookup = uncached.slice(0, Math.max(0, options.maxRegistryLookups));
+    let truncated = uncached.length > toLookup.length;
+
+    const lookupEntries = await runWithConcurrency(
+        toLookup,
+        REGISTRY_CONCURRENCY,
+        async (target) => {
+            const lookup = await lookupLatestVersion(target.ecosystem, target.name, fetchImpl, {
+                edgeCache: options.edgeCache,
+                nowMs: options.nowMs,
+                waitUntil: options.waitUntil,
+                budget: options.budget,
+            });
+            return { key: target.key, lookup };
+        },
+    );
+
+    for (const entry of lookupEntries) {
+        if (entry.lookup.budgetExhausted) {
+            truncated = true;
+        } else {
+            lookupByKey.set(entry.key, entry.lookup);
+        }
+    }
+
+    return { lookupByKey, truncated };
+}
+
+function buildSortedDependencyItems(
+    directDeps: readonly DirectManifestDependency[],
+    lookupByKey: ReadonlyMap<string, RegistryLookupResult>,
+): PackageDependencyItem[] {
+    const dependencies: PackageDependencyItem[] = directDeps.map((dep) => {
+        const lookup = lookupByKey.get(`${dep.ecosystem}:${dep.name}`);
+        if (!lookup) {
+            return {
+                repo: dep.repo,
+                manifest: dep.manifest,
+                ecosystem: dep.ecosystem,
+                name: dep.name,
+                section: dep.section,
+                current_spec: dep.currentSpec,
+                current_version: dep.currentVersion,
+                latest_version: null,
+                update_kind: "unknown",
+                registry_url: registryPageUrl(dep.ecosystem, dep.name),
+                error: "Skipped to stay within subrequest budget",
+            };
+        }
+        return {
+            repo: dep.repo,
+            manifest: dep.manifest,
+            ecosystem: dep.ecosystem,
+            name: dep.name,
+            section: dep.section,
+            current_spec: dep.currentSpec,
+            current_version: dep.currentVersion,
+            latest_version: lookup.latestVersion,
+            update_kind: classifyPackageUpdate(
+                dep.currentSpec,
+                dep.currentVersion,
+                lookup.latestVersion,
+            ),
+            registry_url: registryPageUrl(dep.ecosystem, dep.name),
+            error: lookup.error,
+        };
+    });
+
+    dependencies.sort(
+        (a, b) =>
+            UPDATE_KIND_SORT_ORDER[a.update_kind] - UPDATE_KIND_SORT_ORDER[b.update_kind] ||
+            a.repo.localeCompare(b.repo) ||
+            a.name.localeCompare(b.name),
+    );
+    return dependencies;
+}
+
 async function fetchLiveSourceControlPackagesSnapshot(
     env: EnvRecord,
     config: SourceControlConfig,
@@ -202,14 +317,18 @@ async function fetchLiveSourceControlPackagesSnapshot(
     const edgeCache =
         options?.edgeCache !== undefined
             ? options.edgeCache
-            : options?.provider || options?.fetchImpl
+            : options?.fetchImpl
               ? null
               : getEdgeCache();
     const budget = new SubrequestBudget(options?.maxSubrequests ?? MAX_PACKAGE_AUDIT_SUBREQUESTS);
 
-    const manifestData = options?.provider
-        ? await fetchRepoManifestsViaProvider(config, options.provider)
-        : await fetchRepoManifestsViaGraphQL(config, nowMs, fetchImpl, options?.waitUntil, budget);
+    const manifestData = await fetchRepoManifestsViaGraphQL(
+        config,
+        nowMs,
+        fetchImpl,
+        options?.waitUntil,
+        budget,
+    );
 
     if (manifestData.manifestsRead.length === 0) {
         return {
@@ -239,135 +358,18 @@ async function fetchLiveSourceControlPackagesSnapshot(
     });
 
     const directDeps = manifestData.parsed.filter(
-        (dep): dep is ParsedManifestDependency & { section: "direct" | "dev" } =>
-            dep.section === "direct" || dep.section === "dev",
+        (dep): dep is DirectManifestDependency => dep.section === "direct" || dep.section === "dev",
     );
 
-    const uniqueRegistryByKey = new Map<
-        string,
-        { key: string; ecosystem: PackageEcosystem; name: string; isDirect: boolean }
-    >();
-    for (const dep of directDeps) {
-        const key = `${dep.ecosystem}:${dep.name}`;
-        const existing = uniqueRegistryByKey.get(key);
-        if (existing) {
-            if (dep.section === "direct") {
-                existing.isDirect = true;
-            }
-        } else {
-            uniqueRegistryByKey.set(key, {
-                key,
-                ecosystem: dep.ecosystem,
-                name: dep.name,
-                isDirect: dep.section === "direct",
-            });
-        }
-    }
-
-    const lookupByKey = new Map<string, RegistryLookupResult>();
-    const uncachedRegistryKeys: Array<{
-        key: string;
-        ecosystem: PackageEcosystem;
-        name: string;
-        isDirect: boolean;
-    }> = [];
-
-    for (const entry of uniqueRegistryByKey.values()) {
-        const memHit = readRegistryItemMemory(entry.key, nowMs);
-        if (memHit) {
-            lookupByKey.set(entry.key, memHit);
-        } else {
-            uncachedRegistryKeys.push(entry);
-        }
-    }
-
-    uncachedRegistryKeys.sort((a, b) => {
-        if (a.isDirect !== b.isDirect) {
-            return a.isDirect ? -1 : 1;
-        }
-        const ecoDiff = a.ecosystem.localeCompare(b.ecosystem);
-        if (ecoDiff !== 0) {
-            return ecoDiff;
-        }
-        return a.name.localeCompare(b.name);
+    const { lookupByKey, truncated } = await resolveRegistryLookups(directDeps, fetchImpl, {
+        edgeCache,
+        nowMs,
+        waitUntil: options?.waitUntil,
+        budget,
+        maxRegistryLookups: options?.maxRegistryLookups ?? MAX_REGISTRY_LOOKUPS,
     });
 
-    const lookupCap = options?.maxRegistryLookups ?? MAX_REGISTRY_LOOKUPS;
-    const toLookup = uncachedRegistryKeys.slice(0, Math.max(0, lookupCap));
-    let truncated = uncachedRegistryKeys.length > toLookup.length;
-
-    const lookupEntries = await runWithConcurrency(
-        toLookup,
-        REGISTRY_CONCURRENCY,
-        async (target) => {
-            const lookup = await lookupLatestVersion(target.ecosystem, target.name, fetchImpl, {
-                edgeCache,
-                nowMs,
-                waitUntil: options?.waitUntil,
-                budget,
-            });
-            return { key: target.key, lookup };
-        },
-    );
-
-    for (const entry of lookupEntries) {
-        if (entry.lookup.budgetExhausted) {
-            truncated = true;
-        } else {
-            lookupByKey.set(entry.key, entry.lookup);
-        }
-    }
-
-    const dependencies: PackageDependencyItem[] = directDeps.map((dep) => {
-        const key = `${dep.ecosystem}:${dep.name}`;
-        const lookup = lookupByKey.get(key);
-        if (!lookup) {
-            return {
-                repo: dep.repo,
-                manifest: dep.manifest,
-                ecosystem: dep.ecosystem,
-                name: dep.name,
-                section: dep.section,
-                current_spec: dep.currentSpec,
-                current_version: dep.currentVersion,
-                latest_version: null,
-                update_kind: "unknown",
-                registry_url: registryPageUrl(dep.ecosystem, dep.name),
-                error: "Skipped to stay within subrequest budget",
-            };
-        }
-        const updateKind = classifyPackageUpdate(
-            dep.currentSpec,
-            dep.currentVersion,
-            lookup.latestVersion,
-        );
-        return {
-            repo: dep.repo,
-            manifest: dep.manifest,
-            ecosystem: dep.ecosystem,
-            name: dep.name,
-            section: dep.section,
-            current_spec: dep.currentSpec,
-            current_version: dep.currentVersion,
-            latest_version: lookup.latestVersion,
-            update_kind: updateKind,
-            registry_url: registryPageUrl(dep.ecosystem, dep.name),
-            error: lookup.error,
-        };
-    });
-
-    dependencies.sort((a, b) => {
-        const kindDiff =
-            UPDATE_KIND_SORT_ORDER[a.update_kind] - UPDATE_KIND_SORT_ORDER[b.update_kind];
-        if (kindDiff !== 0) {
-            return kindDiff;
-        }
-        const repoDiff = a.repo.localeCompare(b.repo);
-        if (repoDiff !== 0) {
-            return repoDiff;
-        }
-        return a.name.localeCompare(b.name);
-    });
+    const dependencies = buildSortedDependencyItems(directDeps, lookupByKey);
 
     const snapshot: SourceControlPackagesSnapshot = {
         configured: true,
@@ -399,7 +401,7 @@ async function fetchLiveSourceControlPackagesSnapshot(
             ttlMs,
             staleGraceMs: PACKAGE_AUDIT_STALE_GRACE_MS,
             env,
-            useEdgeCache: !options?.provider && !options?.fetchImpl,
+            useEdgeCache: !options?.fetchImpl,
             waitUntil: options?.waitUntil,
         });
     }
@@ -466,7 +468,7 @@ export async function fetchSourceControlPackagesSnapshot(
     const fetchedAt = new Date(nowMs).toISOString();
     const config = resolveSourceControlConfig(env);
 
-    if (!options?.provider && !config.configured) {
+    if (!config.configured) {
         return {
             configured: false,
             available: false,
@@ -493,7 +495,7 @@ export async function fetchSourceControlPackagesSnapshot(
             nowMs,
             staleGraceMs: PACKAGE_AUDIT_STALE_GRACE_MS,
             env,
-            useEdgeCache: !options?.provider && !options?.fetchImpl,
+            useEdgeCache: !options?.fetchImpl,
             waitUntil: options?.waitUntil,
         });
         if (hit) {

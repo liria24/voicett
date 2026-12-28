@@ -5,21 +5,21 @@ import type {
     UptimeWindow,
 } from "../../shared/types/voicett";
 import { resolveAppDatabase } from "./d1";
-import {
-    edgeCacheRequest as buildScopedEdgeCacheRequest,
-    getEdgeCache,
-    writeEdgeJsonCache,
-} from "./edge-cache";
+import { edgeCacheRequest as buildScopedEdgeCacheRequest, writeEdgeJsonCache } from "./edge-cache";
 import { readEnvString } from "./env";
 import type { EnvRecord } from "./env";
-import { extractPathnameFast } from "./security-request";
+import type { FetchLike } from "./http-client";
+import {
+    isCacheablePublicHtmlResponse,
+    isCacheablePublicHtmlUrl,
+    resolvePublicEdgeCache,
+} from "./public-html-cache";
 import {
     monitorStatusToPublicStatus,
     queryD1MonitorState,
     queryD1UptimeSnapshot,
 } from "./uptime-monitor";
 import { fetchVoicettHealth } from "./voicett-client";
-import type { FetchLike } from "./voicett-client";
 
 export const PUBLIC_UPTIME_FRESH_TTL_MS = 60_000;
 export const PUBLIC_UPTIME_OUTAGE_TTL_MS = 15_000;
@@ -27,37 +27,20 @@ const PUBLIC_UPTIME_SWR_MS = 300_000;
 const PUBLIC_UPTIME_OUTAGE_SWR_MS = 60_000;
 const SWR_REVALIDATE_COOLDOWN_MS = 10_000;
 export const MONITOR_STATE_MAX_AGE_SECONDS = 5 * 60;
-const NON_CACHEABLE_CC_RE = /\b(?:private|no-store)\b/i;
 
 /**
  * Checks whether a request URL targets the cacheable `/uptime` (or `/uptime/`) HTML route
  * with no query string, avoiding `new URL(...)` allocation on every incoming request.
  */
 export function isCacheableUptimeHtmlUrl(rawUrl: string): boolean {
-    const qIdx = rawUrl.indexOf("?");
-    if (qIdx >= 0 && qIdx < rawUrl.length - 1) {
-        return false;
-    }
-    const pathname = extractPathnameFast(rawUrl);
-    return pathname === "/uptime" || pathname === "/uptime/";
+    return isCacheablePublicHtmlUrl(rawUrl, "/uptime");
 }
 
 /**
  * Verifies a rendered `/uptime` response is safe to store in the shared Cloudflare Edge Cache.
  */
 export function isCacheableUptimeHtmlResponse(res: Response): boolean {
-    if (res.status !== 200) {
-        return false;
-    }
-    if (res.headers.get("x-uptime-cache") === "HIT" || res.headers.has("set-cookie")) {
-        return false;
-    }
-    const cacheControl = res.headers.get("cache-control");
-    if (cacheControl && NON_CACHEABLE_CC_RE.test(cacheControl)) {
-        return false;
-    }
-    const contentType = res.headers.get("content-type") ?? "";
-    return contentType.includes("text/html");
+    return isCacheablePublicHtmlResponse(res, "x-uptime-cache");
 }
 
 interface MemoryCacheEntry<T> {
@@ -275,12 +258,7 @@ export async function fetchPublicUptime(
     const nowMs = options?.nowMs ?? Date.now();
     const baseUrl = readEnvString(env, "VOICETT_API_BASE_URL") ?? "";
     const cacheKey = `${baseUrl}|${window}`;
-    const edgeCache =
-        options?.edgeCache !== undefined
-            ? options.edgeCache
-            : options?.fetchImpl
-              ? null
-              : getEdgeCache();
+    const edgeCache = resolvePublicEdgeCache(options);
 
     const cached = await readCacheEntry(edgeCache, cacheKey, nowMs, Boolean(options?.waitUntil));
     if (cached) {

@@ -1,17 +1,19 @@
 import { beforeEach, describe, expect, test } from "vitest";
 
 import type { EnvRecord } from "../server/utils/env";
+import type { FetchLike } from "../server/utils/http-client";
 import {
     RAILWAY_DEGRADED_CACHE_TTL_MS,
     RAILWAY_META_CACHE_TTL_MS,
+    fetchRailwayCostSnapshot,
+    resetRailwayCacheForTest,
+} from "../server/utils/railway/cost-api";
+import {
     calculateRailwayRunRateBreakdown,
     downsampleRailwayPoints,
-    fetchRailwayCostSnapshot,
     normalizeRailwayRange,
     parseProjectBillingMeta,
-    resetRailwayCacheForTest,
-} from "../server/utils/railway-client";
-import type { FetchLike } from "../server/utils/voicett-client";
+} from "../server/utils/railway/cost-calc";
 import { formatCycleRangeUtc } from "../shared/utils/format";
 
 const DAY_MS = 24 * 3600 * 1000;

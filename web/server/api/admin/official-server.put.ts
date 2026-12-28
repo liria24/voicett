@@ -1,6 +1,8 @@
-import { HTTPError } from "vite-hub/server";
-
-import { defineAdminApiHandler, readJsonObjectBody } from "../../utils/admin-api";
+import {
+    createAdminHttpError,
+    defineAdminApiHandler,
+    readJsonObjectBody,
+} from "../../utils/admin-api";
 import { updateVoicettOfficialServer, VoicettApiError } from "../../utils/voicett-client";
 
 const SNOWFLAKE_RE = /^\d{15,22}$/;
@@ -10,11 +12,7 @@ function validateOptionalSnowflake(raw: unknown, field: string): string {
         return "";
     }
     if (typeof raw !== "string" || !SNOWFLAKE_RE.test(raw.trim())) {
-        throw new HTTPError({
-            status: 400,
-            message: `${field} must be a valid Discord ID.`,
-            data: { error: "invalid_field", message: `${field} must be a valid Discord ID.` },
-        });
+        throw createAdminHttpError(400, "invalid_field", `${field} must be a valid Discord ID.`);
     }
     return raw.trim();
 }
@@ -24,11 +22,7 @@ export default defineAdminApiHandler(
         const body = await readJsonObjectBody(event);
         const guildId = validateOptionalSnowflake(body.guild_id, "guild_id");
         if (!guildId) {
-            throw new HTTPError({
-                status: 400,
-                message: "guild_id is required.",
-                data: { error: "invalid_guild_id", message: "guild_id is required." },
-            });
+            throw createAdminHttpError(400, "invalid_guild_id", "guild_id is required.");
         }
         const reviewChannelId = validateOptionalSnowflake(
             body.review_channel_id,
@@ -49,14 +43,11 @@ export default defineAdminApiHandler(
             });
         } catch (err) {
             if (err instanceof VoicettApiError && err.status === 400) {
-                throw new HTTPError({
-                    status: 400,
-                    message: err.message || "Invalid official server configuration.",
-                    data: {
-                        error: "invalid_official_server",
-                        message: err.message || "Invalid official server configuration.",
-                    },
-                });
+                throw createAdminHttpError(
+                    400,
+                    "invalid_official_server",
+                    err.message || "Invalid official server configuration.",
+                );
             }
             throw err;
         }

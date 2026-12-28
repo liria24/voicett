@@ -3,6 +3,7 @@ import { beforeEach, describe, expect, test } from "vitest";
 import { checkChangelogDlp, parseChangelogCreateBody } from "../server/utils/changelog-validation";
 import { changelogFeedCacheUrl, changelogHtmlCacheUrl } from "../server/utils/edge-cache";
 import type { EnvRecord } from "../server/utils/env";
+import type { FetchLike } from "../server/utils/http-client";
 import {
     PUBLIC_CHANGELOG_FRESH_TTL_MS,
     fetchPublicChangelog,
@@ -13,7 +14,6 @@ import {
     sanitizePublicChangelogItems,
 } from "../server/utils/public-changelog";
 import { resetVoicettCacheForTest } from "../server/utils/voicett-client";
-import type { FetchLike } from "../server/utils/voicett-client";
 import type { AdminChangelogItem } from "../shared/types/voicett";
 import { resolveLocalizedChangelogContent } from "../shared/utils/changelog-text";
 import { assessPromptInjection } from "../shared/utils/prompt-injection";

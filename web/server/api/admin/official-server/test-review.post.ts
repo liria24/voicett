@@ -1,6 +1,4 @@
-import { HTTPError } from "vite-hub/server";
-
-import { defineAdminApiHandler } from "../../../utils/admin-api";
+import { createAdminHttpError, defineAdminApiHandler } from "../../../utils/admin-api";
 import { testVoicettOfficialReviewChannel, VoicettApiError } from "../../../utils/voicett-client";
 
 export default defineAdminApiHandler(
@@ -9,15 +7,11 @@ export default defineAdminApiHandler(
             return await testVoicettOfficialReviewChannel(env);
         } catch (err) {
             if (err instanceof VoicettApiError && err.status === 400) {
-                throw new HTTPError({
-                    status: 400,
-                    message: err.message || "Unable to send test notification to review channel.",
-                    data: {
-                        error: "test_review_failed",
-                        message:
-                            err.message || "Unable to send test notification to review channel.",
-                    },
-                });
+                throw createAdminHttpError(
+                    400,
+                    "test_review_failed",
+                    err.message || "Unable to send test notification to review channel.",
+                );
             }
             throw err;
         }

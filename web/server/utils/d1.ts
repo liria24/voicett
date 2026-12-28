@@ -82,90 +82,17 @@ function isDrizzleDatabase(value: unknown): value is VoicettDatabase {
     );
 }
 
-function wrapStatementForDrizzle(stmt: D1PreparedStatementLike): D1PreparedStatementLike {
-    if (typeof stmt.raw === "function") {
-        return stmt;
-    }
-    return {
-        bind(...values: unknown[]) {
-            return wrapStatementForDrizzle(stmt.bind(...values));
-        },
-        first: stmt.first.bind(stmt),
-        all: stmt.all.bind(stmt),
-        run: stmt.run.bind(stmt),
-        async raw<T = unknown[]>(): Promise<T[]> {
-            const { results } = await stmt.all<Record<string, unknown>>();
-            return (results ?? []).map((row) => Object.values(row) as T);
-        },
-    };
-}
-
-function normalizeD1ClientForDrizzle(d1: D1DatabaseLike): AnyD1Database {
-    const stmtMeta = new WeakMap<
-        D1PreparedStatementLike,
-        { query: string; stmt: D1PreparedStatementLike }
-    >();
-    const hasBatch = typeof d1.batch === "function";
-
-    const wrapped: D1DatabaseLike = {
-        prepare(query: string) {
-            const rawStmt = d1.prepare(query);
-            if (typeof rawStmt.raw === "function" && hasBatch) {
-                return rawStmt;
-            }
-            const adapt = (inner: D1PreparedStatementLike): D1PreparedStatementLike => {
-                const adapted = wrapStatementForDrizzle(inner);
-                if (!hasBatch) {
-                    const tracked: D1PreparedStatementLike = {
-                        bind(...values: unknown[]) {
-                            return adapt(inner.bind(...values));
-                        },
-                        first: adapted.first.bind(adapted),
-                        all: adapted.all.bind(adapted),
-                        raw: adapted.raw?.bind(adapted),
-                        run: adapted.run.bind(adapted),
-                    };
-                    stmtMeta.set(tracked, { query, stmt: adapted });
-                    return tracked;
-                }
-                return adapted;
-            };
-            return adapt(rawStmt);
-        },
-        async batch<T = Record<string, unknown>>(statements: readonly D1PreparedStatementLike[]) {
-            if (typeof d1.batch === "function") {
-                return d1.batch<T>(statements);
-            }
-            const out: D1BatchResult<T>[] = [];
-            for (const stmt of statements) {
-                const meta = stmtMeta.get(stmt);
-                const query = meta?.query ?? "";
-                const trimmed = query.trimStart().toUpperCase();
-                if (
-                    trimmed.startsWith("SELECT") ||
-                    trimmed.startsWith("WITH") ||
-                    /\bRETURNING\b/i.test(query)
-                ) {
-                    const res = await stmt.all<T>();
-                    out.push({ results: res.results ?? [], success: true, meta: { changes: 0 } });
-                } else {
-                    const res = await stmt.run();
-                    out.push({ results: [], success: res.success ?? true, meta: res.meta });
-                }
-            }
-            return out;
-        },
-    };
-
-    return wrapped as unknown as AnyD1Database;
-}
-
+/**
+ * Wraps a raw D1 binding in a memoized Drizzle ORM instance.
+ * Callers passing custom mocks must provide full D1 statement methods (`raw` and `batch`)
+ * expected by `drizzle-orm/d1`.
+ */
 export function wrapD1AsDrizzle(d1: D1DatabaseLike): VoicettDatabase {
     const cached = drizzleByD1.get(d1);
     if (cached) {
         return cached;
     }
-    const instance = drizzle(normalizeD1ClientForDrizzle(d1)) as unknown as VoicettDatabase;
+    const instance = drizzle(d1 as unknown as AnyD1Database) as unknown as VoicettDatabase;
     drizzleByD1.set(d1, instance);
     return instance;
 }
@@ -294,26 +221,6 @@ export function isUniqueConstraintError(err: unknown): boolean {
         }
     }
     return false;
-}
-
-/**
- * Executes a list of raw D1 write statements via `db.batch()` when supported by the D1 binding,
- * falling back to sequential `.run()` calls for minimal mock/test adapters.
- */
-export async function executeD1WriteBatch(
-    db: D1DatabaseLike,
-    statements: readonly D1PreparedStatementLike[],
-): Promise<void> {
-    if (statements.length === 0) {
-        return;
-    }
-    if (typeof db.batch === "function") {
-        await db.batch(statements);
-        return;
-    }
-    for (const stmt of statements) {
-        await stmt.run();
-    }
 }
 
 /**

@@ -116,18 +116,21 @@ export function getRuntimeEnv(eventOrRequest?: object): EnvRecord {
  * Schedules a non-blocking background task (such as edge cache population) on Cloudflare Workers'
  * `waitUntil()` lifecycle when available, or detaches safely in local/test runtimes.
  */
-export function scheduleWaitUntil(event: H3Event | undefined, promise: Promise<unknown>): void {
+export function scheduleWaitUntil(
+    eventOrRequest: object | undefined,
+    promise: Promise<unknown>,
+): void {
     const safePromise = promise.catch(() => undefined);
-    if (event) {
-        const eventWithWaitUntil = event as H3Event & {
+    if (eventOrRequest) {
+        const carrier = eventOrRequest as {
             waitUntil?: (p: Promise<unknown>) => void;
         };
-        if (typeof eventWithWaitUntil.waitUntil === "function") {
-            eventWithWaitUntil.waitUntil(safePromise);
+        if (typeof carrier.waitUntil === "function") {
+            carrier.waitUntil(safePromise);
             return;
         }
         try {
-            getRuntimeContext(event).waitUntil(safePromise);
+            getRuntimeContext(eventOrRequest as ViteHubContext).waitUntil(safePromise);
             return;
         } catch {
             // Fall through when Standard Context is unavailable.
@@ -137,10 +140,10 @@ export function scheduleWaitUntil(event: H3Event | undefined, promise: Promise<u
 }
 
 /**
- * Returns a reusable `waitUntil` callback bound to the given request event.
+ * Returns a reusable `waitUntil` callback bound to the given request or event.
  */
-export function createWaitUntil(event?: H3Event): (promise: Promise<unknown>) => void {
-    return (promise: Promise<unknown>) => scheduleWaitUntil(event, promise);
+export function createWaitUntil(eventOrRequest?: object): (promise: Promise<unknown>) => void {
+    return (promise: Promise<unknown>) => scheduleWaitUntil(eventOrRequest, promise);
 }
 
 /**

@@ -3,10 +3,10 @@ import { and, eq, gte, sql } from "drizzle-orm";
 import { uptimeMinutes } from "../../databases/default";
 import type { VoicettDatabase } from "../d1";
 import type { EnvRecord } from "../env";
+import type { FetchLike } from "../http-client";
 import { resolveOpenIncidentsByFingerprint } from "../security-store";
 import type { SecurityMonitorStateRow } from "../security-store";
 import type { RunUptimeCronResult } from "../uptime-monitor";
-import type { FetchLike } from "../voicett/transport";
 import { RESTART_LOOP_THRESHOLD, RESTART_LOOP_WINDOW_SEC } from "./types";
 import type { TriggerFn } from "./types";
 

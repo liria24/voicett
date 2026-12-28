@@ -1,3 +1,11 @@
+import { sql } from "drizzle-orm";
+
+import {
+    SECURITY_EVENT_SEVERITIES,
+    SECURITY_INCIDENT_SEVERITIES,
+    SECURITY_INCIDENT_STATUS_FILTERS,
+    SECURITY_INCIDENT_STATUSES,
+} from "../../../shared/constants/domain";
 import type {
     SecurityEventItem,
     SecurityEventSeverity,
@@ -12,12 +20,13 @@ import type {
     SecurityMonitorHealth,
     SecurityOriginKind,
 } from "../../../shared/types/security";
-import { securityEvents } from "../../databases/default";
+import { normalizeEnum } from "../../../shared/utils/text";
+import { securityEvents, securityIncidents } from "../../databases/default";
 import type { VoicettDatabase } from "../d1";
 import { isRecord, readEnvCsv, readEnvString } from "../env";
 import type { EnvRecord } from "../env";
-import { readAlertMinSeverity, readSecurityWebhookUrl } from "../security-notifier";
-import { sanitizeBoundedText } from "../security-request";
+import { readAlertMinSeverity, readSecurityWebhookUrl } from "./notifier";
+import { sanitizeBoundedText } from "./request";
 import type {
     CountRow,
     KnownOriginDbRow,
@@ -68,54 +77,21 @@ function parseJsonRecord(raw: string | null): Record<string, unknown> | undefine
 }
 
 export function normalizeIncidentSeverity(raw: string): SecurityIncidentSeverity {
-    if (raw === "critical" || raw === "high" || raw === "medium" || raw === "low") {
-        return raw;
-    }
-    return "medium";
+    return normalizeEnum(raw, SECURITY_INCIDENT_SEVERITIES, "medium");
 }
 
 function normalizeSeverity(raw: string): SecurityEventSeverity {
-    if (
-        raw === "info" ||
-        raw === "low" ||
-        raw === "medium" ||
-        raw === "high" ||
-        raw === "critical"
-    ) {
-        return raw;
-    }
-    return "info";
+    return normalizeEnum(raw, SECURITY_EVENT_SEVERITIES, "info");
 }
 
 function normalizeStatus(raw: string): SecurityIncidentStatus {
-    if (
-        raw === "open" ||
-        raw === "acknowledged" ||
-        raw === "resolved" ||
-        raw === "false_positive"
-    ) {
-        return raw;
-    }
-    return "open";
+    return normalizeEnum(raw, SECURITY_INCIDENT_STATUSES, "open");
 }
 
 export function normalizeSecurityStatusFilter(
     raw: string | undefined,
 ): SecurityIncidentStatusFilter {
-    switch ((raw ?? "").trim().toLowerCase()) {
-        case "open":
-            return "open";
-        case "acknowledged":
-            return "acknowledged";
-        case "resolved":
-            return "resolved";
-        case "false_positive":
-            return "false_positive";
-        case "all":
-            return "all";
-        default:
-            return "active";
-    }
+    return normalizeEnum(raw, SECURITY_INCIDENT_STATUS_FILTERS, "active");
 }
 
 export function readRailwayMonthlyThresholdConfig(env: EnvRecord): {
@@ -301,6 +277,17 @@ export function buildMonitorHealth(
             : {}),
         ...(state.last_sc_check_at > 0 ? { last_sc_check_at: toIso(state.last_sc_check_at) } : {}),
     };
+}
+
+export function buildIncidentCountsQuery(db: VoicettDatabase) {
+    return db
+        .select({
+            status: securityIncidents.status,
+            severity: securityIncidents.severity,
+            cnt: sql<number>`COUNT(*)`.as("cnt"),
+        })
+        .from(securityIncidents)
+        .groupBy(securityIncidents.status, securityIncidents.severity);
 }
 
 export function buildInsertEventQuery(db: VoicettDatabase, input: SecurityEventInput) {

@@ -6,9 +6,9 @@ import type {
 import { assessPromptInjection } from "../../../shared/utils/prompt-injection";
 import { isRecord } from "../env";
 import type { EnvRecord } from "../env";
+import type { FetchLike } from "../http-client";
 import type { SecurityIncidentInput, SecurityMonitorStateRow } from "../security-store";
 import { fetchVoicettFeedback, fetchVoicettSecurity } from "../voicett-client";
-import type { FetchLike } from "../voicett/transport";
 import type { TriggerFn } from "./types";
 
 function parseCountersJson(raw: string | null): GoSecurityCounters | null {

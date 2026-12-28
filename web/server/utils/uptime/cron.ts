@@ -3,21 +3,16 @@ import type { BatchItem } from "drizzle-orm/batch";
 
 import { uptimeHourly, uptimeMinutes, uptimeMonitorState } from "../../databases/default";
 import { executeDrizzleBatch, readAffectedRows, resolveAppDatabase, toAppDatabase } from "../d1";
-import type { D1DatabaseLike, D1PreparedStatementLike, VoicettDatabaseInput } from "../d1";
+import type { VoicettDatabaseInput } from "../d1";
 import { readEnvString } from "../env";
 import type { EnvRecord } from "../env";
-import type { FetchLike } from "../voicett/transport";
+import type { FetchLike } from "../http-client";
 import { probeBotHealth } from "./probe";
 import type { MinuteCheckReason, MinuteCheckStatus } from "./probe";
 import { clearAdminUptimeCache } from "./snapshot";
 
-export const CRON_WARMUP_BUDGET_MS = 18_000;
-export const CRON_SOURCE_CONTROL_WARMUP_MINUTE_MOD = 3;
-export const CRON_PACKAGE_AUDIT_WARMUP_MINUTE = 7;
-
 const MINUTE_RETENTION_SECONDS = 96 * 3600; // 4 days (covers 72h + safe buffer)
 const HOURLY_RETENTION_SECONDS = 95 * 86400; // 95 days (covers 90d + safe buffer)
-const RATE_LIMIT_RETENTION_MS = 24 * 3600 * 1000;
 
 export interface UptimeMonitorStateRow {
     last_minute_unix: number;
@@ -51,12 +46,6 @@ export interface RunUptimeCronResult {
     latencyMs?: number | null;
     retried?: boolean;
     crossedDayBoundary?: boolean;
-}
-
-export interface CronWarmupPlan {
-    runSourceControlWarmup: boolean;
-    runPackageAuditWarmup: boolean;
-    skippedReason?: "bot_down" | "budget_exceeded";
 }
 
 function normalizeMinuteStatus(raw: unknown): MinuteCheckStatus {
@@ -329,83 +318,4 @@ export async function runUptimeCronCheck(
         retried: probe.retried,
         crossedDayBoundary: crossedDay,
     };
-}
-
-/**
- * Schedules heavy Source Control (10m) and Package Audit (6h) warmups staggered off `:00` / `:05`
- * so `00:00 UTC` daily pruning and 5m Go polls never collide, and skips non-essential warmups
- * when the bot probe failed or consumed a large share of the 60s Cron tick budget.
- */
-export function planScheduledCronWarmups(params: {
-    scheduledTimeMs: number;
-    elapsedMs: number;
-    uptimeResult?: RunUptimeCronResult;
-    warmupBudgetMs?: number;
-}): CronWarmupPlan {
-    if (params.uptimeResult?.status === "down") {
-        return {
-            runSourceControlWarmup: false,
-            runPackageAuditWarmup: false,
-            skippedReason: "bot_down",
-        };
-    }
-    const budgetMs = params.warmupBudgetMs ?? CRON_WARMUP_BUDGET_MS;
-    if (params.elapsedMs >= budgetMs) {
-        return {
-            runSourceControlWarmup: false,
-            runPackageAuditWarmup: false,
-            skippedReason: "budget_exceeded",
-        };
-    }
-
-    const scheduledDate = new Date(params.scheduledTimeMs);
-    const minute = scheduledDate.getUTCMinutes();
-    const hour = scheduledDate.getUTCHours();
-
-    return {
-        runSourceControlWarmup: minute % 10 === CRON_SOURCE_CONTROL_WARMUP_MINUTE_MOD,
-        runPackageAuditWarmup: hour % 6 === 0 && minute === CRON_PACKAGE_AUDIT_WARMUP_MINUTE,
-    };
-}
-
-/**
- * Prunes expired Better Auth / OAuth / rate_limit rows (epoch milliseconds) using the
- * expiry indexes so D1 storage stays bounded without full-table scans.
- * Targets tables owned by `@vite-hub/auth` directly via the raw D1 binding.
- */
-export async function pruneExpiredAuthRows(db: D1DatabaseLike, nowMs = Date.now()): Promise<void> {
-    const rateLimitCutoff = nowMs - RATE_LIMIT_RETENTION_MS;
-    const statements: D1PreparedStatementLike[] = [
-        db.prepare(`DELETE FROM session WHERE expires_at < ?`).bind(nowMs),
-        db.prepare(`DELETE FROM verification WHERE expires_at < ?`).bind(nowMs),
-        db
-            .prepare(
-                `DELETE FROM oauth_access_token WHERE expires_at IS NOT NULL AND expires_at < ?`,
-            )
-            .bind(nowMs),
-        db
-            .prepare(
-                `DELETE FROM oauth_refresh_token WHERE expires_at IS NOT NULL AND expires_at < ?`,
-            )
-            .bind(nowMs),
-        db.prepare(`DELETE FROM oauth_client_assertion WHERE expires_at < ?`).bind(nowMs),
-        db.prepare(`DELETE FROM rate_limit WHERE last_request < ?`).bind(rateLimitCutoff),
-    ];
-
-    if (typeof db.batch === "function") {
-        try {
-            await db.batch(statements);
-            return;
-        } catch {
-            // Fall back to best-effort per-table deletes if any table is absent in local/test DBs.
-        }
-    }
-
-    for (const stmt of statements) {
-        try {
-            await stmt.run();
-        } catch {
-            // Ignore missing-table errors gracefully.
-        }
-    }
 }

@@ -1,7 +1,7 @@
 import type { BootMode } from "../../../shared/types/voicett";
 import { isRecord } from "../env";
 import { cancelResponseBody, fetchWithTimeout } from "../http-client";
-import type { FetchLike } from "../voicett/transport";
+import type { FetchLike } from "../http-client";
 
 export const UPTIME_PROBE_TIMEOUT_MS = 5_000;
 export const UPTIME_RETRY_DELAY_MS = 5_000;

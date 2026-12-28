@@ -1,3 +1,13 @@
+import {
+    BOT_ACTIVITY_TYPES,
+    BOT_ONLINE_STATUSES,
+    CHANGELOG_CATEGORIES,
+    CHANGELOG_FILTERS,
+    CHANGELOG_STATUSES,
+    FEEDBACK_FILTERS,
+    TIME_RANGES,
+    UPTIME_WINDOWS,
+} from "../../../shared/constants/domain";
 import type { OverviewEnvelope } from "../../../shared/types/dashboard";
 import type { GoAdminSecurityResponse } from "../../../shared/types/security";
 import type {
@@ -33,7 +43,9 @@ import type {
     TimeRange,
     UptimeWindow,
 } from "../../../shared/types/voicett";
+import { normalizeEnum, normalizeEnumOrNull } from "../../../shared/utils/text";
 import type { EnvRecord } from "../env";
+import type { FetchLike } from "../http-client";
 import { VoicettApiError } from "./auth";
 import {
     cachedVoicettRead,
@@ -42,9 +54,71 @@ import {
     VOICETT_NEGATIVE_CACHE_TTL_MS,
     VOICETT_READ_CACHE_TTL_MS,
 } from "./transport";
-import type { FetchLike, VoicettRequestOptions } from "./transport";
+import type { VoicettRequestOptions } from "./transport";
 
 const FALLBACK_HEALTH_TIMEOUT_MS = 1500;
+
+function resolveRequestOptions(
+    fetchImplOrOpts?: FetchLike | VoicettRequestOptions,
+): VoicettRequestOptions {
+    return typeof fetchImplOrOpts === "function"
+        ? { fetchImpl: fetchImplOrOpts }
+        : (fetchImplOrOpts ?? {});
+}
+
+function requirePositiveVoicettId(id: number, label: string): number {
+    const safeId = Math.trunc(id);
+    if (!Number.isSafeInteger(safeId) || safeId <= 0) {
+        throw new VoicettApiError(400, "invalid_id", `${label} id must be a positive integer`);
+    }
+    return safeId;
+}
+
+function cachedVoicettGet<T>(
+    env: EnvRecord,
+    cacheKey: string,
+    path: string,
+    fetchImplOrOpts?: FetchLike | VoicettRequestOptions,
+): Promise<T> {
+    const opts = resolveRequestOptions(fetchImplOrOpts);
+    return cachedVoicettRead(env, cacheKey, opts, async (previous) => {
+        const { data, etag } = await requestVoicettJson<T>(env, path, {
+            authenticated: true,
+            fetchImpl: opts.fetchImpl,
+            token: opts.token,
+            ifNoneMatch: previous?.etag,
+            cachedValue: previous?.value,
+        });
+        return { value: data, etag };
+    });
+}
+
+async function mutateVoicettJson<T>(
+    env: EnvRecord,
+    method: "POST" | "PUT" | "PATCH" | "DELETE",
+    path: string,
+    opts?: VoicettRequestOptions,
+    extra?: {
+        body?: unknown;
+        timeoutMs?: number;
+        invalidatePrefixes?: readonly string[];
+    },
+): Promise<T> {
+    const { data } = await requestVoicettJson<T>(env, path, {
+        method,
+        body: extra?.body,
+        authenticated: true,
+        timeoutMs: extra?.timeoutMs,
+        fetchImpl: opts?.fetchImpl,
+        token: opts?.token,
+    });
+    if (extra?.invalidatePrefixes) {
+        for (const prefix of extra.invalidatePrefixes) {
+            invalidateVoicettReadPrefix(env, prefix);
+        }
+    }
+    return data;
+}
 
 export async function fetchVoicettHealth(
     env: EnvRecord,
@@ -77,11 +151,7 @@ export async function fetchVoicettOverviewEnvelope(
     env: EnvRecord,
     fetchImplOrOpts?: FetchLike | VoicettRequestOptions,
 ): Promise<OverviewEnvelope> {
-    const opts: VoicettRequestOptions =
-        typeof fetchImplOrOpts === "function"
-            ? { fetchImpl: fetchImplOrOpts }
-            : (fetchImplOrOpts ?? {});
-
+    const opts = resolveRequestOptions(fetchImplOrOpts);
     return cachedVoicettRead(
         env,
         "overview",
@@ -159,196 +229,105 @@ export async function fetchVoicettOverviewEnvelope(
     );
 }
 
-export async function fetchVoicettTimeSeries(
+export function fetchVoicettTimeSeries(
     env: EnvRecord,
     range: TimeRange,
     fetchImplOrOpts?: FetchLike | VoicettRequestOptions,
 ): Promise<AdminTimeSeriesResponse> {
-    const opts: VoicettRequestOptions =
-        typeof fetchImplOrOpts === "function"
-            ? { fetchImpl: fetchImplOrOpts }
-            : (fetchImplOrOpts ?? {});
-    return cachedVoicettRead(env, `timeseries:${range}`, opts, async (previous) => {
-        const { data, etag } = await requestVoicettJson<AdminTimeSeriesResponse>(
-            env,
-            `/v1/admin/timeseries?range=${encodeURIComponent(range)}`,
-            {
-                authenticated: true,
-                fetchImpl: opts.fetchImpl,
-                token: opts.token,
-                ifNoneMatch: previous?.etag,
-                cachedValue: previous?.value,
-            },
-        );
-        return { value: data, etag };
-    });
+    return cachedVoicettGet(
+        env,
+        `timeseries:${range}`,
+        `/v1/admin/timeseries?range=${encodeURIComponent(range)}`,
+        fetchImplOrOpts,
+    );
 }
 
-export async function fetchVoicettGuilds(
+export function fetchVoicettGuilds(
     env: EnvRecord,
     range: TimeRange,
     limit = 50,
     fetchImplOrOpts?: FetchLike | VoicettRequestOptions,
 ): Promise<AdminGuildsResponse> {
-    const opts: VoicettRequestOptions =
-        typeof fetchImplOrOpts === "function"
-            ? { fetchImpl: fetchImplOrOpts }
-            : (fetchImplOrOpts ?? {});
     const clamped = Math.max(1, Math.min(200, Math.trunc(limit)));
-    return cachedVoicettRead(env, `guilds:${range}:${clamped}`, opts, async (previous) => {
-        const { data, etag } = await requestVoicettJson<AdminGuildsResponse>(
-            env,
-            `/v1/admin/guilds?range=${encodeURIComponent(range)}&limit=${clamped}`,
-            {
-                authenticated: true,
-                fetchImpl: opts.fetchImpl,
-                token: opts.token,
-                ifNoneMatch: previous?.etag,
-                cachedValue: previous?.value,
-            },
-        );
-        return { value: data, etag };
-    });
+    return cachedVoicettGet(
+        env,
+        `guilds:${range}:${clamped}`,
+        `/v1/admin/guilds?range=${encodeURIComponent(range)}&limit=${clamped}`,
+        fetchImplOrOpts,
+    );
 }
 
-export async function fetchVoicettDailyActivity(
+export function fetchVoicettDailyActivity(
     env: EnvRecord,
     days = 365,
     opts?: VoicettRequestOptions,
 ): Promise<AdminDailyActivityResponse> {
-    const resolved = opts ?? {};
     const clamped = Math.max(30, Math.min(365, Math.trunc(days)));
-    return cachedVoicettRead(env, `activity:${clamped}`, resolved, async (previous) => {
-        const { data, etag } = await requestVoicettJson<AdminDailyActivityResponse>(
-            env,
-            `/v1/admin/activity?days=${clamped}`,
-            {
-                authenticated: true,
-                fetchImpl: resolved.fetchImpl,
-                token: resolved.token,
-                ifNoneMatch: previous?.etag,
-                cachedValue: previous?.value,
-            },
-        );
-        return { value: data, etag };
-    });
+    return cachedVoicettGet(env, `activity:${clamped}`, `/v1/admin/activity?days=${clamped}`, opts);
 }
 
-export async function fetchVoicettFeedback(
+export function fetchVoicettFeedback(
     env: EnvRecord,
     status: FeedbackFilter = "open",
     limit = 100,
     opts?: VoicettRequestOptions,
 ): Promise<AdminFeedbackListResponse> {
-    const resolved = opts ?? {};
     const clamped = Math.max(1, Math.min(200, Math.trunc(limit)));
-    return cachedVoicettRead(env, `feedback:${status}:${clamped}`, resolved, async (previous) => {
-        const { data, etag } = await requestVoicettJson<AdminFeedbackListResponse>(
-            env,
-            `/v1/admin/feedback?status=${encodeURIComponent(status)}&limit=${clamped}`,
-            {
-                authenticated: true,
-                fetchImpl: resolved.fetchImpl,
-                token: resolved.token,
-                ifNoneMatch: previous?.etag,
-                cachedValue: previous?.value,
-            },
-        );
-        return { value: data, etag };
-    });
+    return cachedVoicettGet(
+        env,
+        `feedback:${status}:${clamped}`,
+        `/v1/admin/feedback?status=${encodeURIComponent(status)}&limit=${clamped}`,
+        opts,
+    );
 }
 
-export async function updateVoicettFeedbackStatus(
+export function updateVoicettFeedbackStatus(
     env: EnvRecord,
     id: number,
     status: FeedbackStatus,
     opts?: VoicettRequestOptions,
 ): Promise<AdminFeedbackUpdateResponse> {
-    const safeId = Math.trunc(id);
-    if (!Number.isSafeInteger(safeId) || safeId <= 0) {
-        throw new VoicettApiError(400, "invalid_id", "Feedback id must be a positive integer");
-    }
-    const { data } = await requestVoicettJson<AdminFeedbackUpdateResponse>(
-        env,
-        `/v1/admin/feedback/${safeId}`,
-        {
-            method: "PATCH",
-            body: { status },
-            authenticated: true,
-            fetchImpl: opts?.fetchImpl,
-            token: opts?.token,
-        },
-    );
-    invalidateVoicettReadPrefix(env, "feedback:");
-    return data;
-}
-
-export async function fetchVoicettSecurity(
-    env: EnvRecord,
-    opts?: VoicettRequestOptions,
-): Promise<GoAdminSecurityResponse> {
-    const resolved = opts ?? {};
-    return cachedVoicettRead(env, "security", resolved, async (previous) => {
-        const { data, etag } = await requestVoicettJson<GoAdminSecurityResponse>(
-            env,
-            "/v1/admin/security",
-            {
-                authenticated: true,
-                fetchImpl: resolved.fetchImpl,
-                token: resolved.token,
-                ifNoneMatch: previous?.etag,
-                cachedValue: previous?.value,
-            },
-        );
-        return { value: data, etag };
+    const safeId = requirePositiveVoicettId(id, "Feedback");
+    return mutateVoicettJson(env, "PATCH", `/v1/admin/feedback/${safeId}`, opts, {
+        body: { status },
+        invalidatePrefixes: ["feedback:"],
     });
 }
 
-export async function fetchVoicettChangelog(
+export function fetchVoicettSecurity(
+    env: EnvRecord,
+    opts?: VoicettRequestOptions,
+): Promise<GoAdminSecurityResponse> {
+    return cachedVoicettGet(env, "security", "/v1/admin/security", opts);
+}
+
+export function fetchVoicettChangelog(
     env: EnvRecord,
     status: ChangelogFilter = "all",
     limit = 100,
     opts?: VoicettRequestOptions,
 ): Promise<AdminChangelogListResponse> {
-    const resolved = opts ?? {};
     const clamped = Math.max(1, Math.min(200, Math.trunc(limit)));
-    return cachedVoicettRead(env, `changelog:${status}:${clamped}`, resolved, async (previous) => {
-        const { data, etag } = await requestVoicettJson<AdminChangelogListResponse>(
-            env,
-            `/v1/admin/changelog?status=${encodeURIComponent(status)}&limit=${clamped}`,
-            {
-                authenticated: true,
-                fetchImpl: resolved.fetchImpl,
-                token: resolved.token,
-                ifNoneMatch: previous?.etag,
-                cachedValue: previous?.value,
-            },
-        );
-        return { value: data, etag };
-    });
+    return cachedVoicettGet(
+        env,
+        `changelog:${status}:${clamped}`,
+        `/v1/admin/changelog?status=${encodeURIComponent(status)}&limit=${clamped}`,
+        opts,
+    );
 }
 
-export async function createVoicettChangelog(
+export function createVoicettChangelog(
     env: EnvRecord,
     payload: ChangelogUpsertPayload,
     opts?: VoicettRequestOptions,
 ): Promise<AdminChangelogMutationResponse> {
-    const { data } = await requestVoicettJson<AdminChangelogMutationResponse>(
-        env,
-        "/v1/admin/changelog",
-        {
-            method: "POST",
-            body: payload,
-            authenticated: true,
-            fetchImpl: opts?.fetchImpl,
-            token: opts?.token,
-        },
-    );
-    invalidateVoicettReadPrefix(env, "changelog:");
-    return data;
+    return mutateVoicettJson(env, "POST", "/v1/admin/changelog", opts, {
+        body: payload,
+        invalidatePrefixes: ["changelog:"],
+    });
 }
 
-export async function upsertVoicettChangelogBySlug(
+export function upsertVoicettChangelogBySlug(
     env: EnvRecord,
     versionOrSlug: string,
     payload: Omit<ChangelogUpsertPayload, "slug" | "version"> & {
@@ -361,109 +340,61 @@ export async function upsertVoicettChangelogBySlug(
     if (!trimmed) {
         throw new VoicettApiError(400, "invalid_version", "Changelog version is required");
     }
-    const { data } = await requestVoicettJson<AdminChangelogMutationResponse>(
+    return mutateVoicettJson(
         env,
+        "PUT",
         `/v1/admin/changelog/slug/${encodeURIComponent(trimmed)}`,
+        opts,
         {
-            method: "PUT",
             body: { ...payload, slug: trimmed, version: trimmed },
-            authenticated: true,
-            fetchImpl: opts?.fetchImpl,
-            token: opts?.token,
+            invalidatePrefixes: ["changelog:"],
         },
     );
-    invalidateVoicettReadPrefix(env, "changelog:");
-    return data;
 }
 
-export async function updateVoicettChangelog(
+export function updateVoicettChangelog(
     env: EnvRecord,
     id: number,
     patch: ChangelogPatchPayload,
     opts?: VoicettRequestOptions,
 ): Promise<AdminChangelogMutationResponse> {
-    const safeId = Math.trunc(id);
-    if (!Number.isSafeInteger(safeId) || safeId <= 0) {
-        throw new VoicettApiError(400, "invalid_id", "Changelog id must be a positive integer");
-    }
-    const { data } = await requestVoicettJson<AdminChangelogMutationResponse>(
-        env,
-        `/v1/admin/changelog/${safeId}`,
-        {
-            method: "PATCH",
-            body: patch,
-            authenticated: true,
-            fetchImpl: opts?.fetchImpl,
-            token: opts?.token,
-        },
-    );
-    invalidateVoicettReadPrefix(env, "changelog:");
-    return data;
+    const safeId = requirePositiveVoicettId(id, "Changelog");
+    return mutateVoicettJson(env, "PATCH", `/v1/admin/changelog/${safeId}`, opts, {
+        body: patch,
+        invalidatePrefixes: ["changelog:"],
+    });
 }
 
-export async function syncVoicettChangelogDiscord(
+export function syncVoicettChangelogDiscord(
     env: EnvRecord,
     id: number,
     opts?: VoicettRequestOptions,
 ): Promise<AdminChangelogMutationResponse> {
-    const safeId = Math.trunc(id);
-    if (!Number.isSafeInteger(safeId) || safeId <= 0) {
-        throw new VoicettApiError(400, "invalid_id", "Changelog id must be a positive integer");
-    }
-    const { data } = await requestVoicettJson<AdminChangelogMutationResponse>(
-        env,
-        `/v1/admin/changelog/${safeId}/sync-discord`,
-        {
-            method: "POST",
-            authenticated: true,
-            fetchImpl: opts?.fetchImpl,
-            token: opts?.token,
-        },
-    );
-    invalidateVoicettReadPrefix(env, "changelog:");
-    return data;
+    const safeId = requirePositiveVoicettId(id, "Changelog");
+    return mutateVoicettJson(env, "POST", `/v1/admin/changelog/${safeId}/sync-discord`, opts, {
+        invalidatePrefixes: ["changelog:"],
+    });
 }
 
-export async function notifyVoicettChangelogDraftFailure(
+export function notifyVoicettChangelogDraftFailure(
     env: EnvRecord,
     payload: ChangelogDraftFailurePayload,
     opts?: VoicettRequestOptions,
 ): Promise<AdminChangelogDraftFailureResponse> {
-    const { data } = await requestVoicettJson<AdminChangelogDraftFailureResponse>(
-        env,
-        "/v1/admin/changelog/notify-draft-failure",
-        {
-            method: "POST",
-            body: payload,
-            authenticated: true,
-            fetchImpl: opts?.fetchImpl,
-            token: opts?.token,
-        },
-    );
-    return data;
+    return mutateVoicettJson(env, "POST", "/v1/admin/changelog/notify-draft-failure", opts, {
+        body: payload,
+    });
 }
 
-export async function deleteVoicettChangelog(
+export function deleteVoicettChangelog(
     env: EnvRecord,
     id: number,
     opts?: VoicettRequestOptions,
 ): Promise<AdminChangelogDeleteResponse> {
-    const safeId = Math.trunc(id);
-    if (!Number.isSafeInteger(safeId) || safeId <= 0) {
-        throw new VoicettApiError(400, "invalid_id", "Changelog id must be a positive integer");
-    }
-    const { data } = await requestVoicettJson<AdminChangelogDeleteResponse>(
-        env,
-        `/v1/admin/changelog/${safeId}`,
-        {
-            method: "DELETE",
-            authenticated: true,
-            fetchImpl: opts?.fetchImpl,
-            token: opts?.token,
-        },
-    );
-    invalidateVoicettReadPrefix(env, "changelog:");
-    return data;
+    const safeId = requirePositiveVoicettId(id, "Changelog");
+    return mutateVoicettJson(env, "DELETE", `/v1/admin/changelog/${safeId}`, opts, {
+        invalidatePrefixes: ["changelog:"],
+    });
 }
 
 export async function fetchVoicettOfficialServer(
@@ -492,283 +423,121 @@ export async function fetchVoicettOfficialServer(
     return data;
 }
 
-export async function updateVoicettOfficialServer(
+export function updateVoicettOfficialServer(
     env: EnvRecord,
     userId: string,
     payload: AdminOfficialServerUpdatePayload,
     opts?: VoicettRequestOptions,
 ): Promise<AdminOfficialServerResponse> {
     const qs = userId.trim() ? `?user_id=${encodeURIComponent(userId.trim())}` : "";
-    const { data } = await requestVoicettJson<AdminOfficialServerResponse>(
-        env,
-        `/v1/admin/official-server${qs}`,
-        {
-            method: "PUT",
-            body: payload,
-            authenticated: true,
-            timeoutMs: 12_000,
-            fetchImpl: opts?.fetchImpl,
-            token: opts?.token,
-        },
-    );
-    return data;
+    return mutateVoicettJson(env, "PUT", `/v1/admin/official-server${qs}`, opts, {
+        body: payload,
+        timeoutMs: 12_000,
+    });
 }
 
-export async function resetVoicettOfficialServer(
+export function resetVoicettOfficialServer(
     env: EnvRecord,
     userId: string,
     opts?: VoicettRequestOptions,
 ): Promise<AdminOfficialServerResponse> {
     const qs = userId.trim() ? `?user_id=${encodeURIComponent(userId.trim())}` : "";
-    const { data } = await requestVoicettJson<AdminOfficialServerResponse>(
-        env,
-        `/v1/admin/official-server${qs}`,
-        {
-            method: "DELETE",
-            authenticated: true,
-            fetchImpl: opts?.fetchImpl,
-            token: opts?.token,
-        },
-    );
-    return data;
+    return mutateVoicettJson(env, "DELETE", `/v1/admin/official-server${qs}`, opts);
 }
 
-export async function testVoicettOfficialReviewChannel(
+export function testVoicettOfficialReviewChannel(
     env: EnvRecord,
     opts?: VoicettRequestOptions,
 ): Promise<AdminOfficialServerTestResponse> {
-    const { data } = await requestVoicettJson<AdminOfficialServerTestResponse>(
-        env,
-        "/v1/admin/official-server/test-review",
-        {
-            method: "POST",
-            authenticated: true,
-            timeoutMs: 12_000,
-            fetchImpl: opts?.fetchImpl,
-            token: opts?.token,
-        },
-    );
-    return data;
-}
-
-export async function fetchVoicettPresence(
-    env: EnvRecord,
-    opts?: VoicettRequestOptions,
-): Promise<AdminPresenceResponse> {
-    const resolved = opts ?? {};
-    return cachedVoicettRead(env, "presence", resolved, async (previous) => {
-        const { data, etag } = await requestVoicettJson<AdminPresenceResponse>(
-            env,
-            "/v1/admin/presence",
-            {
-                authenticated: true,
-                fetchImpl: resolved.fetchImpl,
-                token: resolved.token,
-                ifNoneMatch: previous?.etag,
-                cachedValue: previous?.value,
-            },
-        );
-        return { value: data, etag };
+    return mutateVoicettJson(env, "POST", "/v1/admin/official-server/test-review", opts, {
+        timeoutMs: 12_000,
     });
 }
 
-export async function updateVoicettPresence(
+export function fetchVoicettPresence(
+    env: EnvRecord,
+    opts?: VoicettRequestOptions,
+): Promise<AdminPresenceResponse> {
+    return cachedVoicettGet(env, "presence", "/v1/admin/presence", opts);
+}
+
+export function updateVoicettPresence(
     env: EnvRecord,
     payload: BotPresenceUpdatePayload,
     opts?: VoicettRequestOptions,
 ): Promise<AdminPresenceResponse> {
-    const { data } = await requestVoicettJson<AdminPresenceResponse>(env, "/v1/admin/presence", {
-        method: "PUT",
+    return mutateVoicettJson(env, "PUT", "/v1/admin/presence", opts, {
         body: payload,
-        authenticated: true,
-        fetchImpl: opts?.fetchImpl,
-        token: opts?.token,
+        invalidatePrefixes: ["presence", "overview"],
     });
-    invalidateVoicettReadPrefix(env, "presence");
-    invalidateVoicettReadPrefix(env, "overview");
-    return data;
 }
 
-export async function resetVoicettPresence(
+export function resetVoicettPresence(
     env: EnvRecord,
     opts?: VoicettRequestOptions,
 ): Promise<AdminPresenceResponse> {
-    const { data } = await requestVoicettJson<AdminPresenceResponse>(env, "/v1/admin/presence", {
-        method: "DELETE",
-        authenticated: true,
-        fetchImpl: opts?.fetchImpl,
-        token: opts?.token,
+    return mutateVoicettJson(env, "DELETE", "/v1/admin/presence", opts, {
+        invalidatePrefixes: ["presence", "overview"],
     });
-    invalidateVoicettReadPrefix(env, "presence");
-    invalidateVoicettReadPrefix(env, "overview");
-    return data;
 }
 
-export async function fetchVoicettFlags(
+export function fetchVoicettFlags(
     env: EnvRecord,
     opts?: VoicettRequestOptions,
 ): Promise<AdminFeatureFlagsResponse> {
-    const resolved = opts ?? {};
-    return cachedVoicettRead(env, "flags", resolved, async (previous) => {
-        const { data, etag } = await requestVoicettJson<AdminFeatureFlagsResponse>(
-            env,
-            "/v1/admin/flags",
-            {
-                authenticated: true,
-                fetchImpl: resolved.fetchImpl,
-                token: resolved.token,
-                ifNoneMatch: previous?.etag,
-                cachedValue: previous?.value,
-            },
-        );
-        return { value: data, etag };
-    });
+    return cachedVoicettGet(env, "flags", "/v1/admin/flags", opts);
 }
 
-export async function updateVoicettFlag(
+export function updateVoicettFlag(
     env: EnvRecord,
     key: string,
     payload: FeatureFlagUpdatePayload,
     opts?: VoicettRequestOptions,
 ): Promise<AdminFeatureFlagsResponse> {
-    const { data } = await requestVoicettJson<AdminFeatureFlagsResponse>(
-        env,
-        `/v1/admin/flags/${encodeURIComponent(key)}`,
-        {
-            method: "PUT",
-            body: payload,
-            authenticated: true,
-            fetchImpl: opts?.fetchImpl,
-            token: opts?.token,
-        },
-    );
-    invalidateVoicettReadPrefix(env, "flags");
-    return data;
+    return mutateVoicettJson(env, "PUT", `/v1/admin/flags/${encodeURIComponent(key)}`, opts, {
+        body: payload,
+        invalidatePrefixes: ["flags"],
+    });
 }
 
-export async function resetVoicettFlag(
+export function resetVoicettFlag(
     env: EnvRecord,
     key: string,
     opts?: VoicettRequestOptions,
 ): Promise<AdminFeatureFlagsResponse> {
-    const { data } = await requestVoicettJson<AdminFeatureFlagsResponse>(
-        env,
-        `/v1/admin/flags/${encodeURIComponent(key)}`,
-        {
-            method: "DELETE",
-            authenticated: true,
-            fetchImpl: opts?.fetchImpl,
-            token: opts?.token,
-        },
-    );
-    invalidateVoicettReadPrefix(env, "flags");
-    return data;
+    return mutateVoicettJson(env, "DELETE", `/v1/admin/flags/${encodeURIComponent(key)}`, opts, {
+        invalidatePrefixes: ["flags"],
+    });
 }
 
 export function normalizeTimeRange(raw: string | undefined): TimeRange {
-    switch ((raw ?? "").trim().toLowerCase()) {
-        case "7d":
-            return "7d";
-        case "30d":
-            return "30d";
-        default:
-            return "24h";
-    }
+    return normalizeEnum(raw, TIME_RANGES, "24h");
 }
 
 export function normalizeUptimeWindow(raw: string | undefined): UptimeWindow {
-    switch ((raw ?? "").trim().toLowerCase()) {
-        case "30d":
-            return "30d";
-        case "90d":
-            return "90d";
-        default:
-            return "72h";
-    }
+    return normalizeEnum(raw, UPTIME_WINDOWS, "72h");
 }
 
 export function normalizeFeedbackFilter(raw: string | undefined): FeedbackFilter {
-    switch ((raw ?? "").trim().toLowerCase()) {
-        case "open":
-            return "open";
-        case "resolved":
-            return "resolved";
-        default:
-            return "all";
-    }
+    return normalizeEnum(raw, FEEDBACK_FILTERS, "all");
 }
 
 export function normalizeChangelogFilter(raw: string | undefined): ChangelogFilter {
-    switch ((raw ?? "").trim().toLowerCase()) {
-        case "draft":
-            return "draft";
-        case "published":
-            return "published";
-        case "archived":
-            return "archived";
-        default:
-            return "all";
-    }
+    return normalizeEnum(raw, CHANGELOG_FILTERS, "all");
 }
 
 export function normalizeChangelogCategory(raw: string | undefined): ChangelogCategory | null {
-    switch ((raw ?? "").trim().toLowerCase()) {
-        case "feature":
-            return "feature";
-        case "improvement":
-            return "improvement";
-        case "fix":
-            return "fix";
-        case "announcement":
-            return "announcement";
-        default:
-            return null;
-    }
+    return normalizeEnumOrNull(raw, CHANGELOG_CATEGORIES);
 }
 
 export function normalizeChangelogStatus(raw: string | undefined): ChangelogStatus | null {
-    switch ((raw ?? "").trim().toLowerCase()) {
-        case "draft":
-            return "draft";
-        case "published":
-            return "published";
-        case "archived":
-            return "archived";
-        default:
-            return null;
-    }
+    return normalizeEnumOrNull(raw, CHANGELOG_STATUSES);
 }
 
 export function normalizeBotOnlineStatus(raw: string | undefined): BotOnlineStatus | null {
-    switch ((raw ?? "").trim().toLowerCase()) {
-        case "online":
-            return "online";
-        case "idle":
-            return "idle";
-        case "dnd":
-            return "dnd";
-        case "invisible":
-            return "invisible";
-        default:
-            return null;
-    }
+    return normalizeEnumOrNull(raw, BOT_ONLINE_STATUSES);
 }
 
 export function normalizeBotActivityType(raw: string | undefined): BotActivityType | null {
-    switch ((raw ?? "").trim().toLowerCase()) {
-        case "none":
-            return "none";
-        case "custom":
-            return "custom";
-        case "playing":
-            return "playing";
-        case "listening":
-            return "listening";
-        case "watching":
-            return "watching";
-        case "competing":
-            return "competing";
-        default:
-            return null;
-    }
+    return normalizeEnumOrNull(raw, BOT_ACTIVITY_TYPES);
 }

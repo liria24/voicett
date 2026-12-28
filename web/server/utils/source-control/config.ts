@@ -1,8 +1,7 @@
-import type { FetchLike as ForgeFetchLike } from "forges";
-
 import type { SourceControlThreadState } from "../../../shared/types/source-control";
 import { readEnvCsv, readEnvString } from "../env";
 import type { EnvRecord } from "../env";
+import type { FetchLike } from "../http-client";
 
 export const DEFAULT_SOURCE_CONTROL_REPO = "liria24/voicett";
 export const DEFAULT_SOURCE_CONTROL_REPOS = [
@@ -295,12 +294,23 @@ export function buildSnapshotCacheKey(
     return `${repoListKey}:${state}:${config.readOnly ? "ro" : "rw"}`;
 }
 
+export function groupReposByOwner(repos: readonly RepoSlug[]): RepoSlug[][] {
+    const byOwner = new Map<string, RepoSlug[]>();
+    for (const repo of repos) {
+        const key = repo.owner.toLowerCase();
+        const bucket = byOwner.get(key) ?? [];
+        bucket.push(repo);
+        byOwner.set(key, bucket);
+    }
+    return Array.from(byOwner.values());
+}
+
 /**
  * Wraps fetch to guarantee a `User-Agent` header on every outbound request.
  * Cloudflare Workers' native fetch does not set a default User-Agent, and GitHub REST API
  * rejects requests without one with HTTP 403.
  */
-export function createGitHubUserAgentFetch(baseFetch: ForgeFetchLike = fetch): ForgeFetchLike {
+export function createGitHubUserAgentFetch(baseFetch: FetchLike = fetch): FetchLike {
     return (input, init) => {
         const headers = new Headers(init?.headers);
         if (!headers.has("user-agent")) {

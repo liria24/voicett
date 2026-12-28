@@ -1,24 +1,31 @@
-import { HTTPError } from "vite-hub/server";
 import type { H3Event } from "vite-hub/server";
 
-import type { BotActivityType, BotPresenceUpdatePayload } from "../../shared/types/voicett";
-import { countCodePoints } from "../../shared/utils/changelog-text";
+import type {
+    BotActivityType,
+    BotOnlineStatus,
+    BotPresenceUpdatePayload,
+} from "../../shared/types/voicett";
 import { MAX_BOT_PRESENCE_TEXT_LEN, sanitizePresenceText } from "../../shared/utils/presence-text";
-import { detectSensitiveSecretPatterns } from "../../shared/utils/prompt-injection";
+import { countCodePoints } from "../../shared/utils/text";
+import { createAdminHttpError } from "./admin-api";
 import type { EnvRecord } from "./env";
-import { scheduleSecurityIncident } from "./security-store";
+import { runOutboundDlpGuard } from "./security/dlp";
 import {
+    fetchVoicettPresence,
     normalizeBotActivityType,
     normalizeBotOnlineStatus,
     VoicettApiError,
 } from "./voicett-client";
 
 function badRequest(code: string, message: string): never {
-    throw new HTTPError({
-        status: 400,
-        message,
-        data: { error: code, message },
-    });
+    throw createAdminHttpError(400, code, message);
+}
+
+export class PresencePolicyError extends Error {
+    constructor(message: string) {
+        super(message);
+        this.name = "PresencePolicyError";
+    }
 }
 
 export function parsePresenceUpdateBody(body: Record<string, unknown>): BotPresenceUpdatePayload {
@@ -76,6 +83,81 @@ export function parsePresenceUpdateBody(body: Record<string, unknown>): BotPrese
     };
 }
 
+/**
+ * Merges a partial bot presence update (used by MCP `set_bot_presence`) with current live presence
+ * only when omitted fields require reading current state, enforcing length and activity consistency.
+ */
+export async function resolvePartialPresencePayload(
+    env: EnvRecord,
+    patch: {
+        status?: BotOnlineStatus;
+        activity_type?: BotActivityType;
+        activity_text?: string;
+    },
+): Promise<BotPresenceUpdatePayload> {
+    const { status, activity_type, activity_text } = patch;
+    if (status === undefined && activity_type === undefined && activity_text === undefined) {
+        throw new PresencePolicyError(
+            "Provide at least one of status, activity_type, or activity_text (or set reset=true).",
+        );
+    }
+
+    let nextStatus: BotOnlineStatus;
+    let nextType: BotActivityType;
+    let nextText: string;
+
+    const needsCurrent =
+        status === undefined ||
+        (activity_type === undefined && activity_text !== "") ||
+        (activity_text === undefined && activity_type !== "none");
+
+    if (needsCurrent) {
+        const current = await fetchVoicettPresence(env, { refresh: true });
+        nextStatus = status ?? current.presence.status;
+        const rawText =
+            activity_text !== undefined ? activity_text : current.presence.activity_text;
+        nextText = sanitizePresenceText(rawText);
+
+        if (activity_type !== undefined) {
+            nextType = activity_type;
+        } else if (nextText === "") {
+            nextType = "none";
+        } else {
+            nextType =
+                current.presence.activity_type === "none"
+                    ? "custom"
+                    : current.presence.activity_type;
+        }
+    } else {
+        nextStatus = status;
+        nextText = sanitizePresenceText(activity_text ?? "");
+        nextType = activity_type ?? (nextText === "" ? "none" : "custom");
+    }
+
+    if (countCodePoints(nextText) > MAX_BOT_PRESENCE_TEXT_LEN) {
+        throw new PresencePolicyError(
+            `Status message must be at most ${MAX_BOT_PRESENCE_TEXT_LEN} characters.`,
+        );
+    }
+
+    if (nextType === "none") {
+        nextText = "";
+    } else if (nextText === "") {
+        if (activity_type !== undefined && activity_text !== "") {
+            throw new PresencePolicyError(
+                `Provide a non-empty activity_text when setting activity_type to '${activity_type}', or use activity_type='none' to clear the activity.`,
+            );
+        }
+        nextType = "none";
+    }
+
+    return {
+        status: nextStatus,
+        activity_type: nextType,
+        activity_text: nextText,
+    };
+}
+
 export function checkPresenceDlp(params: {
     event?: H3Event;
     env: EnvRecord;
@@ -83,73 +165,40 @@ export function checkPresenceDlp(params: {
     actorId?: string;
     activityText: string;
 }): string[] {
-    const hits = detectSensitiveSecretPatterns(params.activityText);
-    if (hits.length === 0) {
-        return hits;
-    }
-    scheduleSecurityIncident(
-        params.event,
-        params.env,
-        {
-            fingerprint: `dlp:${params.source}:presence`,
-            category: "prompt_injection",
-            severity: "high",
-            title: `Blocked ${params.source === "mcp" ? "MCP " : ""}bot presence update containing sensitive pattern`,
-            description: `Outbound bot presence update was blocked by DLP rules (${hits.join(", ")}).`,
-            evidence: {
-                matched_rules: hits.join(", "),
-                source: params.source,
-                ...(params.actorId ? { actor: params.actorId } : {}),
-            },
-        },
-        {
-            source: params.source,
-            eventType: "dlp_presence_blocked",
-            actorId: params.actorId,
-            path: params.source === "mcp" ? "mcp:set_bot_presence" : "/api/admin/presence",
-            summary: `Blocked bot presence write: ${hits.join(", ")}`,
-            metadata: { rules: hits },
-            alwaysRecordEvent: true,
-        },
-    );
-    return hits;
+    return runOutboundDlpGuard({
+        event: params.event,
+        env: params.env,
+        fields: [params.activityText],
+        fingerprint: `dlp:${params.source}:presence`,
+        title: `Blocked ${params.source === "mcp" ? "MCP " : ""}bot presence update containing sensitive pattern`,
+        descriptionPrefix: "Outbound bot presence update was blocked by DLP rules",
+        evidence: { source: params.source },
+        source: params.source,
+        eventType: "dlp_presence_blocked",
+        actorId: params.actorId,
+        path: params.source === "mcp" ? "mcp:set_bot_presence" : "/api/admin/presence",
+        summaryPrefix: "Blocked bot presence write",
+    });
 }
 
 export function mapPresenceUpstreamError(err: unknown): never {
     if (err instanceof VoicettApiError) {
         if (err.status === 400) {
-            throw new HTTPError({
-                status: 400,
-                message: "Invalid bot presence settings.",
-                data: {
-                    error: "invalid_request",
-                    message: "Invalid bot presence settings.",
-                },
-            });
+            throw createAdminHttpError(400, "invalid_request", "Invalid bot presence settings.");
         }
         if (err.status === 429) {
-            throw new HTTPError({
-                status: 429,
-                message:
-                    "Too many presence updates in a short time. Please wait a few seconds before trying again.",
-                data: {
-                    error: "rate_limited",
-                    message:
-                        "Too many presence updates in a short time. Please wait a few seconds before trying again.",
-                },
-            });
+            throw createAdminHttpError(
+                429,
+                "rate_limited",
+                "Too many presence updates in a short time. Please wait a few seconds before trying again.",
+            );
         }
         if (err.status === 503) {
-            throw new HTTPError({
-                status: 503,
-                message:
-                    "Bot is temporarily unavailable or restarting for deployment. Try again shortly.",
-                data: {
-                    error: "service_unavailable",
-                    message:
-                        "Bot is temporarily unavailable or restarting for deployment. Try again shortly.",
-                },
-            });
+            throw createAdminHttpError(
+                503,
+                "service_unavailable",
+                "Bot is temporarily unavailable or restarting for deployment. Try again shortly.",
+            );
         }
     }
     throw err;

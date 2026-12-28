@@ -1,5 +1,3 @@
-import type { FetchLike as ForgeFetchLike } from "forges";
-
 import type {
     SecurityScannerStatus,
     SourceControlActor,
@@ -12,6 +10,7 @@ import type {
 } from "../../../shared/types/source-control";
 import { isRecord } from "../env";
 import { escapeGraphqlString, fetchJsonWithTimeout } from "../http-client";
+import type { FetchLike } from "../http-client";
 import { SOURCE_CONTROL_TIMEOUT_MS } from "./config";
 import type { RepoSlug } from "./config";
 import { isDependencyPrFields, mapRollupState, normalizeSeverity } from "./mappers";
@@ -348,7 +347,7 @@ export async function fetchOwnerReposViaGraphQL(
     state: SourceControlThreadState,
     includeDependabot: boolean,
     token: string,
-    fetchImpl: ForgeFetchLike,
+    fetchImpl: FetchLike,
 ): Promise<GraphQLBatchResult> {
     const query = buildOwnerGraphQLQuery(repos, state, includeDependabot);
     const out: GraphQLBatchResult = { repos: new Map() };

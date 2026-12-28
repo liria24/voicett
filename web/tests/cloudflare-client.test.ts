@@ -2,14 +2,16 @@ import { beforeEach, describe, expect, test } from "vitest";
 
 import {
     CLOUDFLARE_DEGRADED_CACHE_TTL_MS,
+    fetchCloudflareCostSnapshot,
+    resetCloudflareCacheForTest,
+} from "../server/utils/cloudflare/cost-api";
+import {
     calculateCloudflareCostBreakdown,
     estimateMeanCpuMsFromQuantiles,
-    fetchCloudflareCostSnapshot,
     normalizeCloudflareRange,
-    resetCloudflareCacheForTest,
-} from "../server/utils/cloudflare-client";
+} from "../server/utils/cloudflare/cost-calc";
 import type { EnvRecord } from "../server/utils/env";
-import type { FetchLike } from "../server/utils/voicett-client";
+import type { FetchLike } from "../server/utils/http-client";
 
 function createCloudflareMockFetch(): {
     fetchImpl: FetchLike;

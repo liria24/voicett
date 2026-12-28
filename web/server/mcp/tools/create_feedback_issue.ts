@@ -1,7 +1,10 @@
 import { defineMcpTool, McpToolError } from "vite-hub/mcp";
 import { z } from "zod";
 
-import { createFeedbackIssueWorkflow } from "../../utils/feedback-issues";
+import {
+    createFeedbackIssueWorkflow,
+    normalizeFeedbackIssueLabels,
+} from "../../utils/feedback-issues";
 import { getRequestContext } from "../../utils/runtime-env";
 import { SourceControlError } from "../../utils/source-control-client";
 
@@ -37,13 +40,14 @@ export default defineMcpTool({
         const { env, waitUntil } = getRequestContext(event);
 
         try {
+            const normalizedLabels = labels ? normalizeFeedbackIssueLabels(labels) : undefined;
             const result = await createFeedbackIssueWorkflow({
                 event,
                 env,
                 feedbackId: feedback_id,
                 title,
                 body,
-                labels,
+                labels: normalizedLabels,
                 resolveFeedback: resolve_feedback,
                 source: "mcp",
                 actorId: caller?.discordId ?? "unknown",

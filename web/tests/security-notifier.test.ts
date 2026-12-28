@@ -5,7 +5,7 @@ import {
     isValidDiscordWebhookUrl,
     sendDiscordSecurityAlert,
     shouldNotifyIncident,
-} from "../server/utils/security-notifier";
+} from "../server/utils/security/notifier";
 import type { SecurityIncidentItem } from "../shared/types/security";
 
 const VALID_WEBHOOK =

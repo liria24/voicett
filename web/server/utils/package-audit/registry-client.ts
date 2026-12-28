@@ -1,8 +1,8 @@
 import type { PackageEcosystem } from "../../../shared/types/source-control";
 import { isRecord } from "../env";
 import { fetchJsonWithTimeout, fetchTextWithTimeout } from "../http-client";
+import type { FetchLike } from "../http-client";
 import { SOURCE_CONTROL_USER_AGENT } from "../source-control/config";
-import type { FetchLike } from "../voicett/transport";
 import {
     readRegistryItemCache,
     readRegistryItemMemory,

@@ -1,6 +1,29 @@
 import type { SecuritySeverity } from "../../../shared/types/source-control";
 import { isRecord } from "../env";
 
+const CVSS3_AV: Readonly<Record<string, number>> = { N: 0.85, A: 0.62, L: 0.55, P: 0.2 };
+const CVSS3_AC: Readonly<Record<string, number>> = { L: 0.77, H: 0.44 };
+const CVSS3_PR_UNCHANGED: Readonly<Record<string, number>> = { N: 0.85, L: 0.62, H: 0.27 };
+const CVSS3_PR_CHANGED: Readonly<Record<string, number>> = { N: 0.85, L: 0.68, H: 0.5 };
+const CVSS3_UI: Readonly<Record<string, number>> = { N: 0.85, R: 0.62 };
+const CVSS3_CIA: Readonly<Record<string, number>> = { N: 0, L: 0.22, H: 0.56 };
+
+const CVSS4_AT: Readonly<Record<string, number>> = { N: 1.0, P: 0.72 };
+const CVSS4_UI: Readonly<Record<string, number>> = { N: 0.85, P: 0.72, A: 0.62 };
+
+const CVSS2_AV: Readonly<Record<string, number>> = { L: 0.395, A: 0.646, N: 1.0 };
+const CVSS2_AC: Readonly<Record<string, number>> = { H: 0.35, M: 0.61, L: 0.71 };
+const CVSS2_AU: Readonly<Record<string, number>> = { M: 0.45, S: 0.56, N: 0.704 };
+const CVSS2_CIA: Readonly<Record<string, number>> = { N: 0, P: 0.275, C: 0.66 };
+
+const OSV_SEVERITY_LABELS: Readonly<Record<string, SecuritySeverity>> = {
+    critical: "critical",
+    high: "high",
+    moderate: "medium",
+    medium: "medium",
+    low: "low",
+};
+
 function roundupCvss3(input: number): number {
     const intInput = Math.round(input * 100_000);
     if (intInput % 10_000 === 0) {
@@ -9,27 +32,43 @@ function roundupCvss3(input: number): number {
     return (Math.floor(intInput / 10_000) + 1) / 10;
 }
 
-function computeCvss3BaseScore(metrics: Map<string, string>): number | null {
-    const avMap: Record<string, number> = { N: 0.85, A: 0.62, L: 0.55, P: 0.2 };
-    const acMap: Record<string, number> = { L: 0.77, H: 0.44 };
-    const uiMap: Record<string, number> = { N: 0.85, R: 0.62 };
-    const ciaMap: Record<string, number> = { N: 0, L: 0.22, H: 0.56 };
+function lookupWeight(
+    metrics: ReadonlyMap<string, string>,
+    key: string,
+    table: Readonly<Record<string, number>>,
+): number | undefined {
+    return table[metrics.get(key) ?? ""];
+}
 
+function computeCvss3ScaleScore(
+    iss: number,
+    exploitability: number,
+    scopeChanged: boolean,
+): number {
+    const impact = scopeChanged
+        ? 7.52 * (iss - 0.029) - 3.25 * Math.pow(iss - 0.02, 15)
+        : 6.42 * iss;
+    if (impact <= 0) {
+        return 0;
+    }
+    const raw = scopeChanged
+        ? Math.min(1.08 * (impact + exploitability), 10)
+        : Math.min(impact + exploitability, 10);
+    return roundupCvss3(raw);
+}
+
+function computeCvss3BaseScore(metrics: ReadonlyMap<string, string>): number | null {
     const scope = metrics.get("S");
     if (scope !== "U" && scope !== "C") {
         return null;
     }
-    const prMap: Record<string, number> =
-        scope === "C" ? { N: 0.85, L: 0.68, H: 0.5 } : { N: 0.85, L: 0.62, H: 0.27 };
-
-    const av = avMap[metrics.get("AV") ?? ""];
-    const ac = acMap[metrics.get("AC") ?? ""];
-    const pr = prMap[metrics.get("PR") ?? ""];
-    const ui = uiMap[metrics.get("UI") ?? ""];
-    const c = ciaMap[metrics.get("C") ?? ""];
-    const i = ciaMap[metrics.get("I") ?? ""];
-    const a = ciaMap[metrics.get("A") ?? ""];
-
+    const av = lookupWeight(metrics, "AV", CVSS3_AV);
+    const ac = lookupWeight(metrics, "AC", CVSS3_AC);
+    const pr = lookupWeight(metrics, "PR", scope === "C" ? CVSS3_PR_CHANGED : CVSS3_PR_UNCHANGED);
+    const ui = lookupWeight(metrics, "UI", CVSS3_UI);
+    const c = lookupWeight(metrics, "C", CVSS3_CIA);
+    const i = lookupWeight(metrics, "I", CVSS3_CIA);
+    const a = lookupWeight(metrics, "A", CVSS3_CIA);
     if (
         av === undefined ||
         ac === undefined ||
@@ -43,40 +82,21 @@ function computeCvss3BaseScore(metrics: Map<string, string>): number | null {
     }
 
     const iss = 1 - (1 - c) * (1 - i) * (1 - a);
-    const impact =
-        scope === "U" ? 6.42 * iss : 7.52 * (iss - 0.029) - 3.25 * Math.pow(iss - 0.02, 15);
-    if (impact <= 0) {
-        return 0;
-    }
-
-    const exploitability = 8.22 * av * ac * pr * ui;
-    const raw =
-        scope === "U"
-            ? Math.min(impact + exploitability, 10)
-            : Math.min(1.08 * (impact + exploitability), 10);
-    return roundupCvss3(raw);
+    return computeCvss3ScaleScore(iss, 8.22 * av * ac * pr * ui, scope === "C");
 }
 
-function computeCvss4ApproxBaseScore(metrics: Map<string, string>): number | null {
-    const avMap: Record<string, number> = { N: 0.85, A: 0.62, L: 0.55, P: 0.2 };
-    const acMap: Record<string, number> = { L: 0.77, H: 0.44 };
-    const atMap: Record<string, number> = { N: 1.0, P: 0.72 };
-    const prMap: Record<string, number> = { N: 0.85, L: 0.62, H: 0.27 };
-    const uiMap: Record<string, number> = { N: 0.85, P: 0.72, A: 0.62 };
-    const ciaMap: Record<string, number> = { N: 0, L: 0.22, H: 0.56 };
-
-    const av = avMap[metrics.get("AV") ?? ""];
-    const ac = acMap[metrics.get("AC") ?? ""];
-    const at = atMap[metrics.get("AT") ?? ""];
-    const pr = prMap[metrics.get("PR") ?? ""];
-    const ui = uiMap[metrics.get("UI") ?? ""];
-    const vc = ciaMap[metrics.get("VC") ?? ""];
-    const vi = ciaMap[metrics.get("VI") ?? ""];
-    const va = ciaMap[metrics.get("VA") ?? ""];
-    const sc = ciaMap[metrics.get("SC") ?? ""];
-    const si = ciaMap[metrics.get("SI") ?? ""];
-    const sa = ciaMap[metrics.get("SA") ?? ""];
-
+function computeCvss4ApproxBaseScore(metrics: ReadonlyMap<string, string>): number | null {
+    const av = lookupWeight(metrics, "AV", CVSS3_AV);
+    const ac = lookupWeight(metrics, "AC", CVSS3_AC);
+    const at = lookupWeight(metrics, "AT", CVSS4_AT);
+    const pr = lookupWeight(metrics, "PR", CVSS3_PR_UNCHANGED);
+    const ui = lookupWeight(metrics, "UI", CVSS4_UI);
+    const vc = lookupWeight(metrics, "VC", CVSS3_CIA);
+    const vi = lookupWeight(metrics, "VI", CVSS3_CIA);
+    const va = lookupWeight(metrics, "VA", CVSS3_CIA);
+    const sc = lookupWeight(metrics, "SC", CVSS3_CIA);
+    const si = lookupWeight(metrics, "SI", CVSS3_CIA);
+    const sa = lookupWeight(metrics, "SA", CVSS3_CIA);
     if (
         av === undefined ||
         ac === undefined ||
@@ -98,36 +118,16 @@ function computeCvss4ApproxBaseScore(metrics: Map<string, string>): number | nul
     if (vIss <= 0 && sIss <= 0) {
         return 0;
     }
-
-    const hasSubsequent = sIss > 0;
-    const effectiveIss = Math.max(vIss, sIss);
-    const impact = hasSubsequent
-        ? 7.52 * (effectiveIss - 0.029) - 3.25 * Math.pow(effectiveIss - 0.02, 15)
-        : 6.42 * effectiveIss;
-    if (impact <= 0) {
-        return 0;
-    }
-
-    const exploitability = 8.22 * av * ac * at * pr * ui;
-    const raw = hasSubsequent
-        ? Math.min(1.08 * (impact + exploitability), 10)
-        : Math.min(impact + exploitability, 10);
-    return roundupCvss3(raw);
+    return computeCvss3ScaleScore(Math.max(vIss, sIss), 8.22 * av * ac * at * pr * ui, sIss > 0);
 }
 
-function computeCvss2BaseScore(metrics: Map<string, string>): number | null {
-    const avMap: Record<string, number> = { L: 0.395, A: 0.646, N: 1.0 };
-    const acMap: Record<string, number> = { H: 0.35, M: 0.61, L: 0.71 };
-    const auMap: Record<string, number> = { M: 0.45, S: 0.56, N: 0.704 };
-    const ciaMap: Record<string, number> = { N: 0, P: 0.275, C: 0.66 };
-
-    const av = avMap[metrics.get("AV") ?? ""];
-    const ac = acMap[metrics.get("AC") ?? ""];
-    const au = auMap[metrics.get("Au") ?? metrics.get("AU") ?? ""];
-    const c = ciaMap[metrics.get("C") ?? ""];
-    const i = ciaMap[metrics.get("I") ?? ""];
-    const a = ciaMap[metrics.get("A") ?? ""];
-
+function computeCvss2BaseScore(metrics: ReadonlyMap<string, string>): number | null {
+    const av = lookupWeight(metrics, "AV", CVSS2_AV);
+    const ac = lookupWeight(metrics, "AC", CVSS2_AC);
+    const au = lookupWeight(metrics, "AU", CVSS2_AU);
+    const c = lookupWeight(metrics, "C", CVSS2_CIA);
+    const i = lookupWeight(metrics, "I", CVSS2_CIA);
+    const a = lookupWeight(metrics, "A", CVSS2_CIA);
     if (
         av === undefined ||
         ac === undefined ||
@@ -211,18 +211,9 @@ function severityFromCvssScore(score: number): SecuritySeverity {
 
 export function mapOsvSeverity(vuln: Record<string, unknown>): SecuritySeverity {
     if (isRecord(vuln.database_specific) && typeof vuln.database_specific.severity === "string") {
-        const raw = vuln.database_specific.severity.trim().toLowerCase();
-        if (raw === "critical") {
-            return "critical";
-        }
-        if (raw === "high") {
-            return "high";
-        }
-        if (raw === "moderate" || raw === "medium") {
-            return "medium";
-        }
-        if (raw === "low") {
-            return "low";
+        const mapped = OSV_SEVERITY_LABELS[vuln.database_specific.severity.trim().toLowerCase()];
+        if (mapped) {
+            return mapped;
         }
     }
     if (Array.isArray(vuln.severity)) {

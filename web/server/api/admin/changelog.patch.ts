@@ -1,11 +1,13 @@
-import { HTTPError } from "vite-hub/server";
-
 import {
+    createAdminHttpError,
     defineAdminApiHandler,
     readJsonObjectBody,
     requirePositiveSafeInt,
 } from "../../utils/admin-api";
-import { syncPublishedChangelogToGitHubAndPersist } from "../../utils/changelog-publish-sync";
+import {
+    syncPublishedChangelogToGitHubAndPersist,
+    withGitHubPublishSyncResult,
+} from "../../utils/changelog-publish-sync";
 import {
     checkChangelogDlp,
     mapChangelogUpstreamError,
@@ -33,15 +35,11 @@ export default defineAdminApiHandler(
             fields: [patch.title_ja, patch.body_ja, patch.title_en, patch.body_en],
         });
         if (dlpHits.length > 0) {
-            throw new HTTPError({
-                status: 400,
-                message: "Changelog content matched a sensitive secret or exfiltration pattern.",
-                data: {
-                    error: "dlp_blocked",
-                    message:
-                        "Changelog content matched a sensitive secret or exfiltration pattern.",
-                },
-            });
+            throw createAdminHttpError(
+                400,
+                "dlp_blocked",
+                "Changelog content matched a sensitive secret or exfiltration pattern.",
+            );
         }
 
         try {
@@ -52,12 +50,7 @@ export default defineAdminApiHandler(
             // post-publish edits; explicit retries/overwrites go through POST /api/admin/changelog/resync).
             if (res.transitioned_to_published === true) {
                 const gh = await syncPublishedChangelogToGitHubAndPersist(env, res.item);
-                return {
-                    ...res,
-                    item: gh.item,
-                    github_synced: gh.githubSynced,
-                    ...(gh.githubWarning ? { github_warning: gh.githubWarning } : {}),
-                };
+                return withGitHubPublishSyncResult(res, gh);
             }
             return res;
         } catch (err) {

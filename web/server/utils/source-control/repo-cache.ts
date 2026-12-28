@@ -5,13 +5,7 @@ import type {
     SourceControlRepoInfo,
     SourceControlSecurityAlert,
 } from "../../../shared/types/source-control";
-import {
-    edgeCacheRequest,
-    getEdgeCache,
-    setBoundedMapEntry,
-    touchLruMapEntry,
-    writeEdgeJsonCache,
-} from "../edge-cache";
+import { createTwoTierCache, edgeCacheRequest, getEdgeCache } from "../edge-cache";
 import { isRecord } from "../env";
 import type { EnvRecord } from "../env";
 import { invalidateSwrCache, invalidateSwrMemoryCache } from "../source-control-cache";
@@ -20,11 +14,6 @@ import type { SourceControlConfig } from "./config";
 
 const UNAVAILABLE_SCANNER_CACHE_TTL_MS = 6 * 60 * 60 * 1000;
 const MAX_SC_CACHE_ENTRIES = 64;
-
-interface MemoryCacheEntry<T> {
-    value: T;
-    expiresAt: number;
-}
 
 export interface CommonRepoSlice {
     fetched_at: string;
@@ -38,11 +27,26 @@ export interface CommonRepoSlice {
     errors: string[];
 }
 
-const commonMemoryCache = new Map<string, MemoryCacheEntry<CommonRepoSlice>>();
-const unavailableScannerCache = new Map<string, MemoryCacheEntry<true>>();
+const commonRepoCache = createTwoTierCache<CommonRepoSlice>({
+    prefix: SOURCE_CONTROL_CACHE_PREFIX,
+    namespace: "repo-common",
+    maxEntries: MAX_SC_CACHE_ENTRIES,
+    validateValue: (value): value is CommonRepoSlice => isRecord(value),
+});
+
+const unavailableScannerCache = createTwoTierCache<true>({
+    prefix: SOURCE_CONTROL_CACHE_PREFIX,
+    namespace: "scanner-unavail",
+    maxEntries: MAX_SC_CACHE_ENTRIES,
+    validateValue: (value): value is true => value === true,
+    parseLegacy: (raw) =>
+        isRecord(raw) && typeof raw.expiresAt === "number"
+            ? { value: true as const, expiresAt: raw.expiresAt }
+            : null,
+});
 
 export function clearRepoCommonCaches(): void {
-    commonMemoryCache.clear();
+    commonRepoCache.clear();
     unavailableScannerCache.clear();
 }
 
@@ -57,33 +61,7 @@ export async function isScannerCachedUnavailable(
     nowMs: number,
 ): Promise<boolean> {
     const key = `${repoFullName}:${kind}`;
-    const mem = unavailableScannerCache.get(key);
-    if (mem && mem.expiresAt > nowMs) {
-        return true;
-    }
-    if (edgeCache) {
-        try {
-            const res = await edgeCache.match(
-                edgeCacheRequest(SOURCE_CONTROL_CACHE_PREFIX, "scanner-unavail", key),
-            );
-            if (res) {
-                const raw: unknown = await res.json();
-                const parsed = raw as { expiresAt?: unknown };
-                if (typeof parsed.expiresAt === "number" && parsed.expiresAt > nowMs) {
-                    setBoundedMapEntry(
-                        unavailableScannerCache,
-                        key,
-                        { value: true, expiresAt: parsed.expiresAt },
-                        MAX_SC_CACHE_ENTRIES,
-                    );
-                    return true;
-                }
-            }
-        } catch {
-            // Fall through to live check.
-        }
-    }
-    return false;
+    return (await unavailableScannerCache.read(edgeCache, key, nowMs)) === true;
 }
 
 export function markScannerUnavailable(
@@ -93,19 +71,12 @@ export function markScannerUnavailable(
     nowMs: number,
     waitUntilFn?: (promise: Promise<unknown>) => void,
 ): void {
-    const key = `${repoFullName}:${kind}`;
-    const expiresAt = nowMs + UNAVAILABLE_SCANNER_CACHE_TTL_MS;
-    setBoundedMapEntry(
-        unavailableScannerCache,
-        key,
-        { value: true, expiresAt },
-        MAX_SC_CACHE_ENTRIES,
-    );
-    writeEdgeJsonCache(
+    unavailableScannerCache.write(
         edgeCache,
-        edgeCacheRequest(SOURCE_CONTROL_CACHE_PREFIX, "scanner-unavail", key),
-        { expiresAt },
-        Math.floor(UNAVAILABLE_SCANNER_CACHE_TTL_MS / 1000),
+        `${repoFullName}:${kind}`,
+        true,
+        UNAVAILABLE_SCANNER_CACHE_TTL_MS,
+        nowMs,
         waitUntilFn,
     );
 }
@@ -115,44 +86,7 @@ export async function readCommonRepoCache(
     edgeCache: Cache | null,
     nowMs: number,
 ): Promise<CommonRepoSlice | null> {
-    const hit = commonMemoryCache.get(cacheKey);
-    if (hit) {
-        if (hit.expiresAt > nowMs) {
-            touchLruMapEntry(commonMemoryCache, cacheKey, hit);
-            return hit.value;
-        }
-        commonMemoryCache.delete(cacheKey);
-    }
-    if (edgeCache) {
-        try {
-            const res = await edgeCache.match(
-                edgeCacheRequest(SOURCE_CONTROL_CACHE_PREFIX, "repo-common", cacheKey),
-            );
-            if (res) {
-                const raw: unknown = await res.json();
-                if (
-                    isRecord(raw) &&
-                    "value" in raw &&
-                    isRecord(raw.value) &&
-                    typeof raw.expiresAt === "number" &&
-                    raw.expiresAt > nowMs
-                ) {
-                    const slice = raw.value as unknown as CommonRepoSlice;
-                    setBoundedMapEntry(
-                        commonMemoryCache,
-                        cacheKey,
-                        { value: slice, expiresAt: raw.expiresAt },
-                        MAX_SC_CACHE_ENTRIES,
-                        { nowMs, getExpiresAt: (v) => v.expiresAt },
-                    );
-                    return slice;
-                }
-            }
-        } catch {
-            // Fall through to live fetch on edge cache errors.
-        }
-    }
-    return null;
+    return commonRepoCache.read(edgeCache, cacheKey, nowMs);
 }
 
 export function writeCommonRepoCache(
@@ -163,21 +97,7 @@ export function writeCommonRepoCache(
     nowMs: number,
     waitUntilFn?: (promise: Promise<unknown>) => void,
 ): void {
-    const expiresAt = nowMs + ttlMs;
-    setBoundedMapEntry(
-        commonMemoryCache,
-        cacheKey,
-        { value: slice, expiresAt },
-        MAX_SC_CACHE_ENTRIES,
-        { nowMs, getExpiresAt: (v) => v.expiresAt },
-    );
-    writeEdgeJsonCache(
-        edgeCache,
-        edgeCacheRequest(SOURCE_CONTROL_CACHE_PREFIX, "repo-common", cacheKey),
-        { value: slice, expiresAt },
-        Math.max(1, Math.floor(ttlMs / 1000)),
-        waitUntilFn,
-    );
+    commonRepoCache.write(edgeCache, cacheKey, slice, ttlMs, nowMs, waitUntilFn);
 }
 
 export async function invalidateSourceControlSnapshotCache(
@@ -192,15 +112,11 @@ export async function invalidateSourceControlSnapshotCache(
     const edgeDeletes: Array<Promise<unknown>> = [];
 
     if (!repoFullName) {
-        commonMemoryCache.clear();
+        commonRepoCache.clear();
     } else {
         const normalized = repoFullName.trim().toLowerCase();
         const suffix = `:${normalized}`;
-        for (const key of commonMemoryCache.keys()) {
-            if (key === normalized || key.endsWith(suffix)) {
-                commonMemoryCache.delete(key);
-            }
-        }
+        commonRepoCache.deleteMatching((key) => key === normalized || key.endsWith(suffix));
         if (edgeCache && options?.config?.appId) {
             const commonKey = commonRepoCacheKey(options.config.appId, repoFullName);
             edgeDeletes.push(

@@ -5,7 +5,11 @@ import { securityKnownOrigins } from "../../databases/default";
 import { executeD1QueryBatch } from "../d1";
 import type { D1DatabaseLike, VoicettDatabase } from "../d1";
 import { knownOriginBatchKey, observeKnownOriginsBatch } from "../security-store";
-import type { BatchOriginObservationInput, SecurityMonitorStateRow } from "../security-store";
+import type {
+    BatchOriginObservationInput,
+    ObservedKnownOriginResult,
+    SecurityMonitorStateRow,
+} from "../security-store";
 import type { TriggerFn } from "./types";
 
 const RATE_LIMIT_SPIKE_THRESHOLD = 20;
@@ -47,6 +51,10 @@ interface RateLimitRow {
     key: string;
     count: number;
     last_request: number;
+}
+
+function toSafeCreatedMs(raw: number | null | undefined): number {
+    return typeof raw === "number" && Number.isFinite(raw) ? raw : 0;
 }
 
 function isLocalhostUri(uri: string): boolean {
@@ -120,17 +128,16 @@ function parseRedirectUris(raw: string): string[] {
         .filter((s) => s.length > 0);
 }
 
-export async function checkBetterAuthTables(
+async function queryBetterAuthBatch(
     db: D1DatabaseLike,
-    appDb: VoicettDatabase,
     state: SecurityMonitorStateRow,
+    prevBoundary: SessionBoundaryCursor | undefined,
     nowMs: number,
-    nowSec: number,
-    trigger: TriggerFn,
-): Promise<boolean> {
-    let changed = false;
-    const isBootstrap = state.baseline_initialized === 0;
-    const prevBoundary = sessionBoundaryCursors.get(db);
+): Promise<{
+    sessions: SessionRow[];
+    clients: OAuthClientRow[];
+    rateLimits: RateLimitRow[];
+} | null> {
     const useCompositeCursor =
         prevBoundary !== undefined &&
         prevBoundary.saturated &&
@@ -210,96 +217,93 @@ export async function checkBetterAuthTables(
             RATE_LIMIT_SCAN_LIMIT,
         );
 
-    let sessions: SessionRow[];
-    let clients: OAuthClientRow[];
-    let rateLimits: RateLimitRow[];
-
     try {
         const [sessRows, cliRows, rlRows] = await executeD1QueryBatch(db, [
             sessionStmt,
             clientStmt,
             rateLimitStmt,
         ]);
-        sessions = (sessRows as SessionRow[] | undefined) ?? [];
-        clients = (cliRows as OAuthClientRow[] | undefined) ?? [];
-        rateLimits = (rlRows as RateLimitRow[] | undefined) ?? [];
+        return {
+            sessions: (sessRows as SessionRow[] | undefined) ?? [],
+            clients: (cliRows as OAuthClientRow[] | undefined) ?? [],
+            rateLimits: (rlRows as RateLimitRow[] | undefined) ?? [],
+        };
     } catch {
+        return null;
+    }
+}
+
+async function drainSameMsSessionTies(
+    db: D1DatabaseLike,
+    sessions: SessionRow[],
+): Promise<boolean> {
+    if (sessions.length < AUTH_SCAN_BATCH_LIMIT || sessions.length === 0) {
+        return false;
+    }
+    const lastInitial = sessions.at(-1);
+    const tieMs =
+        lastInitial &&
+        typeof lastInitial.created_at === "number" &&
+        Number.isFinite(lastInitial.created_at)
+            ? lastInitial.created_at
+            : null;
+    if (tieMs === null || !lastInitial) {
         return false;
     }
 
-    const initialSessionBatchFull = sessions.length >= AUTH_SCAN_BATCH_LIMIT;
-    const initialClientBatchFull = clients.length >= AUTH_SCAN_BATCH_LIMIT;
-
-    // Drain any remaining same-millisecond tie rows when the initial 50-row batch is saturated.
-    let sameMsSaturated = false;
-    if (initialSessionBatchFull && sessions.length > 0) {
-        const lastInitial = sessions.at(-1);
-        const tieMs =
-            lastInitial &&
-            typeof lastInitial.created_at === "number" &&
-            Number.isFinite(lastInitial.created_at)
-                ? lastInitial.created_at
-                : null;
-        if (tieMs !== null && lastInitial) {
-            let afterId = lastInitial.id;
-            for (let page = 0; page < AUTH_SAME_MS_EXTRA_PAGES; page++) {
-                try {
-                    const extra = await db
-                        .prepare(
-                            `SELECT id, user_id, ip_address, user_agent, created_at
-                             FROM session
-                             WHERE created_at = ? AND id > ?
-                             ORDER BY id ASC
-                             LIMIT ?`,
-                        )
-                        .bind(tieMs, afterId, AUTH_SCAN_BATCH_LIMIT)
-                        .all<SessionRow>();
-                    const extraRows = extra.results ?? [];
-                    if (extraRows.length === 0) {
-                        break;
-                    }
-                    sessions.push(...extraRows);
-                    afterId = extraRows.at(-1)?.id ?? afterId;
-                    if (extraRows.length < AUTH_SCAN_BATCH_LIMIT) {
-                        break;
-                    }
-                    if (page === AUTH_SAME_MS_EXTRA_PAGES - 1) {
-                        sameMsSaturated = true;
-                    }
-                } catch {
-                    break;
-                }
+    let afterId = lastInitial.id;
+    for (let page = 0; page < AUTH_SAME_MS_EXTRA_PAGES; page++) {
+        try {
+            const extra = await db
+                .prepare(
+                    `SELECT id, user_id, ip_address, user_agent, created_at
+                     FROM session
+                     WHERE created_at = ? AND id > ?
+                     ORDER BY id ASC
+                     LIMIT ?`,
+                )
+                .bind(tieMs, afterId, AUTH_SCAN_BATCH_LIMIT)
+                .all<SessionRow>();
+            const extraRows = extra.results ?? [];
+            if (extraRows.length === 0) {
+                break;
             }
+            sessions.push(...extraRows);
+            afterId = extraRows.at(-1)?.id ?? afterId;
+            if (extraRows.length < AUTH_SCAN_BATCH_LIMIT) {
+                break;
+            }
+            if (page === AUTH_SAME_MS_EXTRA_PAGES - 1) {
+                return true;
+            }
+        } catch {
+            break;
         }
     }
+    return false;
+}
 
-    const toSafeCreatedMs = (raw: number | null | undefined): number =>
-        typeof raw === "number" && Number.isFinite(raw) ? raw : 0;
-
-    // Filter out sessions already processed at the exact cursor boundary millisecond.
+function advanceSessionBoundaryCursor(
+    db: D1DatabaseLike,
+    state: SecurityMonitorStateRow,
+    prevBoundary: SessionBoundaryCursor | undefined,
+    sessions: readonly SessionRow[],
+    sameMsSaturated: boolean,
+): { newSessions: SessionRow[]; changed: boolean } {
     const boundaryIds =
         prevBoundary && prevBoundary.ms === state.last_session_created_at_ms
             ? prevBoundary.ids
             : null;
     const newSessions = sessions.filter((sess) => {
         const createdMs = toSafeCreatedMs(sess.created_at);
-        if (
+        return !(
             boundaryIds &&
             createdMs === state.last_session_created_at_ms &&
             boundaryIds.has(sess.id)
-        ) {
-            return false;
-        }
-        return true;
+        );
     });
 
-    // Only finalize bootstrap once all pre-existing history fits within the batch limit.
-    if (isBootstrap && !initialSessionBatchFull && !initialClientBatchFull) {
-        state.baseline_initialized = 1;
-        changed = true;
-    }
-
-    // Advance cursors and update per-isolate boundary deduplication state.
+    let changed = false;
     let nextBoundaryMs = state.last_session_created_at_ms;
     const nextBoundaryIds = new Set<string>(
         prevBoundary && prevBoundary.ms === state.last_session_created_at_ms
@@ -337,6 +341,173 @@ export async function checkBetterAuthTables(
             lastId: nextLastId,
         });
     }
+    return { newSessions, changed };
+}
+
+async function alertUnrecognizedAuthOrigins(
+    newSessions: readonly SessionRow[],
+    clients: readonly OAuthClientRow[],
+    originResults: ReadonlyMap<string, ObservedKnownOriginResult>,
+    trigger: TriggerFn,
+): Promise<void> {
+    const alertedIps = new Set<string>();
+    for (const sess of newSessions) {
+        const ip = sess.ip_address?.trim();
+        const ua = sess.user_agent?.trim();
+        if (!ip || alertedIps.has(ip)) {
+            continue;
+        }
+        const ipKey = knownOriginBatchKey("owner_ip", ip);
+        const ipObs = ipKey ? originResults.get(ipKey) : undefined;
+        if (!ipObs || !ipObs.isNew || ipObs.trusted) {
+            continue;
+        }
+        alertedIps.add(ip);
+        const uaKey = ua ? knownOriginBatchKey("owner_ua", ua.slice(0, 160)) : null;
+        const uaObs = uaKey ? originResults.get(uaKey) : undefined;
+        const isBothNew = uaObs !== undefined && uaObs.isNew && !uaObs.trusted;
+        await trigger(
+            {
+                fingerprint: `auth:new_session_ip:${ip}`,
+                category: "account_takeover",
+                severity: isBothNew ? "high" : "medium",
+                title: `New admin session from unrecognized IP (${ip})`,
+                description: isBothNew
+                    ? `An admin session was created from both a previously unseen IP (${ip}) and unseen User-Agent. Verify this login was legitimate.`
+                    : `An admin session was created from a previously unseen IP address (${ip}).`,
+                evidence: {
+                    user_id: sess.user_id,
+                    ip,
+                    user_agent: ua,
+                    new_user_agent: isBothNew,
+                },
+            },
+            {
+                source: "auth",
+                eventType: "new_session_origin",
+                actorId: sess.user_id,
+                net: { ipAddress: ip, userAgent: ua },
+            },
+        );
+    }
+
+    const alertedClients = new Set<string>();
+    for (const client of clients) {
+        if (alertedClients.has(client.client_id)) {
+            continue;
+        }
+        const clientKey = knownOriginBatchKey("oauth_client", client.client_id);
+        const obs = clientKey ? originResults.get(clientKey) : undefined;
+        if (!obs || !obs.isNew || obs.trusted) {
+            continue;
+        }
+        alertedClients.add(client.client_id);
+        const uris = parseRedirectUris(client.redirect_uris);
+        const hasExternalRedirect = uris.some((uri) => !isLocalhostUri(uri));
+        await trigger(
+            {
+                fingerprint: `oauth:new_client:${client.client_id}`,
+                category: "mcp_abuse",
+                severity: hasExternalRedirect ? "high" : "low",
+                title: `New MCP OAuth client registered (${client.name || client.client_id})`,
+                description: hasExternalRedirect
+                    ? "Dynamic Client Registration created a new OAuth client with a non-localhost redirect URI."
+                    : "Dynamic Client Registration created a new localhost-only MCP OAuth client.",
+                evidence: {
+                    client_id: client.client_id,
+                    client_name: client.name ?? undefined,
+                    redirect_uris: uris.join(", "),
+                    external_redirect: hasExternalRedirect,
+                },
+            },
+            {
+                source: "mcp",
+                eventType: "oauth_client_registered",
+                actorId: client.client_id,
+            },
+        );
+    }
+}
+
+async function alertAuthRateLimitSpikes(
+    appDb: VoicettDatabase,
+    rateLimits: readonly RateLimitRow[],
+    trigger: TriggerFn,
+): Promise<void> {
+    if (rateLimits.length === 0) {
+        return;
+    }
+    const trustedOwnerIps = new Set<string>();
+    const trustedRows = await appDb
+        .select({ value: securityKnownOrigins.value })
+        .from(securityKnownOrigins)
+        .where(and(eq(securityKnownOrigins.kind, "owner_ip"), eq(securityKnownOrigins.trusted, 1)))
+        .catch(() => [] as Array<{ value: string }>);
+    for (const row of trustedRows) {
+        trustedOwnerIps.add(row.value.trim().toLowerCase());
+    }
+
+    for (const rl of rateLimits) {
+        const severity = classifyRateLimitSpike(rl.key, rl.count, trustedOwnerIps);
+        if (!severity) {
+            continue;
+        }
+        await trigger(
+            {
+                fingerprint: `auth:rate_limit:${rl.key.slice(0, 80)}`,
+                category: "unauthorized_access",
+                severity,
+                title: `Auth rate limit spike (${rl.count} hits)`,
+                description: `Better Auth rate limiter recorded ${rl.count} requests for key "${rl.key}".`,
+                evidence: {
+                    rate_limit_key: rl.key,
+                    count: rl.count,
+                },
+            },
+            {
+                source: "auth",
+                eventType: "auth_rate_limit_spike",
+            },
+        );
+    }
+}
+
+export async function checkBetterAuthTables(
+    db: D1DatabaseLike,
+    appDb: VoicettDatabase,
+    state: SecurityMonitorStateRow,
+    nowMs: number,
+    nowSec: number,
+    trigger: TriggerFn,
+): Promise<boolean> {
+    const isBootstrap = state.baseline_initialized === 0;
+    const prevBoundary = sessionBoundaryCursors.get(db);
+    const batch = await queryBetterAuthBatch(db, state, prevBoundary, nowMs);
+    if (!batch) {
+        return false;
+    }
+
+    const { sessions, clients, rateLimits } = batch;
+    const initialSessionBatchFull = sessions.length >= AUTH_SCAN_BATCH_LIMIT;
+    const initialClientBatchFull = clients.length >= AUTH_SCAN_BATCH_LIMIT;
+    const sameMsSaturated = await drainSameMsSessionTies(db, sessions);
+
+    let changed = false;
+    // Only finalize bootstrap once all pre-existing history fits within the batch limit.
+    if (isBootstrap && !initialSessionBatchFull && !initialClientBatchFull) {
+        state.baseline_initialized = 1;
+        changed = true;
+    }
+
+    const cursorRes = advanceSessionBoundaryCursor(
+        db,
+        state,
+        prevBoundary,
+        sessions,
+        sameMsSaturated,
+    );
+    changed = changed || cursorRes.changed;
+    const { newSessions } = cursorRes;
 
     for (const client of clients) {
         const createdMs = toSafeCreatedMs(client.created_at);
@@ -384,124 +555,9 @@ export async function checkBetterAuthTables(
     }
 
     const originResults = await observeKnownOriginsBatch(appDb, batchInputs);
-
     if (!isBootstrap) {
-        const alertedIps = new Set<string>();
-        for (const sess of newSessions) {
-            const ip = sess.ip_address?.trim();
-            const ua = sess.user_agent?.trim();
-            if (!ip || alertedIps.has(ip)) {
-                continue;
-            }
-            const ipKey = knownOriginBatchKey("owner_ip", ip);
-            const ipObs = ipKey ? originResults.get(ipKey) : undefined;
-            if (!ipObs || !ipObs.isNew || ipObs.trusted) {
-                continue;
-            }
-            alertedIps.add(ip);
-            const uaKey = ua ? knownOriginBatchKey("owner_ua", ua.slice(0, 160)) : null;
-            const uaObs = uaKey ? originResults.get(uaKey) : undefined;
-            const isBothNew = uaObs !== undefined && uaObs.isNew && !uaObs.trusted;
-            await trigger(
-                {
-                    fingerprint: `auth:new_session_ip:${ip}`,
-                    category: "account_takeover",
-                    severity: isBothNew ? "high" : "medium",
-                    title: `New admin session from unrecognized IP (${ip})`,
-                    description: isBothNew
-                        ? `An admin session was created from both a previously unseen IP (${ip}) and unseen User-Agent. Verify this login was legitimate.`
-                        : `An admin session was created from a previously unseen IP address (${ip}).`,
-                    evidence: {
-                        user_id: sess.user_id,
-                        ip,
-                        user_agent: ua,
-                        new_user_agent: isBothNew,
-                    },
-                },
-                {
-                    source: "auth",
-                    eventType: "new_session_origin",
-                    actorId: sess.user_id,
-                    net: { ipAddress: ip, userAgent: ua },
-                },
-            );
-        }
-
-        const alertedClients = new Set<string>();
-        for (const client of clients) {
-            if (alertedClients.has(client.client_id)) {
-                continue;
-            }
-            const clientKey = knownOriginBatchKey("oauth_client", client.client_id);
-            const obs = clientKey ? originResults.get(clientKey) : undefined;
-            if (!obs || !obs.isNew || obs.trusted) {
-                continue;
-            }
-            alertedClients.add(client.client_id);
-            const uris = parseRedirectUris(client.redirect_uris);
-            const hasExternalRedirect = uris.some((uri) => !isLocalhostUri(uri));
-            await trigger(
-                {
-                    fingerprint: `oauth:new_client:${client.client_id}`,
-                    category: "mcp_abuse",
-                    severity: hasExternalRedirect ? "high" : "low",
-                    title: `New MCP OAuth client registered (${client.name || client.client_id})`,
-                    description: hasExternalRedirect
-                        ? "Dynamic Client Registration created a new OAuth client with a non-localhost redirect URI."
-                        : "Dynamic Client Registration created a new localhost-only MCP OAuth client.",
-                    evidence: {
-                        client_id: client.client_id,
-                        client_name: client.name ?? undefined,
-                        redirect_uris: uris.join(", "),
-                        external_redirect: hasExternalRedirect,
-                    },
-                },
-                {
-                    source: "mcp",
-                    eventType: "oauth_client_registered",
-                    actorId: client.client_id,
-                },
-            );
-        }
+        await alertUnrecognizedAuthOrigins(newSessions, clients, originResults, trigger);
     }
-
-    const trustedOwnerIps = new Set<string>();
-    if (rateLimits.length > 0) {
-        const trustedRows = await appDb
-            .select({ value: securityKnownOrigins.value })
-            .from(securityKnownOrigins)
-            .where(
-                and(eq(securityKnownOrigins.kind, "owner_ip"), eq(securityKnownOrigins.trusted, 1)),
-            )
-            .catch(() => [] as Array<{ value: string }>);
-        for (const row of trustedRows) {
-            trustedOwnerIps.add(row.value.trim().toLowerCase());
-        }
-    }
-
-    for (const rl of rateLimits) {
-        const severity = classifyRateLimitSpike(rl.key, rl.count, trustedOwnerIps);
-        if (!severity) {
-            continue;
-        }
-        await trigger(
-            {
-                fingerprint: `auth:rate_limit:${rl.key.slice(0, 80)}`,
-                category: "unauthorized_access",
-                severity,
-                title: `Auth rate limit spike (${rl.count} hits)`,
-                description: `Better Auth rate limiter recorded ${rl.count} requests for key "${rl.key}".`,
-                evidence: {
-                    rate_limit_key: rl.key,
-                    count: rl.count,
-                },
-            },
-            {
-                source: "auth",
-                eventType: "auth_rate_limit_spike",
-            },
-        );
-    }
-
+    await alertAuthRateLimitSpikes(appDb, rateLimits, trigger);
     return changed;
 }

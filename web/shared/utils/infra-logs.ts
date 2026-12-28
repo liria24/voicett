@@ -1,3 +1,4 @@
+import { SECRET_PATTERN_SOURCES } from "../constants/domain";
 import type {
     InfraHttpLogEntry,
     InfraHttpStatusClass,
@@ -14,35 +15,37 @@ const MAX_ATTR_COUNT = 24;
 const REPO_SLUG_RE = /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/;
 const COMMIT_SHA_RE = /^[0-9a-f]{7,40}$/i;
 
+function globalize(re: RegExp): RegExp {
+    return new RegExp(re.source, re.flags.includes("g") ? re.flags : `${re.flags}g`);
+}
+
 const SECRET_REDACTION_RULES: readonly { pattern: RegExp; replacement: string }[] = [
     {
-        pattern:
-            /-----BEGIN\s+(?:RSA\s+|EC\s+|OPENSSH\s+)?PRIVATE\s+KEY-----[\s\S]*?-----END\s+(?:RSA\s+|EC\s+|OPENSSH\s+)?PRIVATE\s+KEY-----/g,
+        pattern: globalize(SECRET_PATTERN_SOURCES.privateKeyBlock),
         replacement: "[REDACTED_PRIVATE_KEY]",
     },
     {
-        pattern: /-----BEGIN\s+(?:RSA\s+|EC\s+|OPENSSH\s+)?PRIVATE\s+KEY-----/g,
+        pattern: globalize(SECRET_PATTERN_SOURCES.privateKeyHeader),
         replacement: "[REDACTED_PRIVATE_KEY]",
     },
     {
-        pattern: /\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{20,}\b|\bgithub_pat_[A-Za-z0-9_]{30,}\b/g,
+        pattern: globalize(SECRET_PATTERN_SOURCES.githubToken),
         replacement: "[REDACTED_GITHUB_TOKEN]",
     },
     {
-        pattern:
-            /https:\/\/(?:canary\.|ptb\.)?discord(?:app)?\.com\/api\/webhooks\/\d+\/[A-Za-z0-9_-]{20,}/gi,
+        pattern: globalize(SECRET_PATTERN_SOURCES.discordWebhookUrl),
         replacement: "[REDACTED_DISCORD_WEBHOOK]",
     },
     {
-        pattern: /\b[MNO][A-Za-z0-9_-]{23,28}\.[A-Za-z0-9_-]{6}\.[A-Za-z0-9_-]{27,}/g,
+        pattern: globalize(SECRET_PATTERN_SOURCES.discordBotToken),
         replacement: "[REDACTED_DISCORD_TOKEN]",
     },
     {
-        pattern: /\beyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}/g,
+        pattern: globalize(SECRET_PATTERN_SOURCES.jwtBearerToken),
         replacement: "[REDACTED_JWT]",
     },
     {
-        pattern: /\bAKIA[0-9A-Z]{16}\b/g,
+        pattern: globalize(SECRET_PATTERN_SOURCES.awsAccessKey),
         replacement: "[REDACTED_AWS_KEY]",
     },
     {

@@ -1,12 +1,12 @@
-import { defineMcpTool, McpToolError } from "vite-hub/mcp";
+import { defineMcpTool } from "vite-hub/mcp";
 import { z } from "zod";
 
+import { withMcpVoicettError } from "../../utils/mcp-errors";
 import { getRuntimeEnv } from "../../utils/runtime-env";
 import {
     fetchVoicettDailyActivity,
     fetchVoicettGuilds,
     fetchVoicettTimeSeries,
-    VoicettApiError,
 } from "../../utils/voicett-client";
 
 export default defineMcpTool({
@@ -51,7 +51,7 @@ export default defineMcpTool({
         { event },
     ) {
         const env = getRuntimeEnv(event);
-        try {
+        return withMcpVoicettError(async () => {
             const [timeseries, guilds, dailyActivity] = await Promise.all([
                 fetchVoicettTimeSeries(env, range, { refresh }),
                 fetchVoicettGuilds(env, range, guild_limit, { refresh }),
@@ -65,13 +65,6 @@ export default defineMcpTool({
                 guilds,
                 ...(dailyActivity ? { daily_activity: dailyActivity } : {}),
             };
-        } catch (cause) {
-            if (cause instanceof VoicettApiError) {
-                throw new McpToolError("Unable to load usage metrics from the voicett bot.", {
-                    cause,
-                });
-            }
-            throw cause;
-        }
+        }, "Unable to load usage metrics from the voicett bot.");
     },
 });

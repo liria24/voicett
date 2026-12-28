@@ -1,9 +1,4 @@
-import {
-    edgeCacheRequest,
-    setBoundedMapEntry,
-    touchLruMapEntry,
-    writeEdgeJsonCache,
-} from "../edge-cache";
+import { createTwoTierCache } from "../edge-cache";
 import { isRecord } from "../env";
 import { invalidateSwrMemoryCache } from "../source-control-cache";
 import { SOURCE_CONTROL_CACHE_PREFIX } from "../source-control/config";
@@ -17,11 +12,6 @@ export const REGISTRY_NEGATIVE_CACHE_TTL_MS = 60 * 60 * 1000; // 1 hour negative
 export const MAX_OSV_DETAIL_CACHE_ENTRIES = 128;
 export const MAX_REGISTRY_MEMORY_ENTRIES = 512;
 export const SWR_WRITE_SUBREQUEST_RESERVE = 2;
-
-interface MemoryCacheEntry<T> {
-    value: T;
-    expiresAt: number;
-}
 
 export interface RegistryLookupResult {
     latestVersion: string | null;
@@ -69,24 +59,42 @@ export class SubrequestBudget {
     }
 }
 
-const osvDetailMemoryCache = new Map<string, MemoryCacheEntry<Record<string, unknown>>>();
-const registryItemMemoryCache = new Map<string, MemoryCacheEntry<RegistryLookupResult>>();
-
-function packageEdgeRequest(namespace: string, cacheKey: string): Request {
-    return edgeCacheRequest(SOURCE_CONTROL_CACHE_PREFIX, namespace, cacheKey);
+function isStoredRegistryResult(value: unknown): value is RegistryLookupResult {
+    return (
+        isRecord(value) &&
+        (typeof value.latestVersion === "string" || value.latestVersion === null) &&
+        (value.error === undefined || typeof value.error === "string")
+    );
 }
 
+const osvDetailCache = createTwoTierCache<Record<string, unknown>>({
+    prefix: SOURCE_CONTROL_CACHE_PREFIX,
+    namespace: "osv-vuln",
+    maxEntries: MAX_OSV_DETAIL_CACHE_ENTRIES,
+    validateValue: isRecord,
+    parseLegacy: (raw, nowMs) =>
+        isRecord(raw) ? { value: raw, expiresAt: nowMs + OSV_DETAIL_CACHE_TTL_MS } : null,
+});
+
+const registryItemCache = createTwoTierCache<RegistryLookupResult>({
+    prefix: SOURCE_CONTROL_CACHE_PREFIX,
+    namespace: "registry-latest",
+    maxEntries: MAX_REGISTRY_MEMORY_ENTRIES,
+    validateValue: isStoredRegistryResult,
+    parseLegacy: (raw, nowMs) =>
+        isStoredRegistryResult(raw)
+            ? {
+                  value: {
+                      latestVersion: raw.latestVersion,
+                      ...(typeof raw.error === "string" ? { error: raw.error } : {}),
+                  },
+                  expiresAt: nowMs + REGISTRY_ITEM_CACHE_TTL_MS,
+              }
+            : null,
+});
+
 export function readOsvDetailMemory(vulnId: string, nowMs: number): Record<string, unknown> | null {
-    const mem = osvDetailMemoryCache.get(vulnId);
-    if (!mem) {
-        return null;
-    }
-    if (mem.expiresAt > nowMs) {
-        touchLruMapEntry(osvDetailMemoryCache, vulnId, mem);
-        return mem.value;
-    }
-    osvDetailMemoryCache.delete(vulnId);
-    return null;
+    return osvDetailCache.readMemory(vulnId, nowMs);
 }
 
 export async function readOsvDetailCache(
@@ -94,50 +102,7 @@ export async function readOsvDetailCache(
     edgeCache: Cache | null,
     nowMs: number,
 ): Promise<Record<string, unknown> | null> {
-    const memHit = readOsvDetailMemory(vulnId, nowMs);
-    if (memHit) {
-        return memHit;
-    }
-    if (edgeCache) {
-        try {
-            const cachedRes = await edgeCache.match(packageEdgeRequest("osv-vuln", vulnId));
-            if (cachedRes) {
-                const raw: unknown = await cachedRes.json();
-                if (
-                    isRecord(raw) &&
-                    "value" in raw &&
-                    isRecord(raw.value) &&
-                    typeof raw.expiresAt === "number"
-                ) {
-                    if (raw.expiresAt > nowMs) {
-                        setBoundedMapEntry(
-                            osvDetailMemoryCache,
-                            vulnId,
-                            { value: raw.value, expiresAt: raw.expiresAt },
-                            MAX_OSV_DETAIL_CACHE_ENTRIES,
-                            { nowMs, getExpiresAt: (v) => v.expiresAt },
-                        );
-                        return raw.value;
-                    }
-                    return null;
-                }
-                // Backward compatibility with legacy un-enveloped Edge Cache entries.
-                if (isRecord(raw)) {
-                    setBoundedMapEntry(
-                        osvDetailMemoryCache,
-                        vulnId,
-                        { value: raw, expiresAt: nowMs + OSV_DETAIL_CACHE_TTL_MS },
-                        MAX_OSV_DETAIL_CACHE_ENTRIES,
-                        { nowMs, getExpiresAt: (v) => v.expiresAt },
-                    );
-                    return raw;
-                }
-            }
-        } catch {
-            // Fall through to live OSV detail lookup.
-        }
-    }
-    return null;
+    return osvDetailCache.read(edgeCache, vulnId, nowMs);
 }
 
 export function writeOsvDetailCache(
@@ -148,36 +113,20 @@ export function writeOsvDetailCache(
     waitUntilFn?: (promise: Promise<unknown>) => void,
     budget?: SubrequestBudget,
 ): void {
-    const expiresAt = nowMs + OSV_DETAIL_CACHE_TTL_MS;
-    setBoundedMapEntry(
-        osvDetailMemoryCache,
+    const canWriteEdge =
+        edgeCache !== null && (!budget || budget.tryConsume(1, SWR_WRITE_SUBREQUEST_RESERVE));
+    osvDetailCache.write(
+        canWriteEdge ? edgeCache : null,
         vulnId,
-        { value, expiresAt },
-        MAX_OSV_DETAIL_CACHE_ENTRIES,
-        { nowMs, getExpiresAt: (v) => v.expiresAt },
+        value,
+        OSV_DETAIL_CACHE_TTL_MS,
+        nowMs,
+        waitUntilFn,
     );
-    if (edgeCache && (!budget || budget.tryConsume(1, SWR_WRITE_SUBREQUEST_RESERVE))) {
-        writeEdgeJsonCache(
-            edgeCache,
-            packageEdgeRequest("osv-vuln", vulnId),
-            { value, expiresAt },
-            Math.floor(OSV_DETAIL_CACHE_TTL_MS / 1000),
-            waitUntilFn,
-        );
-    }
 }
 
 export function readRegistryItemMemory(key: string, nowMs: number): RegistryLookupResult | null {
-    const mem = registryItemMemoryCache.get(key);
-    if (!mem) {
-        return null;
-    }
-    if (mem.expiresAt > nowMs) {
-        touchLruMapEntry(registryItemMemoryCache, key, mem);
-        return mem.value;
-    }
-    registryItemMemoryCache.delete(key);
-    return null;
+    return registryItemCache.readMemory(key, nowMs);
 }
 
 export async function readRegistryItemCache(
@@ -185,63 +134,7 @@ export async function readRegistryItemCache(
     edgeCache: Cache | null,
     nowMs: number,
 ): Promise<RegistryLookupResult | null> {
-    const memHit = readRegistryItemMemory(key, nowMs);
-    if (memHit) {
-        return memHit;
-    }
-    if (edgeCache) {
-        try {
-            const res = await edgeCache.match(packageEdgeRequest("registry-latest", key));
-            if (res) {
-                const raw: unknown = await res.json();
-                if (
-                    isRecord(raw) &&
-                    "value" in raw &&
-                    isRecord(raw.value) &&
-                    typeof raw.expiresAt === "number" &&
-                    (typeof raw.value.latestVersion === "string" ||
-                        raw.value.latestVersion === null)
-                ) {
-                    if (raw.expiresAt <= nowMs) {
-                        return null;
-                    }
-                    const value: RegistryLookupResult = {
-                        latestVersion: raw.value.latestVersion,
-                        error: typeof raw.value.error === "string" ? raw.value.error : undefined,
-                    };
-                    setBoundedMapEntry(
-                        registryItemMemoryCache,
-                        key,
-                        { value, expiresAt: raw.expiresAt },
-                        MAX_REGISTRY_MEMORY_ENTRIES,
-                        { nowMs, getExpiresAt: (v) => v.expiresAt },
-                    );
-                    return value;
-                }
-                // Backward compatibility with legacy un-enveloped Edge Cache entries.
-                if (
-                    isRecord(raw) &&
-                    (typeof raw.latestVersion === "string" || raw.latestVersion === null)
-                ) {
-                    const value: RegistryLookupResult = {
-                        latestVersion: raw.latestVersion,
-                        error: typeof raw.error === "string" ? raw.error : undefined,
-                    };
-                    setBoundedMapEntry(
-                        registryItemMemoryCache,
-                        key,
-                        { value, expiresAt: nowMs + REGISTRY_ITEM_CACHE_TTL_MS },
-                        MAX_REGISTRY_MEMORY_ENTRIES,
-                        { nowMs, getExpiresAt: (v) => v.expiresAt },
-                    );
-                    return value;
-                }
-            }
-        } catch {
-            // Fall through to live lookup.
-        }
-    }
-    return null;
+    return registryItemCache.read(edgeCache, key, nowMs);
 }
 
 export function writeRegistryItemCache(
@@ -265,23 +158,16 @@ export function writeRegistryItemCache(
         latestVersion: value.latestVersion,
         ...(value.error ? { error: value.error } : {}),
     };
-    const expiresAt = nowMs + ttlMs;
-    setBoundedMapEntry(
-        registryItemMemoryCache,
+    const canWriteEdge =
+        edgeCache !== null && (!budget || budget.tryConsume(1, SWR_WRITE_SUBREQUEST_RESERVE));
+    registryItemCache.write(
+        canWriteEdge ? edgeCache : null,
         key,
-        { value: stored, expiresAt },
-        MAX_REGISTRY_MEMORY_ENTRIES,
-        { nowMs, getExpiresAt: (v) => v.expiresAt },
+        stored,
+        ttlMs,
+        nowMs,
+        waitUntilFn,
     );
-    if (edgeCache && (!budget || budget.tryConsume(1, SWR_WRITE_SUBREQUEST_RESERVE))) {
-        writeEdgeJsonCache(
-            edgeCache,
-            packageEdgeRequest("registry-latest", key),
-            { value: stored, expiresAt },
-            Math.max(60, Math.floor(ttlMs / 1000)),
-            waitUntilFn,
-        );
-    }
 }
 
 export function getPackageAuditMemoryCacheSizesForTest(): {
@@ -289,14 +175,14 @@ export function getPackageAuditMemoryCacheSizesForTest(): {
     registryItems: number;
 } {
     return {
-        osvDetails: osvDetailMemoryCache.size,
-        registryItems: registryItemMemoryCache.size,
+        osvDetails: osvDetailCache.size,
+        registryItems: registryItemCache.size,
     };
 }
 
 export function resetPackageAuditCacheForTest(): void {
-    osvDetailMemoryCache.clear();
-    registryItemMemoryCache.clear();
+    osvDetailCache.clear();
+    registryItemCache.clear();
     invalidateSwrMemoryCache("packages:");
 }
 

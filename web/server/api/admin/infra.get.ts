@@ -1,7 +1,7 @@
 import type { InfraSnapshot } from "../../../shared/types/infra";
 import { defineAdminApiHandler } from "../../utils/admin-api";
-import { fetchCloudflareInfraSnapshot } from "../../utils/infra/cloudflare-infra";
-import { fetchRailwayInfraSnapshot } from "../../utils/infra/railway-infra";
+import { fetchCloudflareInfraSnapshot } from "../../utils/cloudflare/infra";
+import { fetchRailwayInfraSnapshot } from "../../utils/railway/infra-snapshot";
 
 export default defineAdminApiHandler<InfraSnapshot>(
     async ({ env, refresh, waitUntil }) => {

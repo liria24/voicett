@@ -1,11 +1,8 @@
+import { CHANGELOG_CATEGORIES as DOMAIN_CHANGELOG_CATEGORIES } from "../constants/domain";
 import type { ChangelogCategory, PublicChangelogEntry } from "../types/voicett";
+import { countCodePoints, normalizeEnumOrNull } from "./text";
 
-export const CHANGELOG_CATEGORIES: readonly ChangelogCategory[] = [
-    "feature",
-    "improvement",
-    "fix",
-    "announcement",
-] as const;
+export const CHANGELOG_CATEGORIES: readonly ChangelogCategory[] = DOMAIN_CHANGELOG_CATEGORIES;
 
 export const MAX_CHANGELOG_VERSION_RUNES = 32;
 export const MAX_CHANGELOG_TITLE_RUNES = 100;
@@ -22,40 +19,6 @@ const MD_EM_STAR_RE = /\*([^*\n]+)\*/g;
 const MD_EM_UND_RE = /(^|[^\p{L}\p{N}_])_([^_\n]+)_([^\p{L}\p{N}_]|$)/gu;
 const MD_STRIKE_RE = /~~([^~]+)~~/g;
 const MD_ESCAPE_RE = /\\([\\`*_~#[\]()>+-])/g;
-
-/**
- * Counts Unicode code points (matching Go `utf8.RuneCountInString`) without string spread.
- */
-export function countCodePoints(raw: string): number {
-    let count = 0;
-    for (const _ch of raw) {
-        count++;
-    }
-    return count;
-}
-
-/**
- * Truncates text to at most `maxCodePoints` Unicode code points with an ellipsis (`…`).
- */
-export function truncateCodePoints(raw: string, maxCodePoints: number): string {
-    if (maxCodePoints <= 0) {
-        return "";
-    }
-    let count = 0;
-    let prefix = "";
-    let last = "";
-    for (const ch of raw) {
-        count++;
-        if (count < maxCodePoints) {
-            prefix += ch;
-        } else if (count === maxCodePoints) {
-            last = ch;
-        } else {
-            return `${prefix}…`;
-        }
-    }
-    return count === maxCodePoints ? `${prefix}${last}` : raw;
-}
 
 /**
  * Validates and normalizes a Pride Versioning identifier (`vX.Y.Z`), matching Go `store.NormalizeChangelogVersion`.
@@ -81,21 +44,7 @@ export function normalizeChangelogVersion(raw: unknown): string | null {
 }
 
 export function normalizeChangelogCategoryValue(raw: unknown): ChangelogCategory | null {
-    if (typeof raw !== "string") {
-        return null;
-    }
-    switch (raw.trim().toLowerCase()) {
-        case "feature":
-            return "feature";
-        case "improvement":
-            return "improvement";
-        case "fix":
-            return "fix";
-        case "announcement":
-            return "announcement";
-        default:
-            return null;
-    }
+    return normalizeEnumOrNull(raw, DOMAIN_CHANGELOG_CATEGORIES);
 }
 
 /**

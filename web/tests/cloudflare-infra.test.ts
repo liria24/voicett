@@ -1,12 +1,12 @@
 import { beforeEach, describe, expect, test } from "vitest";
 
-import { resetCloudflareCacheForTest } from "../server/utils/cloudflare-client";
-import type { EnvRecord } from "../server/utils/env";
+import { resetCloudflareCacheForTest } from "../server/utils/cloudflare/cost-api";
 import {
     fetchCloudflareInfraSnapshot,
     resetCloudflareInfraCacheForTest,
-} from "../server/utils/infra/cloudflare-infra";
-import type { FetchLike } from "../server/utils/voicett-client";
+} from "../server/utils/cloudflare/infra";
+import type { EnvRecord } from "../server/utils/env";
+import type { FetchLike } from "../server/utils/http-client";
 
 const TEST_ENV: EnvRecord = {
     CLOUDFLARE_API_TOKEN: "cf-test-token",

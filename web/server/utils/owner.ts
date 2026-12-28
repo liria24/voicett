@@ -1,8 +1,8 @@
 import { DEFAULT_EDGE_CACHE_ORIGIN, getEdgeCache, writeEdgeJsonCache } from "./edge-cache";
 import { readEnvCsv, readEnvString } from "./env";
 import type { EnvRecord } from "./env";
+import type { FetchLike } from "./http-client";
 import { fetchVoicettOwners } from "./voicett-client";
-import type { FetchLike } from "./voicett-client";
 
 const OWNERS_CACHE_TTL_MS = 60_000;
 

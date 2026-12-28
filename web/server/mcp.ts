@@ -3,14 +3,14 @@ import { HTTPError } from "vite-hub/server";
 
 import { extractUserDiscordId, isBotOwner } from "./utils/owner";
 import { getRuntimeEnv, scheduleWaitUntil } from "./utils/runtime-env";
+import { recordSecurityEvent, scheduleSecurityIncident } from "./utils/security-store";
 import {
     AUTH_401_BURST_THRESHOLD,
     classifyAuth401BurstSeverity,
     extractRequestNetworkInfo,
     securityBurstTracker,
     shouldSampleBurstIncident,
-} from "./utils/security-request";
-import { recordSecurityEvent, scheduleSecurityIncident } from "./utils/security-store";
+} from "./utils/security/request";
 
 const MCP_AUTH_WINDOW_MS = 5 * 60_000;
 const MCP_ABUSE_WINDOW_MS = 10 * 60_000;

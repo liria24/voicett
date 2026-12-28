@@ -2,17 +2,16 @@ import type { DatabaseSync } from "node:sqlite";
 
 import { beforeEach, describe, expect, test } from "vitest";
 
+import { planScheduledCronWarmups, pruneExpiredAuthRows } from "../server/utils/cron-maintenance";
 import type { EnvRecord } from "../server/utils/env";
+import type { FetchLike } from "../server/utils/http-client";
 import {
     classifyD1Bucket,
-    planScheduledCronWarmups,
     probeBotHealth,
-    pruneExpiredAuthRows,
     queryD1MonitorState,
     queryD1UptimeSnapshot,
     runUptimeCronCheck,
 } from "../server/utils/uptime-monitor";
-import type { FetchLike } from "../server/utils/voicett-client";
 import type { BootMode } from "../shared/types/voicett";
 import { openMigratedTestD1 } from "./helpers/sqlite-d1";
 import type { SqliteTestD1 } from "./helpers/sqlite-d1";

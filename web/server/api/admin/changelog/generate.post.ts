@@ -1,6 +1,8 @@
-import { HTTPError } from "vite-hub/server";
-
-import { defineAdminApiHandler, readJsonObjectBody } from "../../../utils/admin-api";
+import {
+    createAdminHttpError,
+    defineAdminApiHandler,
+    readJsonObjectBody,
+} from "../../../utils/admin-api";
 import { dispatchChangelogDraftWorkflow } from "../../../utils/changelog-github";
 import { validateVersionOrThrow } from "../../../utils/changelog-validation";
 
@@ -15,14 +17,11 @@ export default defineAdminApiHandler(
         if (typeof body.from_ref === "string" && body.from_ref.trim()) {
             const candidate = body.from_ref.trim();
             if (!SAFE_GIT_REF_RE.test(candidate) || candidate.includes("..")) {
-                throw new HTTPError({
-                    status: 400,
-                    message: "from_ref must be a valid Git tag, branch, or commit SHA.",
-                    data: {
-                        error: "invalid_from_ref",
-                        message: "from_ref must be a valid Git tag, branch, or commit SHA.",
-                    },
-                });
+                throw createAdminHttpError(
+                    400,
+                    "invalid_from_ref",
+                    "from_ref must be a valid Git tag, branch, or commit SHA.",
+                );
             }
             fromRef = candidate;
         }
@@ -34,20 +33,13 @@ export default defineAdminApiHandler(
                 ...(fromRef ? { from_ref: fromRef } : {}),
             });
         } catch (err) {
-            throw new HTTPError({
-                status: 502,
-                message:
-                    err instanceof Error
-                        ? err.message
-                        : "Unable to trigger GitHub Actions draft workflow.",
-                data: {
-                    error: "workflow_dispatch_failed",
-                    message:
-                        err instanceof Error
-                            ? err.message
-                            : "Unable to trigger GitHub Actions draft workflow.",
-                },
-            });
+            throw createAdminHttpError(
+                502,
+                "workflow_dispatch_failed",
+                err instanceof Error
+                    ? err.message
+                    : "Unable to trigger GitHub Actions draft workflow.",
+            );
         }
     },
     {

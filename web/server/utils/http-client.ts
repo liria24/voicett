@@ -1,3 +1,7 @@
+export interface FetchLike {
+    (input: RequestInfo | URL, init?: RequestInit): Promise<Response>;
+}
+
 export interface HttpFetchLike {
     (input: string, init?: RequestInit): Promise<Response>;
 }

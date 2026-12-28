@@ -1,8 +1,9 @@
-import { defineMcpTool, McpToolError } from "vite-hub/mcp";
+import { defineMcpTool } from "vite-hub/mcp";
 import { z } from "zod";
 
+import { withMcpVoicettError } from "../../utils/mcp-errors";
 import { getRuntimeEnv } from "../../utils/runtime-env";
-import { fetchVoicettChangelog, VoicettApiError } from "../../utils/voicett-client";
+import { fetchVoicettChangelog } from "../../utils/voicett-client";
 
 export default defineMcpTool({
     title: "List Changelog Entries",
@@ -29,13 +30,9 @@ export default defineMcpTool({
     },
     async handler({ status, limit }, { event }) {
         const env = getRuntimeEnv(event);
-        try {
-            return await fetchVoicettChangelog(env, status, limit);
-        } catch (cause) {
-            if (cause instanceof VoicettApiError) {
-                throw new McpToolError("Unable to load changelog entries right now.", { cause });
-            }
-            throw cause;
-        }
+        return withMcpVoicettError(
+            () => fetchVoicettChangelog(env, status, limit),
+            "Unable to load changelog entries right now.",
+        );
     },
 });

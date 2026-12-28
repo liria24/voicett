@@ -46,6 +46,10 @@ function parseD1Database(entry: unknown): WranglerD1Database | null {
     return { binding, database_id, database_name, migrations_dir };
 }
 
+function buildD1MigrateArgs(configPath: string): Array<string> {
+    return ["d1", "migrations", "apply", DEFAULT_DB_BINDING, "--remote", "--config", configPath];
+}
+
 /**
  * Resolves whether remote D1 migrations should be applied for voicett's `main` or `--preview`
  * workflow:
@@ -67,15 +71,7 @@ export function resolveD1MigrationPlan(
         return {
             target: "preview",
             reason: branch ? `preview branch "${branch}"` : "explicit --preview",
-            args: [
-                "d1",
-                "migrations",
-                "apply",
-                DEFAULT_DB_BINDING,
-                "--remote",
-                "--config",
-                configPath,
-            ],
+            args: buildD1MigrateArgs(configPath),
         };
     }
 
@@ -91,7 +87,7 @@ export function resolveD1MigrationPlan(
     return {
         target: "production",
         reason: explicitRemote ? "explicit --remote" : `branch "${branch}"`,
-        args: ["d1", "migrations", "apply", DEFAULT_DB_BINDING, "--remote", "--config", configPath],
+        args: buildD1MigrateArgs(configPath),
     };
 }
 
@@ -179,24 +175,17 @@ export function hasConfiguredD1Migrations(
     configPath: string = DEFAULT_WRANGLER_CONFIG,
     cwd: string = process.cwd(),
 ): boolean {
-    const resolvedConfigPath = path.resolve(cwd, configPath);
-    if (!existsSync(resolvedConfigPath)) {
+    const loaded = readGeneratedWranglerConfig(configPath, cwd);
+    if (!loaded || !Array.isArray(loaded.parsed.d1_databases)) {
         return false;
     }
-
-    const raw: unknown = JSON.parse(readFileSync(resolvedConfigPath, "utf8"));
-    if (!isObject(raw) || !("d1_databases" in raw) || !Array.isArray(raw.d1_databases)) {
-        return false;
-    }
-
-    const db = raw.d1_databases
+    const db = loaded.parsed.d1_databases
         .map(parseD1Database)
         .find((entry) => entry?.binding === DEFAULT_DB_BINDING);
     if (!db?.migrations_dir) {
         return false;
     }
-
-    const migrationsDir = path.resolve(path.dirname(resolvedConfigPath), db.migrations_dir);
+    const migrationsDir = path.resolve(path.dirname(loaded.resolvedConfigPath), db.migrations_dir);
     return existsSync(migrationsDir);
 }
 
@@ -275,15 +264,7 @@ export function runD1Migration(
                 `[d1-migrate] Applying pending D1 migrations to preview DB "${previewCfg.database.database_name}" (${plan.reason})...\n`,
             );
             const { command, args } = resolveWranglerCommand(
-                [
-                    "d1",
-                    "migrations",
-                    "apply",
-                    DEFAULT_DB_BINDING,
-                    "--remote",
-                    "--config",
-                    tempConfigPath,
-                ],
+                buildD1MigrateArgs(tempConfigPath),
                 cwd,
             );
             execFileSync(command, args, {

@@ -1,4 +1,4 @@
-import { and, desc, eq, gte, inArray, isNotNull, isNull, lt, sql } from "drizzle-orm";
+import { and, desc, eq, gte, inArray, isNotNull, isNull, lt, or, sql } from "drizzle-orm";
 
 import type {
     AdminSecuritySnapshot,
@@ -13,13 +13,14 @@ import {
     securityKnownOrigins,
     securityMonitorState,
 } from "../../databases/default";
-import { resolveAppDatabase, toAppDatabase } from "../d1";
+import { executeDrizzleBatch, resolveAppDatabase, toAppDatabase } from "../d1";
 import type { VoicettDatabase, VoicettDatabaseInput } from "../d1";
 import { setBoundedMapEntry } from "../edge-cache";
 import type { EnvRecord } from "../env";
 import { fetchVoicettSecurity, VoicettApiError } from "../voicett-client";
 import {
     aggregateCounts,
+    buildIncidentCountsQuery,
     buildMonitorHealth,
     emptyIncidentCounts,
     emptyMonitorState,
@@ -181,77 +182,48 @@ export async function querySecuritySnapshot(
     }
 
     const since24h = nowSec - 86400;
-    const countsQuery = db
-        .select({
-            status: securityIncidents.status,
-            severity: securityIncidents.severity,
-            cnt: sql<number>`COUNT(*)`.as("cnt"),
-        })
-        .from(securityIncidents)
-        .groupBy(securityIncidents.status, securityIncidents.severity);
-    const stateQuery = db
-        .select()
-        .from(securityMonitorState)
-        .where(eq(securityMonitorState.id, 1))
-        .limit(1);
-    const incidentsQuery = buildIncidentFilterQuery(db, statusFilter, incidentLimit);
-    const eventCountQuery = db
-        .select({ cnt: sql<number>`COUNT(*)`.as("cnt") })
-        .from(securityEvents)
-        .where(gte(securityEvents.occurredAt, since24h));
-    const eventsQuery = db
-        .select()
-        .from(securityEvents)
-        .orderBy(desc(securityEvents.occurredAt), desc(securityEvents.id))
-        .limit(eventLimit);
-    const originsQuery = db
-        .select()
-        .from(securityKnownOrigins)
-        .orderBy(desc(securityKnownOrigins.trusted), desc(securityKnownOrigins.lastSeenAt))
-        .limit(100);
+    const batchQueries: Array<Parameters<typeof executeDrizzleBatch>[1][number]> = [
+        buildIncidentCountsQuery(db),
+        db.select().from(securityMonitorState).where(eq(securityMonitorState.id, 1)).limit(1),
+        buildIncidentFilterQuery(db, statusFilter, incidentLimit),
+        db
+            .select({ cnt: sql<number>`COUNT(*)`.as("cnt") })
+            .from(securityEvents)
+            .where(gte(securityEvents.occurredAt, since24h)),
+    ];
+    let eventsIdx = -1;
+    let originsIdx = -1;
+    if (includeEvents) {
+        eventsIdx = batchQueries.length;
+        batchQueries.push(
+            db
+                .select()
+                .from(securityEvents)
+                .orderBy(desc(securityEvents.occurredAt), desc(securityEvents.id))
+                .limit(eventLimit),
+        );
+    }
+    if (includeOrigins) {
+        originsIdx = batchQueries.length;
+        batchQueries.push(
+            db
+                .select()
+                .from(securityKnownOrigins)
+                .orderBy(desc(securityKnownOrigins.trusted), desc(securityKnownOrigins.lastSeenAt))
+                .limit(100),
+        );
+    }
 
     try {
-        let countRows: CountRow[];
-        let stateRows: SecurityMonitorStateDbRow[];
-        let incidentRows: SecurityIncidentDbRow[];
-        let eventCountRows: Array<{ cnt: number }>;
-        let eventRows: SecurityEventDbRow[] = [];
-        let originRows: KnownOriginDbRow[] = [];
-
-        if (includeEvents && includeOrigins) {
-            [countRows, stateRows, incidentRows, eventCountRows, eventRows, originRows] =
-                await db.batch([
-                    countsQuery,
-                    stateQuery,
-                    incidentsQuery,
-                    eventCountQuery,
-                    eventsQuery,
-                    originsQuery,
-                ]);
-        } else if (includeEvents) {
-            [countRows, stateRows, incidentRows, eventCountRows, eventRows] = await db.batch([
-                countsQuery,
-                stateQuery,
-                incidentsQuery,
-                eventCountQuery,
-                eventsQuery,
-            ]);
-        } else if (includeOrigins) {
-            [countRows, stateRows, incidentRows, eventCountRows, originRows] = await db.batch([
-                countsQuery,
-                stateQuery,
-                incidentsQuery,
-                eventCountQuery,
-                originsQuery,
-            ]);
-        } else {
-            [countRows, stateRows, incidentRows, eventCountRows] = await db.batch([
-                countsQuery,
-                stateQuery,
-                incidentsQuery,
-                eventCountQuery,
-            ]);
-        }
+        const results = await executeDrizzleBatch(db, batchQueries);
+        const countRows = (results[0] as CountRow[] | undefined) ?? [];
+        const stateRows = (results[1] as SecurityMonitorStateDbRow[] | undefined) ?? [];
+        const incidentRows = (results[2] as SecurityIncidentDbRow[] | undefined) ?? [];
+        const eventCountRows = (results[3] as Array<{ cnt: number }> | undefined) ?? [];
+        const eventRows =
+            eventsIdx >= 0 ? ((results[eventsIdx] as SecurityEventDbRow[] | undefined) ?? []) : [];
+        const originRows =
+            originsIdx >= 0 ? ((results[originsIdx] as KnownOriginDbRow[] | undefined) ?? []) : [];
 
         const stateRow = stateRows[0] ?? null;
         const eventCountRow = eventCountRows[0] ?? null;
@@ -380,14 +352,7 @@ export async function querySecurityIncidentCounts(
     }
 
     try {
-        const countRows = await db
-            .select({
-                status: securityIncidents.status,
-                severity: securityIncidents.severity,
-                cnt: sql<number>`COUNT(*)`.as("cnt"),
-            })
-            .from(securityIncidents)
-            .groupBy(securityIncidents.status, securityIncidents.severity);
+        const countRows = await buildIncidentCountsQuery(db);
         const result: SecurityIncidentCountsResult = {
             timestamp: toIso(nowSec),
             counts: aggregateCounts(countRows),
@@ -415,45 +380,26 @@ export async function pruneExpiredSecurityRows(
         (prefix) =>
             sql`SUBSTR(LOWER(${securityIncidents.fingerprint}), 1, ${prefix.length}) != ${prefix}`,
     );
+    const expiredIncidentCondition = or(
+        and(
+            isNotNull(securityIncidents.resolvedAt),
+            lt(securityIncidents.resolvedAt, incidentCutoff),
+        ),
+        and(isNull(securityIncidents.resolvedAt), lt(securityIncidents.lastSeenAt, incidentCutoff)),
+    );
 
     try {
         await appDb.batch([
             appDb.delete(securityEvents).where(lt(securityEvents.occurredAt, eventCutoff)),
             appDb
                 .delete(securityIncidents)
-                .where(
-                    and(
-                        eq(securityIncidents.status, "resolved"),
-                        isNotNull(securityIncidents.resolvedAt),
-                        lt(securityIncidents.resolvedAt, incidentCutoff),
-                    ),
-                ),
-            appDb
-                .delete(securityIncidents)
-                .where(
-                    and(
-                        eq(securityIncidents.status, "resolved"),
-                        isNull(securityIncidents.resolvedAt),
-                        lt(securityIncidents.lastSeenAt, incidentCutoff),
-                    ),
-                ),
+                .where(and(eq(securityIncidents.status, "resolved"), expiredIncidentCondition)),
             appDb
                 .delete(securityIncidents)
                 .where(
                     and(
                         eq(securityIncidents.status, "false_positive"),
-                        isNotNull(securityIncidents.resolvedAt),
-                        lt(securityIncidents.resolvedAt, incidentCutoff),
-                        ...nonPermanentFpGuards,
-                    ),
-                ),
-            appDb
-                .delete(securityIncidents)
-                .where(
-                    and(
-                        eq(securityIncidents.status, "false_positive"),
-                        isNull(securityIncidents.resolvedAt),
-                        lt(securityIncidents.lastSeenAt, incidentCutoff),
+                        expiredIncidentCondition,
                         ...nonPermanentFpGuards,
                     ),
                 ),

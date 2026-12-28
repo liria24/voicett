@@ -1,9 +1,6 @@
-import { useAuth } from "vite-hub/auth/server";
 import { defineHandler, HTTPError } from "vite-hub/server";
 
 import {
-    buildBetterAuthSessionSetCookieHeader,
-    buildExpiredCookieHeader,
     isDevLocalAuthEnabled,
     isLoopbackLocalRequest,
     isSameOriginDevRequest,
@@ -12,6 +9,7 @@ import {
 } from "../../utils/dev-local-auth";
 import { isBotOwner } from "../../utils/owner";
 import { getRequestContext } from "../../utils/runtime-env";
+import { mintOwnerBetterAuthSessionResponse } from "../../utils/session-minter";
 
 /**
  * Local-development-only session minter that issues a real Better Auth session cookie
@@ -56,56 +54,10 @@ export default defineHandler(async (event) => {
         });
     }
 
-    const auth = useAuth(event);
-    const ctx = await auth.$context;
-    const email = `${ownerDiscordId}@users.discord.invalid`;
-    const displayName = resolveDevLocalOwnerName();
-
-    const existing = await ctx.internalAdapter.findUserByEmail(email);
-    let userId: string;
-    if (existing) {
-        userId = existing.user.id;
-        const currentDiscordId: unknown = Reflect.get(existing.user, "discordId");
-        if (currentDiscordId !== ownerDiscordId) {
-            await ctx.internalAdapter.updateUser(userId, { discordId: ownerDiscordId });
-        }
-    } else {
-        const created = await ctx.internalAdapter.createUser(
-            {
-                email,
-                emailVerified: true,
-                name: displayName,
-                discordId: ownerDiscordId,
-            },
-            { method: "dev-local" },
-        );
-        userId = created.id;
-    }
-
-    const session = await ctx.internalAdapter.createSession(userId);
-    const sessionTokenCookie = await buildBetterAuthSessionSetCookieHeader({
-        cookieName: ctx.authCookies.sessionToken.name,
-        token: session.token,
-        secret: ctx.secret,
-        attributes: {
-            ...ctx.authCookies.sessionToken.attributes,
-            maxAge: ctx.sessionConfig.expiresIn,
-        },
-    });
-    const clearSessionDataCookie = buildExpiredCookieHeader(
-        ctx.authCookies.sessionData.name,
-        ctx.authCookies.sessionData.attributes,
-    );
-
-    const headers = new Headers({
-        "Cache-Control": "no-store",
-        "Content-Type": "application/json; charset=utf-8",
-    });
-    headers.append("Set-Cookie", sessionTokenCookie);
-    headers.append("Set-Cookie", clearSessionDataCookie);
-
-    return new Response(JSON.stringify({ ok: true }), {
-        status: 200,
-        headers,
+    return mintOwnerBetterAuthSessionResponse({
+        event,
+        ownerDiscordId,
+        displayName: resolveDevLocalOwnerName(),
+        createMethod: "dev-local",
     });
 });
