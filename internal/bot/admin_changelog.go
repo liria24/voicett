@@ -183,30 +183,30 @@ func toAdminChangelogItem(ent store.ChangelogEntry) AdminChangelogItem {
 	}
 }
 
-type changelogAPIError struct {
+type adminAPIError struct {
 	sentinel error
 	message  string
 }
 
-func (e changelogAPIError) Error() string { return e.message }
-func (e changelogAPIError) Unwrap() error { return e.sentinel }
+func (e adminAPIError) Error() string { return e.message }
+func (e adminAPIError) Unwrap() error { return e.sentinel }
 
 func mapStoreChangelogError(err error) error {
 	if err == nil {
 		return nil
 	}
 	if errors.Is(err, store.ErrChangelogSlugConflict) {
-		return changelogAPIError{sentinel: ErrChangelogConflict, message: "changelog version already exists"}
+		return adminAPIError{sentinel: ErrChangelogConflict, message: "changelog version already exists"}
 	}
 	if errors.Is(err, store.ErrChangelogAlreadyPublished) {
-		return changelogAPIError{sentinel: ErrChangelogConflict, message: "changelog version is already published"}
+		return adminAPIError{sentinel: ErrChangelogConflict, message: "changelog version is already published"}
 	}
 	if errors.Is(err, store.ErrChangelogPublishedDelete) {
-		return changelogAPIError{sentinel: ErrChangelogBadRequest, message: store.ErrChangelogPublishedDelete.Error()}
+		return adminAPIError{sentinel: ErrChangelogBadRequest, message: store.ErrChangelogPublishedDelete.Error()}
 	}
 	if errors.Is(err, store.ErrChangelogInvalidInput) {
 		msg := strings.TrimPrefix(err.Error(), store.ErrChangelogInvalidInput.Error()+": ")
-		return changelogAPIError{sentinel: ErrChangelogBadRequest, message: msg}
+		return adminAPIError{sentinel: ErrChangelogBadRequest, message: msg}
 	}
 	return err
 }
@@ -364,7 +364,7 @@ func (b *Bot) AdminUpdateChangelog(ctx context.Context, id int64, req AdminChang
 	if req.ExternalSyncedAt != nil && strings.TrimSpace(*req.ExternalSyncedAt) != "" {
 		t, parseErr := time.Parse(time.RFC3339, strings.TrimSpace(*req.ExternalSyncedAt))
 		if parseErr != nil {
-			return AdminChangelogMutationResponse{}, changelogAPIError{sentinel: ErrChangelogBadRequest, message: "external_synced_at must be RFC3339"}
+			return AdminChangelogMutationResponse{}, adminAPIError{sentinel: ErrChangelogBadRequest, message: "external_synced_at must be RFC3339"}
 		}
 		utc := t.UTC()
 		parsedSyncedAt = &utc
@@ -413,7 +413,7 @@ func (b *Bot) AdminSyncChangelogDiscord(ctx context.Context, id int64) (AdminCha
 		return AdminChangelogMutationResponse{}, ErrChangelogNotFound
 	}
 	if ent.Status != store.ChangelogStatusPublished {
-		return AdminChangelogMutationResponse{}, changelogAPIError{
+		return AdminChangelogMutationResponse{}, adminAPIError{
 			sentinel: ErrChangelogBadRequest,
 			message:  "only published changelog entries can be synced to Discord",
 		}
@@ -427,7 +427,7 @@ func (b *Bot) AdminSyncChangelogDiscord(ctx context.Context, id int64) (AdminCha
 func (b *Bot) AdminNotifyChangelogDraftFailure(ctx context.Context, req AdminChangelogDraftFailureRequest) (AdminChangelogDraftFailureResponse, error) {
 	now := b.nowFn().UTC()
 	if strings.TrimSpace(req.Reason) == "" {
-		return AdminChangelogDraftFailureResponse{}, changelogAPIError{
+		return AdminChangelogDraftFailureResponse{}, adminAPIError{
 			sentinel: ErrChangelogBadRequest,
 			message:  "reason is required",
 		}

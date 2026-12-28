@@ -6,8 +6,6 @@ import (
 	"encoding/hex"
 	"fmt"
 	"math/rand/v2"
-	"runtime"
-	"runtime/debug"
 	"time"
 
 	"github.com/liria24/voicett/internal/speech"
@@ -137,27 +135,24 @@ func runVolumeSettingsDictSubcase(ctx context.Context, opts Options, guilds, use
 			sc.Errors++
 			continue
 		}
-		latMs = append(latMs, float64(time.Since(lt).Microseconds())/1000.0)
+		latMs = append(latMs, elapsedMs(lt))
 	}
 	wallSec := time.Since(t0).Seconds()
 	summary := sampler.Stop()
 	peakBytes := DirSizeBytes(rt.dataDir)
 
 	rt.store.IdleMaintenance(ctx)
-	runtime.GC()
-	debug.FreeOSMemory()
-	postIdle := captureSample(0)
+	postIdle := capturePostExitSample()
 
 	lat := SummarizeLatencies(latMs)
 	sc.Summary = summary
 	sc.LatencyMs = &lat
 	sc.Metrics = map[string]any{
-		"lookups_completed":         len(latMs),
-		"lookups_per_sec":           round3(float64(len(latMs)) / max(wallSec, 1e-6)),
-		"volume_peak_bytes":         peakBytes,
-		"post_exit_cgroup_mem_mib":  round3(bytesToMiB(postIdle.CgroupMemCurrentBytes)),
-		"post_exit_cgroup_file_mib": round3(bytesToMiB(postIdle.CgroupFileBytes)),
+		"lookups_completed": len(latMs),
+		"lookups_per_sec":   round3(float64(len(latMs)) / max(wallSec, 1e-6)),
+		"volume_peak_bytes": peakBytes,
 	}
+	mergePostExitMetrics(sc.Metrics, postIdle, false)
 	return sc
 }
 
@@ -216,7 +211,7 @@ func runVolumeAudioCacheSubcase(ctx context.Context, opts Options, writes int) S
 			sc.Errors++
 			continue
 		}
-		latMs = append(latMs, float64(time.Since(lt).Microseconds())/1000.0)
+		latMs = append(latMs, elapsedMs(lt))
 		// Interleave reads on recent keys to mirror real cache-hit pressure on Volume SQLite.
 		if i > 0 {
 			rKey := keys[i-1]
@@ -225,7 +220,7 @@ func runVolumeAudioCacheSubcase(ctx context.Context, opts Options, writes int) S
 				sc.Errors++
 				continue
 			}
-			latMs = append(latMs, float64(time.Since(rl).Microseconds())/1000.0)
+			latMs = append(latMs, elapsedMs(rl))
 		}
 	}
 	wallSec := time.Since(t0).Seconds()
@@ -233,19 +228,16 @@ func runVolumeAudioCacheSubcase(ctx context.Context, opts Options, writes int) S
 	peakBytes := DirSizeBytes(rt.dataDir)
 
 	rt.store.IdleMaintenance(ctx)
-	runtime.GC()
-	debug.FreeOSMemory()
-	postIdle := captureSample(0)
+	postIdle := capturePostExitSample()
 
 	lat := SummarizeLatencies(latMs)
 	sc.Summary = summary
 	sc.LatencyMs = &lat
 	sc.Metrics = map[string]any{
-		"ops_completed":             len(latMs),
-		"ops_per_sec":               round3(float64(len(latMs)) / max(wallSec, 1e-6)),
-		"volume_peak_bytes":         peakBytes,
-		"post_exit_cgroup_mem_mib":  round3(bytesToMiB(postIdle.CgroupMemCurrentBytes)),
-		"post_exit_cgroup_file_mib": round3(bytesToMiB(postIdle.CgroupFileBytes)),
+		"ops_completed":     len(latMs),
+		"ops_per_sec":       round3(float64(len(latMs)) / max(wallSec, 1e-6)),
+		"volume_peak_bytes": peakBytes,
 	}
+	mergePostExitMetrics(sc.Metrics, postIdle, false)
 	return sc
 }

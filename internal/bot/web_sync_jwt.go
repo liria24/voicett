@@ -17,10 +17,8 @@ import (
 	"io"
 	"log/slog"
 	"net/http"
-	"net/url"
 	"strings"
 	"time"
-	"unicode"
 )
 
 const (
@@ -126,16 +124,7 @@ func (s *es256SyncSigner) Sign(now time.Time, subject string) (string, error) {
 }
 
 func (b *Bot) webPostPublishEndpointURL() string {
-	raw := strings.TrimSpace(b.cfg.PublicBaseURL)
-	if raw == "" || strings.IndexFunc(raw, unicode.IsSpace) >= 0 {
-		return ""
-	}
-	u, err := url.Parse(raw)
-	if err != nil || (u.Scheme != "https" && u.Scheme != "http") || u.Host == "" || u.User != nil || u.RawQuery != "" || u.Fragment != "" {
-		return ""
-	}
-	u.Path = strings.TrimRight(u.Path, "/") + "/api/internal/changelog/post-publish"
-	return u.String()
+	return b.publicURLWithPath("/api/internal/changelog/post-publish")
 }
 
 type webPostPublishRequest struct {

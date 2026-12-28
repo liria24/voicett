@@ -42,20 +42,26 @@ func main() {
 	}
 }
 
-func runBench(args []string) error {
+type benchCLIConfig struct {
+	opts          bench.Options
+	scenarios     []string
+	mixedDuration time.Duration
+	jsonOut       string
+	label         string
+	ndjson        bool
+}
+
+func parseBenchConfig(args []string) (benchCLIConfig, bool, error) {
 	opts := bench.DefaultOptions()
 	if envDataDir := strings.TrimSpace(os.Getenv("BENCH_DATA_DIR")); envDataDir != "" {
 		opts.DataDir = envDataDir
 	}
-	if d, err := envDurationOr("BENCH_DURATION", opts.Duration); err != nil {
-		return err
-	} else {
-		opts.Duration = d
+	var err error
+	if opts.Duration, err = envDurationOr("BENCH_DURATION", opts.Duration); err != nil {
+		return benchCLIConfig{}, false, err
 	}
-	if iters, err := envIntRangeOr("BENCH_TTS_ITERS", opts.TTSIterations, 1, 200); err != nil {
-		return err
-	} else {
-		opts.TTSIterations = iters
+	if opts.TTSIterations, err = envIntRangeOr("BENCH_TTS_ITERS", opts.TTSIterations, 1, 200); err != nil {
+		return benchCLIConfig{}, false, err
 	}
 	opts.SkipVoicevox = envBoolDefault("BENCH_SKIP_VOICEVOX", opts.SkipVoicevox)
 	opts.SkipChibi = envBoolDefault("BENCH_SKIP_CHIBI", opts.SkipChibi)
@@ -64,7 +70,7 @@ func runBench(args []string) error {
 
 	defaultMixedDuration, err := envDurationOr("BENCH_MIXED_DURATION", 0)
 	if err != nil {
-		return err
+		return benchCLIConfig{}, false, err
 	}
 
 	fs := flag.NewFlagSet("voicett-bench", flag.ContinueOnError)
@@ -74,15 +80,12 @@ func runBench(args []string) error {
 		scenarioCSV    string
 		concsCSV       string
 		voiceVCsCSV    string
-		jsonOut        string
-		label          string
-		ndjson         bool
-		mixedDuration  time.Duration
+		cfg            benchCLIConfig
 		allowWithToken bool
 	)
 	fs.StringVar(&scenarioCSV, "scenario", cmp.Or(strings.TrimSpace(os.Getenv("BENCH_SCENARIO")), "all"), "comma-separated scenarios: all, idle, tts, playback, volume, mixed")
 	fs.DurationVar(&opts.Duration, "duration", opts.Duration, "per-subcase steady-state measurement duration (e.g. 10s, 30s)")
-	fs.DurationVar(&mixedDuration, "mixed-duration", defaultMixedDuration, "optional duration override for mixed scenario (e.g. 2m)")
+	fs.DurationVar(&cfg.mixedDuration, "mixed-duration", defaultMixedDuration, "optional duration override for mixed scenario (e.g. 2m)")
 	fs.DurationVar(&opts.SampleInterval, "sample-interval", opts.SampleInterval, "cgroup/proc sampling interval")
 	fs.StringVar(&opts.DataDir, "data-dir", opts.DataDir, "isolated scratch directory (never point directly at production /data)")
 	fs.IntVar(&opts.VoicevoxThreads, "vv-threads", opts.VoicevoxThreads, "VOICEVOX CPU thread count")
@@ -101,38 +104,84 @@ func runBench(args []string) error {
 	fs.BoolVar(&opts.SkipVoicevox, "skip-voicevox", opts.SkipVoicevox, "skip VOICEVOX cases")
 	fs.BoolVar(&opts.SkipChibi, "skip-chibi", opts.SkipChibi, "skip Chibi-TTS cases")
 	fs.BoolVar(&opts.SkipOpenJTalk, "skip-openjtalk", opts.SkipOpenJTalk, "skip Open JTalk cases")
-	fs.StringVar(&jsonOut, "json-out", strings.TrimSpace(os.Getenv("BENCH_JSON_OUT")), "write full JSON report to file path (or '-' for stdout)")
-	fs.StringVar(&label, "label", strings.TrimSpace(os.Getenv("BENCH_LABEL")), "optional run label recorded in SuiteReport (e.g. main, feature)")
-	fs.BoolVar(&ndjson, "ndjson", envBoolDefault("BENCH_NDJSON", false), "emit compact BENCH_*_JSON lines for lossless Railway log capture")
+	fs.StringVar(&cfg.jsonOut, "json-out", strings.TrimSpace(os.Getenv("BENCH_JSON_OUT")), "write full JSON report to file path (or '-' for stdout)")
+	fs.StringVar(&cfg.label, "label", strings.TrimSpace(os.Getenv("BENCH_LABEL")), "optional run label recorded in SuiteReport (e.g. main, feature)")
+	fs.BoolVar(&cfg.ndjson, "ndjson", envBoolDefault("BENCH_NDJSON", false), "emit compact BENCH_*_JSON lines for lossless Railway log capture")
 	fs.BoolVar(&allowWithToken, "allow-with-discord-token", false, "override safety guard refusing to run when DISCORD_TOKEN is set")
 	fs.BoolVar(&opts.Verbose, "verbose", false, "enable verbose internal logs on stderr")
 
 	if err := fs.Parse(args); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
-			return nil
+			return benchCLIConfig{}, true, nil
 		}
-		return err
+		return benchCLIConfig{}, false, err
 	}
 
 	// Production safety guard: refuse accidental execution inside a live bot container.
 	if !allowWithToken && strings.TrimSpace(os.Getenv("DISCORD_TOKEN")) != "" {
-		return errors.New("refusing to run benchmark while DISCORD_TOKEN is set (use staging/voicett-bench with DISCORD_TOKEN empty, or pass --allow-with-discord-token only if intentional)")
+		return benchCLIConfig{}, false, errors.New("refusing to run benchmark while DISCORD_TOKEN is set (use staging/voicett-bench with DISCORD_TOKEN empty, or pass --allow-with-discord-token only if intentional)")
 	}
 	if cleanDir := filepath.Clean(opts.DataDir); cleanDir == "/data" || cleanDir == "/" {
-		return errors.New("refusing to use /data or / directly as --data-dir; use /tmp/voicett-bench or a dedicated subdir like /data/bench-tmp")
+		return benchCLIConfig{}, false, errors.New("refusing to use /data or / directly as --data-dir; use /tmp/voicett-bench or a dedicated subdir like /data/bench-tmp")
 	}
 
 	if opts.Concurrencies, err = parseIntCSV(concsCSV, 1, 8); err != nil {
-		return fmt.Errorf("--concurrencies: %w", err)
+		return benchCLIConfig{}, false, fmt.Errorf("--concurrencies: %w", err)
 	}
 	if opts.VoiceVCs, err = parseIntCSV(voiceVCsCSV, 1, 2000); err != nil {
-		return fmt.Errorf("--voice-vcs: %w", err)
+		return benchCLIConfig{}, false, fmt.Errorf("--voice-vcs: %w", err)
 	}
-
-	scenarios, err := resolveScenarios(scenarioCSV)
+	cfg.scenarios, err = resolveScenarios(scenarioCSV)
 	if err != nil {
+		return benchCLIConfig{}, false, err
+	}
+	cfg.opts = opts
+	return cfg, false, nil
+}
+
+func emitNDJSON(w io.Writer, prefix string, v any) {
+	if b, err := json.Marshal(v); err == nil {
+		fmt.Fprintf(w, "%s%s\n", prefix, b)
+	}
+}
+
+func writeJSONOutput(outPath string, v any) error {
+	raw, err := json.MarshalIndent(v, "", "  ")
+	if err != nil {
+		return fmt.Errorf("marshal report: %w", err)
+	}
+	raw = append(raw, '\n')
+	if outPath == "-" {
+		_, err = os.Stdout.Write(raw)
 		return err
 	}
+	if err := os.MkdirAll(filepath.Dir(outPath), 0o755); err != nil {
+		return fmt.Errorf("mkdir out dir: %w", err)
+	}
+	if err := os.WriteFile(outPath, raw, 0o644); err != nil {
+		return fmt.Errorf("write %s: %w", outPath, err)
+	}
+	return nil
+}
+
+func loadReportFile(path, label string) (bench.SuiteReport, error) {
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return bench.SuiteReport{}, fmt.Errorf("read %s %s: %w", label, path, err)
+	}
+	rep, err := bench.ParseSuiteReportOrNDJSON(raw)
+	if err != nil {
+		return bench.SuiteReport{}, fmt.Errorf("parse %s %s: %w", label, path, err)
+	}
+	return rep, nil
+}
+
+func runBench(args []string) error {
+	cfg, helpShown, err := parseBenchConfig(args)
+	if err != nil || helpShown {
+		return err
+	}
+	opts := cfg.opts
 
 	if err := bench.CleanScratchDir(opts.DataDir); err != nil {
 		return fmt.Errorf("clean scratch dir before run: %w", err)
@@ -146,37 +195,32 @@ func runBench(args []string) error {
 	report := bench.SuiteReport{
 		SchemaVersion: 1,
 		GeneratedAt:   runStarted.Format(time.RFC3339),
-		Label:         strings.TrimSpace(label),
+		Label:         strings.TrimSpace(cfg.label),
 		GitCommit:     strings.TrimSpace(os.Getenv("RAILWAY_GIT_COMMIT_SHA")),
 		Environment:   strings.TrimSpace(os.Getenv("RAILWAY_ENVIRONMENT_NAME")),
 		Host:          bench.CollectHostInfo(),
-		Scenarios:     make([]bench.ScenarioResult, 0, len(scenarios)),
+		Scenarios:     make([]bench.ScenarioResult, 0, len(cfg.scenarios)),
 	}
 
 	out := os.Stdout
-	if jsonOut == "-" {
+	if cfg.jsonOut == "-" {
 		out = os.Stderr
 	}
 	fmt.Fprintf(out, "voicett-bench starting on %s/%s (%d CPUs, cpu=%q, cgroup_v2=%v, GOMEMLIMIT=%d MiB, region=%q, data_dir=%q)\n",
 		report.Host.OS, report.Host.Arch, report.Host.NumCPU, report.Host.CPUModel, report.Host.CgroupAvailable,
 		report.Host.GoMemLimitBytes/(1024*1024), report.Host.Region, opts.DataDir)
-	if ndjson {
-		meta := bench.ReportMeta{
+	if cfg.ndjson {
+		emitNDJSON(out, bench.NDJSONMetaPrefix, bench.ReportMeta{
 			SchemaVersion: report.SchemaVersion,
 			GeneratedAt:   report.GeneratedAt,
 			Label:         report.Label,
 			GitCommit:     report.GitCommit,
 			Environment:   report.Environment,
-		}
-		if b, err := json.Marshal(meta); err == nil {
-			fmt.Fprintf(out, "%s%s\n", bench.NDJSONMetaPrefix, b)
-		}
-		if b, err := json.Marshal(report.Host); err == nil {
-			fmt.Fprintf(out, "%s%s\n", bench.NDJSONHostPrefix, b)
-		}
+		})
+		emitNDJSON(out, bench.NDJSONHostPrefix, report.Host)
 	}
 
-	for _, name := range scenarios {
+	for _, name := range cfg.scenarios {
 		if ctx.Err() != nil {
 			break
 		}
@@ -193,17 +237,15 @@ func runBench(args []string) error {
 			sc = bench.RunVolume(ctx, opts)
 		case "mixed":
 			mOpts := opts
-			if mixedDuration > 0 {
-				mOpts.Duration = mixedDuration
+			if cfg.mixedDuration > 0 {
+				mOpts.Duration = cfg.mixedDuration
 			}
 			sc = bench.RunMixed(ctx, mOpts)
 		}
 		report.Scenarios = append(report.Scenarios, sc)
 		printScenarioLine(out, sc)
-		if ndjson {
-			if b, err := json.Marshal(sc); err == nil {
-				fmt.Fprintf(out, "%s%s\n", bench.NDJSONScenarioPrefix, b)
-			}
+		if cfg.ndjson {
+			emitNDJSON(out, bench.NDJSONScenarioPrefix, sc)
 		}
 	}
 
@@ -218,30 +260,19 @@ func runBench(args []string) error {
 		runCost.TotalVCPUSeconds, runCost.TotalMemGBSeconds, runCost.PeakMemMiB,
 		runCost.ScratchDirBytesBefore, runCost.ScratchDirBytesAfter,
 		runCost.EstimatedTotalUSD, runCost.EstimatedCPUUSD, runCost.EstimatedMemUSD)
-	if ndjson {
-		if b, err := json.Marshal(runCost); err == nil {
-			fmt.Fprintf(out, "%s%s\n", bench.NDJSONRunCostPrefix, b)
-		}
+	if cfg.ndjson {
+		emitNDJSON(out, bench.NDJSONRunCostPrefix, runCost)
 	}
 
-	rawJSON, err := json.MarshalIndent(report, "", "  ")
-	if err != nil {
-		return fmt.Errorf("marshal report: %w", err)
-	}
-	if jsonOut == "-" {
-		if _, err := os.Stdout.Write(append(rawJSON, '\n')); err != nil {
+	if cfg.jsonOut != "" {
+		if err := writeJSONOutput(cfg.jsonOut, report); err != nil {
 			return err
 		}
-	} else if jsonOut != "" {
-		if err := os.MkdirAll(filepath.Dir(jsonOut), 0o755); err != nil {
-			return fmt.Errorf("mkdir json-out dir: %w", err)
+		if cfg.jsonOut != "-" {
+			fmt.Fprintf(out, "wrote JSON report to %s\n", cfg.jsonOut)
 		}
-		if err := os.WriteFile(jsonOut, append(rawJSON, '\n'), 0o644); err != nil {
-			return fmt.Errorf("write json-out: %w", err)
-		}
-		fmt.Fprintf(out, "wrote JSON report to %s\n", jsonOut)
 	}
-	if ndjson {
+	if cfg.ndjson {
 		fmt.Fprintln(out, bench.NDJSONDoneMarker)
 	}
 	return nil
@@ -271,32 +302,18 @@ func runCompare(args []string) error {
 		return errors.New("--base and --head are required")
 	}
 
-	baseRaw, err := os.ReadFile(basePath)
+	baseRep, err := loadReportFile(basePath, "base")
 	if err != nil {
-		return fmt.Errorf("read base %s: %w", basePath, err)
+		return err
 	}
-	baseRep, err := bench.ParseSuiteReportOrNDJSON(baseRaw)
+	headRep, err := loadReportFile(headPath, "head")
 	if err != nil {
-		return fmt.Errorf("parse base %s: %w", basePath, err)
-	}
-
-	headRaw, err := os.ReadFile(headPath)
-	if err != nil {
-		return fmt.Errorf("read head %s: %w", headPath, err)
-	}
-	headRep, err := bench.ParseSuiteReportOrNDJSON(headRaw)
-	if err != nil {
-		return fmt.Errorf("parse head %s: %w", headPath, err)
+		return err
 	}
 
 	cmpRep := bench.CompareReports(baseRep, headRep, thresholdPct)
 	if strings.EqualFold(format, "json") {
-		enc, err := json.MarshalIndent(cmpRep, "", "  ")
-		if err != nil {
-			return err
-		}
-		fmt.Println(string(enc))
-		return nil
+		return writeJSONOutput("-", cmpRep)
 	}
 	fmt.Print(bench.FormatComparisonMarkdown(cmpRep))
 	return nil
@@ -337,23 +354,10 @@ func runAssemble(args []string) error {
 	if err != nil {
 		return err
 	}
-	if strings.TrimSpace(label) != "" {
-		rep.Label = strings.TrimSpace(label)
+	if trimmed := strings.TrimSpace(label); trimmed != "" {
+		rep.Label = trimmed
 	}
-
-	enc, err := json.MarshalIndent(rep, "", "  ")
-	if err != nil {
-		return err
-	}
-	enc = append(enc, '\n')
-	if outPath == "-" {
-		_, err = os.Stdout.Write(enc)
-		return err
-	}
-	if err := os.MkdirAll(filepath.Dir(outPath), 0o755); err != nil {
-		return fmt.Errorf("mkdir out dir: %w", err)
-	}
-	return os.WriteFile(outPath, enc, 0o644)
+	return writeJSONOutput(outPath, rep)
 }
 
 func resolveScenarios(csv string) ([]string, error) {

@@ -122,40 +122,28 @@ func (p *lazySlotPool[T]) Acquire(prefer func(T) bool) (T, uint64, error) {
 
 func (p *lazySlotPool[T]) Release(slot T, acquiredUnloadGen uint64) {
 	p.mu.Lock()
+	if !p.closed && p.unloadGen != acquiredUnloadGen && p.unloadFn != nil {
+		p.mu.Unlock()
+		p.unloadFn(slot)
+		p.mu.Lock()
+	}
 	if p.closed {
-		p.inFlight--
+		if p.closeFn != nil {
+			p.mu.Unlock()
+			p.closeFn(slot)
+			p.mu.Lock()
+		}
 		p.totalSlots--
+		p.inFlight--
 		p.cond.Broadcast()
 		p.mu.Unlock()
-		if p.closeFn != nil {
-			p.closeFn(slot)
-		}
-		return
-	}
-	needsUnload := p.unloadGen != acquiredUnloadGen
-	p.mu.Unlock()
-
-	if needsUnload && p.unloadFn != nil {
-		p.unloadFn(slot)
-	}
-
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	if p.closed {
-		p.inFlight--
-		p.totalSlots--
-		p.cond.Broadcast()
-		go func(v T) {
-			if p.closeFn != nil {
-				p.closeFn(v)
-			}
-		}(slot)
 		return
 	}
 	p.inFlight--
 	p.idle = append(p.idle, pooledSlot[T]{val: slot, lastUsed: p.nowFn()})
 	p.scheduleReapLocked()
 	p.cond.Signal()
+	p.mu.Unlock()
 }
 
 func (p *lazySlotPool[T]) scheduleReapLocked() {

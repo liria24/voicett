@@ -45,12 +45,6 @@ func NormalizeChangelogVersion(raw string) (string, bool) {
 	return s, true
 }
 
-// NormalizeChangelogSlug validates and normalizes a changelog slug.
-// Slug is always identical to the Pride Versioning tag (e.g. "v1.0.0").
-func NormalizeChangelogSlug(raw string) (string, bool) {
-	return NormalizeChangelogVersion(raw)
-}
-
 // NormalizeChangelogCategories validates and deduplicates a slice of changelog categories.
 func NormalizeChangelogCategories(raw []string) ([]string, bool) {
 	if len(raw) == 0 {

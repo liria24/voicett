@@ -5,13 +5,10 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"runtime"
-	"runtime/debug"
 	"sync"
 	"sync/atomic"
 	"time"
 
-	"github.com/disgoorg/snowflake/v2"
 	"github.com/liria24/voicett/internal/speech"
 )
 
@@ -44,28 +41,21 @@ func RunTTS(ctx context.Context, opts Options) (res ScenarioResult) {
 		res.Summary = overallSampler.Stop()
 	}()
 
+	runEngine := func(provider, prefix string, streaming bool) {
+		for _, c := range concs {
+			sc := runTTSSubcase(ctx, opts, provider, fmt.Sprintf("%s_c%d", prefix, c), c, iters, streaming)
+			res.Subcases = append(res.Subcases, sc)
+			res.Errors += sc.Errors
+		}
+	}
 	if !opts.SkipOpenJTalk {
-		for _, c := range concs {
-			sc := runTTSSubcase(ctx, opts, speech.ProviderOpenJTalk, fmt.Sprintf("openjtalk_c%d", c), c, iters, false)
-			res.Subcases = append(res.Subcases, sc)
-			res.Errors += sc.Errors
-		}
+		runEngine(speech.ProviderOpenJTalk, "openjtalk", false)
 	}
-
 	if !opts.SkipChibi {
-		for _, c := range concs {
-			sc := runTTSSubcase(ctx, opts, speech.ProviderChibi, fmt.Sprintf("chibi_c%d", c), c, iters, false)
-			res.Subcases = append(res.Subcases, sc)
-			res.Errors += sc.Errors
-		}
+		runEngine(speech.ProviderChibi, "chibi", false)
 	}
-
 	if !opts.SkipVoicevox {
-		for _, c := range concs {
-			sc := runTTSSubcase(ctx, opts, speech.ProviderVoicevox, fmt.Sprintf("voicevox_c%d", c), c, iters, true)
-			res.Subcases = append(res.Subcases, sc)
-			res.Errors += sc.Errors
-		}
+		runEngine(speech.ProviderVoicevox, "voicevox", true)
 		scCache := runTTSCacheRescaleSubcase(ctx, opts)
 		res.Subcases = append(res.Subcases, scCache)
 		res.Errors += scCache.Errors
@@ -101,26 +91,10 @@ func runTTSSubcase(
 	}
 	defer rt.cleanup()
 
-	// Check worker binary availability before starting so missing engines skip cleanly in dev environments.
-	switch provider {
-	case speech.ProviderVoicevox:
-		if rt.bot.VoicevoxSupervisor() == nil || !fileExists(rt.voicevoxBin) {
-			sc.Skipped = true
-			sc.SkipNote = "voicevox-go binary not found"
-			return sc
-		}
-	case speech.ProviderChibi:
-		if !rt.bot.Chibi().UsingWorker() {
-			sc.Skipped = true
-			sc.SkipNote = "chibi-worker binary not found"
-			return sc
-		}
-	case speech.ProviderOpenJTalk:
-		if !rt.bot.OpenJTalk().UsingWorker() {
-			sc.Skipped = true
-			sc.SkipNote = "ojt-worker binary not found"
-			return sc
-		}
+	if ok, skipNote := rt.hasEngine(provider); !ok {
+		sc.Skipped = true
+		sc.SkipNote = skipNote
+		return sc
 	}
 
 	// Hold stub active VCs matching concurrency tier: c=1 keeps strictly 1 VC (small-scale check),
@@ -129,21 +103,13 @@ func runTTSSubcase(
 	if concurrency > 1 {
 		numVCs = concurrency + 1
 	}
-	rt.bot.Pipeline().SetVoiceManager(noopVoiceMgr{}, snowflake.ID(1))
-	for i := 0; i < numVCs; i++ {
-		ready := make(chan error, 1)
-		if err := rt.bot.Pipeline().Join(ctx, snowflake.ID(1001+i), snowflake.ID(2001+i), snowflake.ID(3001+i), map[snowflake.ID]struct{}{snowflake.ID(42): {}}, func(e error) {
-			ready <- e
-		}); err == nil {
-			<-ready
-		}
-	}
+	leaveVCs := rt.joinStubVCs(ctx, numVCs, 1001, 2001, 3001)
 
 	// Cold warmup call (measures cold spawn + model load time separately from steady-state throughput).
 	warmReq := buildBenchTTSRequest(provider, "ウォームアップ用の短い文章です", 100)
 	coldStart := time.Now()
 	warmBlob, _, warmErr := rt.bot.Router().Synthesize(ctx, warmReq)
-	coldMs := float64(time.Since(coldStart).Microseconds()) / 1000.0
+	coldMs := elapsedMs(coldStart)
 	if warmErr != nil || len(warmBlob) == 0 {
 		sc.Errors = 1
 		sc.Metrics = map[string]any{
@@ -223,10 +189,10 @@ func runTTSSubcase(
 						callErr = err
 					} else {
 						frames = speech.CountLE32OpusFrames(blob)
-						ttfbMs = float64(time.Since(t0).Microseconds()) / 1000.0
+						ttfbMs = elapsedMs(t0)
 					}
 				}
-				durMs := float64(time.Since(t0).Microseconds()) / 1000.0
+				durMs := elapsedMs(t0)
 				if callErr != nil || frames == 0 {
 					errCount.Add(1)
 					continue
@@ -253,13 +219,9 @@ func runTTSSubcase(
 	}
 
 	// Measure post-exit residual memory after leaving all VCs and stopping all workers.
-	for i := 0; i < numVCs; i++ {
-		rt.bot.Pipeline().Leave(ctx, snowflake.ID(1001+i))
-	}
-	stopAllWorkersForBench(ctx, rt)
-	runtime.GC()
-	debug.FreeOSMemory()
-	postExit := captureSample(0)
+	leaveVCs()
+	rt.stopAllWorkers(ctx)
+	postExit := capturePostExitSample()
 
 	completed := completedCount.Load()
 	var wallRTF, vcpuSecPerAudioSec, throughputAudioSecPerWallSec float64
@@ -276,21 +238,18 @@ func runTTSSubcase(
 	sc.TTFBMs = &ttfb
 	sc.Errors = int(errCount.Load())
 	sc.Metrics = map[string]any{
-		"cold_warmup_ms":             round3(coldMs),
-		"completed_calls":            completed,
-		"wall_sec":                   round3(wallSec),
-		"total_audio_sec":            round3(totalAudioSec),
-		"effective_wall_rtf":         round3(wallRTF),
-		"throughput_audio_per_sec":   round3(throughputAudioSecPerWallSec),
-		"vcpu_sec_per_audio_sec":     round3(vcpuSecPerAudioSec),
-		"active_vcs":                 numVCs,
-		"voicevox_max_workers":       vvMaxWorkers,
-		"voicevox_running_workers":   vvRunningEnd,
-		"post_exit_cgroup_mem_mib":   round3(bytesToMiB(postExit.CgroupMemCurrentBytes)),
-		"post_exit_cgroup_file_mib":  round3(bytesToMiB(postExit.CgroupFileBytes)),
-		"post_exit_parent_pss_mib":   round3(postExit.Parent.PSSMiB),
-		"post_exit_children_running": len(postExit.Children),
+		"cold_warmup_ms":           round3(coldMs),
+		"completed_calls":          completed,
+		"wall_sec":                 round3(wallSec),
+		"total_audio_sec":          round3(totalAudioSec),
+		"effective_wall_rtf":       round3(wallRTF),
+		"throughput_audio_per_sec": round3(throughputAudioSecPerWallSec),
+		"vcpu_sec_per_audio_sec":   round3(vcpuSecPerAudioSec),
+		"active_vcs":               numVCs,
+		"voicevox_max_workers":     vvMaxWorkers,
+		"voicevox_running_workers": vvRunningEnd,
 	}
+	mergePostExitMetrics(sc.Metrics, postExit, true)
 	return sc
 }
 
@@ -310,11 +269,11 @@ func runTTSCacheRescaleSubcase(ctx context.Context, opts Options) SubcaseResult 
 	}
 	defer rt.cleanup()
 
-	// Seed one utterance via whichever local engine is available (prefer Open JTalk for fast seeding,
-	// or VOICEVOX if present so 24kHz mono canonical rescale is exercised).
+	// Seed one utterance via whichever local engine is available (prefer VOICEVOX so
+	// 24kHz mono canonical rescale is exercised, falling back to Open JTalk).
 	provider := speech.ProviderVoicevox
-	if rt.bot.VoicevoxSupervisor() == nil || !fileExists(rt.voicevoxBin) {
-		if rt.bot.OpenJTalk().UsingWorker() {
+	if ok, _ := rt.hasEngine(speech.ProviderVoicevox); !ok {
+		if okOJT, _ := rt.hasEngine(speech.ProviderOpenJTalk); okOJT {
 			provider = speech.ProviderOpenJTalk
 		} else {
 			sc.Skipped = true
@@ -332,7 +291,7 @@ func runTTSCacheRescaleSubcase(ctx context.Context, opts Options) SubcaseResult 
 	}
 	// Allow async cache writer goroutine to flush into audio_cache.db.
 	time.Sleep(150 * time.Millisecond)
-	stopAllWorkersForBench(ctx, rt)
+	rt.stopAllWorkers(ctx)
 
 	hitReq := seedReq
 	hitReq.VolumePercent = 75
@@ -348,7 +307,7 @@ func runTTSCacheRescaleSubcase(ctx context.Context, opts Options) SubcaseResult 
 		}
 		t0 := time.Now()
 		out, hit, err := rt.bot.Router().Synthesize(ctx, hitReq)
-		durMs := float64(time.Since(t0).Microseconds()) / 1000.0
+		durMs := elapsedMs(t0)
 		if err != nil || len(out) == 0 {
 			sc.Errors++
 			continue
@@ -398,7 +357,7 @@ func drainOpusStream(ctx context.Context, st speech.OpusStream, t0 time.Time) (i
 	if err := st.WaitPrebuffer(ctx, 1); err != nil {
 		return 0, 0, err
 	}
-	ttfbMs := float64(time.Since(t0).Microseconds()) / 1000.0
+	ttfbMs := elapsedMs(t0)
 	frames := 0
 	for {
 		frame, ok, err := st.TryNextFrame()
@@ -418,23 +377,5 @@ func drainOpusStream(ctx context.Context, st speech.OpusStream, t0 time.Time) (i
 			return frames, ttfbMs, ctx.Err()
 		case <-time.After(2 * time.Millisecond):
 		}
-	}
-}
-
-func stopAllWorkersForBench(ctx context.Context, rt *benchRuntime) {
-	sCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
-	defer cancel()
-	if rt.bot.Chibi() != nil {
-		rt.bot.Chibi().UnloadNow()
-	}
-	if rt.bot.OpenJTalk() != nil {
-		if sup := rt.bot.OpenJTalk().Supervisor(); sup != nil {
-			_ = sup.TryStopIfRunning(sCtx)
-		}
-	}
-	if pool := rt.bot.VoicevoxPool(); pool != nil {
-		_ = pool.TryStopAllIfRunning(sCtx)
-	} else if sup := rt.bot.VoicevoxSupervisor(); sup != nil {
-		_ = sup.TryStopIfRunning(sCtx)
 	}
 }

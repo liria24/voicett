@@ -18,21 +18,75 @@ import (
 	ttsui "github.com/liria24/voicett/internal/ui"
 )
 
-func (b *Bot) adminChangelogEditURL(id int64) string {
-	base := b.publicChangelogURL()
-	if base == "" {
+type officialChannelIssue uint8
+
+const (
+	officialChannelOK officialChannelIssue = iota
+	officialChannelNoStore
+	officialChannelStoreError
+	officialChannelNotConfigured
+	officialChannelDisconnected
+	officialChannelInvalidID
+)
+
+type officialChannelTarget struct {
+	settings  store.OfficialServerSettings
+	rest      rest.Rest
+	channelID snowflake.ID
+	rawID     string
+}
+
+func (b *Bot) resolveOfficialChannel(
+	ctx context.Context,
+	pickChannel func(store.OfficialServerSettings) string,
+) (officialChannelTarget, officialChannelIssue, error) {
+	if b.store == nil {
+		return officialChannelTarget{}, officialChannelNoStore, nil
+	}
+	st, err := b.store.GetOfficialServerSettings(ctx)
+	if err != nil {
+		return officialChannelTarget{}, officialChannelStoreError, err
+	}
+	rawID := pickChannel(st)
+	if !st.Configured() || rawID == "" {
+		return officialChannelTarget{}, officialChannelNotConfigured, nil
+	}
+	client := b.discordClient()
+	if client == nil || client.Rest == nil {
+		return officialChannelTarget{}, officialChannelDisconnected, nil
+	}
+	chID, err := snowflake.Parse(rawID)
+	if err != nil || chID == 0 {
+		return officialChannelTarget{}, officialChannelInvalidID, nil
+	}
+	return officialChannelTarget{
+		settings:  st,
+		rest:      client.Rest,
+		channelID: chID,
+		rawID:     rawID,
+	}, officialChannelOK, nil
+}
+
+func (b *Bot) officialChannelWarning(issue officialChannelIssue, err error, logMsg, invalidMsg string) string {
+	switch issue {
+	case officialChannelStoreError:
+		b.logger.Warn(logMsg, slog.Any("err", err))
+		return "failed to read official server settings"
+	case officialChannelDisconnected:
+		return "discord client is not connected"
+	case officialChannelInvalidID:
+		return invalidMsg
+	default:
 		return ""
 	}
-	root := strings.TrimSuffix(base, "/changelog")
-	return fmt.Sprintf("%s/admin/changelog/%d", root, id)
+}
+
+func (b *Bot) adminChangelogEditURL(id int64) string {
+	return b.publicURLWithPath(fmt.Sprintf("/admin/changelog/%d", id))
 }
 
 func (b *Bot) adminChangelogIndexURL() string {
-	base := b.publicChangelogURL()
-	if base == "" {
-		return ""
-	}
-	return strings.TrimSuffix(base, "/changelog") + "/admin/changelog"
+	return b.publicURLWithPath("/admin/changelog")
 }
 
 func (b *Bot) publicChangelogAnchorURL(version string) string {
@@ -46,24 +100,9 @@ func (b *Bot) publicChangelogAnchorURL(version string) string {
 // postOrUpdateChangelogReview posts or updates the admin review card in the official server's review channel.
 // Best-effort: returns an updated entry and an optional warning string without failing DB writes.
 func (b *Bot) postOrUpdateChangelogReview(ctx context.Context, ent store.ChangelogEntry, publishedByLabel string) (store.ChangelogEntry, string) {
-	if b.store == nil {
-		return ent, ""
-	}
-	st, err := b.store.GetOfficialServerSettings(ctx)
-	if err != nil {
-		b.logger.Warn("failed to load official server settings for review post", slog.Any("err", err))
-		return ent, "failed to read official server settings"
-	}
-	if !st.Configured() || st.ReviewChannelID == "" {
-		return ent, ""
-	}
-	client := b.discordClient()
-	if client == nil || client.Rest == nil {
-		return ent, "discord client is not connected"
-	}
-	chID, err := snowflake.Parse(st.ReviewChannelID)
-	if err != nil || chID == 0 {
-		return ent, "invalid review channel ID"
+	target, issue, err := b.resolveOfficialChannel(ctx, func(st store.OfficialServerSettings) string { return st.ReviewChannelID })
+	if issue != officialChannelOK {
+		return ent, b.officialChannelWarning(issue, err, "failed to load official server settings for review post", "invalid review channel ID")
 	}
 
 	card := ttsui.BuildChangelogReviewCard(ttsui.ChangelogReviewCardInput{
@@ -77,10 +116,10 @@ func (b *Bot) postOrUpdateChangelogReview(ctx context.Context, ent store.Changel
 	defer cancel()
 
 	// Update existing review card in-place when posting to the same review channel.
-	if ent.ReviewChannelID == st.ReviewChannelID && ent.ReviewMessageID != "" {
+	if ent.ReviewChannelID == target.rawID && ent.ReviewMessageID != "" {
 		if msgID, pErr := snowflake.Parse(ent.ReviewMessageID); pErr == nil && msgID != 0 {
-			if _, uErr := client.Rest.UpdateMessage(
-				chID,
+			if _, uErr := target.rest.UpdateMessage(
+				target.channelID,
 				msgID,
 				discord.NewMessageUpdateV2(card...).WithAllowedMentions(&discord.AllowedMentions{}),
 				rest.WithCtx(callCtx),
@@ -95,17 +134,17 @@ func (b *Bot) postOrUpdateChangelogReview(ctx context.Context, ent store.Changel
 		}
 	}
 
-	msg, err := client.Rest.CreateMessage(
-		chID,
+	msg, err := target.rest.CreateMessage(
+		target.channelID,
 		discord.NewMessageCreateV2(card...).WithAllowedMentions(&discord.AllowedMentions{}),
 		rest.WithCtx(callCtx),
 	)
 	if err != nil {
-		b.logger.Warn("failed to post changelog review card", slog.String("version", ent.Version), slog.String("channel_id", st.ReviewChannelID), slog.Any("err", err))
+		b.logger.Warn("failed to post changelog review card", slog.String("version", ent.Version), slog.String("channel_id", target.rawID), slog.Any("err", err))
 		return ent, "failed to post review notification to Discord"
 	}
 
-	chStr := st.ReviewChannelID
+	chStr := target.rawID
 	msgStr := msg.ID.String()
 	if patched, pErr := b.store.PatchChangelogSyncMeta(ctx, ent.ID, store.ChangelogSyncMetaPatch{
 		ReviewChannelID: &chStr,
@@ -121,24 +160,9 @@ func (b *Bot) postOrUpdateChangelogReview(ctx context.Context, ent store.Changel
 // postOrUpdateChangelogAnnouncement posts a new announcement (with optional auto-Crosspost)
 // or edits an existing announcement message when allowEditExisting is true (explicit Resync).
 func (b *Bot) postOrUpdateChangelogAnnouncement(ctx context.Context, ent store.ChangelogEntry, allowEditExisting bool) (store.ChangelogEntry, bool, string) {
-	if b.store == nil {
-		return ent, false, ""
-	}
-	st, err := b.store.GetOfficialServerSettings(ctx)
-	if err != nil {
-		b.logger.Warn("failed to load official server settings for announcement", slog.Any("err", err))
-		return ent, false, "failed to read official server settings"
-	}
-	if !st.Configured() || st.AnnounceChannelID == "" {
-		return ent, false, ""
-	}
-	client := b.discordClient()
-	if client == nil || client.Rest == nil {
-		return ent, false, "discord client is not connected"
-	}
-	chID, err := snowflake.Parse(st.AnnounceChannelID)
-	if err != nil || chID == 0 {
-		return ent, false, "invalid announcement channel ID"
+	target, issue, err := b.resolveOfficialChannel(ctx, func(st store.OfficialServerSettings) string { return st.AnnounceChannelID })
+	if issue != officialChannelOK {
+		return ent, false, b.officialChannelWarning(issue, err, "failed to load official server settings for announcement", "invalid announcement channel ID")
 	}
 
 	card := ttsui.BuildChangelogAnnouncementCard(ent, b.publicChangelogURL())
@@ -146,10 +170,10 @@ func (b *Bot) postOrUpdateChangelogAnnouncement(ctx context.Context, ent store.C
 	defer cancel()
 
 	// Edit in-place during explicit resync when a message already exists in the configured channel.
-	if allowEditExisting && ent.AnnounceChannelID == st.AnnounceChannelID && ent.AnnounceMessageID != "" {
+	if allowEditExisting && ent.AnnounceChannelID == target.rawID && ent.AnnounceMessageID != "" {
 		if msgID, pErr := snowflake.Parse(ent.AnnounceMessageID); pErr == nil && msgID != 0 {
-			if _, uErr := client.Rest.UpdateMessage(
-				chID,
+			if _, uErr := target.rest.UpdateMessage(
+				target.channelID,
 				msgID,
 				discord.NewMessageUpdateV2(card...).WithAllowedMentions(&discord.AllowedMentions{}),
 				rest.WithCtx(callCtx),
@@ -177,24 +201,24 @@ func (b *Bot) postOrUpdateChangelogAnnouncement(ctx context.Context, ent store.C
 		return ent, false, ""
 	}
 
-	msg, err := client.Rest.CreateMessage(
-		chID,
+	msg, err := target.rest.CreateMessage(
+		target.channelID,
 		discord.NewMessageCreateV2(card...).WithAllowedMentions(&discord.AllowedMentions{}),
 		rest.WithCtx(callCtx),
 	)
 	if err != nil {
-		b.logger.Warn("failed to post changelog announcement", slog.String("version", ent.Version), slog.String("channel_id", st.AnnounceChannelID), slog.Any("err", err))
+		b.logger.Warn("failed to post changelog announcement", slog.String("version", ent.Version), slog.String("channel_id", target.rawID), slog.Any("err", err))
 		return ent, false, "failed to post announcement to Discord"
 	}
 
 	crossposted := false
 	warn := ""
-	if st.AutoCrosspost {
-		if ch, chErr := client.Rest.GetChannel(chID, rest.WithCtx(callCtx)); chErr == nil && ch.Type() == discord.ChannelTypeGuildNews {
-			if _, cpErr := client.Rest.CrosspostMessage(chID, msg.ID, rest.WithCtx(callCtx)); cpErr != nil {
+	if target.settings.AutoCrosspost {
+		if ch, chErr := target.rest.GetChannel(target.channelID, rest.WithCtx(callCtx)); chErr == nil && ch.Type() == discord.ChannelTypeGuildNews {
+			if _, cpErr := target.rest.CrosspostMessage(target.channelID, msg.ID, rest.WithCtx(callCtx)); cpErr != nil {
 				b.logger.Warn("auto-crosspost failed for changelog announcement",
 					slog.String("version", ent.Version),
-					slog.String("channel_id", st.AnnounceChannelID),
+					slog.String("channel_id", target.rawID),
 					slog.String("message_id", msg.ID.String()),
 					slog.Any("err", cpErr),
 				)
@@ -205,7 +229,7 @@ func (b *Bot) postOrUpdateChangelogAnnouncement(ctx context.Context, ent store.C
 		}
 	}
 
-	chStr := st.AnnounceChannelID
+	chStr := target.rawID
 	msgStr := msg.ID.String()
 	now := b.nowFn().UTC()
 	if patched, pErr := b.store.PatchChangelogSyncMeta(ctx, ent.ID, store.ChangelogSyncMetaPatch{
@@ -221,22 +245,14 @@ func (b *Bot) postOrUpdateChangelogAnnouncement(ctx context.Context, ent store.C
 }
 
 func (b *Bot) postChangelogDraftFailure(ctx context.Context, req AdminChangelogDraftFailureRequest) (string, error) {
-	if b.store == nil {
+	target, issue, err := b.resolveOfficialChannel(ctx, func(st store.OfficialServerSettings) string { return st.ReviewChannelID })
+	switch issue {
+	case officialChannelNoStore:
 		return "", ErrChangelogBadRequest
-	}
-	st, err := b.store.GetOfficialServerSettings(ctx)
-	if err != nil {
+	case officialChannelStoreError:
 		return "", err
-	}
-	if !st.Configured() || st.ReviewChannelID == "" {
-		return "", nil
-	}
-	client := b.discordClient()
-	if client == nil || client.Rest == nil {
-		return "", nil
-	}
-	chID, err := snowflake.Parse(st.ReviewChannelID)
-	if err != nil || chID == 0 {
+	case officialChannelOK:
+	default:
 		return "", nil
 	}
 	card := ttsui.BuildChangelogDraftFailureCard(ttsui.ChangelogDraftFailureInput{
@@ -248,13 +264,13 @@ func (b *Bot) postChangelogDraftFailure(ctx context.Context, req AdminChangelogD
 	})
 	callCtx, cancel := context.WithTimeout(ctx, 8*time.Second)
 	defer cancel()
-	msg, err := client.Rest.CreateMessage(
-		chID,
+	msg, err := target.rest.CreateMessage(
+		target.channelID,
 		discord.NewMessageCreateV2(card...).WithAllowedMentions(&discord.AllowedMentions{}),
 		rest.WithCtx(callCtx),
 	)
 	if err != nil {
-		b.logger.Warn("failed to post changelog draft failure alert", slog.String("channel_id", st.ReviewChannelID), slog.Any("err", err))
+		b.logger.Warn("failed to post changelog draft failure alert", slog.String("channel_id", target.rawID), slog.Any("err", err))
 		return "", err
 	}
 	return msg.ID.String(), nil
@@ -341,6 +357,39 @@ func (b *Bot) handleChangelogReviewPublish(e *events.ComponentInteractionCreate)
 	_ = e.CreateMessage(discord.NewMessageCreateV2(card...).WithEphemeral(true).WithAllowedMentions(&discord.AllowedMentions{}))
 }
 
+func (b *Bot) formatChangelogPublishSummary(
+	publishedEnt store.ChangelogEntry,
+	crossposted bool,
+	annWarn string,
+	webRes webPostPublishResult,
+) string {
+	var summary strings.Builder
+	fmt.Fprintf(&summary, "`%s` **%s** を公開しました。\n", publishedEnt.Version, publishedEnt.TitleJA)
+	if publishedEnt.AnnounceMessageID != "" {
+		if crossposted {
+			summary.WriteString("• 公式お知らせチャンネルへ投稿＆Crosspost 完了\n")
+		} else {
+			summary.WriteString("• 公式お知らせチャンネルへ投稿完了\n")
+		}
+	}
+	if annWarn != "" {
+		fmt.Fprintf(&summary, "• ⚠️ Discord お知らせ: %s\n", annWarn)
+	}
+	if webRes.OK {
+		summary.WriteString("• Web キャッシュ更新＆GitHub Release 同期完了\n")
+		if webRes.GitHubReleaseURL != "" {
+			fmt.Fprintf(&summary, "• GitHub Release: <%s>\n", webRes.GitHubReleaseURL)
+		}
+	}
+	if webRes.Warning != "" {
+		fmt.Fprintf(&summary, "• ⚠️ Web / GitHub 同期: %s\n", webRes.Warning)
+	}
+	if anchor := b.publicChangelogAnchorURL(publishedEnt.Version); anchor != "" {
+		fmt.Fprintf(&summary, "• Web 公開ページ: <%s>", anchor)
+	}
+	return summary.String()
+}
+
 // handleChangelogConfirmPublish executes the confirmed release publication from the official review channel.
 func (b *Bot) handleChangelogConfirmPublish(e *events.ComponentInteractionCreate) {
 	loc := i18n.ResolveUserLocale(e.Locale())
@@ -367,9 +416,7 @@ func (b *Bot) handleChangelogConfirmPublish(e *events.ComponentInteractionCreate
 	version := strings.TrimPrefix(customID, ttsui.CustomIDChangelogConfirmPublishPrefix)
 	ent, err := b.store.GetChangelogBySlug(ctx, version)
 	if err != nil || ent == nil || ent.Status != store.ChangelogStatusDraft {
-		editCtx, editCancel := context.WithTimeout(context.Background(), 5*time.Second)
-		b.editComponentEphemeralCard(editCtx, e, "ℹ️ 公開スキップ", m.ChangelogReviewNotDraft, ttsui.MutedAccentColor)
-		editCancel()
+		b.editComponentEphemeralCard(e, "ℹ️ 公開スキップ", m.ChangelogReviewNotDraft, ttsui.MutedAccentColor)
 		return
 	}
 
@@ -379,16 +426,12 @@ func (b *Bot) handleChangelogConfirmPublish(e *events.ComponentInteractionCreate
 		RequireStatus: store.ChangelogStatusDraft,
 	}, b.nowFn().UTC())
 	if errors.Is(err, store.ErrChangelogAlreadyPublished) || (err == nil && prevStatus == store.ChangelogStatusPublished) {
-		editCtx, editCancel := context.WithTimeout(context.Background(), 5*time.Second)
-		b.editComponentEphemeralCard(editCtx, e, "ℹ️ 公開スキップ", m.ChangelogReviewNotDraft, ttsui.MutedAccentColor)
-		editCancel()
+		b.editComponentEphemeralCard(e, "ℹ️ 公開スキップ", m.ChangelogReviewNotDraft, ttsui.MutedAccentColor)
 		return
 	}
 	if err != nil || updated == nil {
 		b.logger.Error("failed to publish changelog from discord review", slog.String("version", ent.Version), slog.Any("err", err))
-		editCtx, editCancel := context.WithTimeout(context.Background(), 5*time.Second)
-		b.editComponentEphemeralCard(editCtx, e, "❌ 公開に失敗しました", "データベースの更新に失敗しました。管理画面から再度お試しください。", ttsui.DangerAccentColor)
-		editCancel()
+		b.editComponentEphemeralCard(e, "❌ 公開に失敗しました", "データベースの更新に失敗しました。管理画面から再度お試しください。", ttsui.DangerAccentColor)
 		return
 	}
 	b.invalidateChangelogCache()
@@ -397,38 +440,11 @@ func (b *Bot) handleChangelogConfirmPublish(e *events.ComponentInteractionCreate
 	publishedEnt, _ = b.postOrUpdateChangelogReview(ctx, publishedEnt, e.User().Tag())
 	webRes := b.notifyWebPostPublish(ctx, publishedEnt.ID, publishedEnt.Version, "discord:"+e.User().ID.String())
 
-	var summary strings.Builder
-	fmt.Fprintf(&summary, "`%s` **%s** を公開しました。\n", publishedEnt.Version, publishedEnt.TitleJA)
-	if publishedEnt.AnnounceMessageID != "" {
-		if crossposted {
-			summary.WriteString("• 公式お知らせチャンネルへ投稿＆Crosspost 完了\n")
-		} else {
-			summary.WriteString("• 公式お知らせチャンネルへ投稿完了\n")
-		}
-	}
-	if annWarn != "" {
-		fmt.Fprintf(&summary, "• ⚠️ Discord お知らせ: %s\n", annWarn)
-	}
-	if webRes.OK {
-		summary.WriteString("• Web キャッシュ更新＆GitHub Release 同期完了\n")
-		if webRes.GitHubReleaseURL != "" {
-			fmt.Fprintf(&summary, "• GitHub Release: <%s>\n", webRes.GitHubReleaseURL)
-		}
-	}
-	if webRes.Warning != "" {
-		fmt.Fprintf(&summary, "• ⚠️ Web / GitHub 同期: %s\n", webRes.Warning)
-	}
-	if anchor := b.publicChangelogAnchorURL(publishedEnt.Version); anchor != "" {
-		fmt.Fprintf(&summary, "• Web 公開ページ: <%s>", anchor)
-	}
-
 	accent := ttsui.AccentColor
 	if annWarn != "" || webRes.Warning != "" {
 		accent = ttsui.WarningAccentColor
 	}
-	editCtx, editCancel := context.WithTimeout(context.Background(), 5*time.Second)
-	b.editComponentEphemeralCard(editCtx, e, "✅ リリースを公開しました", summary.String(), accent)
-	editCancel()
+	b.editComponentEphemeralCard(e, "✅ リリースを公開しました", b.formatChangelogPublishSummary(publishedEnt, crossposted, annWarn, webRes), accent)
 }
 
 func (b *Bot) handleChangelogCancelPublish(e *events.ComponentInteractionCreate) {
@@ -445,11 +461,13 @@ func (b *Bot) handleChangelogCancelPublish(e *events.ComponentInteractionCreate)
 	).WithAllowedMentions(&discord.AllowedMentions{}))
 }
 
-func (b *Bot) editComponentEphemeralCard(ctx context.Context, e *events.ComponentInteractionCreate, title, body string, accent int) {
+func (b *Bot) editComponentEphemeralCard(e *events.ComponentInteractionCreate, title, body string, accent int) {
 	client := e.Client()
 	if client == nil || client.Rest == nil {
 		return
 	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
 	card := []discord.LayoutComponent{
 		discord.NewContainer(
 			discord.NewTextDisplay("### "+title),

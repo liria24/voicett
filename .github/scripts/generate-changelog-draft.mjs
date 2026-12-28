@@ -4,13 +4,32 @@ import { appendFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 
 const PRIDE_VERSION_RE = /^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$/;
-const ALLOWED_CATEGORIES = new Set(["feature", "improvement", "fix", "announcement"]);
+const CATEGORY_LIST = ["feature", "improvement", "fix", "announcement"];
+const ALLOWED_CATEGORIES = new Set(CATEGORY_LIST);
 const DEFAULT_GEMINI_MODEL = "gemini-helium";
 const DEFAULT_PUBLIC_BASE_URL = "https://voicett.liria.me";
 const GEMINI_TIMEOUT_MS = 90_000;
 const API_TIMEOUT_MS = 30_000;
 const MAX_COMMITS = 80;
 const MAX_PRS = 35;
+const SAFE_GIT_REF_RE = /^[A-Za-z0-9][A-Za-z0-9._/-]{0,127}$/;
+const PR_FETCH_CONCURRENCY = 5;
+const PR_FETCH_TIMEOUT_MS = 5_000;
+const PR_FETCH_DEADLINE_MS = 60_000;
+
+function errorMessage(err) {
+    return err instanceof Error ? err.message : String(err);
+}
+
+async function readJsonErrorDetail(res, extract) {
+    try {
+        const json = await res.json();
+        const detail = extract(json);
+        return detail ? String(detail) : "";
+    } catch {
+        return "";
+    }
+}
 
 export const DRAFT_RESPONSE_SCHEMA = {
     type: "OBJECT",
@@ -39,7 +58,7 @@ export const DRAFT_RESPONSE_SCHEMA = {
             type: "ARRAY",
             items: {
                 type: "STRING",
-                enum: ["feature", "improvement", "fix", "announcement"],
+                enum: CATEGORY_LIST,
             },
             minItems: 1,
             maxItems: 4,
@@ -233,11 +252,6 @@ export function parseAndValidateGeminiDraft(rawText) {
     };
 }
 
-const SAFE_GIT_REF_RE = /^[A-Za-z0-9][A-Za-z0-9._/-]{0,127}$/;
-const PR_FETCH_CONCURRENCY = 5;
-const PR_FETCH_TIMEOUT_MS = 5_000;
-const PR_FETCH_DEADLINE_MS = 60_000;
-
 export function validateExplicitFromRef(raw) {
     const trimmed = typeof raw === "string" ? raw.trim() : "";
     if (!trimmed) {
@@ -284,9 +298,7 @@ function resolveGitRange(explicitFromRef) {
         ]);
     } catch (err) {
         if (hasExplicitFromRef) {
-            throw new Error(
-                `Failed to inspect Git commits from "${fromRef}": ${err instanceof Error ? err.message : String(err)}`,
-            );
+            throw new Error(`Failed to inspect Git commits from "${fromRef}": ${errorMessage(err)}`);
         }
         rawLog = "";
     }
@@ -421,13 +433,8 @@ export async function callGeminiGenerateDraft({
         signal: AbortSignal.timeout(GEMINI_TIMEOUT_MS),
     });
     if (!res.ok) {
-        let detail = "";
-        try {
-            const errJson = await res.json();
-            detail = errJson?.error?.message ? `: ${String(errJson.error.message).slice(0, 240)}` : "";
-        } catch {
-            // Ignore non-JSON error body.
-        }
+        const msg = await readJsonErrorDetail(res, (j) => j?.error?.message);
+        const detail = msg ? `: ${msg.slice(0, 240)}` : "";
         throw new Error(`Gemini API request failed (HTTP ${res.status})${detail}`);
     }
     const json = await res.json();
@@ -446,6 +453,18 @@ export async function callGeminiGenerateDraft({
         throw new Error(`Gemini returned no text output (reason: ${finishReason}).`);
     }
     return parseAndValidateGeminiDraft(text);
+}
+
+function postInternalChangelog({ baseUrl, path, token, payload, fetchImpl }) {
+    return fetchImpl(`${baseUrl}${path}`, {
+        method: "POST",
+        headers: {
+            "Content-Type": "application/json",
+            Authorization: `Bearer ${token}`,
+        },
+        body: JSON.stringify(payload),
+        signal: AbortSignal.timeout(API_TIMEOUT_MS),
+    });
 }
 
 /**
@@ -496,18 +515,16 @@ export async function runChangelogDraftPipeline({
         const sanitizedReason = String(reason || "Unknown error").slice(0, 600);
         try {
             const token = await ensureOidcToken();
-            const res = await fetchImpl(`${baseUrl}/api/internal/changelog/draft-failed`, {
-                method: "POST",
-                headers: {
-                    "Content-Type": "application/json",
-                    Authorization: `Bearer ${token}`,
-                },
-                body: JSON.stringify({
+            const res = await postInternalChangelog({
+                baseUrl,
+                path: "/api/internal/changelog/draft-failed",
+                token,
+                payload: {
                     version,
                     reason: sanitizedReason,
                     ...(workflowRunUrl ? { workflow_run_url: workflowRunUrl } : {}),
-                }),
-                signal: AbortSignal.timeout(API_TIMEOUT_MS),
+                },
+                fetchImpl,
             });
             if (!res.ok) {
                 console.error(
@@ -516,7 +533,7 @@ export async function runChangelogDraftPipeline({
             }
         } catch (notifyErr) {
             console.error(
-                `Failed to notify review channel of draft failure: ${notifyErr instanceof Error ? notifyErr.message : String(notifyErr)}`,
+                `Failed to notify review channel of draft failure: ${errorMessage(notifyErr)}`,
             );
         }
     };
@@ -549,13 +566,11 @@ export async function runChangelogDraftPipeline({
         });
 
         const token = await ensureOidcToken();
-        const saveRes = await fetchImpl(`${baseUrl}/api/internal/changelog/draft`, {
-            method: "POST",
-            headers: {
-                "Content-Type": "application/json",
-                Authorization: `Bearer ${token}`,
-            },
-            body: JSON.stringify({
+        const saveRes = await postInternalChangelog({
+            baseUrl,
+            path: "/api/internal/changelog/draft",
+            token,
+            payload: {
                 version,
                 categories: draft.categories,
                 notify_on_join: draft.notify_on_join,
@@ -565,28 +580,20 @@ export async function runChangelogDraftPipeline({
                 body_en: draft.body_en,
                 ...(range.fromRef ? { git_from_ref: range.fromRef } : {}),
                 ...(range.toSha ? { git_to_sha: range.toSha } : {}),
-            }),
-            signal: AbortSignal.timeout(API_TIMEOUT_MS),
+            },
+            fetchImpl,
         });
 
         if (!saveRes.ok) {
-            let errDetail = `HTTP ${saveRes.status}`;
-            try {
-                const errJson = await saveRes.json();
-                if (errJson?.message) {
-                    errDetail = `${errDetail}: ${errJson.message}`;
-                }
-            } catch {
-                // Ignore non-JSON body.
-            }
+            const msg = await readJsonErrorDetail(saveRes, (j) => j?.message);
+            const errDetail = msg ? `HTTP ${saveRes.status}: ${msg}` : `HTTP ${saveRes.status}`;
             throw new Error(`Failed to save changelog draft (${errDetail}).`);
         }
 
         const saved = await saveRes.json();
         return { version, draft, saved, range };
     } catch (err) {
-        const reason = err instanceof Error ? err.message : String(err);
-        await reportFailure(reason);
+        await reportFailure(errorMessage(err));
         throw err;
     }
 }
@@ -645,7 +652,7 @@ async function main() {
             ].join("\n"),
         );
     } catch (err) {
-        const message = err instanceof Error ? err.message : String(err);
+        const message = errorMessage(err);
         console.error(`Changelog draft generation failed: ${message}`);
         writeStepSummary(
             [

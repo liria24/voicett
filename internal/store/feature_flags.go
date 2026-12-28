@@ -107,18 +107,8 @@ func DefaultFeatureFlag(key string) (FeatureFlag, bool) {
 // Clone returns a deep copy of f so callers cannot mutate shared map references.
 func (f FeatureFlag) Clone() FeatureFlag {
 	cp := f
-	if len(f.GuildOverrides) > 0 {
-		cp.GuildOverrides = make(map[string]bool, len(f.GuildOverrides))
-		maps.Copy(cp.GuildOverrides, f.GuildOverrides)
-	} else {
-		cp.GuildOverrides = make(map[string]bool)
-	}
-	if len(f.UserOverrides) > 0 {
-		cp.UserOverrides = make(map[string]bool, len(f.UserOverrides))
-		maps.Copy(cp.UserOverrides, f.UserOverrides)
-	} else {
-		cp.UserOverrides = make(map[string]bool)
-	}
+	cp.GuildOverrides = cloneBoolMap(f.GuildOverrides)
+	cp.UserOverrides = cloneBoolMap(f.UserOverrides)
 	return cp
 }
 
@@ -360,12 +350,7 @@ func (s *Store) UpsertFeatureFlag(ctx context.Context, input FeatureFlagInput, n
 	if err != nil {
 		return FeatureFlag{}, err
 	}
-	if now.IsZero() {
-		now = time.Now().UTC()
-	} else {
-		now = now.UTC()
-	}
-	norm.UpdatedAt = time.Unix(now.Unix(), 0).UTC()
+	norm.UpdatedAt = time.Unix(utcNow(now).Unix(), 0).UTC()
 
 	guildBytes, err := json.Marshal(norm.GuildOverrides)
 	if err != nil {
@@ -374,10 +359,6 @@ func (s *Store) UpsertFeatureFlag(ctx context.Context, input FeatureFlagInput, n
 	userBytes, err := json.Marshal(norm.UserOverrides)
 	if err != nil {
 		return FeatureFlag{}, fmt.Errorf("marshal user_overrides: %w", err)
-	}
-	enabledInt := 0
-	if norm.Enabled {
-		enabledInt = 1
 	}
 
 	if err := withImmediateTx(ctx, s.MainWriter(), func(tx *sql.Tx) error {
@@ -391,7 +372,7 @@ func (s *Store) UpsertFeatureFlag(ctx context.Context, input FeatureFlagInput, n
 			guild_overrides_json = excluded.guild_overrides_json,
 			user_overrides_json = excluded.user_overrides_json,
 			updated_at = excluded.updated_at;`,
-			norm.Key, enabledInt, norm.RolloutPercent, norm.RolloutScope, string(guildBytes), string(userBytes), norm.UpdatedAt.Unix(),
+			norm.Key, boolToInt(norm.Enabled), norm.RolloutPercent, norm.RolloutScope, string(guildBytes), string(userBytes), norm.UpdatedAt.Unix(),
 		)
 		return execErr
 	}); err != nil {

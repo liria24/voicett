@@ -32,13 +32,20 @@ var (
 	ErrOfficialServerUnavailable = errors.New("discord client is not connected")
 )
 
-type officialServerAPIError struct {
-	sentinel error
-	message  string
+func badOfficialServerReq(message string) error {
+	return adminAPIError{sentinel: ErrOfficialServerBadRequest, message: message}
 }
 
-func (e officialServerAPIError) Error() string { return e.message }
-func (e officialServerAPIError) Unwrap() error { return e.sentinel }
+func metaToGuildOption(meta GuildMeta, role string) OfficialServerGuildOption {
+	return OfficialServerGuildOption{
+		ID:             meta.ID.String(),
+		Name:           meta.Name,
+		IconURL:        meta.IconURL,
+		MemberCount:    meta.MemberCount,
+		PermissionRole: role,
+		BotJoined:      true,
+	}
+}
 
 type userGuildPermCacheEntry struct {
 	canManage bool
@@ -297,14 +304,7 @@ func (b *Bot) listEligibleOfficialGuilds(ctx context.Context, userID snowflake.I
 	ownerMatches := make([]OfficialServerGuildOption, 0)
 	for _, g := range all {
 		if userID != 0 && g.OwnerID != 0 && g.OwnerID == userID {
-			ownerMatches = append(ownerMatches, OfficialServerGuildOption{
-				ID:             g.ID.String(),
-				Name:           g.Name,
-				IconURL:        g.IconURL,
-				MemberCount:    g.MemberCount,
-				PermissionRole: "owner",
-				BotJoined:      true,
-			})
+			ownerMatches = append(ownerMatches, metaToGuildOption(g, "owner"))
 			continue
 		}
 		if userID != 0 && len(restCandidates) < officialServerMaxRestScan {
@@ -325,19 +325,8 @@ func (b *Bot) listEligibleOfficialGuilds(ctx context.Context, userID snowflake.I
 			defer wg.Done()
 			sem <- struct{}{}
 			defer func() { <-sem }()
-			canManage, role := b.checkUserManageGuild(ctx, meta, userID)
-			if canManage {
-				results[idx] = checkRes{
-					ok: true,
-					opt: OfficialServerGuildOption{
-						ID:             meta.ID.String(),
-						Name:           meta.Name,
-						IconURL:        meta.IconURL,
-						MemberCount:    meta.MemberCount,
-						PermissionRole: role,
-						BotJoined:      true,
-					},
-				}
+			if canManage, role := b.checkUserManageGuild(ctx, meta, userID); canManage {
+				results[idx] = checkRes{ok: true, opt: metaToGuildOption(meta, role)}
 			}
 		}(i, g)
 	}
@@ -362,16 +351,11 @@ func (b *Bot) listEligibleOfficialGuilds(ctx context.Context, userID snowflake.I
 	return out
 }
 
-func (b *Bot) fetchGuildSelectableChannels(ctx context.Context, guildID snowflake.ID) ([]OfficialServerChannelOption, error) {
-	client := b.discordClient()
-	if client == nil || client.Rest == nil || guildID == 0 {
-		return nil, nil
-	}
-	botID := client.ID()
-	if botID == 0 {
-		botID = snowflake.ID(b.appID.Load())
-	}
-
+func (b *Bot) fetchGuildChannelResources(
+	ctx context.Context,
+	restClient rest.Rest,
+	guildID, botID snowflake.ID,
+) ([]discord.GuildChannel, []discord.Role, *discord.Member, error) {
 	callCtx, cancel := context.WithTimeout(ctx, 6*time.Second)
 	defer cancel()
 
@@ -387,22 +371,22 @@ func (b *Bot) fetchGuildSelectableChannels(ctx context.Context, guildID snowflak
 	wg.Add(3)
 	go func() {
 		defer wg.Done()
-		channels, chErr = client.Rest.GetGuildChannels(guildID, rest.WithCtx(callCtx))
+		channels, chErr = restClient.GetGuildChannels(guildID, rest.WithCtx(callCtx))
 	}()
 	go func() {
 		defer wg.Done()
-		roles, roleErr = client.Rest.GetRoles(guildID, rest.WithCtx(callCtx))
+		roles, roleErr = restClient.GetRoles(guildID, rest.WithCtx(callCtx))
 	}()
 	go func() {
 		defer wg.Done()
 		if botID != 0 {
-			botMem, memErr = client.Rest.GetMember(guildID, botID, rest.WithCtx(callCtx))
+			botMem, memErr = restClient.GetMember(guildID, botID, rest.WithCtx(callCtx))
 		}
 	}()
 	wg.Wait()
 
 	if chErr != nil {
-		return nil, fmt.Errorf("get guild channels: %w", chErr)
+		return nil, nil, nil, fmt.Errorf("get guild channels: %w", chErr)
 	}
 	if roleErr != nil {
 		b.logger.Warn("failed to load guild roles for permission inspection", slog.String("guild_id", guildID.String()), slog.Any("err", roleErr))
@@ -410,7 +394,15 @@ func (b *Bot) fetchGuildSelectableChannels(ctx context.Context, guildID snowflak
 	if memErr != nil {
 		b.logger.Warn("failed to load bot member for permission inspection", slog.String("guild_id", guildID.String()), slog.Any("err", memErr))
 	}
+	return channels, roles, botMem, nil
+}
 
+func buildSelectableChannelOptions(
+	guildID, botID snowflake.ID,
+	channels []discord.GuildChannel,
+	roles []discord.Role,
+	botMem *discord.Member,
+) []OfficialServerChannelOption {
 	type catInfo struct {
 		name string
 		pos  int
@@ -451,24 +443,19 @@ func (b *Bot) fetchGuildSelectableChannels(ctx context.Context, guildID snowflak
 			continue
 		}
 
-		catName := ""
-		catPos := -1
+		catName, catPos := "", -1
 		if parentID != nil {
 			if ci, ok := categories[*parentID]; ok {
-				catName = ci.name
-				catPos = ci.pos
+				catName, catPos = ci.name, ci.pos
 			}
 		}
 
-		canView := false
-		canSend := false
+		canView, canSend := false, false
 		if botMem != nil && len(roles) > 0 {
 			perms := computeMemberChannelPermissions(guildID, botID, botRoleIDs, roles, overwrites)
 			canView = perms.Has(discord.PermissionViewChannel)
 			canSend = canView && perms.Has(discord.PermissionSendMessages)
 		}
-		canCrosspost := chType == "announcement" && canSend
-
 		collected = append(collected, sortableChan{
 			catPos: catPos,
 			opt: OfficialServerChannelOption{
@@ -479,7 +466,7 @@ func (b *Bot) fetchGuildSelectableChannels(ctx context.Context, guildID snowflak
 				Position:     ch.Position(),
 				CanView:      canView,
 				CanSend:      canSend,
-				CanCrosspost: canCrosspost,
+				CanCrosspost: chType == "announcement" && canSend,
 			},
 		})
 	}
@@ -498,7 +485,23 @@ func (b *Bot) fetchGuildSelectableChannels(ctx context.Context, guildID snowflak
 	for _, item := range collected {
 		out = append(out, item.opt)
 	}
-	return out, nil
+	return out
+}
+
+func (b *Bot) fetchGuildSelectableChannels(ctx context.Context, guildID snowflake.ID) ([]OfficialServerChannelOption, error) {
+	client := b.discordClient()
+	if client == nil || client.Rest == nil || guildID == 0 {
+		return nil, nil
+	}
+	botID := client.ID()
+	if botID == 0 {
+		botID = snowflake.ID(b.appID.Load())
+	}
+	channels, roles, botMem, err := b.fetchGuildChannelResources(ctx, client.Rest, guildID, botID)
+	if err != nil {
+		return nil, err
+	}
+	return buildSelectableChannelOptions(guildID, botID, channels, roles, botMem), nil
 }
 
 func evaluateOfficialChannelReadiness(
@@ -557,6 +560,76 @@ func (b *Bot) AdminGetOfficialServer(ctx context.Context, userIDRaw, inspectGuil
 	return b.buildOfficialServerResponse(ctx, st, userIDRaw, inspectGuildIDRaw, nil, ""), nil
 }
 
+func findEligibleGuild(eligible []OfficialServerGuildOption, guildID string) (OfficialServerGuildOption, bool) {
+	for _, eg := range eligible {
+		if eg.ID == guildID {
+			return eg, true
+		}
+	}
+	return OfficialServerGuildOption{}, false
+}
+
+func (b *Bot) resolveSelectedOfficialGuild(
+	guildIDStr string,
+	eligible []OfficialServerGuildOption,
+) (*OfficialServerGuildOption, bool) {
+	if guildIDStr == "" {
+		return nil, false
+	}
+	gid, err := snowflake.Parse(guildIDStr)
+	if err != nil {
+		return nil, false
+	}
+	if meta, ok := b.guildMeta.Get(gid); ok {
+		role := "configured"
+		if eg, found := findEligibleGuild(eligible, guildIDStr); found {
+			role = eg.PermissionRole
+		}
+		opt := metaToGuildOption(meta, role)
+		return &opt, true
+	}
+	return &OfficialServerGuildOption{
+		ID:             guildIDStr,
+		Name:           "Unavailable server",
+		PermissionRole: "configured",
+		BotJoined:      false,
+	}, false
+}
+
+func (b *Bot) loadOfficialGuildChannels(
+	ctx context.Context,
+	guildID string,
+	connected bool,
+	prefetched []OfficialServerChannelOption,
+	prefetchedGuildID string,
+	logFailures bool,
+) []OfficialServerChannelOption {
+	if guildID == "" {
+		return make([]OfficialServerChannelOption, 0)
+	}
+	if prefetched != nil && prefetchedGuildID == guildID {
+		return prefetched
+	}
+	if !connected {
+		return make([]OfficialServerChannelOption, 0)
+	}
+	gid, err := snowflake.Parse(guildID)
+	if err != nil {
+		return make([]OfficialServerChannelOption, 0)
+	}
+	fetched, err := b.fetchGuildSelectableChannels(ctx, gid)
+	if err != nil {
+		if logFailures {
+			b.logger.Warn("failed to fetch official server channels", slog.String("guild_id", guildID), slog.Any("err", err))
+		}
+		return make([]OfficialServerChannelOption, 0)
+	}
+	if fetched == nil {
+		return make([]OfficialServerChannelOption, 0)
+	}
+	return fetched
+}
+
 func (b *Bot) buildOfficialServerResponse(
 	ctx context.Context,
 	st store.OfficialServerSettings,
@@ -574,50 +647,12 @@ func (b *Bot) buildOfficialServerResponse(
 
 	eligible := b.listEligibleOfficialGuilds(ctx, userID, st.GuildID)
 	connected := b.discordClient() != nil
-
-	var selectedGuild *OfficialServerGuildOption
-	guildJoined := false
-	if st.GuildID != "" {
-		if gid, err := snowflake.Parse(st.GuildID); err == nil {
-			if meta, ok := b.guildMeta.Get(gid); ok {
-				guildJoined = true
-				role := "configured"
-				for _, eg := range eligible {
-					if eg.ID == st.GuildID {
-						role = eg.PermissionRole
-						break
-					}
-				}
-				selectedGuild = &OfficialServerGuildOption{
-					ID:             meta.ID.String(),
-					Name:           meta.Name,
-					IconURL:        meta.IconURL,
-					MemberCount:    meta.MemberCount,
-					PermissionRole: role,
-					BotJoined:      true,
-				}
-			} else {
-				selectedGuild = &OfficialServerGuildOption{
-					ID:             st.GuildID,
-					Name:           "Unavailable server",
-					PermissionRole: "configured",
-					BotJoined:      false,
-				}
-			}
-		}
-	}
+	selectedGuild, guildJoined := b.resolveSelectedOfficialGuild(st.GuildID, eligible)
 
 	// Determine which guild's channels to fetch: inspect_guild_id (if eligible or configured) or configured GuildID.
 	inspectGuildID := strings.TrimSpace(inspectGuildIDRaw)
 	if inspectGuildID != "" && inspectGuildID != st.GuildID {
-		allowed := false
-		for _, eg := range eligible {
-			if eg.ID == inspectGuildID {
-				allowed = true
-				break
-			}
-		}
-		if !allowed {
+		if _, allowed := findEligibleGuild(eligible, inspectGuildID); !allowed {
 			inspectGuildID = st.GuildID
 		}
 	}
@@ -625,34 +660,10 @@ func (b *Bot) buildOfficialServerResponse(
 		inspectGuildID = st.GuildID
 	}
 
-	channels := make([]OfficialServerChannelOption, 0)
-	if inspectGuildID != "" && prefetchedChannels != nil && prefetchedGuildID == inspectGuildID {
-		channels = prefetchedChannels
-	} else if inspectGuildID != "" && connected {
-		if gid, err := snowflake.Parse(inspectGuildID); err == nil {
-			if fetched, err := b.fetchGuildSelectableChannels(ctx, gid); err != nil {
-				b.logger.Warn("failed to fetch official server channels", slog.String("guild_id", inspectGuildID), slog.Any("err", err))
-			} else if fetched != nil {
-				channels = fetched
-			}
-		}
-	}
-
-	// Compute readiness against the configured guild's channels.
+	channels := b.loadOfficialGuildChannels(ctx, inspectGuildID, connected, prefetchedChannels, prefetchedGuildID, true)
 	readinessChannels := channels
-	if st.GuildID != "" && inspectGuildID != st.GuildID && guildJoined && connected {
-		if prefetchedChannels != nil && prefetchedGuildID == st.GuildID {
-			readinessChannels = prefetchedChannels
-		} else if gid, err := snowflake.Parse(st.GuildID); err == nil {
-			if fetched, err := b.fetchGuildSelectableChannels(ctx, gid); err == nil {
-				readinessChannels = fetched
-			}
-		}
-	}
-	readiness := OfficialServerReadiness{
-		GuildJoined:     guildJoined,
-		ReviewChannel:   evaluateOfficialChannelReadiness(st.ReviewChannelID, readinessChannels, guildJoined, false),
-		AnnounceChannel: evaluateOfficialChannelReadiness(st.AnnounceChannelID, readinessChannels, guildJoined, st.AutoCrosspost),
+	if st.GuildID != "" && inspectGuildID != st.GuildID && guildJoined {
+		readinessChannels = b.loadOfficialGuildChannels(ctx, st.GuildID, connected, prefetchedChannels, prefetchedGuildID, false)
 	}
 
 	return AdminOfficialServerResponse{
@@ -664,54 +675,69 @@ func (b *Bot) buildOfficialServerResponse(
 		InspectedGuildID: inspectGuildID,
 		EligibleGuilds:   eligible,
 		Channels:         channels,
-		Readiness:        readiness,
+		Readiness: OfficialServerReadiness{
+			GuildJoined:     guildJoined,
+			ReviewChannel:   evaluateOfficialChannelReadiness(st.ReviewChannelID, readinessChannels, guildJoined, false),
+			AnnounceChannel: evaluateOfficialChannelReadiness(st.AnnounceChannelID, readinessChannels, guildJoined, st.AutoCrosspost),
+		},
 	}
+}
+
+func (b *Bot) validateOfficialServerLiveAccess(
+	ctx context.Context,
+	guildID snowflake.ID,
+	userIDRaw string,
+	req AdminOfficialServerUpdateRequest,
+) ([]OfficialServerChannelOption, error) {
+	meta, ok := b.guildMeta.Get(guildID)
+	if !ok {
+		return nil, badOfficialServerReq("bot is not a member of the selected server")
+	}
+	trimmedUser := strings.TrimSpace(userIDRaw)
+	uid, uErr := snowflake.Parse(trimmedUser)
+	if trimmedUser == "" || uErr != nil || uid == 0 {
+		return nil, badOfficialServerReq("operator user_id is required")
+	}
+	if canManage, _ := b.checkUserManageGuild(ctx, meta, uid); !canManage {
+		return nil, badOfficialServerReq("you need Manage Server or Administrator permission in the selected server")
+	}
+	channels, chErr := b.fetchGuildSelectableChannels(ctx, guildID)
+	if chErr != nil {
+		return nil, badOfficialServerReq("could not inspect channels in the selected server")
+	}
+	channelSet := make(map[string]struct{}, len(channels))
+	for _, ch := range channels {
+		channelSet[ch.ID] = struct{}{}
+	}
+	if rCh := strings.TrimSpace(req.ReviewChannelID); rCh != "" {
+		if _, ok := channelSet[rCh]; !ok {
+			return nil, badOfficialServerReq("review_channel_id is not a selectable text or announcement channel in the selected server")
+		}
+	}
+	if aCh := strings.TrimSpace(req.AnnounceChannelID); aCh != "" {
+		if _, ok := channelSet[aCh]; !ok {
+			return nil, badOfficialServerReq("announce_channel_id is not a selectable text or announcement channel in the selected server")
+		}
+	}
+	return channels, nil
 }
 
 // AdminUpdateOfficialServer validates and persists official Discord server settings.
 func (b *Bot) AdminUpdateOfficialServer(ctx context.Context, userIDRaw string, req AdminOfficialServerUpdateRequest) (AdminOfficialServerResponse, error) {
 	if b.store == nil {
-		return AdminOfficialServerResponse{}, officialServerAPIError{sentinel: ErrOfficialServerBadRequest, message: "store unavailable"}
+		return AdminOfficialServerResponse{}, badOfficialServerReq("store unavailable")
 	}
 	guildIDStr := strings.TrimSpace(req.GuildID)
 	guildID, err := snowflake.Parse(guildIDStr)
 	if err != nil || guildID == 0 {
-		return AdminOfficialServerResponse{}, officialServerAPIError{sentinel: ErrOfficialServerBadRequest, message: "guild_id must be a valid Discord server ID"}
+		return AdminOfficialServerResponse{}, badOfficialServerReq("guild_id must be a valid Discord server ID")
 	}
 
 	var prefetchedChannels []OfficialServerChannelOption
-	// When Discord client is connected, verify Bot membership, owner manage permission, and channel ownership.
 	if b.discordClient() != nil {
-		meta, ok := b.guildMeta.Get(guildID)
-		if !ok {
-			return AdminOfficialServerResponse{}, officialServerAPIError{sentinel: ErrOfficialServerBadRequest, message: "bot is not a member of the selected server"}
-		}
-		trimmedUser := strings.TrimSpace(userIDRaw)
-		uid, uErr := snowflake.Parse(trimmedUser)
-		if trimmedUser == "" || uErr != nil || uid == 0 {
-			return AdminOfficialServerResponse{}, officialServerAPIError{sentinel: ErrOfficialServerBadRequest, message: "operator user_id is required"}
-		}
-		if canManage, _ := b.checkUserManageGuild(ctx, meta, uid); !canManage {
-			return AdminOfficialServerResponse{}, officialServerAPIError{sentinel: ErrOfficialServerBadRequest, message: "you need Manage Server or Administrator permission in the selected server"}
-		}
-		channels, chErr := b.fetchGuildSelectableChannels(ctx, guildID)
-		if chErr != nil {
-			return AdminOfficialServerResponse{}, officialServerAPIError{sentinel: ErrOfficialServerBadRequest, message: "could not inspect channels in the selected server"}
-		}
-		prefetchedChannels = channels
-		channelSet := make(map[string]struct{}, len(channels))
-		for _, ch := range channels {
-			channelSet[ch.ID] = struct{}{}
-		}
-		if rCh := strings.TrimSpace(req.ReviewChannelID); rCh != "" {
-			if _, ok := channelSet[rCh]; !ok {
-				return AdminOfficialServerResponse{}, officialServerAPIError{sentinel: ErrOfficialServerBadRequest, message: "review_channel_id is not a selectable text or announcement channel in the selected server"}
-			}
-		}
-		if aCh := strings.TrimSpace(req.AnnounceChannelID); aCh != "" {
-			if _, ok := channelSet[aCh]; !ok {
-				return AdminOfficialServerResponse{}, officialServerAPIError{sentinel: ErrOfficialServerBadRequest, message: "announce_channel_id is not a selectable text or announcement channel in the selected server"}
-			}
+		prefetchedChannels, err = b.validateOfficialServerLiveAccess(ctx, guildID, userIDRaw, req)
+		if err != nil {
+			return AdminOfficialServerResponse{}, err
 		}
 	}
 
@@ -724,7 +750,7 @@ func (b *Bot) AdminUpdateOfficialServer(ctx context.Context, userIDRaw string, r
 	if err != nil {
 		if errors.Is(err, store.ErrOfficialServerInvalidInput) {
 			msg := strings.TrimPrefix(err.Error(), store.ErrOfficialServerInvalidInput.Error()+": ")
-			return AdminOfficialServerResponse{}, officialServerAPIError{sentinel: ErrOfficialServerBadRequest, message: msg}
+			return AdminOfficialServerResponse{}, badOfficialServerReq(msg)
 		}
 		return AdminOfficialServerResponse{}, err
 	}
@@ -735,7 +761,7 @@ func (b *Bot) AdminUpdateOfficialServer(ctx context.Context, userIDRaw string, r
 // AdminResetOfficialServer clears saved official server settings.
 func (b *Bot) AdminResetOfficialServer(ctx context.Context, userIDRaw string) (AdminOfficialServerResponse, error) {
 	if b.store == nil {
-		return AdminOfficialServerResponse{}, officialServerAPIError{sentinel: ErrOfficialServerBadRequest, message: "store unavailable"}
+		return AdminOfficialServerResponse{}, badOfficialServerReq("store unavailable")
 	}
 	if err := b.store.ClearOfficialServerSettings(ctx); err != nil {
 		return AdminOfficialServerResponse{}, err
@@ -746,44 +772,36 @@ func (b *Bot) AdminResetOfficialServer(ctx context.Context, userIDRaw string) (A
 // AdminTestOfficialReviewChannel sends a verification card to the configured review channel.
 func (b *Bot) AdminTestOfficialReviewChannel(ctx context.Context) (AdminOfficialServerTestResponse, error) {
 	now := b.nowFn().UTC()
-	if b.store == nil {
-		return AdminOfficialServerTestResponse{}, officialServerAPIError{sentinel: ErrOfficialServerBadRequest, message: "store unavailable"}
-	}
-	st, err := b.store.GetOfficialServerSettings(ctx)
-	if err != nil {
+	target, issue, err := b.resolveOfficialChannel(ctx, func(st store.OfficialServerSettings) string { return st.ReviewChannelID })
+	switch issue {
+	case officialChannelNoStore:
+		return AdminOfficialServerTestResponse{}, badOfficialServerReq("store unavailable")
+	case officialChannelStoreError:
 		return AdminOfficialServerTestResponse{}, err
-	}
-	if !st.Configured() || st.ReviewChannelID == "" {
-		return AdminOfficialServerTestResponse{}, officialServerAPIError{sentinel: ErrOfficialServerBadRequest, message: "review channel is not configured"}
-	}
-	client := b.discordClient()
-	if client == nil || client.Rest == nil {
+	case officialChannelNotConfigured:
+		return AdminOfficialServerTestResponse{}, badOfficialServerReq("review channel is not configured")
+	case officialChannelDisconnected:
 		return AdminOfficialServerTestResponse{}, ErrOfficialServerUnavailable
-	}
-	chID, err := snowflake.Parse(st.ReviewChannelID)
-	if err != nil || chID == 0 {
-		return AdminOfficialServerTestResponse{}, officialServerAPIError{sentinel: ErrOfficialServerBadRequest, message: "invalid review_channel_id"}
+	case officialChannelInvalidID:
+		return AdminOfficialServerTestResponse{}, badOfficialServerReq("invalid review_channel_id")
 	}
 
 	callCtx, cancel := context.WithTimeout(ctx, 8*time.Second)
 	defer cancel()
-	msg, err := client.Rest.CreateMessage(
-		chID,
+	msg, err := target.rest.CreateMessage(
+		target.channelID,
 		discord.NewMessageCreateV2(ttsui.BuildOfficialServerTestReviewCard(now)...).
 			WithAllowedMentions(&discord.AllowedMentions{}),
 		rest.WithCtx(callCtx),
 	)
 	if err != nil {
-		b.logger.Warn("official server review test message failed", slog.String("channel_id", st.ReviewChannelID), slog.Any("err", err))
-		return AdminOfficialServerTestResponse{}, officialServerAPIError{
-			sentinel: ErrOfficialServerBadRequest,
-			message:  "failed to post test notification; check View Channel and Send Messages permissions",
-		}
+		b.logger.Warn("official server review test message failed", slog.String("channel_id", target.rawID), slog.Any("err", err))
+		return AdminOfficialServerTestResponse{}, badOfficialServerReq("failed to post test notification; check View Channel and Send Messages permissions")
 	}
 	return AdminOfficialServerTestResponse{
 		Timestamp: now.Format(time.RFC3339),
 		OK:        true,
-		ChannelID: st.ReviewChannelID,
+		ChannelID: target.rawID,
 		MessageID: msg.ID.String(),
 	}, nil
 }

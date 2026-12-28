@@ -14,8 +14,6 @@ import (
 const (
 	RailwayMonthlyUSDPerVCPU      = 20.0
 	RailwayMonthlyUSDPerGB        = 10.0
-	RailwayMonthlyUSDPerEgress    = 0.05
-	RailwayMonthlyUSDPerVolumeGB  = 0.15
 	RailwaySecondsPerBillingMonth = 30.0 * 24.0 * 3600.0
 )
 
@@ -355,6 +353,138 @@ func (s *ResourceSampler) Stop() ResourceSummary {
 	return SummarizeSamples(s.started, ended, samples)
 }
 
+type childTrack struct {
+	sumRSS, peakRSS float64
+	sumPSS, peakPSS float64
+	samples         int
+	firstCPU        map[int]uint64
+	lastCPU         map[int]uint64
+}
+
+func sampleMemMiB(sp ResourceSample, fallbackRSS bool) float64 {
+	if sp.CgroupAvailable {
+		return bytesToMiB(sp.CgroupMemCurrentBytes)
+	}
+	memMiB := sp.Parent.PSSMiB
+	for _, ch := range sp.Children {
+		memMiB += ch.PSSMiB
+	}
+	if fallbackRSS && memMiB == 0 {
+		memMiB = sp.Parent.RSSMiB
+		for _, ch := range sp.Children {
+			memMiB += ch.RSSMiB
+		}
+	}
+	return memMiB
+}
+
+func recordSampleChildren(childrenByComm map[string]*childTrack, sampleIdx int, children []ProcessUsage) float64 {
+	var curChildPSS float64
+	commCurPSS := make(map[string]float64)
+	commCurRSS := make(map[string]float64)
+	for _, ch := range children {
+		curChildPSS += ch.PSSMiB
+		commCurPSS[ch.Comm] += ch.PSSMiB
+		commCurRSS[ch.Comm] += ch.RSSMiB
+		tr := childrenByComm[ch.Comm]
+		if tr == nil {
+			tr = &childTrack{
+				firstCPU: make(map[int]uint64),
+				lastCPU:  make(map[int]uint64),
+			}
+			childrenByComm[ch.Comm] = tr
+		}
+		if _, ok := tr.firstCPU[ch.PID]; !ok {
+			// If a worker spawned after sample 0, attribute its entire accumulated CPU
+			// since process start (0 -> current) rather than dropping its initial burst.
+			if sampleIdx == 0 {
+				tr.firstCPU[ch.PID] = ch.CPUUsec
+			} else {
+				tr.firstCPU[ch.PID] = 0
+			}
+		}
+		if ch.CPUUsec >= tr.lastCPU[ch.PID] {
+			tr.lastCPU[ch.PID] = ch.CPUUsec
+		}
+	}
+	for comm, pss := range commCurPSS {
+		tr := childrenByComm[comm]
+		rss := commCurRSS[comm]
+		tr.sumPSS += pss
+		tr.sumRSS += rss
+		tr.samples++
+		if pss > tr.peakPSS {
+			tr.peakPSS = pss
+		}
+		if rss > tr.peakRSS {
+			tr.peakRSS = rss
+		}
+	}
+	return curChildPSS
+}
+
+func summarizeChildren(childrenByComm map[string]*childTrack, durSec float64) (map[string]ChildSummary, float64) {
+	var childTotalVCPU float64
+	childOut := make(map[string]ChildSummary, len(childrenByComm))
+	for comm, tr := range childrenByComm {
+		var commUsec uint64
+		for pid, endCPU := range tr.lastCPU {
+			startCPU := tr.firstCPU[pid]
+			if endCPU >= startCPU {
+				commUsec += endCPU - startCPU
+			}
+		}
+		vcpu := (float64(commUsec) / 1e6) / durSec
+		childTotalVCPU += vcpu
+		denom := float64(max(1, tr.samples))
+		childOut[comm] = ChildSummary{
+			Comm:        comm,
+			AvgVCPU:     round3(vcpu),
+			AvgRSSMiB:   round3(tr.sumRSS / denom),
+			PeakRSSMiB:  round3(tr.peakRSS),
+			AvgPSSMiB:   round3(tr.sumPSS / denom),
+			PeakPSSMiB:  round3(tr.peakPSS),
+			SampleCount: tr.samples,
+		}
+	}
+	return childOut, childTotalVCPU
+}
+
+func summarizeCgroupCPU(first, last ResourceSample, durSec float64) (avgVCPU, userVCPU, sysVCPU, throttledPct float64) {
+	if !last.CgroupAvailable || !first.CgroupAvailable || last.CgroupCPUUsageUsec < first.CgroupCPUUsageUsec {
+		return 0, 0, 0, 0
+	}
+	avgVCPU = (float64(last.CgroupCPUUsageUsec-first.CgroupCPUUsageUsec) / 1e6) / durSec
+	if last.CgroupCPUUserUsec >= first.CgroupCPUUserUsec {
+		userVCPU = (float64(last.CgroupCPUUserUsec-first.CgroupCPUUserUsec) / 1e6) / durSec
+	}
+	if last.CgroupCPUSystemUsec >= first.CgroupCPUSystemUsec {
+		sysVCPU = (float64(last.CgroupCPUSystemUsec-first.CgroupCPUSystemUsec) / 1e6) / durSec
+	}
+	if last.CgroupCPUThrottledUsec >= first.CgroupCPUThrottledUsec {
+		throttledPct = ((float64(last.CgroupCPUThrottledUsec-first.CgroupCPUThrottledUsec) / 1e6) / durSec) * 100.0
+	}
+	return avgVCPU, userVCPU, sysVCPU, throttledPct
+}
+
+func summarizeGoGC(first, last ResourceSample, durSec, parentVCPU float64) (gcVCPU, goUserVCPU, gcShare float64, gcCyclesDelta uint64) {
+	if last.GoGCCPUSeconds >= first.GoGCCPUSeconds {
+		gcVCPU = (last.GoGCCPUSeconds - first.GoGCCPUSeconds) / durSec
+	}
+	if last.GoUserCPUSeconds >= first.GoUserCPUSeconds {
+		goUserVCPU = (last.GoUserCPUSeconds - first.GoUserCPUSeconds) / durSec
+	}
+	if parentVCPU > 0 {
+		gcShare = gcVCPU / parentVCPU
+	} else if (gcVCPU + goUserVCPU) > 0 {
+		gcShare = gcVCPU / (gcVCPU + goUserVCPU)
+	}
+	if last.GoGCCycles >= first.GoGCCycles {
+		gcCyclesDelta = last.GoGCCycles - first.GoGCCycles
+	}
+	return gcVCPU, goUserVCPU, gcShare, gcCyclesDelta
+}
+
 // SummarizeSamples aggregates raw periodic ResourceSamples into a ResourceSummary.
 func SummarizeSamples(started, ended time.Time, samples []ResourceSample) ResourceSummary {
 	if len(samples) == 0 {
@@ -384,105 +514,30 @@ func SummarizeSamples(started, ended time.Time, samples []ResourceSample) Resour
 		peakGoroutines                      int
 		peakVCPU                            float64
 	)
-
-	type childTrack struct {
-		sumRSS, peakRSS float64
-		sumPSS, peakPSS float64
-		samples         int
-		firstCPU        map[int]uint64
-		lastCPU         map[int]uint64
-	}
 	childrenByComm := make(map[string]*childTrack)
 
 	for i, sp := range samples {
-		memMiB := bytesToMiB(sp.CgroupMemCurrentBytes)
-		if !sp.CgroupAvailable {
-			memMiB = sp.Parent.PSSMiB
-			for _, ch := range sp.Children {
-				memMiB += ch.PSSMiB
-			}
-			if memMiB == 0 {
-				memMiB = sp.Parent.RSSMiB
-				for _, ch := range sp.Children {
-					memMiB += ch.RSSMiB
-				}
-			}
-		}
-		anonMiB := bytesToMiB(sp.CgroupAnonBytes)
+		memMiB := sampleMemMiB(sp, true)
 		fileMiB := bytesToMiB(sp.CgroupFileBytes)
-		slabMiB := bytesToMiB(sp.CgroupSlabBytes)
-
 		sumMemMiB += memMiB
-		if memMiB > peakMemMiB {
-			peakMemMiB = memMiB
-		}
-		sumAnonMiB += anonMiB
+		peakMemMiB = max(peakMemMiB, memMiB)
+		sumAnonMiB += bytesToMiB(sp.CgroupAnonBytes)
 		sumFileMiB += fileMiB
-		if fileMiB > peakFileMiB {
-			peakFileMiB = fileMiB
-		}
-		sumSlabMiB += slabMiB
+		peakFileMiB = max(peakFileMiB, fileMiB)
+		sumSlabMiB += bytesToMiB(sp.CgroupSlabBytes)
 
 		sumParentPSS += sp.Parent.PSSMiB
-		if sp.Parent.PSSMiB > peakParentPSS {
-			peakParentPSS = sp.Parent.PSSMiB
-		}
+		peakParentPSS = max(peakParentPSS, sp.Parent.PSSMiB)
 		sumParentRSS += sp.Parent.RSSMiB
 
-		var curChildPSS float64
-		commCurPSS := make(map[string]float64)
-		commCurRSS := make(map[string]float64)
-		for _, ch := range sp.Children {
-			curChildPSS += ch.PSSMiB
-			commCurPSS[ch.Comm] += ch.PSSMiB
-			commCurRSS[ch.Comm] += ch.RSSMiB
-			tr := childrenByComm[ch.Comm]
-			if tr == nil {
-				tr = &childTrack{
-					firstCPU: make(map[int]uint64),
-					lastCPU:  make(map[int]uint64),
-				}
-				childrenByComm[ch.Comm] = tr
-			}
-			if _, ok := tr.firstCPU[ch.PID]; !ok {
-				// If a worker spawned after sample 0, attribute its entire accumulated CPU
-				// since process start (0 -> current) rather than dropping its initial burst.
-				if i == 0 {
-					tr.firstCPU[ch.PID] = ch.CPUUsec
-				} else {
-					tr.firstCPU[ch.PID] = 0
-				}
-			}
-			if ch.CPUUsec >= tr.lastCPU[ch.PID] {
-				tr.lastCPU[ch.PID] = ch.CPUUsec
-			}
-		}
-		for comm, pss := range commCurPSS {
-			tr := childrenByComm[comm]
-			rss := commCurRSS[comm]
-			tr.sumPSS += pss
-			tr.sumRSS += rss
-			tr.samples++
-			if pss > tr.peakPSS {
-				tr.peakPSS = pss
-			}
-			if rss > tr.peakRSS {
-				tr.peakRSS = rss
-			}
-		}
+		curChildPSS := recordSampleChildren(childrenByComm, i, sp.Children)
 		sumChildPSS += curChildPSS
-		if curChildPSS > peakChildPSS {
-			peakChildPSS = curChildPSS
-		}
+		peakChildPSS = max(peakChildPSS, curChildPSS)
 
 		heapMiB := ubytesToMiB(sp.GoHeapLiveBytes)
 		sumHeapMiB += heapMiB
-		if heapMiB > peakHeapMiB {
-			peakHeapMiB = heapMiB
-		}
-		if sp.GoGoroutines > peakGoroutines {
-			peakGoroutines = sp.GoGoroutines
-		}
+		peakHeapMiB = max(peakHeapMiB, heapMiB)
+		peakGoroutines = max(peakGoroutines, sp.GoGoroutines)
 
 		if i > 0 {
 			dt := sp.OffsetSec - samples[i-1].OffsetSec
@@ -493,91 +548,26 @@ func SummarizeSamples(started, ended time.Time, samples []ResourceSample) Resour
 				} else if sp.Parent.CPUUsec >= samples[i-1].Parent.CPUUsec {
 					dUsec = sp.Parent.CPUUsec - samples[i-1].Parent.CPUUsec
 				}
-				vcpu := (float64(dUsec) / 1e6) / dt
-				if vcpu > peakVCPU {
-					peakVCPU = vcpu
-				}
+				peakVCPU = max(peakVCPU, (float64(dUsec)/1e6)/dt)
 			}
 		}
 	}
 
 	n := float64(len(samples))
-	var avgVCPU, userVCPU, sysVCPU, throttledPct float64
-	if last.CgroupAvailable && first.CgroupAvailable && last.CgroupCPUUsageUsec >= first.CgroupCPUUsageUsec {
-		avgVCPU = (float64(last.CgroupCPUUsageUsec-first.CgroupCPUUsageUsec) / 1e6) / durSec
-		if last.CgroupCPUUserUsec >= first.CgroupCPUUserUsec {
-			userVCPU = (float64(last.CgroupCPUUserUsec-first.CgroupCPUUserUsec) / 1e6) / durSec
-		}
-		if last.CgroupCPUSystemUsec >= first.CgroupCPUSystemUsec {
-			sysVCPU = (float64(last.CgroupCPUSystemUsec-first.CgroupCPUSystemUsec) / 1e6) / durSec
-		}
-		if last.CgroupCPUThrottledUsec >= first.CgroupCPUThrottledUsec {
-			throttledPct = ((float64(last.CgroupCPUThrottledUsec-first.CgroupCPUThrottledUsec) / 1e6) / durSec) * 100.0
-		}
-	}
-
+	avgVCPU, userVCPU, sysVCPU, throttledPct := summarizeCgroupCPU(first, last, durSec)
 	var parentVCPU float64
 	if last.Parent.CPUUsec >= first.Parent.CPUUsec {
 		parentVCPU = (float64(last.Parent.CPUUsec-first.Parent.CPUUsec) / 1e6) / durSec
 	}
-
-	var childTotalVCPU float64
-	childOut := make(map[string]ChildSummary, len(childrenByComm))
-	for comm, tr := range childrenByComm {
-		var commUsec uint64
-		for pid, endCPU := range tr.lastCPU {
-			startCPU := tr.firstCPU[pid]
-			if endCPU >= startCPU {
-				commUsec += endCPU - startCPU
-			}
-		}
-		vcpu := (float64(commUsec) / 1e6) / durSec
-		childTotalVCPU += vcpu
-		denom := float64(max(1, tr.samples))
-		childOut[comm] = ChildSummary{
-			Comm:        comm,
-			AvgVCPU:     round3(vcpu),
-			AvgRSSMiB:   round3(tr.sumRSS / denom),
-			PeakRSSMiB:  round3(tr.peakRSS),
-			AvgPSSMiB:   round3(tr.sumPSS / denom),
-			PeakPSSMiB:  round3(tr.peakPSS),
-			SampleCount: tr.samples,
-		}
-	}
-
+	childOut, childTotalVCPU := summarizeChildren(childrenByComm, durSec)
 	if !last.CgroupAvailable {
 		avgVCPU = parentVCPU + childTotalVCPU
 	}
-	if peakVCPU < avgVCPU {
-		peakVCPU = avgVCPU
-	}
+	peakVCPU = max(peakVCPU, avgVCPU)
 
-	var gcVCPU, goUserVCPU float64
-	if last.GoGCCPUSeconds >= first.GoGCCPUSeconds {
-		gcVCPU = (last.GoGCCPUSeconds - first.GoGCCPUSeconds) / durSec
-	}
-	if last.GoUserCPUSeconds >= first.GoUserCPUSeconds {
-		goUserVCPU = (last.GoUserCPUSeconds - first.GoUserCPUSeconds) / durSec
-	}
-	var gcShare float64
-	if parentVCPU > 0 {
-		gcShare = gcVCPU / parentVCPU
-	} else if (gcVCPU + goUserVCPU) > 0 {
-		gcShare = gcVCPU / (gcVCPU + goUserVCPU)
-	}
-	var gcCyclesDelta uint64
-	if last.GoGCCycles >= first.GoGCCycles {
-		gcCyclesDelta = last.GoGCCycles - first.GoGCCycles
-	}
-
+	gcVCPU, goUserVCPU, gcShare, gcCyclesDelta := summarizeGoGC(first, last, durSec, parentVCPU)
 	avgMemMiB := sumMemMiB / n
-	endMemMiB := bytesToMiB(last.CgroupMemCurrentBytes)
-	if !last.CgroupAvailable {
-		endMemMiB = last.Parent.PSSMiB
-		for _, ch := range last.Children {
-			endMemMiB += ch.PSSMiB
-		}
-	}
+	endMemMiB := sampleMemMiB(last, false)
 	cpuUSD := avgVCPU * RailwayMonthlyUSDPerVCPU
 	memUSD := (avgMemMiB / 1024.0) * RailwayMonthlyUSDPerGB
 

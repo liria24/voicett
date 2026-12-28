@@ -248,14 +248,7 @@ func validateOptionalHTTPSURL(raw, field string) (string, error) {
 }
 
 func validateChangelogSnowflake(raw, field string) (string, error) {
-	v := strings.TrimSpace(raw)
-	if v == "" {
-		return "", nil
-	}
-	if !snowflakeDigitsPattern.MatchString(v) {
-		return "", fmt.Errorf("%w: %s must be a valid Discord ID", ErrChangelogInvalidInput, field)
-	}
-	return v, nil
+	return validateOptionalSnowflake(raw, field, ErrChangelogInvalidInput)
 }
 
 func resolveUnifiedVersion(version, slug string) (string, error) {

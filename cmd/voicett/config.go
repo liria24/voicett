@@ -70,31 +70,74 @@ type AppConfig struct {
 	LogLevel                 slog.Level
 }
 
+type envParser struct {
+	err error
+}
+
+func (p *envParser) check(err error) {
+	if p.err == nil && err != nil {
+		p.err = err
+	}
+}
+
+func (p *envParser) intRange(key string, def, minV, maxV int) int {
+	if p.err != nil {
+		return 0
+	}
+	v, err := parseIntRangeEnv(key, def, minV, maxV)
+	p.check(err)
+	return v
+}
+
+func (p *envParser) positiveInt(key string, def int) int {
+	if p.err != nil {
+		return 0
+	}
+	v, err := parsePositiveIntEnv(key, def)
+	p.check(err)
+	return v
+}
+
+func (p *envParser) duration(key string, def time.Duration) time.Duration {
+	if p.err != nil {
+		return 0
+	}
+	v, err := parseDurationEnv(key, def)
+	p.check(err)
+	return v
+}
+
+func (p *envParser) optionalDuration(key string) time.Duration {
+	if p.err != nil {
+		return 0
+	}
+	v, err := parseOptionalDurationEnv(key)
+	p.check(err)
+	return v
+}
+
 func LoadConfig() (AppConfig, error) {
 	port := envOr("PORT", "8080")
 	if !strings.Contains(port, ":") {
 		port = ":" + port
 	}
 
-	var (
-		ownerGuildID snowflake.ID
-		err          error
-	)
+	var p envParser
+	var ownerGuildID snowflake.ID
 	if raw := strings.TrimSpace(os.Getenv("OWNER_GUILD_ID")); raw != "" {
-		ownerGuildID, err = snowflake.Parse(raw)
+		id, err := snowflake.Parse(raw)
 		if err != nil {
-			return AppConfig{}, fmt.Errorf("OWNER_GUILD_ID: %w", err)
+			p.check(fmt.Errorf("OWNER_GUILD_ID: %w", err))
+		} else {
+			ownerGuildID = id
 		}
 	}
 	ownerUsers, err := parseSnowflakeList(os.Getenv("OWNER_USER_IDS"))
 	if err != nil {
-		return AppConfig{}, fmt.Errorf("OWNER_USER_IDS: %w", err)
+		p.check(fmt.Errorf("OWNER_USER_IDS: %w", err))
 	}
 
-	ojtConcurrency, err := parseIntRangeEnv("OPEN_JTALK_MAX_CONCURRENCY", 2, 1, 4)
-	if err != nil {
-		return AppConfig{}, err
-	}
+	ojtConcurrency := p.intRange("OPEN_JTALK_MAX_CONCURRENCY", 2, 1, 4)
 
 	vvURL := strings.TrimSpace(os.Getenv("VOICEVOX_URL"))
 	vvMode := strings.ToLower(strings.TrimSpace(os.Getenv("VOICEVOX_MODE")))
@@ -107,7 +150,7 @@ func LoadConfig() (AppConfig, error) {
 		}
 	case speech.VoicevoxModeEmbedded, speech.VoicevoxModeRemote:
 	default:
-		return AppConfig{}, fmt.Errorf("invalid VOICEVOX_MODE %q (expected embedded or remote)", vvMode)
+		p.check(fmt.Errorf("invalid VOICEVOX_MODE %q (expected embedded or remote)", vvMode))
 	}
 
 	vvTier := speech.DefaultVoicevoxVVMTier
@@ -121,62 +164,25 @@ func LoadConfig() (AppConfig, error) {
 		case "commercial", "full":
 			vvTier = normalized
 		default:
-			return AppConfig{}, fmt.Errorf("invalid VOICEVOX_VVM_TIER %q (expected empty, commercial, or full)", raw)
+			p.check(fmt.Errorf("invalid VOICEVOX_VVM_TIER %q (expected empty, commercial, or full)", raw))
 		}
 	}
 
-	vvMaxRSSMB, err := parsePositiveIntEnv("VOICEVOX_MAX_RSS_MB", speech.DefaultVoicevoxMaxRSSMB)
-	if err != nil {
-		return AppConfig{}, err
-	}
-
+	vvMaxRSSMB := p.positiveInt("VOICEVOX_MAX_RSS_MB", speech.DefaultVoicevoxMaxRSSMB)
 	vvThreadsRaw, vvThreadsPresent := os.LookupEnv("VOICEVOX_THREADS")
 	vvThreadsSet := vvThreadsPresent && strings.TrimSpace(vvThreadsRaw) != ""
-	vvThreads, err := parseIntRangeEnv("VOICEVOX_THREADS", speech.DefaultVoicevoxThreads, 1, speech.MaxVoicevoxThreads)
-	if err != nil {
-		return AppConfig{}, err
-	}
+	vvThreads := p.intRange("VOICEVOX_THREADS", speech.DefaultVoicevoxThreads, 1, speech.MaxVoicevoxThreads)
+	vvMaxConc := p.intRange("VOICEVOX_MAX_CONCURRENCY", speech.DefaultVoicevoxMaxConcurrency, 1, 4)
+	vvMaxWorkers := p.intRange("VOICEVOX_MAX_WORKERS", speech.DefaultVoicevoxMaxWorkers, 1, speech.MaxVoicevoxWorkers)
+	vvIdleTTL := p.duration("VOICEVOX_IDLE_TTL", speech.DefaultVoicevoxIdleTTL)
+	vvStopGrace := p.duration("VOICEVOX_STOP_GRACE", speech.DefaultVoicevoxStopGrace)
 
-	vvMaxConc, err := parseIntRangeEnv("VOICEVOX_MAX_CONCURRENCY", speech.DefaultVoicevoxMaxConcurrency, 1, 4)
-	if err != nil {
-		return AppConfig{}, err
-	}
+	ojtIdleTTL := p.duration("OPEN_JTALK_IDLE_TTL", speech.DefaultOpenJTalkIdleTTL)
+	ojtStopGrace := p.duration("OPEN_JTALK_STOP_GRACE", speech.DefaultOpenJTalkStopGrace)
 
-	vvMaxWorkers, err := parseIntRangeEnv("VOICEVOX_MAX_WORKERS", speech.DefaultVoicevoxMaxWorkers, 1, speech.MaxVoicevoxWorkers)
-	if err != nil {
-		return AppConfig{}, err
-	}
-
-	vvIdleTTL, err := parseDurationEnv("VOICEVOX_IDLE_TTL", speech.DefaultVoicevoxIdleTTL)
-	if err != nil {
-		return AppConfig{}, err
-	}
-	vvStopGrace, err := parseDurationEnv("VOICEVOX_STOP_GRACE", speech.DefaultVoicevoxStopGrace)
-	if err != nil {
-		return AppConfig{}, err
-	}
-
-	ojtIdleTTL, err := parseDurationEnv("OPEN_JTALK_IDLE_TTL", speech.DefaultOpenJTalkIdleTTL)
-	if err != nil {
-		return AppConfig{}, err
-	}
-	ojtStopGrace, err := parseDurationEnv("OPEN_JTALK_STOP_GRACE", speech.DefaultOpenJTalkStopGrace)
-	if err != nil {
-		return AppConfig{}, err
-	}
-
-	chibiIdleTTL, err := parseDurationEnv("CHIBI_IDLE_TTL", speech.DefaultChibiIdleTTL)
-	if err != nil {
-		return AppConfig{}, err
-	}
-	chibiStopGrace, err := parseDurationEnv("CHIBI_STOP_GRACE", speech.DefaultChibiStopGrace)
-	if err != nil {
-		return AppConfig{}, err
-	}
-	chibiConcurrency, err := parseIntRangeEnv("CHIBI_MAX_CONCURRENCY", speech.DefaultChibiMaxConc, 1, 4)
-	if err != nil {
-		return AppConfig{}, err
-	}
+	chibiIdleTTL := p.duration("CHIBI_IDLE_TTL", speech.DefaultChibiIdleTTL)
+	chibiStopGrace := p.duration("CHIBI_STOP_GRACE", speech.DefaultChibiStopGrace)
+	chibiConcurrency := p.intRange("CHIBI_MAX_CONCURRENCY", speech.DefaultChibiMaxConc, 1, 4)
 
 	oidcIssuer := strings.TrimSpace(os.Getenv("OIDC_ISSUER"))
 	oidcAudience := strings.TrimSpace(os.Getenv("OIDC_AUDIENCE"))
@@ -184,26 +190,20 @@ func LoadConfig() (AppConfig, error) {
 	oidcAllowedSubjects := parseCSV(os.Getenv("OIDC_ALLOWED_SUBJECTS"))
 	oidcAllowStaticBearer := parseBoolEnvDefault(os.Getenv("OIDC_ALLOW_STATIC_BEARER"), false)
 	if oidcIssuer != "" {
-		if err := validateHTTPURL(oidcIssuer, "OIDC_ISSUER"); err != nil {
-			return AppConfig{}, err
-		}
+		p.check(validateHTTPURL(oidcIssuer, "OIDC_ISSUER"))
 		if oidcJWKSURL != "" {
-			if err := validateHTTPURL(oidcJWKSURL, "OIDC_JWKS_URL"); err != nil {
-				return AppConfig{}, err
-			}
+			p.check(validateHTTPURL(oidcJWKSURL, "OIDC_JWKS_URL"))
 		}
 		if oidcAudience == "" {
-			return AppConfig{}, fmt.Errorf("OIDC_AUDIENCE is required when OIDC_ISSUER is set")
+			p.check(fmt.Errorf("OIDC_AUDIENCE is required when OIDC_ISSUER is set"))
 		}
 		if len(oidcAllowedSubjects) == 0 {
-			return AppConfig{}, fmt.Errorf("OIDC_ALLOWED_SUBJECTS is required when OIDC_ISSUER is set")
+			p.check(fmt.Errorf("OIDC_ALLOWED_SUBJECTS is required when OIDC_ISSUER is set"))
 		}
 	}
 
 	shutdownTimeout := 25 * time.Second
-	if secs, err := parsePositiveIntEnv("RAILWAY_DEPLOYMENT_DRAINING_SECONDS", 0); err != nil {
-		return AppConfig{}, err
-	} else if secs > 0 {
+	if secs := p.positiveInt("RAILWAY_DEPLOYMENT_DRAINING_SECONDS", 0); secs > 0 {
 		total := time.Duration(secs) * time.Second
 		if total > 5*time.Second {
 			shutdownTimeout = total - 5*time.Second
@@ -213,9 +213,7 @@ func LoadConfig() (AppConfig, error) {
 	}
 
 	publicBaseURL := envOr("PUBLIC_BASE_URL", "https://voicett.liria.me")
-	if err := validatePublicBaseURL(publicBaseURL, "PUBLIC_BASE_URL"); err != nil {
-		return AppConfig{}, err
-	}
+	p.check(validatePublicBaseURL(publicBaseURL, "PUBLIC_BASE_URL"))
 
 	dataDir := envOr("DATA_DIR", "./data")
 	vvLazyCacheDir := strings.TrimSpace(os.Getenv("VOICEVOX_LAZY_CACHE_DIR"))
@@ -223,13 +221,11 @@ func LoadConfig() (AppConfig, error) {
 		vvLazyCacheDir = filepath.Join(dataDir, "voicevox", "models")
 	}
 
-	devIdleShutdown, err := parseOptionalDurationEnv("DEV_IDLE_SHUTDOWN")
-	if err != nil {
-		return AppConfig{}, err
-	}
-	devMaxUptime, err := parseOptionalDurationEnv("DEV_MAX_UPTIME")
-	if err != nil {
-		return AppConfig{}, err
+	devIdleShutdown := p.optionalDuration("DEV_IDLE_SHUTDOWN")
+	devMaxUptime := p.optionalDuration("DEV_MAX_UPTIME")
+
+	if p.err != nil {
+		return AppConfig{}, p.err
 	}
 
 	return AppConfig{
@@ -409,20 +405,25 @@ func parsePositiveIntEnv(key string, def int) (int, error) {
 	return v, nil
 }
 
+func parseDurationValue(key, raw string) (time.Duration, error) {
+	if secs, err := strconv.Atoi(raw); err == nil {
+		return time.Duration(secs) * time.Second, nil
+	}
+	d, err := time.ParseDuration(raw)
+	if err != nil {
+		return 0, fmt.Errorf("invalid %s %q: %w", key, raw, err)
+	}
+	return d, nil
+}
+
 func parseDurationEnv(key string, def time.Duration) (time.Duration, error) {
 	raw := strings.TrimSpace(os.Getenv(key))
 	if raw == "" {
 		return def, nil
 	}
-	var d time.Duration
-	if secs, err := strconv.Atoi(raw); err == nil {
-		d = time.Duration(secs) * time.Second
-	} else {
-		var parseErr error
-		d, parseErr = time.ParseDuration(raw)
-		if parseErr != nil {
-			return 0, fmt.Errorf("invalid %s %q: %w", key, raw, parseErr)
-		}
+	d, err := parseDurationValue(key, raw)
+	if err != nil {
+		return 0, err
 	}
 	if d <= 0 {
 		return 0, fmt.Errorf("invalid %s %q: must be positive", key, raw)
@@ -439,15 +440,9 @@ func parseOptionalDurationEnv(key string) (time.Duration, error) {
 	case "0", "0s", "off", "false", "disabled":
 		return 0, nil
 	}
-	var d time.Duration
-	if secs, err := strconv.Atoi(raw); err == nil {
-		d = time.Duration(secs) * time.Second
-	} else {
-		var parseErr error
-		d, parseErr = time.ParseDuration(raw)
-		if parseErr != nil {
-			return 0, fmt.Errorf("invalid %s %q: %w", key, raw, parseErr)
-		}
+	d, err := parseDurationValue(key, raw)
+	if err != nil {
+		return 0, err
 	}
 	if d < 0 {
 		return 0, fmt.Errorf("invalid %s %q: must be non-negative", key, raw)
@@ -468,20 +463,25 @@ func parseLogLevel(raw string) slog.Level {
 	}
 }
 
-func validateHTTPURL(raw, field string) error {
+func parseHTTPURL(raw, field string) (*url.URL, error) {
 	u, err := url.Parse(raw)
 	if err != nil || (u.Scheme != "https" && u.Scheme != "http") || u.Host == "" {
-		return fmt.Errorf("invalid %s %q", field, raw)
+		return nil, fmt.Errorf("invalid %s %q", field, raw)
 	}
-	return nil
+	return u, nil
+}
+
+func validateHTTPURL(raw, field string) error {
+	_, err := parseHTTPURL(raw, field)
+	return err
 }
 
 func validatePublicBaseURL(raw, field string) error {
 	if strings.IndexFunc(raw, func(r rune) bool { return r <= ' ' || r == 0x7f }) >= 0 {
 		return fmt.Errorf("invalid %s %q", field, raw)
 	}
-	u, err := url.Parse(raw)
-	if err != nil || (u.Scheme != "https" && u.Scheme != "http") || u.Host == "" || u.User != nil || u.RawQuery != "" || u.Fragment != "" {
+	u, err := parseHTTPURL(raw, field)
+	if err != nil || u.User != nil || u.RawQuery != "" || u.Fragment != "" {
 		return fmt.Errorf("invalid %s %q", field, raw)
 	}
 	return nil
