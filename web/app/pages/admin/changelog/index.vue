@@ -20,6 +20,11 @@ import {
 import { formatDateTime, formatNumber } from "~~/shared/utils/format";
 
 import { adminClientCache } from "~/utils/admin-cache";
+import {
+    ADMIN_CACHE_TTLS,
+    ADMIN_DEDUP_KEYS,
+    readAdminResponseError,
+} from "~/utils/admin-resources";
 
 definePageMeta({
     auth: "user",
@@ -28,8 +33,6 @@ definePageMeta({
 useHead({
     title: "Changelog - voicett",
 });
-
-const CHANGELOG_CACHE_TTL_MS = 15_000;
 
 interface ChangelogNotice {
     text: string;
@@ -70,10 +73,10 @@ const { data: initialChangelog, pending: initialPending } =
     await useAsyncData<AdminChangelogListResponse | null>(
         "admin-changelog-all",
         () =>
-            adminClientCache.isChangelogFresh("all", CHANGELOG_CACHE_TTL_MS)
+            adminClientCache.isChangelogFresh("all", ADMIN_CACHE_TTLS.changelog)
                 ? Promise.resolve(adminClientCache.getChangelog("all"))
                 : adminClientCache
-                      .dedup("changelog:all:100", () =>
+                      .dedup(ADMIN_DEDUP_KEYS.changelog("all"), () =>
                           reqFetch<AdminChangelogListResponse>("/api/admin/changelog", {
                               query: { status: "all", limit: 100 },
                           }),
@@ -100,7 +103,7 @@ function applyInitialChangelog(next: AdminChangelogListResponse | null | undefin
     }
     seedClientCache(
         next,
-        () => adminClientCache.isChangelogFresh("all", CHANGELOG_CACHE_TTL_MS),
+        () => adminClientCache.isChangelogFresh("all", ADMIN_CACHE_TTLS.changelog),
         (v) => adminClientCache.setChangelog("all", v),
     );
 }
@@ -228,14 +231,10 @@ async function handleGenerateSubmit(): Promise<void> {
             return;
         }
         if (!res.ok) {
-            const errBody = (await res.json().catch(() => null)) as {
-                message?: string;
-                data?: { message?: string };
-            } | null;
-            generateError.value =
-                errBody?.data?.message ||
-                errBody?.message ||
-                "Unable to start GitHub Actions draft workflow.";
+            generateError.value = await readAdminResponseError(
+                res,
+                "Unable to start GitHub Actions draft workflow.",
+            );
             return;
         }
         const dispatched = (await res.json()) as AdminChangelogGenerateResponse;
@@ -262,7 +261,7 @@ async function loadChangelog(filter: ChangelogFilter, force = false): Promise<vo
     const cached = adminClientCache.getChangelog(filter);
     data.value = cached;
 
-    if (!force && cached && adminClientCache.isChangelogFresh(filter, CHANGELOG_CACHE_TTL_MS)) {
+    if (!force && cached && adminClientCache.isChangelogFresh(filter, ADMIN_CACHE_TTLS.changelog)) {
         filterTask.abort();
         return;
     }
@@ -359,8 +358,10 @@ async function setEntryStatus(
                 return;
             }
             if (!res.ok) {
-                const errBody = (await res.json().catch(() => null)) as { message?: string } | null;
-                errorMessage.value = errBody?.message ?? "Failed to update changelog status.";
+                errorMessage.value = await readAdminResponseError(
+                    res,
+                    "Failed to update changelog status.",
+                );
                 return;
             }
             const updated = (await res.json()) as AdminChangelogMutationResponse;
@@ -401,9 +402,10 @@ async function resyncExternal(item: AdminChangelogItem): Promise<void> {
                 return;
             }
             if (!res.ok) {
-                const errBody = (await res.json().catch(() => null)) as { message?: string } | null;
-                errorMessage.value =
-                    errBody?.message ?? "Failed to resync changelog entry externally.";
+                errorMessage.value = await readAdminResponseError(
+                    res,
+                    "Failed to resync changelog entry externally.",
+                );
                 return;
             }
             const result = (await res.json()) as AdminChangelogResyncResponse;
@@ -444,8 +446,10 @@ async function deleteEntry(item: AdminChangelogItem): Promise<void> {
                 return;
             }
             if (!res.ok) {
-                const errBody = (await res.json().catch(() => null)) as { message?: string } | null;
-                errorMessage.value = errBody?.message ?? "Failed to delete changelog entry.";
+                errorMessage.value = await readAdminResponseError(
+                    res,
+                    "Failed to delete changelog entry.",
+                );
                 return;
             }
             const deleted = (await res.json()) as AdminChangelogDeleteResponse;
@@ -480,7 +484,7 @@ onMounted(() => {
     if (
         !initialPending.value &&
         (!data.value ||
-            !adminClientCache.isChangelogFresh(selectedFilter.value, CHANGELOG_CACHE_TTL_MS))
+            !adminClientCache.isChangelogFresh(selectedFilter.value, ADMIN_CACHE_TTLS.changelog))
     ) {
         void loadChangelog(selectedFilter.value, false);
     }

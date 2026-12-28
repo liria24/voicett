@@ -1,5 +1,4 @@
 <script setup lang="ts">
-import type { ChartSeries, ChartVerticalMarker } from "~~/shared/types/dashboard";
 import type {
     InfraHttpLogEntry,
     InfraHttpStatusClass,
@@ -17,6 +16,7 @@ import {
     formatRelativeTime,
 } from "~~/shared/utils/format";
 
+import type { CoreLoad1hModel } from "~/composables/useInfraData";
 import {
     HTTP_STATUS_OPTIONS,
     LOG_LEVEL_OPTIONS,
@@ -26,6 +26,14 @@ import { httpStatusTextClass, logLevelLabel, logLevelTextClass } from "~/utils/i
 
 const INITIAL_RENDER_LIMIT = 300;
 const BOTTOM_SNAP_THRESHOLD_PX = 48;
+
+const EMPTY_CORE_LOAD: CoreLoad1hModel = {
+    labels: [],
+    series: [],
+    markers: [],
+    loading: false,
+    summary: null,
+};
 
 const props = defineProps<{
     coreConfigured: boolean;
@@ -53,15 +61,7 @@ const props = defineProps<{
     snapshotNowMs?: number;
     showLoadStrip?: boolean;
     loadStripOpen?: boolean;
-    loadLabels?: string[];
-    loadSeries?: ChartSeries[];
-    loadMarkers?: ChartVerticalMarker[];
-    loadLoading?: boolean;
-    loadSummary?: {
-        latestCpu: number | null;
-        latestMemMb: number | null;
-        peakMemMb: number | null;
-    } | null;
+    coreLoad?: CoreLoad1hModel;
 }>();
 
 const emit = defineEmits<{
@@ -79,11 +79,9 @@ const emit = defineEmits<{
 
 const viewportRef = ref<HTMLElement | null>(null);
 const expandedIds = shallowRef<ReadonlySet<string>>(new Set());
-const copiedId = ref<string | null>(null);
+const { copiedKey: copiedId, copy: copyToClipboard } = useTimedClipboard(1_600);
 const showAllBuffered = ref(false);
 const followTail = ref(true);
-
-let copyResetTimer: ReturnType<typeof setTimeout> | null = null;
 
 const deploymentOptions = computed(() =>
     props.deployments.map((dep, idx) => {
@@ -134,23 +132,8 @@ function toggleExpanded(id: string): void {
     expandedIds.value = next;
 }
 
-async function copyEntryJson(id: string, payload: unknown): Promise<void> {
-    if (typeof navigator === "undefined" || !navigator.clipboard) {
-        return;
-    }
-    try {
-        await navigator.clipboard.writeText(JSON.stringify(payload, null, 2));
-        copiedId.value = id;
-        if (copyResetTimer !== null) {
-            clearTimeout(copyResetTimer);
-        }
-        copyResetTimer = setTimeout(() => {
-            copyResetTimer = null;
-            copiedId.value = null;
-        }, 1600);
-    } catch {
-        // Ignore restricted clipboard environments.
-    }
+function copyEntryJson(id: string, payload: unknown): void {
+    void copyToClipboard(id, JSON.stringify(payload, null, 2));
 }
 
 function handleScroll(): void {
@@ -223,13 +206,6 @@ function clearAllFilters(): void {
     }
 }
 
-onBeforeUnmount(() => {
-    if (copyResetTimer !== null) {
-        clearTimeout(copyResetTimer);
-        copyResetTimer = null;
-    }
-});
-
 const liveButtonLabel = computed(() => {
     if (!props.liveEnabled) {
         return "Live";
@@ -251,6 +227,62 @@ function formatDurationMs(ms: number | null): string {
         return `${(ms / 1000).toFixed(2)}s`;
     }
     return `${Math.round(ms)} ms`;
+}
+
+interface HttpDetailField {
+    key: string;
+    label: string;
+    value: string;
+    wide?: boolean;
+    nowrap?: boolean;
+    errorTone?: boolean;
+}
+
+function buildHttpDetailFields(row: InfraHttpLogEntry): HttpDetailField[] {
+    const fields: HttpDetailField[] = [];
+    if (row.request_id) {
+        fields.push({
+            key: "request_id",
+            label: "request_id",
+            value: row.request_id,
+            nowrap: true,
+        });
+    }
+    if (row.host) {
+        fields.push({ key: "host", label: "host", value: row.host });
+    }
+    if (row.upstream_duration_ms !== null) {
+        fields.push({
+            key: "upstream",
+            label: "upstream",
+            value: formatDurationMs(row.upstream_duration_ms),
+            nowrap: true,
+        });
+    }
+    if (row.src_ip) {
+        fields.push({ key: "src_ip", label: "src_ip", value: row.src_ip, nowrap: true });
+    }
+    if (row.client_ua) {
+        fields.push({ key: "client_ua", label: "user_agent", value: row.client_ua, wide: true });
+    }
+    if (row.upstream_errors) {
+        fields.push({
+            key: "upstream_errors",
+            label: "upstream_errors",
+            value: row.upstream_errors,
+            wide: true,
+            errorTone: true,
+        });
+    }
+    if (row.response_details) {
+        fields.push({
+            key: "response_details",
+            label: "details",
+            value: row.response_details,
+            wide: true,
+        });
+    }
+    return fields;
 }
 </script>
 
@@ -349,13 +381,8 @@ function formatDurationMs(ms: number | null): string {
                     >
                         <span
                             v-if="liveEnabled && streamMode === 'sse'"
-                            class="relative inline-flex size-2 shrink-0"
-                        >
-                            <span
-                                class="voicett-status-ping absolute inline-flex h-full w-full rounded-full bg-emerald-400"
-                            />
-                            <span class="relative inline-flex size-2 rounded-full bg-emerald-400" />
-                        </span>
+                            class="size-2 shrink-0 rounded-full bg-emerald-400"
+                        />
                         <span
                             v-else
                             class="size-1.5 shrink-0 rounded-full"
@@ -378,13 +405,8 @@ function formatDurationMs(ms: number | null): string {
             v-if="showLoadStrip"
             :open="Boolean(loadStripOpen)"
             :time-zone-label="timeZoneLabel"
-            :labels="loadLabels ?? []"
-            :series="loadSeries ?? []"
-            :markers="loadMarkers ?? []"
-            :loading="Boolean(loadLoading)"
+            :load="coreLoad ?? EMPTY_CORE_LOAD"
             :live-synced="liveEnabled && (streamMode === 'sse' || streamMode === 'polling')"
-            :summary="loadSummary ?? null"
-            :flush="true"
             @update:open="emit('update:loadStripOpen', $event)"
         />
 
@@ -600,98 +622,32 @@ function formatDurationMs(ms: number | null): string {
                                                 <dl
                                                     class="grid grid-cols-1 gap-x-6 gap-y-1.5 sm:grid-cols-2"
                                                 >
-                                                    <div v-if="row.request_id">
+                                                    <div
+                                                        v-for="field in buildHttpDetailFields(row)"
+                                                        :key="field.key"
+                                                        :class="field.wide ? 'sm:col-span-2' : ''"
+                                                    >
                                                         <dt
-                                                            class="inline text-neutral-500 dark:text-neutral-400"
+                                                            class="inline"
+                                                            :class="
+                                                                field.errorTone
+                                                                    ? 'text-rose-700 dark:text-rose-400'
+                                                                    : 'text-neutral-500 dark:text-neutral-400'
+                                                            "
                                                         >
-                                                            request_id:
-                                                        </dt>
-                                                        <dd
-                                                            class="ms-1.5 inline whitespace-nowrap text-neutral-900 dark:text-neutral-100"
-                                                        >
-                                                            {{ row.request_id }}
-                                                        </dd>
-                                                    </div>
-                                                    <div v-if="row.host">
-                                                        <dt
-                                                            class="inline text-neutral-500 dark:text-neutral-400"
-                                                        >
-                                                            host:
+                                                            {{ field.label }}:
                                                         </dt>
                                                         <dd
                                                             class="ms-1.5 inline text-neutral-900 dark:text-neutral-100"
+                                                            :class="
+                                                                field.wide
+                                                                    ? 'break-all'
+                                                                    : field.nowrap
+                                                                      ? 'whitespace-nowrap'
+                                                                      : ''
+                                                            "
                                                         >
-                                                            {{ row.host }}
-                                                        </dd>
-                                                    </div>
-                                                    <div v-if="row.upstream_duration_ms !== null">
-                                                        <dt
-                                                            class="inline text-neutral-500 dark:text-neutral-400"
-                                                        >
-                                                            upstream:
-                                                        </dt>
-                                                        <dd
-                                                            class="ms-1.5 inline whitespace-nowrap text-neutral-900 dark:text-neutral-100"
-                                                        >
-                                                            {{
-                                                                formatDurationMs(
-                                                                    row.upstream_duration_ms,
-                                                                )
-                                                            }}
-                                                        </dd>
-                                                    </div>
-                                                    <div v-if="row.src_ip">
-                                                        <dt
-                                                            class="inline text-neutral-500 dark:text-neutral-400"
-                                                        >
-                                                            src_ip:
-                                                        </dt>
-                                                        <dd
-                                                            class="ms-1.5 inline whitespace-nowrap text-neutral-900 dark:text-neutral-100"
-                                                        >
-                                                            {{ row.src_ip }}
-                                                        </dd>
-                                                    </div>
-                                                    <div v-if="row.client_ua" class="sm:col-span-2">
-                                                        <dt
-                                                            class="inline text-neutral-500 dark:text-neutral-400"
-                                                        >
-                                                            user_agent:
-                                                        </dt>
-                                                        <dd
-                                                            class="ms-1.5 inline break-all text-neutral-900 dark:text-neutral-100"
-                                                        >
-                                                            {{ row.client_ua }}
-                                                        </dd>
-                                                    </div>
-                                                    <div
-                                                        v-if="row.upstream_errors"
-                                                        class="sm:col-span-2"
-                                                    >
-                                                        <dt
-                                                            class="inline text-rose-700 dark:text-rose-400"
-                                                        >
-                                                            upstream_errors:
-                                                        </dt>
-                                                        <dd
-                                                            class="ms-1.5 inline break-all text-neutral-900 dark:text-neutral-100"
-                                                        >
-                                                            {{ row.upstream_errors }}
-                                                        </dd>
-                                                    </div>
-                                                    <div
-                                                        v-if="row.response_details"
-                                                        class="sm:col-span-2"
-                                                    >
-                                                        <dt
-                                                            class="inline text-neutral-500 dark:text-neutral-400"
-                                                        >
-                                                            details:
-                                                        </dt>
-                                                        <dd
-                                                            class="ms-1.5 inline break-all text-neutral-900 dark:text-neutral-100"
-                                                        >
-                                                            {{ row.response_details }}
+                                                            {{ field.value }}
                                                         </dd>
                                                     </div>
                                                 </dl>

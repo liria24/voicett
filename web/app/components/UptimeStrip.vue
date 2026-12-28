@@ -31,140 +31,27 @@ const windowOptions: readonly SegmentedOption<UptimeWindow>[] = [
 ];
 
 const { timeZone } = useAdminTimeZone();
-const hoverIndex = ref<number | null>(null);
-const pinnedIndex = ref<number | null>(null);
 const barsContainerRef = ref<HTMLElement | null>(null);
-let cachedBarsRect: { left: number; width: number } | null = null;
-let resizeObserver: ResizeObserver | null = null;
-
-function syncBarsRect(): { left: number; width: number } | null {
-    const el = barsContainerRef.value;
-    if (!el) {
-        cachedBarsRect = null;
-        return null;
-    }
-    const rect = el.getBoundingClientRect();
-    cachedBarsRect = rect.width > 0 ? { left: rect.left, width: rect.width } : null;
-    return cachedBarsRect;
-}
-
-function resolveIndexFromClientX(clientX: number): number | null {
-    const count = buckets.value.length;
-    if (count === 0) {
-        return null;
-    }
-    const rect = cachedBarsRect ?? syncBarsRect();
-    if (!rect || rect.width <= 0) {
-        return null;
-    }
-    const ratio = (clientX - rect.left) / rect.width;
-    return Math.min(count - 1, Math.max(0, Math.floor(ratio * count)));
-}
-
-function onBarsPointerEnter(): void {
-    syncBarsRect();
-}
-
-function onBarsPointerLeave(): void {
-    hoverIndex.value = pinnedIndex.value;
-    cachedBarsRect = null;
-}
-
-function onBarsPointerMove(event: PointerEvent): void {
-    if (event.pointerType === "touch") {
-        return;
-    }
-    const idx = resolveIndexFromClientX(event.clientX);
-    if (idx !== null && hoverIndex.value !== idx) {
-        hoverIndex.value = idx;
-    }
-}
-
-function onBarsClick(event: MouseEvent): void {
-    const idx = resolveIndexFromClientX(event.clientX);
-    if (idx === null) {
-        pinnedIndex.value = null;
-        hoverIndex.value = null;
-        return;
-    }
-    if (pinnedIndex.value === idx) {
-        pinnedIndex.value = null;
-        hoverIndex.value = null;
-    } else {
-        pinnedIndex.value = idx;
-        hoverIndex.value = idx;
-    }
-}
-
-function onBarsKeyDown(event: KeyboardEvent): void {
-    const count = buckets.value.length;
-    if (count === 0) {
-        return;
-    }
-    const cur = hoverIndex.value ?? count - 1;
-    let next: number;
-    if (event.key === "ArrowLeft") {
-        next = Math.max(0, cur - 1);
-    } else if (event.key === "ArrowRight") {
-        next = Math.min(count - 1, cur + 1);
-    } else if (event.key === "Home") {
-        next = 0;
-    } else if (event.key === "End") {
-        next = count - 1;
-    } else if (event.key === "Escape") {
-        pinnedIndex.value = null;
-        hoverIndex.value = null;
-        return;
-    } else {
-        return;
-    }
-    event.preventDefault();
-    pinnedIndex.value = next;
-    hoverIndex.value = next;
-}
-
-function onBarsBlur(): void {
-    pinnedIndex.value = null;
-    hoverIndex.value = null;
-}
-
-function bindResizeObserver(): void {
-    resizeObserver?.disconnect();
-    resizeObserver = null;
-    const el = barsContainerRef.value;
-    if (!el || typeof ResizeObserver === "undefined") {
-        return;
-    }
-    resizeObserver = new ResizeObserver(() => {
-        cachedBarsRect = null;
-    });
-    resizeObserver.observe(el);
-}
-
-onMounted(() => {
-    bindResizeObserver();
-});
-
-watch(barsContainerRef, () => {
-    cachedBarsRect = null;
-    bindResizeObserver();
-});
-
-onBeforeUnmount(() => {
-    resizeObserver?.disconnect();
-    resizeObserver = null;
-});
-
-watch(
-    () => props.window,
-    () => {
-        hoverIndex.value = null;
-        pinnedIndex.value = null;
-        cachedBarsRect = null;
-    },
-);
-
 const buckets = computed(() => props.uptime?.buckets ?? []);
+
+const {
+    activeIndex: hoverIndex,
+    onPointerEnter: onBarsPointerEnter,
+    onPointerMove: onBarsPointerMove,
+    onPointerLeave: onBarsPointerLeave,
+    onClick: onBarsClick,
+    onKeyDown: onBarsKeyDown,
+    onBlur: onBarsBlur,
+} = useLinearSlotInteraction({
+    containerRef: barsContainerRef,
+    slotCount: () => buckets.value.length,
+    resetKey: () => props.window,
+    keepHoverOnNullMove: true,
+    resolveIndex: (clientX, rect, count) => {
+        const ratio = (clientX - rect.left) / rect.width;
+        return Math.min(count - 1, Math.max(0, Math.floor(ratio * count)));
+    },
+});
 
 const hoveredBucket = computed<AdminUptimeBucket | null>(() => {
     if (hoverIndex.value === null) {
@@ -179,12 +66,13 @@ const tooltipStyle = computed<CSSProperties>(() => {
         return {};
     }
     const pct = ((hoverIndex.value + 0.5) / count) * 100;
-    if (pct > 62) {
-        const rightPct = Math.min(82, Math.max(0, 100 - pct));
-        return { right: `${rightPct.toFixed(1)}%` };
-    }
-    const leftPct = Math.min(72, Math.max(0, pct));
-    return { left: `${leftPct.toFixed(1)}%` };
+    return computeHorizontalTooltipStyle(pct, {
+        flipThreshold: 62,
+        maxRight: 82,
+        maxLeft: 72,
+        minEdge: 0,
+        offset: 0,
+    });
 });
 
 const startAxisLabel = computed(() => {

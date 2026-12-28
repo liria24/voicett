@@ -6,14 +6,14 @@ import type {
     InfraLogLevel,
     InfraLogsResponse,
     InfraLogSseErrorPayload,
-    InfraLogSseLogsPayload,
-    InfraLogSseReconnectPayload,
     InfraLogStreamMode,
     InfraLogType,
     RailwayDeploymentDetail,
 } from "~~/shared/types/infra";
 import { dedupAndSortLogs, isNewerTimestamp } from "~~/shared/utils/infra-logs";
 
+import { readAdminResponseError } from "~/utils/admin-resources";
+import { consumeInfraLogSseStream } from "~/utils/infra-log-stream";
 import { isDeploymentActiveOrPending } from "~/utils/infra-styles";
 
 const MAX_BUFFERED_ENTRIES = 1_000;
@@ -53,6 +53,19 @@ interface UseInfraLogsOptions {
     onLiveMetricsTick?: () => void;
 }
 
+interface StreamTimers {
+    reconnect: ReturnType<typeof setTimeout> | null;
+    poll: ReturnType<typeof setInterval> | null;
+    metrics: ReturnType<typeof setInterval> | null;
+    visibility: ReturnType<typeof setTimeout> | null;
+    stability: ReturnType<typeof setTimeout> | null;
+    flush: ReturnType<typeof setTimeout> | null;
+}
+
+function freezeEntry<T extends object>(item: T): T {
+    return Object.freeze(item);
+}
+
 export function useInfraLogs(options: UseInfraLogsOptions) {
     const selectedDeploymentId = ref<string>("");
     const logType = ref<InfraLogType>("runtime");
@@ -78,14 +91,17 @@ export function useInfraLogs(options: UseInfraLogsOptions) {
     let streamAbort: AbortController | null = null;
     let streamGeneration = 0;
     let consecutiveSseFailures = 0;
-    let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
-    let pollTimer: ReturnType<typeof setInterval> | null = null;
-    let metricsTimer: ReturnType<typeof setInterval> | null = null;
-    let visibilityTimer: ReturnType<typeof setTimeout> | null = null;
-    let stabilityTimer: ReturnType<typeof setTimeout> | null = null;
-    let flushTimer: ReturnType<typeof setTimeout> | null = null;
     let pausedByVisibility = false;
     let inFlightPoll = false;
+
+    const timers: StreamTimers = {
+        reconnect: null,
+        poll: null,
+        metrics: null,
+        visibility: null,
+        stability: null,
+        flush: null,
+    };
 
     let pendingEntries: InfraLogEntry[] = [];
     let pendingHttpEntries: InfraHttpLogEntry[] = [];
@@ -106,78 +122,60 @@ export function useInfraLogs(options: UseInfraLogsOptions) {
         return Boolean(dep && isDeploymentActiveOrPending(dep.status));
     });
 
-    function clearTimers(): void {
-        if (reconnectTimer !== null) {
-            clearTimeout(reconnectTimer);
-            reconnectTimer = null;
+    function clearTimer(key: keyof StreamTimers): void {
+        if (key === "poll" || key === "metrics") {
+            const handle = timers[key];
+            if (handle !== null) {
+                clearInterval(handle);
+                timers[key] = null;
+            }
+            return;
         }
-        if (pollTimer !== null) {
-            clearInterval(pollTimer);
-            pollTimer = null;
-        }
-        if (metricsTimer !== null) {
-            clearInterval(metricsTimer);
-            metricsTimer = null;
-        }
-        if (visibilityTimer !== null) {
-            clearTimeout(visibilityTimer);
-            visibilityTimer = null;
-        }
-        if (stabilityTimer !== null) {
-            clearTimeout(stabilityTimer);
-            stabilityTimer = null;
-        }
-        if (flushTimer !== null) {
-            clearTimeout(flushTimer);
-            flushTimer = null;
+        const handle = timers[key];
+        if (handle !== null) {
+            clearTimeout(handle);
+            timers[key] = null;
         }
     }
 
-    function freezeEntry<T extends object>(item: T): T {
-        return Object.freeze(item);
+    function clearAllTimers(): void {
+        for (const key of Object.keys(timers) as Array<keyof StreamTimers>) {
+            clearTimer(key);
+        }
+    }
+
+    function flushBuffer<T extends { id: string; timestamp: string }>(
+        target: Ref<readonly T[]>,
+        pending: T[],
+    ): void {
+        if (pending.length === 0) {
+            return;
+        }
+        const batch = pending.splice(0, pending.length);
+        const prevCount = target.value.length;
+        const merged = dedupAndSortLogs(
+            target.value,
+            batch.map((item) => freezeEntry(item)),
+            MAX_BUFFERED_ENTRIES,
+        );
+        if (prevCount + batch.length > MAX_BUFFERED_ENTRIES) {
+            truncated.value = true;
+        }
+        target.value = merged;
     }
 
     function flushPendingBuffers(): void {
-        if (flushTimer !== null) {
-            clearTimeout(flushTimer);
-            flushTimer = null;
-        }
-        if (pendingEntries.length > 0) {
-            const batch = pendingEntries;
-            pendingEntries = [];
-            const prevCount = entries.value.length;
-            const merged = dedupAndSortLogs(
-                entries.value,
-                batch.map((item) => freezeEntry(item)),
-                MAX_BUFFERED_ENTRIES,
-            );
-            if (prevCount + batch.length > MAX_BUFFERED_ENTRIES) {
-                truncated.value = true;
-            }
-            entries.value = merged;
-        }
-        if (pendingHttpEntries.length > 0) {
-            const batch = pendingHttpEntries;
-            pendingHttpEntries = [];
-            const prevCount = httpEntries.value.length;
-            const merged = dedupAndSortLogs(
-                httpEntries.value,
-                batch.map((item) => freezeEntry(item)),
-                MAX_BUFFERED_ENTRIES,
-            );
-            if (prevCount + batch.length > MAX_BUFFERED_ENTRIES) {
-                truncated.value = true;
-            }
-            httpEntries.value = merged;
-        }
+        clearTimer("flush");
+        flushBuffer(entries, pendingEntries);
+        flushBuffer(httpEntries, pendingHttpEntries);
     }
 
     function scheduleFlush(): void {
-        if (flushTimer !== null) {
+        if (timers.flush !== null) {
             return;
         }
-        flushTimer = setTimeout(() => {
-            flushTimer = null;
+        timers.flush = setTimeout(() => {
+            timers.flush = null;
             flushPendingBuffers();
         }, FLUSH_THROTTLE_MS);
     }
@@ -190,7 +188,7 @@ export function useInfraLogs(options: UseInfraLogsOptions) {
         streamAbort?.abort();
         streamAbort = null;
         inFlightPoll = false;
-        clearTimers();
+        clearAllTimers();
         if (stopOptions?.discardPending) {
             pendingEntries = [];
             pendingHttpEntries = [];
@@ -206,10 +204,10 @@ export function useInfraLogs(options: UseInfraLogsOptions) {
     }
 
     function startMetricsSyncTimer(): void {
-        if (metricsTimer !== null || !options.onLiveMetricsTick) {
+        if (timers.metrics !== null || !options.onLiveMetricsTick) {
             return;
         }
-        metricsTimer = setInterval(() => {
+        timers.metrics = setInterval(() => {
             if (
                 liveEnabled.value &&
                 options.isLogsTabActive.value &&
@@ -223,6 +221,14 @@ export function useInfraLogs(options: UseInfraLogsOptions) {
 
     function isDocumentVisible(): boolean {
         return typeof document === "undefined" || !document.hidden;
+    }
+
+    function resumeFreshStream(): void {
+        pausedByVisibility = false;
+        consecutiveSseFailures = 0;
+        streamNotice.value = null;
+        const gen = ++streamGeneration;
+        void openSseStream(gen);
     }
 
     async function loadSnapshot(params?: { append?: boolean; silent?: boolean }): Promise<boolean> {
@@ -243,11 +249,7 @@ export function useInfraLogs(options: UseInfraLogsOptions) {
                 qs.set("filter", activeFilter);
             }
             if (params?.append && lastCursor) {
-                if (activeType === "http") {
-                    qs.set("afterDate", lastCursor);
-                } else {
-                    qs.set("startDate", lastCursor);
-                }
+                qs.set(activeType === "http" ? "afterDate" : "startDate", lastCursor);
             }
             const res = await fetch(`/api/admin/infra/logs?${qs.toString()}`, { signal });
             if (handleAuthFailure(res)) {
@@ -255,8 +257,9 @@ export function useInfraLogs(options: UseInfraLogsOptions) {
                 return null;
             }
             if (!res.ok) {
-                const errJson = (await res.json().catch(() => null)) as { message?: string } | null;
-                throw new Error(errJson?.message ?? `Failed to load logs (HTTP ${res.status}).`);
+                throw new Error(
+                    await readAdminResponseError(res, `Failed to load logs (HTTP ${res.status}).`),
+                );
             }
             return (await res.json()) as InfraLogsResponse;
         };
@@ -331,25 +334,19 @@ export function useInfraLogs(options: UseInfraLogsOptions) {
         }
         streamAbort?.abort();
         streamAbort = new AbortController();
-        if (reconnectTimer !== null) {
-            clearTimeout(reconnectTimer);
-            reconnectTimer = null;
-        }
-        if (stabilityTimer !== null) {
-            clearTimeout(stabilityTimer);
-            stabilityTimer = null;
-        }
-        if (pollTimer !== null) {
-            clearInterval(pollTimer);
-        }
+        clearTimer("reconnect");
+        clearTimer("stability");
+        clearTimer("poll");
         streamMode.value = "polling";
         streamNotice.value = notice;
         startMetricsSyncTimer();
-        pollTimer = setInterval(() => {
-            if (gen !== streamGeneration || !liveEnabled.value || !options.isLogsTabActive.value) {
-                return;
-            }
-            if (!isDocumentVisible()) {
+        timers.poll = setInterval(() => {
+            if (
+                gen !== streamGeneration ||
+                !liveEnabled.value ||
+                !options.isLogsTabActive.value ||
+                !isDocumentVisible()
+            ) {
                 return;
             }
             void loadSnapshot({ append: true, silent: true });
@@ -367,8 +364,8 @@ export function useInfraLogs(options: UseInfraLogsOptions) {
         const baseDelay = immediate ? 250 : (RECONNECT_BACKOFF_MS[consecutiveSseFailures] ?? 5_000);
         const jitter = Math.floor(Math.random() * 250);
         streamMode.value = "connecting";
-        reconnectTimer = setTimeout(() => {
-            reconnectTimer = null;
+        timers.reconnect = setTimeout(() => {
+            timers.reconnect = null;
             void openSseStream(gen);
         }, baseDelay + jitter);
     }
@@ -403,7 +400,6 @@ export function useInfraLogs(options: UseInfraLogsOptions) {
         let cleanRotationRequested = false;
         let streamCompleted = false;
         let explicitErrorFallbackMessage: string | null = null;
-        let reader: ReadableStreamDefaultReader<Uint8Array> | null = null;
 
         try {
             const res = await fetch(`/api/admin/infra/logs/stream?${qs.toString()}`, {
@@ -440,106 +436,60 @@ export function useInfraLogs(options: UseInfraLogsOptions) {
                 return;
             }
 
-            reader = res.body.getReader();
-            const decoder = new TextDecoder();
-            let buffer = "";
-            let currentEvent = "message";
-            let currentDataLines: string[] = [];
-
-            const dispatchSseEvent = (): void => {
-                if (currentDataLines.length === 0) {
-                    currentEvent = "message";
-                    return;
-                }
-                const rawData = currentDataLines.join("\n");
-                const eventName = currentEvent;
-                currentEvent = "message";
-                currentDataLines = [];
-
-                let parsed: unknown;
-                try {
-                    parsed = JSON.parse(rawData);
-                } catch {
-                    return;
-                }
-
-                if (eventName === "ready") {
-                    streamMode.value = "sse";
-                    streamNotice.value = null;
-                    startMetricsSyncTimer();
-                    // Only reset consecutive failure counter once the stream proves stable.
-                    if (stabilityTimer !== null) {
-                        clearTimeout(stabilityTimer);
+            await consumeInfraLogSseStream(res.body, {
+                shouldContinue: () => gen === streamGeneration && liveEnabled.value,
+                onEvent: (event) => {
+                    if (event.type === "ready") {
+                        streamMode.value = "sse";
+                        streamNotice.value = null;
+                        startMetricsSyncTimer();
+                        clearTimer("stability");
+                        // Only reset consecutive failure counter once the stream proves stable.
+                        timers.stability = setTimeout(() => {
+                            timers.stability = null;
+                            if (gen === streamGeneration && streamMode.value === "sse") {
+                                consecutiveSseFailures = 0;
+                            }
+                        }, SSE_STABILITY_RESET_MS);
+                        return;
                     }
-                    stabilityTimer = setTimeout(() => {
-                        stabilityTimer = null;
-                        if (gen === streamGeneration && streamMode.value === "sse") {
-                            consecutiveSseFailures = 0;
+                    if (event.type === "logs") {
+                        consecutiveSseFailures = 0;
+                        const { payload } = event;
+                        if (payload.cursor && isNewerTimestamp(payload.cursor, lastCursor)) {
+                            lastCursor = payload.cursor;
                         }
-                    }, SSE_STABILITY_RESET_MS);
-                    return;
-                }
-
-                if (eventName === "logs" && parsed && typeof parsed === "object") {
-                    consecutiveSseFailures = 0;
-                    const payload = parsed as InfraLogSseLogsPayload;
-                    if (payload.cursor && isNewerTimestamp(payload.cursor, lastCursor)) {
-                        lastCursor = payload.cursor;
+                        if (Array.isArray(payload.entries) && payload.entries.length > 0) {
+                            pendingEntries.push(...payload.entries);
+                            scheduleFlush();
+                        }
+                        if (
+                            Array.isArray(payload.http_entries) &&
+                            payload.http_entries.length > 0
+                        ) {
+                            pendingHttpEntries.push(...payload.http_entries);
+                            scheduleFlush();
+                        }
+                        return;
                     }
-                    if (Array.isArray(payload.entries) && payload.entries.length > 0) {
-                        pendingEntries.push(...payload.entries);
-                        scheduleFlush();
+                    if (event.type === "error") {
+                        explicitErrorFallbackMessage =
+                            event.payload.message || "Live stream error. Switched to polling.";
+                        return;
                     }
-                    if (Array.isArray(payload.http_entries) && payload.http_entries.length > 0) {
-                        pendingHttpEntries.push(...payload.http_entries);
-                        scheduleFlush();
+                    if (event.type === "reconnect") {
+                        const { payload } = event;
+                        if (payload.cursor && isNewerTimestamp(payload.cursor, lastCursor)) {
+                            lastCursor = payload.cursor;
+                        }
+                        if (payload.reason === "max_duration" || payload.reason === "event_limit") {
+                            cleanRotationRequested = true;
+                        } else if (payload.reason === "upstream_complete") {
+                            streamCompleted = true;
+                        }
                     }
-                    return;
-                }
-
-                if (eventName === "error" && parsed && typeof parsed === "object") {
-                    const payload = parsed as InfraLogSseErrorPayload;
-                    explicitErrorFallbackMessage =
-                        payload.message || "Live stream error. Switched to polling.";
-                    return;
-                }
-
-                if (eventName === "reconnect" && parsed && typeof parsed === "object") {
-                    const payload = parsed as InfraLogSseReconnectPayload;
-                    if (payload.cursor && isNewerTimestamp(payload.cursor, lastCursor)) {
-                        lastCursor = payload.cursor;
-                    }
-                    if (payload.reason === "max_duration" || payload.reason === "event_limit") {
-                        cleanRotationRequested = true;
-                    } else if (payload.reason === "upstream_complete") {
-                        streamCompleted = true;
-                    }
-                }
-            };
-
-            while (gen === streamGeneration && liveEnabled.value) {
-                const { done, value } = await reader.read();
-                if (done) {
-                    break;
-                }
-                buffer += decoder.decode(value, { stream: true });
-                let newlineIdx = buffer.indexOf("\n");
-                while (newlineIdx >= 0) {
-                    const rawLine = buffer.slice(0, newlineIdx);
-                    buffer = buffer.slice(newlineIdx + 1);
-                    const line = rawLine.endsWith("\r") ? rawLine.slice(0, -1) : rawLine;
-                    if (line.length === 0) {
-                        dispatchSseEvent();
-                    } else if (line.startsWith(":")) {
-                        // Heartbeat comment; keep connection alive.
-                    } else if (line.startsWith("event:")) {
-                        currentEvent = line.slice(6).trim() || "message";
-                    } else if (line.startsWith("data:")) {
-                        currentDataLines.push(line.slice(5).trimStart());
-                    }
-                    newlineIdx = buffer.indexOf("\n");
-                }
-            }
+                },
+            });
             flushPendingBuffers();
 
             if (gen !== streamGeneration || !liveEnabled.value || controller.signal.aborted) {
@@ -573,13 +523,7 @@ export function useInfraLogs(options: UseInfraLogsOptions) {
             consecutiveSseFailures++;
             scheduleSseReconnect(gen);
         } finally {
-            if (stabilityTimer !== null) {
-                clearTimeout(stabilityTimer);
-                stabilityTimer = null;
-            }
-            if (reader) {
-                await reader.cancel().catch(() => undefined);
-            }
+            clearTimer("stability");
         }
     }
 
@@ -618,20 +562,21 @@ export function useInfraLogs(options: UseInfraLogsOptions) {
             return;
         }
         stopLiveInternal(true);
-        pausedByVisibility = false;
-        consecutiveSseFailures = 0;
-        streamNotice.value = null;
-        const gen = ++streamGeneration;
-        void openSseStream(gen);
+        resumeFreshStream();
     }
 
-    function reloadAndMaybeResumeLive(wasLive: boolean): void {
+    function resetAndReloadLogs(keepLive: boolean): void {
+        stopLiveInternal(keepLive, { discardPending: true });
+        entries.value = [];
+        httpEntries.value = [];
+        lastCursor = null;
+        snapshotLoaded.value = false;
         const myGen = streamGeneration;
         void loadSnapshot().then((ok) => {
             if (
                 ok &&
+                keepLive &&
                 myGen === streamGeneration &&
-                wasLive &&
                 liveEnabled.value &&
                 options.isLogsTabActive.value &&
                 !pausedByVisibility &&
@@ -650,13 +595,7 @@ export function useInfraLogs(options: UseInfraLogsOptions) {
             return;
         }
         serverFilter.value = next;
-        const wasLive = liveEnabled.value && canLiveStream.value;
-        stopLiveInternal(wasLive, { discardPending: true });
-        entries.value = [];
-        httpEntries.value = [];
-        lastCursor = null;
-        snapshotLoaded.value = false;
-        reloadAndMaybeResumeLive(wasLive);
+        resetAndReloadLogs(liveEnabled.value && canLiveStream.value);
     }
 
     function selectDeployment(deploymentId: string, nextType?: InfraLogType): void {
@@ -669,12 +608,7 @@ export function useInfraLogs(options: UseInfraLogsOptions) {
         if (!depChanged && !typeChanged && snapshotLoaded.value) {
             return;
         }
-        stopLiveInternal(false, { discardPending: true });
-        entries.value = [];
-        httpEntries.value = [];
-        lastCursor = null;
-        snapshotLoaded.value = false;
-        void loadSnapshot();
+        resetAndReloadLogs(false);
     }
 
     function selectLogType(nextType: InfraLogType): void {
@@ -682,13 +616,7 @@ export function useInfraLogs(options: UseInfraLogsOptions) {
             return;
         }
         logType.value = nextType;
-        const wasLive = liveEnabled.value && canLiveStream.value;
-        stopLiveInternal(wasLive, { discardPending: true });
-        entries.value = [];
-        httpEntries.value = [];
-        lastCursor = null;
-        snapshotLoaded.value = false;
-        reloadAndMaybeResumeLive(wasLive);
+        resetAndReloadLogs(liveEnabled.value && canLiveStream.value);
     }
 
     function handleVisibilityChange(): void {
@@ -699,11 +627,9 @@ export function useInfraLogs(options: UseInfraLogsOptions) {
             if (!options.isLogsTabActive.value || streamMode.value === "idle") {
                 return;
             }
-            if (visibilityTimer !== null) {
-                clearTimeout(visibilityTimer);
-            }
-            visibilityTimer = setTimeout(() => {
-                visibilityTimer = null;
+            clearTimer("visibility");
+            timers.visibility = setTimeout(() => {
+                timers.visibility = null;
                 if (document.hidden && liveEnabled.value && options.isLogsTabActive.value) {
                     pausedByVisibility = true;
                     stopLiveInternal(true);
@@ -711,16 +637,9 @@ export function useInfraLogs(options: UseInfraLogsOptions) {
                 }
             }, VISIBILITY_PAUSE_DELAY_MS);
         } else {
-            if (visibilityTimer !== null) {
-                clearTimeout(visibilityTimer);
-                visibilityTimer = null;
-            }
+            clearTimer("visibility");
             if (pausedByVisibility && liveEnabled.value && options.isLogsTabActive.value) {
-                pausedByVisibility = false;
-                consecutiveSseFailures = 0;
-                streamNotice.value = null;
-                const gen = ++streamGeneration;
-                void openSseStream(gen);
+                resumeFreshStream();
             }
         }
     }
@@ -757,11 +676,7 @@ export function useInfraLogs(options: UseInfraLogsOptions) {
                 canLiveStream.value &&
                 isDocumentVisible()
             ) {
-                pausedByVisibility = false;
-                consecutiveSseFailures = 0;
-                streamNotice.value = null;
-                const gen = ++streamGeneration;
-                void openSseStream(gen);
+                resumeFreshStream();
             }
         } else if (liveEnabled.value) {
             stopLiveInternal(true);
@@ -834,14 +749,10 @@ export function useInfraLogs(options: UseInfraLogsOptions) {
                 entry.method.toLowerCase().includes(q) ||
                 String(entry.http_status).includes(q) ||
                 (entry.edge_region?.toLowerCase().includes(q) ?? false) ||
-                (entry.request_id.toLowerCase().includes(q) ?? false)
+                entry.request_id.toLowerCase().includes(q)
             );
         });
     });
-
-    const totalVisibleCount = computed(() =>
-        logType.value === "http" ? filteredHttpEntries.value.length : filteredEntries.value.length,
-    );
 
     return {
         selectedDeploymentId,
@@ -855,7 +766,6 @@ export function useInfraLogs(options: UseInfraLogsOptions) {
         httpEntries,
         filteredEntries,
         filteredHttpEntries,
-        totalVisibleCount,
         truncated,
         snapshotLoaded,
         loading: snapshotTask.loading,

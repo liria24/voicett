@@ -12,6 +12,12 @@ import { formatNumber } from "~~/shared/utils/format";
 
 import type { SegmentedOption } from "~/components/SegmentedControl.vue";
 import { adminClientCache } from "~/utils/admin-cache";
+import {
+    ADMIN_CACHE_TTLS,
+    ADMIN_DEDUP_KEYS,
+    ADMIN_ENDPOINTS,
+    readAdminResponseError,
+} from "~/utils/admin-resources";
 
 definePageMeta({
     auth: "user",
@@ -22,8 +28,6 @@ useHead({
 });
 
 type ViewTab = "incidents" | "events" | "origins" | "bot";
-
-const SECURITY_CACHE_TTL_MS = 15_000;
 
 const route = useRoute();
 const router = useRouter();
@@ -66,10 +70,10 @@ const { data: initialSnapshot, pending: initialPending } =
     await useAsyncData<AdminSecuritySnapshot | null>(
         "admin-security-active",
         () =>
-            adminClientCache.isSecurityFresh("active", SECURITY_CACHE_TTL_MS)
+            adminClientCache.isSecurityFresh("active", ADMIN_CACHE_TTLS.security)
                 ? Promise.resolve(adminClientCache.getSecurity("active"))
                 : adminClientCache
-                      .dedup("security:active", () =>
+                      .dedup(ADMIN_DEDUP_KEYS.security("active"), () =>
                           reqFetch<AdminSecuritySnapshot>("/api/admin/security", {
                               query: {
                                   status: "active",
@@ -96,26 +100,32 @@ const botSecurityState = shallowRef<GoAdminSecurityResponse | null>(
 );
 const botSecurityError = ref<string | null>(snapshot.value?.bot_security_error ?? null);
 
+function mergeBotSecurityState(
+    base: AdminSecuritySnapshot,
+    preserveIfEmpty: boolean,
+): AdminSecuritySnapshot {
+    if (preserveIfEmpty && !botSecurityState.value && !botSecurityError.value) {
+        return base;
+    }
+    const { bot_security_error: _prevErr, ...rest } = base;
+    return {
+        ...rest,
+        bot_security: botSecurityState.value,
+        ...(botSecurityError.value ? { bot_security_error: botSecurityError.value } : {}),
+    };
+}
+
 function applyInitialSecuritySnapshot(next: AdminSecuritySnapshot | null | undefined): void {
     if (!next || stateRevision > 0) {
         return;
     }
     syncSecurityIncidentCounts(next.counts);
     if (selectedFilter.value === "active") {
-        snapshot.value =
-            botSecurityState.value || botSecurityError.value
-                ? {
-                      ...next,
-                      bot_security: botSecurityState.value,
-                      ...(botSecurityError.value
-                          ? { bot_security_error: botSecurityError.value }
-                          : {}),
-                  }
-                : next;
+        snapshot.value = mergeBotSecurityState(next, true);
     }
     seedClientCache(
         next,
-        () => adminClientCache.isSecurityFresh("active", SECURITY_CACHE_TTL_MS),
+        () => adminClientCache.isSecurityFresh("active", ADMIN_CACHE_TTLS.security),
         (v) => adminClientCache.setSecurity("active", v),
     );
 }
@@ -134,7 +144,7 @@ async function loadSecurity(filter: SecurityIncidentStatusFilter, force = false)
     errorMessage.value = null;
 
     const cached = adminClientCache.getSecurity(filter);
-    if (!force && cached && adminClientCache.isSecurityFresh(filter, SECURITY_CACHE_TTL_MS)) {
+    if (!force && cached && adminClientCache.isSecurityFresh(filter, ADMIN_CACHE_TTLS.security)) {
         snapshot.value = cached;
         loadTask.abort();
         return;
@@ -142,16 +152,7 @@ async function loadSecurity(filter: SecurityIncidentStatusFilter, force = false)
 
     await loadTask.run(async ({ signal, isCurrent }) => {
         try {
-            const params = new URLSearchParams({
-                status: filter,
-                limit: "100",
-                event_limit: "80",
-                include_bot: "0",
-            });
-            if (force) {
-                params.set("refresh", "1");
-            }
-            const res = await fetch(`/api/admin/security?${params.toString()}`, { signal });
+            const res = await fetch(ADMIN_ENDPOINTS.security(filter, force), { signal });
             if (handleAuthFailure(res) || !isCurrent()) {
                 return;
             }
@@ -164,30 +165,11 @@ async function loadSecurity(filter: SecurityIncidentStatusFilter, force = false)
                 return;
             }
             syncSecurityIncidentCounts(next.counts);
+            const merged = mergeBotSecurityState(next, !force);
+            snapshot.value = merged;
+            adminClientCache.setSecurity(filter, merged);
             if (force) {
-                const freshSnap: AdminSecuritySnapshot = {
-                    ...next,
-                    bot_security: botSecurityState.value,
-                    ...(botSecurityError.value
-                        ? { bot_security_error: botSecurityError.value }
-                        : {}),
-                };
-                snapshot.value = freshSnap;
-                adminClientCache.setSecurity(filter, freshSnap);
                 adminClientCache.clearSecurityExcept(filter);
-            } else {
-                const merged: AdminSecuritySnapshot =
-                    botSecurityState.value || botSecurityError.value
-                        ? {
-                              ...next,
-                              bot_security: botSecurityState.value,
-                              ...(botSecurityError.value
-                                  ? { bot_security_error: botSecurityError.value }
-                                  : {}),
-                          }
-                        : next;
-                snapshot.value = merged;
-                adminClientCache.setSecurity(filter, merged);
             }
         } catch {
             if (isCurrent()) {
@@ -227,14 +209,7 @@ async function loadBotSignals(force = false): Promise<void> {
             botSecurityState.value = next.bot_security ?? null;
             botSecurityError.value = next.bot_security_error ?? null;
             if (snapshot.value) {
-                const { bot_security_error: _prevErr, ...rest } = snapshot.value;
-                const updated: AdminSecuritySnapshot = {
-                    ...rest,
-                    bot_security: botSecurityState.value,
-                    ...(botSecurityError.value
-                        ? { bot_security_error: botSecurityError.value }
-                        : {}),
-                };
+                const updated = mergeBotSecurityState(snapshot.value, false);
                 snapshot.value = updated;
                 adminClientCache.setSecurity(selectedFilter.value, updated);
             }
@@ -371,8 +346,7 @@ async function sendTestWebhook(): Promise<void> {
             return;
         }
         if (!res.ok) {
-            const errBody = (await res.json().catch(() => null)) as { message?: string } | null;
-            errorMessage.value = errBody?.message ?? "Failed to send test webhook.";
+            errorMessage.value = await readAdminResponseError(res, "Failed to send test webhook.");
             return;
         }
         bannerNotice.value = "Test security alert delivered to Discord webhook.";
@@ -412,7 +386,7 @@ onMounted(() => {
     if (
         !initialPending.value &&
         (!snapshot.value ||
-            !adminClientCache.isSecurityFresh(selectedFilter.value, SECURITY_CACHE_TTL_MS))
+            !adminClientCache.isSecurityFresh(selectedFilter.value, ADMIN_CACHE_TTLS.security))
     ) {
         void loadSecurity(selectedFilter.value, false);
     }

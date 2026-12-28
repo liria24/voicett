@@ -1,36 +1,24 @@
 <script setup lang="ts">
 import type { CSSProperties } from "vue";
 import type { ChartKpiItem, SegmentedOption } from "~~/shared/types/dashboard";
-import type { AdminDailyActivityResponse, DailyActivityItem } from "~~/shared/types/voicett";
-import { activityMetricValue, computeActivityHeatmapStats } from "~~/shared/utils/chart-insights";
-import type { ActivityHeatmapMetric } from "~~/shared/utils/chart-insights";
+import type { AdminDailyActivityResponse } from "~~/shared/types/voicett";
+import {
+    buildActivityHeatmapCalendar,
+    computeActivityHeatmapStats,
+} from "~~/shared/utils/chart-insights";
+import type { ActivityHeatmapMetric, HeatmapCell } from "~~/shared/utils/chart-insights";
 import {
     formatAudioMs,
     formatCalendarDayUtc,
     formatDurationSeconds,
     formatNumber,
     formatPercent,
-    formatShortMonthUtc,
 } from "~~/shared/utils/format";
 
 const props = defineProps<{
     activity: AdminDailyActivityResponse | null;
     loading?: boolean;
 }>();
-
-interface HeatmapCell {
-    day: string;
-    col: number;
-    row: number;
-    level: 0 | 1 | 2 | 3 | 4;
-    requests: number;
-    cacheHits: number;
-    errors: number;
-    audioMsSum: number;
-    activeVcSeconds: number;
-    activeGuilds: number;
-    inFuture: boolean;
-}
 
 const cellSize = 13;
 const cellGap = 3;
@@ -159,52 +147,6 @@ watch(
     },
 );
 
-function isoDayUtc(d: Date): string {
-    return d.toISOString().slice(0, 10);
-}
-
-function intensityLevel(value: number, maxValue: number): 0 | 1 | 2 | 3 | 4 {
-    if (value <= 0) {
-        return 0;
-    }
-    if (maxValue <= 4) {
-        return Math.min(4, Math.max(1, Math.round(value))) as 1 | 2 | 3 | 4;
-    }
-    const ratio = Math.sqrt(value / maxValue);
-    if (ratio <= 0.28) {
-        return 1;
-    }
-    if (ratio <= 0.54) {
-        return 2;
-    }
-    if (ratio <= 0.78) {
-        return 3;
-    }
-    return 4;
-}
-
-function resolveReferenceDateUtc(activity: AdminDailyActivityResponse | null): Date | null {
-    if (!activity) {
-        return null;
-    }
-    if (activity.timestamp) {
-        const parsed = new Date(activity.timestamp);
-        if (!Number.isNaN(parsed.getTime())) {
-            return new Date(
-                Date.UTC(parsed.getUTCFullYear(), parsed.getUTCMonth(), parsed.getUTCDate()),
-            );
-        }
-    }
-    let latestDayMs = Number.NaN;
-    for (const item of activity.items) {
-        const ms = Date.parse(`${item.day}T00:00:00Z`);
-        if (Number.isFinite(ms) && (!Number.isFinite(latestDayMs) || ms > latestDayMs)) {
-            latestDayMs = ms;
-        }
-    }
-    return Number.isFinite(latestDayMs) ? new Date(latestDayMs) : null;
-}
-
 const totalDays = computed(() => {
     const raw = props.activity?.days;
     if (typeof raw !== "number" || !Number.isFinite(raw) || raw <= 0) {
@@ -288,107 +230,14 @@ const heatmapKpis = computed<ChartKpiItem[]>(() => {
     return items;
 });
 
-const calendarData = computed(() => {
-    const itemsMap = new Map<string, DailyActivityItem>();
-    for (const item of props.activity?.items ?? []) {
-        itemsMap.set(item.day, item);
-    }
-
-    const todayUtc = resolveReferenceDateUtc(props.activity);
-    if (!todayUtc) {
-        return {
-            weeks: 0,
-            cells: [] as HeatmapCell[],
-            cellLookup: new Map<string, HeatmapCell>(),
-            monthLabels: [] as Array<{ col: number; label: string }>,
-        };
-    }
-    const todayMs = todayUtc.getTime();
-    const spanDays = totalDays.value;
-
-    const rawStart = new Date(todayUtc);
-    rawStart.setUTCDate(rawStart.getUTCDate() - (spanDays - 1));
-    // Align first column to Sunday so every column is a clean Sun-Sat week.
-    const startUtc = new Date(rawStart);
-    startUtc.setUTCDate(startUtc.getUTCDate() - startUtc.getUTCDay());
-
-    const endUtc = new Date(todayUtc);
-    endUtc.setUTCDate(endUtc.getUTCDate() + (6 - endUtc.getUTCDay()));
-
-    const metric = selectedMetric.value;
-    const maxMetric =
-        metric === "requests"
-            ? Math.max(stats.value.maxMetricValue, props.activity?.max_requests ?? 0)
-            : stats.value.maxMetricValue;
-
-    const cells: HeatmapCell[] = [];
-    const cellLookup = new Map<string, HeatmapCell>();
-    const monthLabels: Array<{ col: number; label: string }> = [];
-
-    const cursor = new Date(startUtc);
-    let col = 0;
-    let lastMonth = -1;
-    let lastMonthCol = -4;
-
-    while (cursor.getTime() <= endUtc.getTime()) {
-        for (let row = 0; row < 7; row++) {
-            const d = new Date(cursor);
-            const dayStr = isoDayUtc(d);
-            const inFuture = d.getTime() > todayMs;
-            const month = d.getUTCMonth();
-
-            if (row === 0 && !inFuture && month !== lastMonth) {
-                if (col - lastMonthCol >= 3) {
-                    monthLabels.push({
-                        col,
-                        label: formatShortMonthUtc(dayStr),
-                    });
-                    lastMonthCol = col;
-                }
-                lastMonth = month;
-            }
-
-            const rec = itemsMap.get(dayStr);
-            const requests = rec?.requests ?? 0;
-            const activeVcSeconds = rec?.active_vc_seconds ?? 0;
-            const activeGuilds = rec?.active_guilds ?? 0;
-            const metricVal = activityMetricValue(
-                {
-                    requests,
-                    active_vc_seconds: activeVcSeconds,
-                    active_guilds: activeGuilds,
-                },
-                metric,
-            );
-            const cell: HeatmapCell = {
-                day: dayStr,
-                col,
-                row,
-                level: inFuture ? 0 : intensityLevel(metricVal, maxMetric),
-                requests,
-                cacheHits: rec?.cache_hits ?? 0,
-                errors: rec?.errors ?? 0,
-                audioMsSum: rec?.audio_ms_sum ?? 0,
-                activeVcSeconds,
-                activeGuilds,
-                inFuture,
-            };
-            cells.push(cell);
-            if (!inFuture) {
-                cellLookup.set(`${col}:${row}`, cell);
-            }
-            cursor.setUTCDate(cursor.getUTCDate() + 1);
-        }
-        col++;
-    }
-
-    return {
-        weeks: col,
-        cells,
-        cellLookup,
-        monthLabels,
-    };
-});
+const calendarData = computed(() =>
+    buildActivityHeatmapCalendar(
+        props.activity,
+        selectedMetric.value,
+        totalDays.value,
+        stats.value.maxMetricValue,
+    ),
+);
 
 const svgWidth = computed(() => leftPad + calendarData.value.weeks * step);
 const svgHeight = topPad + 7 * step;

@@ -10,6 +10,12 @@ import type {
 } from "~~/shared/types/voicett";
 
 import { adminClientCache } from "~/utils/admin-cache";
+import {
+    ADMIN_CACHE_TTLS,
+    ADMIN_DEDUP_KEYS,
+    ADMIN_ENDPOINTS,
+    readAdminResponseError,
+} from "~/utils/admin-resources";
 
 definePageMeta({
     auth: "user",
@@ -19,22 +25,8 @@ useHead({
     title: "Settings - voicett",
 });
 
-const PRESENCE_CACHE_TTL_MS = 15_000;
-const FLAGS_CACHE_TTL_MS = 15_000;
-const OFFICIAL_SERVER_CACHE_TTL_MS = 15_000;
-
-interface PresenceInitialPayload {
-    data: AdminPresenceResponse | null;
-    failed: boolean;
-}
-
-interface FlagsInitialPayload {
-    data: AdminFeatureFlagsResponse | null;
-    failed: boolean;
-}
-
-interface OfficialServerInitialPayload {
-    data: AdminOfficialServerResponse | null;
+interface InitialSlicePayload<T> {
+    data: T | null;
     failed: boolean;
 }
 
@@ -65,300 +57,250 @@ const officialTesting = ref(false);
 const officialSyncVersion = ref(0);
 let officialStateRevision = 0;
 
-const { data: initialData, pending: initialPending } = await useAsyncData<PresenceInitialPayload>(
+async function fetchInitialSlice<T>(options: {
+    isFresh: () => boolean;
+    getCached: () => T | null;
+    dedupKey: string;
+    url: string;
+}): Promise<InitialSlicePayload<T>> {
+    if (options.isFresh()) {
+        return { data: options.getCached(), failed: false };
+    }
+    try {
+        const data = await adminClientCache.dedup(options.dedupKey, () => reqFetch<T>(options.url));
+        return { data, failed: false };
+    } catch (err: unknown) {
+        const redirected = handleFetchError(err);
+        return { data: null, failed: !redirected };
+    }
+}
+
+const { data: initialData, pending: initialPending } = await useAsyncData(
     "admin-settings-presence",
-    async () => {
-        if (adminClientCache.isPresenceFresh(PRESENCE_CACHE_TTL_MS)) {
-            return { data: adminClientCache.getPresence(), failed: false };
-        }
-        try {
-            const data = await adminClientCache.dedup("presence", () =>
-                reqFetch<AdminPresenceResponse>("/api/admin/presence"),
-            );
-            return { data, failed: false };
-        } catch (err: unknown) {
-            const redirected = handleFetchError(err);
-            return { data: null, failed: !redirected };
-        }
-    },
+    () =>
+        fetchInitialSlice<AdminPresenceResponse>({
+            isFresh: () => adminClientCache.isPresenceFresh(ADMIN_CACHE_TTLS.presence),
+            getCached: adminClientCache.getPresence,
+            dedupKey: ADMIN_DEDUP_KEYS.presence,
+            url: ADMIN_ENDPOINTS.presence(),
+        }),
     { lazy: true },
 );
 
-const { data: initialFlagsData, pending: initialFlagsPending } =
-    await useAsyncData<FlagsInitialPayload>(
-        "admin-settings-flags",
-        async () => {
-            if (adminClientCache.isFlagsFresh(FLAGS_CACHE_TTL_MS)) {
-                return { data: adminClientCache.getFlags(), failed: false };
-            }
-            try {
-                const data = await adminClientCache.dedup("flags", () =>
-                    reqFetch<AdminFeatureFlagsResponse>("/api/admin/flags"),
-                );
-                return { data, failed: false };
-            } catch (err: unknown) {
-                const redirected = handleFetchError(err);
-                return { data: null, failed: !redirected };
-            }
-        },
-        { lazy: true },
-    );
+const { data: initialFlagsData, pending: initialFlagsPending } = await useAsyncData(
+    "admin-settings-flags",
+    () =>
+        fetchInitialSlice<AdminFeatureFlagsResponse>({
+            isFresh: () => adminClientCache.isFlagsFresh(ADMIN_CACHE_TTLS.flags),
+            getCached: adminClientCache.getFlags,
+            dedupKey: ADMIN_DEDUP_KEYS.flags,
+            url: ADMIN_ENDPOINTS.flags(),
+        }),
+    { lazy: true },
+);
 
-const { data: initialOfficialData, pending: initialOfficialPending } =
-    await useAsyncData<OfficialServerInitialPayload>(
-        "admin-settings-official-server",
-        async () => {
-            if (adminClientCache.isOfficialServerFresh(OFFICIAL_SERVER_CACHE_TTL_MS)) {
-                return { data: adminClientCache.getOfficialServer(), failed: false };
-            }
-            try {
-                const data = await adminClientCache.dedup("official-server", () =>
-                    reqFetch<AdminOfficialServerResponse>("/api/admin/official-server"),
-                );
-                return { data, failed: false };
-            } catch (err: unknown) {
-                const redirected = handleFetchError(err);
-                return { data: null, failed: !redirected };
-            }
-        },
-        { lazy: true },
-    );
+const { data: initialOfficialData, pending: initialOfficialPending } = await useAsyncData(
+    "admin-settings-official-server",
+    () =>
+        fetchInitialSlice<AdminOfficialServerResponse>({
+            isFresh: () => adminClientCache.isOfficialServerFresh(ADMIN_CACHE_TTLS.officialServer),
+            getCached: adminClientCache.getOfficialServer,
+            dedupKey: ADMIN_DEDUP_KEYS.officialServer,
+            url: ADMIN_ENDPOINTS.officialServer(),
+        }),
+    { lazy: true },
+);
 
 const presenceData = shallowRef<AdminPresenceResponse | null>(
     initialData.value?.data ?? adminClientCache.getPresence(),
 );
-
 const flagsData = shallowRef<AdminFeatureFlagsResponse | null>(
     initialFlagsData.value?.data ?? adminClientCache.getFlags(),
 );
-
 const officialServerData = shallowRef<AdminOfficialServerResponse | null>(
     initialOfficialData.value?.data ?? adminClientCache.getOfficialServer(),
 );
 
-function applyInitialPresence(payload: PresenceInitialPayload | null | undefined): void {
-    if (!payload) {
-        return;
-    }
-    if (stateRevision === 0) {
-        if (payload.data) {
-            presenceData.value = payload.data;
-            errorMessage.value = null;
-        } else if (payload.failed && !presenceData.value && import.meta.client) {
-            errorMessage.value = "Failed to load bot presence settings. Try again shortly.";
+function bindInitialSlice<T>(options: {
+    source: Ref<InitialSlicePayload<T> | null | undefined>;
+    target: Ref<T | null>;
+    errorRef: Ref<string | null>;
+    getRevision: () => number;
+    loadError: string;
+    isFresh: () => boolean;
+    setCached: (val: T) => void;
+}): void {
+    const apply = (payload: InitialSlicePayload<T> | null | undefined): void => {
+        if (!payload) {
+            return;
         }
-    }
-    if (payload.data) {
-        seedClientCache(
-            payload.data,
-            () => adminClientCache.isPresenceFresh(PRESENCE_CACHE_TTL_MS),
-            (v) => adminClientCache.setPresence(v),
-        );
-    }
+        if (options.getRevision() === 0) {
+            if (payload.data) {
+                options.target.value = payload.data;
+                options.errorRef.value = null;
+                seedClientCache(payload.data, options.isFresh, options.setCached);
+            } else if (payload.failed && !options.target.value && import.meta.client) {
+                options.errorRef.value = options.loadError;
+            }
+        }
+    };
+    apply(options.source.value);
+    watch(options.source, apply);
 }
 
-function applyInitialFlags(payload: FlagsInitialPayload | null | undefined): void {
-    if (!payload) {
-        return;
-    }
-    if (flagsStateRevision === 0) {
-        if (payload.data) {
-            flagsData.value = payload.data;
-            flagsErrorMessage.value = null;
-        } else if (payload.failed && !flagsData.value && import.meta.client) {
-            flagsErrorMessage.value = "Failed to load feature flags. Try again shortly.";
-        }
-    }
-    if (payload.data) {
-        seedClientCache(
-            payload.data,
-            () => adminClientCache.isFlagsFresh(FLAGS_CACHE_TTL_MS),
-            (v) => adminClientCache.setFlags(v),
-        );
-    }
-}
-
-function applyInitialOfficialServer(
-    payload: OfficialServerInitialPayload | null | undefined,
-): void {
-    if (!payload) {
-        return;
-    }
-    if (officialStateRevision === 0) {
-        if (payload.data) {
-            officialServerData.value = payload.data;
-            officialErrorMessage.value = null;
-        } else if (payload.failed && !officialServerData.value && import.meta.client) {
-            officialErrorMessage.value = "Failed to load official Discord server settings.";
-        }
-    }
-    if (payload.data) {
-        seedClientCache(
-            payload.data,
-            () => adminClientCache.isOfficialServerFresh(OFFICIAL_SERVER_CACHE_TTL_MS),
-            (v) => adminClientCache.setOfficialServer(v),
-        );
-    }
-}
-
-applyInitialPresence(initialData.value);
-watch(initialData, (payload) => {
-    applyInitialPresence(payload);
+bindInitialSlice({
+    source: initialData,
+    target: presenceData,
+    errorRef: errorMessage,
+    getRevision: () => stateRevision,
+    loadError: "Failed to load bot presence settings. Try again shortly.",
+    isFresh: () => adminClientCache.isPresenceFresh(ADMIN_CACHE_TTLS.presence),
+    setCached: adminClientCache.setPresence,
 });
 
-applyInitialFlags(initialFlagsData.value);
-watch(initialFlagsData, (payload) => {
-    applyInitialFlags(payload);
+bindInitialSlice({
+    source: initialFlagsData,
+    target: flagsData,
+    errorRef: flagsErrorMessage,
+    getRevision: () => flagsStateRevision,
+    loadError: "Failed to load feature flags. Try again shortly.",
+    isFresh: () => adminClientCache.isFlagsFresh(ADMIN_CACHE_TTLS.flags),
+    setCached: adminClientCache.setFlags,
 });
 
-applyInitialOfficialServer(initialOfficialData.value);
-watch(initialOfficialData, (payload) => {
-    applyInitialOfficialServer(payload);
+bindInitialSlice({
+    source: initialOfficialData,
+    target: officialServerData,
+    errorRef: officialErrorMessage,
+    getRevision: () => officialStateRevision,
+    loadError: "Failed to load official Discord server settings.",
+    isFresh: () => adminClientCache.isOfficialServerFresh(ADMIN_CACHE_TTLS.officialServer),
+    setCached: adminClientCache.setOfficialServer,
 });
 
 const refreshTask = useAbortableTask();
 const flagsRefreshTask = useAbortableTask();
 const officialRefreshTask = useAbortableTask();
 
-async function refreshPresence(manual = false): Promise<void> {
-    if (saving.value || resetting.value) {
+async function refreshSlice<T>(options: {
+    manual: boolean;
+    busy: boolean;
+    initialPending: boolean;
+    isFresh: () => boolean;
+    task: ReturnType<typeof useAbortableTask>;
+    onManualStart: () => void;
+    url: (manual: boolean) => string;
+    target: Ref<T | null>;
+    errorRef: Ref<string | null>;
+    syncVersionRef: Ref<number>;
+    setCached: (val: T) => void;
+    loadError: string;
+    networkError: string;
+}): Promise<void> {
+    if (options.busy) {
         return;
     }
-    if (
-        !manual &&
-        (initialPending.value || adminClientCache.isPresenceFresh(PRESENCE_CACHE_TTL_MS))
-    ) {
+    if (!options.manual && (options.initialPending || options.isFresh())) {
         return;
     }
-    await refreshTask.run(async ({ signal, isCurrent }) => {
-        if (manual) {
+    await options.task.run(async ({ signal, isCurrent }) => {
+        if (options.manual) {
+            options.onManualStart();
+        }
+        try {
+            const res = await fetch(options.url(options.manual), { signal });
+            if (handleAuthFailure(res)) {
+                return;
+            }
+            if (!res.ok) {
+                if ((options.manual || !options.target.value) && isCurrent()) {
+                    options.errorRef.value = options.loadError;
+                }
+                return;
+            }
+            const data = (await res.json()) as T;
+            if (!isCurrent()) {
+                return;
+            }
+            options.target.value = data;
+            options.setCached(data);
+            options.errorRef.value = null;
+            if (options.manual) {
+                options.syncVersionRef.value++;
+            }
+        } catch {
+            if ((options.manual || !options.target.value) && isCurrent()) {
+                options.errorRef.value = options.networkError;
+            }
+        }
+    });
+}
+
+function refreshPresence(manual = false): Promise<void> {
+    return refreshSlice<AdminPresenceResponse>({
+        manual,
+        busy: saving.value || resetting.value,
+        initialPending: initialPending.value,
+        isFresh: () => adminClientCache.isPresenceFresh(ADMIN_CACHE_TTLS.presence),
+        task: refreshTask,
+        onManualStart: () => {
             stateRevision++;
             errorMessage.value = null;
             warningMessage.value = null;
             successMessage.value = null;
-        }
-        try {
-            const res = await fetch(`/api/admin/presence${manual ? "?refresh=1" : ""}`, { signal });
-            if (handleAuthFailure(res)) {
-                return;
-            }
-            if (!res.ok) {
-                if ((manual || !presenceData.value) && isCurrent()) {
-                    errorMessage.value = "Failed to load bot presence settings. Try again shortly.";
-                }
-                return;
-            }
-            const data = (await res.json()) as AdminPresenceResponse;
-            if (!isCurrent()) {
-                return;
-            }
-            presenceData.value = data;
-            adminClientCache.setPresence(data);
-            errorMessage.value = null;
-            if (manual) {
-                syncVersion.value++;
-            }
-        } catch {
-            if ((manual || !presenceData.value) && isCurrent()) {
-                errorMessage.value =
-                    "Failed to refresh bot presence settings. Check your connection.";
-            }
-        }
+        },
+        url: ADMIN_ENDPOINTS.presence,
+        target: presenceData,
+        errorRef: errorMessage,
+        syncVersionRef: syncVersion,
+        setCached: adminClientCache.setPresence,
+        loadError: "Failed to load bot presence settings. Try again shortly.",
+        networkError: "Failed to refresh bot presence settings. Check your connection.",
     });
 }
 
-async function refreshFlags(manual = false): Promise<void> {
-    if (savingFlagKey.value !== null || resettingFlagKey.value !== null) {
-        return;
-    }
-    if (
-        !manual &&
-        (initialFlagsPending.value || adminClientCache.isFlagsFresh(FLAGS_CACHE_TTL_MS))
-    ) {
-        return;
-    }
-    await flagsRefreshTask.run(async ({ signal, isCurrent }) => {
-        if (manual) {
+function refreshFlags(manual = false): Promise<void> {
+    return refreshSlice<AdminFeatureFlagsResponse>({
+        manual,
+        busy: savingFlagKey.value !== null || resettingFlagKey.value !== null,
+        initialPending: initialFlagsPending.value,
+        isFresh: () => adminClientCache.isFlagsFresh(ADMIN_CACHE_TTLS.flags),
+        task: flagsRefreshTask,
+        onManualStart: () => {
             flagsStateRevision++;
             flagsErrorMessage.value = null;
             flagsSuccessMessage.value = null;
-        }
-        try {
-            const res = await fetch(`/api/admin/flags${manual ? "?refresh=1" : ""}`, { signal });
-            if (handleAuthFailure(res)) {
-                return;
-            }
-            if (!res.ok) {
-                if ((manual || !flagsData.value) && isCurrent()) {
-                    flagsErrorMessage.value = "Failed to load feature flags. Try again shortly.";
-                }
-                return;
-            }
-            const data = (await res.json()) as AdminFeatureFlagsResponse;
-            if (!isCurrent()) {
-                return;
-            }
-            flagsData.value = data;
-            adminClientCache.setFlags(data);
-            flagsErrorMessage.value = null;
-            if (manual) {
-                flagsSyncVersion.value++;
-            }
-        } catch {
-            if ((manual || !flagsData.value) && isCurrent()) {
-                flagsErrorMessage.value = "Failed to refresh feature flags. Check your connection.";
-            }
-        }
+        },
+        url: ADMIN_ENDPOINTS.flags,
+        target: flagsData,
+        errorRef: flagsErrorMessage,
+        syncVersionRef: flagsSyncVersion,
+        setCached: adminClientCache.setFlags,
+        loadError: "Failed to load feature flags. Try again shortly.",
+        networkError: "Failed to refresh feature flags. Check your connection.",
     });
 }
 
-async function refreshOfficialServer(manual = false): Promise<void> {
-    if (officialSaving.value || officialResetting.value || officialTesting.value) {
-        return;
-    }
-    if (
-        !manual &&
-        (initialOfficialPending.value ||
-            adminClientCache.isOfficialServerFresh(OFFICIAL_SERVER_CACHE_TTL_MS))
-    ) {
-        return;
-    }
-    await officialRefreshTask.run(async ({ signal, isCurrent }) => {
-        if (manual) {
+function refreshOfficialServer(manual = false): Promise<void> {
+    return refreshSlice<AdminOfficialServerResponse>({
+        manual,
+        busy: officialSaving.value || officialResetting.value || officialTesting.value,
+        initialPending: initialOfficialPending.value,
+        isFresh: () => adminClientCache.isOfficialServerFresh(ADMIN_CACHE_TTLS.officialServer),
+        task: officialRefreshTask,
+        onManualStart: () => {
             officialStateRevision++;
+            officialInspecting.value = false;
             officialErrorMessage.value = null;
             officialSuccessMessage.value = null;
-        }
-        try {
-            const res = await fetch(`/api/admin/official-server${manual ? "?refresh=1" : ""}`, {
-                signal,
-            });
-            if (handleAuthFailure(res)) {
-                return;
-            }
-            if (!res.ok) {
-                if ((manual || !officialServerData.value) && isCurrent()) {
-                    officialErrorMessage.value =
-                        "Failed to load official Discord server settings. Try again shortly.";
-                }
-                return;
-            }
-            const data = (await res.json()) as AdminOfficialServerResponse;
-            if (!isCurrent()) {
-                return;
-            }
-            officialServerData.value = data;
-            adminClientCache.setOfficialServer(data);
-            officialErrorMessage.value = null;
-            if (manual) {
-                officialSyncVersion.value++;
-            }
-        } catch {
-            if ((manual || !officialServerData.value) && isCurrent()) {
-                officialErrorMessage.value =
-                    "Failed to refresh official Discord server settings. Check your connection.";
-            }
-        }
+        },
+        url: ADMIN_ENDPOINTS.officialServer,
+        target: officialServerData,
+        errorRef: officialErrorMessage,
+        syncVersionRef: officialSyncVersion,
+        setCached: adminClientCache.setOfficialServer,
+        loadError: "Failed to load official Discord server settings. Try again shortly.",
+        networkError: "Failed to refresh official Discord server settings. Check your connection.",
     });
 }
 
@@ -370,36 +312,36 @@ async function refreshAll(manual = false): Promise<void> {
     ]);
 }
 
-async function extractErrorMessage(res: Response, fallback: string): Promise<string> {
-    try {
-        const parsed = (await res.json()) as { message?: string; data?: { message?: string } };
-        return parsed.data?.message || parsed.message || fallback;
-    } catch {
-        return fallback;
-    }
-}
-
-async function handleSave(payload: BotPresenceUpdatePayload): Promise<void> {
+async function mutatePresence(options: {
+    method: "PUT" | "DELETE";
+    body?: BotPresenceUpdatePayload;
+    busyRef: Ref<boolean>;
+    fallbackError: string;
+    networkError: string;
+    liveSuccess: string;
+    offlineFallback: string;
+}): Promise<void> {
     refreshTask.abort();
     stateRevision++;
-    saving.value = true;
+    options.busyRef.value = true;
     errorMessage.value = null;
     warningMessage.value = null;
     successMessage.value = null;
     try {
         const res = await fetch("/api/admin/presence", {
-            method: "PUT",
-            headers: { "Content-Type": "application/json" },
-            body: JSON.stringify(payload),
+            method: options.method,
+            ...(options.body
+                ? {
+                      headers: { "Content-Type": "application/json" },
+                      body: JSON.stringify(options.body),
+                  }
+                : {}),
         });
         if (handleAuthFailure(res)) {
             return;
         }
         if (!res.ok) {
-            errorMessage.value = await extractErrorMessage(
-                res,
-                "Failed to update bot presence settings.",
-            );
+            errorMessage.value = await readAdminResponseError(res, options.fallbackError);
             return;
         }
         const updated = (await res.json()) as AdminPresenceResponse;
@@ -408,123 +350,105 @@ async function handleSave(payload: BotPresenceUpdatePayload): Promise<void> {
         adminClientCache.setPresence(updated);
         adminClientCache.clearOverview();
         if (updated.applied_live) {
-            successMessage.value = "Bot presence updated live on Discord.";
+            successMessage.value = options.liveSuccess;
         } else {
-            warningMessage.value =
-                updated.live_warning ??
-                "Settings saved. Changes will apply automatically once Discord connects.";
+            warningMessage.value = updated.live_warning ?? options.offlineFallback;
         }
     } catch {
-        errorMessage.value = "Failed to update bot presence settings. Check your connection.";
+        errorMessage.value = options.networkError;
     } finally {
-        saving.value = false;
+        options.busyRef.value = false;
     }
 }
 
-async function handleReset(): Promise<void> {
-    refreshTask.abort();
-    stateRevision++;
-    resetting.value = true;
-    errorMessage.value = null;
-    warningMessage.value = null;
-    successMessage.value = null;
-    try {
-        const res = await fetch("/api/admin/presence", {
-            method: "DELETE",
-        });
-        if (handleAuthFailure(res)) {
-            return;
-        }
-        if (!res.ok) {
-            errorMessage.value = await extractErrorMessage(
-                res,
-                "Failed to reset bot presence settings.",
-            );
-            return;
-        }
-        const updated = (await res.json()) as AdminPresenceResponse;
-        presenceData.value = updated;
-        syncVersion.value++;
-        adminClientCache.setPresence(updated);
-        adminClientCache.clearOverview();
-        if (updated.applied_live) {
-            successMessage.value = "Bot presence restored to default on Discord.";
-        } else {
-            warningMessage.value =
-                updated.live_warning ??
-                "Default presence restored in storage and will apply once Discord connects.";
-        }
-    } catch {
-        errorMessage.value = "Failed to reset bot presence settings. Check your connection.";
-    } finally {
-        resetting.value = false;
-    }
+function handleSave(payload: BotPresenceUpdatePayload): Promise<void> {
+    return mutatePresence({
+        method: "PUT",
+        body: payload,
+        busyRef: saving,
+        fallbackError: "Failed to update bot presence settings.",
+        networkError: "Failed to update bot presence settings. Check your connection.",
+        liveSuccess: "Bot presence updated live on Discord.",
+        offlineFallback: "Settings saved. Changes will apply automatically once Discord connects.",
+    });
 }
 
-async function handleFlagSave(key: string, payload: FeatureFlagUpdatePayload): Promise<void> {
+function handleReset(): Promise<void> {
+    return mutatePresence({
+        method: "DELETE",
+        busyRef: resetting,
+        fallbackError: "Failed to reset bot presence settings.",
+        networkError: "Failed to reset bot presence settings. Check your connection.",
+        liveSuccess: "Bot presence restored to default on Discord.",
+        offlineFallback:
+            "Default presence restored in storage and will apply once Discord connects.",
+    });
+}
+
+async function mutateFlag(options: {
+    key: string;
+    method: "PUT" | "DELETE";
+    body?: FeatureFlagUpdatePayload;
+    busyKeyRef: Ref<string | null>;
+    fallbackError: string;
+    networkError: string;
+    successMsg: string;
+}): Promise<void> {
     flagsRefreshTask.abort();
     flagsStateRevision++;
-    savingFlagKey.value = key;
+    options.busyKeyRef.value = options.key;
     flagsErrorMessage.value = null;
     flagsSuccessMessage.value = null;
     try {
-        const res = await fetch(`/api/admin/flags/${encodeURIComponent(key)}`, {
-            method: "PUT",
-            headers: { "Content-Type": "application/json" },
-            body: JSON.stringify(payload),
+        const res = await fetch(`/api/admin/flags/${encodeURIComponent(options.key)}`, {
+            method: options.method,
+            ...(options.body
+                ? {
+                      headers: { "Content-Type": "application/json" },
+                      body: JSON.stringify(options.body),
+                  }
+                : {}),
         });
         if (handleAuthFailure(res)) {
             return;
         }
         if (!res.ok) {
-            flagsErrorMessage.value = await extractErrorMessage(
-                res,
-                "Failed to update feature flag.",
-            );
+            flagsErrorMessage.value = await readAdminResponseError(res, options.fallbackError);
             return;
         }
         const updated = (await res.json()) as AdminFeatureFlagsResponse;
         flagsData.value = updated;
         flagsSyncVersion.value++;
         adminClientCache.setFlags(updated);
-        flagsSuccessMessage.value = `Updated "${key}" and applied live.`;
+        flagsSuccessMessage.value = options.successMsg;
     } catch {
-        flagsErrorMessage.value = "Failed to update feature flag. Check your connection.";
+        flagsErrorMessage.value = options.networkError;
     } finally {
-        savingFlagKey.value = null;
+        options.busyKeyRef.value = null;
     }
 }
 
-async function handleFlagReset(key: string): Promise<void> {
-    flagsRefreshTask.abort();
-    flagsStateRevision++;
-    resettingFlagKey.value = key;
-    flagsErrorMessage.value = null;
-    flagsSuccessMessage.value = null;
-    try {
-        const res = await fetch(`/api/admin/flags/${encodeURIComponent(key)}`, {
-            method: "DELETE",
-        });
-        if (handleAuthFailure(res)) {
-            return;
-        }
-        if (!res.ok) {
-            flagsErrorMessage.value = await extractErrorMessage(
-                res,
-                "Failed to reset feature flag.",
-            );
-            return;
-        }
-        const updated = (await res.json()) as AdminFeatureFlagsResponse;
-        flagsData.value = updated;
-        flagsSyncVersion.value++;
-        adminClientCache.setFlags(updated);
-        flagsSuccessMessage.value = `Restored "${key}" to default settings.`;
-    } catch {
-        flagsErrorMessage.value = "Failed to reset feature flag. Check your connection.";
-    } finally {
-        resettingFlagKey.value = null;
-    }
+function handleFlagSave(key: string, payload: FeatureFlagUpdatePayload): Promise<void> {
+    return mutateFlag({
+        key,
+        method: "PUT",
+        body: payload,
+        busyKeyRef: savingFlagKey,
+        fallbackError: "Failed to update feature flag.",
+        networkError: "Failed to update feature flag. Check your connection.",
+        successMsg: `Updated "${key}" and applied live.`,
+    });
+}
+
+function handleFlagReset(key: string): Promise<void> {
+    return mutateFlag({
+        key,
+        method: "DELETE",
+        busyKeyRef: resettingFlagKey,
+        fallbackError: "Failed to reset feature flag.",
+        networkError: "Failed to reset feature flag. Check your connection.",
+        successMsg: `Restored "${key}" to default settings.`,
+    });
 }
 
 async function handleOfficialInspectGuild(guildId: string): Promise<void> {
@@ -541,7 +465,7 @@ async function handleOfficialInspectGuild(guildId: string): Promise<void> {
             }
             if (!res.ok) {
                 if (isCurrent()) {
-                    officialErrorMessage.value = await extractErrorMessage(
+                    officialErrorMessage.value = await readAdminResponseError(
                         res,
                         "Failed to inspect channels for the selected server.",
                     );
@@ -566,72 +490,68 @@ async function handleOfficialInspectGuild(guildId: string): Promise<void> {
     });
 }
 
-async function handleOfficialSave(payload: AdminOfficialServerUpdatePayload): Promise<void> {
+async function mutateOfficialServer(options: {
+    method: "PUT" | "DELETE";
+    body?: AdminOfficialServerUpdatePayload;
+    busyRef: Ref<boolean>;
+    fallbackError: string;
+    networkError: string;
+    successMsg: string;
+}): Promise<void> {
     officialRefreshTask.abort();
+    officialInspecting.value = false;
     officialStateRevision++;
-    officialSaving.value = true;
+    options.busyRef.value = true;
     officialErrorMessage.value = null;
     officialSuccessMessage.value = null;
     try {
         const res = await fetch("/api/admin/official-server", {
-            method: "PUT",
-            headers: { "Content-Type": "application/json" },
-            body: JSON.stringify(payload),
+            method: options.method,
+            ...(options.body
+                ? {
+                      headers: { "Content-Type": "application/json" },
+                      body: JSON.stringify(options.body),
+                  }
+                : {}),
         });
         if (handleAuthFailure(res)) {
             return;
         }
         if (!res.ok) {
-            officialErrorMessage.value = await extractErrorMessage(
-                res,
-                "Failed to save official Discord server settings.",
-            );
+            officialErrorMessage.value = await readAdminResponseError(res, options.fallbackError);
             return;
         }
         const updated = (await res.json()) as AdminOfficialServerResponse;
         officialServerData.value = updated;
         officialSyncVersion.value++;
         adminClientCache.setOfficialServer(updated);
-        officialSuccessMessage.value = "Official Discord server settings saved.";
+        officialSuccessMessage.value = options.successMsg;
     } catch {
-        officialErrorMessage.value =
-            "Failed to save official Discord server settings. Check your connection.";
+        officialErrorMessage.value = options.networkError;
     } finally {
-        officialSaving.value = false;
+        options.busyRef.value = false;
     }
 }
 
-async function handleOfficialReset(): Promise<void> {
-    officialRefreshTask.abort();
-    officialStateRevision++;
-    officialResetting.value = true;
-    officialErrorMessage.value = null;
-    officialSuccessMessage.value = null;
-    try {
-        const res = await fetch("/api/admin/official-server", {
-            method: "DELETE",
-        });
-        if (handleAuthFailure(res)) {
-            return;
-        }
-        if (!res.ok) {
-            officialErrorMessage.value = await extractErrorMessage(
-                res,
-                "Failed to disconnect official Discord server.",
-            );
-            return;
-        }
-        const updated = (await res.json()) as AdminOfficialServerResponse;
-        officialServerData.value = updated;
-        officialSyncVersion.value++;
-        adminClientCache.setOfficialServer(updated);
-        officialSuccessMessage.value = "Official Discord server disconnected.";
-    } catch {
-        officialErrorMessage.value =
-            "Failed to disconnect official Discord server. Check your connection.";
-    } finally {
-        officialResetting.value = false;
-    }
+function handleOfficialSave(payload: AdminOfficialServerUpdatePayload): Promise<void> {
+    return mutateOfficialServer({
+        method: "PUT",
+        body: payload,
+        busyRef: officialSaving,
+        fallbackError: "Failed to save official Discord server settings.",
+        networkError: "Failed to save official Discord server settings. Check your connection.",
+        successMsg: "Official Discord server settings saved.",
+    });
+}
+
+function handleOfficialReset(): Promise<void> {
+    return mutateOfficialServer({
+        method: "DELETE",
+        busyRef: officialResetting,
+        fallbackError: "Failed to disconnect official Discord server.",
+        networkError: "Failed to disconnect official Discord server. Check your connection.",
+        successMsg: "Official Discord server disconnected.",
+    });
 }
 
 async function handleOfficialTestReview(): Promise<void> {
@@ -646,7 +566,7 @@ async function handleOfficialTestReview(): Promise<void> {
             return;
         }
         if (!res.ok) {
-            officialErrorMessage.value = await extractErrorMessage(
+            officialErrorMessage.value = await readAdminResponseError(
                 res,
                 "Failed to send test ping to the review channel.",
             );

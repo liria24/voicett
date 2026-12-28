@@ -152,6 +152,72 @@ export function createKeyedCacheSlot<K extends string, T>(
     };
 }
 
+interface RangeSummaryPair<K extends string, T> {
+    getSummary: () => T | null;
+    isSummaryFresh: (maxAgeMs: number) => boolean;
+    setSummary: (value: T) => void;
+    get: (key: K) => T | null;
+    isFresh: (key: K, maxAgeMs: number) => boolean;
+    set: (key: K, value: T) => void;
+    clear: (key?: K) => void;
+}
+
+function createRangeSummaryPair<K extends string, T>(
+    preferredSummaryKeys: readonly K[],
+): RangeSummaryPair<K, T> {
+    const summarySlot = createCacheSlot<T>();
+    const keyedSlot = createKeyedCacheSlot<K, T>();
+    let summaryKey: K | null = null;
+    slotResetters.push(() => {
+        summaryKey = null;
+    });
+
+    return {
+        getSummary: () => {
+            const direct = summarySlot.get();
+            if (direct) {
+                return direct;
+            }
+            for (const key of preferredSummaryKeys) {
+                const hit = keyedSlot.get(key);
+                if (hit) {
+                    return hit;
+                }
+            }
+            return readTimed(keyedSlot.values()[0]);
+        },
+        isSummaryFresh: (maxAgeMs) =>
+            summarySlot.isFresh(maxAgeMs) ||
+            keyedSlot.values().some((entry) => isFresh(entry, maxAgeMs)),
+        setSummary(value: T): void {
+            summarySlot.set(value);
+            summaryKey = null;
+        },
+        get: keyedSlot.get,
+        isFresh: keyedSlot.isFresh,
+        set(key: K, value: T): void {
+            const wrapped = keyedSlot.set(key, value);
+            if (wrapped) {
+                summarySlot.setEntry(wrapped);
+                summaryKey = key;
+            }
+        },
+        clear(key?: K): void {
+            if (key) {
+                keyedSlot.clear(key);
+                if (summaryKey === key) {
+                    summarySlot.clear();
+                    summaryKey = null;
+                }
+            } else {
+                keyedSlot.clear();
+                summarySlot.clear();
+                summaryKey = null;
+            }
+        },
+    };
+}
+
 /**
  * Browser-only SWR cache so revisited admin tabs render immediately while fresh
  * snapshots stream in. Guarded against SSR isolate cross-request leakage.
@@ -161,15 +227,12 @@ const seriesSlot = createKeyedCacheSlot<TimeRange, AdminTimeSeriesResponse>();
 const guildsSlot = createKeyedCacheSlot<TimeRange, AdminGuildsResponse>();
 const uptimeSlot = createKeyedCacheSlot<UptimeWindow, AdminUptimeResponse>();
 const dailyActivitySlot = createCacheSlot<AdminDailyActivityResponse>();
-const railwaySummarySlot = createCacheSlot<RailwayCostSnapshot>();
-const railwaySlot = createKeyedCacheSlot<CostRange, RailwayCostSnapshot>();
-const cloudflareSummarySlot = createCacheSlot<CloudflareCostSnapshot>();
-const cloudflareSlot = createKeyedCacheSlot<CostRange, CloudflareCostSnapshot>();
+const railwayPair = createRangeSummaryPair<CostRange, RailwayCostSnapshot>(["24h", "7d"]);
+const cloudflarePair = createRangeSummaryPair<CostRange, CloudflareCostSnapshot>(["24h", "7d"]);
 const feedbackSlot = createKeyedCacheSlot<FeedbackFilter, AdminFeedbackListResponse>();
 const changelogSlot = createKeyedCacheSlot<ChangelogFilter, AdminChangelogListResponse>();
 const sourceControlSlot = createKeyedCacheSlot<SourceControlThreadState, SourceControlSnapshot>();
 const sourceControlPackagesSlot = createCacheSlot<SourceControlPackagesSnapshot>();
-const securitySummarySlot = createCacheSlot<AdminSecuritySnapshot>();
 const securitySlot = createKeyedCacheSlot<SecurityIncidentStatusFilter, AdminSecuritySnapshot>();
 const infraSlot = createCacheSlot<InfraSnapshot>();
 const presenceSlot = createCacheSlot<AdminPresenceResponse>();
@@ -183,6 +246,7 @@ slotResetters.push(() => {
 
 const inFlightRequests = new Map<string, Promise<unknown>>();
 const cacheRevision = ref(0);
+let clearEpoch = 0;
 
 function bumpCacheRevision(): void {
     if (isBrowser()) {
@@ -192,6 +256,7 @@ function bumpCacheRevision(): void {
 
 export const adminClientCache = {
     getRevision: (): number => cacheRevision.value,
+    getClearEpoch: (): number => clearEpoch,
 
     getOverview: overviewSlot.get,
     isOverviewFresh: overviewSlot.isFresh,
@@ -215,9 +280,7 @@ export const adminClientCache = {
 
     getGuilds: guildsSlot.get,
     isGuildsFresh: guildsSlot.isFresh,
-    setGuilds(range: TimeRange, value: AdminGuildsResponse): void {
-        guildsSlot.set(range, value);
-    },
+    setGuilds: guildsSlot.set,
 
     getUptime: uptimeSlot.get,
     isUptimeFresh: uptimeSlot.isFresh,
@@ -228,9 +291,7 @@ export const adminClientCache = {
 
     getDailyActivity: dailyActivitySlot.get,
     isDailyActivityFresh: dailyActivitySlot.isFresh,
-    setDailyActivity(value: AdminDailyActivityResponse): void {
-        dailyActivitySlot.set(value);
-    },
+    setDailyActivity: dailyActivitySlot.set,
 
     /**
      * Deduplicates concurrent client-side fetches sharing the same cache key so rapid
@@ -253,78 +314,31 @@ export const adminClientCache = {
         return work;
     },
 
-    getRailwaySummary: (): RailwayCostSnapshot | null =>
-        railwaySummarySlot.get() ??
-        railwaySlot.get("24h") ??
-        railwaySlot.get("7d") ??
-        readTimed(railwaySlot.values()[0]),
-    isRailwaySummaryFresh: (maxAgeMs: number): boolean =>
-        railwaySummarySlot.isFresh(maxAgeMs) ||
-        railwaySlot.values().some((entry) => isFresh(entry, maxAgeMs)),
-    setRailwaySummary(value: RailwayCostSnapshot): void {
-        railwaySummarySlot.set(value);
-    },
+    getRailwaySummary: railwayPair.getSummary,
+    isRailwaySummaryFresh: railwayPair.isSummaryFresh,
+    setRailwaySummary: railwayPair.setSummary,
+    getRailway: railwayPair.get,
+    isRailwayFresh: railwayPair.isFresh,
+    setRailway: railwayPair.set,
+    clearRailway: railwayPair.clear,
 
-    getRailway: railwaySlot.get,
-    isRailwayFresh: railwaySlot.isFresh,
-    setRailway(range: CostRange, value: RailwayCostSnapshot): void {
-        const wrapped = railwaySlot.set(range, value);
-        if (wrapped) {
-            railwaySummarySlot.setEntry(wrapped);
-        }
-    },
-    clearRailway(range?: CostRange): void {
-        if (range) {
-            railwaySlot.clear(range);
-        } else {
-            railwaySlot.clear();
-            railwaySummarySlot.clear();
-        }
-    },
-
-    getCloudflareSummary: (): CloudflareCostSnapshot | null =>
-        cloudflareSummarySlot.get() ??
-        cloudflareSlot.get("24h") ??
-        cloudflareSlot.get("7d") ??
-        readTimed(cloudflareSlot.values()[0]),
-    isCloudflareSummaryFresh: (maxAgeMs: number): boolean =>
-        cloudflareSummarySlot.isFresh(maxAgeMs) ||
-        cloudflareSlot.values().some((entry) => isFresh(entry, maxAgeMs)),
-    setCloudflareSummary(value: CloudflareCostSnapshot): void {
-        cloudflareSummarySlot.set(value);
-    },
-
-    getCloudflare: cloudflareSlot.get,
-    isCloudflareFresh: cloudflareSlot.isFresh,
-    setCloudflare(range: CostRange, value: CloudflareCostSnapshot): void {
-        const wrapped = cloudflareSlot.set(range, value);
-        if (wrapped) {
-            cloudflareSummarySlot.setEntry(wrapped);
-        }
-    },
-    clearCloudflare(range?: CostRange): void {
-        if (range) {
-            cloudflareSlot.clear(range);
-        } else {
-            cloudflareSlot.clear();
-            cloudflareSummarySlot.clear();
-        }
-    },
+    getCloudflareSummary: cloudflarePair.getSummary,
+    isCloudflareSummaryFresh: cloudflarePair.isSummaryFresh,
+    setCloudflareSummary: cloudflarePair.setSummary,
+    getCloudflare: cloudflarePair.get,
+    isCloudflareFresh: cloudflarePair.isFresh,
+    setCloudflare: cloudflarePair.set,
+    clearCloudflare: cloudflarePair.clear,
 
     getFeedback: feedbackSlot.get,
     isFeedbackFresh: feedbackSlot.isFresh,
-    setFeedback(filter: FeedbackFilter, value: AdminFeedbackListResponse): void {
-        feedbackSlot.set(filter, value);
-    },
+    setFeedback: feedbackSlot.set,
     clearFeedbackExcept: feedbackSlot.clearExcept,
 
     getChangelog: changelogSlot.get,
     isChangelogFresh: changelogSlot.isFresh,
-    setChangelog(filter: ChangelogFilter, value: AdminChangelogListResponse): void {
-        changelogSlot.set(filter, value);
-    },
+    setChangelog: changelogSlot.set,
     clearChangelog: changelogSlot.clear,
-    clearChangelogExcept: changelogSlot.clearExcept,
 
     getSelectedUptimeWindow: (): UptimeWindow => (isBrowser() ? selectedUptimeWindow : "72h"),
     setSelectedUptimeWindow(window: UptimeWindow): void {
@@ -335,74 +349,40 @@ export const adminClientCache = {
 
     getSourceControl: sourceControlSlot.get,
     isSourceControlFresh: sourceControlSlot.isFresh,
-    setSourceControl(state: SourceControlThreadState, value: SourceControlSnapshot): void {
-        sourceControlSlot.set(state, value);
-    },
+    setSourceControl: sourceControlSlot.set,
     clearSourceControl: sourceControlSlot.clear,
 
     getSourceControlPackages: sourceControlPackagesSlot.get,
     isSourceControlPackagesFresh: sourceControlPackagesSlot.isFresh,
-    setSourceControlPackages(value: SourceControlPackagesSnapshot): void {
-        sourceControlPackagesSlot.set(value);
-    },
-    clearSourceControlPackages: sourceControlPackagesSlot.clear,
-
-    getSecuritySummary: (): AdminSecuritySnapshot | null =>
-        securitySummarySlot.get() ?? securitySlot.get("active"),
-    isSecuritySummaryFresh: (maxAgeMs: number): boolean =>
-        securitySummarySlot.isFresh(maxAgeMs) || securitySlot.isFresh("active", maxAgeMs),
-    setSecuritySummary(value: AdminSecuritySnapshot): void {
-        securitySummarySlot.set(value);
-    },
+    setSourceControlPackages: sourceControlPackagesSlot.set,
 
     getSecurity: securitySlot.get,
     isSecurityFresh: securitySlot.isFresh,
-    setSecurity(filter: SecurityIncidentStatusFilter, value: AdminSecuritySnapshot): void {
-        const wrapped = securitySlot.set(filter, value);
-        if (wrapped && filter === "active") {
-            securitySummarySlot.setEntry(wrapped);
-        }
-    },
-    clearSecurityExcept(keep?: SecurityIncidentStatusFilter): void {
-        if (keep !== "active") {
-            securitySummarySlot.clear();
-        }
-        securitySlot.clearExcept(keep);
-    },
+    setSecurity: securitySlot.set,
+    clearSecurityExcept: securitySlot.clearExcept,
 
     getInfra: infraSlot.get,
     isInfraFresh: infraSlot.isFresh,
-    setInfra(value: InfraSnapshot): void {
-        infraSlot.set(value);
-    },
-    clearInfra: infraSlot.clear,
+    setInfra: infraSlot.set,
 
     getPresence: presenceSlot.get,
     isPresenceFresh: presenceSlot.isFresh,
-    setPresence(value: AdminPresenceResponse): void {
-        presenceSlot.set(value);
-    },
-    clearPresence: presenceSlot.clear,
+    setPresence: presenceSlot.set,
 
     getFlags: flagsSlot.get,
     isFlagsFresh: flagsSlot.isFresh,
-    setFlags(value: AdminFeatureFlagsResponse): void {
-        flagsSlot.set(value);
-    },
-    clearFlags: flagsSlot.clear,
+    setFlags: flagsSlot.set,
 
     getOfficialServer: officialServerSlot.get,
     isOfficialServerFresh: officialServerSlot.isFresh,
-    setOfficialServer(value: AdminOfficialServerResponse): void {
-        officialServerSlot.set(value);
-    },
-    clearOfficialServer: officialServerSlot.clear,
+    setOfficialServer: officialServerSlot.set,
 
     /**
      * Clears all registered admin cache slots and in-flight dedup entries (e.g. on sign-out)
      * so no previous session telemetry lingers across SPA navigations.
      */
     clearAll(): void {
+        clearEpoch++;
         for (const resetSlot of slotResetters) {
             resetSlot();
         }

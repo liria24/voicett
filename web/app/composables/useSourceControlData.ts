@@ -13,6 +13,7 @@ import type {
 import { mergeAndDeduplicateSecurityAlerts } from "~~/shared/utils/security-alerts";
 
 import { adminClientCache } from "~/utils/admin-cache";
+import { ADMIN_CACHE_TTLS, ADMIN_DEDUP_KEYS } from "~/utils/admin-resources";
 
 export type WorkspaceTab = "pull_requests" | "issues" | "security" | "packages" | "ci";
 export type SecurityFilter = "all" | "high_plus" | "medium_low";
@@ -30,9 +31,6 @@ const DEFAULT_REPO_SLUGS = [
     "liry24/voicevox-go",
     "liry24/voicevox_core",
 ] as const;
-
-const SNAPSHOT_CACHE_TTL_MS = 120_000;
-const PACKAGES_CACHE_TTL_MS = 10 * 60_000;
 
 export const THREAD_STATE_OPTIONS: readonly SegmentedOption<SourceControlThreadState>[] = [
     { value: "open", label: "Open" },
@@ -87,10 +85,10 @@ export async function useSourceControlData() {
         "admin-source-control-initial",
         async () => {
             const [snap, pkgs] = await Promise.all([
-                adminClientCache.isSourceControlFresh("open", SNAPSHOT_CACHE_TTL_MS)
+                adminClientCache.isSourceControlFresh("open", ADMIN_CACHE_TTLS.sourceControl)
                     ? Promise.resolve(adminClientCache.getSourceControl("open"))
                     : adminClientCache
-                          .dedup("source-control:open:cache-only", () =>
+                          .dedup(ADMIN_DEDUP_KEYS.sourceControlCacheOnly("open"), () =>
                               reqFetch<SourceControlSnapshot | null>("/api/admin/source-control", {
                                   query: { state: "open", cache_only: "1" },
                               }),
@@ -99,10 +97,12 @@ export async function useSourceControlData() {
                               handleFetchError(err);
                               return null;
                           }),
-                adminClientCache.isSourceControlPackagesFresh(PACKAGES_CACHE_TTL_MS)
+                adminClientCache.isSourceControlPackagesFresh(
+                    ADMIN_CACHE_TTLS.sourceControlPackages,
+                )
                     ? Promise.resolve(adminClientCache.getSourceControlPackages())
                     : adminClientCache
-                          .dedup("source-control:packages:cache-only", () =>
+                          .dedup(ADMIN_DEDUP_KEYS.sourceControlPackagesCacheOnly, () =>
                               reqFetch<SourceControlPackagesSnapshot | null>(
                                   "/api/admin/source-control/packages",
                                   {
@@ -146,7 +146,7 @@ export async function useSourceControlData() {
         }
         if (
             snapshotsByState.value[state] &&
-            adminClientCache.isSourceControlFresh(state, SNAPSHOT_CACHE_TTL_MS)
+            adminClientCache.isSourceControlFresh(state, ADMIN_CACHE_TTLS.sourceControl)
         ) {
             return;
         }
@@ -175,7 +175,7 @@ export async function useSourceControlData() {
             !force &&
             cached &&
             !cached.stale &&
-            adminClientCache.isSourceControlFresh(state, SNAPSHOT_CACHE_TTL_MS)
+            adminClientCache.isSourceControlFresh(state, ADMIN_CACHE_TTLS.sourceControl)
         ) {
             snapshotsByState.value = { ...snapshotsByState.value, [state]: cached };
             snapshotTask.abort();
@@ -216,7 +216,7 @@ export async function useSourceControlData() {
             !force &&
             cached &&
             !cached.stale &&
-            adminClientCache.isSourceControlPackagesFresh(PACKAGES_CACHE_TTL_MS)
+            adminClientCache.isSourceControlPackagesFresh(ADMIN_CACHE_TTLS.sourceControlPackages)
         ) {
             packagesSnapshot.value = cached;
             packagesAttempted.value = true;
@@ -282,7 +282,7 @@ export async function useSourceControlData() {
             };
             seedClientCache(
                 payload.snapshot,
-                () => adminClientCache.isSourceControlFresh("open", SNAPSHOT_CACHE_TTL_MS),
+                () => adminClientCache.isSourceControlFresh("open", ADMIN_CACHE_TTLS.sourceControl),
                 (v) => adminClientCache.setSourceControl("open", v),
             );
         }
@@ -291,7 +291,10 @@ export async function useSourceControlData() {
             packagesAttempted.value = true;
             seedClientCache(
                 payload.packages,
-                () => adminClientCache.isSourceControlPackagesFresh(PACKAGES_CACHE_TTL_MS),
+                () =>
+                    adminClientCache.isSourceControlPackagesFresh(
+                        ADMIN_CACHE_TTLS.sourceControlPackages,
+                    ),
                 (v) => adminClientCache.setSourceControlPackages(v),
             );
         }
@@ -305,11 +308,11 @@ export async function useSourceControlData() {
             selectedThreadState.value === "open" &&
             (!snapshotsByState.value.open ||
                 snapshotsByState.value.open.stale ||
-                !adminClientCache.isSourceControlFresh("open", SNAPSHOT_CACHE_TTL_MS));
+                !adminClientCache.isSourceControlFresh("open", ADMIN_CACHE_TTLS.sourceControl));
         const needsPkgs =
             !packagesSnapshot.value ||
             packagesSnapshot.value.stale ||
-            !adminClientCache.isSourceControlPackagesFresh(PACKAGES_CACHE_TTL_MS);
+            !adminClientCache.isSourceControlPackagesFresh(ADMIN_CACHE_TTLS.sourceControlPackages);
 
         if (needsSnap || needsPkgs) {
             void Promise.all([
@@ -567,19 +570,6 @@ export async function useSourceControlData() {
         };
     });
 
-    const securityDot = computed<"online" | "warn" | "error" | undefined>(() => {
-        if (!openSnapshot.value?.configured) {
-            return undefined;
-        }
-        if (securityCounts.value.critical > 0 || securityCounts.value.high > 0) {
-            return "error";
-        }
-        if (securityCounts.value.total > 0) {
-            return "warn";
-        }
-        return "online";
-    });
-
     const workspaceTabs = computed<WorkspaceTabItem[]>(() => [
         {
             id: "pull_requests",
@@ -643,7 +633,6 @@ export async function useSourceControlData() {
         alertCountByRepo,
         outdatedCountByRepo,
         securityCounts,
-        securityDot,
         workspaceTabs,
         visibleThreads,
         toggleRepoSelection,

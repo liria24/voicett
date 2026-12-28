@@ -21,8 +21,7 @@ const props = defineProps<{
 const searchQuery = ref("");
 const sortBy = ref<GuildSortKey>("requests");
 const sortDir = ref<SortDirection>("desc");
-const copiedGuildId = ref<string | null>(null);
-let copyResetTimer: ReturnType<typeof setTimeout> | null = null;
+const { copiedKey: copiedGuildId, copy: copyToClipboard } = useTimedClipboard(1_600);
 
 function toggleSort(key: GuildSortKey): void {
     if (sortBy.value === key) {
@@ -116,31 +115,9 @@ const headerSummary = computed(() => {
     return parts.join(" · ");
 });
 
-async function copyGuildId(guildId: string): Promise<void> {
-    if (typeof navigator === "undefined" || !navigator.clipboard) {
-        return;
-    }
-    try {
-        await navigator.clipboard.writeText(guildId);
-        copiedGuildId.value = guildId;
-        if (copyResetTimer !== null) {
-            clearTimeout(copyResetTimer);
-        }
-        copyResetTimer = setTimeout(() => {
-            copiedGuildId.value = null;
-            copyResetTimer = null;
-        }, 1600);
-    } catch {
-        // Ignore clipboard denial in restricted environments.
-    }
+function copyGuildId(guildId: string): void {
+    void copyToClipboard(guildId, guildId);
 }
-
-onBeforeUnmount(() => {
-    if (copyResetTimer !== null) {
-        clearTimeout(copyResetTimer);
-        copyResetTimer = null;
-    }
-});
 
 const sortableColumns: ReadonlyArray<{ key: GuildSortKey; label: string; isLast?: boolean }> = [
     { key: "requests", label: "Requests" },

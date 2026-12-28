@@ -15,11 +15,15 @@ import {
     formatTierLabel,
     formatUsd,
 } from "~~/shared/utils/format";
-import { buildContiguousTelemetryGrid } from "~~/shared/utils/timeseries-grid";
+import {
+    buildContiguousTelemetryGrid,
+    buildTelemetryOutcomeSeries,
+} from "~~/shared/utils/timeseries-grid";
 
 import type { ChartSeries } from "~/components/LineChart.vue";
 import type { StackedBarSeries } from "~/components/StackedBarChart.vue";
 import { adminClientCache, useAutoRefreshState } from "~/utils/admin-cache";
+import { ADMIN_CACHE_TTLS, ADMIN_DEDUP_KEYS } from "~/utils/admin-resources";
 
 definePageMeta({
     auth: "user",
@@ -30,9 +34,6 @@ useHead({
 });
 
 const POLL_INTERVAL_MS = 30_000;
-const OVERVIEW_CACHE_TTL_MS = 30_000;
-const RAILWAY_POLL_THROTTLE_MS = 120_000;
-const UPTIME_CACHE_TTL_MS = 30_000;
 
 interface OverviewInitialPayload {
     overview: OverviewEnvelope | null;
@@ -71,24 +72,26 @@ const { data: initialData, pending: initialPending } = await useAsyncData<Overvi
             return null;
         };
         const [ov, ts, up] = await Promise.all([
-            adminClientCache.isOverviewFresh(OVERVIEW_CACHE_TTL_MS)
+            adminClientCache.isOverviewFresh(ADMIN_CACHE_TTLS.overview)
                 ? Promise.resolve(adminClientCache.getOverview())
                 : adminClientCache
-                      .dedup("overview", () => reqFetch<OverviewEnvelope>("/api/admin/overview"))
+                      .dedup(ADMIN_DEDUP_KEYS.overview, () =>
+                          reqFetch<OverviewEnvelope>("/api/admin/overview"),
+                      )
                       .catch(onErr),
-            adminClientCache.isSeriesFresh("24h", OVERVIEW_CACHE_TTL_MS)
+            adminClientCache.isSeriesFresh("24h", ADMIN_CACHE_TTLS.overview)
                 ? Promise.resolve(adminClientCache.getSeries("24h"))
                 : adminClientCache
-                      .dedup("timeseries:24h", () =>
+                      .dedup(ADMIN_DEDUP_KEYS.timeseries("24h"), () =>
                           reqFetch<AdminTimeSeriesResponse>("/api/admin/timeseries", {
                               query: { range: "24h" },
                           }),
                       )
                       .catch(onErr),
-            adminClientCache.isUptimeFresh(activeWindow, UPTIME_CACHE_TTL_MS)
+            adminClientCache.isUptimeFresh(activeWindow, ADMIN_CACHE_TTLS.uptime)
                 ? Promise.resolve(adminClientCache.getUptime(activeWindow))
                 : adminClientCache
-                      .dedup(`uptime:${activeWindow}`, () =>
+                      .dedup(ADMIN_DEDUP_KEYS.uptime(activeWindow), () =>
                           reqFetch<AdminUptimeResponse>("/api/admin/uptime", {
                               query: { window: activeWindow },
                           }),
@@ -139,25 +142,25 @@ function applyInitialOverviewPayload(payload: OverviewInitialPayload | null | un
     if (payload.overview) {
         seedClientCache(
             payload.overview,
-            () => adminClientCache.isOverviewFresh(OVERVIEW_CACHE_TTL_MS),
+            () => adminClientCache.isOverviewFresh(ADMIN_CACHE_TTLS.overview),
             (v) => adminClientCache.setOverview(v),
         );
     }
     if (payload.series) {
         seedClientCache(
             payload.series,
-            () => adminClientCache.isSeriesFresh("24h", OVERVIEW_CACHE_TTL_MS),
+            () => adminClientCache.isSeriesFresh("24h", ADMIN_CACHE_TTLS.overview),
             (v) => adminClientCache.setSeries("24h", v),
         );
     }
     if (payload.uptime) {
         const targetWindow = payload.uptimeWindow;
-        if (selectedUptimeWindow.value === targetWindow) {
+        if (overviewRevision === 0 && selectedUptimeWindow.value === targetWindow) {
             uptime.value = payload.uptime;
         }
         seedClientCache(
             payload.uptime,
-            () => adminClientCache.isUptimeFresh(targetWindow, UPTIME_CACHE_TTL_MS),
+            () => adminClientCache.isUptimeFresh(targetWindow, ADMIN_CACHE_TTLS.uptime),
             (v) => adminClientCache.setUptime(targetWindow, v),
         );
     }
@@ -180,7 +183,7 @@ async function selectUptimeWindow(nextWindow: UptimeWindow, force = false): Prom
     const cached = adminClientCache.getUptime(nextWindow);
     uptime.value = cached;
 
-    if (!force && cached && adminClientCache.isUptimeFresh(nextWindow, UPTIME_CACHE_TTL_MS)) {
+    if (!force && cached && adminClientCache.isUptimeFresh(nextWindow, ADMIN_CACHE_TTLS.uptime)) {
         uptimeTask.abort();
         return;
     }
@@ -215,17 +218,19 @@ async function refreshAll(manual = false): Promise<void> {
     const activeWindow = selectedUptimeWindow.value;
     const deferCoreToInitial = !manual && initialPending.value;
     const shouldFetchOverview =
-        manual || (!deferCoreToInitial && !adminClientCache.isOverviewFresh(OVERVIEW_CACHE_TTL_MS));
+        manual ||
+        (!deferCoreToInitial && !adminClientCache.isOverviewFresh(ADMIN_CACHE_TTLS.overview));
     const shouldFetchSeries =
         manual ||
-        (!deferCoreToInitial && !adminClientCache.isSeriesFresh("24h", OVERVIEW_CACHE_TTL_MS));
+        (!deferCoreToInitial && !adminClientCache.isSeriesFresh("24h", ADMIN_CACHE_TTLS.overview));
     const shouldFetchUptime =
         manual ||
-        (!deferCoreToInitial && !adminClientCache.isUptimeFresh(activeWindow, UPTIME_CACHE_TTL_MS));
+        (!deferCoreToInitial &&
+            !adminClientCache.isUptimeFresh(activeWindow, ADMIN_CACHE_TTLS.uptime));
     const shouldFetchRailway =
-        manual || !adminClientCache.isRailwaySummaryFresh(RAILWAY_POLL_THROTTLE_MS);
+        manual || !adminClientCache.isRailwaySummaryFresh(ADMIN_CACHE_TTLS.cost);
     const shouldFetchCloudflare =
-        manual || !adminClientCache.isCloudflareSummaryFresh(RAILWAY_POLL_THROTTLE_MS);
+        manual || !adminClientCache.isCloudflareSummaryFresh(ADMIN_CACHE_TTLS.cost);
 
     if (
         !shouldFetchOverview &&
@@ -482,26 +487,9 @@ const memoryChartSubtitle = computed(() => {
     return peak > 0 ? `${base} · Peak ${Math.round(peak)} MB` : base;
 });
 
-const requestChartSeries = computed<StackedBarSeries[]>(() => [
-    {
-        id: "cache_hits",
-        label: "Cache hit",
-        color: "var(--chart-hit)",
-        values: grid24h.value.slots.map((s) => s.cacheHits),
-    },
-    {
-        id: "synthesized",
-        label: "Synthesized",
-        color: "var(--chart-1)",
-        values: grid24h.value.slots.map((s) => s.synthesizedRequests),
-    },
-    {
-        id: "errors",
-        label: "Errors",
-        color: "var(--chart-err)",
-        values: grid24h.value.slots.map((s) => s.errors),
-    },
-]);
+const requestChartSeries = computed<StackedBarSeries[]>(() =>
+    buildTelemetryOutcomeSeries(grid24h.value.slots),
+);
 
 const rssChartSeries = computed<ChartSeries[]>(() => [
     {

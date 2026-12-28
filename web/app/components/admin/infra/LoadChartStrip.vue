@@ -1,22 +1,14 @@
 <script setup lang="ts">
 import { Collapsible, CollapsiblePanel, CollapsibleTrigger } from "@ui-sdk/vue/collapsible";
-import type { ChartSeries, ChartVerticalMarker } from "~~/shared/types/dashboard";
 import { formatNumber } from "~~/shared/utils/format";
+
+import type { CoreLoad1hModel } from "~/composables/useInfraData";
 
 const props = defineProps<{
     open: boolean;
     timeZoneLabel: string;
-    labels: string[];
-    series: ChartSeries[];
-    markers: ChartVerticalMarker[];
-    loading: boolean;
+    load: CoreLoad1hModel;
     liveSynced: boolean;
-    flush?: boolean;
-    summary: {
-        latestCpu: number | null;
-        latestMemMb: number | null;
-        peakMemMb: number | null;
-    } | null;
 }>();
 
 const emit = defineEmits<{
@@ -24,9 +16,9 @@ const emit = defineEmits<{
 }>();
 
 const summaryText = computed(() => {
-    const s = props.summary;
+    const s = props.load.summary;
     if (!s) {
-        return props.loading ? "Loading 1h metrics..." : "No recent samples";
+        return props.load.loading ? "Loading 1h metrics..." : "No recent samples";
     }
     const parts: string[] = [];
     if (s.latestCpu !== null) {
@@ -46,16 +38,11 @@ const summaryText = computed(() => {
     <Collapsible
         :open="props.open"
         aria-label="Core CPU and memory load over the last hour"
-        :class="
-            props.flush
-                ? 'border-b border-neutral-200 bg-white dark:border-neutral-800 dark:bg-neutral-950'
-                : 'rounded-xl border border-neutral-200 bg-white dark:border-neutral-800 dark:bg-neutral-950'
-        "
+        class="border-b border-neutral-200 bg-white dark:border-neutral-800 dark:bg-neutral-950"
         @update:open="emit('update:open', $event)"
     >
         <div
-            class="flex flex-wrap items-center justify-between gap-x-4 gap-y-1.5 py-3"
-            :class="props.flush ? 'px-4 sm:px-6' : 'px-4 sm:px-5'"
+            class="flex flex-wrap items-center justify-between gap-x-4 gap-y-1.5 px-4 py-3 sm:px-6"
         >
             <CollapsibleTrigger
                 class="group flex min-w-0 cursor-pointer flex-wrap items-center gap-x-2.5 gap-y-0.5 rounded text-left focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-neutral-950 dark:focus-visible:outline-white"
@@ -72,14 +59,9 @@ const summaryText = computed(() => {
                     </span>
                     <span
                         v-if="liveSynced"
-                        class="relative inline-flex size-2 shrink-0"
+                        class="size-2 shrink-0 rounded-full bg-emerald-500"
                         title="Synced every 60s while Live logs are active"
-                    >
-                        <span
-                            class="voicett-status-ping absolute inline-flex h-full w-full rounded-full bg-emerald-500"
-                        />
-                        <span class="relative inline-flex size-2 rounded-full bg-emerald-500" />
-                    </span>
+                    />
                 </span>
                 <span
                     class="truncate text-[13px]/5 tabular-nums text-neutral-500 dark:text-neutral-400"
@@ -103,15 +85,15 @@ const summaryText = computed(() => {
             <LineChart
                 title="CPU & Memory"
                 :subtitle="`Last 1h · ${timeZoneLabel}`"
-                :labels="labels"
-                :series="series"
+                :labels="load.labels"
+                :series="load.series"
                 unit="vCPU"
                 right-unit="GB"
-                :markers="markers"
+                :markers="load.markers"
                 marker-legend-label="Deploy"
                 :aspect-width="1040"
                 :height="190"
-                :loading="loading"
+                :loading="load.loading"
                 embedded
             />
         </CollapsiblePanel>

@@ -6,7 +6,6 @@ const props = withDefaults(
         microSubtitle?: string;
         meta?: string;
         stackActionsBelowSm?: boolean;
-        flushBody?: boolean;
     }>(),
     {
         title: undefined,
@@ -14,7 +13,6 @@ const props = withDefaults(
         microSubtitle: undefined,
         meta: undefined,
         stackActionsBelowSm: false,
-        flushBody: false,
     },
 );
 
@@ -34,20 +32,18 @@ const hasActions = computed(() => Boolean(slots.actions));
 
 <template>
     <section
-        class="@container flex flex-col rounded-xl border border-neutral-200 bg-white dark:border-neutral-800 dark:bg-neutral-950"
-        :class="props.flushBody ? 'overflow-hidden' : 'p-4 sm:p-5'"
+        class="@container flex flex-col rounded-xl border border-neutral-200 bg-white p-4 sm:p-5 dark:border-neutral-800 dark:bg-neutral-950"
     >
         <div
             v-if="hasHeader"
             class="mb-4 flex justify-between gap-3"
-            :class="[
+            :class="
                 hasActions
                     ? props.stackActionsBelowSm
                         ? 'flex-col items-stretch @sm:flex-row @sm:items-center'
                         : 'flex-wrap items-center'
-                    : 'flex-wrap items-baseline',
-                props.flushBody ? 'px-4 pt-4 sm:px-5 sm:pt-5' : '',
-            ]"
+                    : 'flex-wrap items-baseline'
+            "
         >
             <div
                 class="flex min-w-0"

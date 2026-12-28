@@ -18,21 +18,9 @@ import type {
 } from "~~/shared/types/voicett";
 
 import { adminClientCache } from "~/utils/admin-cache";
+import { ADMIN_CACHE_TTLS, ADMIN_DEDUP_KEYS, ADMIN_ENDPOINTS } from "~/utils/admin-resources";
 
 const PREFETCH_DELAY_MS = 150;
-const OVERVIEW_TTL_MS = 30_000;
-const RANGE_TTL_MS = 30_000;
-const UPTIME_TTL_MS = 30_000;
-const ACTIVITY_TTL_MS = 300_000;
-const COST_TTL_MS = 120_000;
-const FEEDBACK_TTL_MS = 15_000;
-const CHANGELOG_TTL_MS = 15_000;
-const SECURITY_TTL_MS = 15_000;
-const SECURITY_SUMMARY_TTL_MS = 60_000;
-const SC_SNAPSHOT_TTL_MS = 120_000;
-const SC_PACKAGES_TTL_MS = 10 * 60_000;
-const INFRA_TTL_MS = 120_000;
-const PRESENCE_TTL_MS = 15_000;
 
 interface NavigatorWithConnection extends Navigator {
     connection?: {
@@ -69,307 +57,174 @@ function createStatusError(statusCode: number): HttpStatusError {
 
 async function fetchJsonForPrefetch<T>(url: string): Promise<T | null> {
     const res = await fetch(url);
-    if (res.status === 401 || res.status === 403) {
-        throw createStatusError(res.status);
-    }
     if (!res.ok) {
         throw createStatusError(res.status);
     }
     return (await res.json()) as T;
 }
 
-function swallowPrefetchError(promise: Promise<unknown>): void {
-    void promise.catch(() => undefined);
+function warmSlot<T>(
+    isFresh: boolean,
+    dedupKey: string,
+    url: string,
+    onData: (data: T) => void,
+): void {
+    if (isFresh) {
+        return;
+    }
+    const epoch = adminClientCache.getClearEpoch();
+    void adminClientCache
+        .dedup(dedupKey, async () => {
+            const data = await fetchJsonForPrefetch<T>(url);
+            if (data && adminClientCache.getClearEpoch() === epoch) {
+                onData(data);
+            }
+            return data;
+        })
+        .catch(() => undefined);
 }
 
-function prefetchOverview(): void {
-    const activeWindow = adminClientCache.getSelectedUptimeWindow();
-    if (!adminClientCache.isOverviewFresh(OVERVIEW_TTL_MS)) {
-        swallowPrefetchError(
-            adminClientCache.dedup("overview", async () => {
-                const data = await fetchJsonForPrefetch<OverviewEnvelope>("/api/admin/overview");
-                if (data) {
-                    adminClientCache.setOverview(data);
-                }
-                return data;
-            }),
+const ROUTE_PREFETCHERS: Readonly<Record<string, () => void>> = {
+    "/admin": () => {
+        const activeWindow = adminClientCache.getSelectedUptimeWindow();
+        warmSlot<OverviewEnvelope>(
+            adminClientCache.isOverviewFresh(ADMIN_CACHE_TTLS.overview),
+            ADMIN_DEDUP_KEYS.overview,
+            ADMIN_ENDPOINTS.overview(),
+            (data) => adminClientCache.setOverview(data),
         );
-    }
-    if (!adminClientCache.isSeriesFresh("24h", OVERVIEW_TTL_MS)) {
-        swallowPrefetchError(
-            adminClientCache.dedup("timeseries:24h", async () => {
-                const data = await fetchJsonForPrefetch<AdminTimeSeriesResponse>(
-                    "/api/admin/timeseries?range=24h",
-                );
-                if (data) {
-                    adminClientCache.setSeries("24h", data);
-                }
-                return data;
-            }),
+        warmSlot<AdminTimeSeriesResponse>(
+            adminClientCache.isSeriesFresh("24h", ADMIN_CACHE_TTLS.overview),
+            ADMIN_DEDUP_KEYS.timeseries("24h"),
+            ADMIN_ENDPOINTS.timeseries("24h"),
+            (data) => adminClientCache.setSeries("24h", data),
         );
-    }
-    if (!adminClientCache.isUptimeFresh(activeWindow, UPTIME_TTL_MS)) {
-        swallowPrefetchError(
-            adminClientCache.dedup(`uptime:${activeWindow}`, async () => {
-                const data = await fetchJsonForPrefetch<AdminUptimeResponse>(
-                    `/api/admin/uptime?window=${activeWindow}`,
-                );
-                if (data) {
-                    adminClientCache.setUptime(activeWindow, data);
-                }
-                return data;
-            }),
+        warmSlot<AdminUptimeResponse>(
+            adminClientCache.isUptimeFresh(activeWindow, ADMIN_CACHE_TTLS.uptime),
+            ADMIN_DEDUP_KEYS.uptime(activeWindow),
+            ADMIN_ENDPOINTS.uptime(activeWindow),
+            (data) => adminClientCache.setUptime(activeWindow, data),
         );
-    }
-    if (!adminClientCache.isSecuritySummaryFresh(SECURITY_SUMMARY_TTL_MS)) {
-        swallowPrefetchError(
-            adminClientCache.dedup("security:summary", async () => {
-                const data = await fetchJsonForPrefetch<AdminSecuritySnapshot>(
-                    "/api/admin/security?summary=1&status=active&limit=5",
-                );
-                if (data) {
-                    adminClientCache.setSecuritySummary(data);
-                }
-                return data;
-            }),
+    },
+    "/admin/usage": () => {
+        warmSlot<OverviewEnvelope>(
+            adminClientCache.isOverviewFresh(ADMIN_CACHE_TTLS.overview),
+            ADMIN_DEDUP_KEYS.overview,
+            ADMIN_ENDPOINTS.overview(),
+            (data) => adminClientCache.setOverview(data),
         );
-    }
-}
-
-function prefetchUsage(): void {
-    if (!adminClientCache.isOverviewFresh(OVERVIEW_TTL_MS)) {
-        swallowPrefetchError(
-            adminClientCache.dedup("overview", async () => {
-                const data = await fetchJsonForPrefetch<OverviewEnvelope>("/api/admin/overview");
-                if (data) {
-                    adminClientCache.setOverview(data);
-                }
-                return data;
-            }),
+        warmSlot<AdminTimeSeriesResponse>(
+            adminClientCache.isSeriesFresh("7d", ADMIN_CACHE_TTLS.range),
+            ADMIN_DEDUP_KEYS.timeseries("7d"),
+            ADMIN_ENDPOINTS.timeseries("7d"),
+            (data) => adminClientCache.setSeries("7d", data),
         );
-    }
-    if (!adminClientCache.isSeriesFresh("7d", RANGE_TTL_MS)) {
-        swallowPrefetchError(
-            adminClientCache.dedup("timeseries:7d", async () => {
-                const data = await fetchJsonForPrefetch<AdminTimeSeriesResponse>(
-                    "/api/admin/timeseries?range=7d",
-                );
-                if (data) {
-                    adminClientCache.setSeries("7d", data);
-                }
-                return data;
-            }),
+        warmSlot<AdminGuildsResponse>(
+            adminClientCache.isGuildsFresh("7d", ADMIN_CACHE_TTLS.range),
+            ADMIN_DEDUP_KEYS.guilds("7d"),
+            ADMIN_ENDPOINTS.guilds("7d"),
+            (data) => adminClientCache.setGuilds("7d", data),
         );
-    }
-    if (!adminClientCache.isGuildsFresh("7d", RANGE_TTL_MS)) {
-        swallowPrefetchError(
-            adminClientCache.dedup("guilds:7d:100", async () => {
-                const data = await fetchJsonForPrefetch<AdminGuildsResponse>(
-                    "/api/admin/guilds?range=7d&limit=100",
-                );
-                if (data) {
-                    adminClientCache.setGuilds("7d", data);
-                }
-                return data;
-            }),
+        warmSlot<AdminDailyActivityResponse>(
+            adminClientCache.isDailyActivityFresh(ADMIN_CACHE_TTLS.activity),
+            ADMIN_DEDUP_KEYS.activity(),
+            ADMIN_ENDPOINTS.activity(),
+            (data) => adminClientCache.setDailyActivity(data),
         );
-    }
-    if (!adminClientCache.isDailyActivityFresh(ACTIVITY_TTL_MS)) {
-        swallowPrefetchError(
-            adminClientCache.dedup("activity:365", async () => {
-                const data = await fetchJsonForPrefetch<AdminDailyActivityResponse>(
-                    "/api/admin/activity?days=365",
-                );
-                if (data) {
-                    adminClientCache.setDailyActivity(data);
-                }
-                return data;
-            }),
-        );
-    }
-}
-
-function prefetchCost(): void {
-    if (!adminClientCache.isRailwayFresh("24h", COST_TTL_MS)) {
-        swallowPrefetchError(
-            adminClientCache.dedup("railway:24h", async () => {
-                const data = await fetchJsonForPrefetch<RailwayCostSnapshot>(
-                    "/api/admin/railway?range=24h&refresh=0",
-                );
-                if (data && data.range === "24h") {
+    },
+    "/admin/cost": () => {
+        warmSlot<RailwayCostSnapshot>(
+            adminClientCache.isRailwayFresh("24h", ADMIN_CACHE_TTLS.cost),
+            ADMIN_DEDUP_KEYS.railway("24h"),
+            ADMIN_ENDPOINTS.railway("24h"),
+            (data) => {
+                if (data.range === "24h") {
                     adminClientCache.setRailway("24h", data);
                 }
-                return data;
-            }),
+            },
         );
-    }
-    if (!adminClientCache.isCloudflareFresh("24h", COST_TTL_MS)) {
-        swallowPrefetchError(
-            adminClientCache.dedup("cloudflare:24h", async () => {
-                const data = await fetchJsonForPrefetch<CloudflareCostSnapshot>(
-                    "/api/admin/cloudflare?range=24h&refresh=0",
-                );
-                if (data && data.range === "24h") {
+        warmSlot<CloudflareCostSnapshot>(
+            adminClientCache.isCloudflareFresh("24h", ADMIN_CACHE_TTLS.cost),
+            ADMIN_DEDUP_KEYS.cloudflare("24h"),
+            ADMIN_ENDPOINTS.cloudflare("24h"),
+            (data) => {
+                if (data.range === "24h") {
                     adminClientCache.setCloudflare("24h", data);
                 }
-                return data;
-            }),
+            },
         );
-    }
-}
-
-function prefetchFeedback(): void {
-    if (!adminClientCache.isFeedbackFresh("open", FEEDBACK_TTL_MS)) {
-        swallowPrefetchError(
-            adminClientCache.dedup("feedback:open:100", async () => {
-                const data = await fetchJsonForPrefetch<AdminFeedbackListResponse>(
-                    "/api/admin/feedback?status=open&limit=100",
-                );
-                if (data) {
-                    adminClientCache.setFeedback("open", data);
-                }
-                return data;
-            }),
+    },
+    "/admin/feedback": () => {
+        warmSlot<AdminFeedbackListResponse>(
+            adminClientCache.isFeedbackFresh("open", ADMIN_CACHE_TTLS.feedback),
+            ADMIN_DEDUP_KEYS.feedback("open"),
+            ADMIN_ENDPOINTS.feedback("open"),
+            (data) => adminClientCache.setFeedback("open", data),
         );
-    }
-}
-
-function prefetchChangelog(): void {
-    if (!adminClientCache.isChangelogFresh("all", CHANGELOG_TTL_MS)) {
-        swallowPrefetchError(
-            adminClientCache.dedup("changelog:all:100", async () => {
-                const data = await fetchJsonForPrefetch<AdminChangelogListResponse>(
-                    "/api/admin/changelog?status=all&limit=100",
-                );
-                if (data) {
-                    adminClientCache.setChangelog("all", data);
-                }
-                return data;
-            }),
+    },
+    "/admin/changelog": () => {
+        warmSlot<AdminChangelogListResponse>(
+            adminClientCache.isChangelogFresh("all", ADMIN_CACHE_TTLS.changelog),
+            ADMIN_DEDUP_KEYS.changelog("all"),
+            ADMIN_ENDPOINTS.changelog("all"),
+            (data) => adminClientCache.setChangelog("all", data),
         );
-    }
-}
-
-function prefetchSecurity(): void {
-    if (!adminClientCache.isSecurityFresh("active", SECURITY_TTL_MS)) {
-        swallowPrefetchError(
-            adminClientCache.dedup("security:active", async () => {
-                const data = await fetchJsonForPrefetch<AdminSecuritySnapshot>(
-                    "/api/admin/security?status=active&limit=100&event_limit=80&include_bot=0",
-                );
-                if (data) {
-                    adminClientCache.setSecurity("active", data);
-                }
-                return data;
-            }),
+    },
+    "/admin/security": () => {
+        warmSlot<AdminSecuritySnapshot>(
+            adminClientCache.isSecurityFresh("active", ADMIN_CACHE_TTLS.security),
+            ADMIN_DEDUP_KEYS.security("active"),
+            ADMIN_ENDPOINTS.security("active"),
+            (data) => adminClientCache.setSecurity("active", data),
         );
-    }
-}
-
-function prefetchSourceControl(): void {
-    if (!adminClientCache.isSourceControlFresh("open", SC_SNAPSHOT_TTL_MS)) {
-        swallowPrefetchError(
-            adminClientCache.dedup("source-control:open:cache-only", async () => {
-                const data = await fetchJsonForPrefetch<SourceControlSnapshot>(
-                    "/api/admin/source-control?state=open&cache_only=1",
-                );
-                if (data) {
-                    adminClientCache.setSourceControl("open", data);
-                }
-                return data;
-            }),
+    },
+    "/admin/source-control": () => {
+        warmSlot<SourceControlSnapshot>(
+            adminClientCache.isSourceControlFresh("open", ADMIN_CACHE_TTLS.sourceControl),
+            ADMIN_DEDUP_KEYS.sourceControlCacheOnly("open"),
+            ADMIN_ENDPOINTS.sourceControlCacheOnly("open"),
+            (data) => adminClientCache.setSourceControl("open", data),
         );
-    }
-    if (!adminClientCache.isSourceControlPackagesFresh(SC_PACKAGES_TTL_MS)) {
-        swallowPrefetchError(
-            adminClientCache.dedup("source-control:packages:cache-only", async () => {
-                const data = await fetchJsonForPrefetch<SourceControlPackagesSnapshot>(
-                    "/api/admin/source-control/packages?cache_only=1",
-                );
-                if (data) {
-                    adminClientCache.setSourceControlPackages(data);
-                }
-                return data;
-            }),
+        warmSlot<SourceControlPackagesSnapshot>(
+            adminClientCache.isSourceControlPackagesFresh(ADMIN_CACHE_TTLS.sourceControlPackages),
+            ADMIN_DEDUP_KEYS.sourceControlPackagesCacheOnly,
+            ADMIN_ENDPOINTS.sourceControlPackagesCacheOnly,
+            (data) => adminClientCache.setSourceControlPackages(data),
         );
-    }
-}
-
-function prefetchInfra(): void {
-    if (!adminClientCache.isInfraFresh(INFRA_TTL_MS)) {
-        swallowPrefetchError(
-            adminClientCache.dedup("infra", async () => {
-                const data = await fetchJsonForPrefetch<InfraSnapshot>("/api/admin/infra");
-                if (data) {
-                    adminClientCache.setInfra(data);
-                }
-                return data;
-            }),
+    },
+    "/admin/infra": () => {
+        warmSlot<InfraSnapshot>(
+            adminClientCache.isInfraFresh(ADMIN_CACHE_TTLS.infra),
+            ADMIN_DEDUP_KEYS.infra,
+            ADMIN_ENDPOINTS.infra(),
+            (data) => adminClientCache.setInfra(data),
         );
-    }
-    if (!adminClientCache.isRailwayFresh("1h", 60_000)) {
-        swallowPrefetchError(
-            adminClientCache.dedup("railway:1h", async () => {
-                const data = await fetchJsonForPrefetch<RailwayCostSnapshot>(
-                    "/api/admin/railway?range=1h&refresh=0",
-                );
-                if (data && data.range === "1h") {
+        warmSlot<RailwayCostSnapshot>(
+            adminClientCache.isRailwayFresh("1h", ADMIN_CACHE_TTLS.cost1h),
+            ADMIN_DEDUP_KEYS.railway("1h"),
+            ADMIN_ENDPOINTS.railway("1h"),
+            (data) => {
+                if (data.range === "1h") {
                     adminClientCache.setRailway("1h", data);
                 }
-                return data;
-            }),
+            },
         );
-    }
-}
-
-function prefetchSettings(): void {
-    if (!adminClientCache.isPresenceFresh(PRESENCE_TTL_MS)) {
-        swallowPrefetchError(
-            adminClientCache.dedup("presence", async () => {
-                const data =
-                    await fetchJsonForPrefetch<AdminPresenceResponse>("/api/admin/presence");
-                if (data) {
-                    adminClientCache.setPresence(data);
-                }
-                return data;
-            }),
+    },
+    "/admin/settings": () => {
+        warmSlot<AdminPresenceResponse>(
+            adminClientCache.isPresenceFresh(ADMIN_CACHE_TTLS.presence),
+            ADMIN_DEDUP_KEYS.presence,
+            ADMIN_ENDPOINTS.presence(),
+            (data) => adminClientCache.setPresence(data),
         );
-    }
-}
+    },
+};
 
 export function prefetchAdminRoute(rawPath: string): void {
     if (typeof window === "undefined" || isSaveDataEnabled()) {
         return;
     }
-    switch (normalizePath(rawPath)) {
-        case "/admin":
-            prefetchOverview();
-            break;
-        case "/admin/usage":
-            prefetchUsage();
-            break;
-        case "/admin/cost":
-            prefetchCost();
-            break;
-        case "/admin/feedback":
-            prefetchFeedback();
-            break;
-        case "/admin/changelog":
-            prefetchChangelog();
-            break;
-        case "/admin/security":
-            prefetchSecurity();
-            break;
-        case "/admin/source-control":
-            prefetchSourceControl();
-            break;
-        case "/admin/infra":
-            prefetchInfra();
-            break;
-        case "/admin/settings":
-            prefetchSettings();
-            break;
-    }
+    ROUTE_PREFETCHERS[normalizePath(rawPath)]?.();
 }
 
 export function cancelAdminRoutePrefetch(): void {

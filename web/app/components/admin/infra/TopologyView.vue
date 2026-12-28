@@ -1,5 +1,4 @@
 <script setup lang="ts">
-import type { ChartSeries, ChartVerticalMarker } from "~~/shared/types/dashboard";
 import type {
     CloudflareInfraSnapshot,
     InfraLogType,
@@ -7,6 +6,7 @@ import type {
 } from "~~/shared/types/infra";
 import { formatNumber } from "~~/shared/utils/format";
 
+import type { CoreLoad1hModel } from "~/composables/useInfraData";
 import { adminClientCache } from "~/utils/admin-cache";
 import { buildInfraTopologyGraph } from "~/utils/infra-topology-graph";
 import type { TopologyEdge, TopologyNodeId } from "~/utils/infra-topology-graph";
@@ -24,15 +24,7 @@ const props = defineProps<{
     pending: boolean;
     snapshotNowMs?: number;
     timeZoneLabel?: string;
-    coreLoadLabels?: string[];
-    coreLoadSeries?: ChartSeries[];
-    coreLoadMarkers?: ChartVerticalMarker[];
-    coreLoadLoading?: boolean;
-    coreLoadSummary?: {
-        latestCpu: number | null;
-        latestMemMb: number | null;
-        peakMemMb: number | null;
-    } | null;
+    coreLoad?: CoreLoad1hModel;
 }>();
 
 const emit = defineEmits<{
@@ -74,9 +66,9 @@ const worldWidth = computed(() => graph.value.bounds.right + 48);
 const worldHeight = computed(() => graph.value.bounds.bottom + 48);
 
 const coreLoadSummaryText = computed(() => {
-    const s = props.coreLoadSummary;
+    const s = props.coreLoad?.summary ?? null;
     if (!s) {
-        return props.coreLoadLoading ? "Loading..." : "No samples";
+        return props.coreLoad?.loading ? "Loading..." : "No samples";
     }
     const parts: string[] = [];
     if (s.latestCpu !== null) {
@@ -473,7 +465,6 @@ const filteredEnvKeys = computed(() => {
                         :color="selectedNode.inspector.meter.warning ? 'warning' : 'neutral'"
                         size="sm"
                         class="mt-3"
-                        :ui="{ base: 'h-1.5 bg-neutral-100 dark:bg-neutral-900' }"
                     />
                 </div>
 
@@ -578,16 +569,16 @@ const filteredEnvKeys = computed(() => {
                     <LineChart
                         title="CPU & Memory"
                         :subtitle="timeZoneLabel ? `Last 1h · ${timeZoneLabel}` : 'Last 1h'"
-                        :labels="coreLoadLabels ?? []"
-                        :series="coreLoadSeries ?? []"
+                        :labels="coreLoad?.labels ?? []"
+                        :series="coreLoad?.series ?? []"
                         unit="vCPU"
                         right-unit="GB"
-                        :markers="coreLoadMarkers ?? []"
+                        :markers="coreLoad?.markers ?? []"
                         marker-legend-label="Deploy"
                         :interactive-legend="false"
                         :aspect-width="296"
                         :height="112"
-                        :loading="Boolean(coreLoadLoading)"
+                        :loading="Boolean(coreLoad?.loading)"
                         embedded
                     />
 

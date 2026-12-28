@@ -6,11 +6,9 @@ const props = withDefaults(
     defineProps<{
         kind: HairlineFigureKind;
         label?: string;
-        surface?: "card" | "canvas";
     }>(),
     {
         label: undefined,
-        surface: "card",
     },
 );
 
@@ -63,9 +61,5 @@ onBeforeUnmount(() => {
 </script>
 
 <template>
-    <div
-        ref="element"
-        class="voicett-hairline aspect-5/4 w-full"
-        :class="props.surface === 'canvas' ? 'voicett-hairline-canvas' : undefined"
-    />
+    <div ref="element" class="voicett-hairline aspect-5/4 w-full" />
 </template>

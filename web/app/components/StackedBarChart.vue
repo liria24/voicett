@@ -9,6 +9,8 @@ import {
     formatYAxisTick,
 } from "~~/shared/utils/chart-format";
 
+import type { ChartLegendBadge, ChartLegendItem } from "./ChartLegendItems.vue";
+
 export interface StackedBarSeries {
     id: string;
     label: string;
@@ -76,49 +78,18 @@ const hasControlsSlot = computed(() => Boolean(slots.controls));
 const hasKpis = computed(() => (props.kpis?.length ?? 0) > 0);
 const reservesKpiStrip = computed(() => hasKpis.value || props.expectedKpis > 0);
 const showLegendInSubRow = computed(() => hasControlsSlot.value || reservesKpiStrip.value);
-const canToggleLegend = computed(() => props.interactiveLegend && props.series.length > 1);
 
-const hiddenSeriesIds = ref<ReadonlySet<string>>(new Set());
-const isFiltered = computed(() => hiddenSeriesIds.value.size > 0);
-
-const seriesIdSignature = computed(() => props.series.map((s) => s.id).join("|"));
-watch(seriesIdSignature, () => {
-    if (hiddenSeriesIds.value.size > 0) {
-        hiddenSeriesIds.value = new Set();
-    }
-});
-
-function isSoleVisibleSeries(id: string): boolean {
-    return (
-        canToggleLegend.value &&
-        !hiddenSeriesIds.value.has(id) &&
-        props.series.length - hiddenSeriesIds.value.size === 1
-    );
-}
-
-function toggleSeries(id: string): void {
-    if (!canToggleLegend.value) {
-        return;
-    }
-    const next = new Set(hiddenSeriesIds.value);
-    if (next.has(id)) {
-        next.delete(id);
-    } else if (props.series.length - next.size <= 1) {
-        // Clicking the sole remaining visible series restores all series.
-        next.clear();
-    } else {
-        next.add(id);
-    }
-    hiddenSeriesIds.value = next;
-}
-
-const visibleSeries = computed<StackedBarSeries[]>(() => {
-    if (hiddenSeriesIds.value.size === 0) {
-        return props.series;
-    }
-    const filtered = props.series.filter((s) => !hiddenSeriesIds.value.has(s.id));
-    return filtered.length > 0 ? filtered : props.series;
-});
+const {
+    canToggleLegend,
+    hiddenSeriesIds,
+    isFiltered,
+    isSoleVisibleSeries,
+    toggleSeries,
+    visibleSeries,
+} = useChartSeriesToggle(
+    () => props.series,
+    () => props.interactiveLegend,
+);
 
 const seriesShares = computed<Map<string, number>>(() => {
     const totalsBySeries = new Map<string, number>();
@@ -145,6 +116,19 @@ const hasAnyErrorSlot = computed(
     () =>
         !isFiltered.value &&
         Boolean(props.errorCounts?.some((n) => typeof n === "number" && n > 0)),
+);
+
+const legendItems = computed<ChartLegendItem[]>(() =>
+    props.series.map((s) => ({
+        id: s.id,
+        label: s.label,
+        color: s.color,
+        detail: props.showLegendShare ? `${seriesShares.value.get(s.id) ?? 0}%` : undefined,
+    })),
+);
+
+const errorSlotBadge = computed<ChartLegendBadge | null>(() =>
+    hasAnyErrorSlot.value ? { label: "Error slot", dotColor: "var(--chart-err)" } : null,
 );
 
 const chartWidth = computed(() => props.aspectWidth ?? 640);
@@ -314,23 +298,8 @@ function xTickAnchor(idx: number): "start" | "middle" | "end" {
     return "middle";
 }
 
-const activeIndex = ref<number | null>(null);
-const pinnedIndex = ref<number | null>(null);
 const containerRef = ref<HTMLElement | null>(null);
 const svgRef = ref<SVGSVGElement | null>(null);
-let cachedRect: { left: number; width: number } | null = null;
-let resizeObserver: ResizeObserver | null = null;
-
-function syncRect(): { left: number; width: number } | null {
-    const svg = svgRef.value;
-    if (!svg) {
-        cachedRect = null;
-        return null;
-    }
-    const rect = svg.getBoundingClientRect();
-    cachedRect = rect.width > 0 ? { left: rect.left, width: rect.width } : null;
-    return cachedRect;
-}
 
 function updateRenderedSize(el: HTMLElement): void {
     const rect = el.getBoundingClientRect();
@@ -345,128 +314,23 @@ function updateRenderedSize(el: HTMLElement): void {
     }
 }
 
-function resolveIndexFromClientX(clientX: number): number | null {
-    const count = props.labels.length;
-    if (count === 0) {
-        return null;
-    }
-    const rect = cachedRect ?? syncRect();
-    if (!rect || rect.width <= 0) {
-        return null;
-    }
-    const svgX = ((clientX - rect.left) / rect.width) * svgWidth.value;
-    if (svgX < marginLeft.value || svgX > svgWidth.value - marginRight) {
-        return null;
-    }
-    const slotWidth = plotWidth.value / count;
-    const idx = Math.floor((svgX - marginLeft.value) / slotWidth);
-    return Math.min(count - 1, Math.max(0, idx));
-}
-
-function onPointerEnter(): void {
-    syncRect();
-}
-
-function onPointerMove(event: PointerEvent): void {
-    if (event.pointerType === "touch") {
-        return;
-    }
-    activeIndex.value = resolveIndexFromClientX(event.clientX);
-}
-
-function onPointerLeave(): void {
-    activeIndex.value = pinnedIndex.value;
-    cachedRect = null;
-}
-
-function onClick(event: MouseEvent): void {
-    const idx = resolveIndexFromClientX(event.clientX);
-    if (idx === null) {
-        pinnedIndex.value = null;
-        activeIndex.value = null;
-        return;
-    }
-    if (pinnedIndex.value === idx) {
-        pinnedIndex.value = null;
-        activeIndex.value = null;
-    } else {
-        pinnedIndex.value = idx;
-        activeIndex.value = idx;
-    }
-}
-
-function onKeyDown(event: KeyboardEvent): void {
-    const count = props.labels.length;
-    if (count === 0) {
-        return;
-    }
-    const cur = activeIndex.value ?? count - 1;
-    let next: number;
-    if (event.key === "ArrowLeft") {
-        next = Math.max(0, cur - 1);
-    } else if (event.key === "ArrowRight") {
-        next = Math.min(count - 1, cur + 1);
-    } else if (event.key === "Home") {
-        next = 0;
-    } else if (event.key === "End") {
-        next = count - 1;
-    } else if (event.key === "Escape") {
-        pinnedIndex.value = null;
-        activeIndex.value = null;
-        return;
-    } else {
-        return;
-    }
-    event.preventDefault();
-    pinnedIndex.value = next;
-    activeIndex.value = next;
-}
-
-function onBlur(): void {
-    pinnedIndex.value = null;
-    activeIndex.value = null;
-}
-
-function bindResizeObserver(): void {
-    resizeObserver?.disconnect();
-    resizeObserver = null;
-    const el = containerRef.value;
-    if (!el) {
-        return;
-    }
-    updateRenderedSize(el);
-    if (typeof ResizeObserver === "undefined") {
-        return;
-    }
-    resizeObserver = new ResizeObserver(() => {
-        cachedRect = null;
-        updateRenderedSize(el);
+const { activeIndex, onPointerEnter, onPointerMove, onPointerLeave, onClick, onKeyDown, onBlur } =
+    useLinearSlotInteraction({
+        containerRef,
+        interactionElRef: svgRef,
+        slotCount: () => props.labels.length,
+        resetKey: () => props.labels,
+        onResize: updateRenderedSize,
+        resolveIndex: (clientX, rect, count) => {
+            const svgX = ((clientX - rect.left) / rect.width) * svgWidth.value;
+            if (svgX < marginLeft.value || svgX > svgWidth.value - marginRight) {
+                return null;
+            }
+            const slotWidth = plotWidth.value / count;
+            const idx = Math.floor((svgX - marginLeft.value) / slotWidth);
+            return Math.min(count - 1, Math.max(0, idx));
+        },
     });
-    resizeObserver.observe(el);
-}
-
-onMounted(() => {
-    bindResizeObserver();
-});
-
-watch(containerRef, () => {
-    cachedRect = null;
-    bindResizeObserver();
-});
-
-watch(
-    () => props.labels,
-    () => {
-        activeIndex.value = null;
-        pinnedIndex.value = null;
-        cachedRect = null;
-    },
-);
-
-onBeforeUnmount(() => {
-    resizeObserver?.disconnect();
-    resizeObserver = null;
-});
 
 function noteToneClass(tone: ChartKpiTone | undefined): string {
     switch (tone) {
@@ -512,17 +376,17 @@ const activeSlot = computed(() => {
 
 const tooltipStyle = computed<CSSProperties>(() => {
     const idx = activeIndex.value;
-    const count = props.labels.length;
-    if (idx === null || count === 0) {
+    if (idx === null || props.labels.length === 0) {
         return {};
     }
     const xPct = (xTickPos(idx) / svgWidth.value) * 100;
-    if (xPct > 58) {
-        const rightPct = Math.min(78, Math.max(1, 100 - xPct + 2));
-        return { right: `${rightPct.toFixed(1)}%` };
-    }
-    const leftPct = Math.min(68, Math.max(1, xPct + 2));
-    return { left: `${leftPct.toFixed(1)}%` };
+    return computeHorizontalTooltipStyle(xPct, {
+        flipThreshold: 58,
+        maxRight: 78,
+        maxLeft: 68,
+        minEdge: 1,
+        offset: 2,
+    });
 });
 
 const srAnnouncement = computed(() => {
@@ -566,64 +430,15 @@ const srAnnouncement = computed(() => {
                 v-else-if="!showLegendInSubRow"
                 class="flex flex-wrap items-center gap-x-3.5 gap-y-1 text-[13px]/5"
             >
-                <template v-for="s in series" :key="s.id">
-                    <button
-                        v-if="canToggleLegend"
-                        type="button"
-                        :aria-pressed="!hiddenSeriesIds.has(s.id)"
-                        :title="isSoleVisibleSeries(s.id) ? 'Show all series' : undefined"
-                        class="touch-target inline-flex cursor-pointer items-center gap-1.5 whitespace-nowrap rounded-xs transition-colors hover:text-neutral-950 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-neutral-950 dark:hover:text-white dark:focus-visible:outline-white"
-                        :class="
-                            hiddenSeriesIds.has(s.id)
-                                ? 'text-neutral-500 line-through dark:text-neutral-400'
-                                : 'text-neutral-700 dark:text-neutral-300'
-                        "
-                        @click="toggleSeries(s.id)"
-                    >
-                        <span
-                            class="size-2.5 shrink-0 rounded-[2px]"
-                            :class="hiddenSeriesIds.has(s.id) ? 'opacity-35' : ''"
-                            :style="{ backgroundColor: s.color }"
-                            aria-hidden="true"
-                        />
-                        <span class="text-trim">{{ s.label }}</span>
-                        <span
-                            v-if="showLegendShare"
-                            class="text-trim font-medium tabular-nums text-neutral-700 dark:text-neutral-300"
-                        >
-                            {{ seriesShares.get(s.id) ?? 0 }}%
-                        </span>
-                    </button>
-                    <span
-                        v-else
-                        class="inline-flex items-center gap-1.5 whitespace-nowrap text-neutral-500 dark:text-neutral-400"
-                    >
-                        <span
-                            class="size-2.5 shrink-0 rounded-[2px]"
-                            :style="{ backgroundColor: s.color }"
-                            aria-hidden="true"
-                        />
-                        <span class="text-trim">{{ s.label }}</span>
-                        <span
-                            v-if="showLegendShare"
-                            class="text-trim font-medium tabular-nums text-neutral-700 dark:text-neutral-300"
-                        >
-                            {{ seriesShares.get(s.id) ?? 0 }}%
-                        </span>
-                    </span>
-                </template>
-
-                <span
-                    v-if="hasAnyErrorSlot"
-                    class="inline-flex items-center gap-1.5 whitespace-nowrap text-neutral-500 dark:text-neutral-400"
-                >
-                    <span
-                        class="size-1.5 shrink-0 rounded-full"
-                        style="background-color: var(--chart-err)"
-                        aria-hidden="true"
-                    />
-                    <span class="text-trim">Error slot</span>
-                </span>
+                <ChartLegendItems
+                    :items="legendItems"
+                    variant="bar"
+                    :can-toggle="canToggleLegend"
+                    :hidden-ids="hiddenSeriesIds"
+                    :is-sole-visible="isSoleVisibleSeries"
+                    :extra-badge="errorSlotBadge"
+                    @toggle="toggleSeries"
+                />
             </div>
         </div>
 
@@ -638,64 +453,15 @@ const srAnnouncement = computed(() => {
             v-if="showLegendInSubRow"
             class="mt-2 mb-3 flex flex-wrap items-center gap-x-4 gap-y-1.5 text-[12px]/4"
         >
-            <template v-for="s in series" :key="`sub-${s.id}`">
-                <button
-                    v-if="canToggleLegend"
-                    type="button"
-                    :aria-pressed="!hiddenSeriesIds.has(s.id)"
-                    :title="isSoleVisibleSeries(s.id) ? 'Show all series' : undefined"
-                    class="touch-target inline-flex cursor-pointer items-center gap-1.5 whitespace-nowrap rounded-xs transition-colors hover:text-neutral-950 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-neutral-950 dark:hover:text-white dark:focus-visible:outline-white"
-                    :class="
-                        hiddenSeriesIds.has(s.id)
-                            ? 'text-neutral-500 line-through dark:text-neutral-400'
-                            : 'text-neutral-700 dark:text-neutral-300'
-                    "
-                    @click="toggleSeries(s.id)"
-                >
-                    <span
-                        class="size-2.5 shrink-0 rounded-[2px]"
-                        :class="hiddenSeriesIds.has(s.id) ? 'opacity-35' : ''"
-                        :style="{ backgroundColor: s.color }"
-                        aria-hidden="true"
-                    />
-                    <span class="text-trim">{{ s.label }}</span>
-                    <span
-                        v-if="showLegendShare"
-                        class="text-trim font-medium tabular-nums text-neutral-700 dark:text-neutral-300"
-                    >
-                        {{ seriesShares.get(s.id) ?? 0 }}%
-                    </span>
-                </button>
-                <span
-                    v-else
-                    class="inline-flex items-center gap-1.5 whitespace-nowrap text-neutral-500 dark:text-neutral-400"
-                >
-                    <span
-                        class="size-2.5 shrink-0 rounded-[2px]"
-                        :style="{ backgroundColor: s.color }"
-                        aria-hidden="true"
-                    />
-                    <span class="text-trim">{{ s.label }}</span>
-                    <span
-                        v-if="showLegendShare"
-                        class="text-trim font-medium tabular-nums text-neutral-700 dark:text-neutral-300"
-                    >
-                        {{ seriesShares.get(s.id) ?? 0 }}%
-                    </span>
-                </span>
-            </template>
-
-            <span
-                v-if="hasAnyErrorSlot"
-                class="inline-flex items-center gap-1.5 whitespace-nowrap text-neutral-500 dark:text-neutral-400"
-            >
-                <span
-                    class="size-1.5 shrink-0 rounded-full"
-                    style="background-color: var(--chart-err)"
-                    aria-hidden="true"
-                />
-                <span class="text-trim">Error slot</span>
-            </span>
+            <ChartLegendItems
+                :items="legendItems"
+                variant="bar"
+                :can-toggle="canToggleLegend"
+                :hidden-ids="hiddenSeriesIds"
+                :is-sole-visible="isSoleVisibleSeries"
+                :extra-badge="errorSlotBadge"
+                @toggle="toggleSeries"
+            />
         </div>
 
         <div

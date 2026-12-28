@@ -1,6 +1,4 @@
 <script setup lang="ts">
-import { formatUsd } from "~~/shared/utils/format";
-
 import { COST_RANGE_OPTIONS } from "~/composables/useCostData";
 
 definePageMeta({
@@ -20,14 +18,8 @@ const {
     lastUpdated,
     core,
     web,
-    combinedMonthlyUsd,
-    monthlyBillStatusDot,
-    combinedMonthlyMeta,
-    combinedMonthlyDetail,
-    coreUsageCardValue,
-    coreUsageCardMeta,
-    coreUsageStatusDot,
-    coreUsageCardDetail,
+    monthlyBill,
+    coreUsageCard,
     burnPaceSummary,
     quotaPeakSummary,
     coreSectionMeta,
@@ -35,31 +27,11 @@ const {
     coreDeploymentHealthy,
     coreRecentDeploys30d,
     coreCostDrivers,
-    coreChartTitle,
-    coreChartSubtitle,
-    coreChartLabels,
-    coreChartTooltipLabels,
-    coreChartSeries,
-    coreChartRightUnit,
-    coreChartLeftAxisPrefix,
-    coreChartKpis,
-    coreChartReferenceLines,
-    coreChartTooltipFootnotes,
-    coreDeployMarkers,
+    coreChart,
     webRecentDeploys30d,
-    webChartSubtitle,
-    webChartLabels,
-    webChartTooltipLabels,
-    webChartSeries,
-    webChartKpis,
-    webErrorHighlights,
-    webExtraLegendBadge,
-    webChartTooltipFootnotes,
-    webDeployMarkers,
+    webChart,
     corePending,
-    coreChartPending,
     webPending,
-    webChartPending,
     handleRangeHover,
     selectRange,
     refreshAll,
@@ -119,17 +91,17 @@ const {
         <StatGrid :cols="4">
             <StatCard
                 label="Monthly bill"
-                :value="combinedMonthlyUsd !== null ? formatUsd(combinedMonthlyUsd) : '-'"
-                :status-dot="monthlyBillStatusDot"
-                :meta="combinedMonthlyMeta"
-                :detail="combinedMonthlyDetail"
+                :value="monthlyBill.value"
+                :status-dot="monthlyBill.statusDot"
+                :meta="monthlyBill.meta"
+                :detail="monthlyBill.detail"
             />
             <StatCard
                 label="Core usage"
-                :value="coreUsageCardValue"
-                :status-dot="coreUsageStatusDot"
-                :meta="coreUsageCardMeta"
-                :detail="coreUsageCardDetail"
+                :value="coreUsageCard.value"
+                :status-dot="coreUsageCard.statusDot"
+                :meta="coreUsageCard.meta"
+                :detail="coreUsageCard.detail"
             />
             <StatCard
                 label="Daily burn"
@@ -155,19 +127,8 @@ const {
             :deployment-healthy="coreDeploymentHealthy"
             :recent-deploys-30d="coreRecentDeploys30d"
             :pending="corePending"
-            :chart-pending="coreChartPending"
             :cost-drivers="coreCostDrivers"
-            :chart-title="coreChartTitle"
-            :chart-subtitle="coreChartSubtitle"
-            :chart-labels="coreChartLabels"
-            :chart-tooltip-labels="coreChartTooltipLabels"
-            :chart-series="coreChartSeries"
-            :chart-right-unit="coreChartRightUnit"
-            :chart-left-axis-prefix="coreChartLeftAxisPrefix"
-            :chart-kpis="coreChartKpis"
-            :chart-reference-lines="coreChartReferenceLines"
-            :chart-tooltip-footnotes="coreChartTooltipFootnotes"
-            :deploy-markers="coreDeployMarkers"
+            :chart="coreChart"
         />
 
         <AdminCostWebCostSection
@@ -176,16 +137,7 @@ const {
             :section-meta="webSectionMeta"
             :recent-deploys-30d="webRecentDeploys30d"
             :pending="webPending"
-            :chart-pending="webChartPending"
-            :chart-subtitle="webChartSubtitle"
-            :chart-labels="webChartLabels"
-            :chart-tooltip-labels="webChartTooltipLabels"
-            :chart-series="webChartSeries"
-            :chart-kpis="webChartKpis"
-            :error-highlights="webErrorHighlights"
-            :extra-legend-badge="webExtraLegendBadge"
-            :chart-tooltip-footnotes="webChartTooltipFootnotes"
-            :deploy-markers="webDeployMarkers"
+            :chart="webChart"
         />
     </AdminPanel>
 </template>

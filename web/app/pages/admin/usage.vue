@@ -13,13 +13,17 @@ import type {
 } from "~~/shared/types/voicett";
 import { computeUsageRangeSummary } from "~~/shared/utils/chart-insights";
 import { formatNumber, formatPercent } from "~~/shared/utils/format";
-import { buildContiguousTelemetryGrid } from "~~/shared/utils/timeseries-grid";
+import {
+    buildContiguousTelemetryGrid,
+    buildTelemetryOutcomeSeries,
+} from "~~/shared/utils/timeseries-grid";
 
 import type { UsageCacheSummary } from "~/components/admin/usage/BreakdownsSection.vue";
 import type { ChartSeries } from "~/components/LineChart.vue";
 import type { SegmentedOption } from "~/components/SegmentedControl.vue";
 import type { StackedBarSeries } from "~/components/StackedBarChart.vue";
 import { adminClientCache } from "~/utils/admin-cache";
+import { ADMIN_CACHE_TTLS, ADMIN_DEDUP_KEYS, ADMIN_ENDPOINTS } from "~/utils/admin-resources";
 
 definePageMeta({
     auth: "user",
@@ -28,10 +32,6 @@ definePageMeta({
 useHead({
     title: "Usage - voicett",
 });
-
-const RANGE_CACHE_TTL_MS = 30_000;
-const OVERVIEW_CACHE_TTL_MS = 30_000;
-const ACTIVITY_CACHE_TTL_MS = 300_000;
 
 interface UsageInitialPayload {
     overview: OverviewEnvelope | null;
@@ -72,33 +72,35 @@ const { data: initialData, pending: initialPending } = await useAsyncData<UsageI
             return null;
         };
         const [ov, ts, g, act] = await Promise.all([
-            adminClientCache.isOverviewFresh(OVERVIEW_CACHE_TTL_MS)
+            adminClientCache.isOverviewFresh(ADMIN_CACHE_TTLS.overview)
                 ? Promise.resolve(adminClientCache.getOverview())
                 : adminClientCache
-                      .dedup("overview", () => reqFetch<OverviewEnvelope>("/api/admin/overview"))
+                      .dedup(ADMIN_DEDUP_KEYS.overview, () =>
+                          reqFetch<OverviewEnvelope>("/api/admin/overview"),
+                      )
                       .catch(onErr),
-            adminClientCache.isSeriesFresh(range, RANGE_CACHE_TTL_MS)
+            adminClientCache.isSeriesFresh(range, ADMIN_CACHE_TTLS.range)
                 ? Promise.resolve(adminClientCache.getSeries(range))
                 : adminClientCache
-                      .dedup(`timeseries:${range}`, () =>
+                      .dedup(ADMIN_DEDUP_KEYS.timeseries(range), () =>
                           reqFetch<AdminTimeSeriesResponse>("/api/admin/timeseries", {
                               query: { range },
                           }),
                       )
                       .catch(onErr),
-            adminClientCache.isGuildsFresh(range, RANGE_CACHE_TTL_MS)
+            adminClientCache.isGuildsFresh(range, ADMIN_CACHE_TTLS.range)
                 ? Promise.resolve(adminClientCache.getGuilds(range))
                 : adminClientCache
-                      .dedup(`guilds:${range}:100`, () =>
+                      .dedup(ADMIN_DEDUP_KEYS.guilds(range), () =>
                           reqFetch<AdminGuildsResponse>("/api/admin/guilds", {
                               query: { range, limit: 100 },
                           }),
                       )
                       .catch(onErr),
-            adminClientCache.isDailyActivityFresh(ACTIVITY_CACHE_TTL_MS)
+            adminClientCache.isDailyActivityFresh(ADMIN_CACHE_TTLS.activity)
                 ? Promise.resolve(adminClientCache.getDailyActivity())
                 : adminClientCache
-                      .dedup("activity:365", () =>
+                      .dedup(ADMIN_DEDUP_KEYS.activity(), () =>
                           reqFetch<AdminDailyActivityResponse>("/api/admin/activity", {
                               query: { days: 365 },
                           }),
@@ -136,7 +138,7 @@ function applyInitialUsagePayload(payload: UsageInitialPayload | null | undefine
         }
         seedClientCache(
             payload.overview,
-            () => adminClientCache.isOverviewFresh(OVERVIEW_CACHE_TTL_MS),
+            () => adminClientCache.isOverviewFresh(ADMIN_CACHE_TTLS.overview),
             (v) => adminClientCache.setOverview(v),
         );
     }
@@ -146,7 +148,7 @@ function applyInitialUsagePayload(payload: UsageInitialPayload | null | undefine
         }
         seedClientCache(
             payload.series,
-            () => adminClientCache.isSeriesFresh("7d", RANGE_CACHE_TTL_MS),
+            () => adminClientCache.isSeriesFresh("7d", ADMIN_CACHE_TTLS.range),
             (v) => adminClientCache.setSeries("7d", v),
         );
     }
@@ -156,7 +158,7 @@ function applyInitialUsagePayload(payload: UsageInitialPayload | null | undefine
         }
         seedClientCache(
             payload.guilds,
-            () => adminClientCache.isGuildsFresh("7d", RANGE_CACHE_TTL_MS),
+            () => adminClientCache.isGuildsFresh("7d", ADMIN_CACHE_TTLS.range),
             (v) => adminClientCache.setGuilds("7d", v),
         );
     }
@@ -166,7 +168,7 @@ function applyInitialUsagePayload(payload: UsageInitialPayload | null | undefine
         }
         seedClientCache(
             payload.activity,
-            () => adminClientCache.isDailyActivityFresh(ACTIVITY_CACHE_TTL_MS),
+            () => adminClientCache.isDailyActivityFresh(ADMIN_CACHE_TTLS.activity),
             (v) => adminClientCache.setDailyActivity(v),
         );
     }
@@ -182,6 +184,62 @@ watch(initialData, (payload) => {
 const baseTask = useAbortableTask();
 const rangeTask = useAbortableTask();
 
+async function fetchRangePair(options: {
+    range: TimeRange;
+    needSeries: boolean;
+    needGuilds: boolean;
+    force: boolean;
+    reportErrors: boolean;
+    partialErrorMsg: string;
+    catchErrorMsg: string;
+}): Promise<void> {
+    await rangeTask.run(async ({ signal, isCurrent }) => {
+        try {
+            const [tsRes, gRes] = await Promise.all([
+                options.needSeries
+                    ? fetch(ADMIN_ENDPOINTS.timeseries(options.range, options.force), { signal })
+                    : Promise.resolve(null),
+                options.needGuilds
+                    ? fetch(ADMIN_ENDPOINTS.guilds(options.range, 100, options.force), { signal })
+                    : Promise.resolve(null),
+            ]);
+            for (const res of [tsRes, gRes]) {
+                if (res && handleAuthFailure(res)) {
+                    return;
+                }
+            }
+            if (!isCurrent()) {
+                return;
+            }
+            if (options.reportErrors && ((tsRes && !tsRes.ok) || (gRes && !gRes.ok))) {
+                errorMessage.value = options.partialErrorMsg;
+            }
+            if (tsRes?.ok) {
+                const data = (await tsRes.json()) as AdminTimeSeriesResponse;
+                if (isCurrent()) {
+                    adminClientCache.setSeries(options.range, data);
+                    if (selectedRange.value === options.range) {
+                        series.value = data;
+                    }
+                }
+            }
+            if (gRes?.ok) {
+                const data = (await gRes.json()) as AdminGuildsResponse;
+                if (isCurrent()) {
+                    adminClientCache.setGuilds(options.range, data);
+                    if (selectedRange.value === options.range) {
+                        guilds.value = data;
+                    }
+                }
+            }
+        } catch {
+            if (options.reportErrors && isCurrent()) {
+                errorMessage.value = options.catchErrorMsg;
+            }
+        }
+    });
+}
+
 async function selectRange(range: TimeRange): Promise<void> {
     stateRevision++;
     selectedRange.value = range;
@@ -194,53 +252,21 @@ async function selectRange(range: TimeRange): Promise<void> {
     if (
         cachedSeries &&
         cachedGuilds &&
-        adminClientCache.isSeriesFresh(range, RANGE_CACHE_TTL_MS) &&
-        adminClientCache.isGuildsFresh(range, RANGE_CACHE_TTL_MS)
+        adminClientCache.isSeriesFresh(range, ADMIN_CACHE_TTLS.range) &&
+        adminClientCache.isGuildsFresh(range, ADMIN_CACHE_TTLS.range)
     ) {
         rangeTask.abort();
         return;
     }
 
-    await rangeTask.run(async ({ signal, isCurrent }) => {
-        try {
-            const [tsRes, gRes] = await Promise.all([
-                fetch(`/api/admin/timeseries?range=${range}`, { signal }),
-                fetch(`/api/admin/guilds?range=${range}&limit=100`, { signal }),
-            ]);
-            for (const res of [tsRes, gRes]) {
-                if (handleAuthFailure(res)) {
-                    return;
-                }
-            }
-            if (!isCurrent()) {
-                return;
-            }
-            if (!tsRes.ok || !gRes.ok) {
-                errorMessage.value = "Failed to load usage metrics for this range.";
-            }
-            if (tsRes.ok) {
-                const data = (await tsRes.json()) as AdminTimeSeriesResponse;
-                if (isCurrent()) {
-                    adminClientCache.setSeries(range, data);
-                    if (selectedRange.value === range) {
-                        series.value = data;
-                    }
-                }
-            }
-            if (gRes.ok) {
-                const data = (await gRes.json()) as AdminGuildsResponse;
-                if (isCurrent()) {
-                    adminClientCache.setGuilds(range, data);
-                    if (selectedRange.value === range) {
-                        guilds.value = data;
-                    }
-                }
-            }
-        } catch {
-            if (isCurrent()) {
-                errorMessage.value = "Failed to load usage metrics for this range.";
-            }
-        }
+    await fetchRangePair({
+        range,
+        needSeries: true,
+        needGuilds: true,
+        force: false,
+        reportErrors: true,
+        partialErrorMsg: "Failed to load usage metrics for this range.",
+        catchErrorMsg: "Failed to load usage metrics for this range.",
     });
 }
 
@@ -250,12 +276,11 @@ async function loadAll(force = false): Promise<void> {
     }
     const range = selectedRange.value;
     errorMessage.value = null;
-    const refreshParam = force ? "&refresh=1" : "";
 
-    const needOverview = force || !adminClientCache.isOverviewFresh(OVERVIEW_CACHE_TTL_MS);
-    const needActivity = force || !adminClientCache.isDailyActivityFresh(ACTIVITY_CACHE_TTL_MS);
-    const needSeries = force || !adminClientCache.isSeriesFresh(range, RANGE_CACHE_TTL_MS);
-    const needGuilds = force || !adminClientCache.isGuildsFresh(range, RANGE_CACHE_TTL_MS);
+    const needOverview = force || !adminClientCache.isOverviewFresh(ADMIN_CACHE_TTLS.overview);
+    const needActivity = force || !adminClientCache.isDailyActivityFresh(ADMIN_CACHE_TTLS.activity);
+    const needSeries = force || !adminClientCache.isSeriesFresh(range, ADMIN_CACHE_TTLS.range);
+    const needGuilds = force || !adminClientCache.isGuildsFresh(range, ADMIN_CACHE_TTLS.range);
 
     const tasks: Promise<void>[] = [];
 
@@ -265,10 +290,10 @@ async function loadAll(force = false): Promise<void> {
                 try {
                     const [ovRes, actRes] = await Promise.all([
                         needOverview
-                            ? fetch(`/api/admin/overview${force ? "?refresh=1" : ""}`, { signal })
+                            ? fetch(ADMIN_ENDPOINTS.overview(force), { signal })
                             : Promise.resolve(null),
                         needActivity
-                            ? fetch(`/api/admin/activity?days=365${refreshParam}`, { signal })
+                            ? fetch(ADMIN_ENDPOINTS.activity(365, force), { signal })
                             : Promise.resolve(null),
                     ]);
                     for (const res of [ovRes, actRes]) {
@@ -282,14 +307,14 @@ async function loadAll(force = false): Promise<void> {
                     if (force && ((ovRes && !ovRes.ok) || (actRes && !actRes.ok))) {
                         errorMessage.value = "Some usage metrics failed to refresh.";
                     }
-                    if (ovRes && ovRes.ok) {
+                    if (ovRes?.ok) {
                         const data = (await ovRes.json()) as OverviewEnvelope;
                         if (isCurrent()) {
                             envelope.value = data;
                             adminClientCache.setOverview(data);
                         }
                     }
-                    if (actRes && actRes.ok) {
+                    if (actRes?.ok) {
                         const data = (await actRes.json()) as AdminDailyActivityResponse;
                         if (isCurrent()) {
                             activity.value = data;
@@ -307,54 +332,14 @@ async function loadAll(force = false): Promise<void> {
 
     if (needSeries || needGuilds) {
         tasks.push(
-            rangeTask.run(async ({ signal, isCurrent }) => {
-                try {
-                    const [tsRes, gRes] = await Promise.all([
-                        needSeries
-                            ? fetch(`/api/admin/timeseries?range=${range}${refreshParam}`, {
-                                  signal,
-                              })
-                            : Promise.resolve(null),
-                        needGuilds
-                            ? fetch(`/api/admin/guilds?range=${range}&limit=100${refreshParam}`, {
-                                  signal,
-                              })
-                            : Promise.resolve(null),
-                    ]);
-                    for (const res of [tsRes, gRes]) {
-                        if (res && handleAuthFailure(res)) {
-                            return;
-                        }
-                    }
-                    if (!isCurrent()) {
-                        return;
-                    }
-                    if (force && ((tsRes && !tsRes.ok) || (gRes && !gRes.ok))) {
-                        errorMessage.value = "Some usage metrics failed to refresh.";
-                    }
-                    if (tsRes && tsRes.ok) {
-                        const data = (await tsRes.json()) as AdminTimeSeriesResponse;
-                        if (isCurrent()) {
-                            adminClientCache.setSeries(range, data);
-                            if (selectedRange.value === range) {
-                                series.value = data;
-                            }
-                        }
-                    }
-                    if (gRes && gRes.ok) {
-                        const data = (await gRes.json()) as AdminGuildsResponse;
-                        if (isCurrent()) {
-                            adminClientCache.setGuilds(range, data);
-                            if (selectedRange.value === range) {
-                                guilds.value = data;
-                            }
-                        }
-                    }
-                } catch {
-                    if (force && isCurrent()) {
-                        errorMessage.value = "Failed to refresh usage metrics.";
-                    }
-                }
+            fetchRangePair({
+                range,
+                needSeries,
+                needGuilds,
+                force,
+                reportErrors: force,
+                partialErrorMsg: "Some usage metrics failed to refresh.",
+                catchErrorMsg: "Failed to refresh usage metrics.",
             }),
         );
     }
@@ -388,26 +373,7 @@ const requestsChartTitle = computed(() =>
 
 const requestsChartSeries = computed<StackedBarSeries[]>(() => {
     if (requestsChartMode.value === "outcome") {
-        return [
-            {
-                id: "cache_hits",
-                label: "Cache hit",
-                color: "var(--chart-hit)",
-                values: telemetryGrid.value.slots.map((s) => s.cacheHits),
-            },
-            {
-                id: "synthesized",
-                label: "Synthesized",
-                color: "var(--chart-1)",
-                values: telemetryGrid.value.slots.map((s) => s.synthesizedRequests),
-            },
-            {
-                id: "errors",
-                label: "Errors",
-                color: "var(--chart-err)",
-                values: telemetryGrid.value.slots.map((s) => s.errors),
-            },
-        ];
+        return buildTelemetryOutcomeSeries(telemetryGrid.value.slots);
     }
     return [
         {

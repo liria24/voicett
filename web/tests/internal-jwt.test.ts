@@ -7,18 +7,12 @@ import {
     verifyBotSyncEs256Jwt,
     verifyGitHubActionsOidcJwt,
 } from "../server/utils/internal-jwt";
-
-function base64UrlEncode(data: Uint8Array): string {
-    let binary = "";
-    for (const byte of data) {
-        binary += String.fromCharCode(byte);
-    }
-    return btoa(binary).replaceAll("+", "-").replaceAll("/", "_").replaceAll(/=+$/g, "");
-}
-
-function encodeJsonB64(obj: Record<string, unknown>): string {
-    return base64UrlEncode(new TextEncoder().encode(JSON.stringify(obj)));
-}
+import {
+    base64UrlEncode,
+    createTestRsaJwkPair,
+    encodeJsonBase64Url as encodeJsonB64,
+    signRs256Jwt,
+} from "./helpers/test-crypto";
 
 function spkiDerToPem(der: ArrayBuffer): string {
     const bytes = new Uint8Array(der);
@@ -68,47 +62,34 @@ describe("Internal OIDC & Bot ES256 JWT verification", () => {
     });
 
     test("verifies valid GitHub Actions RS256 OIDC JWT and rejects mismatched repo/workflow/branch/aud", async () => {
-        const keyPair = await crypto.subtle.generateKey(
-            {
-                name: "RSASSA-PKCS1-v1_5",
-                modulusLength: 2048,
-                publicExponent: new Uint8Array([1, 0, 1]),
-                hash: "SHA-256",
-            },
-            true,
-            ["sign", "verify"],
-        );
-        const publicJwk = await crypto.subtle.exportKey("jwk", keyPair.publicKey);
+        const { privateKey, publicJwk } = await createTestRsaJwkPair("gha-key-1");
         const nowMs = Date.UTC(2026, 11, 28, 8, 0, 0);
         const nowSec = Math.floor(nowMs / 1000);
 
         async function signGhaToken(overrides: Record<string, unknown> = {}): Promise<string> {
-            const header = encodeJsonB64({ alg: "RS256", typ: "JWT", kid: "gha-key-1" });
-            const payload = encodeJsonB64({
-                iss: "https://token.actions.githubusercontent.com",
-                aud: "https://voicett.liria.me/api/internal/changelog",
-                repository: "liria24/voicett",
-                job_workflow_ref:
-                    "liria24/voicett/.github/workflows/changelog-draft.yml@refs/heads/main",
-                actor: "liry24",
-                run_id: "123456",
-                sha: "abcdef1234567890",
-                iat: nowSec - 5,
-                exp: nowSec + 300,
-                ...overrides,
-            });
-            const sig = await crypto.subtle.sign(
-                "RSASSA-PKCS1-v1_5",
-                keyPair.privateKey,
-                new TextEncoder().encode(`${header}.${payload}`),
+            return signRs256Jwt(
+                privateKey,
+                { alg: "RS256", typ: "JWT", kid: "gha-key-1" },
+                {
+                    iss: "https://token.actions.githubusercontent.com",
+                    aud: "https://voicett.liria.me/api/internal/changelog",
+                    repository: "liria24/voicett",
+                    job_workflow_ref:
+                        "liria24/voicett/.github/workflows/changelog-draft.yml@refs/heads/main",
+                    actor: "liry24",
+                    run_id: "123456",
+                    sha: "abcdef1234567890",
+                    iat: nowSec - 5,
+                    exp: nowSec + 300,
+                    ...overrides,
+                },
             );
-            return `${header}.${payload}.${base64UrlEncode(new Uint8Array(sig))}`;
         }
 
         const jwksFetch = async (): Promise<Response> =>
             new Response(
                 JSON.stringify({
-                    keys: [{ ...publicJwk, kid: "gha-key-1", alg: "RS256", use: "sig" }],
+                    keys: [{ ...publicJwk, alg: "RS256", use: "sig" }],
                 }),
                 { status: 200 },
             );
