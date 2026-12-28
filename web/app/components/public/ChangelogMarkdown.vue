@@ -1,38 +1,10 @@
 <script lang="ts">
 import type { VNodeArrayChildren } from "vue";
+import { ALLOWED_CHANGELOG_TAGS } from "~~/shared/constants/domain";
 import type { ChangelogMarkdownNode } from "~~/shared/types/voicett";
 import { sanitizeExternalMarkdownHref } from "~~/shared/utils/feedback-markdown";
 
-const ALLOWED_TAGS = new Set([
-    "a",
-    "blockquote",
-    "br",
-    "code",
-    "del",
-    "em",
-    "h1",
-    "h2",
-    "h3",
-    "h4",
-    "h5",
-    "h6",
-    "hr",
-    "li",
-    "ol",
-    "p",
-    "pre",
-    "s",
-    "strong",
-    "sub",
-    "sup",
-    "table",
-    "tbody",
-    "td",
-    "th",
-    "thead",
-    "tr",
-    "ul",
-]);
+const ALLOWED_TAGS = new Set<string>(ALLOWED_CHANGELOG_TAGS);
 
 function mapHeadingTag(tag: string): string {
     switch (tag) {

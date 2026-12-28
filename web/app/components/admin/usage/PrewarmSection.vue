@@ -15,7 +15,25 @@ const metaLabel = computed(() => {
     if (!summary.value) {
         return props.range === "24h" ? "24h" : "7d";
     }
-    return props.range === "30d" ? "7d rollup + live" : summary.value.windowLabel;
+    return summary.value.windowLabel;
+});
+
+const kpiTiles = computed(() => {
+    const s = summary.value;
+    if (!s) {
+        return [];
+    }
+    return [
+        { label: "Hit rate", value: s.attempts > 0 ? formatPercent(s.hitRate) : "-" },
+        { label: "Attempts", value: formatNumber(s.attempts) },
+        { label: "Hits", value: formatNumber(s.hits) },
+        { label: "Guard skips", value: formatNumber(s.skippedGuard) },
+        {
+            label: "Cooldown skips",
+            value: formatNumber(s.skippedCooldown),
+            spanClass: "col-span-2 sm:col-span-4 lg:col-span-1",
+        },
+    ];
 });
 </script>
 
@@ -29,10 +47,7 @@ const metaLabel = computed(() => {
     >
         <div v-if="pending && !overview" class="space-y-3 py-1" aria-hidden="true">
             <div class="grid grid-cols-2 gap-3 sm:grid-cols-4">
-                <USkeleton class="h-12 rounded-lg" />
-                <USkeleton class="h-12 rounded-lg" />
-                <USkeleton class="h-12 rounded-lg" />
-                <USkeleton class="h-12 rounded-lg" />
+                <USkeleton v-for="n in 4" :key="n" class="h-12 rounded-lg" />
             </div>
             <USkeleton class="h-24 w-full rounded-lg" />
         </div>
@@ -46,57 +61,18 @@ const metaLabel = computed(() => {
         <div v-else class="space-y-5">
             <div class="grid grid-cols-2 gap-3 sm:grid-cols-4 lg:grid-cols-5">
                 <div
+                    v-for="tile in kpiTiles"
+                    :key="tile.label"
                     class="rounded-lg border border-neutral-200 px-3 py-2.5 dark:border-neutral-800"
+                    :class="tile.spanClass"
                 >
-                    <p class="text-micro text-neutral-500 dark:text-neutral-400">Hit rate</p>
-                    <p
-                        class="mt-1.5 text-[18px]/6 font-semibold tabular-nums text-neutral-950 dark:text-white"
-                    >
-                        {{ summary.attempts > 0 ? formatPercent(summary.hitRate) : "-" }}
+                    <p class="text-micro text-neutral-500 dark:text-neutral-400">
+                        {{ tile.label }}
                     </p>
-                </div>
-
-                <div
-                    class="rounded-lg border border-neutral-200 px-3 py-2.5 dark:border-neutral-800"
-                >
-                    <p class="text-micro text-neutral-500 dark:text-neutral-400">Attempts</p>
                     <p
                         class="mt-1.5 text-[18px]/6 font-semibold tabular-nums text-neutral-950 dark:text-white"
                     >
-                        {{ formatNumber(summary.attempts) }}
-                    </p>
-                </div>
-
-                <div
-                    class="rounded-lg border border-neutral-200 px-3 py-2.5 dark:border-neutral-800"
-                >
-                    <p class="text-micro text-neutral-500 dark:text-neutral-400">Hits</p>
-                    <p
-                        class="mt-1.5 text-[18px]/6 font-semibold tabular-nums text-neutral-950 dark:text-white"
-                    >
-                        {{ formatNumber(summary.hits) }}
-                    </p>
-                </div>
-
-                <div
-                    class="rounded-lg border border-neutral-200 px-3 py-2.5 dark:border-neutral-800"
-                >
-                    <p class="text-micro text-neutral-500 dark:text-neutral-400">Guard skips</p>
-                    <p
-                        class="mt-1.5 text-[18px]/6 font-semibold tabular-nums text-neutral-950 dark:text-white"
-                    >
-                        {{ formatNumber(summary.skippedGuard) }}
-                    </p>
-                </div>
-
-                <div
-                    class="col-span-2 rounded-lg border border-neutral-200 px-3 py-2.5 sm:col-span-4 lg:col-span-1 dark:border-neutral-800"
-                >
-                    <p class="text-micro text-neutral-500 dark:text-neutral-400">Cooldown skips</p>
-                    <p
-                        class="mt-1.5 text-[18px]/6 font-semibold tabular-nums text-neutral-950 dark:text-white"
-                    >
-                        {{ formatNumber(summary.skippedCooldown) }}
+                        {{ tile.value }}
                     </p>
                 </div>
             </div>

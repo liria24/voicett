@@ -46,7 +46,7 @@ export default defineAdminApiHandler(
                 throw createAdminHttpError(
                     400,
                     "invalid_official_server",
-                    err.message || "Invalid official server configuration.",
+                    "Invalid official server configuration.",
                 );
             }
             throw err;

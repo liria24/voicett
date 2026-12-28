@@ -2,6 +2,7 @@ import { HTTPError } from "vite-hub/server";
 
 import type { AdminChangelogResyncResponse } from "../../../../shared/types/voicett";
 import {
+    createAdminHttpError,
     defineAdminApiHandler,
     readJsonObjectBody,
     requirePositiveSafeInt,
@@ -29,10 +30,11 @@ export default defineAdminApiHandler(
         try {
             const discordRes = await syncVoicettChangelogDiscord(env, id);
             if (discordRes.item.status !== "published") {
-                throw new HTTPError({
-                    status: 400,
-                    message: "Only published changelog entries can be synced externally.",
-                });
+                throw createAdminHttpError(
+                    400,
+                    "not_published",
+                    "Only published changelog entries can be synced externally.",
+                );
             }
             const ghRes = await syncPublishedChangelogToGitHubAndPersist(env, discordRes.item);
             await refreshAndPurgePublicChangelogCaches(env);

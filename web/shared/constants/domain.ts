@@ -6,6 +6,36 @@ export const INFRA_LOG_TYPES = ["runtime", "build", "http"] as const;
 export const CHANGELOG_CATEGORIES = ["feature", "improvement", "fix", "announcement"] as const;
 export const CHANGELOG_STATUSES = ["draft", "published", "archived"] as const;
 export const CHANGELOG_FILTERS = ["all", "draft", "published", "archived"] as const;
+export const ALLOWED_CHANGELOG_TAGS = [
+    "a",
+    "blockquote",
+    "br",
+    "code",
+    "del",
+    "em",
+    "h1",
+    "h2",
+    "h3",
+    "h4",
+    "h5",
+    "h6",
+    "hr",
+    "li",
+    "ol",
+    "p",
+    "pre",
+    "s",
+    "strong",
+    "sub",
+    "sup",
+    "table",
+    "tbody",
+    "td",
+    "th",
+    "thead",
+    "tr",
+    "ul",
+] as const;
 
 export const FEEDBACK_STATUSES = ["open", "resolved"] as const;
 export const FEEDBACK_FILTERS = ["all", "open", "resolved"] as const;

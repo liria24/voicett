@@ -8,6 +8,7 @@ import {
     scheduleWork,
 } from "./edge-cache";
 import { readEnvString } from "./env";
+import { isPreviewRequest } from "./preview-access";
 import { fetchPublicChangelog } from "./public-changelog";
 import { getRequestContext } from "./runtime-env";
 
@@ -26,8 +27,7 @@ export async function serveChangelogAtomFeed(
 ): Promise<Response> {
     const { env, waitUntil } = getRequestContext(event);
     const isPreview =
-        readEnvString(env, "VOICETT_ENV") === "preview" ||
-        event.res.headers.get("x-voicett-preview") === "1";
+        isPreviewRequest(env, event.req.url) || event.res.headers.get("x-voicett-preview") === "1";
     const edgeCache = isPreview ? null : getEdgeCache();
     const cacheReq = new Request(changelogFeedCacheUrl(locale));
 

@@ -100,6 +100,33 @@ function addSourceSummary(
     }
 }
 
+function pushSourceRow(
+    rows: PrewarmSourceRow[],
+    source: string,
+    label: string,
+    description: string,
+    stats: TelemetryPrewarmSourceSummary | undefined,
+): void {
+    if (!stats) {
+        return;
+    }
+    const { attempts, hits, skipped_guard, skipped_cooldown, errors } = stats;
+    if (attempts + hits + skipped_guard + skipped_cooldown + errors === 0) {
+        return;
+    }
+    rows.push({
+        source,
+        label,
+        description,
+        attempts,
+        hits,
+        hitRate: computeHitRate(hits, attempts),
+        skippedGuard: skipped_guard,
+        skippedCooldown: skipped_cooldown,
+        errors,
+    });
+}
+
 /**
  * Merges flushed rollup prewarm telemetry (24h or 7d) with the live unflushed current window
  * so dashboards reflect recent prewarm outcomes without waiting for the next hourly rollup.
@@ -113,7 +140,8 @@ export function buildPrewarmSummary(
     }
     const rollup = range === "24h" ? telemetry.last_24h.prewarm : telemetry.last_7d.prewarm;
     const current = telemetry.current_window.prewarm;
-    const windowLabel = range === "24h" ? "24h + live" : range === "7d" ? "7d + live" : "7d + live";
+    const windowLabel =
+        range === "24h" ? "24h + live" : range === "30d" ? "7d rollup + live" : "7d + live";
 
     const mergedBySource = new Map<string, TelemetryPrewarmSourceSummary>();
     addSourceSummary(mergedBySource, rollup);
@@ -148,45 +176,18 @@ export function buildPrewarmSummary(
     const seen = new Set<string>();
     for (const meta of KNOWN_SOURCE_META) {
         seen.add(meta.source);
-        const s = mergedBySource.get(meta.source);
-        const srcAttempts = s?.attempts ?? 0;
-        const srcHits = s?.hits ?? 0;
-        const srcGuard = s?.skipped_guard ?? 0;
-        const srcCooldown = s?.skipped_cooldown ?? 0;
-        const srcErrors = s?.errors ?? 0;
-        if (srcAttempts + srcHits + srcGuard + srcCooldown + srcErrors === 0) {
-            continue;
-        }
-        rows.push({
-            source: meta.source,
-            label: meta.label,
-            description: meta.description,
-            attempts: srcAttempts,
-            hits: srcHits,
-            hitRate: computeHitRate(srcHits, srcAttempts),
-            skippedGuard: srcGuard,
-            skippedCooldown: srcCooldown,
-            errors: srcErrors,
-        });
+        pushSourceRow(
+            rows,
+            meta.source,
+            meta.label,
+            meta.description,
+            mergedBySource.get(meta.source),
+        );
     }
-    for (const [source, s] of mergedBySource.entries()) {
-        if (seen.has(source)) {
-            continue;
+    for (const [source, stats] of mergedBySource.entries()) {
+        if (!seen.has(source)) {
+            pushSourceRow(rows, source, source, "Custom prewarm source", stats);
         }
-        if (s.attempts + s.hits + s.skipped_guard + s.skipped_cooldown + s.errors === 0) {
-            continue;
-        }
-        rows.push({
-            source,
-            label: source,
-            description: "Custom prewarm source",
-            attempts: s.attempts,
-            hits: s.hits,
-            hitRate: computeHitRate(s.hits, s.attempts),
-            skippedGuard: s.skipped_guard,
-            skippedCooldown: s.skipped_cooldown,
-            errors: s.errors,
-        });
     }
 
     const totalEvents = attempts + hits + skippedGuard + skippedCooldown + errors;
