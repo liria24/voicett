@@ -1,11 +1,12 @@
 package speech
 
 import (
+	"cmp"
 	"context"
 	"fmt"
 	"log/slog"
 	"math/rand/v2"
-	"sort"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -33,6 +34,24 @@ const (
 	DefaultChibiVoiceID = "mio"
 )
 
+func searchBundledVoices[T any](voices []T, query string, limit int, idFn, nameFn func(T) string) []T {
+	if limit <= 0 || limit > 25 {
+		limit = 25
+	}
+	q := strings.ToLower(strings.TrimSpace(query))
+	out := make([]T, 0, min(limit, len(voices)))
+	for _, v := range voices {
+		if q != "" && !strings.Contains(strings.ToLower(idFn(v)), q) && !strings.Contains(strings.ToLower(nameFn(v)), q) {
+			continue
+		}
+		out = append(out, v)
+		if len(out) >= limit {
+			break
+		}
+	}
+	return out
+}
+
 // ChibiVoice describes a bundled Chibi-TTS speaker voice.
 type ChibiVoice struct {
 	ID   string
@@ -54,9 +73,7 @@ var chibiVoiceIndex = func() map[string]ChibiVoice {
 
 // ChibiVoices returns all bundled Chibi-TTS voices in canonical display order.
 func ChibiVoices() []ChibiVoice {
-	out := make([]ChibiVoice, len(bundledChibiVoices))
-	copy(out, bundledChibiVoices)
-	return out
+	return slices.Clone(bundledChibiVoices)
 }
 
 // LookupChibiVoice looks up a bundled Chibi-TTS voice by ID.
@@ -67,21 +84,7 @@ func LookupChibiVoice(id string) (ChibiVoice, bool) {
 
 // SearchChibiVoices returns matching Chibi-TTS voices up to limit (default 25).
 func SearchChibiVoices(query string, limit int) []ChibiVoice {
-	if limit <= 0 || limit > 25 {
-		limit = 25
-	}
-	q := strings.ToLower(strings.TrimSpace(query))
-	out := make([]ChibiVoice, 0, min(limit, len(bundledChibiVoices)))
-	for _, v := range bundledChibiVoices {
-		if q != "" && !strings.Contains(strings.ToLower(v.ID), q) && !strings.Contains(strings.ToLower(v.Name), q) {
-			continue
-		}
-		out = append(out, v)
-		if len(out) >= limit {
-			break
-		}
-	}
-	return out
+	return searchBundledVoices(bundledChibiVoices, query, limit, func(v ChibiVoice) string { return v.ID }, func(v ChibiVoice) string { return v.Name })
 }
 
 // OpenJTalkVoice describes a bundled local .htsvoice acoustic model.
@@ -114,9 +117,7 @@ var openJTalkVoiceIndex = func() map[string]OpenJTalkVoice {
 
 // OpenJTalkVoices returns all 10 bundled Open JTalk voices in canonical display order.
 func OpenJTalkVoices() []OpenJTalkVoice {
-	out := make([]OpenJTalkVoice, len(bundledOpenJTalkVoices))
-	copy(out, bundledOpenJTalkVoices)
-	return out
+	return slices.Clone(bundledOpenJTalkVoices)
 }
 
 // LookupOpenJTalkVoice looks up a bundled Open JTalk voice by ID.
@@ -127,21 +128,7 @@ func LookupOpenJTalkVoice(id string) (OpenJTalkVoice, bool) {
 
 // SearchOpenJTalkVoices returns matching Open JTalk voices up to limit (default 25).
 func SearchOpenJTalkVoices(query string, limit int) []OpenJTalkVoice {
-	if limit <= 0 || limit > 25 {
-		limit = 25
-	}
-	q := strings.ToLower(strings.TrimSpace(query))
-	out := make([]OpenJTalkVoice, 0, min(limit, len(bundledOpenJTalkVoices)))
-	for _, v := range bundledOpenJTalkVoices {
-		if q != "" && !strings.Contains(strings.ToLower(v.ID), q) && !strings.Contains(strings.ToLower(v.Name), q) {
-			continue
-		}
-		out = append(out, v)
-		if len(out) >= limit {
-			break
-		}
-	}
-	return out
+	return searchBundledVoices(bundledOpenJTalkVoices, query, limit, func(v OpenJTalkVoice) string { return v.ID }, func(v OpenJTalkVoice) string { return v.Name })
 }
 
 // RandomVoiceCandidate identifies a curated clear-speaking voice candidate for lazy random assignment.
@@ -197,9 +184,7 @@ func IsClearVoicevoxStyleName(styleName string) bool {
 func RandomVoicePool(provider string, cat *SpeakerCatalog) []RandomVoiceCandidate {
 	switch strings.ToLower(strings.TrimSpace(provider)) {
 	case ProviderChibi:
-		out := make([]RandomVoiceCandidate, len(randomChibiPool))
-		copy(out, randomChibiPool)
-		return out
+		return slices.Clone(randomChibiPool)
 	case ProviderVoicevox:
 		var out []RandomVoiceCandidate
 		for _, id := range randomVoicevoxBaseStyleIDs {
@@ -226,9 +211,7 @@ func RandomVoicePool(provider string, cat *SpeakerCatalog) []RandomVoiceCandidat
 		}
 		return []RandomVoiceCandidate{{Provider: ProviderVoicevox, StyleID: DefaultStyleID}}
 	default:
-		out := make([]RandomVoiceCandidate, len(randomOpenJTalkPool))
-		copy(out, randomOpenJTalkPool)
-		return out
+		return slices.Clone(randomOpenJTalkPool)
 	}
 }
 
@@ -297,6 +280,10 @@ func (s Style) DisplayName() string {
 		return s.SpeakerName
 	}
 	return fmt.Sprintf("%s（%s）", s.SpeakerName, s.StyleName)
+}
+
+func (s Style) speakerGroupKey() string {
+	return cmp.Or(s.SpeakerName, s.DisplayName())
 }
 
 var fallbackStyles = []Style{
@@ -368,11 +355,8 @@ func NewSpeakerCatalog(st store.ConfigStore, logger *slog.Logger) *SpeakerCatalo
 }
 
 func (c *SpeakerCatalog) setStyles(styles []Style, synced bool, syncedAt time.Time) {
-	copied := make([]Style, len(styles))
-	copy(copied, styles)
-	sort.Slice(copied, func(i, j int) bool {
-		return copied[i].ID < copied[j].ID
-	})
+	copied := slices.Clone(styles)
+	slices.SortFunc(copied, func(a, b Style) int { return cmp.Compare(a.ID, b.ID) })
 	idx := make(map[int]Style, len(copied))
 	for _, s := range copied {
 		idx[s.ID] = s
@@ -386,6 +370,20 @@ func (c *SpeakerCatalog) setStyles(styles []Style, synced bool, syncedAt time.Ti
 	c.mu.Unlock()
 }
 
+func buildSpeakerCatalogRows(styles []Style, now time.Time) []store.SpeakerCatalogEntry {
+	rows := make([]store.SpeakerCatalogEntry, 0, len(styles))
+	for _, s := range styles {
+		rows = append(rows, store.SpeakerCatalogEntry{
+			StyleID:     s.ID,
+			SpeakerName: s.SpeakerName,
+			StyleName:   s.StyleName,
+			SpeakerUUID: s.SpeakerUUID,
+			UpdatedAt:   now,
+		})
+	}
+	return rows
+}
+
 // UpdateFromSpeakers replaces the cached speaker catalog in memory and persists it to SQLite.
 func (c *SpeakerCatalog) UpdateFromSpeakers(ctx context.Context, styles []Style) error {
 	if len(styles) == 0 {
@@ -397,17 +395,7 @@ func (c *SpeakerCatalog) UpdateFromSpeakers(ctx context.Context, styles []Style)
 	if c.store == nil {
 		return nil
 	}
-	rows := make([]store.SpeakerCatalogEntry, 0, len(styles))
-	for _, s := range styles {
-		rows = append(rows, store.SpeakerCatalogEntry{
-			StyleID:     s.ID,
-			SpeakerName: s.SpeakerName,
-			StyleName:   s.StyleName,
-			SpeakerUUID: s.SpeakerUUID,
-			UpdatedAt:   now,
-		})
-	}
-	if err := c.store.ReplaceSpeakerCatalog(ctx, rows, now); err != nil {
+	if err := c.store.ReplaceSpeakerCatalog(ctx, buildSpeakerCatalogRows(styles, now), now); err != nil {
 		c.logger.Warn("failed to persist speaker catalog", slog.Any("err", err))
 		return err
 	}
@@ -430,17 +418,7 @@ func (c *SpeakerCatalog) UpdateFromSpeakersWithMeta(ctx context.Context, styles 
 	if c.store == nil {
 		return nil
 	}
-	rows := make([]store.SpeakerCatalogEntry, 0, len(styles))
-	for _, s := range styles {
-		rows = append(rows, store.SpeakerCatalogEntry{
-			StyleID:     s.ID,
-			SpeakerName: s.SpeakerName,
-			StyleName:   s.StyleName,
-			SpeakerUUID: s.SpeakerUUID,
-			UpdatedAt:   now,
-		})
-	}
-	if err := c.store.ReplaceSpeakerCatalogWithMeta(ctx, rows, meta); err != nil {
+	if err := c.store.ReplaceSpeakerCatalogWithMeta(ctx, buildSpeakerCatalogRows(styles, now), meta); err != nil {
 		c.logger.Warn("failed to persist speaker catalog with meta", slog.Any("err", err))
 		return err
 	}
@@ -484,10 +462,7 @@ func (c *SpeakerCatalog) Speakers() []SpeakerGroup {
 	groups := make([]SpeakerGroup, 0)
 	indexByName := make(map[string]int)
 	for _, st := range c.styles {
-		key := st.SpeakerName
-		if key == "" {
-			key = st.DisplayName()
-		}
+		key := st.speakerGroupKey()
 		if idx, ok := indexByName[key]; ok {
 			groups[idx].Styles = append(groups[idx].Styles, st)
 			continue
@@ -509,11 +484,7 @@ func (c *SpeakerCatalog) StylesForSpeaker(speakerName string) []Style {
 
 	var out []Style
 	for _, st := range c.styles {
-		key := st.SpeakerName
-		if key == "" {
-			key = st.DisplayName()
-		}
-		if key == speakerName {
+		if st.speakerGroupKey() == speakerName {
 			out = append(out, st)
 		}
 	}
@@ -523,8 +494,7 @@ func (c *SpeakerCatalog) StylesForSpeaker(speakerName string) []Style {
 // All returns a copy of all cached styles ordered by ID ascending.
 func (c *SpeakerCatalog) All() []Style {
 	c.mu.RLock()
-	out := make([]Style, len(c.styles))
-	copy(out, c.styles)
+	out := slices.Clone(c.styles)
 	c.mu.RUnlock()
 	return out
 }

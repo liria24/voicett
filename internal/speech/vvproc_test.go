@@ -3,10 +3,7 @@ package speech
 import (
 	"bytes"
 	"context"
-	"encoding/json"
 	"errors"
-	"io"
-	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -30,185 +27,60 @@ func runVoicevoxHelperProcess() {
 			os.Exit(0)
 		}
 	}
-
 	if os.Getenv("TEST_VV_MODE") == "crash" {
 		_, _ = os.Stderr.WriteString("helper-crash-sentinel: failed to boot\n")
 		os.Exit(2)
 	}
 
-	sockPath := os.Getenv("VV_UNIX_SOCKET")
-	if sockPath == "" {
-		_, _ = os.Stderr.WriteString("missing VV_UNIX_SOCKET\n")
-		os.Exit(1)
-	}
-	_ = os.MkdirAll(filepath.Dir(sockPath), 0o700)
-	_ = os.Remove(sockPath)
-
-	ln, err := net.Listen("unix", sockPath)
-	if err != nil {
-		_, _ = os.Stderr.WriteString("listen unix: " + err.Error() + "\n")
-		os.Exit(1)
-	}
-	defer func() {
-		_ = ln.Close()
-		_ = os.Remove(sockPath)
-	}()
-
-	if pidLog := os.Getenv("TEST_VV_PID_LOG"); pidLog != "" {
-		f, fErr := os.OpenFile(pidLog, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o600)
-		if fErr == nil {
-			_, _ = f.WriteString(strconv.Itoa(os.Getpid()) + "\n")
-			_ = f.Close()
-		}
-	}
-
-	stopCh := make(chan struct{})
-	var stopOnce sync.Once
-	triggerStop := func() {
-		stopOnce.Do(func() { close(stopCh) })
-	}
-
-	var draining atomic.Bool
-	var sawSynth atomic.Bool
-	var lastActivity atomic.Int64
-	lastActivity.Store(time.Now().UnixNano())
-	if idleStr := strings.TrimSpace(os.Getenv("TEST_VV_IDLE_EXIT_MS")); idleStr != "" {
-		if idleMs, err := strconv.Atoi(idleStr); err == nil && idleMs > 0 {
-			ttl := time.Duration(idleMs) * time.Millisecond
-			go func() {
-				ticker := time.NewTicker(15 * time.Millisecond)
-				defer ticker.Stop()
-				for {
+	runTestUDSHelper(testUDSHelperConfig{
+		socketEnv:      "VV_UNIX_SOCKET",
+		pidLogEnv:      "TEST_VV_PID_LOG",
+		idleExitEnv:    "TEST_VV_IDLE_EXIT_MS",
+		watchStdinEnv:  "VV_WATCH_STDIN",
+		ignoreStdinEnv: "TEST_VV_IGNORE_STDIN",
+		unloadLogEnv:   "TEST_VV_UNLOAD_LOG",
+		stopDelayEnv:   "TEST_VV_STOP_DELAY_MS",
+		onPrewarm: func(w http.ResponseWriter, r *http.Request) {
+			logPath := os.Getenv("TEST_VV_PREWARM_LOG")
+			if delayStr := strings.TrimSpace(os.Getenv("TEST_VV_PREWARM_DELAY_MS")); delayStr != "" {
+				if ms, cErr := strconv.Atoi(delayStr); cErr == nil && ms > 0 {
+					appendTestHelperLine(logPath, "started")
+					t := time.NewTimer(time.Duration(ms) * time.Millisecond)
 					select {
-					case <-stopCh:
+					case <-r.Context().Done():
+						t.Stop()
+						appendTestHelperLine(logPath, "canceled")
 						return
-					case <-ticker.C:
-						if sawSynth.Load() && time.Since(time.Unix(0, lastActivity.Load())) >= ttl {
-							draining.Store(true)
-							triggerStop()
-							return
-						}
-					}
-				}
-			}()
-		}
-	}
-	if strings.EqualFold(os.Getenv("VV_WATCH_STDIN"), "true") && os.Getenv("TEST_VV_IGNORE_STDIN") != "1" {
-		go func() {
-			_, _ = io.ReadAll(os.Stdin)
-			draining.Store(true)
-			triggerStop()
-		}()
-	}
-
-	mux := http.NewServeMux()
-	mux.HandleFunc("GET /health", func(w http.ResponseWriter, _ *http.Request) {
-		if draining.Load() {
-			w.WriteHeader(http.StatusServiceUnavailable)
-			_, _ = w.Write([]byte(`{"error":"worker_draining"}`))
-			return
-		}
-		w.WriteHeader(http.StatusOK)
-		_, _ = w.Write([]byte(`{"status":"ok"}`))
-	})
-	mux.HandleFunc("POST /v1/tts", func(w http.ResponseWriter, _ *http.Request) {
-		lastActivity.Store(time.Now().UnixNano())
-		sawSynth.Store(true)
-		if behFile := os.Getenv("TEST_VV_TTS_BEHAVIOR"); behFile != "" {
-			raw, _ := os.ReadFile(behFile)
-			mode := strings.TrimSpace(string(raw))
-			switch mode {
-			case "crash_on_tts":
-				os.Exit(2)
-			case "503_once":
-				_ = os.Remove(behFile)
-				w.Header().Set("Connection", "close")
-				w.WriteHeader(http.StatusServiceUnavailable)
-				_, _ = w.Write([]byte(`{"error":"worker_draining","detail":"draining"}`))
-				return
-			case "429":
-				w.WriteHeader(http.StatusTooManyRequests)
-				_, _ = w.Write([]byte(`{"error":"pool_exhausted","detail":"busy"}`))
-				return
-			}
-		}
-		w.Header().Set("Content-Type", "application/x-length-prefixed-opus")
-		_, _ = w.Write(makeDummyOpusLE32(2))
-	})
-	mux.HandleFunc("POST /v1/prewarm", func(w http.ResponseWriter, r *http.Request) {
-		lastActivity.Store(time.Now().UnixNano())
-		logPath := os.Getenv("TEST_VV_PREWARM_LOG")
-		appendLog := func(line string) {
-			if logPath == "" {
-				return
-			}
-			if f, fErr := os.OpenFile(logPath, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o600); fErr == nil {
-				_, _ = f.WriteString(line + "\n")
-				_ = f.Close()
-			}
-		}
-		if delayStr := strings.TrimSpace(os.Getenv("TEST_VV_PREWARM_DELAY_MS")); delayStr != "" {
-			if ms, cErr := strconv.Atoi(delayStr); cErr == nil && ms > 0 {
-				appendLog("started")
-				t := time.NewTimer(time.Duration(ms) * time.Millisecond)
-				select {
-				case <-r.Context().Done():
-					t.Stop()
-					appendLog("canceled")
-					return
-				case <-t.C:
-				}
-			}
-		}
-		appendLog("completed")
-		w.WriteHeader(http.StatusOK)
-		_, _ = w.Write([]byte(`{}`))
-	})
-	mux.HandleFunc("POST /v1/unload", func(w http.ResponseWriter, r *http.Request) {
-		var req struct {
-			All          bool `json:"all"`
-			ExitWhenIdle bool `json:"exit_when_idle"`
-		}
-		_ = json.NewDecoder(r.Body).Decode(&req)
-		if unloadLog := os.Getenv("TEST_VV_UNLOAD_LOG"); unloadLog != "" {
-			f, fErr := os.OpenFile(unloadLog, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o600)
-			if fErr == nil {
-				_, _ = f.WriteString(strconv.FormatBool(req.All) + ":" + strconv.FormatBool(req.ExitWhenIdle) + "\n")
-				_ = f.Close()
-			}
-		}
-		if req.ExitWhenIdle {
-			draining.Store(true)
-			if delayFile := os.Getenv("TEST_VV_STOP_DELAY_MS"); delayFile != "" {
-				if raw, rErr := os.ReadFile(delayFile); rErr == nil {
-					if ms, cErr := strconv.Atoi(strings.TrimSpace(string(raw))); cErr == nil && ms > 0 {
-						time.Sleep(time.Duration(ms) * time.Millisecond)
+					case <-t.C:
 					}
 				}
 			}
-			w.Header().Set("Connection", "close")
+			appendTestHelperLine(logPath, "completed")
 			w.WriteHeader(http.StatusOK)
-			_, _ = w.Write([]byte(`{"exiting":true}`))
-			go func() {
-				time.Sleep(10 * time.Millisecond)
-				triggerStop()
-			}()
-			return
-		}
-		w.WriteHeader(http.StatusOK)
-		_, _ = w.Write([]byte(`{"exiting":false}`))
+			_, _ = w.Write([]byte(`{}`))
+		},
+		onTTS: func(w http.ResponseWriter, _ *http.Request) {
+			if behFile := os.Getenv("TEST_VV_TTS_BEHAVIOR"); behFile != "" {
+				raw, _ := os.ReadFile(behFile)
+				switch strings.TrimSpace(string(raw)) {
+				case "crash_on_tts":
+					os.Exit(2)
+				case "503_once":
+					_ = os.Remove(behFile)
+					w.Header().Set("Connection", "close")
+					w.WriteHeader(http.StatusServiceUnavailable)
+					_, _ = w.Write([]byte(`{"error":"worker_draining","detail":"draining"}`))
+					return
+				case "429":
+					w.WriteHeader(http.StatusTooManyRequests)
+					_, _ = w.Write([]byte(`{"error":"pool_exhausted","detail":"busy"}`))
+					return
+				}
+			}
+			w.Header().Set("Content-Type", "application/x-length-prefixed-opus")
+			_, _ = w.Write(makeDummyOpusLE32(2))
+		},
 	})
-
-	srv := &http.Server{Handler: mux}
-	go func() {
-		_ = srv.Serve(ln)
-	}()
-
-	<-stopCh
-	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
-	defer cancel()
-	_ = srv.Shutdown(ctx)
-	os.Exit(0)
 }
 
 func readLines(path string) []string {
@@ -1151,7 +1023,7 @@ type failingOpusRescaler struct {
 	err error
 }
 
-func (f failingOpusRescaler) RescaleOpus24kMono([]byte, float64) ([]byte, error) {
+func (f failingOpusRescaler) RescaleOpusMono([]byte, int, float64) ([]byte, error) {
 	return nil, f.err
 }
 

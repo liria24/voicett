@@ -144,11 +144,11 @@ func TestTelemetryZeroWakeIdleSilentAndRollupRetention(t *testing.T) {
 	// Stopped supervisor -> SampleOnce MUST make zero HTTP calls.
 	vvSup := NewVoicevoxSupervisor(VoicevoxSupervisorConfig{BinaryPath: "/nonexistent/voicevox-go"}, logger)
 	col := NewTelemetryCollector(TelemetryCollectorConfig{
-		Store:              st,
-		VoicevoxSupervisor: vvSup,
-		Logger:             logger,
-		Now:                func() time.Time { return now },
-		ReadRSS:            func(pid int) (float64, error) { return 48.0, nil },
+		Store:           st,
+		VoicevoxMetrics: vvSup,
+		Logger:          logger,
+		Now:             func() time.Time { return now },
+		ReadRSS:         func(pid int) (float64, error) { return 48.0, nil },
 	})
 
 	col.SampleOnce(ctx)

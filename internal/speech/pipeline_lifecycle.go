@@ -4,11 +4,24 @@ import (
 	"context"
 	"errors"
 	"log/slog"
+	"maps"
 	"sync"
 	"time"
 
 	"github.com/disgoorg/disgo/voice"
 	"github.com/disgoorg/snowflake/v2"
+)
+
+// staleClosePolicy controls how an opened voice.Conn is torn down when the session became
+// stale (superseded by a newer moveGen or left) before attachment completed.
+type staleClosePolicy uint8
+
+const (
+	// staleCloseRemoteIfRemoved closes locally only when draining/shutting down, otherwise sends Opcode 4 Leave.
+	staleCloseRemoteIfRemoved staleClosePolicy = iota
+	// staleCloseLocalWhileSessionAlive also closes locally when the session is still alive on a newer moveGen
+	// (preventing Direct WS / Same-channel Op4 handoff probes from sending Opcode 4 Leave on a live session).
+	staleCloseLocalWhileSessionAlive
 )
 
 type detachedSession struct {
@@ -25,9 +38,9 @@ type detachedSession struct {
 // detachSessionLocked removes and stops sess under p.mu, capturing callback/teardown metadata
 // so callers can invoke callbacks and close connections safely after unlocking p.mu.
 func (p *Pipeline) detachSessionLocked(guildID snowflake.ID, sess *guildSession, takeConn, clearRemoteFlag bool) detachedSession {
-	needsRemote := sess.awaitingHandoff || sess.needsRemoteDisconnect
+	needsRemote := sess.needsRemoteDisconnect()
 	if clearRemoteFlag {
-		sess.needsRemoteDisconnect = false
+		sess.claimRemoteDisconnect()
 	}
 	p.stopSessionLocked(guildID, sess)
 	var conn voice.Conn
@@ -51,7 +64,7 @@ func (p *Pipeline) detachSessionLocked(guildID snowflake.ID, sess *guildSession,
 }
 
 func (p *Pipeline) finishDetach(d detachedSession, disconnectRemoteIfNil bool) {
-	p.invokeSessionLeft(d.guildID, d.leftCb)
+	p.invokeGuildCallback(d.guildID, d.leftCb)
 	if disconnectRemoteIfNil && d.conn == nil && d.needsRemote {
 		p.disconnectAwaitingHandoffAndNotify(d.guildID, d.workerDone, d.becameEmpty, d.seq, d.emptyCb)
 		return
@@ -60,10 +73,79 @@ func (p *Pipeline) finishDetach(d detachedSession, disconnectRemoteIfNil bool) {
 }
 
 func (p *Pipeline) finishDetachLocal(d detachedSession) {
-	p.invokeSessionLeft(d.guildID, d.leftCb)
+	p.invokeGuildCallback(d.guildID, d.leftCb)
 	if d.becameEmpty && d.emptyCb != nil {
 		go p.invokeAllSessionsClosedIfSeq(d.seq, d.emptyCb)
 	}
+}
+
+// attachOpenedConn binds a freshly opened voice.Conn + sessionOpusProvider if (sess, myGen) is still active,
+// or cleanly tears down conn according to stalePolicy if the session moved/closed/drained in the meantime.
+func (p *Pipeline) attachOpenedConn(
+	mgr VoiceManager,
+	guildID snowflake.ID,
+	sess *guildSession,
+	myGen uint64,
+	conn voice.Conn,
+	stalePolicy staleClosePolicy,
+) bool {
+	p.mu.Lock()
+	draining := p.draining.Load()
+	cur, exists := p.sessions[guildID]
+	if p.shuttingDown || draining || !exists || cur != sess || cur.moveGen != myGen {
+		useLocal := p.shuttingDown || draining || (stalePolicy == staleCloseLocalWhileSessionAlive && exists && cur == sess)
+		if !useLocal && (!exists || cur != sess) {
+			sess.claimRemoteDisconnect()
+		}
+		p.mu.Unlock()
+		if sess.takeIfConn(conn) {
+			if useLocal {
+				closeVoiceConnLocally(mgr, guildID, conn)
+			} else {
+				closeVoiceConnTimeout(conn)
+			}
+		}
+		return false
+	}
+	cur.phase = connPhaseReady
+	stream := newSessionOpusProvider()
+	cur.setStream(stream)
+	cur.notifyReady()
+	p.ensureWorkerStartedLocked(cur)
+	p.mu.Unlock()
+
+	conn.SetOpusFrameProvider(stream)
+	return true
+}
+
+func (p *Pipeline) cleanupFailedOpenConn(mgr VoiceManager, guildID snowflake.ID, sess *guildSession, myGen uint64, conn voice.Conn) {
+	if p.draining.Load() {
+		if sess.takeIfConn(conn) {
+			closeVoiceConnLocally(mgr, guildID, conn)
+		}
+		return
+	}
+	if !p.leaveSession(guildID, sess, myGen) && sess.takeIfConn(conn) {
+		closeVoiceConnTimeout(conn)
+	}
+}
+
+func (p *Pipeline) disconnectAndClearToken(ctx context.Context, guildID snowflake.ID, sess *guildSession, conn voice.Conn, maxWait time.Duration) {
+	p.mu.Lock()
+	if cur, exists := p.sessions[guildID]; exists && cur == sess {
+		cur.clearRemoteDisconnect()
+		cur.voiceToken = ""
+	}
+	p.mu.Unlock()
+
+	p.closeConnAndWaitDisconnectAck(ctx, guildID, conn, maxWait)
+
+	p.mu.Lock()
+	if cur, exists := p.sessions[guildID]; exists && cur == sess {
+		cur.voiceToken = ""
+		cur.clearRemoteDisconnect()
+	}
+	p.mu.Unlock()
 }
 
 // Join initiates an asynchronous voice connection to voiceChannelID (never blocking Gateway handlers)
@@ -120,20 +202,16 @@ func (p *Pipeline) joinInternal(
 		}
 		if existing.voiceChannelID == voiceChannelID {
 			curStream := existing.getStream()
-			healthy := !existing.moving && existing.getConn() != nil && curStream != nil && !curStream.closed.Load()
+			healthy := existing.phase == connPhaseReady && existing.getConn() != nil && curStream != nil && !curStream.closed.Load()
 			if healthy {
 				existing.textChannelID = textChannelID
 				p.publishMonitoredSnapshotLocked()
 				if len(initialMembers) > 0 {
-					m := make(map[snowflake.ID]struct{}, len(initialMembers))
-					for uid := range initialMembers {
-						m[uid] = struct{}{}
-					}
-					existing.vcMembers[voiceChannelID] = m
+					existing.vcMembers[voiceChannelID] = maps.Clone(initialMembers)
 				}
 				joinedCb := p.onSessionJoined
 				p.mu.Unlock()
-				p.invokeSessionJoined(guildID, joinedCb)
+				p.invokeGuildCallback(guildID, joinedCb)
 				if onReady != nil {
 					onReady(nil)
 				}
@@ -159,7 +237,7 @@ func (p *Pipeline) joinInternal(
 		joinedAt:       time.Now().UTC(),
 		autoReadVCChat: true,
 		selfDeaf:       true,
-		moving:         true,
+		phase:          connPhaseConnecting,
 		moveGen:        1,
 		queue:          NewGuildQueue(MaxGuildQueueSize),
 		ctx:            sCtx,
@@ -167,120 +245,76 @@ func (p *Pipeline) joinInternal(
 		vcMembers:      make(map[snowflake.ID]map[snowflake.ID]struct{}),
 	}
 	if len(initialMembers) > 0 {
-		m := make(map[snowflake.ID]struct{}, len(initialMembers))
-		for uid := range initialMembers {
-			m[uid] = struct{}{}
-		}
-		sess.vcMembers[voiceChannelID] = m
+		sess.vcMembers[voiceChannelID] = maps.Clone(initialMembers)
 	}
 	p.sessions[guildID] = sess
 	p.publishMonitoredSnapshotLocked()
 	p.sessionSeq++
 	joinedCb := p.onSessionJoined
-	switchWait := p.switchAckWait
-	if switchWait <= 0 {
-		switchWait = defaultSwitchAckWait
-	}
+	switchWait := p.effectiveSwitchAckWaitLocked()
 	p.mu.Unlock()
 
-	p.invokeSessionJoined(guildID, joinedCb)
+	p.invokeGuildCallback(guildID, joinedCb)
 
 	// CRITICAL: conn.Close / conn.Open MUST run asynchronously outside Gateway event listener threads.
-	go func() {
-		unlockGuild := p.lockGuildConn(guildID)
-		defer unlockGuild()
-
-		if oldConn != nil {
-			if p.draining.Load() {
-				closeVoiceConnLocally(mgr, guildID, oldConn)
-				return
-			}
-			cCtx, cCancel := context.WithTimeout(sCtx, voiceCloseTimeout)
-			waitWorkerDone(cCtx, oldWorkerDone)
-			cCancel()
-			p.closeConnAndWaitDisconnectAck(sCtx, guildID, oldConn, switchWait)
-			p.mu.Lock()
-			if curAfter, exists := p.sessions[guildID]; exists && curAfter == sess {
-				curAfter.voiceToken = ""
-				curAfter.needsRemoteDisconnect = false
-			}
-			p.mu.Unlock()
-		}
-
-		p.mu.Lock()
-		if cur, ok := p.sessions[guildID]; p.shuttingDown || p.draining.Load() || !ok || cur != sess || cur.moveGen != 1 {
-			p.mu.Unlock()
-			return
-		}
-		conn := mgr.CreateConn(guildID)
-		sess.setConn(conn)
-		p.mu.Unlock()
-
-		// Derive openCtx from session-scoped sCtx so replacing/leaving cancels stale conn.Open immediately.
-		openCtx, openCancel := context.WithTimeout(sCtx, 15*time.Second)
-		if ctx != nil && ctx.Done() != nil {
-			stop := context.AfterFunc(ctx, openCancel)
-			defer stop()
-		}
-		defer openCancel()
-
-		if err := conn.Open(openCtx, voiceChannelID, false, true); err != nil {
-			p.logger.Error("failed to open voice connection",
-				slog.String("guild_id", guildID.String()),
-				slog.String("channel_id", voiceChannelID.String()),
-				slog.Any("err", err),
-			)
-			if p.draining.Load() {
-				if sess.takeIfConn(conn) {
-					closeVoiceConnLocally(mgr, guildID, conn)
-				}
-				if onReady != nil {
-					onReady(err)
-				}
-				return
-			}
-			// Only tear down if this initial join generation is still active; otherwise release conn if unclaimed.
-			if !p.leaveSessionIfGen(guildID, sess, 1) && sess.takeIfConn(conn) {
-				cCtx, cCancel := context.WithTimeout(context.Background(), voiceCloseTimeout)
-				closeVoiceConn(cCtx, conn)
-				cCancel()
-			}
-			if onReady != nil {
-				onReady(err)
-			}
-			return
-		}
-
-		p.mu.Lock()
-		draining := p.draining.Load()
-		if cur, ok := p.sessions[guildID]; p.shuttingDown || draining || !ok || cur != sess || cur.moveGen != 1 {
-			useLocal := p.shuttingDown || draining
-			p.mu.Unlock()
-			if sess.takeIfConn(conn) {
-				if useLocal {
-					closeVoiceConnLocally(mgr, guildID, conn)
-				} else {
-					cCtx, cCancel := context.WithTimeout(context.Background(), voiceCloseTimeout)
-					closeVoiceConn(cCtx, conn)
-					cCancel()
-				}
-			}
-			return
-		}
-		sess.moving = false
-		stream := newSessionOpusProvider()
-		sess.setStream(stream)
-		sess.notifyReady()
-		p.ensureWorkerStartedLocked(sess)
-		p.mu.Unlock()
-
-		conn.SetOpusFrameProvider(stream)
-		if onReady != nil {
-			onReady(nil)
-		}
-	}()
+	go p.openInitialConnAsync(ctx, mgr, guildID, voiceChannelID, sess, oldConn, oldWorkerDone, switchWait, onReady)
 
 	return true, nil
+}
+
+func (p *Pipeline) openInitialConnAsync(
+	ctx context.Context,
+	mgr VoiceManager,
+	guildID snowflake.ID,
+	voiceChannelID snowflake.ID,
+	sess *guildSession,
+	oldConn voice.Conn,
+	oldWorkerDone <-chan struct{},
+	switchWait time.Duration,
+	onReady func(err error),
+) {
+	unlockGuild := p.lockGuildConn(guildID)
+	defer unlockGuild()
+
+	if oldConn != nil {
+		if p.draining.Load() {
+			closeVoiceConnLocally(mgr, guildID, oldConn)
+			return
+		}
+		cCtx, cCancel := context.WithTimeout(sess.ctx, voiceCloseTimeout)
+		waitWorkerDone(cCtx, oldWorkerDone)
+		cCancel()
+		p.disconnectAndClearToken(sess.ctx, guildID, sess, oldConn, switchWait)
+	}
+
+	conn, ok := p.createConnIfSessionGen(mgr, guildID, sess, 1)
+	if !ok {
+		return
+	}
+
+	// Derive openCtx from session-scoped sess.ctx so replacing/leaving cancels stale conn.Open immediately.
+	openCtx, openCancel := derivedTimeoutCtx(sess.ctx, ctx, 15*time.Second)
+	err := conn.Open(openCtx, voiceChannelID, false, true)
+	openCancel()
+	if err != nil {
+		p.logger.Error("failed to open voice connection",
+			slog.String("guild_id", guildID.String()),
+			slog.String("channel_id", voiceChannelID.String()),
+			slog.Any("err", err),
+		)
+		p.cleanupFailedOpenConn(mgr, guildID, sess, 1, conn)
+		if onReady != nil {
+			onReady(err)
+		}
+		return
+	}
+
+	if !p.attachOpenedConn(mgr, guildID, sess, 1, conn, staleCloseRemoteIfRemoved) {
+		return
+	}
+	if onReady != nil {
+		onReady(nil)
+	}
 }
 
 // Leave disconnects the bot from guildID's VC and clears queued utterances asynchronously.
@@ -298,24 +332,11 @@ func (p *Pipeline) Leave(_ context.Context, guildID snowflake.ID) bool {
 	return true
 }
 
-func (p *Pipeline) leaveSession(guildID snowflake.ID, target *guildSession) bool {
+// leaveSession detaches target if it is still the active session for guildID (and matches expectedGen when non-zero).
+func (p *Pipeline) leaveSession(guildID snowflake.ID, target *guildSession, expectedGen uint64) bool {
 	p.mu.Lock()
 	cur, ok := p.sessions[guildID]
-	if !ok || cur != target {
-		p.mu.Unlock()
-		return false
-	}
-	d := p.detachSessionLocked(guildID, cur, true, false)
-	p.mu.Unlock()
-
-	p.finishDetach(d, false)
-	return true
-}
-
-func (p *Pipeline) leaveSessionIfGen(guildID snowflake.ID, target *guildSession, gen uint64) bool {
-	p.mu.Lock()
-	cur, ok := p.sessions[guildID]
-	if !ok || cur != target || cur.moveGen != gen {
+	if !ok || cur != target || (expectedGen != 0 && cur.moveGen != expectedGen) {
 		p.mu.Unlock()
 		return false
 	}
@@ -380,7 +401,7 @@ func (p *Pipeline) EnqueueTextWithMessageID(
 	if ok {
 		vcID = sess.voiceChannelID
 		monitoredCh = sess.textChannelID
-		awaitingHandoff = sess.awaitingHandoff
+		awaitingHandoff = sess.phase == connPhaseAwaitingHandoff
 	}
 	p.mu.RUnlock()
 
@@ -416,28 +437,15 @@ func (p *Pipeline) EnqueueTextWithMessageID(
 
 // SkipCurrent aborts only the currently playing/synthesizing message for guildID while leaving queued messages intact.
 func (p *Pipeline) SkipCurrent(guildID snowflake.ID) bool {
-	p.mu.RLock()
-	sess, ok := p.sessions[guildID]
-	p.mu.RUnlock()
-	if !ok {
-		return false
-	}
-	sess.skipGen.Add(1)
-	sess.mu.Lock()
-	cancelSynth := sess.synthCancel
-	stream := sess.stream
-	sess.mu.Unlock()
-	if cancelSynth != nil {
-		cancelSynth()
-	}
-	if stream != nil {
-		stream.SkipCurrent()
-	}
-	return true
+	return p.skip(guildID, false)
 }
 
 // Skip aborts any in-flight synthesis or Opus playback and clears pending queue entries for guildID.
 func (p *Pipeline) Skip(guildID snowflake.ID) bool {
+	return p.skip(guildID, true)
+}
+
+func (p *Pipeline) skip(guildID snowflake.ID, clearQueue bool) bool {
 	p.mu.RLock()
 	sess, ok := p.sessions[guildID]
 	p.mu.RUnlock()
@@ -445,7 +453,9 @@ func (p *Pipeline) Skip(guildID snowflake.ID) bool {
 		return false
 	}
 	sess.skipGen.Add(1)
-	sess.queue.Clear()
+	if clearQueue {
+		sess.queue.Clear()
+	}
 	sess.mu.Lock()
 	cancelSynth := sess.synthCancel
 	stream := sess.stream
@@ -495,14 +505,20 @@ func closeVoiceConn(ctx context.Context, conn voice.Conn) {
 	conn.Close(ctx)
 }
 
+func closeVoiceConnTimeout(conn voice.Conn) {
+	if conn == nil {
+		return
+	}
+	cCtx, cCancel := context.WithTimeout(context.Background(), voiceCloseTimeout)
+	closeVoiceConn(cCtx, conn)
+	cCancel()
+}
+
 func (p *Pipeline) closeConnAndMaybeNotifyEmpty(guildID snowflake.ID, conn voice.Conn, workerDone <-chan struct{}, becameEmpty bool, expectedSeq uint64, cb func(ctx context.Context)) {
 	if conn != nil {
 		go func() {
 			p.mu.Lock()
-			switchWait := p.switchAckWait
-			if switchWait <= 0 {
-				switchWait = defaultSwitchAckWait
-			}
+			switchWait := p.effectiveSwitchAckWaitLocked()
 			p.mu.Unlock()
 			unlockGuild := p.lockGuildConn(guildID)
 			cCtx, cancel := context.WithTimeout(context.Background(), voiceCloseTimeout)
@@ -525,6 +541,16 @@ func (p *Pipeline) closeConnAndMaybeNotifyEmpty(guildID snowflake.ID, conn voice
 // onAllSessionsClosed or onSessionLeft so callers can persist active sessions and stop
 // subprocesses in strict order within the platform shutdown budget.
 func (p *Pipeline) Shutdown(ctx context.Context) {
+	p.shutdownAll(ctx, false)
+}
+
+func (p *Pipeline) shutdownAll(ctx context.Context, localOnly bool) {
+	var mgr VoiceManager
+	if localOnly {
+		p.BeginDrain()
+		mgr, _ = p.getVoiceManager()
+	}
+
 	p.mu.Lock()
 	p.shuttingDown = true
 	sessions := make([]*guildSession, 0, len(p.sessions))
@@ -541,7 +567,11 @@ func (p *Pipeline) Shutdown(ctx context.Context) {
 			cCtx, cancel := context.WithTimeout(ctx, voiceCloseTimeout)
 			waitWorkerDone(cCtx, s.getWorkerDone())
 			if conn := s.takeConn(); conn != nil {
-				closeVoiceConn(cCtx, conn)
+				if localOnly {
+					closeVoiceConnLocally(mgr, s.guildID, conn)
+				} else {
+					closeVoiceConn(cCtx, conn)
+				}
 			}
 			cancel()
 		})

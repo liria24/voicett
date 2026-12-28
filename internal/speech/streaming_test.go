@@ -733,7 +733,7 @@ func TestStreamingUnderrunResilienceAndStallWatchdog(t *testing.T) {
 		f := newStreamFlight(ctx, func() {}, 20, time.Now(), time.Now)
 		_ = f.appendFrame([]byte{0x01, 0x02})
 		r := NewRouter(nil, nil, nil)
-		rd := newFlightStreamReader(r, ctx, "k", f, false, "", ProviderVoicevox, time.Now())
+		rd := newFlightStreamReader(r, ctx, "k", f, nil)
 		utt := newStreamingUtteranceOpusProvider(rd)
 
 		// Frame 0 returns real audio.
@@ -1340,7 +1340,7 @@ func TestVoicevoxAdaptivePrebufferViaFirstSliceHeaderAndConcurrency(t *testing.T
 		vv := NewVoicevoxClient(srv.URL, nil, nil, WithVoicevoxMaxConcurrency(2))
 		var endExtra func()
 		if simulateConcurrent {
-			endExtra = vv.beginActivity()
+			endExtra = vv.activity.begin(vv.nowFn, false)
 			defer endExtra()
 		}
 
@@ -1452,7 +1452,7 @@ func TestStreamingAuditRegressions(t *testing.T) {
 			}()
 			var st OpusStream
 			if i%2 == 0 {
-				st = newFlightStreamReader(r, ctx, "k", f, false, "", ProviderVoicevox, time.Now())
+				st = newFlightStreamReader(r, ctx, "k", f, nil)
 			} else {
 				st = newRescaledFlightStream(r, ctx, resolvedRoute{flightKey: "k", start: time.Now()}, f, false)
 			}
@@ -1763,7 +1763,7 @@ func TestStreamingAuditRegressions(t *testing.T) {
 		_ = f.appendFrame(frames[0])
 		_ = f.appendFrame(frames[1])
 		r := NewRouter(nil, nil, nil)
-		rd := newFlightStreamReader(r, context.Background(), "cap", f, false, "", ProviderVoicevox, time.Now())
+		rd := newFlightStreamReader(r, context.Background(), "cap", f, nil)
 		defer rd.Close()
 		ffr, ok, err := rd.TryNextFrame()
 		if err != nil || !ok || cap(ffr) != len(ffr) {
@@ -1966,16 +1966,13 @@ func (m *mockStreamingOpusRescaler) xorLE32(blob []byte, gainRatio float64) ([]b
 	return out, nil
 }
 
-func (m *mockStreamingOpusRescaler) RescaleOpus24kMono(blob []byte, gainRatio float64) ([]byte, error) {
+func (m *mockStreamingOpusRescaler) RescaleOpusMono(blob []byte, sampleRate int, gainRatio float64) ([]byte, error) {
 	m.mu.Lock()
-	m.batchCalls24k++
-	m.mu.Unlock()
-	return m.xorLE32(blob, gainRatio)
-}
-
-func (m *mockStreamingOpusRescaler) RescaleOpus48kMono(blob []byte, gainRatio float64) ([]byte, error) {
-	m.mu.Lock()
-	m.batchCalls48k++
+	if sampleRate == ExpectedSampleRate {
+		m.batchCalls48k++
+	} else {
+		m.batchCalls24k++
+	}
 	m.mu.Unlock()
 	return m.xorLE32(blob, gainRatio)
 }
@@ -1986,9 +1983,9 @@ func (m *mockStreamingOpusRescaler) counts() (batch24, batch48, stream24, stream
 	return m.batchCalls24k, m.batchCalls48k, m.streamCalls24k, m.streamCalls48k
 }
 
-func (m *mockStreamingOpusRescaler) newHandle(gainRatio float64, is48k bool) (OpusFrameRescaler, error) {
+func (m *mockStreamingOpusRescaler) NewFrameRescalerMono(sampleRate int, gainRatio float64) (OpusFrameRescaler, error) {
 	m.mu.Lock()
-	if is48k {
+	if sampleRate == ExpectedSampleRate {
 		m.streamCalls48k++
 	} else {
 		m.streamCalls24k++
@@ -2003,14 +2000,6 @@ func (m *mockStreamingOpusRescaler) newHandle(gainRatio float64, is48k bool) (Op
 		parent: m,
 		tag:    byte(int(gainRatio * 100)),
 	}, nil
-}
-
-func (m *mockStreamingOpusRescaler) NewFrameRescaler24kMono(gainRatio float64) (OpusFrameRescaler, error) {
-	return m.newHandle(gainRatio, false)
-}
-
-func (m *mockStreamingOpusRescaler) NewFrameRescaler48kMono(gainRatio float64) (OpusFrameRescaler, error) {
-	return m.newHandle(gainRatio, true)
 }
 
 func (h *mockFrameRescalerHandle) RescaleFrame(pkt []byte) ([][]byte, error) {
@@ -2579,11 +2568,11 @@ func TestRouterStreamingCanonicalVolumeFullSharingAndLowLatency(t *testing.T) {
 		raceResc := &mockStreamingOpusRescaler{}
 		for range 32 {
 			rCtx, rCancel := context.WithCancel(ctx)
-			fr, err := raceResc.NewFrameRescaler24kMono(0.75)
+			fr, err := raceResc.NewFrameRescalerMono(chibiOpusSampleRate, 0.75)
 			if err != nil {
 				t.Fatal(err)
 			}
-			rs := newStreamingRescaleStream(rCtx, newReadyOpusStream(rawBlob, time.Now()), fr, nil)
+			rs := newStreamingRescaleStream(rCtx, newReadyOpusStream(rawBlob, time.Now()), fr, nil, nil)
 			var wg sync.WaitGroup
 			wg.Add(3)
 			go func() {
@@ -2642,11 +2631,11 @@ func TestRouterStreamingCanonicalVolumeFullSharingAndLowLatency(t *testing.T) {
 		// 1. Multi-frame output (2 packets per input packet) + final Flush packet on EOF.
 		rescaler := &mockStreamingOpusRescaler{splitEveryFrame: true, emitFlushPkt: true}
 		rawBlob := encodeLE32Frames(makeDistinctLE32OpusFrames(3))
-		fr, err := rescaler.NewFrameRescaler24kMono(0.75)
+		fr, err := rescaler.NewFrameRescalerMono(chibiOpusSampleRate, 0.75)
 		if err != nil {
 			t.Fatal(err)
 		}
-		s := newStreamingRescaleStream(ctx, newReadyOpusStream(rawBlob, time.Now()), fr, nil)
+		s := newStreamingRescaleStream(ctx, newReadyOpusStream(rawBlob, time.Now()), fr, nil, nil)
 		got, err := drainOpusStream(t, s)
 		s.Close()
 		if err != nil || len(got) != 7 {
@@ -2661,11 +2650,11 @@ func TestRouterStreamingCanonicalVolumeFullSharingAndLowLatency(t *testing.T) {
 
 		// 2. Mid-stream RescaleFrame error propagates cleanly and closes handle immediately.
 		errRescaler := &mockStreamingOpusRescaler{frameErrOnIndex: 2, frameErr: errors.New("corrupt opus packet")}
-		fr2, err := errRescaler.NewFrameRescaler24kMono(0.75)
+		fr2, err := errRescaler.NewFrameRescalerMono(chibiOpusSampleRate, 0.75)
 		if err != nil {
 			t.Fatal(err)
 		}
-		s2 := newStreamingRescaleStream(ctx, newReadyOpusStream(rawBlob, time.Now()), fr2, nil)
+		s2 := newStreamingRescaleStream(ctx, newReadyOpusStream(rawBlob, time.Now()), fr2, nil, nil)
 		got2, err2 := drainOpusStream(t, s2)
 		if err2 == nil || !strings.Contains(err2.Error(), "corrupt opus packet") {
 			t.Fatalf("expected corrupt opus packet error, got err=%v", err2)

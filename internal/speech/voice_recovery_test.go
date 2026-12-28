@@ -169,7 +169,7 @@ func TestPipelineRecoverVoiceConnFreshSessionAndPlayback(t *testing.T) {
 		if conn2 != nil && conn2.providerSeq.Load() > 0 {
 			p.mu.Lock()
 			sess := p.sessions[guildID]
-			moving := sess != nil && sess.moving
+			moving := sess != nil && sess.isTransitioning()
 			p.mu.Unlock()
 			if !moving {
 				break
@@ -446,10 +446,10 @@ func TestPipelineRecoverVoiceConnEmptyVCNonRecoverableStaleAndWrapper(t *testing
 			t.Fatal("expected RecoverVoiceConn to return false for 4014")
 		}
 		p.mu.Lock()
-		moving := p.sessions[guildID].moving
+		transitioning := p.sessions[guildID].isTransitioning()
 		p.mu.Unlock()
-		if moving {
-			t.Fatal("expected sess.moving to stay false after 4014")
+		if transitioning {
+			t.Fatal("expected sess.isTransitioning() to stay false after 4014")
 		}
 
 		// Stale superseded conn is suppressed (returns true).
@@ -578,7 +578,7 @@ func TestPipelineRecoverVoiceConnEmptyVCNonRecoverableStaleAndWrapper(t *testing
 		})
 		connClose := factoryClose(guildID, botID, stateUpdateFn, removeFn)
 		p.mu.Lock()
-		sess.moving = false
+		sess.phase = connPhaseReady
 		sess.setConn(connClose)
 		p.mu.Unlock()
 

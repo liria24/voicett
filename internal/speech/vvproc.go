@@ -15,7 +15,6 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
-	"sync"
 	"time"
 
 	"github.com/liria24/voicett/internal/pagecache"
@@ -85,30 +84,7 @@ type VoicevoxSupervisorConfig struct {
 // Process memory drops strictly to 0 MB whenever stopped.
 type VoicevoxSupervisor struct {
 	udsProcessSupervisor
-	cfg         VoicevoxSupervisorConfig
-	peerMu      sync.RWMutex
-	peerStateFn func() SupervisorState
-}
-
-// SetPeerStateFunc registers the Open JTalk supervisor's State() callback so shared naist-jdic
-// dictionary pages are evicted only when neither worker is starting or running.
-func (s *VoicevoxSupervisor) SetPeerStateFunc(fn func() SupervisorState) {
-	if s == nil {
-		return
-	}
-	s.peerMu.Lock()
-	s.peerStateFn = fn
-	s.peerMu.Unlock()
-}
-
-func (s *VoicevoxSupervisor) peerState() SupervisorState {
-	s.peerMu.RLock()
-	fn := s.peerStateFn
-	s.peerMu.RUnlock()
-	if fn == nil {
-		return StateStopped
-	}
-	return fn()
+	cfg VoicevoxSupervisorConfig
 }
 
 func (s *VoicevoxSupervisor) evictPostExitPageCache() {
@@ -129,27 +105,10 @@ func (s *VoicevoxSupervisor) evictPostExitPageCache() {
 	LogCgroupMemoryDiagnostic(s.logger, "voicevox_worker_exited")
 }
 
-// parseCgroupCPUMax parses Linux cgroup v2 cpu.max ("<quota> <period>") and returns
-// the integer vCPU ceiling (at least 1) when an explicit numeric quota is configured.
-// Returns (0, false) when quota is "max" or unparseable.
-func parseCgroupCPUMax(raw string) (int, bool) {
-	fields := strings.Fields(strings.TrimSpace(raw))
-	if len(fields) < 2 || fields[0] == "max" {
-		return 0, false
-	}
-	quota, err := strconv.ParseInt(fields[0], 10, 64)
-	if err != nil || quota <= 0 {
-		return 0, false
-	}
-	period, err := strconv.ParseInt(fields[1], 10, 64)
-	if err != nil || period <= 0 {
-		return 0, false
-	}
-	cpus := int((quota + period - 1) / period)
-	if cpus < 1 {
-		cpus = 1
-	}
-	return cpus, true
+type vvStatusTelemetry struct {
+	RSSMB       float64 `json:"rss_mb"`
+	LoadedSlots int     `json:"loaded_slots"`
+	Evictions   uint64  `json:"evictions"`
 }
 
 // NewVoicevoxSupervisor creates a supervisor wired to an HTTP client dialing over the configured UNIX socket.

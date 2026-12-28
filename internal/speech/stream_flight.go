@@ -10,19 +10,45 @@ import (
 	"time"
 )
 
-var closedSignalCh = func() chan struct{} {
-	ch := make(chan struct{})
-	close(ch)
-	return ch
-}()
+var (
+	closedSignalCh = func() chan struct{} {
+		ch := make(chan struct{})
+		close(ch)
+		return ch
+	}()
+	errEmptyOpusStream = errors.New("speech: empty opus stream")
+)
 
-func trimBytesCap(out []byte) []byte {
-	if cap(out) > len(out)*3/2 && cap(out)-len(out) > 4096 {
-		trimmed := make([]byte, len(out))
-		copy(trimmed, out)
-		return trimmed
+type streamPrebufferSetterKey struct{}
+
+func withStreamPrebufferSetter(ctx context.Context, fn func(int)) context.Context {
+	if fn == nil {
+		return ctx
 	}
-	return out
+	return context.WithValue(ctx, streamPrebufferSetterKey{}, fn)
+}
+
+func streamPrebufferSetterFromContext(ctx context.Context) func(int) {
+	if ctx == nil {
+		return nil
+	}
+	fn, _ := ctx.Value(streamPrebufferSetterKey{}).(func(int))
+	return fn
+}
+
+func bindCloseOnContextCancel(ctx context.Context, mu *sync.Mutex, closed *atomic.Bool, dst *func() bool, onCancel func()) {
+	if ctx == nil || ctx.Done() == nil {
+		return
+	}
+	stop := context.AfterFunc(ctx, onCancel)
+	mu.Lock()
+	if closed.Load() {
+		mu.Unlock()
+		stop()
+		return
+	}
+	*dst = stop
+	mu.Unlock()
 }
 
 func initialStreamBufCap(runeCount int) int {
@@ -69,7 +95,7 @@ func (s *readyOpusStream) WaitPrebuffer(ctx context.Context, _ int) error {
 		return context.Canceled
 	}
 	if frames == 0 {
-		return errors.New("speech: empty opus stream")
+		return errEmptyOpusStream
 	}
 	return nil
 }
@@ -80,21 +106,11 @@ func (s *readyOpusStream) TryNextFrame() ([]byte, bool, error) {
 	if s.closed {
 		return nil, false, io.EOF
 	}
-	if s.offset >= len(s.raw) {
-		return nil, false, io.EOF
+	frame, nextOffset, err := readNextLE32OpusFrame(s.raw, s.offset)
+	s.offset = nextOffset
+	if err != nil {
+		return nil, false, err
 	}
-	if s.offset+4 > len(s.raw) {
-		s.offset = len(s.raw)
-		return nil, false, io.ErrUnexpectedEOF
-	}
-	pktLen := int(binary.LittleEndian.Uint32(s.raw[s.offset : s.offset+4]))
-	s.offset += 4
-	if pktLen <= 0 || pktLen > maxOpusPacketBytes || s.offset+pktLen > len(s.raw) {
-		s.offset = len(s.raw)
-		return nil, false, io.ErrUnexpectedEOF
-	}
-	frame := s.raw[s.offset : s.offset+pktLen : s.offset+pktLen]
-	s.offset += pktLen
 	return frame, true, nil
 }
 
@@ -311,28 +327,64 @@ func (f *streamFlight) snapshotResult() ([]byte, error) {
 	return raw, err
 }
 
+// followerTelemetry records a coalesced follower's outcome at most once, passed explicitly
+// to whichever outermost stream owns follower lifecycle reporting.
+type followerTelemetry struct {
+	router   *Router
+	flight   *streamFlight
+	guildID  string
+	provider string
+	start    time.Time
+
+	logged atomic.Bool
+}
+
+func newFollowerTelemetry(r *Router, f *streamFlight, guildID, provider string, start time.Time) *followerTelemetry {
+	return &followerTelemetry{
+		router:   r,
+		flight:   f,
+		guildID:  guildID,
+		provider: provider,
+		start:    start,
+	}
+}
+
+func (ft *followerTelemetry) record(err error, raw []byte, audioMs int64) {
+	if ft == nil || !ft.logged.CompareAndSwap(false, true) {
+		return
+	}
+	wallMs := ft.router.nowFn().Sub(ft.start).Milliseconds()
+	if err != nil {
+		if isBenignWaiterCancel(ft.flight, err) {
+			return
+		}
+		ft.router.telemetry.RecordForGuild(ft.guildID, ft.provider, false, err, wallMs, nil, nil)
+		return
+	}
+	var sink *SynthesisMetrics
+	if len(raw) == 0 && audioMs > 0 {
+		sink = &SynthesisMetrics{AudioMs: audioMs}
+	}
+	ft.router.telemetry.RecordForGuild(ft.guildID, ft.provider, true, nil, wallMs, sink, raw)
+}
+
 // flightStreamReader reads frames from a shared streamFlight starting at offset 0 and guarantees
 // waiter release on Close() or context cancellation via context.AfterFunc.
 type flightStreamReader struct {
-	router            *Router
-	flightKey         string
-	flight            *streamFlight
-	joined            bool
-	externalTelemetry bool
-	guildID           string
-	provider          string
-	start             time.Time
+	router    *Router
+	flightKey string
+	flight    *streamFlight
+	follower  *followerTelemetry
 
 	closeOnce sync.Once
 	closed    atomic.Bool
 	closedCh  chan struct{}
 
-	mu             sync.Mutex
-	stopAfterFunc  func() bool
-	offset         int
-	framesRead     int
-	committed      bool
-	followerLogged bool
+	mu            sync.Mutex
+	stopAfterFunc func() bool
+	offset        int
+	framesRead    int
+	committed     bool
 }
 
 func newFlightStreamReader(
@@ -340,64 +392,17 @@ func newFlightStreamReader(
 	ctx context.Context,
 	flightKey string,
 	f *streamFlight,
-	joined bool,
-	guildID string,
-	provider string,
-	start time.Time,
+	follower *followerTelemetry,
 ) *flightStreamReader {
 	rd := &flightStreamReader{
 		router:    r,
 		flightKey: flightKey,
 		flight:    f,
-		joined:    joined,
-		guildID:   guildID,
-		provider:  provider,
-		start:     start,
+		follower:  follower,
 		closedCh:  make(chan struct{}),
 	}
-	if ctx != nil && ctx.Done() != nil {
-		stop := context.AfterFunc(ctx, rd.Close)
-		rd.mu.Lock()
-		if rd.closed.Load() {
-			rd.mu.Unlock()
-			stop()
-		} else {
-			rd.stopAfterFunc = stop
-			rd.mu.Unlock()
-		}
-	}
+	bindCloseOnContextCancel(ctx, &rd.mu, &rd.closed, &rd.stopAfterFunc, rd.Close)
 	return rd
-}
-
-func (r *flightStreamReader) emitFollowerTelemetry(err error, raw []byte, audioMs int64) {
-	wallMs := r.router.nowFn().Sub(r.start).Milliseconds()
-	if err != nil {
-		if isBenignWaiterCancel(r.flight, err) {
-			return
-		}
-		r.router.telemetry.RecordForGuild(r.guildID, r.provider, false, err, wallMs, nil, nil)
-		return
-	}
-	var sink *SynthesisMetrics
-	if len(raw) == 0 && audioMs > 0 {
-		sink = &SynthesisMetrics{AudioMs: audioMs}
-	}
-	r.router.telemetry.RecordForGuild(r.guildID, r.provider, true, nil, wallMs, sink, raw)
-}
-
-func (r *flightStreamReader) recordFollowerOutcome(err error, raw []byte, audioMs int64) {
-	if !r.joined {
-		return
-	}
-	r.mu.Lock()
-	if r.followerLogged {
-		r.mu.Unlock()
-		return
-	}
-	r.followerLogged = true
-	r.mu.Unlock()
-
-	r.emitFollowerTelemetry(err, raw, audioMs)
 }
 
 func (r *flightStreamReader) WaitPrebuffer(ctx context.Context, minFrames int) error {
@@ -430,21 +435,17 @@ func (r *flightStreamReader) WaitPrebuffer(ctx context.Context, minFrames int) e
 
 		if done {
 			if err != nil {
-				r.recordFollowerOutcome(err, nil, 0)
+				r.follower.record(err, nil, 0)
 				return err
 			}
 			if frames == 0 {
-				emptyErr := errors.New("speech: empty opus stream")
-				r.recordFollowerOutcome(emptyErr, nil, 0)
-				return emptyErr
+				r.follower.record(errEmptyOpusStream, nil, 0)
+				return errEmptyOpusStream
 			}
-			if r.externalTelemetry {
-				r.mu.Lock()
-				r.committed = true
-				r.mu.Unlock()
-				return nil
-			}
-			r.recordFollowerOutcome(nil, rawSnap, 0)
+			r.mu.Lock()
+			r.committed = true
+			r.mu.Unlock()
+			r.follower.record(nil, rawSnap, 0)
 			return nil
 		}
 		if frames >= effMin {
@@ -479,22 +480,13 @@ func (r *flightStreamReader) TryNextFrame() ([]byte, bool, error) {
 	f := r.flight
 	f.mu.Lock()
 	if r.offset < len(f.raw) {
-		if r.offset+4 > len(f.raw) {
-			r.offset = len(f.raw)
+		frame, nextOffset, err := readNextLE32OpusFrame(f.raw, r.offset)
+		r.offset = nextOffset
+		if err != nil {
 			f.mu.Unlock()
 			r.mu.Unlock()
-			return nil, false, io.ErrUnexpectedEOF
+			return nil, false, err
 		}
-		pktLen := int(binary.LittleEndian.Uint32(f.raw[r.offset : r.offset+4]))
-		r.offset += 4
-		if pktLen <= 0 || pktLen > maxOpusPacketBytes || r.offset+pktLen > len(f.raw) {
-			r.offset = len(f.raw)
-			f.mu.Unlock()
-			r.mu.Unlock()
-			return nil, false, io.ErrUnexpectedEOF
-		}
-		frame := f.raw[r.offset : r.offset+pktLen : r.offset+pktLen]
-		r.offset += pktLen
 		r.framesRead++
 		f.mu.Unlock()
 		r.mu.Unlock()
@@ -509,23 +501,14 @@ func (r *flightStreamReader) TryNextFrame() ([]byte, bool, error) {
 		r.mu.Unlock()
 		return nil, false, nil
 	}
-
-	shouldLog := r.joined && !r.followerLogged && !r.externalTelemetry
 	framesRead := r.framesRead
-	if shouldLog {
-		r.followerLogged = true
-	}
 	r.mu.Unlock()
 
 	if err != nil {
-		if shouldLog {
-			r.emitFollowerTelemetry(err, nil, 0)
-		}
+		r.follower.record(err, nil, 0)
 		return nil, false, err
 	}
-	if shouldLog {
-		r.emitFollowerTelemetry(nil, nil, int64(max(framesRead, totalFrames)*opusFrameDurationMs))
-	}
+	r.follower.record(nil, nil, int64(max(framesRead, totalFrames)*opusFrameDurationMs))
 	return nil, false, io.EOF
 }
 
@@ -599,25 +582,22 @@ func (r *flightStreamReader) Close() {
 		r.mu.Lock()
 		stop := r.stopAfterFunc
 		r.stopAfterFunc = nil
-		shouldLog := r.joined && r.committed && !r.followerLogged && !r.externalTelemetry
+		committed := r.committed
 		framesRead := r.framesRead
-		if shouldLog {
-			r.followerLogged = true
-		}
 		r.mu.Unlock()
 		if stop != nil {
 			stop()
 		}
-		if shouldLog {
+		if r.follower != nil && committed {
 			f := r.flight
 			f.mu.Lock()
 			done := f.doneClosed
 			fErr := f.err
 			f.mu.Unlock()
 			if done && fErr != nil {
-				r.emitFollowerTelemetry(fErr, nil, 0)
+				r.follower.record(fErr, nil, 0)
 			} else {
-				r.emitFollowerTelemetry(nil, nil, int64(framesRead*opusFrameDurationMs))
+				r.follower.record(nil, nil, int64(framesRead*opusFrameDurationMs))
 			}
 		}
 		close(r.closedCh)
@@ -668,17 +648,7 @@ func newRescaledFlightStream(
 		doneCh:   make(chan struct{}),
 	}
 	s.lastProgress.Store(route.start.UnixNano())
-	if ctx != nil && ctx.Done() != nil {
-		stop := context.AfterFunc(ctx, s.Close)
-		s.mu.Lock()
-		if s.closed.Load() {
-			s.mu.Unlock()
-			stop()
-		} else {
-			s.stopAfterFunc = stop
-			s.mu.Unlock()
-		}
-	}
+	bindCloseOnContextCancel(ctx, &s.mu, &s.closed, &s.stopAfterFunc, s.Close)
 	return s
 }
 
@@ -728,7 +698,7 @@ func (s *rescaledFlightStream) WaitPrebuffer(ctx context.Context, _ int) error {
 			return err
 		}
 		if frames == 0 {
-			return errors.New("speech: empty opus stream")
+			return errEmptyOpusStream
 		}
 		return nil
 	}
@@ -767,9 +737,8 @@ func (s *rescaledFlightStream) WaitPrebuffer(ctx context.Context, _ int) error {
 		return err
 	}
 	if CountLE32OpusFrames(rescaled) == 0 {
-		emptyErr := errors.New("speech: empty opus stream")
-		s.finish(nil, emptyErr)
-		return emptyErr
+		s.finish(nil, errEmptyOpusStream)
+		return errEmptyOpusStream
 	}
 	s.finish(rescaled, nil)
 	if s.closed.Load() {
@@ -871,7 +840,7 @@ func appendLE32OpusFrame(dst, pkt []byte) []byte {
 // while preserving cross-guild canonical vol100 cache sharing and leader/follower telemetry.
 type streamingRescaleStream struct {
 	inner              OpusStream
-	flightReader       *flightStreamReader
+	follower           *followerTelemetry
 	onLeaderRescaleErr func(error)
 
 	closeOnce       sync.Once
@@ -897,30 +866,17 @@ func newStreamingRescaleStream(
 	ctx context.Context,
 	inner OpusStream,
 	rescaler OpusFrameRescaler,
+	follower *followerTelemetry,
 	onLeaderRescaleErr func(error),
 ) *streamingRescaleStream {
-	rd, _ := inner.(*flightStreamReader)
-	if rd != nil {
-		rd.externalTelemetry = true
-	}
 	s := &streamingRescaleStream{
 		inner:              inner,
-		flightReader:       rd,
+		follower:           follower,
 		onLeaderRescaleErr: onLeaderRescaleErr,
 		closedCh:           make(chan struct{}),
 		rescaler:           rescaler,
 	}
-	if ctx != nil && ctx.Done() != nil {
-		stop := context.AfterFunc(ctx, s.Close)
-		s.mu.Lock()
-		if s.closed.Load() {
-			s.mu.Unlock()
-			stop()
-		} else {
-			s.stopAfterFunc = stop
-			s.mu.Unlock()
-		}
-	}
+	bindCloseOnContextCancel(ctx, &s.mu, &s.closed, &s.stopAfterFunc, s.Close)
 	return s
 }
 
@@ -928,8 +884,8 @@ func (s *streamingRescaleStream) reportRescaleError(err error) {
 	if err == nil {
 		return
 	}
-	if s.flightReader != nil && s.flightReader.joined {
-		s.flightReader.recordFollowerOutcome(err, nil, 0)
+	if s.follower != nil {
+		s.follower.record(err, nil, 0)
 		return
 	}
 	if s.onLeaderRescaleErr != nil && s.leaderErrLogged.CompareAndSwap(false, true) {
@@ -988,9 +944,7 @@ func (s *streamingRescaleStream) pumpBatchOnce(drainer rawLE32ChunkDrainer, batc
 		s.mu.Lock()
 		s.rescaleErr = upErr
 		s.mu.Unlock()
-		if s.flightReader != nil && s.flightReader.joined {
-			s.flightReader.recordFollowerOutcome(upErr, nil, 0)
-		}
+		s.follower.record(upErr, nil, 0)
 		return nil, true
 	}
 	if done {
@@ -1045,6 +999,11 @@ func (s *streamingRescaleStream) WaitPrebuffer(ctx context.Context, minFrames in
 	}
 	err := s.inner.WaitPrebuffer(ctx, minFrames)
 	if err != nil {
+		if s.follower != nil {
+			if upErr := s.inner.UpstreamErr(); (upErr != nil && errors.Is(err, upErr)) || errors.Is(err, errEmptyOpusStream) {
+				s.follower.record(err, nil, 0)
+			}
+		}
 		return err
 	}
 	s.committed.Store(true)
@@ -1088,20 +1047,12 @@ func (s *streamingRescaleStream) TryNextFrame() ([]byte, bool, error) {
 		return nil, false, io.EOF
 	}
 	if s.outOffset < len(s.outRaw) {
-		if s.outOffset+4 > len(s.outRaw) {
-			s.outOffset = len(s.outRaw)
+		frame, nextOffset, err := readNextLE32OpusFrame(s.outRaw, s.outOffset)
+		s.outOffset = nextOffset
+		if err != nil {
 			s.mu.Unlock()
-			return nil, false, io.ErrUnexpectedEOF
+			return nil, false, err
 		}
-		pktLen := int(binary.LittleEndian.Uint32(s.outRaw[s.outOffset : s.outOffset+4]))
-		s.outOffset += 4
-		if pktLen <= 0 || pktLen > maxOpusPacketBytes || s.outOffset+pktLen > len(s.outRaw) {
-			s.outOffset = len(s.outRaw)
-			s.mu.Unlock()
-			return nil, false, io.ErrUnexpectedEOF
-		}
-		frame := s.outRaw[s.outOffset : s.outOffset+pktLen : s.outOffset+pktLen]
-		s.outOffset += pktLen
 		s.framesEmitted++
 		s.mu.Unlock()
 		return frame, true, nil
@@ -1114,9 +1065,7 @@ func (s *streamingRescaleStream) TryNextFrame() ([]byte, bool, error) {
 	if s.flushed {
 		emitted := s.framesEmitted
 		s.mu.Unlock()
-		if s.flightReader != nil && s.flightReader.joined {
-			s.flightReader.recordFollowerOutcome(nil, nil, int64(emitted*opusFrameDurationMs))
-		}
+		s.follower.record(nil, nil, int64(emitted*opusFrameDurationMs))
 		return nil, false, io.EOF
 	}
 	if s.pumpStarted {
@@ -1157,9 +1106,7 @@ func (s *streamingRescaleStream) TryNextFrame() ([]byte, bool, error) {
 				if rescaler != nil {
 					rescaler.Close()
 				}
-				if s.flightReader != nil && s.flightReader.joined {
-					s.flightReader.recordFollowerOutcome(nil, nil, int64(emitted*opusFrameDurationMs))
-				}
+				s.follower.record(nil, nil, int64(emitted*opusFrameDurationMs))
 				if len(flushedPkt) > 0 {
 					return flushedPkt, true, nil
 				}
@@ -1173,9 +1120,7 @@ func (s *streamingRescaleStream) TryNextFrame() ([]byte, bool, error) {
 				if rescaler != nil {
 					rescaler.Close()
 				}
-				if s.flightReader != nil && s.flightReader.joined {
-					s.flightReader.recordFollowerOutcome(err, nil, 0)
-				}
+				s.follower.record(err, nil, 0)
 				return nil, false, err
 			}
 			s.mu.Unlock()
@@ -1256,13 +1201,13 @@ func (s *streamingRescaleStream) Close() {
 		if rescaler != nil {
 			rescaler.Close()
 		}
-		if s.flightReader != nil && s.flightReader.joined && s.committed.Load() {
+		if s.follower != nil && s.committed.Load() {
 			if rescaleErr != nil {
-				s.flightReader.recordFollowerOutcome(rescaleErr, nil, 0)
-			} else if upErr := s.flightReader.UpstreamErr(); upErr != nil {
-				s.flightReader.recordFollowerOutcome(upErr, nil, 0)
+				s.follower.record(rescaleErr, nil, 0)
+			} else if upErr := s.inner.UpstreamErr(); upErr != nil {
+				s.follower.record(upErr, nil, 0)
 			} else {
-				s.flightReader.recordFollowerOutcome(nil, nil, int64(emitted*opusFrameDurationMs))
+				s.follower.record(nil, nil, int64(emitted*opusFrameDurationMs))
 			}
 		}
 		s.inner.Close()

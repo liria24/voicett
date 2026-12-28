@@ -212,9 +212,7 @@ func (p *Pipeline) closeConnAndWaitDisconnectAck(ctx context.Context, guildID sn
 	p.guildDisconnectAck[guildID] = ackCh
 	p.mu.Unlock()
 
-	cCtx, cCancel := context.WithTimeout(context.Background(), voiceCloseTimeout)
-	closeVoiceConn(cCtx, conn)
-	cCancel()
+	closeVoiceConnTimeout(conn)
 
 	if maxWait > 0 {
 		timer := time.NewTimer(maxWait)
@@ -234,16 +232,39 @@ func (p *Pipeline) closeConnAndWaitDisconnectAck(ctx context.Context, guildID sn
 	p.mu.Unlock()
 }
 
-func (p *Pipeline) invokeSessionJoined(guildID snowflake.ID, cb func(snowflake.ID)) {
-	if cb == nil {
-		return
+func (p *Pipeline) isSessionGenActiveLocked(guildID snowflake.ID, sess *guildSession, expectedGen uint64) (*guildSession, bool) {
+	if p.shuttingDown || p.draining.Load() {
+		return nil, false
 	}
-	p.cbMu.Lock()
-	defer p.cbMu.Unlock()
-	cb(guildID)
+	cur, ok := p.sessions[guildID]
+	if !ok || cur != sess || cur.moveGen != expectedGen {
+		return nil, false
+	}
+	return cur, true
 }
 
-func (p *Pipeline) invokeSessionLeft(guildID snowflake.ID, cb func(snowflake.ID)) {
+func (p *Pipeline) effectiveSwitchAckWaitLocked() time.Duration {
+	if p.switchAckWait > 0 {
+		return p.switchAckWait
+	}
+	return defaultSwitchAckWait
+}
+
+func sleepCtx(ctx context.Context, d time.Duration) bool {
+	if d <= 0 {
+		return ctx.Err() == nil
+	}
+	t := time.NewTimer(d)
+	select {
+	case <-ctx.Done():
+		t.Stop()
+		return false
+	case <-t.C:
+		return true
+	}
+}
+
+func (p *Pipeline) invokeGuildCallback(guildID snowflake.ID, cb func(snowflake.ID)) {
 	if cb == nil {
 		return
 	}

@@ -302,7 +302,7 @@ func TestPipelineRapidForcedMoveKeepsLatestConnAndHandlesNilMgr(t *testing.T) {
 		if last != nil && last.providerSeq.Load() > 0 {
 			p.mu.Lock()
 			sess := p.sessions[guildID]
-			moving := sess != nil && sess.moving
+			moving := sess != nil && sess.isTransitioning()
 			curVC := snowflake.ID(0)
 			if sess != nil {
 				curVC = sess.voiceChannelID
@@ -334,14 +334,14 @@ func TestPipelineRapidForcedMoveKeepsLatestConnAndHandlesNilMgr(t *testing.T) {
 	}
 	mu.Unlock()
 
-	// Nil voice manager during forced move must NOT stick sess.moving = true.
+	// Nil voice manager during forced move must NOT stick sess in a transitioning phase.
 	p.SetVoiceManager(nil, botID)
 	vc4 := snowflake.ID(104)
 	p.HandleVoiceStateUpdate(discord.VoiceState{GuildID: guildID, UserID: botID, ChannelID: &vc4}, true)
 	p.mu.Lock()
-	if sess := p.sessions[guildID]; sess != nil && sess.moving {
+	if sess := p.sessions[guildID]; sess != nil && sess.isTransitioning() {
 		p.mu.Unlock()
-		t.Fatal("expected sess.moving to remain false when VoiceManager is nil")
+		t.Fatal("expected sess.phase to remain ready when VoiceManager is nil")
 	}
 	p.mu.Unlock()
 }

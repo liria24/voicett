@@ -7,7 +7,6 @@ import (
 	"os/exec"
 	"strconv"
 	"strings"
-	"sync"
 	"time"
 
 	"github.com/liria24/voicett/internal/pagecache"
@@ -47,30 +46,7 @@ type OpenJTalkSupervisorConfig struct {
 // Memory drops strictly to 0 MB whenever stopped.
 type OpenJTalkSupervisor struct {
 	udsProcessSupervisor
-	cfg         OpenJTalkSupervisorConfig
-	peerMu      sync.RWMutex
-	peerStateFn func() SupervisorState
-}
-
-// SetPeerStateFunc registers the voicevox-go supervisor's State() callback so shared naist-jdic
-// dictionary pages are evicted only when neither worker is starting or running.
-func (s *OpenJTalkSupervisor) SetPeerStateFunc(fn func() SupervisorState) {
-	if s == nil {
-		return
-	}
-	s.peerMu.Lock()
-	s.peerStateFn = fn
-	s.peerMu.Unlock()
-}
-
-func (s *OpenJTalkSupervisor) peerState() SupervisorState {
-	s.peerMu.RLock()
-	fn := s.peerStateFn
-	s.peerMu.RUnlock()
-	if fn == nil {
-		return StateStopped
-	}
-	return fn()
+	cfg OpenJTalkSupervisorConfig
 }
 
 func (s *OpenJTalkSupervisor) evictPostExitPageCache() {

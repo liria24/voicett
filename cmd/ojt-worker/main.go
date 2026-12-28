@@ -11,7 +11,6 @@ import (
 	"strconv"
 	"strings"
 	"time"
-	"unicode/utf8"
 
 	"github.com/liria24/voicett/internal/pagecache"
 	"github.com/liria24/voicett/internal/workerkit"
@@ -25,7 +24,6 @@ const (
 	defaultMaxSlots  = 2
 
 	maxTextRunes = workerkit.MaxTextRunes
-	maxTextBytes = workerkit.MaxTextBytes
 
 	minSpeedScale = 0.50
 	maxSpeedScale = 2.00
@@ -71,13 +69,7 @@ func loadWorkerConfig() (workerConfig, error) {
 		if err != nil {
 			return workerConfig{}, fmt.Errorf("invalid OJT_LRU_VOICES %q: %w", raw, err)
 		}
-		if n < 1 {
-			n = 1
-		}
-		if n > 3 {
-			n = 3
-		}
-		lruVoices = n
+		lruVoices = min(max(n, 1), 3)
 	}
 
 	maxSlots := defaultMaxSlots
@@ -86,13 +78,7 @@ func loadWorkerConfig() (workerConfig, error) {
 		if err != nil {
 			return workerConfig{}, fmt.Errorf("invalid OJT_MAX_SLOTS %q: %w", raw, err)
 		}
-		if n < 1 {
-			n = 1
-		}
-		if n > 8 {
-			n = 8
-		}
-		maxSlots = n
+		maxSlots = min(max(n, 1), 8)
 	}
 
 	dicDir := cmp.Or(strings.TrimSpace(os.Getenv("OJT_DIC_DIR")), defaultDicDir)
@@ -146,12 +132,9 @@ func newWorkerServer(voiceDir string, engine synthEngine, idleTTL time.Duration,
 
 func (s *workerServer) handler() http.Handler {
 	mux := http.NewServeMux()
-	mux.HandleFunc("GET /health", func(w http.ResponseWriter, r *http.Request) {
-		workerkit.HandleHealth(s.lifecycle, w, r)
-	})
-	mux.HandleFunc("POST /v1/tts", s.handleTTS)
-	mux.HandleFunc("POST /v1/unload", func(w http.ResponseWriter, r *http.Request) {
-		workerkit.HandleUnload(s.lifecycle, s.engine.UnloadVoices, w, r)
+	workerkit.RegisterCommonRoutes(mux, s.lifecycle, workerkit.CommonRoutesOptions{
+		HandleTTS:   s.handleTTS,
+		OnUnloadAll: s.engine.UnloadVoices,
 	})
 	return mux
 }
@@ -168,12 +151,7 @@ func (s *workerServer) handleTTS(w http.ResponseWriter, r *http.Request) {
 	}
 
 	text := normalizeInputText(req.Text)
-	if text == "" {
-		workerkit.WriteJSONError(w, http.StatusBadRequest, "empty_text", "text must not be empty")
-		return
-	}
-	if utf8.RuneCountInString(text) > maxTextRunes || len(text) > maxTextBytes {
-		workerkit.WriteJSONError(w, http.StatusBadRequest, "text_too_long", "text exceeds length limit")
+	if !workerkit.ValidateTTSText(w, text) {
 		return
 	}
 
@@ -208,16 +186,7 @@ func (s *workerServer) handleTTS(w http.ResponseWriter, r *http.Request) {
 		gain,
 		opusWriter.WriteChunk,
 	)
-	if err != nil {
-		if !opusWriter.Streamed() {
-			s.logger.Error("ojt-worker synthesis failed", slog.Any("err", err))
-			workerkit.WriteJSONError(w, http.StatusInternalServerError, "synthesis_failed", "speech synthesis failed")
-		} else {
-			s.logger.Warn("ojt-worker streaming interrupted", slog.Any("err", err))
-		}
-		return
-	}
-	opusWriter.Finish()
+	workerkit.FinishOpusResponse(w, opusWriter, s.logger, "ojt-worker", err)
 }
 
 func resolveVoicePath(voiceDirAbs, relPath string) (string, error) {

@@ -5,7 +5,8 @@ import (
 	"errors"
 	"log/slog"
 	"net"
-	"sync"
+	"slices"
+	"sync/atomic"
 	"time"
 
 	"github.com/disgoorg/disgo/discord"
@@ -47,7 +48,7 @@ func (p *Pipeline) HandleVoiceServerUpdate(guildID snowflake.ID, endpoint *strin
 		p.mu.Unlock()
 		return
 	}
-	if sess.moving || sess.awaitingHandoff || sess.voiceEndpoint == "" {
+	if sess.phase != connPhaseReady || sess.voiceEndpoint == "" {
 		sess.voiceEndpoint = ep
 		sess.voiceToken = token
 		p.mu.Unlock()
@@ -81,44 +82,13 @@ func (p *Pipeline) RecoverVoiceConn(guildID snowflake.ID, failedConn voice.Conn,
 		return true
 	}
 	sess, ok := p.sessions[guildID]
-	if !ok {
-		p.mu.Unlock()
-		return true
-	}
-	if sess.getConn() != failedConn {
-		p.mu.Unlock()
-		return true
-	}
-	if sess.moving {
+	if !ok || sess.getConn() != failedConn || sess.phase != connPhaseReady {
 		p.mu.Unlock()
 		return true
 	}
 	if !ShouldRecoverVoiceGatewayClose(cause) {
 		p.mu.Unlock()
-		// Guard against zombie session if main gateway dropped and VOICE_STATE_UPDATE(nil) never arrives.
-		go func() {
-			t := time.NewTimer(2 * time.Second)
-			defer t.Stop()
-			select {
-			case <-sess.ctx.Done():
-				return
-			case <-p.drainCh:
-				return
-			case <-t.C:
-			}
-			p.mu.Lock()
-			cur, exists := p.sessions[guildID]
-			if p.shuttingDown || p.draining.Load() || !exists || cur != sess || cur.moving || cur.getConn() != failedConn {
-				p.mu.Unlock()
-				return
-			}
-			p.mu.Unlock()
-			p.logger.Warn("cleaning up zombie voice session after non-recoverable close",
-				slog.String("guild_id", guildID.String()),
-				slog.Any("err", cause),
-			)
-			p.leaveSession(guildID, sess)
-		}()
+		go p.scheduleZombieCleanup(guildID, sess, failedConn, cause)
 		return false
 	}
 	if mgr, _ := p.getVoiceManager(); mgr == nil {
@@ -127,7 +97,7 @@ func (p *Pipeline) RecoverVoiceConn(guildID snowflake.ID, failedConn voice.Conn,
 	}
 
 	vcID := sess.voiceChannelID
-	sess.moving = true
+	sess.phase = connPhaseConnecting
 	sess.moveGen++
 	myGen := sess.moveGen
 	moveCtx, moveCancel := context.WithCancel(sess.ctx)
@@ -136,12 +106,8 @@ func (p *Pipeline) RecoverVoiceConn(guildID snowflake.ID, failedConn voice.Conn,
 	if ackWait <= 0 {
 		ackWait = defaultDisconnectAckWait
 	}
-	switchWait := p.switchAckWait
-	if switchWait <= 0 {
-		switchWait = defaultSwitchAckWait
-	}
-	backoffs := make([]time.Duration, len(p.recoverBackoffs))
-	copy(backoffs, p.recoverBackoffs)
+	switchWait := p.effectiveSwitchAckWaitLocked()
+	backoffs := slices.Clone(p.recoverBackoffs)
 	if len(backoffs) == 0 {
 		backoffs = []time.Duration{0, 2 * time.Second, 5 * time.Second}
 	}
@@ -153,172 +119,169 @@ func (p *Pipeline) RecoverVoiceConn(guildID snowflake.ID, failedConn voice.Conn,
 		slog.Any("err", cause),
 	)
 
-	go func() {
-		defer moveCancel()
-		unlockGuild := p.lockGuildConn(guildID)
-		defer unlockGuild()
+	go p.runVoiceRecovery(moveCtx, moveCancel, guildID, vcID, sess, myGen, ackWait, switchWait, backoffs)
+	return true
+}
 
-		p.mu.Lock()
-		cur, ok := p.sessions[guildID]
-		if p.shuttingDown || p.draining.Load() || !ok || cur != sess || cur.moveGen != myGen {
-			p.mu.Unlock()
-			return
-		}
-		oldConn := cur.takeConn()
-		cur.setStream(nil)
+// scheduleZombieCleanup guards against zombie sessions if the main gateway dropped and
+// VOICE_STATE_UPDATE(nil) never arrives after a non-recoverable voice close.
+func (p *Pipeline) scheduleZombieCleanup(guildID snowflake.ID, sess *guildSession, failedConn voice.Conn, cause error) {
+	t := time.NewTimer(2 * time.Second)
+	defer t.Stop()
+	select {
+	case <-sess.ctx.Done():
+		return
+	case <-p.drainCh:
+		return
+	case <-t.C:
+	}
+	p.mu.Lock()
+	cur, exists := p.sessions[guildID]
+	if p.shuttingDown || p.draining.Load() || !exists || cur != sess || cur.phase != connPhaseReady || cur.getConn() != failedConn {
 		p.mu.Unlock()
+		return
+	}
+	p.mu.Unlock()
+	p.logger.Warn("cleaning up zombie voice session after non-recoverable close",
+		slog.String("guild_id", guildID.String()),
+		slog.Any("err", cause),
+	)
+	p.leaveSession(guildID, sess, 0)
+}
 
-		if oldConn != nil {
-			if p.draining.Load() {
-				mgr, _ := p.getVoiceManager()
-				closeVoiceConnLocally(mgr, guildID, oldConn)
-				return
-			}
-			p.closeConnAndWaitDisconnectAck(moveCtx, guildID, oldConn, ackWait)
-			// Opcode 4 Leave was already sent: invalidate old voiceToken so any subsequent
-			// handoff skips direct re-attach rather than stalling up to 5s on a dead token.
-			p.mu.Lock()
-			if curAfter, exists := p.sessions[guildID]; exists && curAfter == sess {
-				curAfter.voiceToken = ""
-				curAfter.needsRemoteDisconnect = false
-			}
-			p.mu.Unlock()
-		}
+func (p *Pipeline) runVoiceRecovery(
+	moveCtx context.Context,
+	moveCancel context.CancelFunc,
+	guildID snowflake.ID,
+	vcID snowflake.ID,
+	sess *guildSession,
+	myGen uint64,
+	ackWait time.Duration,
+	switchWait time.Duration,
+	backoffs []time.Duration,
+) {
+	defer moveCancel()
+	unlockGuild := p.lockGuildConn(guildID)
+	defer unlockGuild()
 
-		p.mu.Lock()
-		cur, ok = p.sessions[guildID]
-		if p.shuttingDown || p.draining.Load() || !ok || cur != sess || cur.moveGen != myGen {
-			p.mu.Unlock()
-			return
-		}
+	p.mu.Lock()
+	cur, ok := p.isSessionGenActiveLocked(guildID, sess, myGen)
+	if !ok {
 		p.mu.Unlock()
+		return
+	}
+	oldConn := cur.takeConn()
+	cur.setStream(nil)
+	p.mu.Unlock()
 
-		for attempt, delay := range backoffs {
-			if delay > 0 {
-				t := time.NewTimer(delay)
-				select {
-				case <-moveCtx.Done():
-					t.Stop()
-					return
-				case <-p.drainCh:
-					t.Stop()
-					return
-				case <-t.C:
-				}
-			}
-			if moveCtx.Err() != nil || p.draining.Load() {
-				return
-			}
-
-			p.mu.Lock()
-			cur, ok = p.sessions[guildID]
-			if p.shuttingDown || p.draining.Load() || !ok || cur != sess || cur.moveGen != myGen {
-				p.mu.Unlock()
-				return
-			}
-			curVC := cur.voiceChannelID
-			p.mu.Unlock()
-
-			if ins := p.getInspector(); ins != nil {
-				isStage := ins.IsStageChannel(curVC)
-				cnt, known := ins.NonBotMemberCount(guildID, curVC)
-				if isStage || (known && cnt == 0) {
-					if p.draining.Load() {
-						return
-					}
-					p.logger.Info("aborting voice recovery for empty or stage voice channel",
-						slog.String("guild_id", guildID.String()),
-						slog.String("channel_id", curVC.String()),
-						slog.Bool("stage", isStage),
-					)
-					p.leaveSessionIfGen(guildID, sess, myGen)
-					return
-				}
-			}
-
+	if oldConn != nil {
+		if p.draining.Load() {
 			mgr, _ := p.getVoiceManager()
-			if mgr == nil {
-				break
-			}
+			closeVoiceConnLocally(mgr, guildID, oldConn)
+			return
+		}
+		// Opcode 4 Leave invalidates old voiceToken so any subsequent handoff skips direct re-attach.
+		p.disconnectAndClearToken(moveCtx, guildID, sess, oldConn, ackWait)
+	}
 
-			p.mu.Lock()
-			cur, ok = p.sessions[guildID]
-			if p.shuttingDown || p.draining.Load() || !ok || cur != sess || cur.moveGen != myGen {
-				p.mu.Unlock()
+	p.mu.Lock()
+	_, ok = p.isSessionGenActiveLocked(guildID, sess, myGen)
+	p.mu.Unlock()
+	if !ok {
+		return
+	}
+
+	for attempt, delay := range backoffs {
+		if delay > 0 {
+			t := time.NewTimer(delay)
+			select {
+			case <-moveCtx.Done():
+				t.Stop()
 				return
+			case <-p.drainCh:
+				t.Stop()
+				return
+			case <-t.C:
 			}
-			newConn := mgr.CreateConn(guildID)
-			cur.setConn(newConn)
-			p.mu.Unlock()
+		}
+		if moveCtx.Err() != nil || p.draining.Load() {
+			return
+		}
 
-			oCtx, oCancel := context.WithTimeout(moveCtx, 15*time.Second)
-			err := newConn.Open(oCtx, curVC, false, true)
-			oCancel()
-			if err == nil {
-				p.mu.Lock()
-				draining := p.draining.Load()
-				cur2, ok := p.sessions[guildID]
-				if p.shuttingDown || draining || !ok || cur2 != sess || cur2.moveGen != myGen {
-					useLocal := p.shuttingDown || draining
-					p.mu.Unlock()
-					if sess.takeIfConn(newConn) {
-						if useLocal {
-							closeVoiceConnLocally(mgr, guildID, newConn)
-						} else {
-							nCtx, nCancel := context.WithTimeout(context.Background(), voiceCloseTimeout)
-							closeVoiceConn(nCtx, newConn)
-							nCancel()
-						}
-					}
+		p.mu.Lock()
+		cur, ok = p.isSessionGenActiveLocked(guildID, sess, myGen)
+		var curVC snowflake.ID
+		if ok {
+			curVC = cur.voiceChannelID
+		}
+		p.mu.Unlock()
+		if !ok {
+			return
+		}
+
+		if ins := p.getInspector(); ins != nil {
+			isStage := ins.IsStageChannel(curVC)
+			cnt, known := ins.NonBotMemberCount(guildID, curVC)
+			if isStage || (known && cnt == 0) {
+				if p.draining.Load() {
 					return
 				}
-				cur2.moving = false
-				newStream := newSessionOpusProvider()
-				cur2.setStream(newStream)
-				cur2.notifyReady()
-				p.ensureWorkerStartedLocked(cur2)
-				p.mu.Unlock()
+				p.logger.Info("aborting voice recovery for empty or stage voice channel",
+					slog.String("guild_id", guildID.String()),
+					slog.String("channel_id", curVC.String()),
+					slog.Bool("stage", isStage),
+				)
+				p.leaveSession(guildID, sess, myGen)
+				return
+			}
+		}
 
-				newConn.SetOpusFrameProvider(newStream)
+		mgr, _ := p.getVoiceManager()
+		if mgr == nil {
+			break
+		}
+
+		newConn, ok := p.createConnIfSessionGen(mgr, guildID, sess, myGen)
+		if !ok {
+			return
+		}
+
+		oCtx, oCancel := context.WithTimeout(moveCtx, 15*time.Second)
+		err := newConn.Open(oCtx, curVC, false, true)
+		oCancel()
+		if err == nil {
+			if p.attachOpenedConn(mgr, guildID, sess, myGen, newConn, staleCloseRemoteIfRemoved) {
 				p.logger.Info("recovered voice connection with fresh session",
 					slog.String("guild_id", guildID.String()),
 					slog.String("channel_id", curVC.String()),
 					slog.Int("attempt", attempt+1),
 				)
+			}
+			return
+		}
+
+		p.logger.Warn("voice recovery attempt failed",
+			slog.String("guild_id", guildID.String()),
+			slog.String("channel_id", curVC.String()),
+			slog.Int("attempt", attempt+1),
+			slog.Any("err", err),
+		)
+		if sess.takeIfConn(newConn) {
+			if p.draining.Load() {
+				closeVoiceConnLocally(mgr, guildID, newConn)
 				return
 			}
-
-			p.logger.Warn("voice recovery attempt failed",
-				slog.String("guild_id", guildID.String()),
-				slog.String("channel_id", curVC.String()),
-				slog.Int("attempt", attempt+1),
-				slog.Any("err", err),
-			)
-			if sess.takeIfConn(newConn) {
-				if p.draining.Load() {
-					closeVoiceConnLocally(mgr, guildID, newConn)
-					return
-				}
-				p.closeConnAndWaitDisconnectAck(moveCtx, guildID, newConn, switchWait)
-				p.mu.Lock()
-				if curAfter, exists := p.sessions[guildID]; exists && curAfter == sess {
-					curAfter.voiceToken = ""
-					curAfter.needsRemoteDisconnect = false
-				}
-				p.mu.Unlock()
-			}
+			p.disconnectAndClearToken(moveCtx, guildID, sess, newConn, switchWait)
 		}
+	}
 
-		if moveCtx.Err() == nil && !p.draining.Load() {
-			p.logger.Error("failed to recover voice connection after retries",
-				slog.String("guild_id", guildID.String()),
-				slog.String("channel_id", vcID.String()),
-			)
-			p.leaveSessionIfGen(guildID, sess, myGen)
-		}
-	}()
-
-	return true
+	if moveCtx.Err() == nil && !p.draining.Load() {
+		p.logger.Error("failed to recover voice connection after retries",
+			slog.String("guild_id", guildID.String()),
+			slog.String("channel_id", vcID.String()),
+		)
+		p.leaveSession(guildID, sess, myGen)
+	}
 }
 
 // NewRecoveringConnCreateFunc wraps voice.NewConn with:
@@ -342,73 +305,72 @@ func (g *probeNotifyingVoiceGateway) Open(ctx context.Context, state voice.State
 	return err
 }
 
+func (p *Pipeline) wrapRecoveringGatewayCreateFunc(
+	guildID snowflake.ID,
+	baseGW voice.GatewayCreateFunc,
+	loadConn func() voice.Conn,
+) voice.GatewayCreateFunc {
+	return func(daveSession godave.Session, eventHandlerFunc voice.EventHandlerFunc, closeHandlerFunc voice.CloseHandlerFunc, gwOpts ...voice.GatewayConfigOpt) voice.Gateway {
+		wrappedClose := func(gw voice.Gateway, err error) {
+			c := loadConn()
+			probeErr := err
+			if probeErr == nil {
+				probeErr = errors.New("voice gateway closed before session description")
+			}
+			if c != nil && p.notifyHandoffProbe(c, probeErr) {
+				return
+			}
+			if c != nil && p.RecoverVoiceConn(guildID, c, err) {
+				return
+			}
+			if closeHandlerFunc != nil {
+				closeHandlerFunc(gw, err)
+			}
+		}
+		var inner voice.Gateway
+		if baseGW != nil {
+			inner = baseGW(daveSession, eventHandlerFunc, wrappedClose, gwOpts...)
+		} else {
+			inner = voice.NewGateway(daveSession, eventHandlerFunc, wrappedClose, gwOpts...)
+		}
+		return &probeNotifyingVoiceGateway{
+			Gateway: inner,
+			onOpenErr: func(err error) {
+				if c := loadConn(); c != nil {
+					p.notifyHandoffProbe(c, err)
+				}
+			},
+		}
+	}
+}
+
 func newRecoveringConnCreateFuncWithGateway(p *Pipeline, baseGW voice.GatewayCreateFunc) voice.ConnCreateFunc {
 	return func(guildID snowflake.ID, userID snowflake.ID, voiceStateUpdateFunc voice.StateUpdateFunc, removeConnFunc func(), opts ...voice.ConnConfigOpt) voice.Conn {
 		if p == nil {
 			return voice.NewConn(guildID, userID, voiceStateUpdateFunc, removeConnFunc, opts...)
 		}
-		var (
-			mu          sync.Mutex
-			createdConn voice.Conn
-		)
+		var createdConn atomic.Pointer[voice.Conn]
+		loadConn := func() voice.Conn {
+			if cp := createdConn.Load(); cp != nil {
+				return *cp
+			}
+			return nil
+		}
 		wrappedOpts := make([]voice.ConnConfigOpt, 0, len(opts)+3)
 		wrappedOpts = append(wrappedOpts, opts...)
 		wrappedOpts = append(wrappedOpts,
 			voice.WithConnAudioSenderCreateFunc(NewVoiceAudioSender),
 			voice.WithConnEventHandlerFunc(func(_ voice.Gateway, op voice.Opcode, _ int, _ voice.GatewayMessageData) {
 				if op == voice.OpcodeSessionDescription {
-					mu.Lock()
-					c := createdConn
-					mu.Unlock()
-					if c != nil {
+					if c := loadConn(); c != nil {
 						p.notifyHandoffProbe(c, nil)
 					}
 				}
 			}),
-			voice.WithConnGatewayCreateFunc(
-				func(daveSession godave.Session, eventHandlerFunc voice.EventHandlerFunc, closeHandlerFunc voice.CloseHandlerFunc, gwOpts ...voice.GatewayConfigOpt) voice.Gateway {
-					wrappedClose := func(gw voice.Gateway, err error) {
-						mu.Lock()
-						c := createdConn
-						mu.Unlock()
-						probeErr := err
-						if probeErr == nil {
-							probeErr = errors.New("voice gateway closed before session description")
-						}
-						if c != nil && p.notifyHandoffProbe(c, probeErr) {
-							return
-						}
-						if c != nil && p.RecoverVoiceConn(guildID, c, err) {
-							return
-						}
-						if closeHandlerFunc != nil {
-							closeHandlerFunc(gw, err)
-						}
-					}
-					var inner voice.Gateway
-					if baseGW != nil {
-						inner = baseGW(daveSession, eventHandlerFunc, wrappedClose, gwOpts...)
-					} else {
-						inner = voice.NewGateway(daveSession, eventHandlerFunc, wrappedClose, gwOpts...)
-					}
-					return &probeNotifyingVoiceGateway{
-						Gateway: inner,
-						onOpenErr: func(err error) {
-							mu.Lock()
-							c := createdConn
-							mu.Unlock()
-							if c != nil {
-								p.notifyHandoffProbe(c, err)
-							}
-						},
-					}
-				},
-			),
+			voice.WithConnGatewayCreateFunc(p.wrapRecoveringGatewayCreateFunc(guildID, baseGW, loadConn)),
 		)
 		conn := voice.NewConn(guildID, userID, voiceStateUpdateFunc, removeConnFunc, wrappedOpts...)
-		mu.Lock()
-		createdConn = conn
-		mu.Unlock()
+		createdConn.Store(&conn)
 		return conn
 	}
 }

@@ -14,6 +14,8 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+
+	"github.com/liria24/voicett/internal/pagecache"
 )
 
 const (
@@ -145,6 +147,9 @@ type udsProcessSupervisor struct {
 	crashCount       int
 	nextStartAllowed time.Time
 	beforeStartFn    func(ctx context.Context)
+
+	peerMu      sync.RWMutex
+	peerStateFn func() SupervisorState
 }
 
 func (s *udsProcessSupervisor) init(spec udsProcessSpec, logger *slog.Logger) {
@@ -455,6 +460,48 @@ func (s *udsProcessSupervisor) beforeStartHook() func(ctx context.Context) {
 	return fn
 }
 
+// SetPeerStateFunc registers a peer supervisor's State() callback so shared dictionary
+// pages are evicted only when neither worker is starting or running.
+func (s *udsProcessSupervisor) SetPeerStateFunc(fn func() SupervisorState) {
+	if s == nil {
+		return
+	}
+	s.peerMu.Lock()
+	s.peerStateFn = fn
+	s.peerMu.Unlock()
+}
+
+func (s *udsProcessSupervisor) peerState() SupervisorState {
+	s.peerMu.RLock()
+	fn := s.peerStateFn
+	s.peerMu.RUnlock()
+	if fn == nil {
+		return StateStopped
+	}
+	return fn()
+}
+
+// doWithRetry ensures the worker is running, executes a buffered UDS operation,
+// recovers and retries once on retryable draining/socket errors, and marks work succeeded.
+func (s *udsProcessSupervisor) doWithRetry(ctx context.Context, op func(context.Context) ([]byte, error)) ([]byte, error) {
+	gen, err := s.ensureRunningGen(ctx)
+	if err != nil {
+		return nil, err
+	}
+	blob, err := op(ctx)
+	if err != nil && ctx.Err() == nil && isEmbeddedRetryable(err) {
+		if recErr := s.RecoverFromError(ctx, gen); recErr != nil {
+			return nil, recErr
+		}
+		blob, err = op(ctx)
+	}
+	if err != nil {
+		return nil, err
+	}
+	s.MarkWorkSucceeded()
+	return blob, nil
+}
+
 // MarkWorkSucceeded resets crash backoff once the worker has successfully served a real
 // synthesis or prewarm request (rather than immediately on /health readiness).
 func (s *udsProcessSupervisor) MarkWorkSucceeded() {
@@ -465,4 +512,24 @@ func (s *udsProcessSupervisor) MarkWorkSucceeded() {
 	s.crashCount = 0
 	s.nextStartAllowed = time.Time{}
 	s.mu.Unlock()
+}
+
+var (
+	naistJdicEvictMu   sync.Mutex
+	openJTalkDictFiles = []string{"sys.dic", "matrix.bin", "char.bin", "unk.dic"}
+)
+
+func evictOpenJTalkDictIfPeerStopped(dicDir string, peerState func() SupervisorState) {
+	dicDir = strings.TrimSpace(dicDir)
+	if dicDir == "" {
+		return
+	}
+	naistJdicEvictMu.Lock()
+	defer naistJdicEvictMu.Unlock()
+	if peerState != nil && peerState() != StateStopped {
+		return
+	}
+	for _, name := range openJTalkDictFiles {
+		pagecache.EvictFile(filepath.Join(dicDir, name), false)
+	}
 }

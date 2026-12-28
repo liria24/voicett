@@ -12,6 +12,7 @@ import (
 	"net/http"
 	"strings"
 	"sync"
+	"time"
 )
 
 const (
@@ -32,6 +33,59 @@ var udsStreamReaderPool = sync.Pool{
 }
 
 var errOpusBodyTooLarge = errors.New("voicevox /v1/tts response exceeded 8 MiB limit")
+
+// workerActivity tracks in-flight worker requests and last activity timestamp
+// across TTS providers so idle eviction never interrupts active calls.
+type workerActivity struct {
+	mu            sync.Mutex
+	inFlight      int
+	synthInFlight int
+	lastActivity  time.Time
+}
+
+func (a *workerActivity) begin(nowFn func() time.Time, synth bool) func() {
+	now := nowFn()
+	a.mu.Lock()
+	a.inFlight++
+	if synth {
+		a.synthInFlight++
+	}
+	a.lastActivity = now
+	a.mu.Unlock()
+	return func() {
+		doneAt := nowFn()
+		a.mu.Lock()
+		if a.inFlight > 0 {
+			a.inFlight--
+		}
+		if synth && a.synthInFlight > 0 {
+			a.synthInFlight--
+		}
+		a.lastActivity = doneAt
+		a.mu.Unlock()
+	}
+}
+
+func (a *workerActivity) inFlightCount() int {
+	a.mu.Lock()
+	n := a.inFlight
+	a.mu.Unlock()
+	return n
+}
+
+func (a *workerActivity) isBusy() bool {
+	a.mu.Lock()
+	busy := a.synthInFlight > 0
+	a.mu.Unlock()
+	return busy
+}
+
+func (a *workerActivity) isIdleFor(nowFn func() time.Time, minIdle time.Duration) bool {
+	a.mu.Lock()
+	idle := a.inFlight == 0 && (minIdle <= 0 || a.lastActivity.IsZero() || nowFn().Sub(a.lastActivity) >= minIdle)
+	a.mu.Unlock()
+	return idle
+}
 
 type udsTransportError struct {
 	op  string
@@ -62,6 +116,48 @@ func drainAndCloseBody(body io.ReadCloser) {
 	}
 	_, _ = io.Copy(io.Discard, io.LimitReader(body, 64*1024))
 	_ = body.Close()
+}
+
+func readHTTPError(op string, resp *http.Response) *udsHTTPError {
+	body, _ := io.ReadAll(io.LimitReader(resp.Body, 1024))
+	return &udsHTTPError{
+		op:     op,
+		status: resp.StatusCode,
+		body:   strings.TrimSpace(string(body)),
+	}
+}
+
+func newJSONRequest(
+	ctx context.Context,
+	method string,
+	endpointURL string,
+	op string,
+	payload any,
+	accept string,
+	applyAuth func(*http.Request),
+) (*http.Request, error) {
+	var body io.Reader
+	if payload != nil {
+		bodyBytes, err := json.Marshal(payload)
+		if err != nil {
+			return nil, fmt.Errorf("marshal %s: %w", op, err)
+		}
+		body = bytes.NewReader(bodyBytes)
+	}
+	req, err := http.NewRequestWithContext(ctx, method, endpointURL, body)
+	if err != nil {
+		return nil, err
+	}
+	if payload != nil {
+		req.Header.Set("Content-Type", "application/json")
+	}
+	if accept != "" {
+		req.Header.Set("Accept", accept)
+	}
+	if applyAuth != nil {
+		applyAuth(req)
+	}
+	return req, nil
 }
 
 func isEmbeddedRetryable(err error) bool {
@@ -107,21 +203,9 @@ func postUDSTTS(
 	accept string,
 	applyAuth func(*http.Request),
 ) ([]byte, http.Header, http.Header, error) {
-	bodyBytes, err := json.Marshal(payload)
-	if err != nil {
-		return nil, nil, nil, fmt.Errorf("marshal %s: %w", op, err)
-	}
-
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpointURL, bytes.NewReader(bodyBytes))
+	req, err := newJSONRequest(ctx, http.MethodPost, endpointURL, op, payload, accept, applyAuth)
 	if err != nil {
 		return nil, nil, nil, err
-	}
-	req.Header.Set("Content-Type", "application/json")
-	if accept != "" {
-		req.Header.Set("Accept", accept)
-	}
-	if applyAuth != nil {
-		applyAuth(req)
 	}
 
 	resp, err := client.Do(req)
@@ -131,12 +215,7 @@ func postUDSTTS(
 	defer drainAndCloseBody(resp.Body)
 
 	if resp.StatusCode != http.StatusOK {
-		body, _ := io.ReadAll(io.LimitReader(resp.Body, 1024))
-		return nil, nil, nil, &udsHTTPError{
-			op:     op,
-			status: resp.StatusCode,
-			body:   strings.TrimSpace(string(body)),
-		}
+		return nil, nil, nil, readHTTPError(op, resp)
 	}
 
 	trailerAudioDeclared := trailerDeclaresHeader(resp.Header, resp.Trailer, "X-VV-Audio-Ms")
@@ -181,21 +260,9 @@ func postUDSTTSStream(
 	onHeader func(http.Header),
 	onFrame func(pkt []byte) error,
 ) (http.Header, http.Header, bool, error) {
-	bodyBytes, err := json.Marshal(payload)
-	if err != nil {
-		return nil, nil, false, fmt.Errorf("marshal %s: %w", op, err)
-	}
-
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpointURL, bytes.NewReader(bodyBytes))
+	req, err := newJSONRequest(ctx, http.MethodPost, endpointURL, op, payload, accept, applyAuth)
 	if err != nil {
 		return nil, nil, false, err
-	}
-	req.Header.Set("Content-Type", "application/json")
-	if accept != "" {
-		req.Header.Set("Accept", accept)
-	}
-	if applyAuth != nil {
-		applyAuth(req)
 	}
 
 	resp, err := client.Do(req)
@@ -205,12 +272,7 @@ func postUDSTTSStream(
 	defer func() { _ = resp.Body.Close() }()
 
 	if resp.StatusCode != http.StatusOK {
-		body, _ := io.ReadAll(io.LimitReader(resp.Body, 1024))
-		return nil, nil, false, &udsHTTPError{
-			op:     op,
-			status: resp.StatusCode,
-			body:   strings.TrimSpace(string(body)),
-		}
+		return nil, nil, false, readHTTPError(op, resp)
 	}
 
 	if resp.ContentLength > maxSynthesisOpusBytes {
@@ -307,6 +369,42 @@ func postUDSTTSStream(
 	return resp.Header, resp.Trailer, true, nil
 }
 
+// readPooledOpusBody reads up to maxBytes into a pooled bytes.Buffer and returns the underlying
+// buffer (which the caller must either hand off when buf.Cap() > opusBodyMaxPoolCap or clone and
+// release via releasePooledOpusBuf).
+func readPooledOpusBody(body io.Reader, maxBytes int64) (*bytes.Buffer, error) {
+	buf := opusBodyBufPool.Get().(*bytes.Buffer)
+	buf.Reset()
+	if _, err := buf.ReadFrom(io.LimitReader(body, maxBytes+1)); err != nil {
+		releasePooledOpusBuf(buf)
+		return nil, fmt.Errorf("read /v1/tts body: %w", err)
+	}
+	if int64(buf.Len()) > maxBytes {
+		releasePooledOpusBuf(buf)
+		return nil, errOpusBodyTooLarge
+	}
+	return buf, nil
+}
+
+func releasePooledOpusBuf(buf *bytes.Buffer) {
+	if buf.Cap() <= opusBodyMaxPoolCap {
+		buf.Reset()
+		opusBodyBufPool.Put(buf)
+	}
+}
+
+func detachPooledOpusBuf(buf *bytes.Buffer) []byte {
+	raw := buf.Bytes()
+	if buf.Cap() > opusBodyMaxPoolCap {
+		// Oversized buffer is not returned to opusBodyBufPool, so hand off ownership without copying.
+		return raw[:len(raw):len(raw)]
+	}
+	out := bytes.Clone(raw)
+	buf.Reset()
+	opusBodyBufPool.Put(buf)
+	return out
+}
+
 func readBoundedOpusBody(body io.Reader, contentLength, maxBytes int64) ([]byte, error) {
 	if contentLength > maxBytes {
 		return nil, errOpusBodyTooLarge
@@ -344,32 +442,11 @@ func readBoundedOpusBody(body io.Reader, contentLength, maxBytes int64) ([]byte,
 		return buf, nil
 	}
 
-	buf := opusBodyBufPool.Get().(*bytes.Buffer)
-	buf.Reset()
-	_, err := buf.ReadFrom(io.LimitReader(body, maxBytes+1))
+	buf, err := readPooledOpusBody(body, maxBytes)
 	if err != nil {
-		if buf.Cap() <= opusBodyMaxPoolCap {
-			buf.Reset()
-			opusBodyBufPool.Put(buf)
-		}
-		return nil, fmt.Errorf("read /v1/tts body: %w", err)
+		return nil, err
 	}
-	if int64(buf.Len()) > maxBytes {
-		if buf.Cap() <= opusBodyMaxPoolCap {
-			buf.Reset()
-			opusBodyBufPool.Put(buf)
-		}
-		return nil, errOpusBodyTooLarge
-	}
-	if buf.Cap() > opusBodyMaxPoolCap {
-		// Oversized buffer is not returned to opusBodyBufPool, so hand off ownership without copying.
-		raw := buf.Bytes()
-		return raw[:len(raw):len(raw)], nil
-	}
-	out := bytes.Clone(buf.Bytes())
-	buf.Reset()
-	opusBodyBufPool.Put(buf)
-	return out, nil
+	return detachPooledOpusBuf(buf), nil
 }
 
 func readAndNormalizeOpusBody(body io.Reader, contentLength int64, contentType string, maxBytes int64, op string) ([]byte, error) {
@@ -387,45 +464,28 @@ func readAndNormalizeOpusBody(body io.Reader, contentLength int64, contentType s
 		return normalizeOpusResponse(contentType, raw)
 	}
 
-	buf := opusBodyBufPool.Get().(*bytes.Buffer)
-	buf.Reset()
-	releaseBuf := func() {
-		if buf.Cap() <= opusBodyMaxPoolCap {
-			buf.Reset()
-			opusBodyBufPool.Put(buf)
-		}
-	}
-	_, err := buf.ReadFrom(io.LimitReader(body, maxBytes+1))
+	buf, err := readPooledOpusBody(body, maxBytes)
 	if err != nil {
-		releaseBuf()
-		return nil, &udsTransportError{op: op, err: fmt.Errorf("read /v1/tts body: %w", err)}
-	}
-	if int64(buf.Len()) > maxBytes {
-		releaseBuf()
-		return nil, errOpusBodyTooLarge
+		if !errors.Is(err, errOpusBodyTooLarge) {
+			return nil, &udsTransportError{op: op, err: err}
+		}
+		return nil, err
 	}
 	raw := buf.Bytes()
 	if len(raw) == 0 {
-		releaseBuf()
+		releasePooledOpusBuf(buf)
 		return nil, errors.New("voicevox /v1/tts returned empty opus stream")
 	}
-	ct := strings.ToLower(contentType)
-	if strings.Contains(ct, "application/x-opus-framed") {
+	if strings.Contains(strings.ToLower(contentType), "application/x-opus-framed") {
 		out, normErr := transcodeBE16OpusToLE32(raw)
-		releaseBuf()
+		releasePooledOpusBuf(buf)
 		return out, normErr
 	}
 	if normErr := validateLE32OpusStream(raw); normErr != nil {
-		releaseBuf()
+		releasePooledOpusBuf(buf)
 		return nil, normErr
 	}
-	if buf.Cap() > opusBodyMaxPoolCap {
-		return raw[:len(raw):len(raw)], nil
-	}
-	out := bytes.Clone(raw)
-	buf.Reset()
-	opusBodyBufPool.Put(buf)
-	return out, nil
+	return detachPooledOpusBuf(buf), nil
 }
 
 func normalizeOpusResponse(contentType string, raw []byte) ([]byte, error) {

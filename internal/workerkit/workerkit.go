@@ -20,6 +20,7 @@ import (
 	"sync/atomic"
 	"syscall"
 	"time"
+	"unicode/utf8"
 )
 
 const (
@@ -279,6 +280,58 @@ func (l *Lifecycle) StopIdleTimer() {
 	l.mu.Unlock()
 }
 
+// CommonRoutesOptions configures routes registered by RegisterCommonRoutes.
+type CommonRoutesOptions struct {
+	EnablePrewarm bool
+	HandleTTS     http.HandlerFunc
+	OnUnloadAll   func()
+}
+
+// RegisterCommonRoutes wires GET /health, optional POST /v1/prewarm, POST /v1/tts, and POST /v1/unload.
+func RegisterCommonRoutes(mux *http.ServeMux, lc *Lifecycle, opts CommonRoutesOptions) {
+	mux.HandleFunc("GET /health", func(w http.ResponseWriter, r *http.Request) {
+		HandleHealth(lc, w, r)
+	})
+	if opts.EnablePrewarm {
+		mux.HandleFunc("POST /v1/prewarm", func(w http.ResponseWriter, r *http.Request) {
+			HandlePrewarm(lc, w, r)
+		})
+	}
+	if opts.HandleTTS != nil {
+		mux.HandleFunc("POST /v1/tts", opts.HandleTTS)
+	}
+	mux.HandleFunc("POST /v1/unload", func(w http.ResponseWriter, r *http.Request) {
+		HandleUnload(lc, opts.OnUnloadAll, w, r)
+	})
+}
+
+// ValidateTTSText checks non-empty text within MaxTextRunes / MaxTextBytes, writing a 400 JSON error on failure.
+func ValidateTTSText(w http.ResponseWriter, text string) bool {
+	if text == "" {
+		WriteJSONError(w, http.StatusBadRequest, "empty_text", "text must not be empty")
+		return false
+	}
+	if utf8.RuneCountInString(text) > MaxTextRunes || len(text) > MaxTextBytes {
+		WriteJSONError(w, http.StatusBadRequest, "text_too_long", "text exceeds length limit")
+		return false
+	}
+	return true
+}
+
+// FinishOpusResponse finalizes an OpusResponseWriter or logs/writes a 500 JSON error if synthesis failed.
+func FinishOpusResponse(w http.ResponseWriter, ow *OpusResponseWriter, logger *slog.Logger, workerName string, err error) {
+	if err != nil {
+		if !ow.Streamed() {
+			logger.Error(workerName+" synthesis failed", slog.Any("err", err))
+			WriteJSONError(w, http.StatusInternalServerError, "synthesis_failed", "speech synthesis failed")
+		} else {
+			logger.Warn(workerName+" streaming interrupted", slog.Any("err", err))
+		}
+		return
+	}
+	ow.Finish()
+}
+
 // HandleHealth serves GET /health for UDS workers.
 func HandleHealth(lc *Lifecycle, w http.ResponseWriter, _ *http.Request) {
 	w.Header().Set("Content-Type", "application/json")
@@ -376,13 +429,7 @@ func ClampFloat(v, minV, maxV, def float64) float64 {
 	if math.IsNaN(v) || math.IsInf(v, 0) {
 		return def
 	}
-	if v < minV {
-		return minV
-	}
-	if v > maxV {
-		return maxV
-	}
-	return v
+	return min(max(v, minV), maxV)
 }
 
 // OpusResponseWriter buffers small length-prefixed Opus responses (up to MaxBufferedOpusBytes)

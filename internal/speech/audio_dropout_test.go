@@ -655,15 +655,15 @@ func TestF4_AdaptivePrebufferThresholdsMultiSentenceAndUnderrunCooldown(t *testi
 
 	// 4. Concurrent activeInFlight >= 2 promotes to 48f even when VoicevoxPool is attached.
 	vv.pool = &VoicevoxPool{} // non-nil sentinel to verify pool presence does NOT bypass activeInFlight>=2 guard
-	vv.activityMu.Lock()
-	vv.inFlight = 2
-	vv.activityMu.Unlock()
+	vv.activity.mu.Lock()
+	vv.activity.inFlight = 2
+	vv.activity.mu.Unlock()
 	var poolTarget int
 	ctx := withStreamPrebufferSetter(context.Background(), func(target int) { poolTarget = target })
 	_, _, err := vv.postV1TTSStreamOn(ctx, client, NormalizeRequest(SynthesisRequest{Provider: ProviderVoicevox, Text: "並行テスト", StyleID: 3}), func([]byte) error { return nil })
-	vv.activityMu.Lock()
-	vv.inFlight = 0
-	vv.activityMu.Unlock()
+	vv.activity.mu.Lock()
+	vv.activity.inFlight = 0
+	vv.activity.mu.Unlock()
 	vv.pool = nil
 	if err != nil {
 		t.Fatalf("postV1TTSStreamOn with pool+c2: %v", err)

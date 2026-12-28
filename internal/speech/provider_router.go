@@ -37,17 +37,15 @@ type inFlightWrite struct {
 
 // Router dispatches SynthesisRequests to registered SpeechProviders backed by tts_cache.db.
 type Router struct {
-	providers         map[string]SpeechProvider
-	store             store.AudioCacheStore
-	maxCache          int64
-	logger            *slog.Logger
-	nowFn             func() time.Time
-	telemetry         *TelemetryCollector
-	rescaler          OpusRescaler
-	rescaler48k       OpusRescaler48k
-	streamRescaler    StreamingOpusRescaler
-	streamRescaler48k StreamingOpusRescaler48k
-	syncCacheWrites   bool
+	providers       map[string]SpeechProvider
+	store           store.AudioCacheStore
+	maxCache        int64
+	logger          *slog.Logger
+	nowFn           func() time.Time
+	telemetry       *TelemetryCollector
+	rescaler        OpusRescaler
+	streamRescaler  StreamingOpusRescaler
+	syncCacheWrites bool
 
 	flightsMu sync.Mutex
 	flights   map[string]*streamFlight
@@ -89,19 +87,13 @@ func WithRouterTelemetry(c *TelemetryCollector) RouterOption {
 }
 
 // WithRouterOpusRescaler enables cross-guild canonical vol100 cache sharing by rescaling
-// cached 24 kHz mono (VOICEVOX/Chibi) and, when supported, 48 kHz mono (Open JTalk) Opus
-// streams in-process (~1.5 ms) for guilds configured with VolumePercent != 100.
+// cached 24 kHz mono (VOICEVOX/Chibi) and 48 kHz mono (Open JTalk) Opus streams in-process
+// (~1.5 ms) for guilds configured with VolumePercent != 100.
 func WithRouterOpusRescaler(rescaler OpusRescaler) RouterOption {
 	return func(r *Router) {
 		r.rescaler = rescaler
-		if r48, ok := rescaler.(OpusRescaler48k); ok {
-			r.rescaler48k = r48
-		}
 		if sr, ok := rescaler.(StreamingOpusRescaler); ok {
 			r.streamRescaler = sr
-		}
-		if sr48, ok := rescaler.(StreamingOpusRescaler48k); ok {
-			r.streamRescaler48k = sr48
 		}
 	}
 }
@@ -210,60 +202,41 @@ func (r *Router) Shutdown(ctx context.Context) {
 	}
 }
 
-func (r *Router) supportsCanonicalVolume(provider string) bool {
+func providerOpusSampleRate(provider string) (int, bool) {
 	switch provider {
 	case ProviderVoicevox, ProviderChibi:
-		return r.rescaler != nil
+		return chibiOpusSampleRate, true
 	case ProviderOpenJTalk:
-		return r.rescaler48k != nil
+		return ExpectedSampleRate, true
 	default:
-		return false
+		return 0, false
 	}
+}
+
+func (r *Router) supportsCanonicalVolume(provider string) bool {
+	_, ok := providerOpusSampleRate(provider)
+	return ok && r.rescaler != nil
 }
 
 func (r *Router) supportsStreamingCanonicalVolume(provider string) bool {
-	switch provider {
-	case ProviderVoicevox, ProviderChibi:
-		return r.streamRescaler != nil
-	case ProviderOpenJTalk:
-		return r.streamRescaler48k != nil
-	default:
-		return false
-	}
+	_, ok := providerOpusSampleRate(provider)
+	return ok && r.streamRescaler != nil
 }
 
 func (r *Router) newStreamRescalerForProvider(provider string, gainRatio float64) (OpusFrameRescaler, error) {
-	switch provider {
-	case ProviderVoicevox, ProviderChibi:
-		if r.streamRescaler == nil {
-			return nil, ErrOpusRescaleUnsupported
-		}
-		return r.streamRescaler.NewFrameRescaler24kMono(gainRatio)
-	case ProviderOpenJTalk:
-		if r.streamRescaler48k == nil {
-			return nil, ErrOpusRescaleUnsupported
-		}
-		return r.streamRescaler48k.NewFrameRescaler48kMono(gainRatio)
-	default:
+	sr, ok := providerOpusSampleRate(provider)
+	if !ok || r.streamRescaler == nil {
 		return nil, ErrOpusRescaleUnsupported
 	}
+	return r.streamRescaler.NewFrameRescalerMono(sr, gainRatio)
 }
 
 func (r *Router) rescaleOpusForProvider(provider string, blob []byte, gainRatio float64) ([]byte, error) {
-	switch provider {
-	case ProviderVoicevox, ProviderChibi:
-		if r.rescaler == nil {
-			return nil, ErrOpusRescaleUnsupported
-		}
-		return r.rescaler.RescaleOpus24kMono(blob, gainRatio)
-	case ProviderOpenJTalk:
-		if r.rescaler48k == nil {
-			return nil, ErrOpusRescaleUnsupported
-		}
-		return r.rescaler48k.RescaleOpus48kMono(blob, gainRatio)
-	default:
+	sr, ok := providerOpusSampleRate(provider)
+	if !ok || r.rescaler == nil {
 		return nil, ErrOpusRescaleUnsupported
 	}
+	return r.rescaler.RescaleOpusMono(blob, sr, gainRatio)
 }
 
 type resolvedRoute struct {
@@ -284,19 +257,44 @@ type resolvedRoute struct {
 	frameRescaler OpusFrameRescaler
 }
 
-func (r *Router) resolveCacheOrRoute(ctx context.Context, req SynthesisRequest, forStreaming bool) ([]byte, OpusFrameRescaler, resolvedRoute, bool, error) {
+type routeDecision struct {
+	hit         bool
+	cachedBlob  []byte
+	hitRescaler OpusFrameRescaler
+	route       resolvedRoute
+}
+
+type routeInput struct {
+	norm             SynthesisRequest
+	lookupReq        SynthesisRequest
+	cacheKey         string
+	textHash         string
+	runeCount        int
+	provider         SpeechProvider
+	isStreamProv     bool
+	guildID          string
+	start            time.Time
+	now              time.Time
+	forStreaming     bool
+	boosted          bool
+	needsRescale     bool
+	useStreamRescale bool
+	gainRatio        float64
+}
+
+func (r *Router) resolveCacheOrRoute(ctx context.Context, req SynthesisRequest, forStreaming bool) (routeDecision, error) {
 	norm := NormalizeRequest(req)
 	if norm.Text == "" {
-		return nil, nil, resolvedRoute{}, false, errors.New("speech: empty synthesis text")
+		return routeDecision{}, errors.New("speech: empty synthesis text")
 	}
 	runeCount := utf8.RuneCountInString(norm.Text)
 	if runeCount > HardMaxChunkRunes {
-		return nil, nil, resolvedRoute{}, false, fmt.Errorf("speech: chunk exceeds hard cap (%d runes)", HardMaxChunkRunes)
+		return routeDecision{}, fmt.Errorf("speech: chunk exceeds hard cap (%d runes)", HardMaxChunkRunes)
 	}
 
 	provider, ok := r.providers[norm.Provider]
 	if !ok {
-		return nil, nil, resolvedRoute{}, false, fmt.Errorf("%w: %q", ErrUnknownProvider, norm.Provider)
+		return routeDecision{}, fmt.Errorf("%w: %q", ErrUnknownProvider, norm.Provider)
 	}
 	_, isStreamProv := provider.(StreamingSpeechProvider)
 
@@ -313,72 +311,107 @@ func (r *Router) resolveCacheOrRoute(ctx context.Context, req SynthesisRequest, 
 	if useCanonicalVol {
 		lookupReq.VolumePercent = DefaultVolumePercent
 	}
-
 	cacheKey, textHash := CacheKeyV3(lookupReq)
 	start := r.nowFn()
-	now := start.UTC()
-	guildID := TelemetryGuildIDFromContext(ctx)
+	in := routeInput{
+		norm:             norm,
+		lookupReq:        lookupReq,
+		cacheKey:         cacheKey,
+		textHash:         textHash,
+		runeCount:        runeCount,
+		provider:         provider,
+		isStreamProv:     isStreamProv,
+		guildID:          TelemetryGuildIDFromContext(ctx),
+		start:            start,
+		now:              start.UTC(),
+		forStreaming:     forStreaming,
+		boosted:          boosted,
+		needsRescale:     needsRescale,
+		useStreamRescale: useStreamRescale,
+		gainRatio:        gainRatio,
+	}
 
-	if cachedBlob, ok := r.lookupCache(ctx, cacheKey, now); ok {
-		if !needsRescale {
-			r.telemetry.RecordForGuild(guildID, norm.Provider, true, nil, r.nowFn().Sub(start).Milliseconds(), nil, cachedBlob)
-			return cachedBlob, nil, resolvedRoute{start: start}, true, nil
-		}
-		// Prefer upfront batch rescale (~1-1.5ms for cached <=32 KiB blobs) so corrupt/truncated
-		// cached entries fail immediately and fall back cleanly to exact cache or direct synthesis
-		// without pinning C codec handles across playback.
-		if rescaled, err := r.rescaleOpusForProvider(norm.Provider, cachedBlob, gainRatio); err == nil {
-			r.telemetry.RecordForGuild(guildID, norm.Provider, true, nil, r.nowFn().Sub(start).Milliseconds(), nil, rescaled)
-			return rescaled, nil, resolvedRoute{start: start}, true, nil
-		} else if !errors.Is(err, ErrOpusRescaleUnsupported) {
-			r.logger.Warn("failed to rescale cached opus blob; falling back to direct synthesis",
-				slog.String("provider", norm.Provider),
-				slog.Int("volume_percent", norm.VolumePercent),
-				slog.Any("err", err),
-			)
-		} else if useStreamRescale {
-			// Streaming-only rescaler (no batch rescaler registered): validate LE32 framing first.
-			if err := validateLE32OpusStream(cachedBlob); err == nil {
-				if fr, fErr := r.newStreamRescalerForProvider(norm.Provider, gainRatio); fErr == nil {
-					r.telemetry.RecordForGuild(guildID, norm.Provider, true, nil, r.nowFn().Sub(start).Milliseconds(), nil, cachedBlob)
-					return cachedBlob, fr, resolvedRoute{start: start, guildID: guildID, norm: norm}, true, nil
-				} else if !errors.Is(fErr, ErrOpusRescaleUnsupported) {
-					r.logger.Warn("failed to initialize streaming opus rescaler on cache hit; falling back",
-						slog.String("provider", norm.Provider),
-						slog.Int("volume_percent", norm.VolumePercent),
-						slog.Any("err", fErr),
-					)
-				}
+	if dec, fallbackToExact, hit := r.lookupRescaledCache(ctx, &in); hit {
+		return dec, nil
+	} else if fallbackToExact {
+		in.useStreamRescale = false
+		in.needsRescale = false
+		in.lookupReq = in.norm
+		in.cacheKey, in.textHash = CacheKeyV3(in.norm)
+	}
+
+	return r.buildMissRoute(ctx, &in), nil
+}
+
+func (r *Router) lookupRescaledCache(ctx context.Context, in *routeInput) (routeDecision, bool, bool) {
+	cachedBlob, ok := r.lookupCache(ctx, in.cacheKey, in.now)
+	if !ok {
+		return routeDecision{}, false, false
+	}
+	if !in.needsRescale {
+		r.telemetry.RecordForGuild(in.guildID, in.norm.Provider, true, nil, r.nowFn().Sub(in.start).Milliseconds(), nil, cachedBlob)
+		return routeDecision{hit: true, cachedBlob: cachedBlob, route: resolvedRoute{start: in.start}}, false, true
+	}
+
+	// Prefer upfront batch rescale (~1-1.5ms for cached <=32 KiB blobs) so corrupt/truncated
+	// cached entries fail immediately and fall back cleanly to exact cache or direct synthesis
+	// without pinning C codec handles across playback.
+	if rescaled, err := r.rescaleOpusForProvider(in.norm.Provider, cachedBlob, in.gainRatio); err == nil {
+		r.telemetry.RecordForGuild(in.guildID, in.norm.Provider, true, nil, r.nowFn().Sub(in.start).Milliseconds(), nil, rescaled)
+		return routeDecision{hit: true, cachedBlob: rescaled, route: resolvedRoute{start: in.start}}, false, true
+	} else if !errors.Is(err, ErrOpusRescaleUnsupported) {
+		r.logger.Warn("failed to rescale cached opus blob; falling back to direct synthesis",
+			slog.String("provider", in.norm.Provider),
+			slog.Int("volume_percent", in.norm.VolumePercent),
+			slog.Any("err", err),
+		)
+	} else if in.useStreamRescale {
+		// Streaming-only rescaler (no batch rescaler registered): validate LE32 framing first.
+		if err := validateLE32OpusStream(cachedBlob); err == nil {
+			if fr, fErr := r.newStreamRescalerForProvider(in.norm.Provider, in.gainRatio); fErr == nil {
+				r.telemetry.RecordForGuild(in.guildID, in.norm.Provider, true, nil, r.nowFn().Sub(in.start).Milliseconds(), nil, cachedBlob)
+				return routeDecision{
+					hit:         true,
+					cachedBlob:  cachedBlob,
+					hitRescaler: fr,
+					route:       resolvedRoute{start: in.start, guildID: in.guildID, norm: in.norm},
+				}, false, true
+			} else if !errors.Is(fErr, ErrOpusRescaleUnsupported) {
+				r.logger.Warn("failed to initialize streaming opus rescaler on cache hit; falling back",
+					slog.String("provider", in.norm.Provider),
+					slog.Int("volume_percent", in.norm.VolumePercent),
+					slog.Any("err", fErr),
+				)
 			}
-		}
-		// Fallback when rescaler cannot handle the cached stream: disable canonical volume path for this call.
-		useStreamRescale = false
-		useCanonicalVol = false
-		needsRescale = false
-		lookupReq = norm
-		cacheKey, textHash = CacheKeyV3(norm)
-		if exactBlob, exactOK := r.lookupCache(ctx, cacheKey, now); exactOK {
-			r.telemetry.RecordForGuild(guildID, norm.Provider, true, nil, r.nowFn().Sub(start).Milliseconds(), nil, exactBlob)
-			return exactBlob, nil, resolvedRoute{start: start}, true, nil
 		}
 	}
 
+	// Fallback when rescaler cannot handle the cached stream: disable canonical volume path for this call.
+	exactKey, _ := CacheKeyV3(in.norm)
+	if exactBlob, exactOK := r.lookupCache(ctx, exactKey, in.now); exactOK {
+		r.telemetry.RecordForGuild(in.guildID, in.norm.Provider, true, nil, r.nowFn().Sub(in.start).Milliseconds(), nil, exactBlob)
+		return routeDecision{hit: true, cachedBlob: exactBlob, route: resolvedRoute{start: in.start}}, false, true
+	}
+	return routeDecision{}, true, false
+}
+
+func (r *Router) buildMissRoute(ctx context.Context, in *routeInput) routeDecision {
 	// For live streaming providers (e.g. VOICEVOX) with streaming frame-level rescaling available,
 	// synthesize canonical vol100 on misses so every volume shares one synthesis flight and one
 	// vol100 cache entry with ~0ms extra TTFB. Non-streaming providers (Chibi/Open JTalk) keep
 	// rescaledFlightStream so they retain rescaleOrFallbackDirect without pinning C codec state.
 	var frameRescaler OpusFrameRescaler
 	directVolStream := false
-	if forStreaming && !boosted && needsRescale && isStreamProv {
-		if useStreamRescale {
-			fr, err := r.newStreamRescalerForProvider(norm.Provider, gainRatio)
+	if in.forStreaming && !in.boosted && in.needsRescale && in.isStreamProv {
+		if in.useStreamRescale {
+			fr, err := r.newStreamRescalerForProvider(in.norm.Provider, in.gainRatio)
 			if err == nil {
 				frameRescaler = fr
 			} else {
 				if !errors.Is(err, ErrOpusRescaleUnsupported) {
 					r.logger.Warn("failed to initialize streaming opus rescaler; falling back to direct volume streaming",
-						slog.String("provider", norm.Provider),
-						slog.Int("volume_percent", norm.VolumePercent),
+						slog.String("provider", in.norm.Provider),
+						slog.Int("volume_percent", in.norm.VolumePercent),
 						slog.Any("err", err),
 					)
 				}
@@ -389,85 +422,86 @@ func (r *Router) resolveCacheOrRoute(ctx context.Context, req SynthesisRequest, 
 		}
 	}
 
-	exactCacheKey := cacheKey
-	exactTextHash := textHash
+	exactCacheKey := in.cacheKey
+	exactTextHash := in.textHash
 	if directVolStream {
-		exactCacheKey, exactTextHash = CacheKeyV3(norm)
-		if exactBlob, exactOK := r.lookupCache(ctx, exactCacheKey, now); exactOK {
-			r.telemetry.RecordForGuild(guildID, norm.Provider, true, nil, r.nowFn().Sub(start).Milliseconds(), nil, exactBlob)
-			return exactBlob, nil, resolvedRoute{start: start}, true, nil
+		exactCacheKey, exactTextHash = CacheKeyV3(in.norm)
+		if exactBlob, exactOK := r.lookupCache(ctx, exactCacheKey, in.now); exactOK {
+			r.telemetry.RecordForGuild(in.guildID, in.norm.Provider, true, nil, r.nowFn().Sub(in.start).Milliseconds(), nil, exactBlob)
+			return routeDecision{hit: true, cachedBlob: exactBlob, route: resolvedRoute{start: in.start}}
 		}
 	}
 
 	route := resolvedRoute{
-		norm:          norm,
-		runeCount:     runeCount,
-		provider:      provider,
-		isStreamProv:  isStreamProv,
-		guildID:       guildID,
-		start:         start,
-		now:           now,
-		cacheKey:      cacheKey,
-		textHash:      textHash,
+		norm:          in.norm,
+		runeCount:     in.runeCount,
+		provider:      in.provider,
+		isStreamProv:  in.isStreamProv,
+		guildID:       in.guildID,
+		start:         in.start,
+		now:           in.now,
+		cacheKey:      in.cacheKey,
+		textHash:      in.textHash,
 		frameRescaler: frameRescaler,
 	}
 	switch {
-	case boosted:
-		route.synthReq = norm
-		route.synthReq.SpeedScale = ClampSpeedScale(norm.SpeedScale * norm.SpeedBoostMultiplier)
+	case in.boosted:
+		route.synthReq = in.norm
+		route.synthReq.SpeedScale = ClampSpeedScale(in.norm.SpeedScale * in.norm.SpeedBoostMultiplier)
 		// Key includes effective speed & volume so boosted misses never collide with normal cache flights.
-		route.flightKey = fmt.Sprintf("boost|%s|spd%.2f|vol%d", cacheKey, route.synthReq.SpeedScale, route.synthReq.VolumePercent)
+		route.flightKey = fmt.Sprintf("boost|%s|spd%.2f|vol%d", in.cacheKey, route.synthReq.SpeedScale, route.synthReq.VolumePercent)
 		route.shouldCache = false
 		route.rescaleAfter = false
 	case directVolStream:
-		route.synthReq = norm
+		route.synthReq = in.norm
 		route.cacheKey = exactCacheKey
 		route.textHash = exactTextHash
 		route.flightKey = fmt.Sprintf("direct|%s|spd%.2f|vol%d", exactCacheKey, route.synthReq.SpeedScale, route.synthReq.VolumePercent)
-		route.shouldCache = r.store != nil && runeCount <= maxCacheableChunkRunes
+		route.shouldCache = r.store != nil && in.runeCount <= maxCacheableChunkRunes
 		route.rescaleAfter = false
 	default:
-		route.synthReq = lookupReq
-		route.flightKey = fmt.Sprintf("norm|%s|spd%.2f|vol%d", cacheKey, route.synthReq.SpeedScale, route.synthReq.VolumePercent)
-		route.shouldCache = r.store != nil && runeCount <= maxCacheableChunkRunes
-		route.rescaleAfter = needsRescale && frameRescaler == nil
+		route.synthReq = in.lookupReq
+		route.flightKey = fmt.Sprintf("norm|%s|spd%.2f|vol%d", in.cacheKey, route.synthReq.SpeedScale, route.synthReq.VolumePercent)
+		route.shouldCache = r.store != nil && in.runeCount <= maxCacheableChunkRunes
+		route.rescaleAfter = in.needsRescale && frameRescaler == nil
 	}
-	return nil, nil, route, false, nil
+	return routeDecision{route: route}
 }
 
 // Synthesize resolves cache first (never waking voicevox-go on cache hit), coalesces concurrent
 // identical misses across guilds via waiter-refcounted singleflight, shares canonical vol100
 // entries across guilds via fast in-process Opus rescaling, and persists eligible results.
 func (r *Router) Synthesize(ctx context.Context, req SynthesisRequest) ([]byte, bool, error) {
-	cachedBlob, _, route, hit, err := r.resolveCacheOrRoute(ctx, req, false)
+	dec, err := r.resolveCacheOrRoute(ctx, req, false)
 	if err != nil {
 		return nil, false, err
 	}
-	if hit {
-		return cachedBlob, true, nil
+	if dec.hit {
+		return dec.cachedBlob, true, nil
 	}
-	return r.synthesizeBufferedRoute(ctx, route)
+	return r.synthesizeBufferedRoute(ctx, dec.route)
 }
 
 // SynthesizeStream resolves cache first (returning an immediately ready OpusStream without waking
 // sleeping workers) and streams progressive Opus frames directly from StreamingSpeechProviders
 // while coalescing concurrent identical misses across guilds.
 func (r *Router) SynthesizeStream(ctx context.Context, req SynthesisRequest) (OpusStream, bool, error) {
-	cachedBlob, hitRescaler, route, hit, err := r.resolveCacheOrRoute(ctx, req, true)
+	dec, err := r.resolveCacheOrRoute(ctx, req, true)
 	if err != nil {
 		return nil, false, err
 	}
-	if hit {
-		ready := newReadyOpusStream(cachedBlob, route.start)
-		if hitRescaler != nil {
+	if dec.hit {
+		ready := newReadyOpusStream(dec.cachedBlob, dec.route.start)
+		if dec.hitRescaler != nil {
 			onErr := func(rErr error) {
-				r.telemetry.RecordForGuild(route.guildID, route.norm.Provider, false, rErr, r.nowFn().Sub(route.start).Milliseconds(), nil, nil)
+				r.telemetry.RecordForGuild(dec.route.guildID, dec.route.norm.Provider, false, rErr, r.nowFn().Sub(dec.route.start).Milliseconds(), nil, nil)
 			}
-			return newStreamingRescaleStream(ctx, ready, hitRescaler, onErr), true, nil
+			return newStreamingRescaleStream(ctx, ready, dec.hitRescaler, nil, onErr), true, nil
 		}
 		return ready, true, nil
 	}
 
+	route := dec.route
 	f, joined, err := r.acquireStreamFlight(ctx, route)
 	if err != nil {
 		if route.frameRescaler != nil {
@@ -478,17 +512,20 @@ func (r *Router) SynthesizeStream(ctx context.Context, req SynthesisRequest) (Op
 	if route.rescaleAfter {
 		return newRescaledFlightStream(r, ctx, route, f, joined), joined, nil
 	}
+	var follower *followerTelemetry
+	if joined {
+		follower = newFollowerTelemetry(r, f, route.guildID, route.synthReq.Provider, route.start)
+	}
 	if route.frameRescaler != nil {
-		// Pass nil ctx to inner flightStreamReader so streamingRescaleStream owns the single
-		// context.AfterFunc (preventing cancel-ordering races where inner closes before wrapper).
-		rd := newFlightStreamReader(r, nil, route.flightKey, f, joined, route.guildID, route.synthReq.Provider, route.start)
+		// Pass nil ctx and nil follower telemetry to inner flightStreamReader so streamingRescaleStream
+		// owns both the single context.AfterFunc and follower outcome reporting without downcasting.
+		rd := newFlightStreamReader(r, nil, route.flightKey, f, nil)
 		onLeaderErr := func(rErr error) {
 			r.telemetry.RecordForGuild(route.guildID, route.synthReq.Provider, false, rErr, r.nowFn().Sub(route.start).Milliseconds(), nil, nil)
 		}
-		return newStreamingRescaleStream(ctx, rd, route.frameRescaler, onLeaderErr), joined, nil
+		return newStreamingRescaleStream(ctx, rd, route.frameRescaler, follower, onLeaderErr), joined, nil
 	}
-	rd := newFlightStreamReader(r, ctx, route.flightKey, f, joined, route.guildID, route.synthReq.Provider, route.start)
-	return rd, joined, nil
+	return newFlightStreamReader(r, ctx, route.flightKey, f, follower), joined, nil
 }
 
 func (r *Router) synthesizeBufferedRoute(ctx context.Context, route resolvedRoute) ([]byte, bool, error) {
