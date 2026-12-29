@@ -5,7 +5,7 @@ import type { H3Event } from "vite-hub/server";
 import type { OwnerProfile } from "../../shared/types/dashboard";
 import { isRecord } from "./env";
 import type { EnvRecord } from "./env";
-import { extractUserDiscordId, isBotOwner } from "./owner";
+import { verifyAuthoritativeBotOwner } from "./owner-boundary";
 import { createWaitUntil, getRuntimeEnv, scheduleWaitUntil } from "./runtime-env";
 import { recordSecurityEvent, scheduleSecurityIncident } from "./security-store";
 import {
@@ -188,13 +188,9 @@ export function defineAdminApiHandler<T>(
         }
 
         const waitUntil = createWaitUntil(event);
-        const discordId = extractUserDiscordId(user);
-        if (
-            !discordId ||
-            !(await isBotOwner(env, discordId, {
-                waitUntil,
-            }))
-        ) {
+        const verified = await verifyAuthoritativeBotOwner(env, user, { waitUntil });
+        const discordId = verified.discordId;
+        if (!verified.ok) {
             const net = extractRequestNetworkInfo(event);
             scheduleSecurityIncident(
                 event,
@@ -204,10 +200,11 @@ export function defineAdminApiHandler<T>(
                     category: "unauthorized_access",
                     severity: "high",
                     title: `Forbidden admin API access attempt (${discordId || user.id})`,
-                    description: `Authenticated non-owner user attempted to access ${net.path ?? "/api/admin/*"}.`,
+                    description: `Authenticated non-owner user attempted to access ${net.path ?? "/api/admin/*"} (${verified.reason ?? "forbidden"}).`,
                     evidence: {
                         user_id: user.id,
                         discord_id: discordId || undefined,
+                        reason: verified.reason,
                         ip: net.ipAddress,
                         country: net.country,
                         path: net.path,

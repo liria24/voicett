@@ -144,6 +144,7 @@ export async function isBotOwner(
     options?: {
         nowMs?: number;
         fetchImpl?: FetchLike;
+        forceRefresh?: boolean;
         waitUntil?: (promise: Promise<unknown>) => void;
     },
 ): Promise<boolean> {

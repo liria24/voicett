@@ -70,6 +70,53 @@ export const appEnv = defineEnv({
                 source: env.source(["AUTH_DISCORD_CLIENT_SECRET", "DISCORD_CLIENT_SECRET"]),
             }),
         },
+        twitch: {
+            clientId: env({
+                optional: true,
+                source: env.source(["AUTH_TWITCH_CLIENT_ID", "TWITCH_CLIENT_ID"]),
+            }),
+            clientSecret: env({
+                optional: true,
+                secret: true,
+                source: env.source(["AUTH_TWITCH_CLIENT_SECRET", "TWITCH_CLIENT_SECRET"]),
+            }),
+        },
+        google: {
+            clientId: env({
+                optional: true,
+                source: env.source(["AUTH_GOOGLE_CLIENT_ID", "GOOGLE_CLIENT_ID"]),
+            }),
+            clientSecret: env({
+                optional: true,
+                secret: true,
+                source: env.source(["AUTH_GOOGLE_CLIENT_SECRET", "GOOGLE_CLIENT_SECRET"]),
+            }),
+        },
+        studio: {
+            oidcAudience: env({
+                optional: true,
+                source: env.source("STUDIO_OIDC_AUDIENCE"),
+            }),
+            delegationPrivateKey: env({
+                optional: true,
+                secret: true,
+                source: env.source("STUDIO_DELEGATION_PRIVATE_KEY"),
+            }),
+            delegationKeyId: env({
+                optional: true,
+                source: env.source("STUDIO_DELEGATION_KEY_ID"),
+            }),
+            tokenSealSecret: env({
+                optional: true,
+                secret: true,
+                source: env.source("STREAM_TOKEN_SEAL_SECRET"),
+            }),
+            tokenSealSecretPrevious: env({
+                optional: true,
+                secret: true,
+                source: env.source("STREAM_TOKEN_SEAL_SECRET_PREVIOUS"),
+            }),
+        },
         auth: {
             vitehubSecret: env({
                 optional: true,

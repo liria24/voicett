@@ -371,6 +371,19 @@ describe.runIf(process.env.VOICETT_TEST_BUILT_WORKER === "true")("built Worker",
             expect(blockedOverlay.status).toBe(403);
             expect(blockedOverlay.headers.get("referrer-policy")).toBe("no-referrer");
             expect(blockedOverlay.headers.get("x-robots-tag")).toBe("noindex, nofollow, noarchive");
+
+            const blockedStudio = await previewApp.server.fetch("/studio");
+            expect(blockedStudio.status).toBe(403);
+            expect(blockedStudio.headers.get("referrer-policy")).toBe("no-referrer");
+
+            const blockedStudioApi = await previewApp.server.fetch("/api/studio/workspaces");
+            expect(blockedStudioApi.status).toBe(403);
+
+            const blockedTokenRefresh = await previewApp.server.fetch(
+                "/api/internal/stream-tokens/refresh",
+                { method: "POST" },
+            );
+            expect(blockedTokenRefresh.status).toBe(403);
         } finally {
             await previewApp.close();
         }

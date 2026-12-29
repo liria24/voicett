@@ -3,23 +3,38 @@ import { defineAuth } from "vite-hub/auth";
 import { authDatabase } from "vite-hub/auth/database";
 import { mcpOAuth } from "vite-hub/auth/mcp";
 
-import { readDiscordClientId, readDiscordClientSecret } from "./utils/env";
+import { resolveAppDatabase, resolveRawD1Binding } from "./utils/d1";
+import { readDiscordClientId, readDiscordClientSecret, readEnvString } from "./utils/env";
 import { resolveTrustedOrigins } from "./utils/origin";
 import { extractUserDiscordId, isBotOwner } from "./utils/owner";
+import { classifyOwnerOnlyRoute, verifyAuthoritativeBotOwner } from "./utils/owner-boundary";
 import { createWaitUntil, getRuntimeEnv, scheduleWaitUntil } from "./utils/runtime-env";
 import {
     recordOwnerSignInSecurity,
     reportSecurityIncident,
     upsertSecurityIncident,
 } from "./utils/security-store";
-import { extractRequestNetworkInfo, securityBurstTracker } from "./utils/security/request";
+import {
+    extractPathnameFast,
+    extractRequestNetworkInfo,
+    securityBurstTracker,
+} from "./utils/security/request";
 import type { RequestLike } from "./utils/security/request";
+import { isStreamOAuthProvider, upsertSealedStreamOAuthAccount } from "./utils/stream-tokens";
 
 const DISCORD_SCOPES = ["identify"];
+// M-2: Explicitly disable default scopes on Twitch & Google so real email addresses are never requested.
+const TWITCH_SCOPES = ["openid", "user:read:chat", "moderator:read:chat_settings"];
+const TWITCH_CLAIMS = ["preferred_username", "picture"];
+const GOOGLE_SCOPES = ["openid", "profile", "https://www.googleapis.com/auth/youtube.readonly"];
+
+const TWITCH_SUB_RE = /^\d{1,32}$/;
+const GOOGLE_SUB_RE = /^[A-Za-z0-9._-]{1,128}$/;
+
 // Keep cookieCache enabled: `@vite-hub/auth` requires `mcpOAuth(...)` inline inside `defineAuth`
 // (top-level calls hit a Rolldown circular-init TDZ on `baseScopes`, and memoized factories are
 // rejected by the static schema scanner), so Better Auth's signed cookie cache saves a D1 query
-// per `/get-session` call.
+// per `/get-session` call. Owner-only boundaries independently verify live D1 state (C3).
 const SESSION_CONFIG = {
     cookieCache: {
         enabled: true,
@@ -29,6 +44,15 @@ const SESSION_CONFIG = {
 const EMAIL_AND_PASSWORD_CONFIG = {
     enabled: false,
 };
+// C3 & H-4: Explicitly disable implicit email-based linking in Better Auth 1.7+ (`disableImplicitLinking: true`)
+// alongside empty `trustedProviders: []` so cross-provider email matches can never merge accounts.
+const ACCOUNT_CONFIG = {
+    accountLinking: {
+        enabled: true,
+        disableImplicitLinking: true,
+        trustedProviders: [] as string[],
+    },
+};
 
 interface DiscordProfileInput {
     id: string;
@@ -37,7 +61,27 @@ interface DiscordProfileInput {
     image_url?: string | null;
 }
 
+interface TwitchProfileInput {
+    sub: string;
+    preferred_username?: string | null;
+    picture?: string | null;
+}
+
+interface GoogleProfileInput {
+    sub: string;
+    name?: string | null;
+    picture?: string | null;
+}
+
 const AUTH_DENIED_WINDOW_MS = 10 * 60_000;
+
+function isStudioSyntheticEmail(email: unknown): boolean {
+    if (typeof email !== "string") {
+        return false;
+    }
+    const lower = email.trim().toLowerCase();
+    return lower.endsWith("@users.twitch.invalid") || lower.endsWith("@users.google.invalid");
+}
 
 async function recordOwnerSignInAnomaly(
     discordId: string,
@@ -109,44 +153,161 @@ async function mapDiscordProfileToUser(profile: DiscordProfileInput, request?: R
     };
 }
 
+function mapTwitchProfileToUser(profile: TwitchProfileInput) {
+    const sub = typeof profile.sub === "string" ? profile.sub.trim() : "";
+    if (!TWITCH_SUB_RE.test(sub)) {
+        throw new APIError("BAD_REQUEST", {
+            code: "INVALID_PROVIDER_PROFILE",
+            message: "Invalid Twitch subject identifier.",
+        });
+    }
+    return {
+        name: profile.preferred_username?.trim() || `Twitch ${sub}`,
+        email: `${sub.toLowerCase()}@users.twitch.invalid`,
+        emailVerified: true,
+        image: profile.picture || undefined,
+    };
+}
+
+function mapGoogleProfileToUser(profile: GoogleProfileInput) {
+    const sub = typeof profile.sub === "string" ? profile.sub.trim() : "";
+    if (!GOOGLE_SUB_RE.test(sub)) {
+        throw new APIError("BAD_REQUEST", {
+            code: "INVALID_PROVIDER_PROFILE",
+            message: "Invalid Google subject identifier.",
+        });
+    }
+    return {
+        name: profile.name?.trim() || `YouTube ${sub}`,
+        email: `${sub.toLowerCase()}@users.google.invalid`,
+        emailVerified: true,
+        image: profile.picture || undefined,
+    };
+}
+
+/**
+ * Seals Twitch/Google OAuth tokens into `stream_oauth_accounts` (supporting partial access-only
+ * updates when `refreshToken` is omitted) and unconditionally redacts plaintext `access_token`,
+ * `refresh_token`, and `id_token` from Better Auth's `account` row, failing closed on error (H-1/L-3).
+ */
+async function sealStreamAccountTokensFromHook(
+    account: Record<string, unknown>,
+    request?: RequestLike,
+): Promise<void> {
+    const providerId = account.providerId;
+    if (!isStreamOAuthProvider(providerId)) {
+        return;
+    }
+
+    const env = getRuntimeEnv(request);
+    const rawD1 = resolveRawD1Binding(env);
+    const rowId = typeof account.id === "string" ? account.id.trim() : "";
+
+    const redactAccountTokens = async (): Promise<void> => {
+        if (!rawD1 || !rowId) {
+            return;
+        }
+        await rawD1
+            .prepare(
+                "UPDATE account SET access_token = NULL, refresh_token = NULL, id_token = NULL WHERE id = ?",
+            )
+            .bind(rowId)
+            .run();
+    };
+
+    const userId = typeof account.userId === "string" ? account.userId.trim() : "";
+    const providerAccountId = typeof account.accountId === "string" ? account.accountId.trim() : "";
+    const accessToken = typeof account.accessToken === "string" ? account.accessToken.trim() : "";
+    const refreshToken =
+        typeof account.refreshToken === "string" ? account.refreshToken.trim() : "";
+
+    try {
+        if (userId && providerAccountId && accessToken) {
+            const db = resolveAppDatabase(env);
+            if (!db) {
+                throw new APIError("INTERNAL_SERVER_ERROR", {
+                    code: "STREAM_TOKEN_STORAGE_UNAVAILABLE",
+                    message: "Unable to persist sealed stream OAuth tokens.",
+                });
+            }
+
+            const rawExp = account.accessTokenExpiresAt;
+            const nowSec = Math.floor(Date.now() / 1000);
+            let expiresAt = nowSec + (providerId === "twitch" ? 14_400 : 3_600);
+            if (rawExp instanceof Date && Number.isFinite(rawExp.getTime())) {
+                expiresAt = Math.floor(rawExp.getTime() / 1000);
+            } else if (typeof rawExp === "number" && Number.isFinite(rawExp) && rawExp > 0) {
+                expiresAt = rawExp > 1e12 ? Math.floor(rawExp / 1000) : Math.floor(rawExp);
+            }
+            const scopes = typeof account.scope === "string" ? account.scope : "";
+
+            await upsertSealedStreamOAuthAccount(env, db, {
+                userId,
+                provider: providerId,
+                providerAccountId,
+                accessToken,
+                refreshToken: refreshToken || undefined,
+                expiresAt,
+                scopes,
+            });
+        }
+    } finally {
+        // Always redact plaintext OAuth/ID tokens from Better Auth's `account` table (fail closed).
+        await redactAccountTokens();
+    }
+}
+
 async function allowBotOwnerAccess(
     { user }: { user: Record<string, unknown> },
     request?: RequestLike,
 ): Promise<boolean> {
+    const env = getRuntimeEnv(request);
+    const pathname = request?.url ? extractPathnameFast(request.url) : "";
+    const ownerOnlyRoute = pathname ? classifyOwnerOnlyRoute(pathname) : null;
+
     const discordId = extractUserDiscordId(user);
-    if (!discordId) {
+    if (discordId) {
+        const allowed = await isBotOwner(env, discordId, {
+            waitUntil: createWaitUntil(request),
+        });
+        if (!allowed) {
+            const net = extractRequestNetworkInfo(request);
+            scheduleWaitUntil(
+                request,
+                upsertSecurityIncident(env, {
+                    fingerprint: `auth:policy_denied:${discordId}`,
+                    category: "unauthorized_access",
+                    severity: "high",
+                    title: `Revoked or non-owner session rejected (${discordId})`,
+                    description: `Existing session for Discord user ${discordId} failed owner policy recheck.`,
+                    evidence: {
+                        discord_id: discordId,
+                        ip: net.ipAddress,
+                        country: net.country,
+                        path: net.path,
+                    },
+                }),
+            );
+        }
+        return allowed;
+    }
+
+    // C3 & M-3: Non-Discord Studio broadcaster accounts fail closed when request pathname is absent
+    // or targets any owner-only surface (admin, MCP, OAuth2).
+    if (!pathname || ownerOnlyRoute !== null) {
         return false;
     }
-    const env = getRuntimeEnv(request);
-    const allowed = await isBotOwner(env, discordId, {
-        waitUntil: createWaitUntil(request),
-    });
-    if (!allowed) {
-        const net = extractRequestNetworkInfo(request);
-        scheduleWaitUntil(
-            request,
-            upsertSecurityIncident(env, {
-                fingerprint: `auth:policy_denied:${discordId}`,
-                category: "unauthorized_access",
-                severity: "high",
-                title: `Revoked or non-owner session rejected (${discordId})`,
-                description: `Existing session for Discord user ${discordId} failed owner policy recheck.`,
-                evidence: {
-                    discord_id: discordId,
-                    ip: net.ipAddress,
-                    country: net.country,
-                    path: net.path,
-                },
-            }),
-        );
-    }
-    return allowed;
+    return isStudioSyntheticEmail(user.email);
 }
 
 export default defineAuth(({ request, requestOrigin }) => {
     const runtimeEnv = getRuntimeEnv(request);
     const clientId = readDiscordClientId(runtimeEnv) ?? "";
     const clientSecret = readDiscordClientSecret(runtimeEnv) ?? "";
+    const twitchClientId = readEnvString(runtimeEnv, "AUTH_TWITCH_CLIENT_ID");
+    const twitchClientSecret = readEnvString(runtimeEnv, "AUTH_TWITCH_CLIENT_SECRET");
+    const googleClientId = readEnvString(runtimeEnv, "AUTH_GOOGLE_CLIENT_ID");
+    const googleClientSecret = readEnvString(runtimeEnv, "AUTH_GOOGLE_CLIENT_SECRET");
     const trustedOrigins = resolveTrustedOrigins(requestOrigin, runtimeEnv);
 
     return {
@@ -156,6 +317,7 @@ export default defineAuth(({ request, requestOrigin }) => {
         trustedOrigins,
         // Keep cookieCache enabled (see SESSION_CONFIG above).
         session: SESSION_CONFIG,
+        account: ACCOUNT_CONFIG,
         emailAndPassword: EMAIL_AND_PASSWORD_CONFIG,
         user: {
             additionalFields: {
@@ -175,12 +337,86 @@ export default defineAuth(({ request, requestOrigin }) => {
                 mapProfileToUser: (profile: DiscordProfileInput) =>
                     mapDiscordProfileToUser(profile, request),
             },
+            ...(twitchClientId && twitchClientSecret
+                ? {
+                      twitch: {
+                          clientId: twitchClientId,
+                          clientSecret: twitchClientSecret,
+                          disableDefaultScope: true,
+                          scope: TWITCH_SCOPES,
+                          claims: TWITCH_CLAIMS,
+                          mapProfileToUser: (profile: TwitchProfileInput) =>
+                              mapTwitchProfileToUser(profile),
+                      },
+                  }
+                : {}),
+            ...(googleClientId && googleClientSecret
+                ? {
+                      google: {
+                          clientId: googleClientId,
+                          clientSecret: googleClientSecret,
+                          disableDefaultScope: true,
+                          accessType: "offline" as const,
+                          prompt: "consent" as const,
+                          scope: GOOGLE_SCOPES,
+                          mapProfileToUser: (profile: GoogleProfileInput) =>
+                              mapGoogleProfileToUser(profile),
+                      },
+                  }
+                : {}),
+        },
+        databaseHooks: {
+            account: {
+                create: {
+                    after: async (account) => {
+                        await sealStreamAccountTokensFromHook(account, request);
+                    },
+                },
+                update: {
+                    after: async (account) => {
+                        await sealStreamAccountTokensFromHook(account, request);
+                    },
+                },
+            },
         },
         plugins: [
             ...mcpOAuth({
                 resource: `${requestOrigin}/mcp`,
                 loginPage: "/login",
                 consentPage: "/oauth/consent",
+                provider: {
+                    extensions: [
+                        {
+                            claims: {
+                                async accessToken({ user }) {
+                                    if (!user) {
+                                        throw new APIError("FORBIDDEN", {
+                                            code: "BOT_OWNER_REQUIRED",
+                                            message:
+                                                "Only voicett bot owners may obtain MCP OAuth tokens.",
+                                        });
+                                    }
+                                    const verified = await verifyAuthoritativeBotOwner(
+                                        runtimeEnv,
+                                        user,
+                                        {
+                                            forceRefresh: true,
+                                            waitUntil: createWaitUntil(request),
+                                        },
+                                    );
+                                    if (!verified.ok) {
+                                        throw new APIError("FORBIDDEN", {
+                                            code: "BOT_OWNER_REQUIRED",
+                                            message:
+                                                "Only voicett bot owners may obtain MCP OAuth tokens.",
+                                        });
+                                    }
+                                    return {};
+                                },
+                            },
+                        },
+                    ],
+                },
             }),
         ],
         access: {
@@ -188,6 +424,9 @@ export default defineAuth(({ request, requestOrigin }) => {
             afterSignIn: "/admin",
             pages: {
                 "/admin/**": "user",
+                "/studio/**": "user",
+                "/studio/login": false,
+                "/overlay/**": false,
                 "/uptime": false,
                 "/changelog": false,
             },

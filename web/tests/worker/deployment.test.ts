@@ -70,6 +70,11 @@ test.runIf(process.env.VOICETT_TEST_BUILT_WORKER === "true")(
                 audience: "https://voicett-api.internal",
                 alg: "ES256",
             },
+            {
+                binding: "VOICETT_STUDIO_OIDC",
+                audience: "https://voicett-studio.internal",
+                alg: "ES256",
+            },
         ]);
         expect(parsed.d1_databases).toHaveLength(1);
         expect(parsed.d1_databases[0]?.binding).toBe("DB");

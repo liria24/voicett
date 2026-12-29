@@ -1,6 +1,10 @@
+import { lt } from "drizzle-orm";
 import { HTTPError, readBody } from "vite-hub/server";
 import type { H3Event } from "vite-hub/server";
 
+import { internalJwtReplays } from "../databases/default";
+import { isUniqueConstraintError, resolveAppDatabase, toAppDatabase } from "./d1";
+import type { VoicettDatabaseInput } from "./d1";
 import { setBoundedMapEntry } from "./edge-cache";
 import { isRecord, readEnvString } from "./env";
 import type { EnvRecord } from "./env";
@@ -186,12 +190,61 @@ export async function verifyGitHubActionsOidcJwt(
 }
 
 export type BotSyncJwtResult =
-    | { ok: true; sub: string; jti: string }
+    | { ok: true; sub: string; jti: string; exp: number }
     | { ok: false; reason: string };
 
+export async function sha256HexUtf8(raw: string): Promise<string> {
+    const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(raw));
+    let out = "";
+    for (const byte of new Uint8Array(digest)) {
+        out += byte.toString(16).padStart(2, "0");
+    }
+    return out;
+}
+
+function constantTimeEqualHex(a: string, b: string): boolean {
+    if (a.length !== b.length) {
+        return false;
+    }
+    let diff = 0;
+    for (let i = 0; i < a.length; i++) {
+        diff |= a.charCodeAt(i) ^ b.charCodeAt(i);
+    }
+    return diff === 0;
+}
+
 /**
- * Verifies a short-lived ES256 (P-256) JWT signed by the Go voicett Bot
- * for post-publish cache/GitHub synchronization after Discord review publishing.
+ * Atomically records a single-use `jti` in D1 `internal_jwt_replays` across all Cloudflare Workers
+ * isolates and prunes expired replay rows lazily (H-2). Returns `false` if already seen.
+ */
+export async function recordInternalJwtReplayD1(
+    dbInput: VoicettDatabaseInput,
+    jti: string,
+    expiresAtSec: number,
+    nowSec = Math.floor(Date.now() / 1000),
+): Promise<boolean> {
+    const db = toAppDatabase(dbInput);
+    try {
+        await db.batch([
+            db.delete(internalJwtReplays).where(lt(internalJwtReplays.expiresAt, nowSec)),
+            db.insert(internalJwtReplays).values({
+                jti,
+                expiresAt: expiresAtSec + CLOCK_SKEW_SECONDS,
+            }),
+        ]);
+        return true;
+    } catch (err) {
+        if (isUniqueConstraintError(err)) {
+            return false;
+        }
+        throw err;
+    }
+}
+
+/**
+ * Verifies a short-lived ES256 (P-256) JWT signed by the Go voicett Bot.
+ * Supports optional SHA-256 request body binding (`bh` claim), tighter `maxTtlSec`, and
+ * cross-isolate D1 replay rejection via `d1ReplayDb` (H-2).
  */
 export async function verifyBotSyncEs256Jwt(
     token: string,
@@ -199,6 +252,9 @@ export async function verifyBotSyncEs256Jwt(
     options?: {
         nowMs?: number;
         expectedSubject?: string;
+        expectedBodySha256Hex?: string;
+        maxTtlSec?: number;
+        d1ReplayDb?: VoicettDatabaseInput | null;
     },
 ): Promise<BotSyncJwtResult> {
     const spkiBytes = decodePemSpkiToBytes(publicKeyPem);
@@ -228,6 +284,7 @@ export async function verifyBotSyncEs256Jwt(
 
     const nowMs = options?.nowMs ?? Date.now();
     const nowSec = Math.floor(nowMs / 1000);
+    const maxTtlSec = options?.maxTtlSec ?? BOT_SYNC_MAX_TTL_SEC;
     if (
         typeof payload.exp !== "number" ||
         !Number.isFinite(payload.exp) ||
@@ -236,7 +293,7 @@ export async function verifyBotSyncEs256Jwt(
     ) {
         return { ok: false, reason: "missing_timestamps" };
     }
-    if (payload.exp - payload.iat > BOT_SYNC_MAX_TTL_SEC || payload.exp <= payload.iat) {
+    if (payload.exp - payload.iat > maxTtlSec || payload.exp <= payload.iat) {
         return { ok: false, reason: "token_ttl_too_long" };
     }
     if (payload.exp <= nowSec - CLOCK_SKEW_SECONDS) {
@@ -244,6 +301,16 @@ export async function verifyBotSyncEs256Jwt(
     }
     if (payload.iat > nowSec + CLOCK_SKEW_SECONDS) {
         return { ok: false, reason: "token_issued_in_future" };
+    }
+
+    if (options?.expectedBodySha256Hex !== undefined) {
+        const claimedHash = typeof payload.bh === "string" ? payload.bh.trim().toLowerCase() : "";
+        if (
+            claimedHash.length !== 64 ||
+            !constantTimeEqualHex(claimedHash, options.expectedBodySha256Hex.toLowerCase())
+        ) {
+            return { ok: false, reason: "body_hash_mismatch" };
+        }
     }
 
     const jti = typeof payload.jti === "string" ? payload.jti.trim() : "";
@@ -287,11 +354,27 @@ export async function verifyBotSyncEs256Jwt(
         return { ok: false, reason: "replayed_jti" };
     }
 
+    if (options?.d1ReplayDb) {
+        try {
+            const fresh = await recordInternalJwtReplayD1(
+                options.d1ReplayDb,
+                jti,
+                Math.floor(payload.exp),
+                nowSec,
+            );
+            if (!fresh) {
+                return { ok: false, reason: "replayed_jti" };
+            }
+        } catch {
+            return { ok: false, reason: "replay_store_error" };
+        }
+    }
+
     setBoundedMapEntry(seenBotSyncJtis, jti, payload.exp * 1000, MAX_REPLAY_JTI_ENTRIES, {
         nowMs: replayCutoffMs,
         getExpiresAt: (expMs) => expMs,
     });
-    return { ok: true, sub, jti };
+    return { ok: true, sub, jti, exp: Math.floor(payload.exp) };
 }
 
 async function readInternalJsonObjectBody(event: H3Event): Promise<Record<string, unknown>> {
@@ -374,5 +457,78 @@ export async function requireBotSyncRequest(
         env,
         verified,
         body: await readInternalJsonObjectBody(event),
+    };
+}
+
+/**
+ * Verifies a high-sensitivity Go Bot ES256 request (such as `/api/internal/stream-tokens/refresh`)
+ * with strict SHA-256 request-body hash binding (`bh`), 60s max TTL, and atomic cross-isolate
+ * D1 `jti` replay protection (H-2).
+ */
+export async function requireBotSyncBoundRequest(
+    event: H3Event,
+    expectedSubject: string,
+    options?: { maxTtlSec?: number },
+): Promise<{
+    env: EnvRecord;
+    verified: Extract<BotSyncJwtResult, { ok: true }>;
+    body: Record<string, unknown>;
+}> {
+    const env = getRuntimeEnv(event);
+    const publicKeyPem = readEnvString(env, "BOT_SYNC_PUBLIC_KEY");
+    if (!publicKeyPem) {
+        throw new HTTPError({
+            status: 503,
+            message: "BOT_SYNC_PUBLIC_KEY is not configured.",
+        });
+    }
+    const db = resolveAppDatabase(env);
+    if (!db) {
+        throw new HTTPError({ status: 503, message: "Database binding is not available." });
+    }
+
+    const token = extractBearerToken(event.req.headers);
+    if (!token) {
+        throw new HTTPError({ status: 401, message: "Missing Bearer token." });
+    }
+
+    let rawText: string;
+    try {
+        rawText = await event.req.text();
+    } catch {
+        throw new HTTPError({ status: 400, message: "Failed to read request body." });
+    }
+    if (rawText.length > 16 * 1024) {
+        throw new HTTPError({ status: 413, message: "Request body exceeds size limit." });
+    }
+
+    let parsedBody: unknown;
+    try {
+        parsedBody = JSON.parse(rawText);
+    } catch {
+        throw new HTTPError({ status: 400, message: "Request body must be valid JSON." });
+    }
+    if (!isRecord(parsedBody)) {
+        throw new HTTPError({ status: 400, message: "Request body must be a JSON object." });
+    }
+
+    const expectedBodySha256Hex = await sha256HexUtf8(rawText);
+    const verified = await verifyBotSyncEs256Jwt(token, publicKeyPem, {
+        expectedSubject,
+        expectedBodySha256Hex,
+        maxTtlSec: options?.maxTtlSec ?? 60,
+        d1ReplayDb: db,
+    });
+    if (!verified.ok) {
+        throw new HTTPError({
+            status: 403,
+            message: `Bot sync token rejected (${verified.reason}).`,
+        });
+    }
+
+    return {
+        env,
+        verified,
+        body: parsedBody,
     };
 }
