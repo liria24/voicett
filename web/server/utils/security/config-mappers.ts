@@ -19,6 +19,7 @@ import type {
     SecurityKnownOriginItem,
     SecurityMonitorHealth,
     SecurityOriginKind,
+    SecurityOwnerAssignee,
 } from "../../../shared/types/security";
 import { normalizeEnum } from "../../../shared/utils/text";
 import { securityEvents, securityIncidents } from "../../databases/default";
@@ -91,7 +92,11 @@ function normalizeStatus(raw: string): SecurityIncidentStatus {
 export function normalizeSecurityStatusFilter(
     raw: string | undefined,
 ): SecurityIncidentStatusFilter {
-    return normalizeEnum(raw, SECURITY_INCIDENT_STATUS_FILTERS, "active");
+    const trimmed = raw?.trim().toLowerCase();
+    if (trimmed === "active") {
+        return "open";
+    }
+    return normalizeEnum(trimmed, SECURITY_INCIDENT_STATUS_FILTERS, "open");
 }
 
 export function readRailwayMonthlyThresholdConfig(env: EnvRecord): {
@@ -178,9 +183,8 @@ export function emptyIncidentCounts(): SecurityIncidentCounts {
         open_medium: 0,
         open_low: 0,
         open_total: 0,
-        acknowledged_total: 0,
         resolved_total: 0,
-        false_positive_total: 0,
+        dismissed_total: 0,
     };
 }
 
@@ -199,18 +203,21 @@ export function aggregateCounts(rows: readonly CountRow[]): SecurityIncidentCoun
             } else if (row.severity === "low") {
                 counts.open_low += cnt;
             }
-        } else if (row.status === "acknowledged") {
-            counts.acknowledged_total += cnt;
         } else if (row.status === "resolved") {
             counts.resolved_total += cnt;
-        } else if (row.status === "false_positive") {
-            counts.false_positive_total += cnt;
+        } else if (row.status === "dismissed") {
+            counts.dismissed_total += cnt;
         }
     }
     return counts;
 }
 
-export function mapIncidentRow(row: SecurityIncidentDbRow): SecurityIncidentItem {
+export function mapIncidentRow(
+    row: SecurityIncidentDbRow,
+    assigneeMap?: ReadonlyMap<string, SecurityOwnerAssignee>,
+): SecurityIncidentItem {
+    const assignee =
+        row.assigneeId && assigneeMap ? (assigneeMap.get(row.assigneeId) ?? null) : null;
     return {
         id: Number(row.id),
         fingerprint: row.fingerprint,
@@ -227,6 +234,7 @@ export function mapIncidentRow(row: SecurityIncidentDbRow): SecurityIncidentItem
         ...(row.resolvedAt ? { resolved_at: toIso(Number(row.resolvedAt)) } : {}),
         ...(row.resolvedBy ? { resolved_by: row.resolvedBy } : {}),
         ...(row.resolutionNote ? { resolution_note: row.resolutionNote } : {}),
+        ...(assignee ? { assignee } : {}),
     };
 }
 
@@ -264,10 +272,16 @@ export function mapOriginRow(row: KnownOriginDbRow): SecurityKnownOriginItem {
 export function buildMonitorHealth(
     env: EnvRecord,
     state: SecurityMonitorStateRow,
+    alertConfig?: {
+        webhookConfigured: boolean;
+        alertMinSeverity: SecurityIncidentSeverity;
+    },
 ): SecurityMonitorHealth {
     return {
-        webhook_configured: readSecurityWebhookUrl(env) !== null,
-        alert_min_severity: readAlertMinSeverity(env),
+        webhook_configured: alertConfig
+            ? alertConfig.webhookConfigured
+            : readSecurityWebhookUrl(env) !== null,
+        alert_min_severity: alertConfig ? alertConfig.alertMinSeverity : readAlertMinSeverity(env),
         baseline_initialized: state.baseline_initialized === 1,
         allowed_countries: readAllowedCountries(env),
         railway_monthly_usd_threshold: readRailwayMonthlyThreshold(env),

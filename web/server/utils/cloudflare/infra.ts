@@ -8,6 +8,7 @@ import { isRecord, readEnvString, readOidcBinding } from "../env";
 import type { EnvRecord } from "../env";
 import { fetchJsonWithTimeout } from "../http-client";
 import type { FetchLike } from "../http-client";
+import { resolveSecurityAlertConfig } from "../security/alert-config";
 import { fetchCloudflareCostSnapshot } from "./cost-api";
 
 const CLOUDFLARE_API_BASE = "https://api.cloudflare.com/client/v4";
@@ -101,7 +102,10 @@ function parseCronSchedules(raw: unknown): string[] {
     return crons;
 }
 
-function buildIntegrationsList(env: EnvRecord): CloudflareIntegrationStatus[] {
+function buildIntegrationsList(
+    env: EnvRecord,
+    hasSecurityWebhook: boolean,
+): CloudflareIntegrationStatus[] {
     const hasVoicettApi = Boolean(readEnvString(env, "VOICETT_API_BASE_URL"));
     const hasOidcBinding = Boolean(readOidcBinding(env));
     const hasRailwayCore = Boolean(
@@ -123,7 +127,6 @@ function buildIntegrationsList(env: EnvRecord): CloudflareIntegrationStatus[] {
         (readEnvString(env, "VITEHUB_GITHUB_INSTALLATION_ID") ||
             readEnvString(env, "FORGES_GITHUB_INSTALLATION_ID")),
     );
-    const hasSecurityWebhook = Boolean(readEnvString(env, "SECURITY_WEBHOOK_URL"));
 
     return [
         {
@@ -179,17 +182,20 @@ export async function fetchCloudflareInfraSnapshot(
     const fetchedAt = new Date(nowMs).toISOString();
     const token = readEnvString(env, "CLOUDFLARE_API_TOKEN");
     const accountId = readEnvString(env, "CLOUDFLARE_ACCOUNT_ID") ?? null;
-    const integrations = buildIntegrationsList(env);
 
     // Reuse existing Cloudflare cost/deployments cache (0 extra external fetches when warm).
-    const costSnap = await fetchCloudflareCostSnapshot(env, {
-        range: "24h",
-        includeMetrics: false,
-        refresh: options?.refresh,
-        nowMs,
-        fetchImpl: options?.fetchImpl,
-        waitUntil: options?.waitUntil,
-    });
+    const [alertConfig, costSnap] = await Promise.all([
+        resolveSecurityAlertConfig(env),
+        fetchCloudflareCostSnapshot(env, {
+            range: "24h",
+            includeMetrics: false,
+            refresh: options?.refresh,
+            nowMs,
+            fetchImpl: options?.fetchImpl,
+            waitUntil: options?.waitUntil,
+        }),
+    ]);
+    const integrations = buildIntegrationsList(env, alertConfig.webhookConfigured);
 
     const scriptName = costSnap.script_name;
     const dashboardUrl = buildCloudflareDashboardUrl(accountId, scriptName);

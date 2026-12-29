@@ -7,15 +7,21 @@ import { formatNumber } from "~~/shared/utils/format";
 
 import { checkDotClass } from "~/utils/source-control-styles";
 
-defineProps<{
-    repos: SourceControlRepoSummary[];
-    selectedRepo: string;
-    openSnapshot: SourceControlSnapshot | null;
-    snapshotPending: boolean;
-    errorMessage: string | null;
-    alertCountByRepo: Map<string, number>;
-    outdatedCountByRepo: Map<string, number> | null;
-}>();
+const props = withDefaults(
+    defineProps<{
+        repos: SourceControlRepoSummary[];
+        selectedRepo: string;
+        openSnapshot: SourceControlSnapshot | null;
+        snapshotPending: boolean;
+        errorMessage: string | null;
+        alertCountByRepo: Map<string, number>;
+        outdatedCountByRepo: Map<string, number> | null;
+        flush?: boolean;
+    }>(),
+    {
+        flush: false,
+    },
+);
 
 const emit = defineEmits<{
     selectRepo: [fullName: string];
@@ -25,7 +31,12 @@ const emit = defineEmits<{
 <template>
     <!-- Fixed-geometry 3-repository overview & scope selector strip (zero CLS) -->
     <div
-        class="grid grid-cols-1 gap-px overflow-hidden rounded-xl border border-neutral-200 bg-neutral-200 md:grid-cols-3 dark:border-neutral-800 dark:bg-neutral-800"
+        class="grid grid-cols-1 gap-px bg-neutral-200 md:grid-cols-3 dark:bg-neutral-800"
+        :class="
+            props.flush
+                ? 'border-b border-neutral-200 dark:border-neutral-800'
+                : 'overflow-hidden rounded-xl border border-neutral-200 dark:border-neutral-800'
+        "
         role="region"
         aria-label="Monitored repositories"
     >

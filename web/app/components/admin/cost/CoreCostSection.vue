@@ -1,24 +1,14 @@
 <script setup lang="ts">
 import type { RailwayCostSnapshot } from "~~/shared/types/railway";
 import type { CoreCostDriver } from "~~/shared/utils/cost-summary";
-import {
-    formatDateTime,
-    formatDeploymentStatus,
-    formatNumber,
-    formatPercent,
-    formatRailwayPlan,
-    formatUsd,
-} from "~~/shared/utils/format";
+import { formatNumber, formatPercent, formatRailwayPlan, formatUsd } from "~~/shared/utils/format";
 
 import { CORE_CHART_MODE_OPTIONS } from "~/composables/useCostData";
 import type { CoreChartMode, CoreCostChartModel } from "~/utils/cost-view-models";
 
 const props = defineProps<{
     core: RailwayCostSnapshot | null;
-    timeZone: string;
     sectionMeta: string;
-    deploymentHealthy: boolean;
-    recentDeploys30d: number;
     pending: boolean;
     costDrivers: { totalUsd: number; drivers: readonly CoreCostDriver[] };
     chartMode: CoreChartMode;
@@ -67,14 +57,6 @@ const driverByMeasurement = computed(() => {
         map.set(driver.measurement, driver);
     }
     return map;
-});
-
-const volumeFreeMb = computed<number | null>(() => {
-    const vol = props.core?.volume;
-    if (!vol) {
-        return null;
-    }
-    return Math.max(0, Math.round(vol.size_mb) - Math.round(vol.current_size_mb));
 });
 </script>
 
@@ -287,120 +269,6 @@ const volumeFreeMb = computed<number | null>(() => {
                 </div>
             </template>
         </section>
-
-        <div class="mt-6 grid grid-cols-1 gap-6 md:grid-cols-2">
-            <section
-                class="rounded-xl border border-neutral-200 bg-white p-4 sm:p-5 dark:border-neutral-800 dark:bg-neutral-950"
-            >
-                <div class="mb-3.5 flex items-baseline justify-between gap-2">
-                    <h3 class="text-[14px]/5 font-semibold text-neutral-950 dark:text-white">
-                        Volume (/data)
-                    </h3>
-                    <span
-                        v-if="core?.volume"
-                        class="text-[13px]/5 font-medium tabular-nums"
-                        :class="
-                            core.volume.usage_ratio > 0.85
-                                ? 'text-amber-700 dark:text-amber-400'
-                                : 'text-neutral-500 dark:text-neutral-400'
-                        "
-                    >
-                        {{ formatPercent(core.volume.usage_ratio) }}
-                    </span>
-                </div>
-
-                <USkeleton v-if="pending" class="h-12 w-full rounded-lg" aria-hidden="true" />
-                <template v-else-if="core?.volume">
-                    <div class="flex flex-wrap items-baseline justify-between gap-2 tabular-nums">
-                        <p class="flex items-baseline gap-1.5">
-                            <span
-                                class="text-trim text-[22px] font-semibold leading-none tracking-tight text-neutral-950 dark:text-white"
-                            >
-                                {{ formatNumber(core.volume.current_size_mb) }}
-                            </span>
-                            <span
-                                class="text-[14px]/5 font-normal text-neutral-500 dark:text-neutral-400"
-                            >
-                                / {{ formatNumber(core.volume.size_mb) }} MB
-                            </span>
-                        </p>
-                        <span
-                            v-if="volumeFreeMb !== null"
-                            class="text-[12px]/4 text-neutral-500 dark:text-neutral-400"
-                        >
-                            {{ formatNumber(volumeFreeMb) }} MB free
-                        </span>
-                    </div>
-                    <UProgress
-                        :model-value="
-                            Math.min(100, Math.round(core.volume.usage_ratio * 1000) / 10)
-                        "
-                        :max="100"
-                        :color="core.volume.usage_ratio > 0.85 ? 'warning' : 'neutral'"
-                        size="sm"
-                        class="mt-3.5"
-                    />
-                </template>
-                <p v-else class="text-[13px]/5 text-neutral-500 dark:text-neutral-400">
-                    Not configured
-                </p>
-            </section>
-
-            <section
-                class="rounded-xl border border-neutral-200 bg-white p-4 sm:p-5 dark:border-neutral-800 dark:bg-neutral-950"
-            >
-                <div class="mb-3.5 flex items-baseline justify-between gap-2">
-                    <h3 class="text-[14px]/5 font-semibold text-neutral-950 dark:text-white">
-                        Deployment
-                    </h3>
-                    <span
-                        v-if="!pending && core?.latest_deployment"
-                        class="inline-flex items-center gap-1.5 whitespace-nowrap text-[13px]/5 font-medium text-neutral-950 dark:text-white"
-                    >
-                        <span
-                            class="size-1.5 shrink-0 rounded-full"
-                            :class="deploymentHealthy ? 'bg-emerald-500' : 'bg-amber-500'"
-                            aria-hidden="true"
-                        />
-                        <span>
-                            {{ formatDeploymentStatus(core.latest_deployment.status) }}
-                        </span>
-                    </span>
-                </div>
-
-                <USkeleton v-if="pending" class="h-12 w-full rounded-lg" aria-hidden="true" />
-                <dl v-else-if="core?.latest_deployment" class="space-y-2 text-[13px]/5">
-                    <div class="flex items-center justify-between gap-2">
-                        <dt class="text-neutral-500 dark:text-neutral-400">Deployed</dt>
-                        <dd class="whitespace-nowrap tabular-nums text-neutral-950 dark:text-white">
-                            {{ formatDateTime(core.latest_deployment.created_at, timeZone) }}
-                        </dd>
-                    </div>
-                    <div
-                        v-if="recentDeploys30d > 0"
-                        class="flex items-center justify-between gap-2"
-                    >
-                        <dt class="text-neutral-500 dark:text-neutral-400">Recent (30d)</dt>
-                        <dd class="whitespace-nowrap tabular-nums text-neutral-950 dark:text-white">
-                            {{ formatNumber(recentDeploys30d) }}
-                            {{ recentDeploys30d === 1 ? "deploy" : "deploys" }}
-                        </dd>
-                    </div>
-                    <div
-                        v-if="core.latest_deployment.region"
-                        class="flex items-center justify-between gap-2"
-                    >
-                        <dt class="text-neutral-500 dark:text-neutral-400">Region</dt>
-                        <dd class="truncate text-neutral-950 dark:text-white">
-                            {{ core.latest_deployment.region }}
-                        </dd>
-                    </div>
-                </dl>
-                <p v-else class="text-[13px]/5 text-neutral-500 dark:text-neutral-400">
-                    Deployment status unavailable
-                </p>
-            </section>
-        </div>
 
         <div class="mt-6">
             <LineChart

@@ -1,4 +1,4 @@
-import { and, eq, inArray } from "drizzle-orm";
+import { and, eq } from "drizzle-orm";
 
 import type { SecurityIncidentSeverity } from "../../../shared/types/security";
 import type {
@@ -209,7 +209,7 @@ export async function checkSupplyChainAlerts(params: {
                 .where(
                     and(
                         eq(securityIncidents.category, "supply_chain"),
-                        inArray(securityIncidents.status, ["open", "acknowledged"]),
+                        eq(securityIncidents.status, "open"),
                     ),
                 )
                 .catch(() => [] as Array<{ fingerprint: string }>);

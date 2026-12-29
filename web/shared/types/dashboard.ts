@@ -82,6 +82,13 @@ export interface ChartSeries {
     legendDetail?: string;
 }
 
+export interface StackedBarSeries {
+    id: string;
+    label: string;
+    color: string;
+    values: number[];
+}
+
 export interface ChartVerticalMarker {
     id: string;
     x: number;

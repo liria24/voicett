@@ -1,4 +1,4 @@
-import { and, eq, inArray } from "drizzle-orm";
+import { and, eq } from "drizzle-orm";
 
 import { securityIncidents } from "../../databases/default";
 import type { VoicettDatabase } from "../d1";
@@ -22,7 +22,7 @@ async function listOpenInfraFingerprints(db: VoicettDatabase): Promise<Set<strin
             .where(
                 and(
                     eq(securityIncidents.category, "infra_anomaly"),
-                    inArray(securityIncidents.status, ["open", "acknowledged"]),
+                    eq(securityIncidents.status, "open"),
                 ),
             );
         return new Set(rows.map((r) => r.fingerprint));

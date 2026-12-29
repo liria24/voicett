@@ -54,18 +54,12 @@ export const FEATURE_FLAG_ROLLOUT_SCOPES = ["guild", "user"] as const;
 
 export const SECURITY_INCIDENT_SEVERITIES = ["low", "medium", "high", "critical"] as const;
 export const SECURITY_EVENT_SEVERITIES = ["info", "low", "medium", "high", "critical"] as const;
-export const SECURITY_INCIDENT_STATUSES = [
-    "open",
-    "acknowledged",
-    "resolved",
-    "false_positive",
-] as const;
+export const SECURITY_INCIDENT_STATUSES = ["open", "resolved", "dismissed"] as const;
 export const SECURITY_INCIDENT_STATUS_FILTERS = [
-    "active",
     "open",
-    "acknowledged",
+    "closed",
     "resolved",
-    "false_positive",
+    "dismissed",
     "all",
 ] as const;
 export const SECURITY_ORIGIN_KINDS = [

@@ -30,15 +30,6 @@ const SEVERITY_COLOR: Record<SecurityIncidentSeverity, number> = {
     low: 0x2563eb,
 };
 
-const COOLDOWN_SECONDS_BY_SEVERITY: Record<SecurityIncidentSeverity, number | null> = {
-    critical: 60 * 60,
-    high: 6 * 60 * 60,
-    medium: 24 * 60 * 60,
-    low: null,
-};
-
-const SECRET_SCANNING_REMINDER_SECONDS = 6 * 60 * 60;
-
 const DISCORD_WEBHOOK_RE =
     /^https:\/\/(?:(?:canary|ptb)\.)?discord(?:app)?\.com\/api\/webhooks\/\d{17,22}\/[A-Za-z0-9_-]{20,128}(?:\?thread_id=\d{17,22})?$/;
 
@@ -72,6 +63,11 @@ export function compareSeverity(a: SecurityIncidentSeverity, b: SecurityIncident
     return SEVERITY_RANK[a] - SEVERITY_RANK[b];
 }
 
+/**
+ * Determines whether an incident should trigger a Discord webhook notification.
+ * Notifications fire strictly on initial detection or severity escalation while `open`
+ * (never on periodic repeat cooldowns, and never when `resolved` or `dismissed`).
+ */
 export function shouldNotifyIncident(params: {
     severity: SecurityIncidentSeverity;
     minSeverity: SecurityIncidentSeverity;
@@ -85,32 +81,13 @@ export function shouldNotifyIncident(params: {
     if (SEVERITY_RANK[params.severity] < SEVERITY_RANK[params.minSeverity]) {
         return false;
     }
-    if (params.status === "resolved" || params.status === "false_positive") {
+    if (params.status === "resolved" || params.status === "dismissed") {
         return false;
     }
     if (params.escalated) {
         return true;
     }
-    if (params.status === "acknowledged") {
-        return false;
-    }
-    if (params.lastNotifiedAtSec === null || params.lastNotifiedAtSec <= 0) {
-        return true;
-    }
-    if (params.category === "supply_chain") {
-        const lowerFp = params.fingerprint?.toLowerCase() ?? "";
-        if (lowerFp.startsWith("cve:")) {
-            return false;
-        }
-        if (lowerFp.startsWith("secret:")) {
-            return params.nowSec - params.lastNotifiedAtSec >= SECRET_SCANNING_REMINDER_SECONDS;
-        }
-    }
-    const cooldown = COOLDOWN_SECONDS_BY_SEVERITY[params.severity];
-    if (cooldown === null) {
-        return false;
-    }
-    return params.nowSec - params.lastNotifiedAtSec >= cooldown;
+    return params.lastNotifiedAtSec === null || params.lastNotifiedAtSec <= 0;
 }
 
 function clampText(raw: string, maxLen: number): string {
@@ -162,6 +139,7 @@ export interface SendAlertOptions {
     fetchImpl?: FetchLike;
     resolved?: boolean;
     test?: boolean;
+    webhookUrl?: string | null;
 }
 
 export async function sendDiscordSecurityAlert(
@@ -169,7 +147,12 @@ export async function sendDiscordSecurityAlert(
     incident: SecurityIncidentItem,
     options?: SendAlertOptions,
 ): Promise<{ sent: boolean; status?: number; error?: string }> {
-    const webhookUrl = readSecurityWebhookUrl(env);
+    const webhookUrl =
+        options?.webhookUrl !== undefined
+            ? isValidDiscordWebhookUrl(options.webhookUrl ?? undefined)
+                ? options.webhookUrl!.trim()
+                : null
+            : readSecurityWebhookUrl(env);
     if (!webhookUrl) {
         return { sent: false, error: "webhook_unconfigured" };
     }

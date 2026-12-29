@@ -268,6 +268,62 @@ describe("Admin chart components", () => {
         }
     });
 
+    test("StackedBarChart formats currency prefix ticks/tooltips and renders <1% for tiny positive shares", async () => {
+        const wrapper = await mountSuspended(StackedBarChart, {
+            global: { stubs: chartStubs },
+            props: {
+                title: "Daily cost",
+                subtitle: "30d · UTC · Core metered",
+                labels: ["Dec 28", "Dec 29"],
+                tooltipLabels: ["Dec 28, 2026 (UTC)", "Dec 29, 2026 (UTC) · Today"],
+                valuePrefix: "$",
+                showLegendShare: true,
+                showPercentInTooltip: true,
+                series: [
+                    { id: "cpu", label: "vCPU", color: "var(--chart-1)", values: [0.02, 0.01] },
+                    {
+                        id: "memory",
+                        label: "Memory",
+                        color: "var(--chart-secondary)",
+                        values: [0.1, 0.05],
+                    },
+                    {
+                        id: "egress",
+                        label: "Network egress",
+                        color: "var(--chart-3)",
+                        values: [0.0004, 0],
+                    },
+                ],
+            },
+        });
+
+        try {
+            const yTickTexts = wrapper.findAll("svg text").map((el) => el.text().trim());
+            expect(yTickTexts).toContain("$0");
+            expect(yTickTexts.some((t) => /^\$0\.\d+$/.test(t))).toBe(true);
+            // Tiny positive egress share (0.0004 / 0.1804 = 0.22%) displays "<1%" in legend.
+            expect(wrapper.text()).toContain("<1%");
+
+            // Initial ArrowRight activates the latest slot (Dec 29 · Today); ArrowLeft moves to Dec 28.
+            const svg = wrapper.find("svg");
+            await svg.trigger("keydown", { key: "ArrowRight" });
+            await nextTick();
+            expect(wrapper.text()).toContain("Dec 29, 2026 (UTC) · Today");
+            expect(wrapper.text()).toContain("$0.06");
+            expect(wrapper.find(".sr-only").text()).toContain("Total $0.06");
+
+            await svg.trigger("keydown", { key: "ArrowLeft" });
+            await nextTick();
+            expect(wrapper.text()).toContain("Dec 28, 2026 (UTC)");
+            expect(wrapper.text()).toContain("$0.12");
+            expect(wrapper.text()).toContain("$0.0004");
+            // Live region announcement also carries the "$" prefix.
+            expect(wrapper.find(".sr-only").text()).toContain("Total $0.12");
+        } finally {
+            wrapper.unmount();
+        }
+    });
+
     test("ActivityHeatmap switches metric peaks and formats sub-24h VC durations without 30m rounding jumps", async () => {
         const activity: AdminDailyActivityResponse = {
             timestamp: "2026-12-26T00:00:00Z",

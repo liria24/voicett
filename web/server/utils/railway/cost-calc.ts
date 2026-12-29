@@ -2,6 +2,7 @@ import { COST_RANGES } from "../../../shared/constants/domain";
 import type {
     CostRange,
     RailwayCostBreakdownItem,
+    RailwayDailyCostItem,
     RailwayDeploymentInfo,
     RailwayMetricPoint,
     RailwayMetricSeries,
@@ -75,6 +76,7 @@ const RANGE_SAMPLE_RATE_SECONDS: Record<CostRange, number> = {
 
 export interface CachedProjectMeta {
     fetched_at: string;
+    workspace_id?: string | null;
     plan: string | null;
     base_plan_usd: number;
     included_credit_usd: number | null;
@@ -153,6 +155,10 @@ export function parseProjectBillingMeta(
             ? projectRaw.createdAt
             : null;
     const workspace = isRecord(projectRaw.workspace) ? projectRaw.workspace : null;
+    const workspaceId =
+        workspace && typeof workspace.id === "string" && workspace.id.trim().length > 0
+            ? workspace.id.trim()
+            : null;
     const plan =
         workspace && typeof workspace.plan === "string" && workspace.plan.trim().length > 0
             ? workspace.plan.trim().toUpperCase()
@@ -179,6 +185,7 @@ export function parseProjectBillingMeta(
 
     return {
         fetched_at: fetchedAt,
+        workspace_id: workspaceId,
         plan,
         base_plan_usd: resolvePlanBaseUsd(plan),
         included_credit_usd: resolvePlanCreditUsd(plan, workspace?.subscriptionPlanLimit),
@@ -454,4 +461,243 @@ export function windowMsForRange(range: CostRange): number {
 
 export function sampleRateForRange(range: CostRange): number {
     return RANGE_SAMPLE_RATE_SECONDS[range];
+}
+
+export const DAILY_COST_DAYS = 30;
+const MINUTES_PER_DAY = 24 * 60;
+
+export interface DailyCostWindowUtc {
+    startIso: string;
+    endIso: string;
+    dayKeys: string[];
+}
+
+export function buildDailyCostWindowUtc(nowMs: number, days = DAILY_COST_DAYS): DailyCostWindowUtc {
+    const safeDays = Math.max(1, Math.min(90, Math.floor(days)));
+    const todayDate = new Date(nowMs);
+    const todayStartMs = Date.UTC(
+        todayDate.getUTCFullYear(),
+        todayDate.getUTCMonth(),
+        todayDate.getUTCDate(),
+        0,
+        0,
+        0,
+    );
+    const startMs = todayStartMs - (safeDays - 1) * DAY_MS;
+    const dayKeys: string[] = [];
+    for (let i = 0; i < safeDays; i++) {
+        dayKeys.push(new Date(startMs + i * DAY_MS).toISOString().slice(0, 10));
+    }
+    return {
+        startIso: new Date(startMs).toISOString(),
+        endIso: new Date(nowMs).toISOString(),
+        dayKeys,
+    };
+}
+
+interface MutableDailyCostBucket {
+    cpu: number;
+    memory: number;
+    disk: number;
+    egress: number;
+}
+
+function createDailyBuckets(dayKeys: readonly string[]): Map<string, MutableDailyCostBucket> {
+    const map = new Map<string, MutableDailyCostBucket>();
+    for (const day of dayKeys) {
+        map.set(day, { cpu: 0, memory: 0, disk: 0, egress: 0 });
+    }
+    return map;
+}
+
+function finalizeDailyBuckets(
+    dayKeys: readonly string[],
+    buckets: Map<string, MutableDailyCostBucket>,
+): RailwayDailyCostItem[] {
+    return dayKeys.map((day) => {
+        const b = buckets.get(day) ?? { cpu: 0, memory: 0, disk: 0, egress: 0 };
+        const cpu = roundUsd(Math.max(0, b.cpu));
+        const memory = roundUsd(Math.max(0, b.memory));
+        const disk = roundUsd(Math.max(0, b.disk));
+        const egress = roundUsd(Math.max(0, b.egress));
+        return {
+            day,
+            cpu_usd: cpu,
+            memory_usd: memory,
+            disk_usd: disk,
+            egress_usd: egress,
+            total_usd: roundUsd(cpu + memory + disk + egress),
+        };
+    });
+}
+
+function toUtcDayKeyFromTimestamp(rawTs: unknown): string | null {
+    if (typeof rawTs === "number" && Number.isFinite(rawTs) && rawTs > 0) {
+        const ms = rawTs > 1e11 ? rawTs : rawTs * 1000;
+        return new Date(ms).toISOString().slice(0, 10);
+    }
+    if (typeof rawTs === "string") {
+        const parsed = Date.parse(rawTs);
+        if (Number.isFinite(parsed)) {
+            return new Date(parsed).toISOString().slice(0, 10);
+        }
+    }
+    return null;
+}
+
+function extractRailqlResourceLabel(labelsRaw: unknown): string | null {
+    if (Array.isArray(labelsRaw)) {
+        for (const item of labelsRaw) {
+            if (isRecord(item) && item.key === "resource" && typeof item.value === "string") {
+                return item.value.trim().toLowerCase();
+            }
+        }
+        return null;
+    }
+    if (isRecord(labelsRaw) && typeof labelsRaw.resource === "string") {
+        return labelsRaw.resource.trim().toLowerCase();
+    }
+    return null;
+}
+
+/**
+ * Parses daily resource-cost series returned by Railway's `railqlQuery`
+ * (`metric railway.cost{project=...} | sum by resource`, `stepSeconds: 86400`).
+ */
+export function parseDailyCostsFromRailql(
+    raw: unknown,
+    dayKeys: readonly string[],
+): RailwayDailyCostItem[] {
+    if (
+        !isRecord(raw) ||
+        !Array.isArray(raw.timestamps) ||
+        raw.timestamps.length === 0 ||
+        !Array.isArray(raw.series)
+    ) {
+        return [];
+    }
+    const buckets = createDailyBuckets(dayKeys);
+    const tsDayKeys = raw.timestamps.map((ts) => toUtcDayKeyFromTimestamp(ts));
+    let matchedAny = false;
+
+    for (const entry of raw.series) {
+        if (!isRecord(entry) || !Array.isArray(entry.values)) {
+            continue;
+        }
+        const resource = extractRailqlResourceLabel(entry.labels);
+        if (
+            resource !== "cpu" &&
+            resource !== "memory" &&
+            resource !== "disk" &&
+            resource !== "egress"
+        ) {
+            continue;
+        }
+        const len = Math.min(tsDayKeys.length, entry.values.length);
+        for (let i = 0; i < len; i++) {
+            const dayKey = tsDayKeys[i];
+            if (!dayKey) {
+                continue;
+            }
+            const bucket = buckets.get(dayKey);
+            if (!bucket) {
+                continue;
+            }
+            const val = readNumber(entry.values[i]);
+            if (val > 0) {
+                bucket[resource] += val;
+            }
+            matchedAny = true;
+        }
+    }
+
+    if (!matchedAny) {
+        return [];
+    }
+    return finalizeDailyBuckets(dayKeys, buckets);
+}
+
+/**
+ * Fallback parser converting Railway `metrics(projectId, sampleRateSeconds: 86400, ...)`
+ * resource averages into daily USD estimates when workspace-scoped RailQL is unavailable.
+ */
+export function parseDailyCostsFromMetrics(
+    raw: unknown,
+    dayKeys: readonly string[],
+    nowMs: number,
+): RailwayDailyCostItem[] {
+    if (!Array.isArray(raw) || raw.length === 0) {
+        return [];
+    }
+    const buckets = createDailyBuckets(dayKeys);
+    const todayKey = dayKeys.at(-1);
+    const todayStartMs = todayKey ? Date.parse(`${todayKey}T00:00:00Z`) : Number.NaN;
+    const todayMinutes = Number.isFinite(todayStartMs)
+        ? Math.max(1, Math.min(MINUTES_PER_DAY, (nowMs - todayStartMs) / 60_000))
+        : MINUTES_PER_DAY;
+    let matchedAny = false;
+
+    for (const item of raw) {
+        if (
+            !isRecord(item) ||
+            typeof item.measurement !== "string" ||
+            !Array.isArray(item.values)
+        ) {
+            continue;
+        }
+        const unitMeta = RAILWAY_UNIT_META[item.measurement];
+        if (!unitMeta || unitMeta.usdPerUnit <= 0) {
+            continue;
+        }
+        const targetKey: keyof MutableDailyCostBucket | null =
+            item.measurement === "CPU_USAGE"
+                ? "cpu"
+                : item.measurement === "MEMORY_USAGE_GB"
+                  ? "memory"
+                  : item.measurement === "DISK_USAGE_GB"
+                    ? "disk"
+                    : item.measurement === "NETWORK_TX_GB"
+                      ? "egress"
+                      : null;
+        if (!targetKey) {
+            continue;
+        }
+
+        // Group raw points by UTC day so multiple samples in the same day average cleanly.
+        const daySum = new Map<string, { sum: number; count: number }>();
+        for (const pt of item.values) {
+            if (!isRecord(pt)) {
+                continue;
+            }
+            const dayKey = toUtcDayKeyFromTimestamp(pt.ts);
+            if (!dayKey || !buckets.has(dayKey)) {
+                continue;
+            }
+            const val = Math.max(0, readNumber(pt.value));
+            const prev = daySum.get(dayKey) ?? { sum: 0, count: 0 };
+            prev.sum += val;
+            prev.count += 1;
+            daySum.set(dayKey, prev);
+            matchedAny = true;
+        }
+
+        for (const [dayKey, agg] of daySum) {
+            const bucket = buckets.get(dayKey);
+            if (!bucket || agg.count <= 0) {
+                continue;
+            }
+            const minutes = dayKey === todayKey ? todayMinutes : MINUTES_PER_DAY;
+            if (item.measurement === "NETWORK_TX_GB") {
+                bucket.egress += agg.sum * unitMeta.usdPerUnit;
+            } else {
+                const avgLevel = agg.sum / agg.count;
+                bucket[targetKey] += avgLevel * minutes * unitMeta.usdPerUnit;
+            }
+        }
+    }
+
+    if (!matchedAny) {
+        return [];
+    }
+    return finalizeDailyBuckets(dayKeys, buckets);
 }

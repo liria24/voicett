@@ -84,6 +84,7 @@ const adminTabs = computed<AdminTabItem<WorkspaceTab>[]>(() =>
         title="Source Control"
         :loading="isLoading"
         :last-updated="lastUpdated"
+        :flush="true"
         @refresh="refreshAll(true)"
     >
         <template #controls>
@@ -96,34 +97,54 @@ const adminTabs = computed<AdminTabItem<WorkspaceTab>[]>(() =>
             />
         </template>
 
-        <UAlert
+        <div
             v-if="errorMessage"
-            color="error"
-            variant="subtle"
-            icon="i-ph-warning-circle"
-            :description="errorMessage"
-            class="mb-6"
-        />
+            role="alert"
+            class="flex items-start gap-3 border-b border-neutral-200 bg-neutral-50/70 px-4 py-3 text-[13px]/5 text-neutral-900 sm:px-6 dark:border-neutral-800 dark:bg-neutral-900/50 dark:text-neutral-100"
+        >
+            <UIcon
+                name="i-ph-warning-circle"
+                class="mt-0.5 size-4 shrink-0 text-rose-600 dark:text-rose-400"
+            />
+            <span class="min-w-0 flex-1">{{ errorMessage }}</span>
+        </div>
 
-        <UAlert
+        <div
             v-else-if="activeSnapshot && !activeSnapshot.configured"
-            color="neutral"
-            variant="outline"
-            icon="i-ph-info"
-            title="Source Control not configured."
-            description="Configure a GitHub App via FORGES_GITHUB_APP_ID, FORGES_GITHUB_PRIVATE_KEY, and FORGES_GITHUB_INSTALLATION_ID to enable Source Control."
-            class="mb-6"
-        />
+            role="status"
+            class="flex items-start gap-3 border-b border-neutral-200 bg-neutral-50/70 px-4 py-3 text-[13px]/5 text-neutral-900 sm:px-6 dark:border-neutral-800 dark:bg-neutral-900/50 dark:text-neutral-100"
+        >
+            <UIcon
+                name="i-ph-info"
+                class="mt-0.5 size-4 shrink-0 text-neutral-500 dark:text-neutral-400"
+            />
+            <div class="min-w-0 flex-1">
+                <p class="font-medium text-neutral-950 dark:text-white">
+                    Source Control not configured.
+                </p>
+                <p class="text-[12px]/4 text-neutral-600 dark:text-neutral-400">
+                    Configure a GitHub App via FORGES_GITHUB_APP_ID, FORGES_GITHUB_PRIVATE_KEY, and
+                    FORGES_GITHUB_INSTALLATION_ID to enable Source Control.
+                </p>
+            </div>
+        </div>
 
-        <UAlert
+        <div
             v-else-if="activeSnapshot?.error"
-            color="warning"
-            variant="subtle"
-            icon="i-ph-warning"
-            title="Partial repository data."
-            :description="activeSnapshot.error"
-            class="mb-6"
-        />
+            role="status"
+            class="flex items-start gap-3 border-b border-neutral-200 bg-neutral-50/70 px-4 py-3 text-[13px]/5 text-neutral-900 sm:px-6 dark:border-neutral-800 dark:bg-neutral-900/50 dark:text-neutral-100"
+        >
+            <UIcon
+                name="i-ph-warning"
+                class="mt-0.5 size-4 shrink-0 text-amber-600 dark:text-amber-400"
+            />
+            <div class="min-w-0 flex-1">
+                <p class="font-medium text-neutral-950 dark:text-white">Partial repository data.</p>
+                <p class="text-[12px]/4 text-neutral-600 dark:text-neutral-400">
+                    {{ activeSnapshot.error }}
+                </p>
+            </div>
+        </div>
 
         <AdminSourceControlRepoHealthStrip
             :repos="repoSummaries"
@@ -133,6 +154,7 @@ const adminTabs = computed<AdminTabItem<WorkspaceTab>[]>(() =>
             :error-message="errorMessage"
             :alert-count-by-repo="alertCountByRepo"
             :outdated-count-by-repo="outdatedCountByRepo"
+            :flush="true"
             @select-repo="toggleRepoSelection($event)"
         />
 
@@ -142,7 +164,9 @@ const adminTabs = computed<AdminTabItem<WorkspaceTab>[]>(() =>
             :tabs="adminTabs"
             label="Source Control views"
             id-prefix="sc"
-            class="mt-6 flex-1"
+            :flush="true"
+            body-class="p-4 sm:p-6"
+            min-height-class="min-h-0"
         >
             <template #controls>
                 <SegmentedControl

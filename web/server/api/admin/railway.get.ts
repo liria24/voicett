@@ -8,6 +8,7 @@ export default defineAdminApiHandler(async ({ env, refresh, query, waitUntil }) 
     return fetchRailwayCostSnapshot(env, {
         range,
         includeMetrics,
+        includeDailyCosts: includeMetrics,
         refresh,
         waitUntil,
     });

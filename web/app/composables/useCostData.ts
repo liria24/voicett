@@ -14,11 +14,10 @@ import {
     buildCoreCostChartModel,
     buildCoreSectionMeta,
     buildCoreUsageSummary,
+    buildDailyCostChartModel,
     buildMonthlyBillSummary,
     buildWebCostChartModel,
     buildWebSectionMeta,
-    countCoreRecentDeploys30d,
-    countWebRecentDeploys30d,
 } from "~/utils/cost-view-models";
 import type { CoreChartMode } from "~/utils/cost-view-models";
 
@@ -438,11 +437,6 @@ export function useCostData() {
     const quotaPeakSummary = computed(() => computeQuotaPeakSummary(core.value, web.value));
 
     const coreCostDrivers = computed(() => computeCoreCostDrivers(core.value?.breakdown ?? []));
-    const coreRecentDeploys30d = computed(() => countCoreRecentDeploys30d(core.value));
-    const webRecentDeploys30d = computed(() => countWebRecentDeploys30d(web.value));
-    const coreDeploymentHealthy = computed(
-        () => core.value?.latest_deployment?.status.toUpperCase() === "SUCCESS",
-    );
     const coreSectionMeta = computed(() => buildCoreSectionMeta(core.value));
     const webSectionMeta = computed(() => buildWebSectionMeta(web.value));
 
@@ -458,6 +452,23 @@ export function useCostData() {
             (import.meta.server || fetchTask.loading.value || !coreAttempted.value) &&
             (activeCoreRange.value === null || activeCoreRange.value.metrics.length === 0),
     );
+    const dailyCostSource = computed<RailwayCostSnapshot | null>(() => {
+        if (core.value?.daily_costs !== undefined) {
+            return core.value;
+        }
+        for (const snap of Object.values(railwayByRange.value)) {
+            if (snap?.daily_costs !== undefined) {
+                return snap;
+            }
+        }
+        return core.value;
+    });
+    const dailyCostPending = computed(
+        () =>
+            (import.meta.server || fetchTask.loading.value || !coreAttempted.value) &&
+            (dailyCostSource.value?.daily_costs === undefined ||
+                dailyCostSource.value.daily_costs.length === 0),
+    );
     const webPending = computed(
         () =>
             web.value === null &&
@@ -469,6 +480,13 @@ export function useCostData() {
             (import.meta.server || fetchTask.loading.value || !webAttempted.value) &&
             (activeWebRange.value === null ||
                 (activeWebRange.value.configured && activeWebRange.value.metrics.length === 0)),
+    );
+
+    const dailyCostChart = computed(() =>
+        buildDailyCostChartModel({
+            core: dailyCostSource.value,
+            pending: dailyCostPending.value,
+        }),
     );
 
     const coreChart = computed(() =>
@@ -507,13 +525,11 @@ export function useCostData() {
         coreUsageCard,
         burnPaceSummary,
         quotaPeakSummary,
+        dailyCostChart,
         coreSectionMeta,
         webSectionMeta,
-        coreDeploymentHealthy,
-        coreRecentDeploys30d,
         coreCostDrivers,
         coreChart,
-        webRecentDeploys30d,
         webChart,
         corePending,
         webPending,

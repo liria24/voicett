@@ -3,13 +3,37 @@ import { describe, expect, test } from "vitest";
 import {
     extractIncidentHighlights,
     formatIncidentEvidenceEntries,
+    formatIncidentStatus,
     formatSecurityCategory,
+    incidentStatusAriaLabel,
+    incidentStatusIcon,
+    incidentStatusIconClass,
     normalizeIncidentTitle,
 } from "../app/utils/security-styles";
 
 describe("security-styles", () => {
     test("formats supply_chain category in sentence case", () => {
         expect(formatSecurityCategory("supply_chain")).toBe("Supply chain");
+    });
+
+    test("formats 3-state incident statuses and unified severity-colored status icons", () => {
+        expect(formatIncidentStatus("open")).toBe("Open");
+        expect(formatIncidentStatus("resolved")).toBe("Resolved");
+        expect(formatIncidentStatus("dismissed")).toBe("Dismissed");
+
+        expect(incidentStatusIcon("open")).toBe("i-ph-record");
+        expect(incidentStatusIcon("resolved")).toBe("i-ph-check-circle");
+        expect(incidentStatusIcon("dismissed")).toBe("i-ph-prohibit");
+
+        expect(incidentStatusIconClass("open", "critical")).toContain("text-rose-600");
+        expect(incidentStatusIconClass("open", "medium")).toContain("text-amber-500");
+        expect(incidentStatusIconClass("open", "low")).toContain("text-neutral-500");
+        expect(incidentStatusIconClass("resolved", "critical")).toContain("text-emerald-600");
+        expect(incidentStatusIconClass("dismissed", "critical")).toContain("text-neutral-400");
+
+        expect(incidentStatusAriaLabel("open", "high")).toBe("Open (High)");
+        expect(incidentStatusAriaLabel("resolved", "high")).toBe("Resolved");
+        expect(incidentStatusAriaLabel("dismissed", "low")).toBe("Dismissed");
     });
 
     test("normalizes legacy duplicated supply-chain titles cleanly", () => {
@@ -52,6 +76,7 @@ describe("security-styles", () => {
             repo: "liry24/voicevox_core",
             source: "osv",
             metered_monthly_usd: 4.6,
+            route_kind: "admin_api",
             url: "https://osv.dev/vulnerability/GHSA-m665-v7pm-7grj",
             user_agent: "https://evil.example/phish",
             bad_url: "javascript:alert(1)",
@@ -59,6 +84,11 @@ describe("security-styles", () => {
 
         expect(entries.find((e) => e.key === "repo")).toMatchObject({
             label: "Repository",
+            mono: true,
+        });
+        expect(entries.find((e) => e.key === "route_kind")).toMatchObject({
+            label: "Route boundary",
+            value: "admin_api",
             mono: true,
         });
         expect(entries.find((e) => e.key === "source")?.value).toBe("OSV.dev");

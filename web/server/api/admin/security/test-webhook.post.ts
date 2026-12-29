@@ -1,16 +1,19 @@
 import { createAdminHttpError, defineAdminApiHandler } from "../../../utils/admin-api";
 import { scheduleWaitUntil } from "../../../utils/runtime-env";
-import { recordSecurityEvent } from "../../../utils/security-store";
-import { readSecurityWebhookUrl, sendDiscordSecurityAlert } from "../../../utils/security/notifier";
+import {
+    recordSecurityEvent,
+    resolveSecurityAlertDeliveryTarget,
+} from "../../../utils/security-store";
+import { sendDiscordSecurityAlert } from "../../../utils/security/notifier";
 
 export default defineAdminApiHandler(
     async ({ event, env, owner }) => {
-        const webhookUrl = readSecurityWebhookUrl(env);
-        if (!webhookUrl) {
+        const delivery = await resolveSecurityAlertDeliveryTarget(env, { event });
+        if (!delivery.webhookUrl) {
             throw createAdminHttpError(
                 400,
                 "webhook_unconfigured",
-                "SECURITY_WEBHOOK_URL is not configured or invalid.",
+                "Security alert webhook is not configured. Configure a Discord webhook URL in Settings -> Security alerts.",
             );
         }
 
@@ -33,7 +36,7 @@ export default defineAdminApiHandler(
                 first_seen_at: nowIso,
                 last_seen_at: nowIso,
             },
-            { test: true },
+            { test: true, webhookUrl: delivery.webhookUrl },
         );
 
         scheduleWaitUntil(
@@ -62,7 +65,7 @@ export default defineAdminApiHandler(
                 friendlyMessage = "Unable to connect to Discord webhook. Please try again later.";
             } else if (result.status === 401 || result.status === 403 || result.status === 404) {
                 friendlyMessage =
-                    "Discord rejected the configured webhook URL. Verify SECURITY_WEBHOOK_URL.";
+                    "Discord rejected the configured webhook URL. Verify the webhook destination in Settings.";
             } else if (result.status === 429) {
                 friendlyMessage =
                     "Discord webhook is currently rate-limited. Please retry shortly.";

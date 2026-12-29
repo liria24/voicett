@@ -105,6 +105,7 @@ describe.runIf(process.env.VOICETT_TEST_BUILT_WORKER === "true")("built Worker",
             "/api/admin/cloudflare",
             "/api/admin/source-control",
             "/api/admin/security",
+            "/api/admin/security/alert-config",
             "/api/admin/infra",
             "/api/admin/infra/logs",
             "/api/admin/infra/logs/stream",
@@ -126,11 +127,18 @@ describe.runIf(process.env.VOICETT_TEST_BUILT_WORKER === "true")("built Worker",
             const flagRes = await app.server.fetch("/api/admin/flags/prewarm.typing", { method });
             expect(flagRes.status, `${method} /api/admin/flags/prewarm.typing`).toBe(401);
             await flagRes.body?.cancel();
+
+            const alertConfigRes = await app.server.fetch("/api/admin/security/alert-config", {
+                method,
+            });
+            expect(alertConfigRes.status, `${method} /api/admin/security/alert-config`).toBe(401);
+            await alertConfigRes.body?.cancel();
         }
         for (const postPath of [
             "/api/admin/changelog/generate",
             "/api/admin/changelog/resync",
             "/api/admin/official-server/test-review",
+            "/api/admin/security/test-webhook",
         ]) {
             const res = await app.server.fetch(postPath, { method: "POST" });
             expect(res.status, `POST ${postPath}`).toBe(401);

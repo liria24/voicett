@@ -39,9 +39,8 @@ function makeSecurityCounts(
             open_high: counts.open_high,
             open_medium: counts.open_medium ?? 0,
             open_low: counts.open_low ?? 0,
-            acknowledged_total: 2,
             resolved_total: 10,
-            false_positive_total: 1,
+            dismissed_total: 1,
         },
     };
 }
@@ -136,20 +135,19 @@ describe("loadAdminNavBadges", () => {
         expect(warnSpy).toHaveBeenCalled();
 
         // Fresh snapshot cache entry -> reused without touching D1.
-        securitySnapshotCache.set("active:5:0:0", {
+        securitySnapshotCache.set("open:5:0:0", {
             expiresAtMs: Date.now() + 60_000,
             snapshot: {
                 timestamp: "2026-12-25T04:00:00Z",
-                status_filter: "active",
+                status_filter: "open",
                 counts: {
                     open_total: 7,
                     open_critical: 1,
                     open_high: 2,
                     open_medium: 3,
                     open_low: 1,
-                    acknowledged_total: 0,
                     resolved_total: 0,
-                    false_positive_total: 0,
+                    dismissed_total: 0,
                 },
                 events_24h: 0,
                 monitor: {

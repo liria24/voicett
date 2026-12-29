@@ -16,9 +16,15 @@ const props = withDefaults(
         saving: boolean;
         resetting: boolean;
         syncVersion?: number;
+        errorMessage?: string | null;
+        warningMessage?: string | null;
+        successMessage?: string | null;
     }>(),
     {
         syncVersion: 0,
+        errorMessage: null,
+        warningMessage: null,
+        successMessage: null,
     },
 );
 
@@ -174,9 +180,56 @@ function handleSubmit(): void {
 </script>
 
 <template>
-    <div class="grid grid-cols-1 gap-6 xl:grid-cols-[minmax(0,1fr)_22rem] xl:items-start">
-        <form class="space-y-4" @submit.prevent="handleSubmit">
-            <AdminCard title="Bot presence" micro-subtitle="Discord">
+    <div
+        class="grid flex-1 grid-cols-1 xl:grid-cols-[minmax(0,1fr)_22rem] xl:divide-x xl:divide-neutral-200 dark:xl:divide-neutral-800"
+    >
+        <form class="flex flex-col justify-between p-4 sm:p-6" @submit.prevent="handleSubmit">
+            <div class="space-y-5">
+                <div class="flex flex-wrap items-baseline justify-between gap-2">
+                    <div>
+                        <h2 class="text-[15px]/6 font-semibold text-neutral-950 dark:text-white">
+                            Bot presence
+                        </h2>
+                        <p class="mt-0.5 text-[13px]/5 text-neutral-500 dark:text-neutral-400">
+                            Configure the Discord online status and activity line shown across all
+                            servers.
+                        </p>
+                    </div>
+                    <span class="text-micro text-neutral-500 dark:text-neutral-400">Discord</span>
+                </div>
+
+                <UAlert
+                    v-if="props.errorMessage"
+                    color="error"
+                    variant="subtle"
+                    icon="i-ph-warning-circle"
+                    :description="props.errorMessage"
+                />
+                <UAlert
+                    v-else-if="props.warningMessage"
+                    color="warning"
+                    variant="subtle"
+                    icon="i-ph-warning"
+                    title="Saved with pending Discord sync."
+                    :description="props.warningMessage"
+                />
+                <UAlert
+                    v-else-if="props.successMessage"
+                    color="success"
+                    variant="subtle"
+                    icon="i-ph-check-circle"
+                    :description="props.successMessage"
+                />
+
+                <UAlert
+                    v-if="props.data && !props.data.discord_connected && !props.warningMessage"
+                    color="warning"
+                    variant="subtle"
+                    icon="i-ph-plugs"
+                    title="Discord gateway is currently offline."
+                    description="Changes are still saved to the database and will apply automatically once the bot reconnects."
+                />
+
                 <div v-if="props.loading && !props.data" class="space-y-4" aria-hidden="true">
                     <USkeleton class="h-8 w-72 rounded-lg" />
                     <USkeleton class="h-8 w-full rounded-lg" />
@@ -277,10 +330,10 @@ function handleSubmit(): void {
                         </div>
                     </div>
                 </div>
-            </AdminCard>
+            </div>
 
             <div
-                class="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-neutral-200 bg-white px-4 py-3.5 sm:px-5 dark:border-neutral-800 dark:bg-neutral-950"
+                class="mt-6 flex flex-wrap items-center justify-between gap-3 border-t border-neutral-200 pt-4 dark:border-neutral-800"
             >
                 <div class="flex flex-wrap items-center gap-2">
                     <UButton
@@ -329,18 +382,22 @@ function handleSubmit(): void {
             </div>
         </form>
 
-        <div class="xl:sticky xl:top-6">
-            <AdminSettingsPresencePreview
-                :status="normalizedDraft.status"
-                :activity-type="normalizedDraft.activity_type"
-                :activity-text="normalizedDraft.activity_text"
-                :is-default="Boolean(props.data?.is_default)"
-                :discord-connected="Boolean(props.data?.discord_connected)"
-                :pending-sync="Boolean(props.data?.pending_sync)"
-                :dirty="isDirty"
-                :updated-at="props.data?.updated_at"
-                :loading="props.loading && !props.data"
-            />
+        <div
+            class="border-t border-neutral-200 bg-neutral-50/50 p-4 sm:p-6 xl:border-t-0 dark:border-neutral-800 dark:bg-neutral-900/30"
+        >
+            <div class="xl:sticky xl:top-6">
+                <AdminSettingsPresencePreview
+                    :status="normalizedDraft.status"
+                    :activity-type="normalizedDraft.activity_type"
+                    :activity-text="normalizedDraft.activity_text"
+                    :is-default="Boolean(props.data?.is_default)"
+                    :discord-connected="Boolean(props.data?.discord_connected)"
+                    :pending-sync="Boolean(props.data?.pending_sync)"
+                    :dirty="isDirty"
+                    :updated-at="props.data?.updated_at"
+                    :loading="props.loading && !props.data"
+                />
+            </div>
         </div>
     </div>
 </template>

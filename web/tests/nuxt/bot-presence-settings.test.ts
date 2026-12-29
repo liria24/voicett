@@ -85,8 +85,24 @@ const USkeletonStub = defineComponent({
     },
 });
 
+const UAlertStub = defineComponent({
+    name: "UAlert",
+    props: {
+        title: { type: String, default: undefined },
+        description: { type: String, default: undefined },
+    },
+    setup(props) {
+        return () =>
+            h("div", { role: "alert" }, [
+                props.title ? h("p", props.title) : null,
+                props.description ? h("p", props.description) : null,
+            ]);
+    },
+});
+
 const globalConfig = {
     stubs: {
+        UAlert: UAlertStub,
         UButton: UButtonStub,
         UInput: UInputStub,
         USelect: USelectStub,

@@ -112,6 +112,8 @@ export function getRuntimeEnv(eventOrRequest?: object): EnvRecord {
     setDefined(out, "FORGES_GITHUB_REPOS", s.github.repos);
     setDefined(out, "FORGES_GITHUB_READ_ONLY", s.github.readOnly);
 
+    setDefined(out, "SECURITY_CONFIG_SEAL_SECRET", s.security.configSealSecret);
+    setDefined(out, "SECURITY_CONFIG_SEAL_SECRET_PREVIOUS", s.security.configSealSecretPrevious);
     setDefined(out, "SECURITY_WEBHOOK_URL", s.security.webhookUrl);
     setDefined(out, "SECURITY_ALERT_MIN_SEVERITY", s.security.alertMinSeverity);
     setDefined(

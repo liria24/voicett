@@ -12,7 +12,6 @@ useHead({
 const {
     selectedRange,
     coreChartMode,
-    timeZone,
     errorMessage,
     loading,
     lastUpdated,
@@ -22,13 +21,11 @@ const {
     coreUsageCard,
     burnPaceSummary,
     quotaPeakSummary,
+    dailyCostChart,
     coreSectionMeta,
     webSectionMeta,
-    coreDeploymentHealthy,
-    coreRecentDeploys30d,
     coreCostDrivers,
     coreChart,
-    webRecentDeploys30d,
     webChart,
     corePending,
     webPending,
@@ -119,13 +116,36 @@ const {
             />
         </StatGrid>
 
+        <div v-if="corePending || !core || core.configured" class="mt-6">
+            <StackedBarChart
+                title="Daily cost"
+                :subtitle="dailyCostChart.subtitle"
+                :labels="dailyCostChart.labels"
+                :tooltip-labels="dailyCostChart.tooltipLabels"
+                :series="dailyCostChart.series"
+                value-prefix="$"
+                empty-value-label="No metered spend recorded"
+                :kpis="dailyCostChart.kpis"
+                :expected-kpis="3"
+                :show-percent-in-tooltip="true"
+                :show-legend-share="true"
+                :tooltip-footnotes="dailyCostChart.tooltipFootnotes"
+                :aspect-width="1040"
+                :height="210"
+                :loading="dailyCostChart.pending"
+            >
+                <template v-if="dailyCostChart.creditPaceLabel" #controls>
+                    <span class="text-[12px]/4 tabular-nums text-neutral-500 dark:text-neutral-400">
+                        {{ dailyCostChart.creditPaceLabel }}
+                    </span>
+                </template>
+            </StackedBarChart>
+        </div>
+
         <AdminCostCoreCostSection
             v-model:chart-mode="coreChartMode"
             :core="core"
-            :time-zone="timeZone"
             :section-meta="coreSectionMeta"
-            :deployment-healthy="coreDeploymentHealthy"
-            :recent-deploys-30d="coreRecentDeploys30d"
             :pending="corePending"
             :cost-drivers="coreCostDrivers"
             :chart="coreChart"
@@ -133,9 +153,7 @@ const {
 
         <AdminCostWebCostSection
             :web="web"
-            :time-zone="timeZone"
             :section-meta="webSectionMeta"
-            :recent-deploys-30d="webRecentDeploys30d"
             :pending="webPending"
             :chart="webChart"
         />

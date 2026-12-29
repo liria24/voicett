@@ -369,323 +369,336 @@ const readinessRows = computed<ReadinessRow[]>(() => {
 </script>
 
 <template>
-    <div class="space-y-4">
-        <UAlert
-            v-if="props.errorMessage"
-            color="error"
-            variant="subtle"
-            icon="i-ph-warning-circle"
-            :description="props.errorMessage"
-        />
-        <UAlert
-            v-else-if="props.successMessage"
-            color="success"
-            variant="subtle"
-            icon="i-ph-check-circle"
-            :description="props.successMessage"
-        />
-
-        <div class="grid grid-cols-1 gap-6 xl:grid-cols-[minmax(0,1fr)_22rem] xl:items-start">
-            <form class="space-y-4" @submit.prevent="handleSubmit">
-                <AdminCard title="Official Discord server" micro-subtitle="Changelog delivery">
-                    <div v-if="props.loading && !props.data" class="space-y-4" aria-hidden="true">
-                        <USkeleton class="h-14 w-full rounded-lg" />
-                        <USkeleton class="h-8 w-full rounded-lg" />
-                        <USkeleton class="h-8 w-56 rounded-lg" />
+    <div
+        class="grid flex-1 grid-cols-1 xl:grid-cols-[minmax(0,1fr)_22rem] xl:divide-x xl:divide-neutral-200 dark:xl:divide-neutral-800"
+    >
+        <form class="flex flex-col justify-between p-4 sm:p-6" @submit.prevent="handleSubmit">
+            <div class="space-y-5">
+                <div class="flex flex-wrap items-baseline justify-between gap-2">
+                    <div>
+                        <h2 class="text-[15px]/6 font-semibold text-neutral-950 dark:text-white">
+                            Official Discord server
+                        </h2>
+                        <p class="mt-0.5 text-[13px]/5 text-neutral-500 dark:text-neutral-400">
+                            Connect the support server used for owner draft reviews and public
+                            release announcements.
+                        </p>
                     </div>
+                    <span class="text-micro text-neutral-500 dark:text-neutral-400">
+                        Changelog delivery
+                    </span>
+                </div>
 
-                    <div v-else class="space-y-5">
-                        <div class="flex flex-wrap items-center justify-between gap-3">
-                            <div v-if="activeGuild" class="flex min-w-0 items-center gap-3">
-                                <UAvatar
-                                    :src="activeGuild.icon_url"
-                                    :alt="activeGuild.name"
-                                    size="md"
-                                />
-                                <div class="min-w-0">
-                                    <p
-                                        class="truncate text-[14px]/5 font-semibold text-neutral-950 dark:text-white"
-                                    >
-                                        {{ activeGuild.name }}
-                                    </p>
-                                    <p
-                                        class="mt-0.5 flex flex-wrap items-center gap-x-2 text-[12px]/4 text-neutral-500 dark:text-neutral-400"
-                                    >
-                                        <code class="font-id">{{ activeGuild.id }}</code>
-                                        <span aria-hidden="true">·</span>
-                                        <span class="tabular-nums">
-                                            {{ formatNumber(activeGuild.member_count) }} members
-                                        </span>
-                                        <span aria-hidden="true">·</span>
-                                        <span>{{
-                                            formatRoleLabel(activeGuild.permission_role)
-                                        }}</span>
-                                    </p>
-                                </div>
-                            </div>
+                <UAlert
+                    v-if="props.errorMessage"
+                    color="error"
+                    variant="subtle"
+                    icon="i-ph-warning-circle"
+                    :description="props.errorMessage"
+                />
+                <UAlert
+                    v-else-if="props.successMessage"
+                    color="success"
+                    variant="subtle"
+                    icon="i-ph-check-circle"
+                    :description="props.successMessage"
+                />
 
-                            <div v-else-if="selectedGuildId" class="min-w-0">
+                <div v-if="props.loading && !props.data" class="space-y-4" aria-hidden="true">
+                    <USkeleton class="h-14 w-full rounded-lg" />
+                    <USkeleton class="h-8 w-full rounded-lg" />
+                    <USkeleton class="h-8 w-56 rounded-lg" />
+                </div>
+
+                <div v-else class="space-y-5">
+                    <div
+                        class="flex flex-wrap items-center justify-between gap-3 rounded-lg border border-neutral-200 bg-neutral-50/70 px-3.5 py-3 dark:border-neutral-800 dark:bg-neutral-900/50"
+                    >
+                        <div v-if="activeGuild" class="flex min-w-0 items-center gap-3">
+                            <UAvatar
+                                :src="activeGuild.icon_url"
+                                :alt="activeGuild.name"
+                                size="md"
+                            />
+                            <div class="min-w-0">
                                 <p
-                                    class="text-[14px]/5 font-semibold text-neutral-950 dark:text-white"
+                                    class="truncate text-[14px]/5 font-semibold text-neutral-950 dark:text-white"
                                 >
-                                    Server unavailable
+                                    {{ activeGuild.name }}
                                 </p>
                                 <p
-                                    class="mt-0.5 text-[12px]/4 text-neutral-500 dark:text-neutral-400"
+                                    class="mt-0.5 flex flex-wrap items-center gap-x-2 text-[12px]/4 text-neutral-500 dark:text-neutral-400"
                                 >
-                                    <code class="font-id">{{ selectedGuildId }}</code>
+                                    <code class="font-id">{{ activeGuild.id }}</code>
+                                    <span aria-hidden="true">·</span>
+                                    <span class="tabular-nums">
+                                        {{ formatNumber(activeGuild.member_count) }} members
+                                    </span>
+                                    <span aria-hidden="true">·</span>
+                                    <span>{{ formatRoleLabel(activeGuild.permission_role) }}</span>
                                 </p>
-                            </div>
-
-                            <div v-else class="min-w-0">
-                                <p
-                                    class="text-[14px]/5 font-medium text-neutral-950 dark:text-white"
-                                >
-                                    No official server selected
-                                </p>
-                                <p
-                                    class="mt-0.5 text-[13px]/5 text-neutral-500 dark:text-neutral-400"
-                                >
-                                    Select a Discord server where voicett is installed and you have
-                                    management permissions.
-                                </p>
-                            </div>
-
-                            <div class="flex shrink-0 items-center gap-2">
-                                <UButton
-                                    v-if="eligibleGuilds.length > 0"
-                                    type="button"
-                                    color="neutral"
-                                    variant="outline"
-                                    size="sm"
-                                    icon="i-ph-arrows-left-right"
-                                    :disabled="isDisabled"
-                                    @click="pickerOpen = true"
-                                >
-                                    {{ selectedGuildId ? "Change server" : "Select server" }}
-                                </UButton>
-                                <UButton
-                                    v-else
-                                    to="/invite"
-                                    target="_blank"
-                                    external
-                                    color="neutral"
-                                    variant="outline"
-                                    size="sm"
-                                    trailing-icon="i-ph-arrow-up-right"
-                                >
-                                    Invite bot
-                                </UButton>
                             </div>
                         </div>
 
-                        <div
-                            v-if="selectedGuildId"
-                            class="space-y-4 border-t border-neutral-100 pt-4 dark:border-neutral-900"
-                        >
-                            <div
-                                v-if="props.inspecting"
-                                class="grid grid-cols-1 gap-4 sm:grid-cols-2"
-                                aria-hidden="true"
+                        <div v-else-if="selectedGuildId" class="min-w-0">
+                            <p class="text-[14px]/5 font-semibold text-neutral-950 dark:text-white">
+                                Server unavailable
+                            </p>
+                            <p class="mt-0.5 text-[12px]/4 text-neutral-500 dark:text-neutral-400">
+                                <code class="font-id">{{ selectedGuildId }}</code>
+                            </p>
+                        </div>
+
+                        <div v-else class="min-w-0">
+                            <p class="text-[14px]/5 font-medium text-neutral-950 dark:text-white">
+                                No official server selected
+                            </p>
+                            <p class="mt-0.5 text-[13px]/5 text-neutral-500 dark:text-neutral-400">
+                                Select a Discord server where voicett is installed and you have
+                                management permissions.
+                            </p>
+                        </div>
+
+                        <div class="flex shrink-0 items-center gap-2">
+                            <UButton
+                                v-if="eligibleGuilds.length > 0"
+                                type="button"
+                                color="neutral"
+                                variant="outline"
+                                size="sm"
+                                icon="i-ph-arrows-left-right"
+                                :disabled="isDisabled"
+                                @click="pickerOpen = true"
                             >
-                                <USkeleton class="h-14 w-full rounded-lg" />
-                                <USkeleton class="h-14 w-full rounded-lg" />
-                            </div>
-
-                            <div v-else class="grid grid-cols-1 gap-4 sm:grid-cols-2">
-                                <div>
-                                    <label
-                                        for="official-review-channel"
-                                        class="mb-1.5 block text-[13px]/5 font-medium text-neutral-700 dark:text-neutral-300"
-                                    >
-                                        Review channel
-                                    </label>
-                                    <USelect
-                                        id="official-review-channel"
-                                        v-model="reviewChannelId"
-                                        :items="reviewChannelItems"
-                                        value-key="value"
-                                        label-key="label"
-                                        color="neutral"
-                                        variant="outline"
-                                        size="sm"
-                                        :disabled="isDisabled"
-                                        class="w-full"
-                                    />
-                                    <p
-                                        class="mt-1.5 text-[12px]/4 text-neutral-500 dark:text-neutral-400"
-                                    >
-                                        Receives AI draft cards with the owner-only Publish button
-                                        and draft generation failure alerts.
-                                    </p>
-                                </div>
-
-                                <div>
-                                    <label
-                                        for="official-announce-channel"
-                                        class="mb-1.5 block text-[13px]/5 font-medium text-neutral-700 dark:text-neutral-300"
-                                    >
-                                        Announcement channel
-                                    </label>
-                                    <USelect
-                                        id="official-announce-channel"
-                                        v-model="announceChannelId"
-                                        :items="announceChannelItems"
-                                        value-key="value"
-                                        label-key="label"
-                                        color="neutral"
-                                        variant="outline"
-                                        size="sm"
-                                        :disabled="isDisabled"
-                                        class="w-full"
-                                    />
-                                    <p
-                                        class="mt-1.5 text-[12px]/4 text-neutral-500 dark:text-neutral-400"
-                                    >
-                                        Publishes Japanese release cards with an ephemeral English
-                                        Translate button when a version ships.
-                                    </p>
-                                </div>
-                            </div>
-
-                            <div class="pt-1">
-                                <UCheckbox
-                                    v-model="autoCrosspost"
-                                    :disabled="isDisabled"
-                                    label="Automatically crosspost announcements"
-                                    description="Publishes messages to follower servers when the announcement channel is a Discord Announcement (News) channel."
-                                />
-                            </div>
-                        </div>
-                    </div>
-                </AdminCard>
-
-                <div
-                    class="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-neutral-200 bg-white px-4 py-3.5 sm:px-5 dark:border-neutral-800 dark:bg-neutral-950"
-                >
-                    <div class="flex flex-wrap items-center gap-2">
-                        <template v-if="canDisconnect">
-                            <template v-if="confirmDisconnect">
-                                <UButton
-                                    type="button"
-                                    color="error"
-                                    variant="solid"
-                                    size="sm"
-                                    :loading="props.resetting"
-                                    :disabled="props.saving || props.testing"
-                                    @click="emit('reset')"
-                                >
-                                    Confirm disconnect
-                                </UButton>
-                                <UButton
-                                    type="button"
-                                    color="neutral"
-                                    variant="ghost"
-                                    size="sm"
-                                    :disabled="isBusy"
-                                    @click="confirmDisconnect = false"
-                                >
-                                    Keep
-                                </UButton>
-                            </template>
+                                {{ selectedGuildId ? "Change server" : "Select server" }}
+                            </UButton>
                             <UButton
                                 v-else
+                                to="/invite"
+                                target="_blank"
+                                external
+                                color="neutral"
+                                variant="outline"
+                                size="sm"
+                                trailing-icon="i-ph-arrow-up-right"
+                            >
+                                Invite bot
+                            </UButton>
+                        </div>
+                    </div>
+
+                    <div
+                        v-if="selectedGuildId"
+                        class="space-y-4 border-t border-neutral-200 pt-5 dark:border-neutral-800"
+                    >
+                        <div
+                            v-if="props.inspecting"
+                            class="grid grid-cols-1 gap-4 sm:grid-cols-2"
+                            aria-hidden="true"
+                        >
+                            <USkeleton class="h-14 w-full rounded-lg" />
+                            <USkeleton class="h-14 w-full rounded-lg" />
+                        </div>
+
+                        <div v-else class="grid grid-cols-1 gap-4 sm:grid-cols-2">
+                            <div>
+                                <label
+                                    for="official-review-channel"
+                                    class="mb-1.5 block text-[13px]/5 font-medium text-neutral-700 dark:text-neutral-300"
+                                >
+                                    Review channel
+                                </label>
+                                <USelect
+                                    id="official-review-channel"
+                                    v-model="reviewChannelId"
+                                    :items="reviewChannelItems"
+                                    value-key="value"
+                                    label-key="label"
+                                    color="neutral"
+                                    variant="outline"
+                                    size="sm"
+                                    :disabled="isDisabled"
+                                    class="w-full"
+                                />
+                                <p
+                                    class="mt-1.5 text-[12px]/4 text-neutral-500 dark:text-neutral-400"
+                                >
+                                    Receives AI draft cards with the owner-only Publish button and
+                                    draft generation failure alerts.
+                                </p>
+                            </div>
+
+                            <div>
+                                <label
+                                    for="official-announce-channel"
+                                    class="mb-1.5 block text-[13px]/5 font-medium text-neutral-700 dark:text-neutral-300"
+                                >
+                                    Announcement channel
+                                </label>
+                                <USelect
+                                    id="official-announce-channel"
+                                    v-model="announceChannelId"
+                                    :items="announceChannelItems"
+                                    value-key="value"
+                                    label-key="label"
+                                    color="neutral"
+                                    variant="outline"
+                                    size="sm"
+                                    :disabled="isDisabled"
+                                    class="w-full"
+                                />
+                                <p
+                                    class="mt-1.5 text-[12px]/4 text-neutral-500 dark:text-neutral-400"
+                                >
+                                    Publishes Japanese release cards with an ephemeral English
+                                    Translate button when a version ships.
+                                </p>
+                            </div>
+                        </div>
+
+                        <div class="pt-1">
+                            <UCheckbox
+                                v-model="autoCrosspost"
+                                :disabled="isDisabled"
+                                label="Automatically crosspost announcements"
+                                description="Publishes messages to follower servers when the announcement channel is a Discord Announcement (News) channel."
+                            />
+                        </div>
+                    </div>
+                </div>
+            </div>
+
+            <div
+                class="mt-6 flex flex-wrap items-center justify-between gap-3 border-t border-neutral-200 pt-4 dark:border-neutral-800"
+            >
+                <div class="flex flex-wrap items-center gap-2">
+                    <template v-if="canDisconnect">
+                        <template v-if="confirmDisconnect">
+                            <UButton
+                                type="button"
+                                color="error"
+                                variant="solid"
+                                size="sm"
+                                :loading="props.resetting"
+                                :disabled="props.saving || props.testing"
+                                @click="emit('reset')"
+                            >
+                                Confirm disconnect
+                            </UButton>
+                            <UButton
                                 type="button"
                                 color="neutral"
                                 variant="ghost"
                                 size="sm"
-                                icon="i-ph-plugs"
                                 :disabled="isBusy"
-                                @click="confirmDisconnect = true"
+                                @click="confirmDisconnect = false"
                             >
-                                Disconnect
+                                Keep
                             </UButton>
                         </template>
-
                         <UButton
-                            v-if="props.data?.configured"
-                            type="button"
-                            color="neutral"
-                            variant="outline"
-                            size="sm"
-                            icon="i-ph-paper-plane-tilt"
-                            :loading="props.testing"
-                            :disabled="!canTestReview"
-                            @click="emit('test-review')"
-                        >
-                            Test review channel
-                        </UButton>
-                    </div>
-
-                    <div class="flex items-center gap-2">
-                        <UButton
-                            v-if="isDirty"
+                            v-else
                             type="button"
                             color="neutral"
                             variant="ghost"
                             size="sm"
+                            icon="i-ph-plugs"
                             :disabled="isBusy"
-                            @click="handleDiscard"
+                            @click="confirmDisconnect = true"
                         >
-                            Discard
+                            Disconnect
                         </UButton>
-                        <UButton
-                            type="submit"
-                            color="primary"
-                            variant="solid"
-                            size="sm"
-                            :loading="props.saving"
-                            :disabled="!canSave"
-                        >
-                            Save settings
-                        </UButton>
-                    </div>
+                    </template>
+
+                    <UButton
+                        v-if="props.data?.configured"
+                        type="button"
+                        color="neutral"
+                        variant="outline"
+                        size="sm"
+                        icon="i-ph-paper-plane-tilt"
+                        :loading="props.testing"
+                        :disabled="!canTestReview"
+                        @click="emit('test-review')"
+                    >
+                        Test review channel
+                    </UButton>
                 </div>
-            </form>
 
+                <div class="flex items-center gap-2">
+                    <UButton
+                        v-if="isDirty"
+                        type="button"
+                        color="neutral"
+                        variant="ghost"
+                        size="sm"
+                        :disabled="isBusy"
+                        @click="handleDiscard"
+                    >
+                        Discard
+                    </UButton>
+                    <UButton
+                        type="submit"
+                        color="primary"
+                        variant="solid"
+                        size="sm"
+                        :loading="props.saving"
+                        :disabled="!canSave"
+                    >
+                        Save settings
+                    </UButton>
+                </div>
+            </div>
+        </form>
+
+        <div
+            class="border-t border-neutral-200 bg-neutral-50/50 p-4 sm:p-6 xl:border-t-0 dark:border-neutral-800 dark:bg-neutral-900/30"
+        >
             <div class="xl:sticky xl:top-6">
-                <AdminCard title="Delivery readiness">
-                    <div v-if="props.loading && !props.data" class="space-y-3" aria-hidden="true">
-                        <USkeleton v-for="n in 3" :key="n" class="h-10 w-full rounded-lg" />
-                    </div>
+                <p class="text-micro mb-3 text-neutral-500 dark:text-neutral-400">
+                    Delivery readiness
+                </p>
 
-                    <div v-else class="divide-y divide-neutral-100 dark:divide-neutral-900">
-                        <div
-                            v-for="row in readinessRows"
-                            :key="row.label"
-                            class="py-3 first:pt-0 last:pb-0"
-                        >
-                            <div class="flex items-center justify-between gap-3">
-                                <span class="text-[13px]/5 text-neutral-600 dark:text-neutral-400">
-                                    {{ row.label }}
-                                </span>
-                                <span
-                                    class="inline-flex min-w-0 items-center gap-1.5 text-[13px]/5 font-medium text-neutral-950 dark:text-white"
-                                >
-                                    <span
-                                        class="size-1.5 shrink-0 rounded-full"
-                                        :class="row.dotClass"
-                                        aria-hidden="true"
-                                    />
-                                    <span class="truncate">{{ row.detail }}</span>
-                                </span>
-                            </div>
-                            <p
-                                v-if="row.note"
-                                class="mt-1 text-[12px]/4 text-neutral-500 dark:text-neutral-400"
+                <div v-if="props.loading && !props.data" class="space-y-3" aria-hidden="true">
+                    <USkeleton v-for="n in 3" :key="n" class="h-10 w-full rounded-lg" />
+                </div>
+
+                <div v-else class="divide-y divide-neutral-200/80 dark:divide-neutral-800">
+                    <div
+                        v-for="row in readinessRows"
+                        :key="row.label"
+                        class="py-3 first:pt-0 last:pb-0"
+                    >
+                        <div class="flex items-center justify-between gap-3">
+                            <span class="text-[13px]/5 text-neutral-600 dark:text-neutral-400">
+                                {{ row.label }}
+                            </span>
+                            <span
+                                class="inline-flex min-w-0 items-center gap-1.5 text-[13px]/5 font-medium text-neutral-950 dark:text-white"
                             >
-                                {{ row.note }}
-                            </p>
+                                <span
+                                    class="size-1.5 shrink-0 rounded-full"
+                                    :class="row.dotClass"
+                                    aria-hidden="true"
+                                />
+                                <span class="truncate">{{ row.detail }}</span>
+                            </span>
                         </div>
-
                         <p
-                            v-if="props.data?.settings.updated_at"
-                            class="pt-3 text-[12px]/4 tabular-nums text-neutral-500 dark:text-neutral-400"
+                            v-if="row.note"
+                            class="mt-1 text-[12px]/4 text-neutral-500 dark:text-neutral-400"
                         >
-                            Saved {{ formatDateTime(props.data.settings.updated_at, timeZone) }}
+                            {{ row.note }}
                         </p>
                     </div>
-                </AdminCard>
+
+                    <p
+                        v-if="props.data?.settings.updated_at"
+                        class="pt-3 text-[12px]/4 tabular-nums text-neutral-500 dark:text-neutral-400"
+                    >
+                        Saved {{ formatDateTime(props.data.settings.updated_at, timeZone) }}
+                    </p>
+                </div>
             </div>
         </div>
 

@@ -491,12 +491,30 @@ onMounted(() => {
     void loadWorkflowRuns();
 });
 
+const searchQuery = ref("");
+
 const items = computed(() => data.value?.items ?? []);
+const filteredItems = computed(() => {
+    const q = searchQuery.value.trim().toLowerCase();
+    if (!q) {
+        return items.value;
+    }
+    return items.value.filter(
+        (item) =>
+            item.version.toLowerCase().includes(q) ||
+            item.title_ja.toLowerCase().includes(q) ||
+            item.title_en.toLowerCase().includes(q) ||
+            item.body_ja.toLowerCase().includes(q),
+    );
+});
 const pending = computed(
     () => (initialPending.value || filterTask.loading.value) && data.value === null,
 );
 
 const emptyMessage = computed(() => {
+    if (searchQuery.value.trim().length > 0) {
+        return "No changelog entries match your search.";
+    }
     switch (selectedFilter.value) {
         case "draft":
             return "No draft changelog entries right now.";
@@ -508,6 +526,83 @@ const emptyMessage = computed(() => {
             return "No changelog entries yet. Generate a draft with Gemini or create one manually.";
     }
 });
+
+interface RowActionMenuItem {
+    label: string;
+    icon: string;
+    disabled?: boolean;
+    to?: string;
+    target?: string;
+    onSelect?: () => void;
+}
+
+function buildRowMenuItems(item: AdminChangelogItem): RowActionMenuItem[][] {
+    const primaryGroup: RowActionMenuItem[] = [];
+    const dangerGroup: RowActionMenuItem[] = [];
+
+    if (item.status === "published") {
+        primaryGroup.push(
+            {
+                label: "Resync external",
+                icon: "i-ph-arrows-clockwise",
+                disabled: updatingIds.has(item.id) || resyncingIds.has(item.id),
+                onSelect: () => {
+                    void resyncExternal(item);
+                },
+            },
+            {
+                label: "Open /changelog",
+                icon: "i-ph-arrow-up-right",
+                to: `/changelog#${item.version}`,
+                target: "_blank",
+            },
+        );
+        dangerGroup.push({
+            label: "Archive",
+            icon: "i-ph-archive",
+            disabled: updatingIds.has(item.id) || resyncingIds.has(item.id),
+            onSelect: () => {
+                void setEntryStatus(item, "archived");
+            },
+        });
+    } else if (item.status === "draft") {
+        primaryGroup.push({
+            label: "Archive",
+            icon: "i-ph-archive",
+            disabled: updatingIds.has(item.id),
+            onSelect: () => {
+                void setEntryStatus(item, "archived");
+            },
+        });
+        dangerGroup.push({
+            label: "Delete",
+            icon: "i-ph-trash",
+            disabled: updatingIds.has(item.id),
+            onSelect: () => {
+                confirmDeleteId.value = item.id;
+            },
+        });
+    } else {
+        primaryGroup.push({
+            label: "Publish",
+            icon: "i-ph-paper-plane-tilt",
+            disabled: updatingIds.has(item.id),
+            onSelect: () => {
+                void setEntryStatus(item, "published");
+            },
+        });
+        dangerGroup.push({
+            label: "Delete",
+            icon: "i-ph-trash",
+            disabled: updatingIds.has(item.id),
+            onSelect: () => {
+                confirmDeleteId.value = item.id;
+            },
+        });
+    }
+
+    return dangerGroup.length > 0 ? [primaryGroup, dangerGroup] : [primaryGroup];
+}
 
 function formatCategory(category: ChangelogCategory): string {
     switch (category) {
@@ -555,6 +650,7 @@ function leadPreview(item: AdminChangelogItem): string {
         title="Changelog"
         :loading="initialPending || filterTask.loading.value || runsTask.loading.value"
         :last-updated="data?.timestamp"
+        :flush="true"
         @refresh="handlePanelRefresh"
     >
         <template #controls>
@@ -586,114 +682,137 @@ function leadPreview(item: AdminChangelogItem): string {
             />
         </template>
 
-        <UAlert
+        <div
             v-if="errorMessage"
-            color="error"
-            variant="subtle"
-            icon="i-ph-warning-circle"
-            :description="errorMessage"
-            class="mb-6"
-        />
-
-        <UAlert
-            v-if="bannerNotice"
-            :color="bannerNotice.tone === 'warning' ? 'warning' : 'success'"
-            variant="subtle"
-            :icon="bannerNotice.tone === 'warning' ? 'i-ph-warning' : 'i-ph-check-circle'"
-            :description="bannerNotice.text"
-            :ui="{
-                root: 'flex-col items-stretch gap-3 md:flex-row md:items-center md:justify-between md:gap-4',
-                actions: 'mt-0 ps-7 md:ps-0 shrink-0',
-            }"
-            class="mb-6"
+            role="alert"
+            class="flex items-start gap-3 border-b border-neutral-200 bg-neutral-50/70 px-4 py-3 text-[13px]/5 text-neutral-900 sm:px-6 dark:border-neutral-800 dark:bg-neutral-900/50 dark:text-neutral-100"
         >
-            <template v-if="bannerNotice.url" #actions>
+            <UIcon
+                name="i-ph-warning-circle"
+                class="mt-0.5 size-4 shrink-0 text-rose-600 dark:text-rose-400"
+            />
+            <span class="min-w-0 flex-1">{{ errorMessage }}</span>
+        </div>
+
+        <div
+            v-if="bannerNotice"
+            role="status"
+            class="flex flex-wrap items-center justify-between gap-3 border-b border-neutral-200 bg-neutral-50/70 px-4 py-3 text-[13px]/5 text-neutral-900 sm:px-6 dark:border-neutral-800 dark:bg-neutral-900/50 dark:text-neutral-100"
+        >
+            <div class="flex min-w-0 items-start gap-2.5">
+                <UIcon
+                    :name="bannerNotice.tone === 'warning' ? 'i-ph-warning' : 'i-ph-check-circle'"
+                    class="mt-0.5 size-4 shrink-0"
+                    :class="
+                        bannerNotice.tone === 'warning'
+                            ? 'text-amber-600 dark:text-amber-400'
+                            : 'text-emerald-600 dark:text-emerald-400'
+                    "
+                />
+                <span class="min-w-0">{{ bannerNotice.text }}</span>
+            </div>
+            <UButton
+                v-if="bannerNotice.url"
+                :to="bannerNotice.url"
+                target="_blank"
+                external
+                color="neutral"
+                variant="outline"
+                size="xs"
+                trailing-icon="i-ph-arrow-up-right"
+                :label="bannerNotice.urlLabel ?? 'Open /changelog'"
+            />
+        </div>
+
+        <div
+            v-if="highlightedRun"
+            role="status"
+            class="flex flex-wrap items-center justify-between gap-3 border-b border-neutral-200 bg-neutral-50/70 px-4 py-3 text-[13px]/5 text-neutral-900 sm:px-6 dark:border-neutral-800 dark:bg-neutral-900/50 dark:text-neutral-100"
+        >
+            <div class="flex min-w-0 items-start gap-2.5">
+                <UIcon
+                    :name="highlightedRunActive ? 'i-ph-spinner-gap' : 'i-ph-warning-circle'"
+                    class="mt-0.5 size-4 shrink-0"
+                    :class="
+                        highlightedRunActive
+                            ? 'animate-spin text-amber-600 dark:text-amber-400'
+                            : 'text-rose-600 dark:text-rose-400'
+                    "
+                />
+                <div class="min-w-0">
+                    <p class="font-medium text-neutral-950 dark:text-white">
+                        {{
+                            highlightedRunActive
+                                ? `Draft generation in progress (#${highlightedRun.run_number})`
+                                : `Draft generation failed (#${highlightedRun.run_number})`
+                        }}
+                    </p>
+                    <p class="text-[12px]/4 text-neutral-600 dark:text-neutral-400">
+                        {{
+                            highlightedRunActive
+                                ? `${highlightedRun.display_title} · started ${formatDateTime(highlightedRun.created_at, timeZone)}`
+                                : `${highlightedRun.display_title} (${highlightedRun.conclusion}) · ${formatDateTime(highlightedRun.updated_at, timeZone)}. No fallback draft was created.`
+                        }}
+                    </p>
+                </div>
+            </div>
+            <div class="flex shrink-0 items-center gap-2">
                 <UButton
-                    :to="bannerNotice.url"
+                    :to="highlightedRun.html_url"
                     target="_blank"
                     external
                     color="neutral"
                     variant="outline"
                     size="xs"
                     trailing-icon="i-ph-arrow-up-right"
-                    :label="bannerNotice.urlLabel ?? 'Open /changelog'"
+                    label="Actions log"
                 />
-            </template>
-        </UAlert>
-
-        <UAlert
-            v-if="highlightedRun"
-            :color="highlightedRunActive ? 'warning' : 'error'"
-            variant="subtle"
-            :icon="highlightedRunActive ? 'i-ph-spinner-gap' : 'i-ph-warning-circle'"
-            :title="
-                highlightedRunActive
-                    ? `Draft generation in progress (#${highlightedRun.run_number})`
-                    : `Draft generation failed (#${highlightedRun.run_number})`
-            "
-            :description="
-                highlightedRunActive
-                    ? `${highlightedRun.display_title} · started ${formatDateTime(highlightedRun.created_at, timeZone)}`
-                    : `${highlightedRun.display_title} (${highlightedRun.conclusion}) · ${formatDateTime(highlightedRun.updated_at, timeZone)}. No fallback draft was created.`
-            "
-            :ui="{
-                root: 'flex-col items-stretch gap-3 md:flex-row md:items-center md:justify-between md:gap-4',
-                actions: 'mt-0 ps-7 md:ps-0 shrink-0',
-            }"
-            class="mb-6"
-        >
-            <template #actions>
-                <div class="flex flex-wrap items-center gap-2">
-                    <UButton
-                        :to="highlightedRun.html_url"
-                        target="_blank"
-                        external
-                        color="neutral"
-                        variant="outline"
-                        size="xs"
-                        trailing-icon="i-ph-arrow-up-right"
-                        label="Actions log"
-                    />
-                    <UButton
-                        v-if="!highlightedRunActive"
-                        color="primary"
-                        variant="solid"
-                        size="xs"
-                        icon="i-ph-arrow-counter-clockwise"
-                        label="Retry"
-                        @click="openGenerateModal()"
-                    />
-                </div>
-            </template>
-        </UAlert>
+                <UButton
+                    v-if="!highlightedRunActive"
+                    color="primary"
+                    variant="solid"
+                    size="xs"
+                    icon="i-ph-arrow-counter-clockwise"
+                    label="Retry"
+                    @click="openGenerateModal()"
+                />
+            </div>
+        </div>
 
         <AdminTabbedCard
             :model-value="selectedFilter"
             :tabs="filterTabs"
             label="Filter changelog status"
             id-prefix="cl"
-            class="flex-1"
+            :flush="true"
+            body-class="p-0"
+            min-height-class="min-h-0"
             @update:model-value="loadChangelog($event)"
         >
             <template #controls>
-                <span class="text-[13px]/5 text-neutral-500 @xl:pe-2 dark:text-neutral-400">
-                    Pride Versioning · Markdown SSOT
-                </span>
+                <UInput
+                    v-model="searchQuery"
+                    icon="i-ph-magnifying-glass"
+                    placeholder="Search version or title..."
+                    aria-label="Search changelog entries"
+                    size="sm"
+                    class="w-48 sm:w-56"
+                />
             </template>
 
-            <div v-if="pending" class="space-y-3" aria-hidden="true">
+            <div v-if="pending" class="space-y-3 p-4 sm:p-6" aria-hidden="true">
                 <USkeleton class="h-24 w-full rounded-lg" />
                 <USkeleton class="h-24 w-full rounded-lg" />
             </div>
 
             <AdminEmptyState
-                v-else-if="items.length === 0"
+                v-else-if="filteredItems.length === 0"
                 figure="drawer"
                 figure-label="No changelog entries"
                 :description="emptyMessage"
-                padding-class="py-12"
+                padding-class="py-12 px-4"
             >
-                <template #actions>
+                <template v-if="searchQuery.trim().length === 0" #actions>
                     <div class="flex flex-wrap items-center justify-center gap-2">
                         <UButton
                             color="neutral"
@@ -715,41 +834,54 @@ function leadPreview(item: AdminChangelogItem): string {
                 </template>
             </AdminEmptyState>
 
-            <ul v-else class="divide-y divide-neutral-100 dark:divide-neutral-900">
+            <ul v-else class="divide-y divide-neutral-200/80 dark:divide-neutral-800/80">
                 <li
-                    v-for="item in items"
+                    v-for="item in filteredItems"
                     :key="item.id"
-                    class="flex flex-col justify-between gap-4 py-4 first:pt-0 last:pb-0 sm:flex-row sm:items-start"
+                    class="grid grid-cols-1 gap-4 px-4 py-4 transition-colors hover:bg-neutral-50/60 sm:px-6 md:grid-cols-[10.5rem_minmax(0,1fr)_auto] md:items-start md:gap-6 dark:hover:bg-neutral-900/30"
                 >
-                    <div class="min-w-0 flex-1">
-                        <div
-                            class="flex flex-wrap items-center gap-x-2 gap-y-1 text-[13px]/5 text-neutral-500 dark:text-neutral-400"
-                        >
+                    <!-- Left: Version & Status Spine -->
+                    <div class="flex flex-wrap items-baseline gap-x-2.5 gap-y-1 md:flex-col">
+                        <div class="flex items-center gap-2">
                             <span
-                                class="inline-flex items-center gap-1.5 font-medium capitalize text-neutral-950 dark:text-white"
-                            >
-                                <span
-                                    class="size-1.5 rounded-full"
-                                    :class="statusDotClass(item.status)"
-                                />
-                                <span>{{ item.status }}</span>
-                            </span>
-                            <span aria-hidden="true">·</span>
+                                class="size-2 shrink-0 rounded-full"
+                                :class="statusDotClass(item.status)"
+                                aria-hidden="true"
+                            />
                             <code
-                                class="font-id text-[12px]/4 font-medium text-neutral-900 dark:text-neutral-100"
+                                class="font-id text-[15px]/6 font-semibold tracking-tight text-neutral-950 dark:text-white"
                             >
                                 {{ item.version }}
                             </code>
-                            <span aria-hidden="true">·</span>
-                            <span class="text-neutral-700 dark:text-neutral-300">
-                                {{ formatCategories(item.categories) }}
-                            </span>
+                        </div>
+                        <div
+                            class="flex items-center gap-1.5 text-[12px]/4 capitalize text-neutral-600 dark:text-neutral-400"
+                        >
+                            <span>{{ item.status }}</span>
                             <template v-if="item.publish_seq > 0">
                                 <span aria-hidden="true">·</span>
-                                <span class="font-id text-[12px]/4">
-                                    seq #{{ item.publish_seq }}
-                                </span>
+                                <span class="font-id normal-case">seq #{{ item.publish_seq }}</span>
                             </template>
+                        </div>
+                        <p
+                            class="text-[12px]/4 tabular-nums text-neutral-500 dark:text-neutral-400"
+                        >
+                            {{
+                                item.published_at
+                                    ? formatDateTime(item.published_at, timeZone)
+                                    : formatDateTime(item.updated_at, timeZone)
+                            }}
+                        </p>
+                    </div>
+
+                    <!-- Center: Bilingual Editorial Body & Delivery Meta -->
+                    <div class="min-w-0">
+                        <div
+                            class="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-[12px]/4 text-neutral-500 dark:text-neutral-400"
+                        >
+                            <span class="font-medium text-neutral-700 dark:text-neutral-300">
+                                {{ formatCategories(item.categories) }}
+                            </span>
                             <span aria-hidden="true">·</span>
                             <span>
                                 {{ item.notify_on_join ? "/join notice" : "Web & menu only" }}
@@ -761,130 +893,109 @@ function leadPreview(item: AdminChangelogItem): string {
                         </div>
 
                         <h3
-                            class="mt-1.5 text-[16px]/6 font-semibold tracking-tight text-neutral-950 dark:text-white"
+                            class="mt-1 text-[15px]/6 font-semibold tracking-tight text-neutral-950 dark:text-white"
                         >
-                            {{ item.title_ja }}
+                            <NuxtLink
+                                :to="`/admin/changelog/${item.id}`"
+                                class="hover:underline underline-offset-3 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-neutral-950 dark:focus-visible:outline-white"
+                            >
+                                {{ item.title_ja }}
+                            </NuxtLink>
                         </h3>
                         <p
                             v-if="item.title_en"
-                            class="mt-0.5 text-[13px]/5 text-neutral-600 dark:text-neutral-400"
+                            class="mt-0.5 text-[13px]/5 text-neutral-500 dark:text-neutral-400"
                         >
                             {{ item.title_en }}
                         </p>
 
                         <p
-                            class="mt-1.5 max-w-[65ch] line-clamp-2 text-[14px] leading-relaxed text-neutral-700 dark:text-neutral-300"
+                            class="mt-1.5 line-clamp-2 max-w-[65ch] text-[13px]/5 text-neutral-600 dark:text-neutral-400"
                         >
                             {{ leadPreview(item) }}
                         </p>
 
                         <div
-                            class="mt-2 flex flex-wrap items-center gap-x-2 gap-y-1 text-[12px]/4 tabular-nums text-neutral-500 dark:text-neutral-400"
+                            v-if="
+                                item.announce_message_id ||
+                                item.github_release_url ||
+                                item.external_synced_at
+                            "
+                            class="mt-2 flex flex-wrap items-center gap-x-2.5 gap-y-1 text-[12px]/4 tabular-nums text-neutral-500 dark:text-neutral-400"
                         >
-                            <span v-if="item.published_at">
-                                Published {{ formatDateTime(item.published_at, timeZone) }}
+                            <span v-if="item.announce_message_id">Discord posted</span>
+                            <a
+                                v-if="item.github_release_url"
+                                :href="item.github_release_url"
+                                target="_blank"
+                                rel="noopener noreferrer"
+                                class="text-neutral-700 underline-offset-2 hover:underline dark:text-neutral-300"
+                            >
+                                GitHub Release ↗
+                            </a>
+                            <span v-if="item.external_synced_at">
+                                Synced {{ formatDateTime(item.external_synced_at, timeZone) }}
                             </span>
-                            <span v-if="item.published_at" aria-hidden="true">·</span>
-                            <span>Updated {{ formatDateTime(item.updated_at, timeZone) }}</span>
-                            <template v-if="item.announce_message_id">
-                                <span aria-hidden="true">·</span>
-                                <span>Discord posted</span>
-                            </template>
-                            <template v-if="item.github_release_url">
-                                <span aria-hidden="true">·</span>
-                                <a
-                                    :href="item.github_release_url"
-                                    target="_blank"
-                                    rel="noopener noreferrer"
-                                    class="text-neutral-700 underline-offset-2 hover:underline dark:text-neutral-300"
-                                >
-                                    GitHub Release ↗
-                                </a>
-                            </template>
-                            <template v-if="item.external_synced_at">
-                                <span aria-hidden="true">·</span>
-                                <span>
-                                    Synced {{ formatDateTime(item.external_synced_at, timeZone) }}
-                                </span>
-                            </template>
                         </div>
                     </div>
 
+                    <!-- Right: Streamlined Primary Actions + Overflow Menu -->
                     <div class="flex shrink-0 flex-wrap items-center gap-2">
-                        <UButton
-                            :to="`/admin/changelog/${item.id}`"
-                            color="neutral"
-                            variant="outline"
-                            size="sm"
-                            icon="i-ph-pencil-simple"
-                            label="Edit"
-                        />
+                        <template v-if="confirmDeleteId === item.id">
+                            <UButton
+                                color="error"
+                                variant="solid"
+                                size="sm"
+                                label="Confirm delete"
+                                :loading="updatingIds.has(item.id)"
+                                @click="deleteEntry(item)"
+                            />
+                            <UButton
+                                color="neutral"
+                                variant="ghost"
+                                size="sm"
+                                label="Keep"
+                                :disabled="updatingIds.has(item.id)"
+                                @click="confirmDeleteId = null"
+                            />
+                        </template>
+                        <template v-else>
+                            <UButton
+                                :to="`/admin/changelog/${item.id}`"
+                                color="neutral"
+                                variant="outline"
+                                size="sm"
+                                icon="i-ph-pencil-simple"
+                                label="Edit"
+                            />
 
-                        <UButton
-                            v-if="item.status === 'published'"
-                            color="neutral"
-                            variant="outline"
-                            size="sm"
-                            icon="i-ph-arrows-clockwise"
-                            label="Resync external"
-                            :loading="resyncingIds.has(item.id)"
-                            :disabled="updatingIds.has(item.id)"
-                            @click="resyncExternal(item)"
-                        />
+                            <UButton
+                                v-if="item.status === 'draft'"
+                                color="primary"
+                                variant="solid"
+                                size="sm"
+                                icon="i-ph-paper-plane-tilt"
+                                label="Publish"
+                                :loading="updatingIds.has(item.id)"
+                                @click="setEntryStatus(item, 'published')"
+                            />
 
-                        <UButton
-                            v-if="item.status !== 'published'"
-                            color="neutral"
-                            variant="outline"
-                            size="sm"
-                            icon="i-ph-paper-plane-tilt"
-                            label="Publish"
-                            :loading="updatingIds.has(item.id)"
-                            @click="setEntryStatus(item, 'published')"
-                        />
-                        <UButton
-                            v-else
-                            color="neutral"
-                            variant="outline"
-                            size="sm"
-                            icon="i-ph-archive"
-                            label="Archive"
-                            :loading="updatingIds.has(item.id)"
-                            :disabled="resyncingIds.has(item.id)"
-                            @click="setEntryStatus(item, 'archived')"
-                        />
-
-                        <template v-if="item.status !== 'published'">
-                            <template v-if="confirmDeleteId === item.id">
-                                <UButton
-                                    color="error"
-                                    variant="solid"
-                                    size="sm"
-                                    label="Confirm delete"
-                                    :loading="updatingIds.has(item.id)"
-                                    @click="deleteEntry(item)"
-                                />
+                            <UDropdownMenu
+                                :items="buildRowMenuItems(item)"
+                                :content="{ align: 'end' }"
+                            >
                                 <UButton
                                     color="neutral"
                                     variant="ghost"
                                     size="sm"
-                                    label="Keep"
+                                    square
+                                    icon="i-ph-dots-three"
+                                    :loading="resyncingIds.has(item.id)"
                                     :disabled="updatingIds.has(item.id)"
-                                    @click="confirmDeleteId = null"
+                                    aria-label="More entry actions"
+                                    class="touch-target"
                                 />
-                            </template>
-                            <UButton
-                                v-else
-                                color="neutral"
-                                variant="ghost"
-                                size="sm"
-                                square
-                                icon="i-ph-trash"
-                                aria-label="Delete entry"
-                                class="touch-target"
-                                :disabled="updatingIds.has(item.id)"
-                                @click="confirmDeleteId = item.id"
-                            />
+                            </UDropdownMenu>
                         </template>
                     </div>
                 </li>

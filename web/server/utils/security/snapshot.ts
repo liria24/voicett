@@ -8,6 +8,7 @@ import type {
 } from "../../../shared/types/security";
 import { PERMANENT_FP_FINGERPRINT_PREFIXES } from "../../../shared/utils/security-suppression";
 import {
+    securityAlertConfig,
     securityEvents,
     securityIncidents,
     securityKnownOrigins,
@@ -18,6 +19,8 @@ import type { VoicettDatabase, VoicettDatabaseInput } from "../d1";
 import { setBoundedMapEntry } from "../edge-cache";
 import type { EnvRecord } from "../env";
 import { fetchVoicettSecurity, VoicettApiError } from "../voicett-client";
+import { resolveSecurityAlertConfigFromRow } from "./alert-config";
+import { listAssignableSecurityOwners } from "./assignees";
 import {
     aggregateCounts,
     buildIncidentCountsQuery,
@@ -38,6 +41,7 @@ import {
 import type {
     CountRow,
     KnownOriginDbRow,
+    SecurityAlertConfigDbRow,
     SecurityEventDbRow,
     SecurityIncidentCountsResult,
     SecurityIncidentDbRow,
@@ -56,15 +60,23 @@ function buildIncidentFilterQuery(
     filter: SecurityIncidentStatusFilter,
     limit: number,
 ) {
-    if (filter === "active") {
+    if (filter === "open") {
         return db
             .select()
             .from(securityIncidents)
-            .where(inArray(securityIncidents.status, ["open", "acknowledged"]))
+            .where(eq(securityIncidents.status, "open"))
             .orderBy(
                 sql`CASE ${securityIncidents.severity} WHEN 'critical' THEN 0 WHEN 'high' THEN 1 WHEN 'medium' THEN 2 ELSE 3 END ASC`,
                 desc(securityIncidents.lastSeenAt),
             )
+            .limit(limit);
+    }
+    if (filter === "closed") {
+        return db
+            .select()
+            .from(securityIncidents)
+            .where(inArray(securityIncidents.status, ["resolved", "dismissed"]))
+            .orderBy(desc(securityIncidents.lastSeenAt))
             .limit(limit);
     }
     if (filter === "all") {
@@ -98,6 +110,7 @@ function emptySecuritySnapshot(
         incidents: [],
         recent_events: [],
         known_origins: [],
+        assignable_owners: [],
         bot_security: botSecurity,
         ...(botSecurityError ? { bot_security_error: botSecurityError } : {}),
     };
@@ -146,11 +159,12 @@ export async function querySecuritySnapshot(
         refresh?: boolean;
         botSecurity?: GoAdminSecurityResponse | null;
         botSecurityError?: string;
+        waitUntil?: (promise: Promise<unknown>) => void;
     },
 ): Promise<AdminSecuritySnapshot> {
     const nowMs = Date.now();
     const nowSec = Math.floor(nowMs / 1000);
-    const statusFilter = options?.status ?? "active";
+    const statusFilter = options?.status ?? "open";
     const incidentLimit = Math.max(1, Math.min(200, Math.trunc(options?.incidentLimit ?? 100)));
     const includeEvents = options?.includeEvents !== false;
     const includeOrigins = options?.includeOrigins !== false;
@@ -190,6 +204,7 @@ export async function querySecuritySnapshot(
             .select({ cnt: sql<number>`COUNT(*)`.as("cnt") })
             .from(securityEvents)
             .where(gte(securityEvents.occurredAt, since24h)),
+        db.select().from(securityAlertConfig).where(eq(securityAlertConfig.id, 1)).limit(1),
     ];
     let eventsIdx = -1;
     let originsIdx = -1;
@@ -215,11 +230,15 @@ export async function querySecuritySnapshot(
     }
 
     try {
-        const results = await executeDrizzleBatch(db, batchQueries);
+        const [results, assignableOwners] = await Promise.all([
+            executeDrizzleBatch(db, batchQueries),
+            listAssignableSecurityOwners(env, { waitUntil: options?.waitUntil }),
+        ]);
         const countRows = (results[0] as CountRow[] | undefined) ?? [];
         const stateRows = (results[1] as SecurityMonitorStateDbRow[] | undefined) ?? [];
         const incidentRows = (results[2] as SecurityIncidentDbRow[] | undefined) ?? [];
         const eventCountRows = (results[3] as Array<{ cnt: number }> | undefined) ?? [];
+        const alertConfigRows = (results[4] as SecurityAlertConfigDbRow[] | undefined) ?? [];
         const eventRows =
             eventsIdx >= 0 ? ((results[eventsIdx] as SecurityEventDbRow[] | undefined) ?? []) : [];
         const originRows =
@@ -227,6 +246,8 @@ export async function querySecuritySnapshot(
 
         const stateRow = stateRows[0] ?? null;
         const eventCountRow = eventCountRows[0] ?? null;
+        const alertConfig = resolveSecurityAlertConfigFromRow(env, alertConfigRows[0] ?? null);
+        const assigneeMap = new Map(assignableOwners.map((owner) => [owner.id, owner]));
 
         const baseSnapshot: AdminSecuritySnapshot = {
             timestamp: toIso(nowSec),
@@ -236,10 +257,12 @@ export async function querySecuritySnapshot(
             monitor: buildMonitorHealth(
                 env,
                 normalizeMonitorStateRow(stateRow, emptyMonitorState()),
+                alertConfig,
             ),
-            incidents: incidentRows.map(mapIncidentRow),
+            incidents: incidentRows.map((row) => mapIncidentRow(row, assigneeMap)),
             recent_events: eventRows.map(mapEventRow),
             known_origins: originRows.map(mapOriginRow),
+            assignable_owners: assignableOwners,
             bot_security: null,
         };
 
@@ -287,7 +310,7 @@ export async function querySecuritySummary(
     },
 ): Promise<AdminSecuritySummaryResponse> {
     const snap = await querySecuritySnapshot(env, {
-        status: "active",
+        status: "open",
         incidentLimit: options?.limit ?? 10,
         includeEvents: false,
         includeOrigins: false,
@@ -398,7 +421,7 @@ export async function pruneExpiredSecurityRows(
                 .delete(securityIncidents)
                 .where(
                     and(
-                        eq(securityIncidents.status, "false_positive"),
+                        eq(securityIncidents.status, "dismissed"),
                         expiredIncidentCondition,
                         ...nonPermanentFpGuards,
                     ),

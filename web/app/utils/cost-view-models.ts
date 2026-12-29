@@ -6,6 +6,7 @@ import type {
     ChartSeries,
     ChartTooltipNote,
     ChartVerticalMarker,
+    StackedBarSeries,
 } from "~~/shared/types/dashboard";
 import type { CostRange, RailwayCostSnapshot } from "~~/shared/types/railway";
 import { formatPointValue } from "~~/shared/utils/chart-format";
@@ -19,7 +20,7 @@ import {
     mergeDualMetricSeries,
     projectEventsToChartMarkers,
 } from "~~/shared/utils/chart-markers";
-import { countRecentDeployments, formatQuotaPercent } from "~~/shared/utils/cost-summary";
+import { formatQuotaPercent } from "~~/shared/utils/cost-summary";
 import type { MetricStatusDot } from "~~/shared/utils/cost-summary";
 import {
     formatCalendarDayUtc,
@@ -66,6 +67,17 @@ export interface CoreCostChartModel {
     pending: boolean;
 }
 
+export interface DailyCostChartModel {
+    subtitle: string;
+    creditPaceLabel: string | null;
+    labels: string[];
+    tooltipLabels: string[];
+    series: StackedBarSeries[];
+    kpis: readonly ChartKpiItem[];
+    tooltipFootnotes: readonly (readonly ChartTooltipNote[] | null)[];
+    pending: boolean;
+}
+
 export interface WebCostChartModel {
     subtitle: string;
     labels: string[];
@@ -86,20 +98,6 @@ export function getLiveRailwayDeployments(core: RailwayCostSnapshot | null) {
 
 export function getWebDeployments(web: CloudflareCostSnapshot | null) {
     return web?.deployments ?? (web?.latest_deployment ? [web.latest_deployment] : []);
-}
-
-export function countCoreRecentDeploys30d(core: RailwayCostSnapshot | null): number {
-    return countRecentDeployments(
-        getLiveRailwayDeployments(core),
-        core?.fetched_at ?? core?.latest_deployment?.created_at,
-    );
-}
-
-export function countWebRecentDeploys30d(web: CloudflareCostSnapshot | null): number {
-    return countRecentDeployments(
-        getWebDeployments(web),
-        web?.fetched_at ?? web?.latest_deployment?.created_at,
-    );
 }
 
 export function buildMonthlyBillSummary(
@@ -568,6 +566,178 @@ export function buildWebCostChartModel(params: {
         extraLegendBadge,
         tooltipFootnotes,
         deployMarkers,
+        pending,
+    };
+}
+
+export function buildDailyCostChartModel(params: {
+    core: RailwayCostSnapshot | null;
+    pending: boolean;
+}): DailyCostChartModel {
+    const { core, pending } = params;
+    const items = core?.daily_costs ?? [];
+    const credit = core?.billing?.included_credit_usd ?? null;
+    const cycleDays =
+        core?.billing?.cycle_days && core.billing.cycle_days > 0 ? core.billing.cycle_days : 30;
+    const dailyCreditPace =
+        typeof credit === "number" && Number.isFinite(credit) && credit > 0
+            ? credit / cycleDays
+            : null;
+    const creditPaceLabel =
+        dailyCreditPace !== null ? `Included credit pace ${formatUsd(dailyCreditPace)}/day` : null;
+
+    if (items.length === 0) {
+        return {
+            subtitle: "30d · UTC · Core metered",
+            creditPaceLabel,
+            labels: [],
+            tooltipLabels: [],
+            series: [],
+            kpis: [],
+            tooltipFootnotes: [],
+            pending,
+        };
+    }
+
+    const fetchedDayUtc = core?.fetched_at ? core.fetched_at.slice(0, 10) : null;
+    const labels: string[] = [];
+    const tooltipLabels: string[] = [];
+    const cpuValues: number[] = [];
+    const memoryValues: number[] = [];
+    const diskValues: number[] = [];
+    const egressValues: number[] = [];
+    const tooltipFootnotes: Array<readonly ChartTooltipNote[] | null> = [];
+
+    let total30d = 0;
+    let activeDays = 0;
+    let peakIndex = -1;
+    let peakTotal = 0;
+
+    for (let i = 0; i < items.length; i++) {
+        const item = items[i]!;
+        const dayMs = Date.parse(`${item.day}T00:00:00Z`);
+        const shortDay = Number.isFinite(dayMs)
+            ? formatShortTime(Math.floor(dayMs / 1000), "30d", "UTC")
+            : item.day;
+        const isToday = i === items.length - 1 && fetchedDayUtc === item.day;
+
+        labels.push(shortDay);
+        tooltipLabels.push(`${formatCalendarDayUtc(item.day)} (UTC)${isToday ? " · Today" : ""}`);
+
+        const cpu = Math.max(0, item.cpu_usd);
+        const mem = Math.max(0, item.memory_usd);
+        const disk = Math.max(0, item.disk_usd);
+        const egress = Math.max(0, item.egress_usd);
+        const total = Math.max(0, item.total_usd);
+
+        cpuValues.push(cpu);
+        memoryValues.push(mem);
+        diskValues.push(disk);
+        egressValues.push(egress);
+
+        total30d += total;
+        if (total > 0) {
+            activeDays += 1;
+        }
+        if (total > peakTotal) {
+            peakTotal = total;
+            peakIndex = i;
+        }
+
+        if (total <= 0) {
+            tooltipFootnotes.push(isToday ? [{ value: "In progress" }] : null);
+        } else {
+            const parts: string[] = [];
+            let tone: ChartTooltipNote["tone"];
+            if (isToday) {
+                parts.push("In progress");
+            }
+            if (dailyCreditPace !== null && dailyCreditPace > 0) {
+                const ratio = total / dailyCreditPace;
+                parts.push(
+                    `${formatQuotaPercent(ratio)} of ${formatUsd(dailyCreditPace)}/day credit pace`,
+                );
+                if (ratio >= 1) {
+                    tone = "error";
+                } else if (ratio >= 0.85) {
+                    tone = "warn";
+                }
+            }
+            tooltipFootnotes.push(parts.length > 0 ? [{ value: parts.join(" · "), tone }] : null);
+        }
+    }
+
+    const avgDaily = activeDays > 0 ? total30d / activeDays : 0;
+    const series: StackedBarSeries[] = [
+        { id: "cpu", label: "vCPU", color: "var(--chart-1)", values: cpuValues },
+        { id: "memory", label: "Memory", color: "var(--chart-secondary)", values: memoryValues },
+        { id: "disk", label: "Volume", color: "var(--chart-2)", values: diskValues },
+        { id: "egress", label: "Network egress", color: "var(--chart-3)", values: egressValues },
+    ];
+
+    let peakSub: string | undefined;
+    if (peakIndex >= 0 && peakTotal > 0) {
+        const peakItem = items[peakIndex]!;
+        const peakShortDay = labels[peakIndex] ?? peakItem.day;
+        const drivers: Array<{ label: string; value: number }> = [
+            { label: "vCPU", value: peakItem.cpu_usd },
+            { label: "Memory", value: peakItem.memory_usd },
+            { label: "Volume", value: peakItem.disk_usd },
+            { label: "Egress", value: peakItem.egress_usd },
+        ];
+        drivers.sort((a, b) => b.value - a.value);
+        const topDriver = drivers[0];
+        if (topDriver && topDriver.value > 0) {
+            const topShare = Math.round((topDriver.value / peakTotal) * 100);
+            peakSub = `${peakShortDay} · ${topShare}% ${topDriver.label}`;
+        } else {
+            peakSub = peakShortDay;
+        }
+    }
+
+    const totalSub =
+        activeDays > 0 && activeDays < items.length
+            ? `${activeDays} active ${activeDays === 1 ? "day" : "days"}`
+            : typeof credit === "number" && credit > 0
+              ? `${formatQuotaPercent(total30d / credit)} of $${credit} credit`
+              : undefined;
+
+    const avgSub =
+        dailyCreditPace !== null && dailyCreditPace > 0
+            ? `${formatQuotaPercent(avgDaily / dailyCreditPace)} of ${formatUsd(dailyCreditPace)}/day credit`
+            : activeDays > 0 && activeDays < items.length
+              ? "active days avg"
+              : undefined;
+
+    const kpis: ChartKpiItem[] = [
+        {
+            id: "daily_total",
+            label: "30d metered",
+            value: formatUsd(total30d),
+            sub: totalSub,
+        },
+        {
+            id: "daily_avg",
+            label: "Daily avg",
+            value: `${formatUsd(avgDaily)}/day`,
+            sub: avgSub,
+        },
+        {
+            id: "daily_peak",
+            label: "Peak day",
+            value: peakTotal > 0 ? formatUsd(peakTotal) : "-",
+            sub: peakSub,
+        },
+    ];
+
+    return {
+        subtitle: "30d · UTC · Core metered",
+        creditPaceLabel,
+        labels,
+        tooltipLabels,
+        series,
+        kpis,
+        tooltipFootnotes,
         pending,
     };
 }

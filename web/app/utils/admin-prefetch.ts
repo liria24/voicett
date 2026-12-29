@@ -172,10 +172,10 @@ const ROUTE_PREFETCHERS: Readonly<Record<string, () => void>> = {
     },
     "/admin/security": () => {
         warmSlot<AdminSecuritySnapshot>(
-            adminClientCache.isSecurityFresh("active", ADMIN_CACHE_TTLS.security),
-            ADMIN_DEDUP_KEYS.security("active"),
-            ADMIN_ENDPOINTS.security("active"),
-            (data) => adminClientCache.setSecurity("active", data),
+            adminClientCache.isSecurityFresh("open", ADMIN_CACHE_TTLS.security),
+            ADMIN_DEDUP_KEYS.security("open"),
+            ADMIN_ENDPOINTS.security("open"),
+            (data) => adminClientCache.setSecurity("open", data),
         );
     },
     "/admin/source-control": () => {

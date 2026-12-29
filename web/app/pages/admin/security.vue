@@ -4,12 +4,12 @@ import type {
     AdminSecuritySnapshot,
     GoAdminSecurityResponse,
     SecurityIncidentItem,
-    SecurityIncidentStatus,
     SecurityIncidentStatusFilter,
     SecurityKnownOriginItem,
 } from "~~/shared/types/security";
 import { formatNumber } from "~~/shared/utils/format";
 
+import type { IncidentTriageUpdatePayload } from "~/components/admin/security/IncidentInspector.vue";
 import type { SegmentedOption } from "~/components/SegmentedControl.vue";
 import { adminClientCache } from "~/utils/admin-cache";
 import {
@@ -18,6 +18,7 @@ import {
     ADMIN_ENDPOINTS,
     readAdminResponseError,
 } from "~/utils/admin-resources";
+import { formatSecurityEventSeverity } from "~/utils/security-styles";
 
 definePageMeta({
     auth: "user",
@@ -28,12 +29,17 @@ useHead({
 });
 
 type ViewTab = "incidents" | "events" | "origins" | "bot";
+type EventSeverityFilter = "all" | "high_plus" | "medium_plus" | "info";
+type OriginTrustFilter = "all" | "trusted" | "observed";
 
 const route = useRoute();
 const router = useRouter();
+const { user } = useUserSession();
 
 const selectedTab = ref<ViewTab>("incidents");
-const selectedFilter = ref<SecurityIncidentStatusFilter>("active");
+const selectedFilter = ref<SecurityIncidentStatusFilter>("open");
+const eventSeverityFilter = ref<EventSeverityFilter>("all");
+const originTrustFilter = ref<OriginTrustFilter>("all");
 const selectedIncidentId = ref<number | null>(null);
 const expandedForQueryId = ref<number | null>(null);
 const errorMessage = ref<string | null>(null);
@@ -56,11 +62,22 @@ const { timeZone, timeZoneLabel } = useAdminTimeZone();
 const { syncSecurityIncidentCounts } = useAdminNavBadges();
 
 const filterOptions: readonly SegmentedOption<SecurityIncidentStatusFilter>[] = [
-    { value: "active", label: "Active" },
     { value: "open", label: "Open" },
-    { value: "resolved", label: "Resolved" },
-    { value: "false_positive", label: "False positive" },
+    { value: "closed", label: "Closed" },
     { value: "all", label: "All" },
+];
+
+const eventSeverityOptions: Array<{ label: string; value: EventSeverityFilter }> = [
+    { label: "All severities", value: "all" },
+    { label: "Critical & High", value: "high_plus" },
+    { label: "Medium+", value: "medium_plus" },
+    { label: "Info only", value: "info" },
+];
+
+const originTrustOptions: readonly SegmentedOption<OriginTrustFilter>[] = [
+    { value: "all", label: "All" },
+    { value: "trusted", label: "Trusted" },
+    { value: "observed", label: "Observed" },
 ];
 
 const reqFetch = useRequestFetch();
@@ -68,15 +85,15 @@ const { handleAuthFailure, handleFetchError } = useAdminAuth();
 
 const { data: initialSnapshot, pending: initialPending } =
     await useAsyncData<AdminSecuritySnapshot | null>(
-        "admin-security-active",
+        "admin-security-open",
         () =>
-            adminClientCache.isSecurityFresh("active", ADMIN_CACHE_TTLS.security)
-                ? Promise.resolve(adminClientCache.getSecurity("active"))
+            adminClientCache.isSecurityFresh("open", ADMIN_CACHE_TTLS.security)
+                ? Promise.resolve(adminClientCache.getSecurity("open"))
                 : adminClientCache
-                      .dedup(ADMIN_DEDUP_KEYS.security("active"), () =>
+                      .dedup(ADMIN_DEDUP_KEYS.security("open"), () =>
                           reqFetch<AdminSecuritySnapshot>("/api/admin/security", {
                               query: {
-                                  status: "active",
+                                  status: "open",
                                   limit: 100,
                                   event_limit: 80,
                                   include_bot: "0",
@@ -93,7 +110,7 @@ const { data: initialSnapshot, pending: initialPending } =
     );
 
 const snapshot = shallowRef<AdminSecuritySnapshot | null>(
-    initialSnapshot.value ?? adminClientCache.getSecurity("active"),
+    initialSnapshot.value ?? adminClientCache.getSecurity("open"),
 );
 const botSecurityState = shallowRef<GoAdminSecurityResponse | null>(
     snapshot.value?.bot_security ?? null,
@@ -120,13 +137,13 @@ function applyInitialSecuritySnapshot(next: AdminSecuritySnapshot | null | undef
         return;
     }
     syncSecurityIncidentCounts(next.counts);
-    if (selectedFilter.value === "active") {
+    if (selectedFilter.value === "open") {
         snapshot.value = mergeBotSecurityState(next, true);
     }
     seedClientCache(
         next,
-        () => adminClientCache.isSecurityFresh("active", ADMIN_CACHE_TTLS.security),
-        (v) => adminClientCache.setSecurity("active", v),
+        () => adminClientCache.isSecurityFresh("open", ADMIN_CACHE_TTLS.security),
+        (v) => adminClientCache.setSecurity("open", v),
     );
 }
 
@@ -235,11 +252,21 @@ async function handleRefresh(): Promise<void> {
     await loadSecurity(selectedFilter.value, true);
 }
 
-async function updateIncident(
-    item: SecurityIncidentItem,
-    nextStatus: SecurityIncidentStatus,
-): Promise<void> {
-    await busyIncidents.run(item.id, async () => {
+function matchesIncidentFilter(
+    filter: SecurityIncidentStatusFilter,
+    status: SecurityIncidentItem["status"],
+): boolean {
+    if (filter === "all") {
+        return true;
+    }
+    if (filter === "closed") {
+        return status === "resolved" || status === "dismissed";
+    }
+    return status === filter;
+}
+
+async function handleUpdateIncident(payload: IncidentTriageUpdatePayload): Promise<void> {
+    await busyIncidents.run(payload.id, async () => {
         errorMessage.value = null;
         bannerNotice.value = null;
 
@@ -247,33 +274,25 @@ async function updateIncident(
             const res = await fetch("/api/admin/security/incidents", {
                 method: "PATCH",
                 headers: { "Content-Type": "application/json" },
-                body: JSON.stringify({ id: item.id, status: nextStatus }),
+                body: JSON.stringify(payload),
             });
             if (handleAuthFailure(res)) {
                 return;
             }
             if (!res.ok) {
-                const errPayload = (await res.json().catch(() => null)) as {
-                    message?: string;
-                } | null;
-                errorMessage.value = errPayload?.message ?? "Failed to update incident status.";
+                errorMessage.value = await readAdminResponseError(
+                    res,
+                    "Failed to update security incident.",
+                );
                 return;
             }
             const updated = (await res.json()) as AdminSecurityIncidentUpdateResponse;
             stateRevision++;
             syncSecurityIncidentCounts(updated.counts);
-            if (activeSlideoverIncident.value?.id === updated.incident.id) {
-                activeSlideoverIncident.value = updated.incident;
-            }
             const cur = snapshot.value;
             const filter = selectedFilter.value;
             if (cur && cur.status_filter === filter) {
-                const matches =
-                    filter === "all" ||
-                    (filter === "active"
-                        ? updated.incident.status === "open" ||
-                          updated.incident.status === "acknowledged"
-                        : updated.incident.status === filter);
+                const matches = matchesIncidentFilter(filter, updated.incident.status);
                 const nextIncidents = matches
                     ? cur.incidents.map((entry) =>
                           entry.id === updated.incident.id ? updated.incident : entry,
@@ -288,12 +307,16 @@ async function updateIncident(
                 snapshot.value = nextSnap;
                 adminClientCache.setSecurity(filter, nextSnap);
                 adminClientCache.clearSecurityExcept(filter);
+                if (!matches) {
+                    const nextFirst = nextIncidents[0];
+                    selectedIncidentId.value = nextFirst ? nextFirst.id : null;
+                }
             } else {
                 adminClientCache.clearSecurityExcept();
                 await loadSecurity(filter, true);
             }
         } catch {
-            errorMessage.value = "Failed to update incident status.";
+            errorMessage.value = "Failed to update security incident.";
         }
     });
 }
@@ -358,23 +381,10 @@ async function sendTestWebhook(): Promise<void> {
     }
 }
 
-const activeSlideoverIncident = shallowRef<SecurityIncidentItem | null>(null);
-
 function selectIncident(item: SecurityIncidentItem): void {
     selectedIncidentId.value = item.id;
-    activeSlideoverIncident.value = item;
     if (parseIncidentQueryId(route.query.incident) !== item.id) {
         void router.replace({ query: { ...route.query, incident: String(item.id) } });
-    }
-}
-
-function closeIncidentSlideover(): void {
-    selectedIncidentId.value = null;
-    activeSlideoverIncident.value = null;
-    if ("incident" in route.query) {
-        const nextQuery = { ...route.query };
-        delete nextQuery.incident;
-        void router.replace({ query: nextQuery });
     }
 }
 
@@ -404,8 +414,41 @@ watch(selectedTab, (tab) => {
 const counts = computed(() => snapshot.value?.counts);
 const monitor = computed(() => snapshot.value?.monitor);
 const incidents = computed(() => snapshot.value?.incidents ?? []);
+const assignableOwners = computed(() => snapshot.value?.assignable_owners ?? []);
+const currentOwnerId = computed(() => user.value?.id ?? null);
 const recentEvents = computed(() => snapshot.value?.recent_events ?? []);
 const knownOrigins = computed(() => snapshot.value?.known_origins ?? []);
+
+const filteredEvents = computed(() => {
+    const f = eventSeverityFilter.value;
+    if (f === "all") {
+        return recentEvents.value;
+    }
+    if (f === "high_plus") {
+        return recentEvents.value.filter(
+            (ev) => ev.severity === "critical" || ev.severity === "high",
+        );
+    }
+    if (f === "medium_plus") {
+        return recentEvents.value.filter(
+            (ev) =>
+                ev.severity === "critical" || ev.severity === "high" || ev.severity === "medium",
+        );
+    }
+    return recentEvents.value.filter((ev) => ev.severity === "info");
+});
+
+const filteredOrigins = computed(() => {
+    const f = originTrustFilter.value;
+    if (f === "trusted") {
+        return knownOrigins.value.filter((o) => o.trusted);
+    }
+    if (f === "observed") {
+        return knownOrigins.value.filter((o) => !o.trusted);
+    }
+    return knownOrigins.value;
+});
+
 const pending = computed(
     () =>
         snapshot.value === null &&
@@ -413,50 +456,48 @@ const pending = computed(
         (initialPending.value || loadTask.loading.value || import.meta.server),
 );
 
-watch(
-    () => route.query.incident,
-    (rawQueryId, prevRawQueryId) => {
-        const queryId = parseIncidentQueryId(rawQueryId);
-        const prevQueryId = parseIncidentQueryId(prevRawQueryId);
-        if (queryId === null && prevQueryId !== null) {
-            selectedIncidentId.value = null;
-            activeSlideoverIncident.value = null;
-            expandedForQueryId.value = null;
+const selectedIncident = computed<SecurityIncidentItem | null>(() => {
+    if (incidents.value.length === 0) {
+        return null;
+    }
+    if (selectedIncidentId.value !== null) {
+        const matched = incidents.value.find((entry) => entry.id === selectedIncidentId.value);
+        if (matched) {
+            return matched;
         }
-    },
-);
+    }
+    return incidents.value[0] ?? null;
+});
 
 watch(
     [() => route.query.incident, incidents, snapshot],
     ([rawQueryId, list, snap]) => {
         const queryId = parseIncidentQueryId(rawQueryId);
-        const targetId = queryId ?? selectedIncidentId.value;
-        if (targetId === null) {
-            return;
+        if (queryId !== null) {
+            const matched = list.find((entry) => entry.id === queryId);
+            if (matched) {
+                selectedIncidentId.value = matched.id;
+                return;
+            }
+            if (
+                import.meta.client &&
+                snap &&
+                selectedFilter.value !== "all" &&
+                expandedForQueryId.value !== queryId
+            ) {
+                expandedForQueryId.value = queryId;
+                selectedTab.value = "incidents";
+                void loadSecurity("all", false);
+                return;
+            }
         }
-        const matched = list.find((entry) => entry.id === targetId);
-        if (matched) {
-            selectedIncidentId.value = matched.id;
-            activeSlideoverIncident.value = matched;
-            return;
-        }
-        // Only auto-expand to `all` on the client when resolving an unmounted deep-link target;
-        // never hijack the active filter after resolving an already-open incident in the slideover.
-        if (
-            import.meta.client &&
-            queryId !== null &&
-            activeSlideoverIncident.value?.id !== queryId &&
-            snap &&
-            selectedFilter.value !== "all" &&
-            expandedForQueryId.value !== queryId
-        ) {
-            expandedForQueryId.value = queryId;
-            selectedTab.value = "incidents";
-            void loadSecurity("all", false);
+        if (list.length > 0 && !list.some((entry) => entry.id === selectedIncidentId.value)) {
+            selectedIncidentId.value = list[0]!.id;
         }
     },
     { immediate: true },
 );
+
 const snapshotNowMs = computed(() => {
     const parsed = snapshot.value ? Date.parse(snapshot.value.timestamp) : Number.NaN;
     return Number.isFinite(parsed) ? parsed : undefined;
@@ -483,12 +524,12 @@ const workspaceTabs = computed<
     {
         id: "events",
         label: "Events",
-        count: snapshot.value ? formatNumber(recentEvents.value.length) : "-",
+        count: snapshot.value ? formatNumber(filteredEvents.value.length) : "-",
     },
     {
         id: "origins",
         label: "Origins",
-        count: snapshot.value ? formatNumber(knownOrigins.value.length) : "-",
+        count: snapshot.value ? formatNumber(filteredOrigins.value.length) : "-",
     },
     {
         id: "bot",
@@ -506,6 +547,7 @@ const workspaceTabs = computed<
         title="Security"
         :loading="initialPending || loadTask.loading.value || botTask.loading.value"
         :last-updated="snapshot?.timestamp"
+        :flush="true"
         @refresh="handleRefresh"
     >
         <template #controls>
@@ -525,25 +567,32 @@ const workspaceTabs = computed<
             </UTooltip>
         </template>
 
-        <UAlert
+        <div
             v-if="errorMessage"
-            color="error"
-            variant="subtle"
-            icon="i-ph-warning-circle"
-            :description="errorMessage"
-            class="mb-6"
-        />
+            role="alert"
+            class="flex items-start gap-3 border-b border-neutral-200 bg-neutral-50/70 px-4 py-3 text-[13px]/5 text-neutral-900 sm:px-6 dark:border-neutral-800 dark:bg-neutral-900/50 dark:text-neutral-100"
+        >
+            <UIcon
+                name="i-ph-warning-circle"
+                class="mt-0.5 size-4 shrink-0 text-rose-600 dark:text-rose-400"
+            />
+            <span class="min-w-0 flex-1">{{ errorMessage }}</span>
+        </div>
 
-        <UAlert
+        <div
             v-if="bannerNotice"
-            color="success"
-            variant="subtle"
-            icon="i-ph-check-circle"
-            :description="bannerNotice"
-            class="mb-6"
-        />
+            role="status"
+            class="flex items-start gap-3 border-b border-neutral-200 bg-neutral-50/70 px-4 py-3 text-[13px]/5 text-neutral-900 sm:px-6 dark:border-neutral-800 dark:bg-neutral-900/50 dark:text-neutral-100"
+        >
+            <UIcon
+                name="i-ph-check-circle"
+                class="mt-0.5 size-4 shrink-0 text-emerald-600 dark:text-emerald-400"
+            />
+            <span class="min-w-0 flex-1">{{ bannerNotice }}</span>
+        </div>
 
-        <StatGrid :cols="4">
+        <!-- Flush 4-column posture hairline strip -->
+        <StatGrid :cols="4" :flush="true">
             <StatCard
                 label="Critical / High"
                 :value="counts ? formatNumber(openHighPlus) : '-'"
@@ -560,7 +609,7 @@ const workspaceTabs = computed<
                 :status-dot="(counts?.open_total ?? 0) > 0 ? 'warn' : 'online'"
                 :detail="
                     counts
-                        ? `${counts.acknowledged_total} ack · ${counts.resolved_total} resolved`
+                        ? `${counts.resolved_total} resolved · ${counts.dismissed_total} dismissed`
                         : undefined
                 "
             />
@@ -572,10 +621,12 @@ const workspaceTabs = computed<
             <StatCard
                 label="Alert webhook"
                 :value="monitor ? (monitor.webhook_configured ? 'Active' : 'Unset') : '-'"
+                meta="Settings ->"
+                to="/admin/settings?tab=security"
                 :status-dot="monitor?.webhook_configured ? 'online' : 'idle'"
                 :detail="
                     monitor
-                        ? `Min severity: ${monitor.alert_min_severity} · $${monitor.railway_monthly_usd_threshold}/mo cap`
+                        ? `Min: ${formatSecurityEventSeverity(monitor.alert_min_severity)} · $${monitor.railway_monthly_usd_threshold}/mo cap`
                         : undefined
                 "
             />
@@ -586,30 +637,43 @@ const workspaceTabs = computed<
             :tabs="workspaceTabs"
             label="Security views"
             id-prefix="sec"
-            :body-class="
-                selectedTab === 'incidents' && incidents.length > 0 && !pending
-                    ? 'p-0'
-                    : 'p-4 sm:p-5'
-            "
-            class="mt-6 flex-1"
+            :flush="true"
+            body-class="p-0"
+            min-height-class="min-h-0"
         >
             <template #controls>
-                <ResponsiveSegmentedControl
+                <SegmentedControl
                     v-if="selectedTab === 'incidents'"
                     :model-value="selectedFilter"
                     :options="filterOptions"
                     label="Filter incident status"
-                    breakpoint="md"
-                    select-class="w-36"
                     @update:model-value="loadSecurity($event, false)"
                 />
-                <span
-                    v-else-if="selectedTab === 'origins'"
-                    class="text-[13px]/5 text-neutral-500 @xl:pe-2 dark:text-neutral-400"
-                >
-                    Baseline:
-                    {{ monitor?.baseline_initialized ? "Initialized" : "Pending first cron" }}
-                </span>
+                <USelect
+                    v-else-if="selectedTab === 'events'"
+                    v-model="eventSeverityFilter"
+                    :items="eventSeverityOptions"
+                    value-key="value"
+                    label-key="label"
+                    color="neutral"
+                    variant="outline"
+                    size="sm"
+                    aria-label="Filter event severity"
+                    class="w-36"
+                />
+                <template v-else-if="selectedTab === 'origins'">
+                    <span
+                        class="hidden text-[12px]/4 text-neutral-500 @xl:inline dark:text-neutral-400"
+                    >
+                        Baseline:
+                        {{ monitor?.baseline_initialized ? "Initialized" : "Pending" }}
+                    </span>
+                    <SegmentedControl
+                        v-model="originTrustFilter"
+                        :options="originTrustOptions"
+                        label="Filter origin status"
+                    />
+                </template>
                 <span
                     v-else-if="selectedTab === 'bot'"
                     class="font-id text-[13px]/5 text-neutral-500 @xl:pe-2 dark:text-neutral-400"
@@ -622,35 +686,44 @@ const workspaceTabs = computed<
                               : "unavailable"
                     }}
                 </span>
-                <span
-                    v-else-if="selectedTab === 'events'"
-                    class="text-[13px]/5 text-neutral-500 @xl:pe-2 dark:text-neutral-400"
-                >
-                    Latest audit log
-                </span>
             </template>
 
             <AdminSecurityIncidentsTab
                 v-if="selectedTab === 'incidents'"
                 :incidents="incidents"
-                :selected-id="selectedIncidentId"
+                :selected-incident="selectedIncident"
+                :assignable-owners="assignableOwners"
+                :current-owner-id="currentOwnerId"
+                :busy-ids="busyIncidents.busy.value"
                 :pending="pending"
+                :time-zone="timeZone"
                 :snapshot-now-ms="snapshotNowMs"
                 @select="selectIncident"
+                @update="handleUpdateIncident"
             />
 
             <AdminSecurityEventsTab
                 v-else-if="selectedTab === 'events'"
-                :events="recentEvents"
+                :events="filteredEvents"
                 :time-zone="timeZone"
                 :time-zone-label="timeZoneLabel"
+                :empty-description="
+                    eventSeverityFilter === 'all'
+                        ? 'No recorded security events yet.'
+                        : 'No security events match this severity filter.'
+                "
             />
 
             <AdminSecurityOriginsTab
                 v-else-if="selectedTab === 'origins'"
-                :origins="knownOrigins"
+                :origins="filteredOrigins"
                 :busy-keys="busyOrigins.busy.value"
                 :snapshot-now-ms="snapshotNowMs"
+                :empty-description="
+                    originTrustFilter === 'all'
+                        ? 'No learned origins yet.'
+                        : 'No origins match this status filter.'
+                "
                 @mutate-origin="mutateOrigin"
             />
 
@@ -663,17 +736,5 @@ const workspaceTabs = computed<
                 @retry="loadBotSignals(true)"
             />
         </AdminTabbedCard>
-
-        <AdminSecurityIncidentDetailSlideover
-            :incident="activeSlideoverIncident"
-            :busy="
-                activeSlideoverIncident !== null &&
-                busyIncidents.busy.value.has(activeSlideoverIncident.id)
-            "
-            :time-zone="timeZone"
-            :snapshot-now-ms="snapshotNowMs"
-            @close="closeIncidentSlideover"
-            @update-incident="updateIncident"
-        />
     </AdminPanel>
 </template>

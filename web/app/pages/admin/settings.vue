@@ -1,5 +1,9 @@
 <script setup lang="ts">
 import type {
+    AdminSecurityAlertConfigResponse,
+    SecurityIncidentSeverity,
+} from "~~/shared/types/security";
+import type {
     AdminFeatureFlagsResponse,
     AdminOfficialServerResponse,
     AdminOfficialServerTestResponse,
@@ -9,6 +13,7 @@ import type {
     FeatureFlagUpdatePayload,
 } from "~~/shared/types/voicett";
 
+import type { AdminTabItem } from "~/components/AdminTabbedCard.vue";
 import { adminClientCache } from "~/utils/admin-cache";
 import {
     ADMIN_CACHE_TTLS,
@@ -25,13 +30,52 @@ useHead({
     title: "Settings - voicett",
 });
 
+type SettingsTab = "presence" | "official" | "flags" | "security";
+
+const SETTINGS_TABS: readonly SettingsTab[] = ["presence", "official", "flags", "security"];
+
+function parseSettingsTab(raw: unknown): SettingsTab {
+    const val = Array.isArray(raw) ? raw[0] : raw;
+    if (typeof val === "string" && (SETTINGS_TABS as readonly string[]).includes(val)) {
+        return val as SettingsTab;
+    }
+    return "presence";
+}
+
 interface InitialSlicePayload<T> {
     data: T | null;
     failed: boolean;
 }
 
+const route = useRoute();
+const router = useRouter();
 const reqFetch = useRequestFetch();
 const { handleAuthFailure, handleFetchError } = useAdminAuth();
+
+const activeTab = ref<SettingsTab>(parseSettingsTab(route.query.tab));
+
+watch(
+    () => route.query.tab,
+    (next) => {
+        const parsed = parseSettingsTab(next);
+        if (parsed !== activeTab.value) {
+            activeTab.value = parsed;
+        }
+    },
+);
+
+watch(activeTab, (tab) => {
+    const currentQueryTab = parseSettingsTab(route.query.tab);
+    if (tab !== currentQueryTab) {
+        const nextQuery = { ...route.query };
+        if (tab === "presence") {
+            delete nextQuery.tab;
+        } else {
+            nextQuery.tab = tab;
+        }
+        void router.replace({ query: nextQuery });
+    }
+});
 
 const errorMessage = ref<string | null>(null);
 const warningMessage = ref<string | null>(null);
@@ -56,6 +100,14 @@ const officialResetting = ref(false);
 const officialTesting = ref(false);
 const officialSyncVersion = ref(0);
 let officialStateRevision = 0;
+
+const securityAlertErrorMessage = ref<string | null>(null);
+const securityAlertSuccessMessage = ref<string | null>(null);
+const securityAlertSaving = ref(false);
+const securityAlertRemoving = ref(false);
+const securityAlertTesting = ref(false);
+const securityAlertSyncVersion = ref(0);
+let securityAlertStateRevision = 0;
 
 async function fetchInitialSlice<T>(options: {
     isFresh: () => boolean;
@@ -111,6 +163,19 @@ const { data: initialOfficialData, pending: initialOfficialPending } = await use
     { lazy: true },
 );
 
+const { data: initialSecurityAlertData, pending: initialSecurityAlertPending } = await useAsyncData(
+    "admin-settings-security-alert-config",
+    () =>
+        fetchInitialSlice<AdminSecurityAlertConfigResponse>({
+            isFresh: () =>
+                adminClientCache.isSecurityAlertConfigFresh(ADMIN_CACHE_TTLS.securityAlertConfig),
+            getCached: adminClientCache.getSecurityAlertConfig,
+            dedupKey: ADMIN_DEDUP_KEYS.securityAlertConfig,
+            url: ADMIN_ENDPOINTS.securityAlertConfig(),
+        }),
+    { lazy: true },
+);
+
 const presenceData = shallowRef<AdminPresenceResponse | null>(
     initialData.value?.data ?? adminClientCache.getPresence(),
 );
@@ -119,6 +184,9 @@ const flagsData = shallowRef<AdminFeatureFlagsResponse | null>(
 );
 const officialServerData = shallowRef<AdminOfficialServerResponse | null>(
     initialOfficialData.value?.data ?? adminClientCache.getOfficialServer(),
+);
+const securityAlertData = shallowRef<AdminSecurityAlertConfigResponse | null>(
+    initialSecurityAlertData.value?.data ?? adminClientCache.getSecurityAlertConfig(),
 );
 
 function bindInitialSlice<T>(options: {
@@ -178,9 +246,21 @@ bindInitialSlice({
     setCached: adminClientCache.setOfficialServer,
 });
 
+bindInitialSlice({
+    source: initialSecurityAlertData,
+    target: securityAlertData,
+    errorRef: securityAlertErrorMessage,
+    getRevision: () => securityAlertStateRevision,
+    loadError: "Failed to load security alert configuration.",
+    isFresh: () =>
+        adminClientCache.isSecurityAlertConfigFresh(ADMIN_CACHE_TTLS.securityAlertConfig),
+    setCached: adminClientCache.setSecurityAlertConfig,
+});
+
 const refreshTask = useAbortableTask();
 const flagsRefreshTask = useAbortableTask();
 const officialRefreshTask = useAbortableTask();
+const securityAlertRefreshTask = useAbortableTask();
 
 async function refreshSlice<T>(options: {
     manual: boolean;
@@ -304,11 +384,36 @@ function refreshOfficialServer(manual = false): Promise<void> {
     });
 }
 
+function refreshSecurityAlertConfig(manual = false): Promise<void> {
+    return refreshSlice<AdminSecurityAlertConfigResponse>({
+        manual,
+        busy:
+            securityAlertSaving.value || securityAlertRemoving.value || securityAlertTesting.value,
+        initialPending: initialSecurityAlertPending.value,
+        isFresh: () =>
+            adminClientCache.isSecurityAlertConfigFresh(ADMIN_CACHE_TTLS.securityAlertConfig),
+        task: securityAlertRefreshTask,
+        onManualStart: () => {
+            securityAlertStateRevision++;
+            securityAlertErrorMessage.value = null;
+            securityAlertSuccessMessage.value = null;
+        },
+        url: ADMIN_ENDPOINTS.securityAlertConfig,
+        target: securityAlertData,
+        errorRef: securityAlertErrorMessage,
+        syncVersionRef: securityAlertSyncVersion,
+        setCached: adminClientCache.setSecurityAlertConfig,
+        loadError: "Failed to load security alert configuration. Try again shortly.",
+        networkError: "Failed to refresh security alert configuration. Check your connection.",
+    });
+}
+
 async function refreshAll(manual = false): Promise<void> {
     await Promise.all([
         refreshPresence(manual),
         refreshFlags(manual),
         refreshOfficialServer(manual),
+        refreshSecurityAlertConfig(manual),
     ]);
 }
 
@@ -584,28 +689,176 @@ async function handleOfficialTestReview(): Promise<void> {
     }
 }
 
+async function handleSecurityAlertSave(payload: {
+    webhook_url?: string;
+    alert_min_severity?: SecurityIncidentSeverity;
+}): Promise<void> {
+    securityAlertRefreshTask.abort();
+    securityAlertStateRevision++;
+    securityAlertSaving.value = true;
+    securityAlertErrorMessage.value = null;
+    securityAlertSuccessMessage.value = null;
+    try {
+        const res = await fetch("/api/admin/security/alert-config", {
+            method: "PUT",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify(payload),
+        });
+        if (handleAuthFailure(res)) {
+            return;
+        }
+        if (!res.ok) {
+            securityAlertErrorMessage.value = await readAdminResponseError(
+                res,
+                "Failed to save security alert settings.",
+            );
+            return;
+        }
+        const updated = (await res.json()) as AdminSecurityAlertConfigResponse;
+        securityAlertData.value = updated;
+        securityAlertSyncVersion.value++;
+        adminClientCache.setSecurityAlertConfig(updated);
+        adminClientCache.clearSecurityExcept();
+        securityAlertSuccessMessage.value = payload.webhook_url
+            ? "Security Discord webhook encrypted and saved."
+            : `Minimum alert severity updated to ${updated.alert_min_severity}.`;
+    } catch {
+        securityAlertErrorMessage.value =
+            "Failed to save security alert settings. Check your connection.";
+    } finally {
+        securityAlertSaving.value = false;
+    }
+}
+
+async function handleSecurityWebhookRemove(): Promise<void> {
+    securityAlertRefreshTask.abort();
+    securityAlertStateRevision++;
+    securityAlertRemoving.value = true;
+    securityAlertErrorMessage.value = null;
+    securityAlertSuccessMessage.value = null;
+    try {
+        const res = await fetch("/api/admin/security/alert-config", {
+            method: "DELETE",
+        });
+        if (handleAuthFailure(res)) {
+            return;
+        }
+        if (!res.ok) {
+            securityAlertErrorMessage.value = await readAdminResponseError(
+                res,
+                "Failed to remove security Discord webhook.",
+            );
+            return;
+        }
+        const updated = (await res.json()) as AdminSecurityAlertConfigResponse;
+        securityAlertData.value = updated;
+        securityAlertSyncVersion.value++;
+        adminClientCache.setSecurityAlertConfig(updated);
+        adminClientCache.clearSecurityExcept();
+        securityAlertSuccessMessage.value = "Security Discord webhook removed.";
+    } catch {
+        securityAlertErrorMessage.value =
+            "Failed to remove security Discord webhook. Check your connection.";
+    } finally {
+        securityAlertRemoving.value = false;
+    }
+}
+
+async function handleSecurityWebhookTest(): Promise<void> {
+    securityAlertTesting.value = true;
+    securityAlertErrorMessage.value = null;
+    securityAlertSuccessMessage.value = null;
+    try {
+        const res = await fetch("/api/admin/security/test-webhook", {
+            method: "POST",
+        });
+        if (handleAuthFailure(res)) {
+            return;
+        }
+        if (!res.ok) {
+            securityAlertErrorMessage.value = await readAdminResponseError(
+                res,
+                "Failed to send test alert to Discord.",
+            );
+            return;
+        }
+        securityAlertSuccessMessage.value = "Test security alert delivered to Discord.";
+        // Refresh config in background so last_test_at updates without resetting messages.
+        try {
+            const refreshed = await fetch(ADMIN_ENDPOINTS.securityAlertConfig(true));
+            if (refreshed.ok) {
+                const next = (await refreshed.json()) as AdminSecurityAlertConfigResponse;
+                securityAlertData.value = next;
+                adminClientCache.setSecurityAlertConfig(next);
+            }
+        } catch {
+            // Non-fatal; test already succeeded.
+        }
+    } catch {
+        securityAlertErrorMessage.value =
+            "Failed to send test alert to Discord. Check your connection.";
+    } finally {
+        securityAlertTesting.value = false;
+    }
+}
+
+const settingsTabs = computed<readonly AdminTabItem<SettingsTab>[]>(() => {
+    const presenceDot = !presenceData.value
+        ? undefined
+        : presenceData.value.discord_connected
+          ? "bg-emerald-500"
+          : "bg-amber-500";
+    const officialDot = !officialServerData.value
+        ? undefined
+        : officialServerData.value.configured
+          ? "bg-emerald-500"
+          : "bg-neutral-400 dark:bg-neutral-600";
+    const securityDot = !securityAlertData.value
+        ? undefined
+        : securityAlertData.value.webhook_configured
+          ? "bg-emerald-500"
+          : "bg-neutral-400 dark:bg-neutral-600";
+
+    return [
+        { id: "presence", label: "Bot presence", dotClass: presenceDot },
+        { id: "official", label: "Official server", dotClass: officialDot },
+        {
+            id: "flags",
+            label: "Feature flags",
+            count: flagsData.value ? flagsData.value.flags.length : null,
+        },
+        { id: "security", label: "Security alerts", dotClass: securityDot },
+    ];
+});
+
 const isAnyLoading = computed(
     () =>
         initialPending.value ||
         initialFlagsPending.value ||
         initialOfficialPending.value ||
+        initialSecurityAlertPending.value ||
         refreshTask.loading.value ||
         flagsRefreshTask.loading.value ||
         officialRefreshTask.loading.value ||
+        securityAlertRefreshTask.loading.value ||
         saving.value ||
         resetting.value ||
         savingFlagKey.value !== null ||
         resettingFlagKey.value !== null ||
         officialSaving.value ||
         officialResetting.value ||
-        officialTesting.value,
+        officialTesting.value ||
+        securityAlertSaving.value ||
+        securityAlertRemoving.value ||
+        securityAlertTesting.value,
 );
 
 const lastUpdated = computed(
     () =>
         presenceData.value?.timestamp ??
         officialServerData.value?.timestamp ??
-        flagsData.value?.timestamp,
+        flagsData.value?.timestamp ??
+        securityAlertData.value?.timestamp,
 );
 
 onMounted(() => {
@@ -619,54 +872,34 @@ onMounted(() => {
         title="Settings"
         :loading="isAnyLoading"
         :last-updated="lastUpdated"
+        :flush="true"
         @refresh="refreshAll(true)"
     >
-        <div class="space-y-6">
-            <UAlert
-                v-if="errorMessage"
-                color="error"
-                variant="subtle"
-                icon="i-ph-warning-circle"
-                :description="errorMessage"
-            />
-
-            <UAlert
-                v-else-if="warningMessage"
-                color="warning"
-                variant="subtle"
-                icon="i-ph-warning"
-                title="Saved with pending Discord sync."
-                :description="warningMessage"
-            />
-
-            <UAlert
-                v-else-if="successMessage"
-                color="success"
-                variant="subtle"
-                icon="i-ph-check-circle"
-                :description="successMessage"
-            />
-
-            <UAlert
-                v-if="presenceData && !presenceData.discord_connected && !warningMessage"
-                color="warning"
-                variant="subtle"
-                icon="i-ph-plugs"
-                title="Discord gateway is currently offline."
-                description="Changes are still saved to the database and will apply automatically once the bot reconnects."
-            />
-
+        <AdminTabbedCard
+            v-model="activeTab"
+            :tabs="settingsTabs"
+            label="Settings sections"
+            id-prefix="settings"
+            :flush="true"
+            body-class="p-0"
+            min-height-class="min-h-0"
+        >
             <AdminSettingsBotPresenceCard
+                v-if="activeTab === 'presence'"
                 :data="presenceData"
                 :loading="initialPending || refreshTask.loading.value"
                 :saving="saving"
                 :resetting="resetting"
                 :sync-version="syncVersion"
+                :error-message="errorMessage"
+                :warning-message="warningMessage"
+                :success-message="successMessage"
                 @save="handleSave"
                 @reset="handleReset"
             />
 
             <AdminSettingsOfficialServerCard
+                v-else-if="activeTab === 'official'"
                 :data="officialServerData"
                 :loading="initialOfficialPending || officialRefreshTask.loading.value"
                 :inspecting="officialInspecting"
@@ -683,6 +916,7 @@ onMounted(() => {
             />
 
             <AdminSettingsFeatureFlagsCard
+                v-else-if="activeTab === 'flags'"
                 :data="flagsData"
                 :loading="initialFlagsPending || flagsRefreshTask.loading.value"
                 :saving-key="savingFlagKey"
@@ -693,6 +927,21 @@ onMounted(() => {
                 @save="handleFlagSave"
                 @reset="handleFlagReset"
             />
-        </div>
+
+            <AdminSettingsSecurityAlertsCard
+                v-else
+                :data="securityAlertData"
+                :loading="initialSecurityAlertPending || securityAlertRefreshTask.loading.value"
+                :saving="securityAlertSaving"
+                :removing="securityAlertRemoving"
+                :testing="securityAlertTesting"
+                :sync-version="securityAlertSyncVersion"
+                :error-message="securityAlertErrorMessage"
+                :success-message="securityAlertSuccessMessage"
+                @save="handleSecurityAlertSave"
+                @remove-webhook="handleSecurityWebhookRemove"
+                @test-webhook="handleSecurityWebhookTest"
+            />
+        </AdminTabbedCard>
     </AdminPanel>
 </template>
