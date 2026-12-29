@@ -15,6 +15,7 @@ import (
 	"github.com/liria24/voicett/internal/authz"
 	"github.com/liria24/voicett/internal/discordx"
 	"github.com/liria24/voicett/internal/security"
+	"github.com/liria24/voicett/internal/session"
 	"github.com/liria24/voicett/internal/speech"
 	"github.com/liria24/voicett/internal/store"
 	"github.com/liria24/voicett/internal/supervisor"
@@ -175,6 +176,7 @@ type Bot struct {
 	msgDedup             *messageDedup
 	lastSeen             *lastSeenTracker
 	gcTuner              *gcTuner
+	coordinator          *session.Coordinator
 	dispatcher           *trackedEventDispatcher
 	handoff              *handoffCoordinator
 }
@@ -474,40 +476,40 @@ func NewBot(cfg Config, st *store.Store, az *authz.Authorizer, logger *slog.Logg
 	b.dispatcher = newTrackedEventDispatcher(b, l)
 
 	idleManaged := []speech.IdleManagedProvider{stack.openjtalk, stack.chibi, stack.voicevox}
+	b.coordinator = session.NewCoordinator(session.CoordinatorHooks{
+		IdleProviders: idleManaged,
+		OnWake:        b.cancelIdleMaintenance,
+		OnAllIdle: func(_ context.Context) {
+			b.scheduleIdleMaintenance()
+		},
+		OnResidencyDemandChanged: func(demand int) {
+			stack.residency.OnSessionsChanged(demand)
+		},
+		OnActiveCountChanged: func(totalActive int) {
+			b.gcTuner.OnSessionsChanged(totalActive)
+		},
+		OnTelemetryActiveChanged: func(totalActive int) {
+			stack.telemetry.ObserveActiveVCs(totalActive)
+		},
+	})
 	stack.pipeline.SetOnNextQueuedTask(func(guildID snowflake.ID, next speech.UtteranceTask) {
 		b.handleQueueNextPrewarm(guildID, next)
 	})
 	stack.pipeline.SetOnSessionJoined(func(guildID snowflake.ID) {
 		b.touchActivity()
-		b.cancelIdleMaintenance()
-		for _, p := range idleManaged {
-			p.CancelIdleStop()
-		}
-		active := stack.pipeline.ActiveSessionCount()
-		b.gcTuner.OnSessionsChanged(active)
-		stack.residency.OnSessionsChanged(active)
-		stack.telemetry.ObserveActiveVCs(active)
+		b.coordinator.SetDiscordVCActive(stack.pipeline.ActiveSessionCount())
 		stack.telemetry.ObserveGuildSessionJoined(guildID.String())
 	})
-	stack.pipeline.SetOnAllSessionsClosed(func(ctx context.Context) {
+	stack.pipeline.SetOnAllSessionsClosed(func(_ context.Context) {
 		b.touchActivity()
 		b.cancelAllPrewarms()
-		b.gcTuner.OnSessionsChanged(0)
-		stack.residency.OnSessionsChanged(0)
-		stack.telemetry.ObserveActiveVCs(0)
-		for _, p := range idleManaged {
-			p.ScheduleIdleStop(ctx)
-		}
-		b.scheduleIdleMaintenance()
+		b.coordinator.SetDiscordVCActive(stack.pipeline.ActiveSessionCount())
 	})
 	stack.pipeline.SetOnSessionLeft(func(guildID snowflake.ID) {
 		b.touchActivity()
 		b.cancelGuildPrewarms(guildID)
 		b.lastSeen.DeleteGuild(guildID)
-		active := stack.pipeline.ActiveSessionCount()
-		b.gcTuner.OnSessionsChanged(active)
-		stack.residency.OnSessionsChanged(active)
-		stack.telemetry.ObserveActiveVCs(active)
+		b.coordinator.SetDiscordVCActive(stack.pipeline.ActiveSessionCount())
 		stack.telemetry.ObserveGuildSessionLeft(guildID.String())
 		if b.store == nil {
 			return
@@ -546,12 +548,18 @@ func (b *Bot) DisableHandoffOnShutdown() {
 	b.skipHandoff.Store(true)
 }
 
-// ActiveSessionCount returns the number of currently active voice channel sessions.
+// ActiveSessionCount returns the combined count of active Discord VC sessions and audible livestream sessions.
 func (b *Bot) ActiveSessionCount() int {
-	if b == nil || b.pipeline == nil {
+	if b == nil {
 		return 0
 	}
-	return b.pipeline.ActiveSessionCount()
+	if b.coordinator != nil {
+		return b.coordinator.TotalActiveSessions()
+	}
+	if b.pipeline != nil {
+		return b.pipeline.ActiveSessionCount()
+	}
+	return 0
 }
 
 // LastActivityAt returns the timestamp of the last recorded interaction, monitored message,
@@ -575,6 +583,9 @@ func (b *Bot) Router() *speech.Router { return b.router }
 
 // Pipeline returns the voice playback Pipeline managed by this Bot.
 func (b *Bot) Pipeline() *speech.Pipeline { return b.pipeline }
+
+// SessionCoordinator returns the unified Discord VC + livestream SessionCoordinator.
+func (b *Bot) SessionCoordinator() *session.Coordinator { return b.coordinator }
 
 // VoicevoxPool returns the embedded voicevox-go worker pool (nil in remote mode).
 func (b *Bot) VoicevoxPool() *speech.VoicevoxPool { return b.vvPool }

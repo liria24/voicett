@@ -83,6 +83,11 @@ func newReadyOpusStream(blob []byte, now time.Time) *readyOpusStream {
 	}
 }
 
+// NewStaticOpusStream wraps a completed 4-byte LE length-prefixed Opus blob as an OpusStream.
+func NewStaticOpusStream(blob []byte) OpusStream {
+	return newReadyOpusStream(blob, time.Now())
+}
+
 func (s *readyOpusStream) WaitPrebuffer(ctx context.Context, _ int) error {
 	if err := ctx.Err(); err != nil {
 		return err

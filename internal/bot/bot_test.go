@@ -42,6 +42,7 @@ type fakeVoiceMgr struct{}
 
 func (fakeVoiceMgr) CreateConn(_ snowflake.ID) voice.Conn { return &fakeVoiceConn{} }
 func (fakeVoiceMgr) GetConn(_ snowflake.ID) voice.Conn    { return &fakeVoiceConn{} }
+func (fakeVoiceMgr) RemoveConn(_ snowflake.ID)            {}
 func (fakeVoiceMgr) Close(_ context.Context)              {}
 
 func TestTTSCommandsStructureAndLicenseAttribution(t *testing.T) {

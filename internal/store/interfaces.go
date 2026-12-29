@@ -65,10 +65,37 @@ type SpeakerActivityStore interface {
 	PruneUserTTSActivity(ctx context.Context, cutoff time.Time) (int64, error)
 }
 
+// WorkspaceStore abstracts multi-platform workspace, binding, stream session, actor voice preference,
+// stream dictionary, and YouTube PT daily quota ledger operations (with transparent Dual-Read for Discord guilds).
+type WorkspaceStore interface {
+	GetWorkspace(ctx context.Context, workspaceID string) (Workspace, bool, error)
+	UpsertWorkspace(ctx context.Context, ws Workspace) error
+	ListWorkspacesByOwner(ctx context.Context, ownerAccountID string) ([]Workspace, error)
+	DeleteWorkspace(ctx context.Context, workspaceID string) (bool, error)
+	UpsertWorkspaceBinding(ctx context.Context, b WorkspaceBinding) (WorkspaceBinding, error)
+	ListWorkspaceBindings(ctx context.Context, workspaceID string) ([]WorkspaceBinding, error)
+	DeleteWorkspaceBinding(ctx context.Context, workspaceID string, bindingID int64) (bool, error)
+	FindWorkspaceByBinding(ctx context.Context, platform, externalID, role string) (*WorkspaceBinding, error)
+	UpsertStreamSession(ctx context.Context, ss StreamSession) error
+	GetStreamSession(ctx context.Context, sessionID string) (*StreamSession, error)
+	GetStreamSessionByTokenHash(ctx context.Context, tokenHash string) (*StreamSession, error)
+	ListStreamSessionsByWorkspace(ctx context.Context, workspaceID string) ([]StreamSession, error)
+	UpdateStreamSessionStatus(ctx context.Context, sessionID, status string, connectedAt time.Time) error
+	DeleteStreamSession(ctx context.Context, workspaceID, sessionID string) (bool, error)
+	ResolveActorVoicePref(ctx context.Context, workspaceID, platform, externalID string) (*ActorVoicePref, error)
+	UpsertActorVoicePref(ctx context.Context, p ActorVoicePref) error
+	ListWorkspaceDictEntries(ctx context.Context, workspaceID string) ([]WorkspaceDictEntry, error)
+	UpsertWorkspaceDictEntry(ctx context.Context, entry WorkspaceDictEntry) (WorkspaceDictEntry, error)
+	DeleteWorkspaceDictEntry(ctx context.Context, workspaceID string, entryID int64) (bool, error)
+	GetYouTubeQuotaDay(ctx context.Context, dayPT string, defaultBudget int) (YouTubeQuotaDay, error)
+	ConsumeYouTubeQuota(ctx context.Context, now time.Time, units int, dailyBudget int) (bool, YouTubeQuotaDay, error)
+}
+
 var (
 	_ AudioCacheStore      = (*Store)(nil)
 	_ AudioCacheBatchStore = (*Store)(nil)
 	_ ConfigStore          = (*Store)(nil)
 	_ TelemetryStore       = (*Store)(nil)
 	_ SpeakerActivityStore = (*Store)(nil)
+	_ WorkspaceStore       = (*Store)(nil)
 )

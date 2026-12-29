@@ -280,6 +280,8 @@ func (m *fakeVoiceMgr) CreateConn(guildID snowflake.ID) voice.Conn {
 
 func (m *fakeVoiceMgr) GetConn(_ snowflake.ID) voice.Conn { return m.conn }
 
+func (m *fakeVoiceMgr) RemoveConn(_ snowflake.ID) {}
+
 func (m *fakeVoiceMgr) Close(_ context.Context) {}
 
 type fakeOpusEncoder struct {

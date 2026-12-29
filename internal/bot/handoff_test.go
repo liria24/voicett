@@ -330,6 +330,7 @@ type trackingVoiceMgr struct {
 
 func (m *trackingVoiceMgr) CreateConn(_ snowflake.ID) voice.Conn { return m.conn }
 func (m *trackingVoiceMgr) GetConn(_ snowflake.ID) voice.Conn    { return m.conn }
+func (m *trackingVoiceMgr) RemoveConn(_ snowflake.ID)            {}
 func (m *trackingVoiceMgr) Close(_ context.Context)              { m.closeCalls.Add(1) }
 
 func TestBotShutdownHandoffUsesCode4000SkipsOpcode4LeaveAndHydratesNewBot(t *testing.T) {

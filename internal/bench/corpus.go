@@ -332,6 +332,7 @@ type noopVoiceMgr struct{}
 
 func (noopVoiceMgr) CreateConn(_ snowflake.ID) voice.Conn { return noopVoiceConn{} }
 func (noopVoiceMgr) GetConn(_ snowflake.ID) voice.Conn    { return noopVoiceConn{} }
+func (noopVoiceMgr) RemoveConn(_ snowflake.ID)            {}
 func (noopVoiceMgr) Close(_ context.Context)              {}
 
 func fileExists(path string) bool {

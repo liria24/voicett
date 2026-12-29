@@ -1104,6 +1104,16 @@ func skipURLListSeparators(s string, pos int) int {
 	return pos
 }
 
+// URLPolicy controls how detected URL sentinels (\x1eU) are rendered during sanitization.
+type URLPolicy uint8
+
+const (
+	// URLPolicyOmitCounted replaces URLs with "URL省略" / "URLをN件省略" (Discord default).
+	URLPolicyOmitCounted URLPolicy = iota
+	// URLPolicyStrip drops URL tokens completely so URL-only spam becomes empty and incurs 0 TTS CPU (livestream default).
+	URLPolicyStrip
+)
+
 // expandAndCollapsePlaceholders normalizes whitespace and expands internal sentinel tokens in one pass:
 //   - 1 URL sentinel -> "URL省略", N >= 2 adjacent URL sentinels -> "URLをN件省略"
 //   - adjacent code sentinels -> single "コード省略"
@@ -1111,6 +1121,11 @@ func skipURLListSeparators(s string, pos int) int {
 //
 // Inputs with no sentinels delegate directly to collapseWhitespace (0 alloc fast-path).
 func expandAndCollapsePlaceholders(s string) string {
+	return expandAndCollapsePlaceholdersWithPolicy(s, URLPolicyOmitCounted)
+}
+
+// expandAndCollapsePlaceholdersWithPolicy is the shared sentinel expander parameterized by URLPolicy.
+func expandAndCollapsePlaceholdersWithPolicy(s string, urlPolicy URLPolicy) string {
 	if strings.IndexByte(s, placeholderSentinel) < 0 {
 		return collapseWhitespace(s)
 	}
@@ -1138,15 +1153,17 @@ func expandAndCollapsePlaceholders(s string) string {
 					}
 					break
 				}
-				if b.Len() > 0 {
-					b.WriteByte(' ')
-				}
-				if count == 1 {
-					b.WriteString("URL省略")
-				} else {
-					b.WriteString("URLを")
-					b.WriteString(strconv.Itoa(count))
-					b.WriteString("件省略")
+				if urlPolicy != URLPolicyStrip {
+					if b.Len() > 0 {
+						b.WriteByte(' ')
+					}
+					if count == 1 {
+						b.WriteString("URL省略")
+					} else {
+						b.WriteString("URLを")
+						b.WriteString(strconv.Itoa(count))
+						b.WriteString("件省略")
+					}
 				}
 				pos = skipSpaces(s, pos)
 				continue
