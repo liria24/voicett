@@ -45,6 +45,10 @@ export const appEnv = defineEnv({
                 optional: true,
                 source: env.source("VOICETT_API_BASE_URL"),
             }),
+            obsWsUrl: env({
+                optional: true,
+                source: env.source("VOICETT_OBS_WS_URL"),
+            }),
             oidcAudience: env({
                 optional: true,
                 source: env.source("OIDC_AUDIENCE"),

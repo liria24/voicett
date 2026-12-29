@@ -280,7 +280,7 @@ function decodePathnameSafely(pathname: string): string {
     }
 }
 
-function normalizeProbePathname(pathname: string): string {
+export function normalizeProbePathname(pathname: string): string {
     let current = pathname;
     if (current.includes("%")) {
         current = decodePathnameSafely(current);
@@ -309,6 +309,7 @@ export function classifyHighRiskProbePath(
         matchesRoutePrefix(normalized, "/uptime") ||
         matchesRoutePrefix(normalized, "/changelog") ||
         matchesRoutePrefix(normalized, "/invite") ||
+        matchesRoutePrefix(normalized, "/overlay") ||
         matchesRoutePrefix(normalized, "/login") ||
         matchesRoutePrefix(normalized, "/oauth") ||
         matchesRoutePrefix(normalized, "/mcp") ||

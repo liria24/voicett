@@ -7,7 +7,7 @@ import {
     verifyCloudflareAccessJwt,
 } from "../utils/preview-access";
 import { getRuntimeEnv } from "../utils/runtime-env";
-import { extractPathnameFast } from "../utils/security/request";
+import { extractPathnameFast, normalizeProbePathname } from "../utils/security/request";
 
 const PREVIEW_DENY_HEADERS = {
     "Content-Type": "text/plain; charset=utf-8",
@@ -19,12 +19,14 @@ const PREVIEW_DENY_HEADERS = {
 } as const;
 
 function isBlockedInPreview(pathname: string): boolean {
-    const normalized = pathname.toLowerCase();
+    const normalized = normalizeProbePathname(pathname).toLowerCase();
     return (
         normalized === "/mcp" ||
         normalized.startsWith("/mcp/") ||
         normalized === "/invite" ||
         normalized.startsWith("/invite/") ||
+        normalized === "/overlay" ||
+        normalized.startsWith("/overlay/") ||
         normalized === "/oauth" ||
         normalized.startsWith("/oauth/") ||
         normalized.startsWith("/api/auth/oauth2/") ||
@@ -40,7 +42,7 @@ function isBlockedInPreview(pathname: string): boolean {
  * Defense-in-depth fail-closed guard for Cloudflare Workers Preview environments.
  * Runs before every route when `VOICETT_ENV=preview` or served on a `*.workers.dev` host:
  * 1. Always strips search indexing and public edge caching.
- * 2. Blocks OAuth/MCP/Invite surfaces that must never operate on preview deployments.
+ * 2. Blocks OAuth/MCP/Invite/Overlay surfaces that must never operate on preview deployments.
  * 3. Cryptographically verifies the Cloudflare Access RS256 JWT (`Cf-Access-Jwt-Assertion` or
  *    `CF_Authorization`) so previews remain locked down even if an edge Access policy were ever
  *    misconfigured or temporarily removed.

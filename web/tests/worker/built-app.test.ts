@@ -366,8 +366,24 @@ describe.runIf(process.env.VOICETT_TEST_BUILT_WORKER === "true")("built Worker",
                 method: "POST",
             });
             expect(blockedInternal.status).toBe(403);
+
+            const blockedOverlay = await previewApp.server.fetch("/overlay/v1");
+            expect(blockedOverlay.status).toBe(403);
+            expect(blockedOverlay.headers.get("referrer-policy")).toBe("no-referrer");
+            expect(blockedOverlay.headers.get("x-robots-tag")).toBe("noindex, nofollow, noarchive");
         } finally {
             await previewApp.close();
         }
     }, 30_000);
+
+    test("serves /overlay/v1 as an edge-cacheable no-referrer noindex shell without leaking tokens", async () => {
+        const res = await app.server.fetch("/overlay/v1");
+        expect(res.status).toBe(200);
+        expect(res.headers.get("referrer-policy")).toBe("no-referrer");
+        expect(res.headers.get("x-robots-tag")).toContain("noindex");
+        expect(res.headers.get("cache-control")).toContain("public");
+        const html = await res.text();
+        expect(html).toContain('name="referrer" content="no-referrer"');
+        expect(html).toContain('name="robots" content="noindex, nofollow"');
+    });
 });

@@ -103,6 +103,14 @@ export default defineNuxtConfig({
                 "X-Robots-Tag": "noindex, nofollow",
             },
         },
+        "/overlay/**": {
+            headers: {
+                "Cache-Control": "public, max-age=3600, stale-while-revalidate=86400",
+                Vary: "Accept-Language, Cookie",
+                "Referrer-Policy": "no-referrer",
+                "X-Robots-Tag": "noindex, nofollow",
+            },
+        },
         "/icon.png": {
             headers: {
                 "Cache-Control": "public, max-age=604800, stale-while-revalidate=86400",

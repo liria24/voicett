@@ -64,6 +64,7 @@ export function getRuntimeEnv(eventOrRequest?: object): EnvRecord {
     setDefined(out, "CF_ACCESS_PREVIEW_ALLOWED_EMAILS", s.preview.allowedEmails);
 
     setDefined(out, "VOICETT_API_BASE_URL", s.voicett.apiBaseUrl);
+    setDefined(out, "VOICETT_OBS_WS_URL", s.voicett.obsWsUrl);
     setDefined(out, "OIDC_AUDIENCE", s.voicett.oidcAudience);
     setDefined(out, "DEV_LOCAL_BEARER_TOKEN", s.voicett.devLocalBearerToken);
 

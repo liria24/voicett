@@ -71,5 +71,5 @@
   - **本番デプロイの CI ゲート**: `voicett-web` 本番デプロイ（本番 D1 マイグレーション + `wrangler deploy`）は Workers Builds の `main` 自動トリガーではなく、`.github/workflows/ci.yml` の `deploy-web` ジョブが全テスト合格後に検証済み `.output` を用いて実行します（PR プレビューのみ Workers Builds を維持）。
   - **PR プレビュー環境（Workers Previews）の多層防御**:
     1. **エッジ認証**: `voicett-web` のプレビュー専用 Cloudflare Access アプリ（`preview_worker` 宛先 + オーナーメール限定ポリシー + Binding Cookie / `HttpOnly`）で未認証通信を Worker 到達前に遮断します。
-    2. **アプリ側 Fail-Closed 検証**: `server/middleware/00-preview-guard.ts` が `VOICETT_ENV=preview` および `*.workers.dev` で `Cf-Access-Jwt-Assertion` の RS256 署名・`iss`・`aud`・許可メールを検証し、未設定・不正時は `403` で遮断します。`/mcp`・`/invite`・`/oauth/**` はプレビューで全面拒否します。
+    2. **アプリ側 Fail-Closed 検証**: `server/middleware/00-preview-guard.ts` が `VOICETT_ENV=preview` および `*.workers.dev` で `Cf-Access-Jwt-Assertion` の RS256 署名・`iss`・`aud`・許可メールを検証し、未設定・不正時は `403` で遮断します。`/mcp`・`/invite`・`/overlay/**`・`/oauth/**` はプレビューで全面拒否します。
     3. **本番リソース完全分離**: `nuxt.config.ts` の `previews` ブロックは専用の `voicett-web-preview` D1 のみをバインドし、本番 D1・`VOICETT_OIDC`・Cron・本番シークレットを一切継承させません。プレビュー限定 `/admin` ログイン（`POST /api/preview/session`）は Access JWT 再検証のうえ分離済み D1 にのみセッションを発行します。
