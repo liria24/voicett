@@ -23,9 +23,6 @@ var (
 	codeBlockPattern     = regexp.MustCompile("(?s)```.*?```")
 	inlineCodePattern    = regexp.MustCompile("`[^`]+`")
 	spoilerPattern       = regexp.MustCompile(`(?s)\|\|.+?\|\|`)
-	markdownLinkPattern  = regexp.MustCompile(`\[([^\]]+)\]\(https?://[^)\s]+\)`)
-	angleURLPattern      = regexp.MustCompile(`<https?://[^>\s]+>`)
-	urlPattern           = regexp.MustCompile(`https?://[!-~]+`)
 	customEmojiPattern   = regexp.MustCompile(`<a?:([a-zA-Z0-9_]+):\d+>`)
 	mentionPattern       = regexp.MustCompile(`<(@!?|@&|#)\d+>`)
 	blockquotePattern    = regexp.MustCompile(`(?m)^>+\s?`)
@@ -42,24 +39,20 @@ var (
 // URLs, custom emoji, mentions, markdown emphasis, Unicode emoji) into natural spoken Japanese text.
 func SanitizeDiscordText(raw string) string {
 	s := raw
+	if strings.IndexByte(s, placeholderSentinel) >= 0 {
+		s = strings.ReplaceAll(s, string(placeholderSentinel), "")
+	}
 	if strings.ContainsRune(s, '`') {
 		if strings.Contains(s, "```") {
-			s = codeBlockPattern.ReplaceAllString(s, " コード省略 ")
+			s = codeBlockPattern.ReplaceAllString(s, " "+placeholderCodeToken+" ")
 		}
-		s = inlineCodePattern.ReplaceAllString(s, " コード省略 ")
+		s = inlineCodePattern.ReplaceAllString(s, " "+placeholderCodeToken+" ")
 	}
 	if strings.Contains(s, "||") {
-		s = spoilerPattern.ReplaceAllString(s, " 伏せ字 ")
+		s = spoilerPattern.ReplaceAllString(s, " "+placeholderSpoilerToken+" ")
 	}
-	if strings.ContainsRune(s, '[') && strings.Contains(s, "](http") {
-		s = markdownLinkPattern.ReplaceAllString(s, " $1 ")
-	}
-	if strings.Contains(s, "<http") {
-		s = angleURLPattern.ReplaceAllString(s, " URL省略 ")
-	}
-	if strings.Contains(s, "http") {
-		s = urlPattern.ReplaceAllString(s, " URL省略 ")
-	}
+	s = replaceMarkdownLinks(s)
+	s = replaceURLs(s)
 	if strings.ContainsRune(s, '<') {
 		if strings.ContainsRune(s, ':') {
 			s = customEmojiPattern.ReplaceAllStringFunc(s, func(match string) string {
@@ -93,7 +86,7 @@ func SanitizeDiscordText(raw string) string {
 		s = stripItalicAsterisks(s)
 	}
 	s = stripEmojiAndSymbols(s)
-	return collapseDuplicatePlaceholders(collapseWhitespace(s))
+	return expandAndCollapsePlaceholders(s)
 }
 
 func isASCIIAlphaNumByte(b byte) bool {
@@ -147,27 +140,6 @@ func stripItalicAsterisks(s string) string {
 	}
 	b.WriteString(s[pos:])
 	return b.String()
-}
-
-func collapseDuplicatePlaceholders(s string) string {
-	if !strings.Contains(s, "URL省略") && !strings.Contains(s, "コード省略") && !strings.Contains(s, "伏せ字") {
-		return s
-	}
-	fields := strings.Fields(s)
-	if len(fields) <= 1 {
-		return s
-	}
-	out := make([]string, 0, len(fields))
-	for _, f := range fields {
-		if len(out) > 0 && out[len(out)-1] == f && (f == "URL省略" || f == "コード省略" || f == "伏せ字") {
-			continue
-		}
-		out = append(out, f)
-	}
-	if len(out) == len(fields) {
-		return s
-	}
-	return strings.Join(out, " ")
 }
 
 // capExcessiveRuneRuns caps 5+ consecutive identical non-digit runes to maxConsecutiveIdentical (4)
@@ -341,6 +313,9 @@ func stripEmojiAndSymbols(s string) string {
 }
 
 func isStrippedControl(r rune) bool {
+	if r == placeholderSentinel {
+		return false
+	}
 	if unicode.Is(unicode.Cf, r) {
 		return true
 	}
