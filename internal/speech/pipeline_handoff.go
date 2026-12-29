@@ -61,8 +61,8 @@ func closeVoiceConnLocally(mgr VoiceManager, guildID snowflake.ID, conn voice.Co
 			_ = dave.Close()
 		}
 	}
-	if rem, ok := mgr.(voiceConnRemover); ok && rem != nil {
-		rem.RemoveConn(guildID)
+	if mgr != nil {
+		mgr.RemoveConn(guildID)
 	}
 }
 
@@ -554,8 +554,8 @@ func (p *Pipeline) tryDirectVoiceReattach(ctx context.Context, hp handoffReattac
 	if hp.sess.takeIfConn(conn) {
 		if skipSameChannel && !p.draining.Load() {
 			p.disconnectAndClearToken(hp.sess.ctx, hp.guildID, hp.sess, conn, hp.switchWait)
-			if rem, ok := hp.mgr.(voiceConnRemover); ok && rem != nil {
-				rem.RemoveConn(hp.guildID)
+			if hp.mgr != nil {
+				hp.mgr.RemoveConn(hp.guildID)
 			}
 		} else {
 			closeVoiceConnLocally(hp.mgr, hp.guildID, conn)
@@ -594,8 +594,8 @@ func (p *Pipeline) trySameChannelOp4Reattach(ctx context.Context, hp handoffReat
 			closeVoiceConnLocally(hp.mgr, hp.guildID, conn)
 		} else {
 			p.disconnectAndClearToken(hp.sess.ctx, hp.guildID, hp.sess, conn, hp.switchWait)
-			if rem, ok := hp.mgr.(voiceConnRemover); ok && rem != nil {
-				rem.RemoveConn(hp.guildID)
+			if hp.mgr != nil {
+				hp.mgr.RemoveConn(hp.guildID)
 			}
 		}
 	}

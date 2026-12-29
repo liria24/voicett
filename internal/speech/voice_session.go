@@ -26,11 +26,8 @@ var ErrGuildQueueFull = errors.New("speech: guild utterance queue full (32)")
 type VoiceManager interface {
 	CreateConn(guildID snowflake.ID) voice.Conn
 	GetConn(guildID snowflake.ID) voice.Conn
-	Close(ctx context.Context)
-}
-
-type voiceConnRemover interface {
 	RemoveConn(guildID snowflake.ID)
+	Close(ctx context.Context)
 }
 
 // VoiceChannelInspector inspects live Discord channel types and VC member occupancy.

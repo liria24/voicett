@@ -612,7 +612,7 @@ func (b *Bot) runIdleMaintenance(gen uint64) {
 	b.idleMaintTimer = nil
 	b.idleMaintMu.Unlock()
 
-	if b.shuttingDown.Load() || b.pipeline.ActiveSessionCount() > 0 {
+	if b.shuttingDown.Load() || b.ActiveSessionCount() > 0 {
 		return
 	}
 	if b.store != nil {

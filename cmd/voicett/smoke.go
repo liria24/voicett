@@ -33,6 +33,7 @@ type smokeVoiceMgr struct{}
 
 func (smokeVoiceMgr) CreateConn(_ snowflake.ID) voice.Conn { return smokeVoiceConn{} }
 func (smokeVoiceMgr) GetConn(_ snowflake.ID) voice.Conn    { return smokeVoiceConn{} }
+func (smokeVoiceMgr) RemoveConn(_ snowflake.ID)            {}
 func (smokeVoiceMgr) Close(_ context.Context)              {}
 
 var forbiddenWorkerEnvPrefixes = []string{

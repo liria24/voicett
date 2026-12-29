@@ -263,6 +263,84 @@ var mainMigrations = []migration{
 			);`,
 		},
 	},
+	{
+		version: 9,
+		stmts: []string{
+			`CREATE TABLE IF NOT EXISTS workspaces (
+				workspace_id TEXT PRIMARY KEY,
+				kind TEXT NOT NULL DEFAULT 'stream_channel',
+				owner_account_id TEXT NOT NULL DEFAULT '',
+				default_provider TEXT NOT NULL DEFAULT 'voicevox',
+				default_voice_id TEXT NOT NULL DEFAULT 'mei_normal',
+				default_style_id INTEGER NOT NULL DEFAULT 3,
+				speed_scale REAL NOT NULL DEFAULT 1.15,
+				volume_percent INTEGER NOT NULL DEFAULT 100,
+				max_chars INTEGER NOT NULL DEFAULT 60,
+				locale TEXT NOT NULL DEFAULT 'ja',
+				policy_json TEXT NOT NULL DEFAULT '{}',
+				updated_at INTEGER NOT NULL
+			);`,
+			`CREATE INDEX IF NOT EXISTS idx_workspaces_owner ON workspaces (owner_account_id, updated_at DESC);`,
+			`CREATE TABLE IF NOT EXISTS workspace_bindings (
+				binding_id INTEGER PRIMARY KEY AUTOINCREMENT,
+				workspace_id TEXT NOT NULL,
+				platform TEXT NOT NULL,
+				external_id TEXT NOT NULL,
+				role TEXT NOT NULL,
+				enabled INTEGER NOT NULL DEFAULT 1,
+				config_json TEXT NOT NULL DEFAULT '{}',
+				updated_at INTEGER NOT NULL,
+				UNIQUE (workspace_id, platform, external_id, role)
+			);`,
+			`CREATE INDEX IF NOT EXISTS idx_workspace_bindings_lookup ON workspace_bindings (platform, external_id, role);`,
+			`CREATE INDEX IF NOT EXISTS idx_workspace_bindings_ws ON workspace_bindings (workspace_id, platform);`,
+			`CREATE TABLE IF NOT EXISTS stream_sessions (
+				session_id TEXT PRIMARY KEY,
+				workspace_id TEXT NOT NULL,
+				obs_token_hash TEXT NOT NULL UNIQUE,
+				status TEXT NOT NULL DEFAULT 'idle',
+				speaker_mode TEXT NOT NULL DEFAULT 'fixed',
+				role_voices_json TEXT NOT NULL DEFAULT '{}',
+				caption_enabled INTEGER NOT NULL DEFAULT 0,
+				credit_badge_enabled INTEGER NOT NULL DEFAULT 1,
+				last_connected_at INTEGER NOT NULL DEFAULT 0,
+				updated_at INTEGER NOT NULL
+			);`,
+			`CREATE INDEX IF NOT EXISTS idx_stream_sessions_workspace ON stream_sessions (workspace_id, updated_at DESC);`,
+			`CREATE TABLE IF NOT EXISTS actor_voice_prefs (
+				workspace_id TEXT NOT NULL DEFAULT '',
+				actor_platform TEXT NOT NULL,
+				actor_external_id TEXT NOT NULL,
+				provider TEXT NOT NULL DEFAULT 'voicevox',
+				voice_id TEXT NOT NULL DEFAULT '',
+				style_id INTEGER NOT NULL DEFAULT 3,
+				speed_scale REAL NOT NULL DEFAULT 1.15,
+				pitch_scale REAL NOT NULL DEFAULT 0.0,
+				alpha_scale REAL,
+				is_auto INTEGER NOT NULL DEFAULT 0,
+				updated_at INTEGER NOT NULL,
+				PRIMARY KEY (workspace_id, actor_platform, actor_external_id)
+			);`,
+			`CREATE TABLE IF NOT EXISTS workspace_dict_entries (
+				workspace_id TEXT NOT NULL,
+				entry_id INTEGER PRIMARY KEY AUTOINCREMENT,
+				pattern TEXT NOT NULL,
+				is_regex INTEGER NOT NULL DEFAULT 0,
+				replacement TEXT NOT NULL,
+				priority INTEGER NOT NULL DEFAULT 100,
+				created_by TEXT NOT NULL DEFAULT '',
+				updated_at INTEGER NOT NULL,
+				UNIQUE (workspace_id, pattern, is_regex)
+			);`,
+			`CREATE INDEX IF NOT EXISTS idx_workspace_dict_entries_ws_prio ON workspace_dict_entries (workspace_id, priority DESC, entry_id ASC);`,
+			`CREATE TABLE IF NOT EXISTS youtube_quota_daily (
+				day_pt TEXT PRIMARY KEY,
+				units_used INTEGER NOT NULL DEFAULT 0,
+				daily_budget INTEGER NOT NULL DEFAULT 10000,
+				updated_at INTEGER NOT NULL
+			);`,
+		},
+	},
 }
 
 var audioCacheMigrations = []migration{
