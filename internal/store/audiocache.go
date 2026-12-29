@@ -19,9 +19,9 @@ const (
 	AudioCacheSegmentMain = "main"
 	// AudioCacheDecayHalfLife halves an entry's frequency score every 24 hours without hits.
 	AudioCacheDecayHalfLife = 24 * time.Hour
-	// MaxAudioCacheEntries caps the number of rows in audio_cache so the in-memory existence filter
-	// stays strictly bounded (~2.2 MiB) even when many tiny audio chunks are cached.
-	MaxAudioCacheEntries = 65536
+	// MaxAudioCacheEntries caps the number of rows in audio_cache so the in-memory 16-byte prefix
+	// existence filter stays strictly bounded (~6.6 MiB) while letting the 256 MiB cache hold short phrases.
+	MaxAudioCacheEntries = 262144
 
 	audioCacheTouchThrottle    = 5 * time.Minute
 	pendingTouchFlushThreshold = 1024

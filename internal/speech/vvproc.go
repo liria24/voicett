@@ -28,18 +28,23 @@ const (
 	DefaultVoicevoxModelsDir           = "/var/lib/voicevox/models"
 	DefaultVoicevoxVVMTier             = "commercial"
 	DefaultVoicevoxIdleTTL             = 15 * time.Second
-	DefaultVoicevoxBaseIdleTTL         = 600 * time.Second
-	DefaultVoicevoxBurstIdleTTL        = 300 * time.Second
+	DefaultVoicevoxBaseIdleTTL         = 120 * time.Second
+	DefaultVoicevoxBurstIdleTTL        = 60 * time.Second
 	DefaultVoicevoxMinDwellTTL         = 15 * time.Second
 	DefaultVoicevoxUnclaimedPrewarmTTL = 15 * time.Second
 	DefaultVoicevoxStopGrace           = 3 * time.Second
-	DefaultVoicevoxLazyCacheMaxMB      = 384
-	DefaultVoicevoxMaxRSSMB            = 640
-	DefaultVoicevoxThreads             = 6
+	DefaultVoicevoxLazyCacheMaxMB      = 1200
+	DefaultVoicevoxMaxRSSMB            = 1024
+	DefaultVoicevoxThreads             = 4
+	DefaultVoicevoxLegacyThreads       = 6
 	MaxVoicevoxThreads                 = 8
-	DefaultVoicevoxMaxConcurrency      = 2
-	DefaultVoicevoxMaxWorkers          = 2
+	DefaultVoicevoxMaxConcurrency      = 4
+	MaxVoicevoxConcurrency             = 8
+	DefaultVoicevoxMaxWorkers          = 1
 	MaxVoicevoxWorkers                 = 4
+	DefaultVoicevoxConcurrentPerWorker = 4
+	MaxVoicevoxConcurrentPerWorker     = 8
+	DefaultVoicevoxORTOptLevel         = 3
 	DefaultVoicevoxMaxSlots            = 5
 	DefaultEmbeddedHTTPTimeout         = 70 * time.Second
 
@@ -60,6 +65,9 @@ type VoicevoxSupervisorConfig struct {
 	MaxRSSMB             int
 	Threads              int
 	ThreadsSet           bool
+	ConcurrentSessions   *bool
+	ConcurrentPerWorker  int
+	ORTOptLevel          int
 	VVMBaseURL           string
 	IdleTTL              time.Duration
 	StopGrace            time.Duration
@@ -78,6 +86,34 @@ type VoicevoxSupervisorConfig struct {
 	testArgs            []string
 	testEnv             []string
 	skipJemallocPreload bool
+}
+
+func (c VoicevoxSupervisorConfig) concurrentSessionsEnabled() bool {
+	return c.ConcurrentSessions == nil || *c.ConcurrentSessions
+}
+
+func (c VoicevoxSupervisorConfig) resolvedConcurrentPerWorker() int {
+	if !c.concurrentSessionsEnabled() {
+		return 1
+	}
+	if c.ConcurrentPerWorker >= 1 && c.ConcurrentPerWorker <= MaxVoicevoxConcurrentPerWorker {
+		return c.ConcurrentPerWorker
+	}
+	return DefaultVoicevoxConcurrentPerWorker
+}
+
+func (c VoicevoxSupervisorConfig) resolvedORTOptLevel() int {
+	if c.ORTOptLevel >= 1 && c.ORTOptLevel <= 3 {
+		return c.ORTOptLevel
+	}
+	return DefaultVoicevoxORTOptLevel
+}
+
+func (c VoicevoxSupervisorConfig) defaultThreads() int {
+	if c.concurrentSessionsEnabled() {
+		return DefaultVoicevoxThreads
+	}
+	return DefaultVoicevoxLegacyThreads
 }
 
 // VoicevoxSupervisor manages an on-demand local voicevox-go child process over a UNIX domain socket.
@@ -122,10 +158,11 @@ func NewVoicevoxSupervisor(cfg VoicevoxSupervisorConfig, logger *slog.Logger) *V
 	if cfg.MaxRSSMB <= 0 {
 		cfg.MaxRSSMB = DefaultVoicevoxMaxRSSMB
 	}
+	defThreads := cfg.defaultThreads()
 	if cfg.Threads < 1 || cfg.Threads > MaxVoicevoxThreads {
-		cfg.Threads = DefaultVoicevoxThreads
+		cfg.Threads = defThreads
 	}
-	if !cfg.ThreadsSet && cfg.Threads == DefaultVoicevoxThreads {
+	if !cfg.ThreadsSet && cfg.Threads == defThreads {
 		if limit, ok := detectCgroupCPULimit(); ok && limit < cfg.Threads {
 			cfg.Threads = limit
 		}
@@ -209,7 +246,7 @@ func (s *VoicevoxSupervisor) ResolvedVVMTier() string {
 // BuildChildEnv constructs a strict allowlist environment slice from scratch (never inheriting os.Environ()).
 func (s *VoicevoxSupervisor) BuildChildEnv(forDumpSpeakers bool) []string {
 	cacheDir := s.ResolvedCacheDir()
-	extra := make([]string, 0, 30)
+	extra := make([]string, 0, 36)
 	extra = append(extra,
 		"VV_MODELS_DIR="+s.cfg.ModelsDir,
 		"VV_LAZY_VVM_TIER="+s.ResolvedVVMTier(),
@@ -221,20 +258,31 @@ func (s *VoicevoxSupervisor) BuildChildEnv(forDumpSpeakers bool) []string {
 		testEnv:      s.cfg.testEnv,
 	}
 	if !forDumpSpeakers {
+		concurrent := s.cfg.concurrentSessionsEnabled()
+		perWorker := s.cfg.resolvedConcurrentPerWorker()
+		ortOptLevel := s.cfg.resolvedORTOptLevel()
+
 		opts.skipJemalloc = s.cfg.skipJemallocPreload
 		opts.jemallocArenas = 2
-		opts.goMemLimit = "32MiB"
+		if concurrent {
+			// c=4 in-process concurrent PCM/Opus buffers require 96 MiB to avoid Go GC thrashing (C1).
+			opts.goMemLimit = "96MiB"
+		} else {
+			opts.goMemLimit = "32MiB"
+		}
 		opts.goGC = "50"
 
 		threads := s.cfg.Threads
 		if threads < 1 || threads > MaxVoicevoxThreads {
-			threads = DefaultVoicevoxThreads
+			threads = s.cfg.defaultThreads()
 		}
 		globalThreads := threads
-		if threads == 1 {
-			// Setting global_threads=0 with cpu_num_threads=1 runs ORT intra-op directly on the
-			// calling thread per session, enabling parallel execution across distinct VVMs with
-			// zero background thread-pool overhead.
+		if threads == 1 || (concurrent && s.cfg.ThreadsSet && threads <= 2) {
+			// Explicit low per-session intra-op overrides (e.g. VOICEVOX_THREADS=1 or 2 for dedicated
+			// livestream-only cost profiles) disable the global pool so each concurrent call uses exact
+			// per-session intra-op threads. Default shared-weight mode uses a 4-thread shared global pool
+			// (VV_CORE_GLOBAL_THREADS=4) so c=1 streaming maintains RTF < 0.6 with 0 underruns while c=4
+			// shares the same 4 threads without 4x4 thread oversubscription.
 			globalThreads = 0
 		}
 		extra = append(extra,
@@ -254,8 +302,12 @@ func (s *VoicevoxSupervisor) BuildChildEnv(forDumpSpeakers bool) []string {
 			"VV_MIN_DWELL_TTL="+DefaultVoicevoxMinDwellTTL.String(),
 			"VV_UNCLAIMED_PREWARM_TTL="+DefaultVoicevoxUnclaimedPrewarmTTL.String(),
 			"VV_MAX_RSS_MB="+strconv.Itoa(s.cfg.MaxRSSMB),
+			"VV_MAX_CONCURRENT_SYNTH="+strconv.Itoa(perWorker),
+			"VV_SYNTH_CONCURRENCY_PER_VVM="+strconv.Itoa(perWorker),
+			"VV_CORE_CONCURRENT_SESSIONS="+strconv.FormatBool(concurrent),
 			"VV_CORE_ORT_ARENA=shared",
-			"VV_CORE_ORT_OPT_LEVEL=2",
+			"VV_CORE_ARENA_SHRINK=true",
+			"VV_CORE_ORT_OPT_LEVEL="+strconv.Itoa(ortOptLevel),
 			"VV_CORE_GLOBAL_THREADS="+strconv.Itoa(globalThreads),
 			"VV_CORE_TALK_ONLY=true",
 			"VV_CORE_LAZY_JTALK=true",

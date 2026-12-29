@@ -44,23 +44,27 @@ const (
 
 // VoicevoxConfig configures embedded or remote voicevox-go integration.
 type VoicevoxConfig struct {
-	Mode           string
-	URL            string
-	APIKey         string
-	Bin            string
-	UnixSocket     string
-	ModelsDir      string
-	VVMTier        string
-	VVMTierSet     bool
-	LazyCacheDir   string
-	VVMBaseURL     string
-	MaxRSSMB       int
-	Threads        int
-	ThreadsSet     bool
-	MaxConcurrency int
-	MaxWorkers     int
-	IdleTTL        time.Duration
-	StopGrace      time.Duration
+	Mode                string
+	URL                 string
+	APIKey              string
+	Bin                 string
+	UnixSocket          string
+	ModelsDir           string
+	VVMTier             string
+	VVMTierSet          bool
+	LazyCacheDir        string
+	LazyCacheMaxMB      int
+	VVMBaseURL          string
+	MaxRSSMB            int
+	Threads             int
+	ThreadsSet          bool
+	MaxConcurrency      int
+	MaxWorkers          int
+	ConcurrentSessions  *bool
+	ConcurrentPerWorker int
+	ORTOptLevel         int
+	IdleTTL             time.Duration
+	StopGrace           time.Duration
 }
 
 // OpenJTalkConfig configures the local Open JTalk worker integration.
@@ -259,30 +263,35 @@ func buildSpeechStack(
 	if mode == speech.VoicevoxModeEmbedded {
 		vvPool = speech.NewVoicevoxPool(speech.VoicevoxPoolConfig{
 			BaseConfig: speech.VoicevoxSupervisorConfig{
-				BinaryPath:      cfg.Voicevox.Bin,
-				SocketPath:      cfg.Voicevox.UnixSocket,
-				ModelsDir:       cfg.Voicevox.ModelsDir,
-				OpenJTalkDicDir: cfg.OpenJTalk.DicDir,
-				VVMTier:         cfg.Voicevox.VVMTier,
-				VVMTierSet:      cfg.Voicevox.VVMTierSet,
-				LazyCacheDir:    cfg.Voicevox.LazyCacheDir,
-				MaxRSSMB:        cfg.Voicevox.MaxRSSMB,
-				Threads:         cfg.Voicevox.Threads,
-				ThreadsSet:      cfg.Voicevox.ThreadsSet,
-				VVMBaseURL:      cfg.Voicevox.VVMBaseURL,
-				IdleTTL:         cfg.Voicevox.IdleTTL,
-				StopGrace:       cfg.Voicevox.StopGrace,
-				LogLevel:        cfg.LogLevel,
-				OnExit:          prewarm.Reset,
+				BinaryPath:          cfg.Voicevox.Bin,
+				SocketPath:          cfg.Voicevox.UnixSocket,
+				ModelsDir:           cfg.Voicevox.ModelsDir,
+				OpenJTalkDicDir:     cfg.OpenJTalk.DicDir,
+				VVMTier:             cfg.Voicevox.VVMTier,
+				VVMTierSet:          cfg.Voicevox.VVMTierSet,
+				LazyCacheDir:        cfg.Voicevox.LazyCacheDir,
+				LazyCacheMaxMB:      cfg.Voicevox.LazyCacheMaxMB,
+				MaxRSSMB:            cfg.Voicevox.MaxRSSMB,
+				Threads:             cfg.Voicevox.Threads,
+				ThreadsSet:          cfg.Voicevox.ThreadsSet,
+				ConcurrentSessions:  cfg.Voicevox.ConcurrentSessions,
+				ConcurrentPerWorker: cfg.Voicevox.ConcurrentPerWorker,
+				ORTOptLevel:         cfg.Voicevox.ORTOptLevel,
+				VVMBaseURL:          cfg.Voicevox.VVMBaseURL,
+				IdleTTL:             cfg.Voicevox.IdleTTL,
+				StopGrace:           cfg.Voicevox.StopGrace,
+				LogLevel:            cfg.LogLevel,
+				OnExit:              prewarm.Reset,
 				OnReady: func(ctx context.Context) {
 					if err := residency.ApplyCurrentPolicy(ctx); err != nil {
 						l.Debug("failed to apply initial residency policy to voicevox-go", slog.Any("err", err))
 					}
 				},
 			},
-			MaxWorkers:    cfg.Voicevox.MaxWorkers,
-			ActiveVCsFn:   residency.ActiveVCs,
-			ChildBudgetMB: residency.ChildBudgetMB(),
+			MaxWorkers:          cfg.Voicevox.MaxWorkers,
+			ConcurrentPerWorker: cfg.Voicevox.ConcurrentPerWorker,
+			ActiveVCsFn:         residency.ActiveVCs,
+			ChildBudgetMB:       residency.ChildBudgetMB(),
 		}, l)
 		vvSup = vvPool.Primary()
 		vvOpts = append(vvOpts, speech.WithVoicevoxPool(vvPool))

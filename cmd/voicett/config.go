@@ -17,57 +17,61 @@ import (
 )
 
 type AppConfig struct {
-	HTTPAddr                 string
-	DataDir                  string
-	PublicBaseURL            string
-	WebSyncSigningPrivateKey string
-	TelemetryBearerToken     string
-	OIDCIssuer               string
-	OIDCAudience             string
-	OIDCJWKSURL              string
-	OIDCAllowedSubjects      []string
-	OIDCAllowStaticBearer    bool
-	DiscordToken             string
-	OwnerGuildID             snowflake.ID
-	OwnerUserIDs             []snowflake.ID
-	VoicevoxMode             string
-	VoicevoxURL              string
-	VoicevoxAPIKey           string
-	VoicevoxBin              string
-	VoicevoxUnixSocket       string
-	VoicevoxModelsDir        string
-	VoicevoxVVMTier          string
-	VoicevoxVVMTierSet       bool
-	VoicevoxLazyCacheDir     string
-	VoicevoxVVMBaseURL       string
-	VoicevoxMaxRSSMB         int
-	VoicevoxThreads          int
-	VoicevoxThreadsSet       bool
-	VoicevoxMaxConcurrency   int
-	VoicevoxMaxWorkers       int
-	VoicevoxIdleTTL          time.Duration
-	VoicevoxStopGrace        time.Duration
-	OpenJTalkBin             string
-	OpenJTalkWorkerBin       string
-	OpenJTalkUnixSocket      string
-	OpenJTalkDicDir          string
-	OpenJTalkVoiceDir        string
-	OpenJTalkConcurrency     int
-	OpenJTalkIdleTTL         time.Duration
-	OpenJTalkStopGrace       time.Duration
-	ChibiModelsDir           string
-	ChibiWorkerBin           string
-	ChibiUnixSocket          string
-	ChibiIdleTTL             time.Duration
-	ChibiStopGrace           time.Duration
-	ChibiMaxConcurrency      int
-	SingleEngineMode         bool
-	PrewarmOnJoin            bool
-	PrewarmOnTyping          bool
-	DevIdleShutdown          time.Duration
-	DevMaxUptime             time.Duration
-	ShutdownTimeout          time.Duration
-	LogLevel                 slog.Level
+	HTTPAddr                    string
+	DataDir                     string
+	PublicBaseURL               string
+	WebSyncSigningPrivateKey    string
+	TelemetryBearerToken        string
+	OIDCIssuer                  string
+	OIDCAudience                string
+	OIDCJWKSURL                 string
+	OIDCAllowedSubjects         []string
+	OIDCAllowStaticBearer       bool
+	DiscordToken                string
+	OwnerGuildID                snowflake.ID
+	OwnerUserIDs                []snowflake.ID
+	VoicevoxMode                string
+	VoicevoxURL                 string
+	VoicevoxAPIKey              string
+	VoicevoxBin                 string
+	VoicevoxUnixSocket          string
+	VoicevoxModelsDir           string
+	VoicevoxVVMTier             string
+	VoicevoxVVMTierSet          bool
+	VoicevoxLazyCacheDir        string
+	VoicevoxLazyCacheMaxMB      int
+	VoicevoxVVMBaseURL          string
+	VoicevoxMaxRSSMB            int
+	VoicevoxThreads             int
+	VoicevoxThreadsSet          bool
+	VoicevoxMaxConcurrency      int
+	VoicevoxMaxWorkers          int
+	VoicevoxConcurrentSessions  bool
+	VoicevoxConcurrentPerWorker int
+	VoicevoxORTOptLevel         int
+	VoicevoxIdleTTL             time.Duration
+	VoicevoxStopGrace           time.Duration
+	OpenJTalkBin                string
+	OpenJTalkWorkerBin          string
+	OpenJTalkUnixSocket         string
+	OpenJTalkDicDir             string
+	OpenJTalkVoiceDir           string
+	OpenJTalkConcurrency        int
+	OpenJTalkIdleTTL            time.Duration
+	OpenJTalkStopGrace          time.Duration
+	ChibiModelsDir              string
+	ChibiWorkerBin              string
+	ChibiUnixSocket             string
+	ChibiIdleTTL                time.Duration
+	ChibiStopGrace              time.Duration
+	ChibiMaxConcurrency         int
+	SingleEngineMode            bool
+	PrewarmOnJoin               bool
+	PrewarmOnTyping             bool
+	DevIdleShutdown             time.Duration
+	DevMaxUptime                time.Duration
+	ShutdownTimeout             time.Duration
+	LogLevel                    slog.Level
 }
 
 type envParser struct {
@@ -168,12 +172,31 @@ func LoadConfig() (AppConfig, error) {
 		}
 	}
 
+	vvConcurrentSessions := parseBoolEnvDefault(os.Getenv("VOICEVOX_CONCURRENT_SESSIONS"), true)
+	defVVThreads := speech.DefaultVoicevoxThreads
+	defVVMaxWorkers := speech.DefaultVoicevoxMaxWorkers
+	defVVMaxConc := speech.DefaultVoicevoxMaxConcurrency
+	defVVConcPerWorker := speech.DefaultVoicevoxConcurrentPerWorker
+	if !vvConcurrentSessions {
+		// One-variable rollback to legacy multi-worker c=1 behavior.
+		defVVThreads = speech.DefaultVoicevoxLegacyThreads
+		defVVMaxWorkers = 2
+		defVVMaxConc = 2
+		defVVConcPerWorker = 1
+	}
+
+	vvLazyCacheMaxMB := p.positiveInt("VOICEVOX_LAZY_CACHE_MAX_MB", speech.DefaultVoicevoxLazyCacheMaxMB)
 	vvMaxRSSMB := p.positiveInt("VOICEVOX_MAX_RSS_MB", speech.DefaultVoicevoxMaxRSSMB)
 	vvThreadsRaw, vvThreadsPresent := os.LookupEnv("VOICEVOX_THREADS")
 	vvThreadsSet := vvThreadsPresent && strings.TrimSpace(vvThreadsRaw) != ""
-	vvThreads := p.intRange("VOICEVOX_THREADS", speech.DefaultVoicevoxThreads, 1, speech.MaxVoicevoxThreads)
-	vvMaxConc := p.intRange("VOICEVOX_MAX_CONCURRENCY", speech.DefaultVoicevoxMaxConcurrency, 1, 4)
-	vvMaxWorkers := p.intRange("VOICEVOX_MAX_WORKERS", speech.DefaultVoicevoxMaxWorkers, 1, speech.MaxVoicevoxWorkers)
+	vvThreads := p.intRange("VOICEVOX_THREADS", defVVThreads, 1, speech.MaxVoicevoxThreads)
+	vvMaxConc := p.intRange("VOICEVOX_MAX_CONCURRENCY", defVVMaxConc, 1, speech.MaxVoicevoxConcurrency)
+	vvMaxWorkers := p.intRange("VOICEVOX_MAX_WORKERS", defVVMaxWorkers, 1, speech.MaxVoicevoxWorkers)
+	vvConcPerWorker := p.intRange("VOICEVOX_CONCURRENT_PER_WORKER", defVVConcPerWorker, 1, speech.MaxVoicevoxConcurrentPerWorker)
+	if !vvConcurrentSessions && vvConcPerWorker > 1 {
+		p.check(fmt.Errorf("VOICEVOX_CONCURRENT_PER_WORKER=%d requires VOICEVOX_CONCURRENT_SESSIONS=true", vvConcPerWorker))
+	}
+	vvORTOptLevel := p.intRange("VOICEVOX_ORT_OPT_LEVEL", speech.DefaultVoicevoxORTOptLevel, 1, 3)
 	vvIdleTTL := p.duration("VOICEVOX_IDLE_TTL", speech.DefaultVoicevoxIdleTTL)
 	vvStopGrace := p.duration("VOICEVOX_STOP_GRACE", speech.DefaultVoicevoxStopGrace)
 
@@ -229,62 +252,67 @@ func LoadConfig() (AppConfig, error) {
 	}
 
 	return AppConfig{
-		HTTPAddr:                 port,
-		DataDir:                  dataDir,
-		PublicBaseURL:            strings.TrimRight(publicBaseURL, "/"),
-		WebSyncSigningPrivateKey: strings.TrimSpace(os.Getenv("WEB_SYNC_SIGNING_PRIVATE_KEY")),
-		TelemetryBearerToken:     strings.TrimSpace(os.Getenv("TELEMETRY_BEARER_TOKEN")),
-		OIDCIssuer:               oidcIssuer,
-		OIDCAudience:             oidcAudience,
-		OIDCJWKSURL:              oidcJWKSURL,
-		OIDCAllowedSubjects:      oidcAllowedSubjects,
-		OIDCAllowStaticBearer:    oidcAllowStaticBearer,
-		DiscordToken:             strings.TrimSpace(os.Getenv("DISCORD_TOKEN")),
-		OwnerGuildID:             ownerGuildID,
-		OwnerUserIDs:             ownerUsers,
-		VoicevoxMode:             vvMode,
-		VoicevoxURL:              vvURL,
-		VoicevoxAPIKey:           strings.TrimSpace(os.Getenv("VOICEVOX_API_KEY")),
-		VoicevoxBin:              envOr("VOICEVOX_BIN", speech.DefaultVoicevoxBin),
-		VoicevoxUnixSocket:       strings.TrimSpace(os.Getenv("VOICEVOX_UNIX_SOCKET")),
-		VoicevoxModelsDir:        envOr("VOICEVOX_MODELS_DIR", speech.DefaultVoicevoxModelsDir),
-		VoicevoxVVMTier:          vvTier,
-		VoicevoxVVMTierSet:       vvTierSet,
-		VoicevoxLazyCacheDir:     vvLazyCacheDir,
-		VoicevoxVVMBaseURL:       strings.TrimSpace(os.Getenv("VOICEVOX_VVM_BASE_URL")),
-		VoicevoxMaxRSSMB:         vvMaxRSSMB,
-		VoicevoxThreads:          vvThreads,
-		VoicevoxThreadsSet:       vvThreadsSet,
-		VoicevoxMaxConcurrency:   vvMaxConc,
-		VoicevoxMaxWorkers:       vvMaxWorkers,
-		VoicevoxIdleTTL:          vvIdleTTL,
-		VoicevoxStopGrace:        vvStopGrace,
-		OpenJTalkBin:             envOr("OPEN_JTALK_BIN", "open_jtalk"),
-		OpenJTalkWorkerBin:       envOr("OPEN_JTALK_WORKER_BIN", speech.DefaultOpenJTalkWorkerBin),
-		OpenJTalkUnixSocket:      strings.TrimSpace(os.Getenv("OPEN_JTALK_UNIX_SOCKET")),
-		OpenJTalkDicDir:          envOr("OPEN_JTALK_DIC_DIR", "/var/lib/mecab/dic/open-jtalk/naist-jdic"),
-		OpenJTalkVoiceDir:        envOr("OPEN_JTALK_VOICE_DIR", "/usr/share/hts-voice"),
-		OpenJTalkConcurrency:     ojtConcurrency,
-		OpenJTalkIdleTTL:         ojtIdleTTL,
-		OpenJTalkStopGrace:       ojtStopGrace,
-		ChibiModelsDir:           envOr("CHIBI_MODELS_DIR", speech.DefaultChibiModelsDir),
-		ChibiWorkerBin:           envOr("CHIBI_WORKER_BIN", speech.DefaultChibiWorkerBin),
-		ChibiUnixSocket:          strings.TrimSpace(os.Getenv("CHIBI_UNIX_SOCKET")),
-		ChibiIdleTTL:             chibiIdleTTL,
-		ChibiStopGrace:           chibiStopGrace,
-		ChibiMaxConcurrency:      chibiConcurrency,
-		SingleEngineMode:         parseBoolEnvDefault(os.Getenv("SINGLE_ENGINE_MODE"), true),
-		PrewarmOnJoin:            parseBoolEnvDefault(os.Getenv("PREWARM_ON_JOIN"), true),
-		PrewarmOnTyping:          parseBoolEnvDefault(os.Getenv("PREWARM_ON_TYPING"), true),
-		DevIdleShutdown:          devIdleShutdown,
-		DevMaxUptime:             devMaxUptime,
-		ShutdownTimeout:          shutdownTimeout,
-		LogLevel:                 parseLogLevel(os.Getenv("LOG_LEVEL")),
+		HTTPAddr:                    port,
+		DataDir:                     dataDir,
+		PublicBaseURL:               strings.TrimRight(publicBaseURL, "/"),
+		WebSyncSigningPrivateKey:    strings.TrimSpace(os.Getenv("WEB_SYNC_SIGNING_PRIVATE_KEY")),
+		TelemetryBearerToken:        strings.TrimSpace(os.Getenv("TELEMETRY_BEARER_TOKEN")),
+		OIDCIssuer:                  oidcIssuer,
+		OIDCAudience:                oidcAudience,
+		OIDCJWKSURL:                 oidcJWKSURL,
+		OIDCAllowedSubjects:         oidcAllowedSubjects,
+		OIDCAllowStaticBearer:       oidcAllowStaticBearer,
+		DiscordToken:                strings.TrimSpace(os.Getenv("DISCORD_TOKEN")),
+		OwnerGuildID:                ownerGuildID,
+		OwnerUserIDs:                ownerUsers,
+		VoicevoxMode:                vvMode,
+		VoicevoxURL:                 vvURL,
+		VoicevoxAPIKey:              strings.TrimSpace(os.Getenv("VOICEVOX_API_KEY")),
+		VoicevoxBin:                 envOr("VOICEVOX_BIN", speech.DefaultVoicevoxBin),
+		VoicevoxUnixSocket:          strings.TrimSpace(os.Getenv("VOICEVOX_UNIX_SOCKET")),
+		VoicevoxModelsDir:           envOr("VOICEVOX_MODELS_DIR", speech.DefaultVoicevoxModelsDir),
+		VoicevoxVVMTier:             vvTier,
+		VoicevoxVVMTierSet:          vvTierSet,
+		VoicevoxLazyCacheDir:        vvLazyCacheDir,
+		VoicevoxLazyCacheMaxMB:      vvLazyCacheMaxMB,
+		VoicevoxVVMBaseURL:          strings.TrimSpace(os.Getenv("VOICEVOX_VVM_BASE_URL")),
+		VoicevoxMaxRSSMB:            vvMaxRSSMB,
+		VoicevoxThreads:             vvThreads,
+		VoicevoxThreadsSet:          vvThreadsSet,
+		VoicevoxMaxConcurrency:      vvMaxConc,
+		VoicevoxMaxWorkers:          vvMaxWorkers,
+		VoicevoxConcurrentSessions:  vvConcurrentSessions,
+		VoicevoxConcurrentPerWorker: vvConcPerWorker,
+		VoicevoxORTOptLevel:         vvORTOptLevel,
+		VoicevoxIdleTTL:             vvIdleTTL,
+		VoicevoxStopGrace:           vvStopGrace,
+		OpenJTalkBin:                envOr("OPEN_JTALK_BIN", "open_jtalk"),
+		OpenJTalkWorkerBin:          envOr("OPEN_JTALK_WORKER_BIN", speech.DefaultOpenJTalkWorkerBin),
+		OpenJTalkUnixSocket:         strings.TrimSpace(os.Getenv("OPEN_JTALK_UNIX_SOCKET")),
+		OpenJTalkDicDir:             envOr("OPEN_JTALK_DIC_DIR", "/var/lib/mecab/dic/open-jtalk/naist-jdic"),
+		OpenJTalkVoiceDir:           envOr("OPEN_JTALK_VOICE_DIR", "/usr/share/hts-voice"),
+		OpenJTalkConcurrency:        ojtConcurrency,
+		OpenJTalkIdleTTL:            ojtIdleTTL,
+		OpenJTalkStopGrace:          ojtStopGrace,
+		ChibiModelsDir:              envOr("CHIBI_MODELS_DIR", speech.DefaultChibiModelsDir),
+		ChibiWorkerBin:              envOr("CHIBI_WORKER_BIN", speech.DefaultChibiWorkerBin),
+		ChibiUnixSocket:             strings.TrimSpace(os.Getenv("CHIBI_UNIX_SOCKET")),
+		ChibiIdleTTL:                chibiIdleTTL,
+		ChibiStopGrace:              chibiStopGrace,
+		ChibiMaxConcurrency:         chibiConcurrency,
+		SingleEngineMode:            parseBoolEnvDefault(os.Getenv("SINGLE_ENGINE_MODE"), true),
+		PrewarmOnJoin:               parseBoolEnvDefault(os.Getenv("PREWARM_ON_JOIN"), true),
+		PrewarmOnTyping:             parseBoolEnvDefault(os.Getenv("PREWARM_ON_TYPING"), true),
+		DevIdleShutdown:             devIdleShutdown,
+		DevMaxUptime:                devMaxUptime,
+		ShutdownTimeout:             shutdownTimeout,
+		LogLevel:                    parseLogLevel(os.Getenv("LOG_LEVEL")),
 	}, nil
 }
 
 // BotConfig builds the structured bot.Config from AppConfig.
 func (c AppConfig) BotConfig() bot.Config {
+	vvConcurrentSessions := c.VoicevoxConcurrentSessions
 	return bot.Config{
 		Token:                    c.DiscordToken,
 		DataDir:                  c.DataDir,
@@ -294,23 +322,27 @@ func (c AppConfig) BotConfig() bot.Config {
 		DisableJoinPrewarm:       !c.PrewarmOnJoin,
 		DisableTypingPrewarm:     !c.PrewarmOnTyping,
 		Voicevox: bot.VoicevoxConfig{
-			Mode:           c.VoicevoxMode,
-			URL:            c.VoicevoxURL,
-			APIKey:         c.VoicevoxAPIKey,
-			Bin:            c.VoicevoxBin,
-			UnixSocket:     c.VoicevoxUnixSocket,
-			ModelsDir:      c.VoicevoxModelsDir,
-			VVMTier:        c.VoicevoxVVMTier,
-			VVMTierSet:     c.VoicevoxVVMTierSet,
-			LazyCacheDir:   c.VoicevoxLazyCacheDir,
-			VVMBaseURL:     c.VoicevoxVVMBaseURL,
-			MaxRSSMB:       c.VoicevoxMaxRSSMB,
-			Threads:        c.VoicevoxThreads,
-			ThreadsSet:     c.VoicevoxThreadsSet,
-			MaxConcurrency: c.VoicevoxMaxConcurrency,
-			MaxWorkers:     c.VoicevoxMaxWorkers,
-			IdleTTL:        c.VoicevoxIdleTTL,
-			StopGrace:      c.VoicevoxStopGrace,
+			Mode:                c.VoicevoxMode,
+			URL:                 c.VoicevoxURL,
+			APIKey:              c.VoicevoxAPIKey,
+			Bin:                 c.VoicevoxBin,
+			UnixSocket:          c.VoicevoxUnixSocket,
+			ModelsDir:           c.VoicevoxModelsDir,
+			VVMTier:             c.VoicevoxVVMTier,
+			VVMTierSet:          c.VoicevoxVVMTierSet,
+			LazyCacheDir:        c.VoicevoxLazyCacheDir,
+			LazyCacheMaxMB:      c.VoicevoxLazyCacheMaxMB,
+			VVMBaseURL:          c.VoicevoxVVMBaseURL,
+			MaxRSSMB:            c.VoicevoxMaxRSSMB,
+			Threads:             c.VoicevoxThreads,
+			ThreadsSet:          c.VoicevoxThreadsSet,
+			MaxConcurrency:      c.VoicevoxMaxConcurrency,
+			MaxWorkers:          c.VoicevoxMaxWorkers,
+			ConcurrentSessions:  &vvConcurrentSessions,
+			ConcurrentPerWorker: c.VoicevoxConcurrentPerWorker,
+			ORTOptLevel:         c.VoicevoxORTOptLevel,
+			IdleTTL:             c.VoicevoxIdleTTL,
+			StopGrace:           c.VoicevoxStopGrace,
 		},
 		OpenJTalk: bot.OpenJTalkConfig{
 			Bin:            c.OpenJTalkBin,

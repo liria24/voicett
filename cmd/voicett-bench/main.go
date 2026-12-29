@@ -91,6 +91,9 @@ func parseBenchConfig(args []string) (benchCLIConfig, bool, error) {
 	fs.IntVar(&opts.VoicevoxThreads, "vv-threads", opts.VoicevoxThreads, "VOICEVOX CPU thread count")
 	fs.IntVar(&opts.VoicevoxMaxRSSMB, "vv-max-rss-mb", opts.VoicevoxMaxRSSMB, "VOICEVOX max RSS MiB budget")
 	fs.IntVar(&opts.VoicevoxMaxWorkers, "vv-max-workers", opts.VoicevoxMaxWorkers, "VOICEVOX max worker pool size (1..4)")
+	fs.BoolVar(&opts.VoicevoxConcurrentSessions, "vv-concurrent-sessions", opts.VoicevoxConcurrentSessions, "enable single-process shared-weight concurrent VOICEVOX sessions")
+	fs.IntVar(&opts.VoicevoxConcurrentPerWorker, "vv-concurrent-per-worker", opts.VoicevoxConcurrentPerWorker, "VOICEVOX concurrent syntheses per worker (1..8)")
+	fs.IntVar(&opts.VoicevoxORTOptLevel, "vv-ort-opt-level", opts.VoicevoxORTOptLevel, "VOICEVOX ONNX Runtime graph optimization level (1..3)")
 	fs.StringVar(&opts.VoicevoxVVMTier, "vv-tier", opts.VoicevoxVVMTier, "VOICEVOX VVM tier (commercial, full, none)")
 	fs.BoolVar(&opts.SingleEngineMode, "single-engine", opts.SingleEngineMode, "enable SingleEngineMode mutual exclusion")
 	fs.IntVar(&opts.TTSIterations, "tts-iters", opts.TTSIterations, "synthesis calls per tts subcase")
@@ -116,6 +119,11 @@ func parseBenchConfig(args []string) (benchCLIConfig, bool, error) {
 		}
 		return benchCLIConfig{}, false, err
 	}
+	fs.Visit(func(f *flag.Flag) {
+		if f.Name == "vv-threads" {
+			opts.VoicevoxThreadsSet = true
+		}
+	})
 
 	// Production safety guard: refuse accidental execution inside a live bot container.
 	if !allowWithToken && strings.TrimSpace(os.Getenv("DISCORD_TOKEN")) != "" {

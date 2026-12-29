@@ -10,7 +10,7 @@ import (
 	"time"
 )
 
-func newTestVoicevoxPool(t *testing.T, maxWorkers int, burstMinVCs int, burstWaitGrace time.Duration, activeVCs *atomic.Int32, extraEnv []string) *VoicevoxPool {
+func newTestVoicevoxPool(t *testing.T, maxWorkers int, concurrentSessions bool, concurrentPerWorker int, burstMinVCs int, burstWaitGrace time.Duration, activeVCs *atomic.Int32, extraEnv []string) *VoicevoxPool {
 	t.Helper()
 	tmpDir, err := os.MkdirTemp("", "vvpool-")
 	if err != nil {
@@ -20,6 +20,7 @@ func newTestVoicevoxPool(t *testing.T, maxWorkers int, burstMinVCs int, burstWai
 
 	env := append([]string{"TEST_VV_HELPER=1"}, platformBaseTestEnv()...)
 	env = append(env, extraEnv...)
+	cs := concurrentSessions
 
 	return NewVoicevoxPool(VoicevoxPoolConfig{
 		BaseConfig: VoicevoxSupervisorConfig{
@@ -28,6 +29,8 @@ func newTestVoicevoxPool(t *testing.T, maxWorkers int, burstMinVCs int, burstWai
 			ModelsDir:           tmpDir,
 			LazyCacheDir:        filepath.Join(tmpDir, "cache"),
 			TmpDir:              filepath.Join(tmpDir, "tmp"),
+			ConcurrentSessions:  &cs,
+			ConcurrentPerWorker: concurrentPerWorker,
 			IdleTTL:             15 * time.Second,
 			StopGrace:           2 * time.Second,
 			StartupTimeout:      5 * time.Second,
@@ -36,10 +39,11 @@ func newTestVoicevoxPool(t *testing.T, maxWorkers int, burstMinVCs int, burstWai
 			testEnv:             env,
 			skipJemallocPreload: true,
 		},
-		MaxWorkers:     maxWorkers,
-		BurstIdleTTL:   30 * time.Second,
-		BurstMinVCs:    burstMinVCs,
-		BurstWaitGrace: burstWaitGrace,
+		MaxWorkers:          maxWorkers,
+		ConcurrentPerWorker: concurrentPerWorker,
+		BurstIdleTTL:        30 * time.Second,
+		BurstMinVCs:         burstMinVCs,
+		BurstWaitGrace:      burstWaitGrace,
 		ActiveVCsFn: func() int {
 			if activeVCs == nil {
 				return 0
@@ -53,7 +57,7 @@ func TestVoicevoxPoolSmallScaleDoesNotSpawnBurstWorker(t *testing.T) {
 	var activeVCs atomic.Int32
 	activeVCs.Store(1) // small-scale: 1 VC
 
-	pool := newTestVoicevoxPool(t, 2, 3, 250*time.Millisecond, &activeVCs, nil)
+	pool := newTestVoicevoxPool(t, 2, false, 1, 3, 250*time.Millisecond, &activeVCs, nil)
 	defer func() {
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
@@ -105,7 +109,7 @@ func TestVoicevoxPoolScalesOutUnderMultiVCAndPreservesAffinityAndPerWorkerC1(t *
 	var activeVCs atomic.Int32
 	activeVCs.Store(5) // multi-VC: >= BurstMinVCs(3)
 
-	pool := newTestVoicevoxPool(t, 2, 3, 250*time.Millisecond, &activeVCs, nil)
+	pool := newTestVoicevoxPool(t, 2, false, 1, 3, 250*time.Millisecond, &activeVCs, nil)
 	defer func() {
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
@@ -183,6 +187,78 @@ func TestVoicevoxPoolScalesOutUnderMultiVCAndPreservesAffinityAndPerWorkerC1(t *
 	}
 }
 
+func TestVoicevoxPoolSharedWeightConcurrentPerWorker(t *testing.T) {
+	var activeVCs atomic.Int32
+	activeVCs.Store(5)
+
+	pool := newTestVoicevoxPool(t, 1, true, 4, 3, 250*time.Millisecond, &activeVCs, nil)
+	defer func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		_ = pool.Shutdown(ctx)
+	}()
+
+	if got := pool.MaxWorkers(); got != 1 {
+		t.Fatalf("MaxWorkers() = %d, want 1", got)
+	}
+	if got := pool.MaxConcurrentPerWorker(); got != 4 {
+		t.Fatalf("MaxConcurrentPerWorker() = %d, want 4", got)
+	}
+
+	ctx := context.Background()
+	// Acquire 4 simultaneous permits on primary worker[0] in shared-weight mode (C1).
+	leases := make([]*VoicevoxPoolLease, 4)
+	for i := range leases {
+		l, err := pool.Acquire(ctx, 3)
+		if err != nil {
+			t.Fatalf("acquire %d: %v", i, err)
+		}
+		if l.WorkerIndex() != 0 {
+			t.Fatalf("lease %d worker index = %d, want 0", i, l.WorkerIndex())
+		}
+		leases[i] = l
+	}
+	if _, err := leases[0].Supervisor().ensureRunningGen(ctx); err != nil {
+		t.Fatalf("ensureRunningGen worker 0: %v", err)
+	}
+	if got := pool.RunningWorkers(); got != 1 {
+		t.Fatalf("expected strictly 1 running worker in shared-weight mode, got %d", got)
+	}
+
+	// 5th concurrent request must block until one of the 4 permits releases.
+	fifthDone := make(chan int, 1)
+	var wg sync.WaitGroup
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		l5, err := pool.Acquire(ctx, 3)
+		if err == nil {
+			fifthDone <- l5.WorkerIndex()
+			l5.Release(3, true)
+		}
+	}()
+	select {
+	case <-fifthDone:
+		t.Fatal("5th acquire succeeded while maxConcurrentPerWorker=4 was saturated")
+	case <-time.After(40 * time.Millisecond):
+	}
+
+	leases[0].Release(3, true)
+	select {
+	case idx := <-fifthDone:
+		if idx != 0 {
+			t.Fatalf("expected 5th lease on worker 0, got %d", idx)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("5th acquire timed out after permit release")
+	}
+
+	for i := 1; i < len(leases); i++ {
+		leases[i].Release(3, true)
+	}
+	wg.Wait()
+}
+
 func TestComputePoolWorkerThreads(t *testing.T) {
 	t.Parallel()
 	cases := []struct {
@@ -194,6 +270,7 @@ func TestComputePoolWorkerThreads(t *testing.T) {
 		wantBurst   int
 	}{
 		{"single-worker-8cpu", 6, 1, 8, 6, 6},
+		{"shared-weight-single-worker-2t", 2, 1, 8, 2, 2},
 		{"two-workers-8cpu", 6, 2, 8, 4, 4},
 		{"three-workers-8cpu", 6, 3, 8, 4, 2},
 		{"four-workers-8cpu", 6, 4, 8, 2, 2},
