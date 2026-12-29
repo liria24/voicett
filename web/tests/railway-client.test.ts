@@ -3,15 +3,19 @@ import { beforeEach, describe, expect, test } from "vitest";
 import type { EnvRecord } from "../server/utils/env";
 import type { FetchLike } from "../server/utils/http-client";
 import {
+    RAILWAY_DAILY_COST_CACHE_TTL_MS,
     RAILWAY_DEGRADED_CACHE_TTL_MS,
     RAILWAY_META_CACHE_TTL_MS,
     fetchRailwayCostSnapshot,
     resetRailwayCacheForTest,
 } from "../server/utils/railway/cost-api";
 import {
+    buildDailyCostWindowUtc,
     calculateRailwayRunRateBreakdown,
     downsampleRailwayPoints,
     normalizeRailwayRange,
+    parseDailyCostsFromMetrics,
+    parseDailyCostsFromRailql,
     parseProjectBillingMeta,
 } from "../server/utils/railway/cost-calc";
 import { formatCycleRangeUtc } from "../shared/utils/format";
@@ -581,5 +585,244 @@ describe("Railway GraphQL cost client", () => {
             "Dec 1 – Dec 31",
         );
         expect(formatCycleRangeUtc(null, "2026-12-31T00:00:00Z")).toBeUndefined();
+    });
+
+    test("builds 30d UTC daily window and parses RailQL and fallback metrics accurately", () => {
+        const nowMs = Date.parse("2026-12-29T12:00:00Z"); // 12h elapsed on Dec 29
+        const win = buildDailyCostWindowUtc(nowMs, 3);
+        expect(win.dayKeys).toEqual(["2026-12-27", "2026-12-28", "2026-12-29"]);
+        expect(win.startIso).toBe("2026-12-27T00:00:00.000Z");
+        expect(win.endIso).toBe("2026-12-29T12:00:00.000Z");
+
+        const railqlItems = parseDailyCostsFromRailql(
+            {
+                timestamps: [
+                    Date.parse("2026-12-27T00:00:00Z") / 1000,
+                    Date.parse("2026-12-28T00:00:00Z") / 1000,
+                    Date.parse("2026-12-29T00:00:00Z") / 1000,
+                ],
+                series: [
+                    { labels: [{ key: "resource", value: "cpu" }], values: [0.02, 0.03, 0.01] },
+                    { labels: [{ key: "resource", value: "memory" }], values: [0.1, 0.12, 0.05] },
+                    {
+                        labels: [{ key: "resource", value: "disk" }],
+                        values: [0.005, 0.005, 0.0025],
+                    },
+                    { labels: [{ key: "resource", value: "egress" }], values: [0, 0.001, 0] },
+                    { labels: [{ key: "resource", value: "unknown" }], values: [99, 99, 99] },
+                ],
+            },
+            win.dayKeys,
+        );
+        expect(railqlItems).toHaveLength(3);
+        expect(railqlItems[0]).toEqual({
+            day: "2026-12-27",
+            cpu_usd: 0.02,
+            memory_usd: 0.1,
+            disk_usd: 0.005,
+            egress_usd: 0,
+            total_usd: 0.125,
+        });
+        expect(railqlItems[1]?.total_usd).toBeCloseTo(0.156, 4);
+        expect(railqlItems[2]?.total_usd).toBeCloseTo(0.0625, 4);
+
+        // Metrics fallback clamps in-progress today (12h = 720m) vs full previous day (1440m).
+        // 0.3 GB steady RAM * 1440 min * ($10 / 43,200) = $0.10 full day, $0.05 for 12h today.
+        const fallbackItems = parseDailyCostsFromMetrics(
+            [
+                {
+                    measurement: "MEMORY_USAGE_GB",
+                    values: [
+                        { ts: Date.parse("2026-12-28T00:00:00Z") / 1000, value: 0.3 },
+                        { ts: Date.parse("2026-12-29T00:00:00Z") / 1000, value: 0.3 },
+                    ],
+                },
+                {
+                    measurement: "NETWORK_TX_GB",
+                    values: [{ ts: Date.parse("2026-12-28T00:00:00Z") / 1000, value: 0.2 }],
+                },
+            ],
+            win.dayKeys,
+            nowMs,
+        );
+        expect(fallbackItems).toHaveLength(3);
+        expect(fallbackItems[0]?.total_usd).toBe(0);
+        expect(fallbackItems[1]?.memory_usd).toBeCloseTo(0.1, 4);
+        expect(fallbackItems[1]?.egress_usd).toBeCloseTo(0.01, 4);
+        expect(fallbackItems[2]?.memory_usd).toBeCloseTo(0.05, 4);
+    });
+
+    test("fetches 30d daily costs via RailQL, caches for 10m across range switches, and falls back to project metrics", async () => {
+        const nowMs = Date.parse("2026-12-29T12:00:00Z");
+        let railqlCalls = 0;
+        let fallbackCalls = 0;
+        let includeWorkspaceId = true;
+        let failRailql = false;
+
+        const mockFetch: FetchLike = async (_url, init) => {
+            const body = JSON.parse(String(init?.body)) as {
+                query: string;
+                variables?: { workspaceId?: string; query?: string; stepSeconds?: number };
+            };
+            if (body.query.includes("RailwayProjectBillingMeta")) {
+                return new Response(
+                    JSON.stringify({
+                        data: {
+                            project: {
+                                createdAt: "2026-11-01T00:00:00Z",
+                                workspace: {
+                                    ...(includeWorkspaceId ? { id: "ws-1" } : {}),
+                                    plan: "HOBBY",
+                                    subscriptionPlanLimit: { includedUsageDollars: 5 },
+                                    customer: {
+                                        billingPeriod: {
+                                            start: "2026-12-01T00:00:00Z",
+                                            end: "2026-12-31T00:00:00Z",
+                                        },
+                                    },
+                                },
+                            },
+                        },
+                    }),
+                    { status: 200 },
+                );
+            }
+            if (body.query.includes("RailwayCoreSnapshot")) {
+                return new Response(
+                    JSON.stringify({
+                        data: {
+                            recentUsage: [{ measurement: "MEMORY_USAGE_GB", value: 2016 }],
+                            usage: [{ measurement: "MEMORY_USAGE_GB", value: 4000 }],
+                        },
+                    }),
+                    { status: 200 },
+                );
+            }
+            if (body.query.includes("ServiceMetrics")) {
+                return new Response(
+                    JSON.stringify({
+                        data: {
+                            metrics: [
+                                {
+                                    measurement: "CPU_USAGE",
+                                    values: [{ ts: 1700000000, value: 0.05 }],
+                                },
+                            ],
+                        },
+                    }),
+                    { status: 200 },
+                );
+            }
+            if (body.query.includes("RailwayDailyCost")) {
+                railqlCalls++;
+                expect(body.variables?.workspaceId).toBe("ws-1");
+                expect(body.variables?.stepSeconds).toBe(86_400);
+                expect(body.variables?.query).toBe(
+                    "metric railway.cost{project=proj-1} | sum by resource",
+                );
+                if (failRailql) {
+                    return new Response(
+                        JSON.stringify({ data: null, errors: [{ message: "Unsupported" }] }),
+                        { status: 200 },
+                    );
+                }
+                return new Response(
+                    JSON.stringify({
+                        data: {
+                            railqlQuery: {
+                                timestamps: [Date.parse("2026-12-28T00:00:00Z") / 1000],
+                                series: [
+                                    {
+                                        labels: [{ key: "resource", value: "memory" }],
+                                        values: [0.11],
+                                    },
+                                    { labels: [{ key: "resource", value: "cpu" }], values: [0.02] },
+                                ],
+                            },
+                        },
+                    }),
+                    { status: 200 },
+                );
+            }
+            if (body.query.includes("RailwayDailyMetricsFallback")) {
+                fallbackCalls++;
+                return new Response(
+                    JSON.stringify({
+                        data: {
+                            metrics: [
+                                {
+                                    measurement: "MEMORY_USAGE_GB",
+                                    values: [
+                                        {
+                                            ts: Date.parse("2026-12-28T00:00:00Z") / 1000,
+                                            value: 0.3,
+                                        },
+                                    ],
+                                },
+                            ],
+                        },
+                    }),
+                    { status: 200 },
+                );
+            }
+            return new Response(JSON.stringify({ data: {} }), { status: 200 });
+        };
+
+        const env: EnvRecord = {
+            RAILWAY_API_TOKEN: "rw-token",
+            RAILWAY_PROJECT_ID: "proj-1",
+            RAILWAY_ENVIRONMENT_ID: "env-1",
+            RAILWAY_SERVICE_ID: "svc-1",
+        };
+
+        const snap24h = await fetchRailwayCostSnapshot(env, {
+            range: "24h",
+            includeDailyCosts: true,
+            nowMs,
+            fetchImpl: mockFetch,
+        });
+        expect(snap24h.daily_costs).toHaveLength(30);
+        const dec28 = snap24h.daily_costs?.find((d) => d.day === "2026-12-28");
+        expect(dec28?.total_usd).toBeCloseTo(0.13, 4);
+        expect(railqlCalls).toBe(1);
+        expect(fallbackCalls).toBe(0);
+
+        // Switching range to 7d within 10m reuses cached daily costs without calling RailQL again.
+        const snap7d = await fetchRailwayCostSnapshot(env, {
+            range: "7d",
+            includeDailyCosts: true,
+            nowMs: nowMs + 60_000,
+            fetchImpl: mockFetch,
+        });
+        expect(snap7d.daily_costs).toHaveLength(30);
+        expect(railqlCalls).toBe(1);
+
+        // After 10m TTL, if RailQL returns an error, it falls back cleanly to project daily metrics.
+        failRailql = true;
+        const snapFallback = await fetchRailwayCostSnapshot(env, {
+            range: "7d",
+            includeDailyCosts: true,
+            nowMs: nowMs + RAILWAY_DAILY_COST_CACHE_TTL_MS + 1_000,
+            fetchImpl: mockFetch,
+        });
+        expect(railqlCalls).toBe(2);
+        expect(fallbackCalls).toBe(1);
+        expect(
+            snapFallback.daily_costs?.find((d) => d.day === "2026-12-28")?.memory_usd,
+        ).toBeCloseTo(0.1, 4);
+
+        // When workspace.id is absent in billing meta, it skips RailQL and uses project metrics directly.
+        resetRailwayCacheForTest();
+        includeWorkspaceId = false;
+        failRailql = false;
+        const snapNoWorkspace = await fetchRailwayCostSnapshot(env, {
+            range: "24h",
+            includeDailyCosts: true,
+            nowMs,
+            fetchImpl: mockFetch,
+        });
+        expect(railqlCalls).toBe(2);
+        expect(fallbackCalls).toBe(2);
+        expect(snapNoWorkspace.daily_costs).toHaveLength(30);
     });
 });

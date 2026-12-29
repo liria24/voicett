@@ -1,22 +1,12 @@
 <script setup lang="ts">
 import type { CloudflareCostSnapshot } from "~~/shared/types/cloudflare";
-import {
-    formatBytes,
-    formatCompactNumber,
-    formatDateTime,
-    formatNumber,
-    formatPercent,
-    formatUsd,
-} from "~~/shared/utils/format";
+import { formatUsd } from "~~/shared/utils/format";
 
 import type { WebCostChartModel } from "~/utils/cost-view-models";
-import { formatCloudflareTrigger } from "~/utils/infra-styles";
 
 const props = defineProps<{
     web: CloudflareCostSnapshot | null;
-    timeZone: string;
     sectionMeta: string;
-    recentDeploys30d: number;
     pending: boolean;
     chart: WebCostChartModel;
 }>();
@@ -49,10 +39,7 @@ const visibleBreakdown = computed(() => props.web?.breakdown ?? []);
 
         <div v-if="pending" aria-hidden="true">
             <USkeleton class="h-56 w-full rounded-xl" />
-            <div class="mt-6 grid grid-cols-1 gap-6 md:grid-cols-2">
-                <USkeleton class="h-28 rounded-xl" />
-                <USkeleton class="h-28 rounded-xl" />
-            </div>
+            <USkeleton class="mt-6 h-64 w-full rounded-xl" />
         </div>
 
         <template v-else-if="web && !web.configured">
@@ -154,107 +141,6 @@ const visibleBreakdown = computed(() => props.web?.breakdown ?? []);
                     </tbody>
                 </AdminTable>
             </section>
-
-            <div class="mt-6 grid grid-cols-1 gap-6 md:grid-cols-2">
-                <section
-                    class="rounded-xl border border-neutral-200 bg-white p-4 sm:p-5 dark:border-neutral-800 dark:bg-neutral-950"
-                >
-                    <div class="mb-3.5 flex items-baseline justify-between gap-2">
-                        <h3 class="text-[14px]/5 font-semibold text-neutral-950 dark:text-white">
-                            Database (D1)
-                        </h3>
-                        <span
-                            v-if="web.d1"
-                            class="text-[13px]/5 font-medium tabular-nums text-neutral-500 dark:text-neutral-400"
-                        >
-                            {{ formatPercent(web.d1.usage_ratio, 2) }}
-                        </span>
-                    </div>
-
-                    <template v-if="web.d1">
-                        <div
-                            class="flex flex-wrap items-baseline justify-between gap-2 tabular-nums"
-                        >
-                            <p class="flex items-baseline gap-1.5">
-                                <span
-                                    class="text-trim text-[22px] font-semibold leading-none tracking-tight text-neutral-950 dark:text-white"
-                                >
-                                    {{ formatBytes(web.d1.database_size_bytes) }}
-                                </span>
-                                <span
-                                    class="text-[14px]/5 font-normal text-neutral-500 dark:text-neutral-400"
-                                >
-                                    / 5 GB
-                                </span>
-                            </p>
-                            <span class="text-[12px]/4 text-neutral-500 dark:text-neutral-400">
-                                {{ formatCompactNumber(web.d1.read_queries) }} reads ·
-                                {{ formatCompactNumber(web.d1.write_queries) }} writes
-                            </span>
-                        </div>
-                        <UProgress
-                            :model-value="Math.min(100, Math.round(web.d1.usage_ratio * 1000) / 10)"
-                            :max="100"
-                            color="neutral"
-                            size="sm"
-                            class="mt-3.5"
-                        />
-                    </template>
-                    <p v-else class="text-[13px]/5 text-neutral-500 dark:text-neutral-400">
-                        Storage metrics unavailable
-                    </p>
-                </section>
-
-                <section
-                    class="rounded-xl border border-neutral-200 bg-white p-4 sm:p-5 dark:border-neutral-800 dark:bg-neutral-950"
-                >
-                    <div class="mb-3.5 flex items-baseline justify-between gap-2">
-                        <h3 class="text-[14px]/5 font-semibold text-neutral-950 dark:text-white">
-                            Deployment
-                        </h3>
-                        <span
-                            v-if="web.latest_deployment"
-                            class="whitespace-nowrap text-[13px]/5 font-medium text-neutral-500 dark:text-neutral-400"
-                        >
-                            {{ formatCloudflareTrigger(web.latest_deployment.triggered_by) }}
-                        </span>
-                    </div>
-
-                    <dl v-if="web.latest_deployment" class="space-y-2 text-[13px]/5">
-                        <div class="flex items-center justify-between gap-2">
-                            <dt class="text-neutral-500 dark:text-neutral-400">Deployed</dt>
-                            <dd
-                                class="whitespace-nowrap tabular-nums text-neutral-950 dark:text-white"
-                            >
-                                {{ formatDateTime(web.latest_deployment.created_at, timeZone) }}
-                            </dd>
-                        </div>
-                        <div class="flex items-center justify-between gap-2">
-                            <dt class="text-neutral-500 dark:text-neutral-400">Schedule</dt>
-                            <dd
-                                class="whitespace-nowrap tabular-nums text-neutral-950 dark:text-white"
-                            >
-                                1m uptime cron
-                            </dd>
-                        </div>
-                        <div
-                            v-if="recentDeploys30d > 0"
-                            class="flex items-center justify-between gap-2"
-                        >
-                            <dt class="text-neutral-500 dark:text-neutral-400">Recent (30d)</dt>
-                            <dd
-                                class="whitespace-nowrap tabular-nums text-neutral-950 dark:text-white"
-                            >
-                                {{ formatNumber(recentDeploys30d) }}
-                                {{ recentDeploys30d === 1 ? "deploy" : "deploys" }}
-                            </dd>
-                        </div>
-                    </dl>
-                    <p v-else class="text-[13px]/5 text-neutral-500 dark:text-neutral-400">
-                        Deployment history unavailable
-                    </p>
-                </section>
-            </div>
 
             <div class="mt-6">
                 <LineChart

@@ -1,5 +1,6 @@
 import { describe, expect, test } from "vitest";
 
+import { buildDailyCostChartModel } from "../app/utils/cost-view-models";
 import type { CloudflareCostSnapshot } from "../shared/types/cloudflare";
 import type { RailwayCostSnapshot } from "../shared/types/railway";
 import {
@@ -310,5 +311,87 @@ describe("cost-summary", () => {
         expect(countRecentDeployments([], refIso)).toBe(0);
         expect(countRecentDeployments(deploys, undefined)).toBe(0);
         expect(countRecentDeployments(deploys, "invalid")).toBe(0);
+    });
+
+    test("buildDailyCostChartModel computes 30d KPIs, Today marker, and daily credit pace tones", () => {
+        const emptyModel = buildDailyCostChartModel({ core: null, pending: true });
+        expect(emptyModel.labels).toEqual([]);
+        expect(emptyModel.series).toEqual([]);
+        expect(emptyModel.kpis).toEqual([]);
+        expect(emptyModel.pending).toBe(true);
+        expect(emptyModel.creditPaceLabel).toBeNull();
+
+        // $5 credit / 30 days = $0.1667/day pace -> warn >= 85% ($0.1417), error >= 100% ($0.1667).
+        const core = makeCore({
+            fetched_at: "2026-12-29T10:00:00Z",
+            daily_costs: [
+                {
+                    day: "2026-12-26",
+                    cpu_usd: 0,
+                    memory_usd: 0,
+                    disk_usd: 0,
+                    egress_usd: 0,
+                    total_usd: 0,
+                },
+                {
+                    day: "2026-12-27",
+                    cpu_usd: 0.03,
+                    memory_usd: 0.12,
+                    disk_usd: 0.005,
+                    egress_usd: 0,
+                    total_usd: 0.155, // 93% of $0.1667 -> warn
+                },
+                {
+                    day: "2026-12-28",
+                    cpu_usd: 0.05,
+                    memory_usd: 0.15,
+                    disk_usd: 0.005,
+                    egress_usd: 0.005,
+                    total_usd: 0.21, // 126% of $0.1667 -> error (Peak day, 71% Memory)
+                },
+                {
+                    day: "2026-12-29",
+                    cpu_usd: 0.01,
+                    memory_usd: 0.04,
+                    disk_usd: 0.002,
+                    egress_usd: 0,
+                    total_usd: 0.052, // Today · In progress
+                },
+            ],
+        });
+
+        const model = buildDailyCostChartModel({ core, pending: false });
+        expect(model.subtitle).toBe("30d · UTC · Core metered");
+        expect(model.creditPaceLabel).toBe("Included credit pace $0.17/day");
+        expect(model.series.map((s) => s.id)).toEqual(["cpu", "memory", "disk", "egress"]);
+        expect(model.tooltipLabels[2]).toBe("Dec 28, 2026 (UTC)");
+        expect(model.tooltipLabels[3]).toBe("Dec 29, 2026 (UTC) · Today");
+
+        // Footnotes & warning/error tones
+        expect(model.tooltipFootnotes[0]).toBeNull();
+        expect(model.tooltipFootnotes[1]?.[0]?.tone).toBe("warn");
+        expect(model.tooltipFootnotes[2]?.[0]?.tone).toBe("error");
+        expect(model.tooltipFootnotes[3]?.[0]?.value).toContain("In progress");
+        expect(model.tooltipFootnotes[3]?.[0]?.tone).toBeUndefined();
+
+        // KPIs: total = 0.417, 3 active days -> avg = 0.139/day, peak = $0.21
+        expect(model.kpis).toHaveLength(3);
+        expect(model.kpis[0]).toMatchObject({
+            id: "daily_total",
+            label: "30d metered",
+            value: "$0.42",
+            sub: "3 active days",
+        });
+        expect(model.kpis[1]).toMatchObject({
+            id: "daily_avg",
+            label: "Daily avg",
+            value: "$0.14/day",
+        });
+        expect(model.kpis[2]).toMatchObject({
+            id: "daily_peak",
+            label: "Peak day",
+            value: "$0.21",
+            sub: "Dec 28 · 71% Memory",
+        });
     });
 });

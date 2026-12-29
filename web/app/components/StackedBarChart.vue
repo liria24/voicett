@@ -1,6 +1,11 @@
 <script setup lang="ts">
 import type { CSSProperties } from "vue";
-import type { ChartKpiItem, ChartKpiTone, ChartTooltipNote } from "~~/shared/types/dashboard";
+import type {
+    ChartKpiItem,
+    ChartKpiTone,
+    ChartTooltipNote,
+    StackedBarSeries,
+} from "~~/shared/types/dashboard";
 import {
     computeNiceMax,
     computeXTickValues,
@@ -11,12 +16,7 @@ import {
 
 import type { ChartLegendBadge, ChartLegendItem } from "./ChartLegendItems.vue";
 
-export interface StackedBarSeries {
-    id: string;
-    label: string;
-    color: string;
-    values: number[];
-}
+export type { StackedBarSeries };
 
 interface BarSegmentRect {
     id: string;
@@ -43,6 +43,7 @@ const props = withDefaults(
         tooltipLabels?: string[];
         series: StackedBarSeries[];
         unit?: string;
+        valuePrefix?: string;
         emptyValueLabel?: string;
         kpis?: readonly ChartKpiItem[];
         expectedKpis?: number;
@@ -59,6 +60,7 @@ const props = withDefaults(
         subtitle: undefined,
         tooltipLabels: undefined,
         unit: undefined,
+        valuePrefix: undefined,
         emptyValueLabel: undefined,
         kpis: undefined,
         expectedKpis: 0,
@@ -91,7 +93,7 @@ const {
     () => props.interactiveLegend,
 );
 
-const seriesShares = computed<Map<string, number>>(() => {
+const seriesShareLabels = computed<Map<string, string>>(() => {
     const totalsBySeries = new Map<string, number>();
     let grandTotal = 0;
     for (const s of props.series) {
@@ -104,9 +106,14 @@ const seriesShares = computed<Map<string, number>>(() => {
         totalsBySeries.set(s.id, sum);
         grandTotal += sum;
     }
-    const shares = new Map<string, number>();
+    const shares = new Map<string, string>();
     for (const [id, sum] of totalsBySeries) {
-        shares.set(id, grandTotal > 0 ? Math.round((sum / grandTotal) * 100) : 0);
+        if (grandTotal <= 0 || sum <= 0) {
+            shares.set(id, "0%");
+            continue;
+        }
+        const pct = (sum / grandTotal) * 100;
+        shares.set(id, pct < 0.5 ? "<1%" : `${Math.round(pct)}%`);
     }
     return shares;
 });
@@ -123,7 +130,7 @@ const legendItems = computed<ChartLegendItem[]>(() =>
         id: s.id,
         label: s.label,
         color: s.color,
-        detail: props.showLegendShare ? `${seriesShares.value.get(s.id) ?? 0}%` : undefined,
+        detail: props.showLegendShare ? (seriesShareLabels.value.get(s.id) ?? "0%") : undefined,
     })),
 );
 
@@ -175,7 +182,10 @@ const xTickValues = computed(() =>
 const marginLeft = computed(() => {
     let maxChars = 1;
     for (const tick of yTicks.value) {
-        const len = formatYAxisTick(tick, yMax.value, { compact: true }).length;
+        const len = formatYAxisTick(tick, yMax.value, {
+            compact: true,
+            prefix: props.valuePrefix,
+        }).length;
         if (len > maxChars) {
             maxChars = len;
         }
@@ -356,14 +366,16 @@ const activeSlot = computed(() => {
     const rows = visibleSeries.value.map((s) => {
         const val = s.values[idx];
         const safeVal = typeof val === "number" && Number.isFinite(val) && val > 0 ? val : 0;
-        const pct = total > 0 ? Math.round((safeVal / total) * 100) : 0;
+        const rawPct = total > 0 ? (safeVal / total) * 100 : 0;
+        const pctLabel =
+            safeVal <= 0 || total <= 0 ? "0%" : rawPct < 0.5 ? "<1%" : `${Math.round(rawPct)}%`;
         return {
             id: s.id,
             label: s.label,
             color: s.color,
             rawValue: safeVal,
-            pct,
-            value: formatPointValue(safeVal, props.unit),
+            pctLabel,
+            value: formatPointValue(safeVal, props.unit, props.valuePrefix),
         };
     });
     const footnotes = isFiltered.value ? [] : (props.tooltipFootnotes?.[idx] ?? []);
@@ -401,7 +413,7 @@ const srAnnouncement = computed(() => {
         .filter((r) => r.rawValue > 0)
         .map((r) => `${r.label} ${r.value}`)
         .join(", ");
-    return `${slot.label}: Total ${formatPointValue(slot.total, props.unit)} (${breakdown})`;
+    return `${slot.label}: Total ${formatPointValue(slot.total, props.unit, props.valuePrefix)} (${breakdown})`;
 });
 </script>
 
@@ -518,7 +530,7 @@ const srAnnouncement = computed(() => {
                         text-anchor="end"
                         class="fill-neutral-500 text-[12px] dark:fill-neutral-400"
                     >
-                        {{ formatYAxisTick(tick, yMax, { compact: true }) }}
+                        {{ formatYAxisTick(tick, yMax, { compact: true, prefix: valuePrefix }) }}
                     </text>
                 </g>
 
@@ -589,7 +601,7 @@ const srAnnouncement = computed(() => {
                     >
                         <span class="text-neutral-500 dark:text-neutral-400">Total</span>
                         <span class="font-semibold text-neutral-950 dark:text-white">
-                            {{ formatPointValue(activeSlot.total, unit) }}
+                            {{ formatPointValue(activeSlot.total, unit, valuePrefix) }}
                         </span>
                     </div>
                     <div
@@ -620,9 +632,9 @@ const srAnnouncement = computed(() => {
                             </span>
                             <span
                                 v-if="showPercentInTooltip"
-                                class="w-7 text-right text-[11px]/4 text-neutral-500 dark:text-neutral-400"
+                                class="w-8 text-right text-[11px]/4 text-neutral-500 dark:text-neutral-400"
                             >
-                                {{ row.pct }}%
+                                {{ row.pctLabel }}
                             </span>
                         </span>
                     </div>

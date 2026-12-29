@@ -57,6 +57,15 @@ export interface RailwayBillingMeta {
     observed_24h_hours?: number;
 }
 
+export interface RailwayDailyCostItem {
+    day: string;
+    cpu_usd: number;
+    memory_usd: number;
+    disk_usd: number;
+    egress_usd: number;
+    total_usd: number;
+}
+
 export interface RailwayCostSnapshot {
     configured: boolean;
     available: boolean;
@@ -74,6 +83,7 @@ export interface RailwayCostSnapshot {
     billing?: RailwayBillingMeta;
     breakdown: RailwayCostBreakdownItem[];
     metrics: RailwayMetricSeries[];
+    daily_costs?: RailwayDailyCostItem[];
     volume: RailwayVolumeStatus | null;
     latest_deployment: RailwayDeploymentInfo | null;
     deployments?: RailwayDeploymentInfo[];

@@ -3,6 +3,7 @@ import type {
     RailwayBillingMeta,
     RailwayCostBreakdownItem,
     RailwayCostSnapshot,
+    RailwayDailyCostItem,
     RailwayDeploymentInfo,
     RailwayMetricSeries,
     RailwayVolumeStatus,
@@ -12,10 +13,14 @@ import { isRecord, readEnvString } from "../env";
 import type { EnvRecord } from "../env";
 import type { FetchLike } from "../http-client";
 import {
+    buildDailyCostWindowUtc,
     BURN_24H_WINDOW_MS,
     calculateRailwayRunRateBreakdown,
+    DAILY_COST_DAYS,
     DEFAULT_CYCLE_DAYS,
     METRIC_MEASUREMENTS,
+    parseDailyCostsFromMetrics,
+    parseDailyCostsFromRailql,
     parseDeployments,
     parseProjectBillingMeta,
     parseRailwayMetrics,
@@ -28,11 +33,13 @@ import {
 import type { CachedProjectMeta } from "./cost-calc";
 import { executeRailwayGraphQL, formatRailwayGraphQLFailure, hasAuthGraphQLError } from "./graphql";
 
-const RAILWAY_CACHE_PREFIX = "/__internal-cache/railway-v7";
+const RAILWAY_CACHE_PREFIX = "/__internal-cache/railway-v8";
 const RAILWAY_CACHE_TTL_MS = 120_000;
 export const RAILWAY_DEGRADED_CACHE_TTL_MS = 20_000;
 const RAILWAY_EMPTY_METRICS_TTL_MS = 60_000;
+export const RAILWAY_DAILY_COST_CACHE_TTL_MS = 10 * 60_000;
 const MAX_RAILWAY_CACHE_ENTRIES = 64;
+const PROJECT_ID_SAFE_RE = /^[A-Za-z0-9_-]{1,64}$/;
 // Plan & billing cycle metadata rarely changes, so cache for 6 hours (auto-invalidated on cycle rollover).
 export const RAILWAY_META_CACHE_TTL_MS = 6 * 60 * 60 * 1000;
 
@@ -58,6 +65,11 @@ interface CachedMetricsSnapshot {
     fetched_at: string;
     metrics: RailwayMetricSeries[];
     error?: string;
+}
+
+interface CachedDailyCostsSnapshot {
+    fetched_at: string;
+    items: RailwayDailyCostItem[];
 }
 
 function computeRemainingExpiry(
@@ -126,10 +138,28 @@ const metricsCache = createTwoTierCache<CachedMetricsSnapshot>({
     },
 });
 
+const dailyCostCache = createTwoTierCache<CachedDailyCostsSnapshot>({
+    prefix: RAILWAY_CACHE_PREFIX,
+    namespace: "daily-costs",
+    maxEntries: MAX_RAILWAY_CACHE_ENTRIES,
+    parseLegacy(raw, nowMs) {
+        if (!isRecord(raw) || typeof raw.fetched_at !== "string" || !Array.isArray(raw.items)) {
+            return null;
+        }
+        const value = raw as unknown as CachedDailyCostsSnapshot;
+        const ttlMs =
+            value.items.length > 0
+                ? RAILWAY_DAILY_COST_CACHE_TTL_MS
+                : RAILWAY_DEGRADED_CACHE_TTL_MS;
+        return { value, expiresAt: computeRemainingExpiry(value.fetched_at, ttlMs, nowMs) };
+    },
+});
+
 export function resetRailwayCacheForTest(): void {
     metaCache.clear();
     coreCache.clear();
     metricsCache.clear();
+    dailyCostCache.clear();
 }
 
 const PROJECT_BILLING_META_QUERY = `
@@ -137,6 +167,7 @@ query RailwayProjectBillingMeta($projectId: String!) {
   project(id: $projectId) {
     createdAt
     workspace {
+      id
       plan
       subscriptionPlanLimit
       customer {
@@ -224,6 +255,33 @@ query ServiceMetrics($environmentId: String!, $serviceId: String, $startDate: Da
   }
 }`;
 
+const RAILQL_DAILY_COST_QUERY = `
+query RailwayDailyCost($workspaceId: String!, $query: String!, $startDate: DateTime!, $endDate: DateTime!, $stepSeconds: Int!) {
+  railqlQuery(workspaceId: $workspaceId, query: $query, startDate: $startDate, endDate: $endDate, stepSeconds: $stepSeconds) {
+    ... on RailqlSeriesResult {
+      timestamps
+      series {
+        labels {
+          key
+          value
+        }
+        values
+      }
+    }
+  }
+}`;
+
+const PROJECT_DAILY_METRICS_QUERY = `
+query RailwayDailyMetricsFallback($projectId: String!, $startDate: DateTime!, $endDate: DateTime!, $sampleRateSeconds: Int!, $averagingWindowSeconds: Int!, $measurements: [MetricMeasurement!]!) {
+  metrics(projectId: $projectId, startDate: $startDate, endDate: $endDate, sampleRateSeconds: $sampleRateSeconds, averagingWindowSeconds: $averagingWindowSeconds, includeDeleted: true, measurements: $measurements) {
+    measurement
+    values {
+      ts
+      value
+    }
+  }
+}`;
+
 interface RailwayCostContext {
     token: string;
     projectId: string;
@@ -232,8 +290,10 @@ interface RailwayCostContext {
     volumeId?: string;
     coreKey: string;
     metricsKey: string;
+    dailyCostKey: string;
     range: CostRange;
     includeMetrics: boolean;
+    includeDailyCosts: boolean;
     refresh: boolean;
     nowMs: number;
     fetchedAt: string;
@@ -272,6 +332,7 @@ async function loadRailwayMeta(ctx: RailwayCostContext): Promise<CachedProjectMe
 async function loadRailwayCore(
     ctx: RailwayCostContext,
     cachedCore: CachedCoreSnapshot | null,
+    metaPromise: Promise<CachedProjectMeta | null>,
 ): Promise<CachedCoreSnapshot> {
     if (cachedCore) {
         return cachedCore;
@@ -293,7 +354,7 @@ async function loadRailwayCore(
             coreErrors.push(formatRailwayGraphQLFailure(err, "Railway billing query failed."));
             return null;
         }),
-        loadRailwayMeta(ctx),
+        metaPromise,
     ]);
     if (res?.errors && res.errors.length > 0) {
         console.warn("[railway-client] core GraphQL errors", res.errors);
@@ -422,11 +483,85 @@ async function loadRailwayMetrics(
     return result;
 }
 
+async function loadRailwayDailyCosts(
+    ctx: RailwayCostContext,
+    cachedDaily: CachedDailyCostsSnapshot | null,
+    metaPromise: Promise<CachedProjectMeta | null>,
+): Promise<CachedDailyCostsSnapshot | null> {
+    if (!ctx.includeDailyCosts) {
+        return null;
+    }
+    if (cachedDaily) {
+        return cachedDaily;
+    }
+    const window = buildDailyCostWindowUtc(ctx.nowMs, DAILY_COST_DAYS);
+    let items: RailwayDailyCostItem[] = [];
+
+    const meta = await metaPromise;
+    const workspaceId = meta?.workspace_id ?? null;
+    if (workspaceId && PROJECT_ID_SAFE_RE.test(ctx.projectId)) {
+        const railqlRes = await executeRailwayGraphQL(
+            ctx.token,
+            RAILQL_DAILY_COST_QUERY,
+            {
+                workspaceId,
+                query: `metric railway.cost{project=${ctx.projectId}} | sum by resource`,
+                startDate: window.startIso,
+                endDate: window.endIso,
+                stepSeconds: 86_400,
+            },
+            ctx.fetchImpl,
+        ).catch((err: unknown) => {
+            console.warn("[railway-client] RailQL daily cost query failed", err);
+            return null;
+        });
+        if (!railqlRes?.errors?.length) {
+            items = parseDailyCostsFromRailql(railqlRes?.data?.railqlQuery, window.dayKeys);
+        }
+    }
+
+    if (items.length === 0) {
+        const fallbackRes = await executeRailwayGraphQL(
+            ctx.token,
+            PROJECT_DAILY_METRICS_QUERY,
+            {
+                projectId: ctx.projectId,
+                startDate: window.startIso,
+                endDate: window.endIso,
+                sampleRateSeconds: 86_400,
+                averagingWindowSeconds: 86_400,
+                measurements: [...USAGE_MEASUREMENTS],
+            },
+            ctx.fetchImpl,
+        ).catch((err: unknown) => {
+            console.warn("[railway-client] daily cost metrics fallback failed", err);
+            return null;
+        });
+        if (!fallbackRes?.errors?.length) {
+            items = parseDailyCostsFromMetrics(
+                fallbackRes?.data?.metrics,
+                window.dayKeys,
+                ctx.nowMs,
+            );
+        }
+    }
+
+    const result: CachedDailyCostsSnapshot = {
+        fetched_at: ctx.fetchedAt,
+        items,
+    };
+    const ttlMs =
+        items.length > 0 ? RAILWAY_DAILY_COST_CACHE_TTL_MS : RAILWAY_DEGRADED_CACHE_TTL_MS;
+    dailyCostCache.write(ctx.edgeCache, ctx.dailyCostKey, result, ttlMs, ctx.nowMs, ctx.waitUntil);
+    return result;
+}
+
 function assembleRailwayCostSnapshot(
     range: CostRange,
     includeMetrics: boolean,
     core: CachedCoreSnapshot,
     metricsSnap: CachedMetricsSnapshot | null,
+    dailyCostsSnap: CachedDailyCostsSnapshot | null,
     cached: boolean,
     fallbackFetchedAt: string,
 ): RailwayCostSnapshot {
@@ -450,6 +585,7 @@ function assembleRailwayCostSnapshot(
         billing: core.billing,
         breakdown: core.breakdown,
         metrics: metricsList,
+        ...(dailyCostsSnap ? { daily_costs: dailyCostsSnap.items } : {}),
         volume: core.volume,
         latest_deployment: core.latest_deployment,
         deployments: core.deployments ?? (core.latest_deployment ? [core.latest_deployment] : []),
@@ -461,6 +597,7 @@ export async function fetchRailwayCostSnapshot(
     options?: {
         range?: CostRange;
         includeMetrics?: boolean;
+        includeDailyCosts?: boolean;
         refresh?: boolean;
         nowMs?: number;
         fetchImpl?: FetchLike;
@@ -469,6 +606,7 @@ export async function fetchRailwayCostSnapshot(
 ): Promise<RailwayCostSnapshot> {
     const range = options?.range ?? "24h";
     const includeMetrics = options?.includeMetrics !== false;
+    const includeDailyCosts = options?.includeDailyCosts === true;
     const nowMs = options?.nowMs ?? Date.now();
     const fetchedAt = new Date(nowMs).toISOString();
 
@@ -495,6 +633,7 @@ export async function fetchRailwayCostSnapshot(
             current_cycle_usd: 0,
             breakdown: [],
             metrics: [],
+            ...(includeDailyCosts ? { daily_costs: [] } : {}),
             volume: null,
             latest_deployment: null,
             deployments: [],
@@ -503,23 +642,33 @@ export async function fetchRailwayCostSnapshot(
 
     const coreKey = `${projectId}:${environmentId ?? ""}:${serviceId ?? ""}:${volumeId ?? ""}`;
     const metricsKey = `${coreKey}:${range}`;
+    const dailyCostKey = `${projectId}:${DAILY_COST_DAYS}d`;
     const edgeCache = options?.fetchImpl ? null : getEdgeCache();
 
     let cachedCore: CachedCoreSnapshot | null = null;
     let cachedMetrics: CachedMetricsSnapshot | null = null;
+    let cachedDaily: CachedDailyCostsSnapshot | null = null;
     if (!options?.refresh) {
-        [cachedCore, cachedMetrics] = await Promise.all([
+        [cachedCore, cachedMetrics, cachedDaily] = await Promise.all([
             coreCache.read(edgeCache, coreKey, nowMs),
             includeMetrics
                 ? metricsCache.read(edgeCache, metricsKey, nowMs)
                 : Promise.resolve(null),
+            includeDailyCosts
+                ? dailyCostCache.read(edgeCache, dailyCostKey, nowMs)
+                : Promise.resolve(null),
         ]);
-        if (cachedCore && (!includeMetrics || cachedMetrics)) {
+        if (
+            cachedCore &&
+            (!includeMetrics || cachedMetrics) &&
+            (!includeDailyCosts || cachedDaily)
+        ) {
             return assembleRailwayCostSnapshot(
                 range,
                 includeMetrics,
                 cachedCore,
                 cachedMetrics,
+                cachedDaily,
                 true,
                 fetchedAt,
             );
@@ -534,8 +683,10 @@ export async function fetchRailwayCostSnapshot(
         volumeId,
         coreKey,
         metricsKey,
+        dailyCostKey,
         range,
         includeMetrics,
+        includeDailyCosts,
         refresh: options?.refresh === true,
         nowMs,
         fetchedAt,
@@ -544,10 +695,22 @@ export async function fetchRailwayCostSnapshot(
         waitUntil: options?.waitUntil,
     };
 
-    const [core, metricsSnap] = await Promise.all([
-        loadRailwayCore(ctx, cachedCore),
+    const needMeta = !cachedCore || (includeDailyCosts && !cachedDaily);
+    const metaPromise = needMeta ? loadRailwayMeta(ctx) : Promise.resolve(null);
+
+    const [core, metricsSnap, dailyCostsSnap] = await Promise.all([
+        loadRailwayCore(ctx, cachedCore, metaPromise),
         loadRailwayMetrics(ctx, cachedMetrics),
+        loadRailwayDailyCosts(ctx, cachedDaily, metaPromise),
     ]);
 
-    return assembleRailwayCostSnapshot(range, includeMetrics, core, metricsSnap, false, fetchedAt);
+    return assembleRailwayCostSnapshot(
+        range,
+        includeMetrics,
+        core,
+        metricsSnap,
+        dailyCostsSnap,
+        false,
+        fetchedAt,
+    );
 }
