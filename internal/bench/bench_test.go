@@ -2,8 +2,12 @@ package bench
 
 import (
 	"context"
+	"net"
+	"sync/atomic"
 	"testing"
 	"time"
+
+	"golang.org/x/crypto/chacha20poly1305"
 )
 
 func TestSummarizeLatencies(t *testing.T) {
@@ -109,5 +113,78 @@ func TestShortOfflineScenarios(t *testing.T) {
 	mix := RunMixed(ctx, mixOpts)
 	if !mix.Skipped {
 		t.Fatalf("expected mixed to skip cleanly when all TTS engines skipped, got %+v", mix)
+	}
+}
+
+func TestPlaybackJitterSampleDenominator(t *testing.T) {
+	sink, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 0})
+	if err != nil {
+		t.Fatalf("ListenUDP: %v", err)
+	}
+	defer sink.Close()
+
+	client, err := net.DialUDP("udp", nil, sink.LocalAddr().(*net.UDPAddr))
+	if err != nil {
+		t.Fatalf("DialUDP: %v", err)
+	}
+	defer client.Close()
+
+	var key [chacha20poly1305.KeySize]byte
+	aead, err := chacha20poly1305.NewX(key[:])
+	if err != nil {
+		t.Fatalf("NewX: %v", err)
+	}
+
+	var framesSent, bytesSent, writeErrs, jitterSamples, jitterOver20 atomic.Int64
+	u := &benchVoiceUDPConn{
+		conn:       client,
+		ssrc:       1,
+		aead:       aead,
+		framesSent: &framesSent,
+		bytesSent:  &bytesSent,
+		writeErrs:  &writeErrs,
+		recordJitter: func(absJitterMs float64) {
+			jitterSamples.Add(1)
+			if absJitterMs > 20.0 {
+				jitterOver20.Add(1)
+			}
+		},
+	}
+
+	pkt := []byte{0xf8, 0xff, 0xfe}
+	// First write establishes lastWriteAt; next 25 writes trigger 5 subsampled jitter measurements (1-in-5).
+	if _, err := u.Write(pkt); err != nil {
+		t.Fatalf("initial Write: %v", err)
+	}
+	for i := 1; i <= 25; i++ {
+		if i == 5 {
+			// Inject a 60ms interval on the 5th inter-frame write (~40ms jitter > 20ms).
+			u.lastWriteAt = time.Now().Add(-60 * time.Millisecond)
+		} else {
+			// Nominal 20ms pacing interval (~0ms jitter).
+			u.lastWriteAt = time.Now().Add(-20 * time.Millisecond)
+		}
+		if _, err := u.Write(pkt); err != nil {
+			t.Fatalf("Write(%d): %v", i, err)
+		}
+	}
+
+	if got := framesSent.Load(); got != 26 {
+		t.Fatalf("framesSent = %d, want 26", got)
+	}
+	if got := jitterSamples.Load(); got != 5 {
+		t.Fatalf("jitterSamples = %d, want 5", got)
+	}
+	if got := jitterOver20.Load(); got != 1 {
+		t.Fatalf("jitterOver20 = %d, want 1", got)
+	}
+	if got := jitterOverPct(jitterOver20.Load(), jitterSamples.Load()); got != 20.0 {
+		t.Fatalf("jitterOverPct(1, 5) = %v, want 20.0", got)
+	}
+	if got := jitterOverPct(1, 0); got != 0 {
+		t.Fatalf("jitterOverPct(1, 0) = %v, want 0", got)
+	}
+	if got := jitterOverPct(10, 5); got != 100.0 {
+		t.Fatalf("jitterOverPct(10, 5) = %v, want 100.0 (clamped)", got)
 	}
 }

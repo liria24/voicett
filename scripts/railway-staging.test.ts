@@ -13,6 +13,7 @@ import {
     main,
     parseCLI,
     parseDeploymentList,
+    stopDeploymentById,
     stopServiceDeployments,
 } from "./railway-staging.ts";
 
@@ -125,6 +126,41 @@ describe("railway-staging CLI guards and parsers", () => {
         const stopped = stopServiceDeployments(runner, "voicett", DEV_SERVICE);
         expect(stopped).toEqual(["dep-active"]);
         expect(runner.calls.some((c) => c[2]?.includes("deploymentRemove"))).toBe(true);
+    });
+
+    test("stopDeploymentById detects GraphQL errors in JSON stdout on both stop and remove", () => {
+        const fallbackRunner = new MockRunner((cmd) => {
+            if (cmd[1] === "api" && cmd[2]?.includes("deploymentStop")) {
+                return {
+                    exitCode: 0,
+                    stdout: JSON.stringify({ data: null, errors: [{ message: "cannot stop" }] }),
+                    stderr: "",
+                };
+            }
+            if (cmd[1] === "api" && cmd[2]?.includes("deploymentRemove")) {
+                return { exitCode: 0, stdout: JSON.stringify({ data: { deploymentRemove: true } }), stderr: "" };
+            }
+            return { exitCode: 0, stdout: "", stderr: "" };
+        });
+        expect(stopDeploymentById(fallbackRunner, "dep-gql")).toBe(true);
+        expect(fallbackRunner.calls).toHaveLength(2);
+
+        const bothFailRunner = new MockRunner(() => ({
+            exitCode: 0,
+            stdout: JSON.stringify({ data: null, errors: [{ message: "forbidden" }] }),
+            stderr: "",
+        }));
+        expect(stopDeploymentById(bothFailRunner, "dep-fail")).toBe(false);
+        expect(bothFailRunner.calls).toHaveLength(2);
+
+        const falseResultRunner = new MockRunner((cmd) => {
+            if (cmd[1] === "api" && cmd[2]?.includes("deploymentStop")) {
+                return { exitCode: 0, stdout: JSON.stringify({ data: { deploymentStop: false } }), stderr: "" };
+            }
+            return { exitCode: 0, stdout: JSON.stringify({ data: { deploymentRemove: false } }), stderr: "" };
+        });
+        expect(stopDeploymentById(falseResultRunner, "dep-false")).toBe(false);
+        expect(falseResultRunner.calls).toHaveLength(2);
     });
 
     test("main blocks --environment production before executing any railway command", () => {

@@ -1,6 +1,6 @@
 # syntax=docker/dockerfile:1
 
-FROM ghcr.io/liry24/voicevox-go:0.6.4-minimal AS voicevox-dist
+FROM ghcr.io/liry24/voicevox-go:0.6.5-minimal AS voicevox-dist
 
 FROM debian:trixie-slim AS voices-downloader
 
@@ -128,12 +128,13 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
      cmake --build /build/open_jtalk/build --parallel; \
      cmake --install /build/open_jtalk/build; \
      test -f /out/lib/libopenjtalk.a; \
-     mkdir -p /out/lib/pkgconfig; \
+     mkdir -p /out/lib/pkgconfig /out/licenses; \
+     cp /build/open_jtalk/src/mecab/COPYING /out/licenses/open-jtalk-copyright; \
      printf '%s\n' \
        'prefix=/usr/local' \
        'exec_prefix=${prefix}' \
        'libdir=${exec_prefix}/lib' \
-       'includedir=${exec_prefix}/include/openjtalk' \
+       'includedir=${prefix}/include/openjtalk' \
        '' \
        'Name: openjtalk' \
        'Description: Static Open JTalk Japanese text analysis library' \
@@ -146,6 +147,7 @@ FROM golang:1.27.5-trixie AS builder-deps
 
 ARG TARGETARCH
 ARG LIBDAVE_VERSION=v1.3.0
+ARG LIBDAVE_LICENSE_SHA256="e486c73c9d08cef71a3c589aada4e31a68ddee0e26a13e54ddecc9499092d57e"
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
     build-essential \
@@ -166,10 +168,12 @@ RUN set -eux; \
     esac; \
     curl -fsSL "https://github.com/discord/libdave/releases/download/${LIBDAVE_VERSION}%2Fcpp/libdave-Linux-${LIBDAVE_ARCH}-boringssl.zip" -o /tmp/libdave.zip; \
     echo "${LIBDAVE_SHA256}  /tmp/libdave.zip" | sha256sum -c -; \
-    mkdir -p /usr/local/include /usr/local/lib/pkgconfig; \
+    mkdir -p /usr/local/include /usr/local/lib/pkgconfig /usr/local/share/licenses/libdave; \
     unzip -j -o /tmp/libdave.zip "include/dave/dave.h" -d /usr/local/include; \
     unzip -j -o /tmp/libdave.zip "lib/libdave.so" -d /usr/local/lib; \
     rm -f /tmp/libdave.zip; \
+    curl -fsSL --retry 3 "https://raw.githubusercontent.com/discord/libdave/${LIBDAVE_VERSION}%2Fcpp/LICENSE" -o /usr/local/share/licenses/libdave/LICENSE; \
+    echo "${LIBDAVE_LICENSE_SHA256}  /usr/local/share/licenses/libdave/LICENSE" | sha256sum -c -; \
     printf '%s\n' \
       'prefix=/usr/local' \
       'exec_prefix=${prefix}' \
@@ -218,16 +222,16 @@ RUN sed -i -E 's/^Components: main([[:space:]]*)$/Components: main contrib\1/' /
     libjemalloc2 \
     libgomp1 \
     tzdata \
-    open-jtalk \
     open-jtalk-mecab-naist-jdic \
     hts-voice-nitech-jp-atr503-m001 \
   && rm -rf /var/lib/apt/lists/* \
   && useradd -r -u 10001 -s /usr/sbin/nologin voicevox \
-  && mkdir -p /usr/share/licenses/voicett /var/lib/voicevox/models \
-  && cp /usr/share/doc/open-jtalk/copyright /usr/share/licenses/voicett/open-jtalk-copyright \
+  && mkdir -p /usr/share/licenses/voicett/libdave /var/lib/voicevox/models \
+  && cp /usr/share/doc/libhtsengine1/copyright /usr/share/licenses/voicett/libhtsengine1-copyright \
   && cp /usr/share/doc/open-jtalk-mecab-naist-jdic/copyright /usr/share/licenses/voicett/open-jtalk-mecab-naist-jdic-copyright \
   && cp /usr/share/doc/hts-voice-nitech-jp-atr503-m001/copyright /usr/share/licenses/voicett/hts-voice-nitech-jp-atr503-m001-copyright
 
+COPY --from=openjtalk-builder /out/licenses/open-jtalk-copyright /usr/share/licenses/voicett/open-jtalk-copyright
 COPY --from=voices-downloader /out/voices/mei/ /usr/share/hts-voice/mei/
 COPY --from=voices-downloader /out/voices/takumi/ /usr/share/hts-voice/takumi/
 COPY --from=voices-downloader /out/licenses/ /usr/share/licenses/voicett/
@@ -247,6 +251,7 @@ COPY --from=builder /out/voicett-bench /usr/local/bin/voicett-bench
 COPY --from=builder /out/ojt-worker /usr/local/bin/ojt-worker
 COPY --from=builder /out/chibi-worker /usr/local/bin/chibi-worker
 COPY --from=builder /usr/local/lib/libdave.so /usr/local/lib/libdave.so
+COPY --from=builder /usr/local/share/licenses/libdave/LICENSE /usr/share/licenses/voicett/libdave/LICENSE
 
 RUN ldconfig
 

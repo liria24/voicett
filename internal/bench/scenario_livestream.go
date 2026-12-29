@@ -11,6 +11,7 @@ import (
 	"math"
 	"math/rand/v2"
 	"net/http/httptest"
+	"os"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -109,10 +110,12 @@ func RunLivestream(ctx context.Context, opts Options) ScenarioResult {
 
 	var ownStore *store.Store
 	var ownRouter *speech.Router
+	var ownDataDir string
 	if !usingReal {
-		dataDir := filepath.Join(opts.DataDir, fmt.Sprintf("livestream-synth-%d", time.Now().UnixNano()))
-		ownStore, err = store.Open(ctx, dataDir)
+		ownDataDir = filepath.Join(opts.DataDir, fmt.Sprintf("run-livestream-synth-%d", time.Now().UnixNano()))
+		ownStore, err = store.Open(ctx, ownDataDir)
 		if err != nil {
+			_ = os.RemoveAll(ownDataDir)
 			res.Errors = 1
 			res.Metrics = map[string]any{"error": err.Error()}
 			return res
@@ -128,6 +131,9 @@ func RunLivestream(ctx context.Context, opts Options) ScenarioResult {
 		}
 		if ownStore != nil {
 			_ = ownStore.Close(context.Background())
+		}
+		if ownDataDir != "" {
+			_ = os.RemoveAll(ownDataDir)
 		}
 		if rt != nil {
 			rt.cleanup()

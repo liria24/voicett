@@ -35,6 +35,13 @@ type RunCostSummary struct {
 
 // ComputeRunCost summarizes the measured Railway compute cost across all executed scenarios.
 func ComputeRunCost(started, ended time.Time, scenarios []ScenarioResult, scratchBefore, scratchAfter int64) RunCostSummary {
+	return ComputeRunCostFromSummary(started, ended, ResourceSummary{}, scenarios, scratchBefore, scratchAfter)
+}
+
+// ComputeRunCostFromSummary computes the Railway run cost using the whole-run ResourceSummary
+// (capturing cold warmup, scenario transitions, and teardown) when available, falling back to
+// summing individual scenario summaries otherwise.
+func ComputeRunCostFromSummary(started, ended time.Time, wholeRun ResourceSummary, scenarios []ScenarioResult, scratchBefore, scratchAfter int64) RunCostSummary {
 	wallSec := ended.Sub(started).Seconds()
 	if wallSec < 0 {
 		wallSec = 0
@@ -45,14 +52,37 @@ func ComputeRunCost(started, ended time.Time, scenarios []ScenarioResult, scratc
 			continue
 		}
 		s := sc.Summary
-		dur := s.DurationSec
-		if dur <= 0 {
-			continue
-		}
-		totalVCPUSec += s.AvgVCPU * dur
-		totalMemGBSec += (s.AvgMemMiB / 1024.0) * dur
 		if s.PeakMemMiB > peakMemMiB {
 			peakMemMiB = s.PeakMemMiB
+		}
+		for _, sub := range sc.Subcases {
+			if sub.Skipped {
+				continue
+			}
+			if sub.Summary.PeakMemMiB > peakMemMiB {
+				peakMemMiB = sub.Summary.PeakMemMiB
+			}
+		}
+	}
+
+	if wholeRun.SampleCount > 0 && wholeRun.DurationSec > 0 {
+		totalVCPUSec = wholeRun.AvgVCPU * wholeRun.DurationSec
+		totalMemGBSec = (wholeRun.AvgMemMiB / 1024.0) * wholeRun.DurationSec
+		if wholeRun.PeakMemMiB > peakMemMiB {
+			peakMemMiB = wholeRun.PeakMemMiB
+		}
+	} else {
+		for _, sc := range scenarios {
+			if sc.Skipped {
+				continue
+			}
+			s := sc.Summary
+			dur := s.DurationSec
+			if dur <= 0 {
+				continue
+			}
+			totalVCPUSec += s.AvgVCPU * dur
+			totalMemGBSec += (s.AvgMemMiB / 1024.0) * dur
 		}
 	}
 	cpuUSD := (totalVCPUSec / RailwaySecondsPerBillingMonth) * RailwayMonthlyUSDPerVCPU

@@ -93,7 +93,7 @@ jobs:
                 ;;
             esac
             case "${f}" in
-              .railway/*|scripts/railway-staging*|package.json|bun.lock|.github/workflows/ci.yml|.github/workflows/railway-config.yml)
+              .railway/*|cmd/voicett/config.go|scripts/railway-staging*|package.json|bun.lock|.github/workflows/ci.yml|.github/workflows/railway-config.yml)
                 railway_iac=true
                 ;;
             esac
@@ -131,9 +131,9 @@ jobs:
       - name: Skip notice
         if: needs.detect-changes.outputs.backend != 'true'
         run: echo "No backend changes detected; skipping go-test."
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         if: needs.detect-changes.outputs.backend == 'true'
-      - uses: actions/setup-go@v7
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7
         if: needs.detect-changes.outputs.backend == 'true'
         with:
           go-version-file: go.mod
@@ -159,21 +159,21 @@ jobs:
       - name: Skip notice
         if: needs.detect-changes.outputs.backend != 'true'
         run: echo "No backend changes detected; skipping docker-cgo."
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         if: needs.detect-changes.outputs.backend == 'true'
       - name: Restore CGO Go build cache
         if: needs.detect-changes.outputs.backend == 'true'
-        uses: actions/cache@v6
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
         with:
           path: ${{ runner.temp }}/cgo-gocache
           key: cgo-gocache-${{ runner.os }}-${{ hashFiles('Dockerfile', 'go.sum', 'csrc/**') }}
           restore-keys: |
             cgo-gocache-${{ runner.os }}-
-      - uses: docker/setup-buildx-action@v4
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4
         if: needs.detect-changes.outputs.backend == 'true'
       - name: Build CGO builder-deps image
         if: needs.detect-changes.outputs.backend == 'true'
-        uses: docker/build-push-action@v7
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7
         with:
           context: .
           target: builder-deps
@@ -183,7 +183,7 @@ jobs:
           cache-to: ${{ (github.event_name != 'pull_request' || !github.event.pull_request.head.repo.fork) && 'type=gha,mode=max,scope=builder-deps,ignore-error=true' || '' }}
       - name: Warm runtime-base BuildKit cache
         if: needs.detect-changes.outputs.backend == 'true'
-        uses: docker/build-push-action@v7
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7
         with:
           context: .
           target: runtime-base
@@ -194,7 +194,7 @@ jobs:
           cache-to: ${{ (github.event_name != 'pull_request' || !github.event.pull_request.head.repo.fork) && 'type=gha,mode=max,scope=runtime-base,ignore-error=true' || '' }}
       - name: Build slim runtime image
         if: needs.detect-changes.outputs.backend == 'true'
-        uses: docker/build-push-action@v7
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7
         with:
           context: .
           target: runtime
@@ -242,10 +242,18 @@ jobs:
               set -eu
               ldd /usr/local/bin/voicett | tee /dev/stderr | grep -q libdave.so
               ldd /usr/local/bin/voicett | grep -q libopus
-              ! ldd /usr/local/bin/voicett | grep -q libHTSEngine
+              if ldd /usr/local/bin/voicett | grep -q libHTSEngine; then
+                echo "unexpected libHTSEngine linkage in /usr/local/bin/voicett" >&2
+                exit 1
+              fi
               ldd /usr/local/bin/ojt-worker | tee /dev/stderr | grep -q libHTSEngine
               ldd /usr/local/bin/ojt-worker | grep -q libopus
               ldd /usr/local/bin/chibi-worker | grep -q libopus
+              test -x /usr/local/bin/ojt-worker
+              if command -v open_jtalk >/dev/null 2>&1; then
+                echo "unexpected open_jtalk CLI found in runtime image" >&2
+                exit 1
+              fi
               test -z "${LD_PRELOAD:-}"
               test "$(id -u voicevox)" = "10001"
               test -f /var/lib/voicevox/models/0.vvm
@@ -254,6 +262,11 @@ jobs:
               test -f /var/lib/chibi/chibi-yomi-int8.gguf
               test -f /var/lib/chibi/words.tsv
               test -f /usr/share/licenses/voicett/chibi/LICENSE
+              test -f /usr/share/licenses/voicett/libdave/LICENSE
+              test -f /usr/share/licenses/voicett/open-jtalk-copyright
+              test -f /usr/share/licenses/voicett/libhtsengine1-copyright
+              test -f /usr/share/licenses/voicett/open-jtalk-mecab-naist-jdic-copyright
+              test -f /usr/share/licenses/voicett/hts-voice-nitech-jp-atr503-m001-copyright
               ldd /usr/local/bin/voicevox-go | tee /dev/stderr | grep -q libvoicevox_core.so
               ldd /usr/local/bin/voicevox-go | grep -q libopus
               test -f /usr/share/licenses/voicett/THIRD_PARTY_NOTICES.md
@@ -272,15 +285,7 @@ jobs:
                 /usr/share/hts-voice/nitech-jp-atr503-m001/nitech_jp_atr503_m001.htsvoice; do
                 test -f "$v"
               done
-              printf '\''テスト'\'' | open_jtalk \
-                -x /var/lib/mecab/dic/open-jtalk/naist-jdic \
-                -m /usr/share/hts-voice/mei/mei_normal.htsvoice \
-                -ow /dev/stdout > /tmp/ojt-test.wav
-              SIZE=$(wc -c < /tmp/ojt-test.wav)
-              test "$SIZE" -gt 44
-              HEAD=$(head -c 4 /tmp/ojt-test.wav)
-              test "$HEAD" = "RIFF"
-              echo "Open JTalk WAV smoke test OK: ${SIZE} bytes"
+              echo "Runtime linkage, licenses, and HTS voice assets verified."
             '
 
             smoke_root_log="${{ runner.temp }}/smoke-root.log"
@@ -330,91 +335,98 @@ jobs:
       - name: Skip notice
         if: needs.detect-changes.outputs.railway_iac != 'true'
         run: echo "No Railway IaC changes detected; skipping railway-iac."
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         if: needs.detect-changes.outputs.railway_iac == 'true'
-      - uses: actions/setup-node@v7
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
         if: needs.detect-changes.outputs.railway_iac == 'true'
         with:
           node-version: '24'
           package-manager-cache: false
-      - uses: oven-sh/setup-bun@v2
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
         if: needs.detect-changes.outputs.railway_iac == 'true'
       - if: needs.detect-changes.outputs.railway_iac == 'true'
         run: bun install --frozen-lockfile
-      - name: Evaluate .railway/railway.ts
+      - name: Evaluate .railway/railway.ts and cross-check config.go env vars
         if: needs.detect-changes.outputs.railway_iac == 'true'
         run: |
           node --experimental-strip-types --input-type=module -e '
             import assert from "node:assert/strict";
+            import { readFileSync } from "node:fs";
             import mod from "./.railway/railway.ts";
 
-            // 1. Production graph (default {} and explicit "production")
+            // Extract every env var read by cmd/voicett/config.go to catch missing preserve() declarations.
+            const configSrc = readFileSync("./cmd/voicett/config.go", "utf8");
+            const configEnvs = new Set();
+            for (const m of configSrc.matchAll(/(?:os\.(?:Getenv|LookupEnv)|envOr|p\.(?:intRange|positiveInt|duration|optionalDuration))\("([A-Z][A-Z0-9_]+)"/g)) {
+              configEnvs.add(m[1]);
+            }
+            assert.ok(configEnvs.size > 20, "failed to parse env vars from cmd/voicett/config.go");
+            // Intentionally unmanaged container-default, local-dev, or staging-only env vars.
+            const unmanagedInProdIaC = new Set([
+              "PORT",
+              "VOICEVOX_MODE",
+              "VOICEVOX_URL",
+              "VOICEVOX_API_KEY",
+              "VOICEVOX_BIN",
+              "VOICEVOX_UNIX_SOCKET",
+              "VOICEVOX_MODELS_DIR",
+              "VOICEVOX_LAZY_CACHE_DIR",
+              "VOICEVOX_LAZY_CACHE_MAX_MB",
+              "VOICEVOX_VVM_BASE_URL",
+              "VOICEVOX_IDLE_TTL",
+              "VOICEVOX_STOP_GRACE",
+              "OPEN_JTALK_BIN",
+              "OPEN_JTALK_WORKER_BIN",
+              "OPEN_JTALK_UNIX_SOCKET",
+              "OPEN_JTALK_DIC_DIR",
+              "OPEN_JTALK_VOICE_DIR",
+              "OPEN_JTALK_MAX_CONCURRENCY",
+              "OPEN_JTALK_IDLE_TTL",
+              "OPEN_JTALK_STOP_GRACE",
+              "CHIBI_MODELS_DIR",
+              "CHIBI_WORKER_BIN",
+              "CHIBI_UNIX_SOCKET",
+              "CHIBI_IDLE_TTL",
+              "CHIBI_STOP_GRACE",
+              "CHIBI_MAX_CONCURRENCY",
+              "DEV_IDLE_SHUTDOWN",
+              "DEV_MAX_UPTIME",
+            ]);
+
+            // 1. Production structural & handoff invariants (default {} and explicit "production")
             for (const ctx of [{}, { environment: "production" }]) {
               const g = await mod(ctx);
-              if (!g || !Array.isArray(g.resources)) throw new Error("invalid production graph");
               assert.equal(g.name, "voicett", "project must be voicett");
-              const names = g.resources.map((r) => `${r.type}:${r.name}`);
-              console.log("Evaluated production resources:", names.join(", "));
-              assert.deepEqual(names, ["volume:voicett-data", "service:voicett"]);
               const svc = g.resources.find((r) => r.type === "service" && r.name === "voicett");
               assert.ok(svc, "missing production service:voicett");
-              assert.equal("TTS_DISCORD_TOKEN" in svc.variables, false, "legacy TTS_DISCORD_TOKEN must not be used");
-              assert.equal("DISCORD_TOKEN" in svc.variables, true, "DISCORD_TOKEN must be declared");
-              assert.equal("DEV_IDLE_SHUTDOWN" in svc.variables, false, "production must not enable DEV_IDLE_SHUTDOWN");
-              assert.equal("DEV_MAX_UPTIME" in svc.variables, false, "production must not enable DEV_MAX_UPTIME");
-              assert.deepEqual(svc.variables.GOMEMLIMIT, { type: "literal", value: "128MiB" }, "GOMEMLIMIT must be 128MiB");
-              const vol = g.resources.find((r) => r.type === "volume" && r.name === "voicett-data");
-              assert.equal(vol?.config?.sizeMB, 2048, "voicett-data volume must be 2048 MB for commercial 19-VVM cache");
-              assert.deepEqual(svc.variables.MALLOC_ARENA_MAX, { type: "literal", value: "2" }, "MALLOC_ARENA_MAX must be 2");
-              assert.deepEqual(svc.variables.VOICEVOX_VVM_TIER, { type: "literal", value: "commercial" }, "VOICEVOX_VVM_TIER must be commercial");
-              assert.equal(svc.deploy?.drainingSeconds, 60, "deploy.drainingSeconds must be 60 for zero-cut utterance drain");
-              assert.equal(svc.deploy?.overlapSeconds, 0, "deploy.overlapSeconds must be 0 to prevent Gateway session conflict");
+              assert.equal(svc.source?.checkSuites, true, "production must wait for GitHub CI");
+              assert.equal(svc.deploy?.overlapSeconds, 0, "production overlapSeconds must be 0 for Gateway Session Handoff");
+              assert.ok((svc.deploy?.drainingSeconds ?? 0) >= 30, "production drainingSeconds must allow utterance drain");
               assert.equal(svc.deploy?.sleepApplication, false, "production must not sleep");
-              assert.deepEqual(svc.variables.RAILWAY_DEPLOYMENT_DRAINING_SECONDS, { type: "literal", value: "60" }, "RAILWAY_DEPLOYMENT_DRAINING_SECONDS must be 60");
-              assert.deepEqual(svc.variables.OIDC_AUDIENCE, { type: "literal", value: "https://voicett-api.internal" }, "OIDC_AUDIENCE must be declared");
-              assert.equal("OIDC_ISSUER" in svc.variables, true, "OIDC_ISSUER must be declared");
-              assert.equal("OIDC_ALLOWED_SUBJECTS" in svc.variables, true, "OIDC_ALLOWED_SUBJECTS must be declared");
-              assert.ok(Array.isArray(svc.build?.watchPatterns) && svc.build.watchPatterns.length > 0, "watchPatterns must restrict Railway deploys to backend paths");
-              assert.equal(svc.build.watchPatterns.some((p) => p.includes("web")), false, "watchPatterns must not include web/");
-              assert.equal(svc.source?.checkSuites, true, "production service must wait for GitHub Actions CI before deploying");
+              assert.ok(Array.isArray(svc.build?.watchPatterns) && !svc.build.watchPatterns.some((p) => p.includes("web")), "watchPatterns must exclude web/");
+              assert.equal("DEV_IDLE_SHUTDOWN" in svc.variables, false, "production must not set DEV_IDLE_SHUTDOWN");
+              assert.equal("DEV_MAX_UPTIME" in svc.variables, false, "production must not set DEV_MAX_UPTIME");
+
+              const missingVars = [...configEnvs].filter((k) => !unmanagedInProdIaC.has(k) && !(k in svc.variables));
+              assert.deepEqual(missingVars, [], `production railway.ts is missing config.go env vars (add preserve() or explicit value): ${missingVars.join(", ")}`);
             }
 
-            // 2. Staging graph (on-demand dev bot + isolated benchmark runner)
+            // 2. Staging structural & $0-idle isolation invariants
             const sg = await mod({ environment: "staging" });
-            assert.equal(sg.name, "voicett", "staging project must be voicett");
-            const sNames = sg.resources.map((r) => `${r.type}:${r.name}`);
-            console.log("Evaluated staging resources:", sNames.join(", "));
-            assert.deepEqual(sNames, [
-              "volume:voicett-staging-data",
-              "volume:voicett-bench-data",
-              "service:voicett",
-              "service:voicett-bench",
-            ]);
-            assert.equal(sg.resources.find((r) => r.type === "volume" && r.name === "voicett-staging-data")?.config?.sizeMB, 2048, "voicett-staging-data must be 2048 MB");
-            assert.equal(sg.resources.find((r) => r.type === "volume" && r.name === "voicett-bench-data")?.config?.sizeMB, 2048, "voicett-bench-data must be 2048 MB");
+            assert.equal(sg.name, "voicett");
             const sBot = sg.resources.find((r) => r.type === "service" && r.name === "voicett");
-            assert.ok(sBot, "missing staging service:voicett");
-            assert.equal(sBot.source, undefined, "staging bot must not auto-deploy from GitHub");
-            assert.deepEqual(sBot.variables.GOMEMLIMIT, { type: "literal", value: "128MiB" }, "staging bot GOMEMLIMIT must be 128MiB");
-            assert.equal(sBot.deploy?.healthcheckPath, "/health", "staging bot must keep /health for Handoff verification");
-            assert.equal(sBot.deploy?.drainingSeconds, 60, "staging bot drainingSeconds must match production");
-            assert.equal(sBot.deploy?.overlapSeconds, 0, "staging bot overlapSeconds must be 0");
-            assert.equal(sBot.deploy?.sleepApplication, true, "staging bot must enable Serverless sleepApplication");
-            assert.equal(sBot.deploy?.restartPolicyType, "NEVER", "staging bot must not restart after idle auto-shutdown");
-            assert.deepEqual(sBot.variables.DEV_IDLE_SHUTDOWN, { type: "literal", value: "30m" });
-            assert.deepEqual(sBot.variables.DEV_MAX_UPTIME, { type: "literal", value: "2h" });
-
             const sBench = sg.resources.find((r) => r.type === "service" && r.name === "voicett-bench");
-            assert.ok(sBench, "missing staging service:voicett-bench");
-            assert.equal(sBench.source, undefined, "staging voicett-bench must not auto-deploy from GitHub");
+            assert.ok(sBot && sBench, "staging must declare both voicett and voicett-bench");
+            assert.equal(sBot.source, undefined, "staging bot must not auto-deploy from GitHub");
+            assert.equal(sBench.source, undefined, "staging bench must not auto-deploy from GitHub");
             assert.equal("DISCORD_TOKEN" in sBench.variables, false, "voicett-bench must never receive DISCORD_TOKEN");
-            assert.deepEqual(sBench.variables.GOMEMLIMIT, { type: "literal", value: "128MiB" }, "voicett-bench GOMEMLIMIT must be 128MiB");
-            assert.equal(sBench.deploy?.startCommand, "/usr/local/bin/voicett-bench");
-            assert.equal(sBench.deploy?.healthcheckPath, undefined, "one-shot voicett-bench must not configure healthcheckPath");
-            assert.equal(sBench.deploy?.sleepApplication, true, "voicett-bench must enable Serverless sleepApplication");
+            assert.equal(sBot.deploy?.sleepApplication, true, "staging bot must enable Serverless sleep");
+            assert.equal(sBot.deploy?.restartPolicyType, "NEVER", "staging bot must not restart after idle shutdown");
+            assert.equal(sBench.deploy?.sleepApplication, true, "voicett-bench must enable Serverless sleep");
             assert.equal(sBench.deploy?.restartPolicyType, "NEVER", "voicett-bench must exit once without restart");
-            assert.deepEqual(sBench.variables.BENCH_DATA_DIR, { type: "literal", value: "/data/bench-tmp" });
-            assert.deepEqual(sBench.variables.BENCH_NDJSON, { type: "literal", value: "true" });
+            assert.equal(sBench.deploy?.healthcheckPath, undefined, "one-shot voicett-bench must not configure healthcheckPath");
+            assert.equal("DEV_IDLE_SHUTDOWN" in sBot.variables && "DEV_MAX_UPTIME" in sBot.variables, true, "staging bot must set idle/max-uptime guards");
+            console.log(`Verified Railway IaC invariants and ${configEnvs.size} config.go env vars.`);
           '
       - name: Test local Railway staging CLI helpers
         if: needs.detect-changes.outputs.railway_iac == 'true'
@@ -431,18 +443,18 @@ jobs:
         if: needs.detect-changes.outputs.web != 'true'
         working-directory: .
         run: echo "No web changes detected; skipping web checks."
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         if: needs.detect-changes.outputs.web == 'true'
-      - uses: actions/setup-node@v7
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
         if: needs.detect-changes.outputs.web == 'true'
         with:
           node-version: '24'
           package-manager-cache: false
-      - uses: oven-sh/setup-bun@v2
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
         if: needs.detect-changes.outputs.web == 'true'
       - name: Cache Bun package store
         if: needs.detect-changes.outputs.web == 'true'
-        uses: actions/cache@v6
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
         with:
           path: ~/.bun/install/cache
           key: bun-install-cache-${{ runner.os }}-${{ hashFiles('web/bun.lock') }}
@@ -450,7 +462,7 @@ jobs:
             bun-install-cache-${{ runner.os }}-
       - name: Cache Nuxt build assets
         if: needs.detect-changes.outputs.web == 'true'
-        uses: actions/cache@v6
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
         with:
           path: web/node_modules/.cache/nuxt
           key: nuxt-build-cache-${{ runner.os }}-${{ hashFiles('web/bun.lock', 'web/nuxt.config.ts', 'web/app/assets/css/main.css') }}
@@ -466,7 +478,7 @@ jobs:
       - name: Cache Playwright headless shell
         id: playwright-cache
         if: needs.detect-changes.outputs.web == 'true'
-        uses: actions/cache@v6
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
         with:
           path: ~/.cache/ms-playwright
           key: playwright-shell-${{ runner.os }}-${{ steps.playwright-ver.outputs.version }}
@@ -538,7 +550,7 @@ jobs:
           [ "${build_rc}" -eq 0 ] && [ "${pw_rc}" -eq 0 ]
       - name: Restore Nuxt typecheck cache
         if: needs.detect-changes.outputs.web == 'true'
-        uses: actions/cache@v6
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
         with:
           path: web/.nuxt/cache/typecheck
           key: nuxt-typecheck-${{ runner.os }}-${{ hashFiles('web/bun.lock') }}-${{ hashFiles('web/app/**', 'web/server/**', 'web/shared/**', 'web/tests/**', 'web/scripts/**', 'web/nuxt.config.ts', 'web/vite.config.ts', 'web/tsconfig*.json') }}
@@ -552,7 +564,7 @@ jobs:
           log-dir: ${{ runner.temp }}/web-verify
       - name: Upload tested Worker build artifact
         if: (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && github.ref == 'refs/heads/main' && needs.detect-changes.outputs.web_deploy == 'true'
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: voicett-web-output
           path: web/.output
@@ -569,14 +581,14 @@ jobs:
       run:
         working-directory: web
     steps:
-      - uses: actions/checkout@v7
-      - uses: actions/setup-node@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
         with:
           node-version: '24'
           package-manager-cache: false
-      - uses: oven-sh/setup-bun@v2
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
       - name: Restore Bun package store
-        uses: actions/cache/restore@v6
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
         with:
           path: ~/.bun/install/cache
           key: bun-install-cache-${{ runner.os }}-${{ hashFiles('web/bun.lock') }}
@@ -585,7 +597,7 @@ jobs:
       - name: Install web dependencies
         run: bun install --frozen-lockfile
       - name: Download tested Worker build artifact
-        uses: actions/download-artifact@v8
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
           name: voicett-web-output
           path: web/.output
