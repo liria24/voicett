@@ -39,8 +39,10 @@ var (
 	// ErrStudioConflict maps Studio resource caps or conflicts to HTTP 409.
 	ErrStudioConflict = errors.New("studio conflict")
 
-	studioExternalIDRe = regexp.MustCompile(`^[A-Za-z0-9_:@.-]{1,128}$`)
-	studioVoiceIDRe    = regexp.MustCompile(`^[A-Za-z0-9_.-]{1,64}$`)
+	studioExternalIDRe       = regexp.MustCompile(`^[A-Za-z0-9_:@.-]{1,128}$`)
+	studioYouTubeChannelIDRe = regexp.MustCompile(`^UC[A-Za-z0-9_-]{20,30}$`)
+	studioYouTubeVideoIDRe   = regexp.MustCompile(`^[A-Za-z0-9_-]{11}$`)
+	studioVoiceIDRe          = regexp.MustCompile(`^[A-Za-z0-9_.-]{1,64}$`)
 )
 
 // StudioWorkspaceDTO is the privacy-safe Studio API projection of store.Workspace.
@@ -788,16 +790,27 @@ func (b *Bot) StudioUpsertBinding(ctx context.Context, actor oidc.StudioActorCla
 	if !studioExternalIDRe.MatchString(externalID) {
 		return StudioBindingDTO{}, fmt.Errorf("%w: invalid external_id", ErrStudioBadRequest)
 	}
+	if platform == "youtube" && role == "source" && !studioYouTubeChannelIDRe.MatchString(externalID) && !studioYouTubeVideoIDRe.MatchString(externalID) {
+		return StudioBindingDTO{}, fmt.Errorf("%w: youtube source external_id must be a UC channel ID or 11-char video ID", ErrStudioBadRequest)
+	}
 	cfgJSON, err := validateJSONObject(req.ConfigJSON, maxStudioBindingConfigBytes, "config_json")
 	if err != nil {
 		return StudioBindingDTO{}, err
 	}
-	// Reject accidental persistence of OAuth access/refresh tokens in Railway SQLite (H5 SoT separation).
+	// Reject accidental persistence of OAuth access/refresh tokens in Railway SQLite (H5 SoT separation)
+	// and ensure optional YouTube config fields have string types.
 	var cfgObj map[string]any
 	if err := json.Unmarshal([]byte(cfgJSON), &cfgObj); err == nil {
 		for _, forbidden := range []string{"access_token", "refresh_token", "client_secret"} {
 			if _, exists := cfgObj[forbidden]; exists {
 				return StudioBindingDTO{}, fmt.Errorf("%w: oauth secrets must not be stored in workspace bindings", ErrStudioBadRequest)
+			}
+		}
+		for _, strField := range []string{"api_key", "google_account_id"} {
+			if rawVal, exists := cfgObj[strField]; exists && rawVal != nil {
+				if _, ok := rawVal.(string); !ok {
+					return StudioBindingDTO{}, fmt.Errorf("%w: %s must be a string", ErrStudioBadRequest, strField)
+				}
 			}
 		}
 	}

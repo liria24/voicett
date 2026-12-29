@@ -24,14 +24,24 @@ func (c *TelemetryCollector) Snapshot(ctx context.Context) (TelemetryResponse, e
 
 	vvRunning := c.vvMetrics != nil && c.vvMetrics.IsRunning()
 	ojtRunning := c.ojtMetrics != nil && c.ojtMetrics.IsRunning()
+	var audioCacheEvictions int64
+	if c.audioCacheEvictionsFn != nil {
+		audioCacheEvictions = c.audioCacheEvictionsFn()
+	}
+	var sentenceSplitHits int64
+	if fn := c.sentenceSplitHitsFn.Load(); fn != nil && *fn != nil {
+		sentenceSplitHits = (*fn)()
+	}
 	runtimeSnap := TelemetryRuntimeSnapshot{
-		Residency:          resSnap,
-		ParentRSSMB:        round1(math.Float64frombits(c.liveParentRSS.Load())),
-		VoicevoxRunning:    vvRunning,
-		VoicevoxRSSMB:      round1(math.Float64frombits(c.liveVoicevoxRSS.Load())),
-		VoicevoxLoadedSlot: int(c.liveVVSlots.Load()),
-		OJTRunning:         ojtRunning,
-		OJTRSSMB:           round1(math.Float64frombits(c.liveOJTRSS.Load())),
+		Residency:           resSnap,
+		ParentRSSMB:         round1(math.Float64frombits(c.liveParentRSS.Load())),
+		VoicevoxRunning:     vvRunning,
+		VoicevoxRSSMB:       round1(math.Float64frombits(c.liveVoicevoxRSS.Load())),
+		VoicevoxLoadedSlot:  int(c.liveVVSlots.Load()),
+		OJTRunning:          ojtRunning,
+		OJTRSSMB:            round1(math.Float64frombits(c.liveOJTRSS.Load())),
+		AudioCacheEvictions: audioCacheEvictions,
+		SentenceSplitHits:   sentenceSplitHits,
 	}
 
 	cur := c.currentWindowSummary(now)

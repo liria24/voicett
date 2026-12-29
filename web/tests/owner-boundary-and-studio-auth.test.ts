@@ -489,6 +489,207 @@ describe("Phase 3a C3 Owner Boundary, H4 Token CAS Refresh & C4 Studio Delegatio
                 { nowSec: nowSec + 7200, rawD1: d1 },
             ),
         ).rejects.toThrow(/do not match/);
+
+        // Phase 4: Google/YouTube token refresh resolves the owning user's Google account via expectedUserId
+        // when providerAccountId is omitted (since YouTube bindings store UC... channel IDs, not Google sub).
+        await upsertSealedStreamOAuthAccount(
+            rotatedEnv,
+            d1,
+            {
+                userId: "user_twitch",
+                provider: "google",
+                providerAccountId: "google_sub_999",
+                accessToken: "google_access_live",
+                refreshToken: "google_refresh_live",
+                expiresAt: nowSec + 10_000,
+                scopes: "openid https://www.googleapis.com/auth/youtube.readonly",
+            },
+            { nowSec: nowSec + 7200 },
+        );
+        const googleResolved = await refreshStreamOAuthToken(
+            rotatedEnv,
+            d1,
+            {
+                provider: "google",
+                expectedUserId: "user_twitch",
+            },
+            { nowSec: nowSec + 7200, rawD1: d1 },
+        );
+        expect(googleResolved.provider).toBe("google");
+        expect(googleResolved.providerAccountId).toBe("google_sub_999");
+        expect(googleResolved.accessToken).toBe("google_access_live");
+
+        // HIGH #2a: Cross-tenant TOCTOU during CAS conflict MUST throw 403 owner_mismatch and NEVER leak Bob's token!
+        sqlite
+            .prepare(
+                "INSERT INTO user (id, name, email, email_verified, created_at, updated_at) VALUES (?, ?, ?, 1, ?, ?)",
+            )
+            .run("user_bob", "Bob", "99@users.twitch.invalid", nowMs, nowMs);
+        await upsertSealedStreamOAuthAccount(
+            rotatedEnv,
+            d1,
+            {
+                userId: "user_twitch",
+                provider: "twitch",
+                providerAccountId: "broadcaster_toctou",
+                accessToken: "alice_stale_tok",
+                refreshToken: "alice_refresh_tok",
+                expiresAt: nowSec + 7200 - 10,
+                scopes: "user:read:chat",
+            },
+            { nowSec: nowSec + 7200 },
+        );
+        await expect(
+            refreshStreamOAuthToken(
+                rotatedEnv,
+                d1,
+                {
+                    provider: "twitch",
+                    providerAccountId: "broadcaster_toctou",
+                    expectedUserId: "user_twitch",
+                    force: true,
+                },
+                {
+                    nowSec: nowSec + 7200,
+                    rawD1: d1,
+                    fetchImpl: async () => {
+                        // Simulate Bob linking the same provider_account_id while Alice's HTTP exchange is in flight.
+                        await upsertSealedStreamOAuthAccount(
+                            rotatedEnv,
+                            d1,
+                            {
+                                userId: "user_bob",
+                                provider: "twitch",
+                                providerAccountId: "broadcaster_toctou",
+                                accessToken: "bob_secret_access_tok",
+                                refreshToken: "bob_secret_refresh_tok",
+                                expiresAt: nowSec + 20_000,
+                                scopes: "user:read:chat",
+                            },
+                            { nowSec: nowSec + 7201 },
+                        );
+                        return new Response(
+                            JSON.stringify({
+                                access_token: "alice_new_tok",
+                                refresh_token: "alice_new_ref",
+                                expires_in: 3600,
+                            }),
+                            { status: 200, headers: { "content-type": "application/json" } },
+                        );
+                    },
+                },
+            ),
+        ).rejects.toMatchObject({ status: 403, code: "owner_mismatch" });
+
+        // HIGH #2a-2: Same cross-tenant TOCTOU on invalid_grant catch path MUST also throw 403 owner_mismatch!
+        await upsertSealedStreamOAuthAccount(
+            rotatedEnv,
+            d1,
+            {
+                userId: "user_twitch",
+                provider: "twitch",
+                providerAccountId: "broadcaster_toctou_revoked",
+                accessToken: "alice_stale_tok2",
+                refreshToken: "alice_refresh_tok2",
+                expiresAt: nowSec + 7200 - 10,
+                scopes: "user:read:chat",
+            },
+            { nowSec: nowSec + 7210 },
+        );
+        await expect(
+            refreshStreamOAuthToken(
+                rotatedEnv,
+                d1,
+                {
+                    provider: "twitch",
+                    providerAccountId: "broadcaster_toctou_revoked",
+                    expectedUserId: "user_twitch",
+                    force: true,
+                },
+                {
+                    nowSec: nowSec + 7210,
+                    rawD1: d1,
+                    fetchImpl: async () => {
+                        await upsertSealedStreamOAuthAccount(
+                            rotatedEnv,
+                            d1,
+                            {
+                                userId: "user_bob",
+                                provider: "twitch",
+                                providerAccountId: "broadcaster_toctou_revoked",
+                                accessToken: "bob_secret_access_tok2",
+                                refreshToken: "bob_secret_refresh_tok2",
+                                expiresAt: nowSec + 20_000,
+                                scopes: "user:read:chat",
+                            },
+                            { nowSec: nowSec + 7211 },
+                        );
+                        return new Response(JSON.stringify({ error: "invalid_grant" }), {
+                            status: 400,
+                            headers: { "content-type": "application/json" },
+                        });
+                    },
+                },
+            ),
+        ).rejects.toMatchObject({ status: 403, code: "owner_mismatch" });
+
+        // HIGH #2b: Omitted providerAccountId with two Google rows (G1 v2 revoked, G2 v1 valid)
+        // MUST re-read strictly by G1's accountId and throw 401 refresh_token_revoked (never returning G2).
+        await upsertSealedStreamOAuthAccount(
+            rotatedEnv,
+            d1,
+            {
+                userId: "user_twitch",
+                provider: "google",
+                providerAccountId: "google_sub_primary",
+                accessToken: "google_primary_old",
+                refreshToken: "google_primary_ref",
+                expiresAt: nowSec + 7200 - 10,
+                scopes: "openid https://www.googleapis.com/auth/youtube.readonly",
+            },
+            { nowSec: nowSec + 7300 },
+        );
+        // Bump G1 to token_version=2 and make it the most recently updated Google row.
+        await upsertSealedStreamOAuthAccount(
+            rotatedEnv,
+            d1,
+            {
+                userId: "user_twitch",
+                provider: "google",
+                providerAccountId: "google_sub_primary",
+                accessToken: "google_primary_v2_expired",
+                refreshToken: "google_primary_ref_v2",
+                expiresAt: nowSec + 7200 - 10,
+                scopes: "openid https://www.googleapis.com/auth/youtube.readonly",
+            },
+            { nowSec: nowSec + 7400 },
+        );
+        // Meanwhile G2 (google_sub_999) still sits at token_version=1 with a valid expiresAt.
+        const googleEnv = {
+            ...rotatedEnv,
+            AUTH_GOOGLE_CLIENT_ID: "google-client-id",
+            AUTH_GOOGLE_CLIENT_SECRET: "google-client-secret",
+        };
+        await expect(
+            refreshStreamOAuthToken(
+                googleEnv,
+                d1,
+                {
+                    provider: "google",
+                    expectedUserId: "user_twitch",
+                    force: true,
+                },
+                {
+                    nowSec: nowSec + 7400,
+                    rawD1: d1,
+                    fetchImpl: async () =>
+                        new Response(JSON.stringify({ error: "invalid_grant" }), {
+                            status: 400,
+                            headers: { "content-type": "application/json" },
+                        }),
+                },
+            ),
+        ).rejects.toMatchObject({ status: 401, code: "refresh_token_revoked" });
     });
 
     test("C4, M-1 & M-7: isolates VOICETT_STUDIO_OIDC, prevents near-expiry over-caching & admin aud collision, and blocks path traversal", async () => {

@@ -105,9 +105,25 @@ func TestStudioAPIOwnershipIDORRotationBindingsAndDict(t *testing.T) {
 		t.Fatalf("expected ErrStudioBadRequest for oauth secret in binding config, got %v", err)
 	}
 
+	if _, err := b.StudioUpsertBinding(ctx, ownerA, ws.WorkspaceID, StudioBindingUpsertRequest{
+		Platform:   "youtube",
+		ExternalID: "@invalidhandle",
+		Role:       "source",
+	}); !errors.Is(err, ErrStudioBadRequest) {
+		t.Fatalf("expected ErrStudioBadRequest for malformed youtube external_id, got %v", err)
+	}
+	if _, err := b.StudioUpsertBinding(ctx, ownerA, ws.WorkspaceID, StudioBindingUpsertRequest{
+		Platform:   "youtube",
+		ExternalID: "UC1234567890123456789012",
+		Role:       "source",
+		ConfigJSON: `{"api_key":123}`,
+	}); !errors.Is(err, ErrStudioBadRequest) {
+		t.Fatalf("expected ErrStudioBadRequest for non-string api_key, got %v", err)
+	}
+
 	ytBind, err := b.StudioUpsertBinding(ctx, ownerA, ws.WorkspaceID, StudioBindingUpsertRequest{
 		Platform:   "youtube",
-		ExternalID: "UC12345",
+		ExternalID: "UC1234567890123456789012",
 		Role:       "source",
 		ConfigJSON: `{"api_key":"AIzaTestKey","poll_floor_ms":5000}`,
 	})

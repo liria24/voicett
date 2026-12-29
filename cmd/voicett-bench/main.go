@@ -83,7 +83,7 @@ func parseBenchConfig(args []string) (benchCLIConfig, bool, error) {
 		cfg            benchCLIConfig
 		allowWithToken bool
 	)
-	fs.StringVar(&scenarioCSV, "scenario", cmp.Or(strings.TrimSpace(os.Getenv("BENCH_SCENARIO")), "all"), "comma-separated scenarios: all, idle, tts, playback, volume, mixed")
+	fs.StringVar(&scenarioCSV, "scenario", cmp.Or(strings.TrimSpace(os.Getenv("BENCH_SCENARIO")), "all"), "comma-separated scenarios: all, idle, tts, playback, volume, mixed, livestream")
 	fs.DurationVar(&opts.Duration, "duration", opts.Duration, "per-subcase steady-state measurement duration (e.g. 10s, 30s)")
 	fs.DurationVar(&cfg.mixedDuration, "mixed-duration", defaultMixedDuration, "optional duration override for mixed scenario (e.g. 2m)")
 	fs.DurationVar(&opts.SampleInterval, "sample-interval", opts.SampleInterval, "cgroup/proc sampling interval")
@@ -249,6 +249,8 @@ func runBench(args []string) error {
 				mOpts.Duration = cfg.mixedDuration
 			}
 			sc = bench.RunMixed(ctx, mOpts)
+		case "livestream":
+			sc = bench.RunLivestream(ctx, opts)
 		}
 		report.Scenarios = append(report.Scenarios, sc)
 		printScenarioLine(out, sc)
@@ -371,11 +373,12 @@ func runAssemble(args []string) error {
 func resolveScenarios(csv string) ([]string, error) {
 	all := []string{"idle", "tts", "playback", "volume", "mixed"}
 	allowed := map[string]bool{
-		"idle":     true,
-		"tts":      true,
-		"playback": true,
-		"volume":   true,
-		"mixed":    true,
+		"idle":       true,
+		"tts":        true,
+		"playback":   true,
+		"volume":     true,
+		"mixed":      true,
+		"livestream": true,
 	}
 	parts := strings.Split(csv, ",")
 	var out []string
@@ -389,7 +392,7 @@ func resolveScenarios(csv string) ([]string, error) {
 			return all, nil
 		}
 		if !allowed[name] {
-			return nil, fmt.Errorf("unknown scenario %q (expected all, idle, tts, playback, volume, mixed)", name)
+			return nil, fmt.Errorf("unknown scenario %q (expected all, idle, tts, playback, volume, mixed, livestream)", name)
 		}
 		if !seen[name] {
 			seen[name] = true

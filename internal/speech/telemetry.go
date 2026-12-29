@@ -334,13 +334,15 @@ type TelemetryWindowSummary struct {
 
 // TelemetryRuntimeSnapshot captures current sleep-safe process RSS and residency state.
 type TelemetryRuntimeSnapshot struct {
-	Residency          ResidencySnapshot `json:"residency"`
-	ParentRSSMB        float64           `json:"parent_rss_mb"`
-	VoicevoxRunning    bool              `json:"voicevox_running"`
-	VoicevoxRSSMB      float64           `json:"voicevox_rss_mb"`
-	VoicevoxLoadedSlot int               `json:"voicevox_loaded_slots"`
-	OJTRunning         bool              `json:"ojt_running"`
-	OJTRSSMB           float64           `json:"ojt_rss_mb"`
+	Residency           ResidencySnapshot `json:"residency"`
+	ParentRSSMB         float64           `json:"parent_rss_mb"`
+	VoicevoxRunning     bool              `json:"voicevox_running"`
+	VoicevoxRSSMB       float64           `json:"voicevox_rss_mb"`
+	VoicevoxLoadedSlot  int               `json:"voicevox_loaded_slots"`
+	OJTRunning          bool              `json:"ojt_running"`
+	OJTRSSMB            float64           `json:"ojt_rss_mb"`
+	AudioCacheEvictions int64             `json:"audio_cache_evictions,omitempty"`
+	SentenceSplitHits   int64             `json:"sentence_split_hits,omitempty"`
 }
 
 // TelemetryResponse is served by GET /v1/telemetry.
@@ -591,37 +593,40 @@ func (l *guildUsageLedger) mergePendingDaily(now time.Time, sinceDay string, byD
 
 // TelemetryCollectorConfig configures TelemetryCollector.
 type TelemetryCollectorConfig struct {
-	Store            store.TelemetryStore
-	Residency        *ResidencyController
-	VoicevoxMetrics  ProcessMetricsSource
-	OpenJTalkMetrics ProcessMetricsSource
-	ChibiMetrics     ProcessMetricsSource
-	Logger           *slog.Logger
-	Now              func() time.Time
-	SampleInterval   time.Duration
-	RollupInterval   time.Duration
-	RetentionDays    int
-	ReadRSS          func(pid int) (float64, error)
-	OnFlush          func(ctx context.Context)
-	OnDailyPrune     func(ctx context.Context, cutoff time.Time)
+	Store               store.TelemetryStore
+	Residency           *ResidencyController
+	VoicevoxMetrics     ProcessMetricsSource
+	OpenJTalkMetrics    ProcessMetricsSource
+	ChibiMetrics        ProcessMetricsSource
+	AudioCacheEvictions func() int64
+	Logger              *slog.Logger
+	Now                 func() time.Time
+	SampleInterval      time.Duration
+	RollupInterval      time.Duration
+	RetentionDays       int
+	ReadRSS             func(pid int) (float64, error)
+	OnFlush             func(ctx context.Context)
+	OnDailyPrune        func(ctx context.Context, cutoff time.Time)
 }
 
 // TelemetryCollector tracks lock-free per-provider TTS metrics, samples RSS strictly without
 // waking sleeping subprocesses, flushes active hourly rollups to SQLite, and emits silent-when-idle logs.
 type TelemetryCollector struct {
-	store          store.TelemetryStore
-	residency      *ResidencyController
-	vvMetrics      ProcessMetricsSource
-	ojtMetrics     ProcessMetricsSource
-	chibiMetrics   ProcessMetricsSource
-	logger         *slog.Logger
-	nowFn          func() time.Time
-	sampleInterval time.Duration
-	rollupInterval time.Duration
-	retentionDays  int
-	readRSS        func(pid int) (float64, error)
-	onFlush        func(ctx context.Context)
-	onDailyPrune   func(ctx context.Context, cutoff time.Time)
+	store                 store.TelemetryStore
+	residency             *ResidencyController
+	vvMetrics             ProcessMetricsSource
+	ojtMetrics            ProcessMetricsSource
+	chibiMetrics          ProcessMetricsSource
+	audioCacheEvictionsFn func() int64
+	sentenceSplitHitsFn   atomic.Pointer[func() int64]
+	logger                *slog.Logger
+	nowFn                 func() time.Time
+	sampleInterval        time.Duration
+	rollupInterval        time.Duration
+	retentionDays         int
+	readRSS               func(pid int) (float64, error)
+	onFlush               func(ctx context.Context)
+	onDailyPrune          func(ctx context.Context, cutoff time.Time)
 
 	providers map[string]*providerCounters
 	prewarms  map[string]*prewarmCounters
@@ -693,25 +698,39 @@ func NewTelemetryCollector(cfg TelemetryCollectorConfig) *TelemetryCollector {
 	}
 
 	c := &TelemetryCollector{
-		store:          cfg.Store,
-		residency:      cfg.Residency,
-		vvMetrics:      cfg.VoicevoxMetrics,
-		ojtMetrics:     cfg.OpenJTalkMetrics,
-		chibiMetrics:   cfg.ChibiMetrics,
-		logger:         logger.With(slog.String("component", "tts-telemetry")),
-		nowFn:          nowFn,
-		sampleInterval: sampleInterval,
-		rollupInterval: rollupInterval,
-		retentionDays:  retentionDays,
-		readRSS:        readRSS,
-		onFlush:        cfg.OnFlush,
-		onDailyPrune:   cfg.OnDailyPrune,
-		providers:      providers,
-		prewarms:       prewarms,
-		guilds:         newGuildUsageLedger(),
+		store:                 cfg.Store,
+		residency:             cfg.Residency,
+		vvMetrics:             cfg.VoicevoxMetrics,
+		ojtMetrics:            cfg.OpenJTalkMetrics,
+		chibiMetrics:          cfg.ChibiMetrics,
+		audioCacheEvictionsFn: cfg.AudioCacheEvictions,
+		logger:                logger.With(slog.String("component", "tts-telemetry")),
+		nowFn:                 nowFn,
+		sampleInterval:        sampleInterval,
+		rollupInterval:        rollupInterval,
+		retentionDays:         retentionDays,
+		readRSS:               readRSS,
+		onFlush:               cfg.OnFlush,
+		onDailyPrune:          cfg.OnDailyPrune,
+		providers:             providers,
+		prewarms:              prewarms,
+		guilds:                newGuildUsageLedger(),
 	}
 	c.windowStartUnix.Store(truncateWindowStart(nowFn().UTC(), rollupInterval).Unix())
 	return c
+}
+
+// SetSentenceSplitHitsFunc attaches a lock-free reader for cumulative H6 sentence-split L1 hits.
+func (c *TelemetryCollector) SetSentenceSplitHitsFunc(fn func() int64) {
+	if c == nil {
+		return
+	}
+	if fn == nil {
+		c.sentenceSplitHitsFn.Store(nil)
+		return
+	}
+	f := fn
+	c.sentenceSplitHitsFn.Store(&f)
 }
 
 func (c *TelemetryCollector) prewarmCountersFor(source string) *prewarmCounters {

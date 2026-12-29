@@ -1,4 +1,4 @@
-import { and, eq, sql } from "drizzle-orm";
+import { and, desc, eq, sql } from "drizzle-orm";
 import { SecretEnv, seal, unseal } from "vite-hub/env";
 import { runWithCloudflareEnv } from "vite-hub/env/server";
 import type { ViteHubContext } from "vite-hub/runtime";
@@ -486,7 +486,35 @@ export async function refreshStreamOAuthToken(
                 .limit(1);
             return rows[0] ?? null;
         }
+        if (params.provider === "google") {
+            const rows = await db
+                .select()
+                .from(streamOauthAccounts)
+                .where(
+                    and(
+                        eq(streamOauthAccounts.provider, "google"),
+                        eq(streamOauthAccounts.userId, expectedUserId),
+                    ),
+                )
+                .orderBy(desc(streamOauthAccounts.updatedAt))
+                .limit(1);
+            return rows[0] ?? null;
+        }
         return null;
+    };
+
+    const loadRowByAccountId = async (accountId: string) => {
+        const rows = await db
+            .select()
+            .from(streamOauthAccounts)
+            .where(
+                and(
+                    eq(streamOauthAccounts.accountId, accountId),
+                    eq(streamOauthAccounts.provider, params.provider),
+                ),
+            )
+            .limit(1);
+        return rows[0] ?? null;
     };
 
     const row = await loadRow();
@@ -554,13 +582,20 @@ export async function refreshStreamOAuthToken(
             fetchImpl,
         );
     } catch (err) {
-        // H-3: Single-use refresh token rotation race (Twitch) — check if a concurrent isolate
-        // already succeeded and advanced token_version with a fresh access token.
+        // H-3 / HIGH #2: Single-use refresh token rotation race — re-read strictly by row.accountId,
+        // re-verify ownership (userId === expectedUserId), and require strictly greater tokenVersion.
         if (err instanceof StreamTokenError && err.code === "refresh_token_revoked") {
-            const latest = await loadRow();
+            const latest = await loadRowByAccountId(row.accountId);
+            if (latest && latest.userId !== expectedUserId) {
+                throw new StreamTokenError(
+                    403,
+                    "owner_mismatch",
+                    "Stream OAuth account ownership changed during refresh.",
+                );
+            }
             if (
                 latest &&
-                latest.tokenVersion !== row.tokenVersion &&
+                latest.tokenVersion > row.tokenVersion &&
                 latest.expiresAt > nowSec + TOKEN_REFRESH_LEAD_SECONDS
             ) {
                 const winnerAccess = await unsealStreamToken(
@@ -610,14 +645,16 @@ export async function refreshStreamOAuthToken(
         .where(
             and(
                 eq(streamOauthAccounts.accountId, row.accountId),
+                eq(streamOauthAccounts.userId, expectedUserId),
                 eq(streamOauthAccounts.tokenVersion, row.tokenVersion),
             ),
         );
 
     const affected = readAffectedRows(updateRes);
     if (affected === 0) {
-        // Another concurrent isolate won the refresh CAS race; re-read & verify winner freshness (L-2).
-        const winner = await loadRow();
+        // Another concurrent isolate won the refresh CAS race (or ownership changed); re-read strictly
+        // by row.accountId, re-verify owner, and confirm monotonic version + freshness (HIGH #2).
+        const winner = await loadRowByAccountId(row.accountId);
         if (!winner) {
             throw new StreamTokenError(
                 404,
@@ -625,11 +662,21 @@ export async function refreshStreamOAuthToken(
                 "Stream OAuth account was removed during refresh.",
             );
         }
-        if (winner.expiresAt <= nowSec + TOKEN_REFRESH_LEAD_SECONDS) {
+        if (winner.userId !== expectedUserId) {
+            throw new StreamTokenError(
+                403,
+                "owner_mismatch",
+                "Stream OAuth account ownership changed during refresh.",
+            );
+        }
+        if (
+            winner.tokenVersion <= row.tokenVersion ||
+            winner.expiresAt <= nowSec + TOKEN_REFRESH_LEAD_SECONDS
+        ) {
             throw new StreamTokenError(
                 409,
                 "refresh_conflict_stale",
-                "Concurrent token refresh resulted in an expired token; retry.",
+                "Concurrent token refresh resulted in an expired or superseded token; retry.",
             );
         }
         const winnerAccess = await unsealStreamToken(

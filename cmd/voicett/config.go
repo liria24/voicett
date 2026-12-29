@@ -15,6 +15,7 @@ import (
 	"github.com/liria24/voicett/internal/bot"
 	"github.com/liria24/voicett/internal/oidc"
 	"github.com/liria24/voicett/internal/speech"
+	"github.com/liria24/voicett/internal/store"
 )
 
 type AppConfig struct {
@@ -33,6 +34,8 @@ type AppConfig struct {
 	StudioDelegationPublicKeys  string
 	StudioDelegationKeyID       string
 	TwitchClientID              string
+	YouTubeDailyQuotaBudget     int
+	YouTubeSharedQuotaDisabled  bool
 	DiscordToken                string
 	OwnerGuildID                snowflake.ID
 	OwnerUserIDs                []snowflake.ID
@@ -255,6 +258,7 @@ func LoadConfig() (AppConfig, error) {
 		}
 	}
 	twitchClientID := strings.TrimSpace(os.Getenv("TWITCH_CLIENT_ID"))
+	youtubeDailyQuotaBudget := p.intRange("YOUTUBE_DAILY_QUOTA_BUDGET", store.DefaultYouTubeDailyQuotaBudget, 0, 10_000_000)
 
 	shutdownTimeout := 25 * time.Second
 	if secs := p.positiveInt("RAILWAY_DEPLOYMENT_DRAINING_SECONDS", 0); secs > 0 {
@@ -298,6 +302,8 @@ func LoadConfig() (AppConfig, error) {
 		StudioDelegationPublicKeys:  studioDelegationPublicKeys,
 		StudioDelegationKeyID:       studioDelegationKeyID,
 		TwitchClientID:              twitchClientID,
+		YouTubeDailyQuotaBudget:     youtubeDailyQuotaBudget,
+		YouTubeSharedQuotaDisabled:  youtubeDailyQuotaBudget == 0,
 		DiscordToken:                strings.TrimSpace(os.Getenv("DISCORD_TOKEN")),
 		OwnerGuildID:                ownerGuildID,
 		OwnerUserIDs:                ownerUsers,
@@ -350,14 +356,16 @@ func LoadConfig() (AppConfig, error) {
 func (c AppConfig) BotConfig() bot.Config {
 	vvConcurrentSessions := c.VoicevoxConcurrentSessions
 	return bot.Config{
-		Token:                    c.DiscordToken,
-		DataDir:                  c.DataDir,
-		PublicBaseURL:            c.PublicBaseURL,
-		WebSyncSigningPrivateKey: c.WebSyncSigningPrivateKey,
-		TwitchClientID:           c.TwitchClientID,
-		OwnerGuildID:             c.OwnerGuildID,
-		DisableJoinPrewarm:       !c.PrewarmOnJoin,
-		DisableTypingPrewarm:     !c.PrewarmOnTyping,
+		Token:                      c.DiscordToken,
+		DataDir:                    c.DataDir,
+		PublicBaseURL:              c.PublicBaseURL,
+		WebSyncSigningPrivateKey:   c.WebSyncSigningPrivateKey,
+		TwitchClientID:             c.TwitchClientID,
+		YouTubeDailyQuotaBudget:    c.YouTubeDailyQuotaBudget,
+		YouTubeSharedQuotaDisabled: c.YouTubeSharedQuotaDisabled,
+		OwnerGuildID:               c.OwnerGuildID,
+		DisableJoinPrewarm:         !c.PrewarmOnJoin,
+		DisableTypingPrewarm:       !c.PrewarmOnTyping,
 		Voicevox: bot.VoicevoxConfig{
 			Mode:                c.VoicevoxMode,
 			URL:                 c.VoicevoxURL,
