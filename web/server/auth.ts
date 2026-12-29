@@ -7,7 +7,11 @@ import { resolveAppDatabase, resolveRawD1Binding } from "./utils/d1";
 import { readDiscordClientId, readDiscordClientSecret, readEnvString } from "./utils/env";
 import { resolveTrustedOrigins } from "./utils/origin";
 import { extractUserDiscordId, isBotOwner } from "./utils/owner";
-import { classifyOwnerOnlyRoute, verifyAuthoritativeBotOwner } from "./utils/owner-boundary";
+import {
+    classifyOwnerOnlyRoute,
+    syncDiscordUserIdFromAccount,
+    verifyAuthoritativeBotOwner,
+} from "./utils/owner-boundary";
 import { createWaitUntil, getRuntimeEnv, scheduleWaitUntil } from "./utils/runtime-env";
 import {
     recordOwnerSignInSecurity,
@@ -261,6 +265,40 @@ async function sealStreamAccountTokensFromHook(
     }
 }
 
+/**
+ * Populates `user.discord_id` server-side on Discord OAuth sign-up and sign-in.
+ * Better Auth drops `input: false` `additionalFields` returned from `mapProfileToUser`, while
+ * `input: false` must stay set to block client `/api/auth/update-user` forgery.
+ */
+async function syncDiscordUserIdFromAccountHook(
+    account: Record<string, unknown>,
+    request?: RequestLike,
+): Promise<void> {
+    if (account.providerId !== "discord") {
+        return;
+    }
+    const env = getRuntimeEnv(request);
+    const discordId = typeof account.accountId === "string" ? account.accountId.trim() : "";
+    const allowed = await isBotOwner(env, discordId, {
+        forceRefresh: true,
+        waitUntil: createWaitUntil(request),
+    });
+    if (!allowed) {
+        throw new APIError("FORBIDDEN", {
+            code: "BOT_OWNER_REQUIRED",
+            message: "Only voicett bot owners can access this console.",
+        });
+    }
+    const rawD1 = resolveRawD1Binding(env);
+    if (!rawD1) {
+        throw new APIError("SERVICE_UNAVAILABLE", {
+            code: "AUTH_STORAGE_UNAVAILABLE",
+            message: "Database binding unavailable.",
+        });
+    }
+    await syncDiscordUserIdFromAccount(rawD1, account);
+}
+
 async function allowBotOwnerAccess(
     { user }: { user: Record<string, unknown> },
     request?: RequestLike,
@@ -328,6 +366,9 @@ export default defineAuth(({ request, requestOrigin }) => {
                 discordId: {
                     type: "string",
                     required: false,
+                    // Keep `input: false` to block client `/api/auth/update-user` forgery;
+                    // Better Auth also drops `input: false` fields from `mapProfileToUser`, so
+                    // `databaseHooks.account.{create,update}.after` writes `user.discord_id`.
                     input: false,
                 },
             },
@@ -402,11 +443,13 @@ export default defineAuth(({ request, requestOrigin }) => {
                         return { data: account };
                     },
                     after: async (account) => {
+                        await syncDiscordUserIdFromAccountHook(account, request);
                         await sealStreamAccountTokensFromHook(account, request);
                     },
                 },
                 update: {
                     after: async (account) => {
+                        await syncDiscordUserIdFromAccountHook(account, request);
                         await sealStreamAccountTokensFromHook(account, request);
                     },
                 },

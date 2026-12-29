@@ -83,6 +83,7 @@ test.runIf(process.env.VOICETT_TEST_BUILT_WORKER === "true")(
 
         const migrationsDir = resolve(dirname(configPath), parsed.d1_databases[0]!.migrations_dir);
         expect(existsSync(migrationsDir)).toBe(true);
+        expect(existsSync(resolve(migrationsDir, "0010_backfill_owner_discord_id.sql"))).toBe(true);
         expect(parsed.routes).toEqual([{ pattern: "voicett.liria.me", custom_domain: true }]);
         expect(parsed.workers_dev).toBe(false);
         expect(parsed.preview_urls).toBe(true);

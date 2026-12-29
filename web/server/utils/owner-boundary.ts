@@ -43,9 +43,44 @@ export interface AuthoritativeOwnerCheckResult {
         | "not_bot_owner";
 }
 
+const DISCORD_SNOWFLAKE_RE = /^\d{17,22}$/;
+
 interface D1UserOwnerRow {
     id: string;
     discord_id: string | null;
+}
+
+/**
+ * Authoritatively syncs `user.discord_id` server-side from a Discord OAuth `account` row.
+ *
+ * Better Auth strips `user.additionalFields` marked `input: false` from `mapProfileToUser` output
+ * (`parseAdditionalUserInputFromProviderProfile`), while `input: false` MUST stay enabled so
+ * clients cannot forge `discordId` via `/api/auth/update-user`. Invoking this helper from
+ * `databaseHooks.account.{create,update}.after` writes `user.discord_id` solely from verified
+ * Discord OAuth accounts and refuses to touch any user possessing a non-Discord provider row (C3).
+ */
+export async function syncDiscordUserIdFromAccount(
+    d1: D1DatabaseLike,
+    account: Record<string, unknown>,
+): Promise<boolean> {
+    if (account.providerId !== "discord") {
+        return false;
+    }
+    const userId = typeof account.userId === "string" ? account.userId.trim() : "";
+    const discordId = typeof account.accountId === "string" ? account.accountId.trim() : "";
+    if (!userId || !DISCORD_SNOWFLAKE_RE.test(discordId)) {
+        return false;
+    }
+    const res = await d1
+        .prepare(
+            "UPDATE user SET discord_id = ? " +
+                "WHERE id = ? " +
+                "AND (discord_id IS NULL OR discord_id != ?) " +
+                "AND NOT EXISTS (SELECT 1 FROM account a WHERE a.user_id = user.id AND a.provider_id != 'discord')",
+        )
+        .bind(discordId, userId, discordId)
+        .run();
+    return (res.meta?.changes ?? 0) > 0;
 }
 
 /**

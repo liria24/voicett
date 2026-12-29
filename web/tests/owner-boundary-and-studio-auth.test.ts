@@ -1,3 +1,5 @@
+import { readFileSync } from "node:fs";
+import { resolve } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 
 import { beforeEach, describe, expect, test } from "vitest";
@@ -13,6 +15,7 @@ import {
     classifyOwnerOnlyRoute,
     evaluateOwnerBoundaryRequest,
     lookupLiveD1SessionUser,
+    syncDiscordUserIdFromAccount,
     verifyAuthoritativeBotOwner,
     verifySignedSessionCookieToken,
 } from "../server/utils/owner-boundary";
@@ -264,6 +267,169 @@ describe("Phase 3a C3 Owner Boundary, H4 Token CAS Refresh & C4 Studio Delegatio
                 d1,
             }),
         ).toMatchObject({ action: "deny", status: 403 });
+    });
+
+    test("syncDiscordUserIdFromAccount and migration 0010 backfill pure-Discord owners without weakening C3/H-5", async () => {
+        const { sqlite, d1 } = createMigratedTestD1();
+        const nowMs = Date.now();
+
+        // 1. Legacy pure-Discord owner row with `discord_id = NULL` (caused by Better Auth stripping `input: false` in `mapProfileToUser`).
+        sqlite
+            .prepare(
+                "INSERT INTO user (id, name, email, email_verified, created_at, updated_at, discord_id) VALUES (?, ?, ?, 1, ?, ?, NULL)",
+            )
+            .run(
+                "user_legacy_discord",
+                "Legacy Owner",
+                `${OWNER_DISCORD_ID}@users.discord.invalid`,
+                nowMs,
+                nowMs,
+            );
+        sqlite
+            .prepare(
+                "INSERT INTO account (id, account_id, provider_id, user_id, created_at, updated_at) VALUES (?, ?, 'discord', ?, ?, ?)",
+            )
+            .run("acc_legacy_discord", OWNER_DISCORD_ID, "user_legacy_discord", nowMs, nowMs);
+
+        // 2. Pure-Discord user created via OAuth hook (`syncDiscordUserIdFromAccount`).
+        sqlite
+            .prepare(
+                "INSERT INTO user (id, name, email, email_verified, created_at, updated_at, discord_id) VALUES (?, ?, ?, 1, ?, ?, NULL)",
+            )
+            .run(
+                "user_new_discord",
+                "New Owner",
+                "222222222222222222@users.discord.invalid",
+                nowMs,
+                nowMs,
+            );
+        sqlite
+            .prepare(
+                "INSERT INTO account (id, account_id, provider_id, user_id, created_at, updated_at) VALUES (?, ?, 'discord', ?, ?, ?)",
+            )
+            .run("acc_new_discord", "222222222222222222", "user_new_discord", nowMs, nowMs);
+
+        // 3. Studio Twitch user (even if email were forged to `@users.discord.invalid` and `account_id` looked numeric).
+        sqlite
+            .prepare(
+                "INSERT INTO user (id, name, email, email_verified, created_at, updated_at, discord_id) VALUES (?, ?, ?, 1, ?, ?, NULL)",
+            )
+            .run(
+                "user_studio_twitch",
+                "Streamer",
+                "333333333333333333@users.discord.invalid",
+                nowMs,
+                nowMs,
+            );
+        sqlite
+            .prepare(
+                "INSERT INTO account (id, account_id, provider_id, user_id, created_at, updated_at) VALUES (?, ?, 'twitch', ?, ?, ?)",
+            )
+            .run("acc_studio_twitch", "333333333333333333", "user_studio_twitch", nowMs, nowMs);
+
+        // 4. Mixed-provider user (defensive: has both twitch and discord rows) MUST NOT be backfilled or synced.
+        sqlite
+            .prepare(
+                "INSERT INTO user (id, name, email, email_verified, created_at, updated_at, discord_id) VALUES (?, ?, ?, 1, ?, ?, NULL)",
+            )
+            .run("user_mixed", "Mixed", "mixed@users.twitch.invalid", nowMs, nowMs);
+        sqlite
+            .prepare(
+                "INSERT INTO account (id, account_id, provider_id, user_id, created_at, updated_at) VALUES (?, ?, 'twitch', ?, ?, ?)",
+            )
+            .run("acc_mixed_twitch", "99999", "user_mixed", nowMs, nowMs);
+        sqlite
+            .prepare(
+                "INSERT INTO account (id, account_id, provider_id, user_id, created_at, updated_at) VALUES (?, ?, 'discord', ?, ?, ?)",
+            )
+            .run("acc_mixed_discord", OWNER_DISCORD_ID, "user_mixed", nowMs, nowMs);
+
+        // 5. Invalid non-snowflake Discord `account_id` MUST NOT be backfilled.
+        sqlite
+            .prepare(
+                "INSERT INTO user (id, name, email, email_verified, created_at, updated_at, discord_id) VALUES (?, ?, ?, 1, ?, ?, NULL)",
+            )
+            .run("user_bad_snowflake", "Bad", "bad@users.discord.invalid", nowMs, nowMs);
+        sqlite
+            .prepare(
+                "INSERT INTO account (id, account_id, provider_id, user_id, created_at, updated_at) VALUES (?, ?, 'discord', ?, ?, ?)",
+            )
+            .run("acc_bad_snowflake", "not-a-snowflake", "user_bad_snowflake", nowMs, nowMs);
+
+        // Test `syncDiscordUserIdFromAccount` hook helper first on `user_new_discord` and negative cases.
+        expect(
+            await syncDiscordUserIdFromAccount(d1, {
+                providerId: "discord",
+                userId: "user_new_discord",
+                accountId: "222222222222222222",
+            }),
+        ).toBe(true);
+        // Second call with the same Discord ID is an idempotent no-op (0 rows written).
+        expect(
+            await syncDiscordUserIdFromAccount(d1, {
+                providerId: "discord",
+                userId: "user_new_discord",
+                accountId: "222222222222222222",
+            }),
+        ).toBe(false);
+        // Non-Discord providers, invalid snowflakes, and mixed-provider users are all refused.
+        expect(
+            await syncDiscordUserIdFromAccount(d1, {
+                providerId: "twitch",
+                userId: "user_studio_twitch",
+                accountId: OWNER_DISCORD_ID,
+            }),
+        ).toBe(false);
+        expect(
+            await syncDiscordUserIdFromAccount(d1, {
+                providerId: "discord",
+                userId: "user_mixed",
+                accountId: OWNER_DISCORD_ID,
+            }),
+        ).toBe(false);
+        expect(
+            await syncDiscordUserIdFromAccount(d1, {
+                providerId: "discord",
+                userId: "user_bad_snowflake",
+                accountId: "not-a-snowflake",
+            }),
+        ).toBe(false);
+
+        // Execute migration 0010 SQL against the pre-populated legacy rows.
+        const migrationSql = readFileSync(
+            resolve(
+                import.meta.dirname,
+                "../server/databases/default/migrations/20261229180000_backfill_owner_discord_id/migration.sql",
+            ),
+            "utf8",
+        );
+        sqlite.exec(migrationSql);
+
+        const getDiscordId = (userId: string) =>
+            (
+                sqlite.prepare("SELECT discord_id FROM user WHERE id = ?").get(userId) as {
+                    discord_id: string | null;
+                }
+            ).discord_id;
+
+        expect(getDiscordId("user_legacy_discord")).toBe(OWNER_DISCORD_ID);
+        expect(getDiscordId("user_new_discord")).toBe("222222222222222222");
+        expect(getDiscordId("user_studio_twitch")).toBeNull();
+        expect(getDiscordId("user_mixed")).toBeNull();
+        expect(getDiscordId("user_bad_snowflake")).toBeNull();
+
+        // Backfilled legacy Discord owner immediately passes authoritative verification.
+        const env = { OWNER_USER_IDS: OWNER_DISCORD_ID, DB: d1 };
+        expect(
+            await verifyAuthoritativeBotOwner(env, { id: "user_legacy_discord" }, { d1 }),
+        ).toEqual({ ok: true, discordId: OWNER_DISCORD_ID });
+
+        // H-5 invariant preserved: clearing `user.discord_id = NULL` STILL revokes access immediately
+        // even though the `account(provider_id='discord')` row remains in D1!
+        sqlite.prepare("UPDATE user SET discord_id = NULL WHERE id = ?").run("user_legacy_discord");
+        expect(
+            await verifyAuthoritativeBotOwner(env, { id: "user_legacy_discord" }, { d1 }),
+        ).toEqual({ ok: false, discordId: "", reason: "missing_discord_id" });
     });
 
     test("H-2: binds SHA-256 request body hash (bh) and rejects cross-isolate D1 replays for stream-token-refresh", async () => {
