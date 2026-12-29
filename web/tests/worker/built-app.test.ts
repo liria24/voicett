@@ -1,5 +1,9 @@
+import { readFile } from "node:fs/promises";
+import { resolve } from "node:path";
+
 import { afterAll, beforeAll, describe, expect, test } from "vitest";
 
+import { signBetterAuthCookieValue } from "../../server/utils/dev-local-auth";
 import { builtWorker } from "../helpers/built-worker";
 
 type Worker = Awaited<ReturnType<typeof builtWorker>>;
@@ -479,5 +483,124 @@ describe.runIf(process.env.VOICETT_TEST_BUILT_WORKER === "true")("built Worker",
             expect(res.headers.get("cache-control")).toBe("private, no-store");
             await res.body?.cancel();
         }
+    }, 30_000);
+
+    test("backfills legacy pure-Discord owner session cookie for /admin while blocking Studio /api/auth/update-user discordId forgery", async () => {
+        const nowMs = Date.now();
+        const ownerDiscordId = app.secrets.OWNER_USER_IDS!;
+        const authSecret = app.secrets.BETTER_AUTH_SECRET!;
+
+        // Seed a legacy Discord owner (discord_id = NULL) and a Twitch Studio user.
+        await app.env.DB.batch([
+            app.env.DB.prepare(
+                "INSERT INTO user (id, name, email, email_verified, created_at, updated_at, discord_id) VALUES (?, ?, ?, 1, ?, ?, NULL)",
+            ).bind(
+                "built_legacy_owner",
+                "Legacy Owner",
+                `${ownerDiscordId}@users.discord.invalid`,
+                nowMs,
+                nowMs,
+            ),
+            app.env.DB.prepare(
+                "INSERT INTO account (id, account_id, provider_id, user_id, created_at, updated_at) VALUES (?, ?, 'discord', ?, ?, ?)",
+            ).bind("built_acc_owner", ownerDiscordId, "built_legacy_owner", nowMs, nowMs),
+            app.env.DB.prepare(
+                "INSERT INTO session (id, expires_at, token, created_at, updated_at, user_id) VALUES (?, ?, ?, ?, ?, ?)",
+            ).bind(
+                "built_sess_owner",
+                nowMs + 3_600_000,
+                "built-owner-token-1",
+                nowMs,
+                nowMs,
+                "built_legacy_owner",
+            ),
+            app.env.DB.prepare(
+                "INSERT INTO user (id, name, email, email_verified, created_at, updated_at, discord_id) VALUES (?, ?, ?, 1, ?, ?, NULL)",
+            ).bind("built_studio_user", "Streamer", "77777@users.twitch.invalid", nowMs, nowMs),
+            app.env.DB.prepare(
+                "INSERT INTO account (id, account_id, provider_id, user_id, created_at, updated_at) VALUES (?, ?, 'twitch', ?, ?, ?)",
+            ).bind("built_acc_studio", "77777", "built_studio_user", nowMs, nowMs),
+            app.env.DB.prepare(
+                "INSERT INTO session (id, expires_at, token, created_at, updated_at, user_id) VALUES (?, ?, ?, ?, ?, ?)",
+            ).bind(
+                "built_sess_studio",
+                nowMs + 3_600_000,
+                "built-studio-token-1",
+                nowMs,
+                nowMs,
+                "built_studio_user",
+            ),
+        ]);
+
+        const ownerCookie = `__Secure-better-auth.session_token=${await signBetterAuthCookieValue("built-owner-token-1", authSecret)}; better-auth.session_token=${await signBetterAuthCookieValue("built-owner-token-1", authSecret)}`;
+        const studioCookie = `__Secure-better-auth.session_token=${await signBetterAuthCookieValue("built-studio-token-1", authSecret)}; better-auth.session_token=${await signBetterAuthCookieValue("built-studio-token-1", authSecret)}`;
+
+        // Before migration 0010, legacy owner with discord_id = NULL is blocked at the owner boundary.
+        const beforeRes = await app.server.fetch("/admin", {
+            headers: { Cookie: ownerCookie, Accept: "text/html" },
+        });
+        expect(beforeRes.status).toBe(403);
+        await beforeRes.body?.cancel();
+
+        // Run migration 0010 against D1 (same SQL bundled into .output/server/migrations).
+        const backfillSql = await readFile(
+            resolve(
+                "server/databases/default/migrations/20261229180000_backfill_owner_discord_id/migration.sql",
+            ),
+            "utf8",
+        );
+        await app.env.DB.prepare(backfillSql).run();
+
+        // Existing owner session cookie now accesses /admin and /api/admin/badges without re-logging in.
+        const afterRes = await app.server.fetch("/admin", {
+            headers: { Cookie: ownerCookie, Accept: "text/html" },
+            redirect: "manual",
+        });
+        expect(afterRes.status).toBe(200);
+        await afterRes.body?.cancel();
+
+        const badgesRes = await app.server.fetch("/api/admin/badges", {
+            headers: { Cookie: ownerCookie },
+        });
+        expect(badgesRes.status).toBe(200);
+        await badgesRes.body?.cancel();
+
+        // Studio user attempts to spoof `discordId` via Better Auth `/api/auth/update-user`:
+        // `input: false` MUST reject `discordId` (400) while allowing normal profile updates (200).
+        const legitUpdateRes = await app.server.fetch("/api/auth/update-user", {
+            method: "POST",
+            headers: {
+                Cookie: studioCookie,
+                "Content-Type": "application/json",
+                Origin: "https://voicett.liria.me",
+            },
+            body: JSON.stringify({ name: "Renamed Streamer" }),
+        });
+        expect(legitUpdateRes.status).toBe(200);
+        await legitUpdateRes.body?.cancel();
+
+        const spoofRes = await app.server.fetch("/api/auth/update-user", {
+            method: "POST",
+            headers: {
+                Cookie: studioCookie,
+                "Content-Type": "application/json",
+                Origin: "https://voicett.liria.me",
+            },
+            body: JSON.stringify({ name: "Renamed Streamer", discordId: ownerDiscordId }),
+        });
+        expect(spoofRes.status).toBe(400);
+        await spoofRes.body?.cancel();
+
+        const studioRow = await app.env.DB.prepare("SELECT name, discord_id FROM user WHERE id = ?")
+            .bind("built_studio_user")
+            .first<{ name: string; discord_id: string | null }>();
+        expect(studioRow?.name).toBe("Renamed Streamer");
+        expect(studioRow?.discord_id ?? null).toBeNull();
+
+        const studioAdminRes = await app.server.fetch("/admin", {
+            headers: { Cookie: studioCookie, Accept: "text/html" },
+        });
+        expect(studioAdminRes.status).toBe(403);
+        await studioAdminRes.body?.cancel();
     }, 30_000);
 });

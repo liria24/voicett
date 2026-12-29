@@ -4,5 +4,6 @@
   "20261223123912_feedback_issues": "0002_feedback_issues.sql",
   "20261224000000_security_monitoring": "0005_security_monitoring.sql",
   "20261225000000_changelog_cache": "0007_changelog_cache.sql",
-  "20261229000000_stream_oauth_accounts": "0009_stream_oauth_accounts.sql"
+  "20261229000000_stream_oauth_accounts": "0009_stream_oauth_accounts.sql",
+  "20261229180000_backfill_owner_discord_id": "0010_backfill_owner_discord_id.sql"
 }
