@@ -420,6 +420,7 @@ func (b *Bot) drainActiveUtterance(ctx context.Context) {
 	// Keep b.healthy true throughout active utterance drain so /health accurately reports
 	// live Discord voice availability (with draining=true) until Gateway actually closes.
 	// Also mark OBSHub draining (rejecting new /v1/obs/ws with 503) and broadcast drain_notice (C6).
+	b.stopAllStreamSources()
 	b.pipeline.BeginDrain()
 	if b.obsHub != nil {
 		b.obsHub.BeginDrain(obs.DefaultReconnectAfterMs)

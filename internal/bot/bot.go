@@ -19,6 +19,7 @@ import (
 	"github.com/liria24/voicett/internal/session"
 	"github.com/liria24/voicett/internal/speech"
 	"github.com/liria24/voicett/internal/store"
+	"github.com/liria24/voicett/internal/streamsource"
 	"github.com/liria24/voicett/internal/supervisor"
 )
 
@@ -103,6 +104,7 @@ type Config struct {
 	DataDir                  string
 	PublicBaseURL            string
 	WebSyncSigningPrivateKey string
+	TwitchClientID           string
 	OwnerGuildID             snowflake.ID
 	DisableJoinPrewarm       bool
 	DisableTypingPrewarm     bool
@@ -182,6 +184,12 @@ type Bot struct {
 	streamMu             sync.Mutex
 	streamSessions       map[string]*managedStreamSession
 	restoredStreams      map[string]HandoffStreamSession
+	streamTokenClient    streamsource.TokenProvider
+	streamSourceMu       sync.Mutex
+	globalStreamSources  map[string]*managedStreamSource
+	sourceGen            map[string]uint64
+	workspaceDemand      map[string]bool
+	sourceStopTimers     map[string]*time.Timer
 	dispatcher           *trackedEventDispatcher
 	handoff              *handoffCoordinator
 }
@@ -536,6 +544,18 @@ func NewBot(cfg Config, st *store.Store, az *authz.Authorizer, logger *slog.Logg
 
 	b.streamSessions = make(map[string]*managedStreamSession)
 	b.restoredStreams = make(map[string]HandoffStreamSession)
+	b.globalStreamSources = make(map[string]*managedStreamSource)
+	b.sourceGen = make(map[string]uint64)
+	b.workspaceDemand = make(map[string]bool)
+	b.sourceStopTimers = make(map[string]*time.Timer)
+	if b.webSyncSigner != nil && strings.TrimSpace(b.cfg.PublicBaseURL) != "" {
+		b.streamTokenClient = streamsource.NewTokenClient(streamsource.TokenClientConfig{
+			PublicBaseURL: b.cfg.PublicBaseURL,
+			Signer:        b.webSyncSigner,
+			HTTPClient:    b.webSyncHTTP,
+			Now:           func() time.Time { return b.nowFn() },
+		})
+	}
 	var obsAuth obs.TokenAuthenticator
 	if st != nil {
 		obsAuth = st

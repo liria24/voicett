@@ -226,6 +226,14 @@ func validateHTTPURL(raw, field string) error {
 	return nil
 }
 
+// Audience returns the expected JWT audience configured for this verifier.
+func (v *Verifier) Audience() string {
+	if v == nil {
+		return ""
+	}
+	return v.audience
+}
+
 // Verify parses and cryptographically verifies a compact JWS OIDC token and validates standard claims.
 func (v *Verifier) Verify(ctx context.Context, rawToken string) (VerifiedClaims, error) {
 	token := strings.TrimSpace(rawToken)

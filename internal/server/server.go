@@ -31,6 +31,8 @@ const (
 var (
 	// ErrBadRequest maps provider input errors to HTTP 400.
 	ErrBadRequest = errors.New("bad request")
+	// ErrForbidden maps ownership or scope violations to HTTP 403.
+	ErrForbidden = errors.New("forbidden")
 	// ErrNotFound maps missing resource errors to HTTP 404.
 	ErrNotFound = errors.New("not found")
 	// ErrConflict maps resource conflicts (e.g. duplicate slug) to HTTP 409.
@@ -56,18 +58,25 @@ type TokenVerifier interface {
 	Verify(ctx context.Context, rawToken string) (oidc.VerifiedClaims, error)
 }
 
-// Config configures the lightweight voicett HTTP server.
-type Config struct {
-	Addr                 string
-	BootID               string
-	ShutdownPriority     int
-	HealthMetaProvider   HealthMetaProvider
-	TelemetryBearerToken string
-	OIDCVerifier         TokenVerifier
-	AllowStaticBearer    bool
+// DelegationTokenVerifier validates short-lived ES256 X-Voicett-Actor-Token JWTs for /v1/studio/* (C4).
+type DelegationTokenVerifier interface {
+	Verify(rawToken string) (oidc.StudioActorClaims, error)
 }
 
-// Handlers groups all telemetry and OIDC-protected admin API callbacks served by Server.
+// Config configures the lightweight voicett HTTP server.
+type Config struct {
+	Addr                     string
+	BootID                   string
+	ShutdownPriority         int
+	HealthMetaProvider       HealthMetaProvider
+	TelemetryBearerToken     string
+	OIDCVerifier             TokenVerifier
+	StudioOIDCVerifier       TokenVerifier
+	StudioDelegationVerifier DelegationTokenVerifier
+	AllowStaticBearer        bool
+}
+
+// Handlers groups all telemetry, OIDC-protected admin API, and two-stage Studio API callbacks served by Server.
 type Handlers struct {
 	Telemetry func(context.Context) (any, error)
 
@@ -101,6 +110,24 @@ type Handlers struct {
 	AdminFlagsList   func(context.Context) (any, error)
 	AdminFlagsUpdate func(context.Context, string, []byte) (any, error)
 	AdminFlagsReset  func(context.Context, string) (any, error)
+
+	StudioWorkspacesList     func(context.Context, oidc.StudioActorClaims) (any, error)
+	StudioWorkspacesCreate   func(context.Context, oidc.StudioActorClaims, []byte) (any, error)
+	StudioWorkspaceGet       func(context.Context, oidc.StudioActorClaims, string) (any, error)
+	StudioWorkspaceUpdate    func(context.Context, oidc.StudioActorClaims, string, []byte) (any, error)
+	StudioWorkspaceDelete    func(context.Context, oidc.StudioActorClaims, string) (any, error)
+	StudioSessionsList       func(context.Context, oidc.StudioActorClaims, string) (any, error)
+	StudioSessionsCreate     func(context.Context, oidc.StudioActorClaims, string, []byte) (any, error)
+	StudioSessionUpdate      func(context.Context, oidc.StudioActorClaims, string, string, []byte) (any, error)
+	StudioSessionDelete      func(context.Context, oidc.StudioActorClaims, string, string) (any, error)
+	StudioSessionRotateToken func(context.Context, oidc.StudioActorClaims, string, string) (any, error)
+	StudioBindingsList       func(context.Context, oidc.StudioActorClaims, string) (any, error)
+	StudioBindingsUpsert     func(context.Context, oidc.StudioActorClaims, string, []byte) (any, error)
+	StudioBindingsDelete     func(context.Context, oidc.StudioActorClaims, string, int64) (any, error)
+	StudioDictList           func(context.Context, oidc.StudioActorClaims, string) (any, error)
+	StudioDictUpsert         func(context.Context, oidc.StudioActorClaims, string, []byte) (any, error)
+	StudioDictDelete         func(context.Context, oidc.StudioActorClaims, string, int64) (any, error)
+	StudioWorkspaceStatus    func(context.Context, oidc.StudioActorClaims, string) (any, error)
 
 	OBSWebSocket http.HandlerFunc
 }
@@ -237,6 +264,23 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("PUT /v1/admin/flags/{key}", s.handleAdminFlagsUpdate)
 	mux.HandleFunc("DELETE /v1/admin/flags/{key}", s.handleAdminFlagsReset)
 	mux.HandleFunc("GET /v1/admin/security", s.handleAdminSecurity)
+	mux.HandleFunc("GET /v1/studio/workspaces", s.handleStudioWorkspacesList)
+	mux.HandleFunc("POST /v1/studio/workspaces", s.handleStudioWorkspacesCreate)
+	mux.HandleFunc("GET /v1/studio/workspaces/{id}", s.handleStudioWorkspaceGet)
+	mux.HandleFunc("PATCH /v1/studio/workspaces/{id}", s.handleStudioWorkspaceUpdate)
+	mux.HandleFunc("DELETE /v1/studio/workspaces/{id}", s.handleStudioWorkspaceDelete)
+	mux.HandleFunc("GET /v1/studio/workspaces/{id}/sessions", s.handleStudioSessionsList)
+	mux.HandleFunc("POST /v1/studio/workspaces/{id}/sessions", s.handleStudioSessionsCreate)
+	mux.HandleFunc("PATCH /v1/studio/workspaces/{id}/sessions/{sid}", s.handleStudioSessionUpdate)
+	mux.HandleFunc("DELETE /v1/studio/workspaces/{id}/sessions/{sid}", s.handleStudioSessionDelete)
+	mux.HandleFunc("POST /v1/studio/workspaces/{id}/sessions/{sid}/rotate-token", s.handleStudioSessionRotateToken)
+	mux.HandleFunc("GET /v1/studio/workspaces/{id}/bindings", s.handleStudioBindingsList)
+	mux.HandleFunc("PUT /v1/studio/workspaces/{id}/bindings", s.handleStudioBindingsUpsert)
+	mux.HandleFunc("DELETE /v1/studio/workspaces/{id}/bindings/{bid}", s.handleStudioBindingsDelete)
+	mux.HandleFunc("GET /v1/studio/workspaces/{id}/dict", s.handleStudioDictList)
+	mux.HandleFunc("PUT /v1/studio/workspaces/{id}/dict", s.handleStudioDictUpsert)
+	mux.HandleFunc("DELETE /v1/studio/workspaces/{id}/dict/{eid}", s.handleStudioDictDelete)
+	mux.HandleFunc("GET /v1/studio/workspaces/{id}/status", s.handleStudioWorkspaceStatus)
 	mux.HandleFunc("GET /v1/obs/ws", s.handleOBSWebSocket)
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.RequestURI != "*" {

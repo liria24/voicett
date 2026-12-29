@@ -596,6 +596,69 @@ func (s *Store) UpdateStreamSessionStatus(ctx context.Context, sessionID, status
 	})
 }
 
+// UpdateStreamSessionSettings updates mutable overlay/speaker settings without overwriting obs_token_hash or status (#2).
+func (s *Store) UpdateStreamSessionSettings(
+	ctx context.Context,
+	workspaceID, sessionID, speakerMode, roleVoicesJSON string,
+	captionEnabled, creditBadgeEnabled bool,
+	updatedAt time.Time,
+) (bool, error) {
+	if updatedAt.IsZero() {
+		updatedAt = time.Now().UTC()
+	}
+	speakerMode = cmp.Or(strings.TrimSpace(speakerMode), SpeakerModeFixed)
+	roleVoicesJSON = cmp.Or(strings.TrimSpace(roleVoicesJSON), "{}")
+	var updated bool
+	err := withImmediateTx(ctx, s.main.writer, func(tx *sql.Tx) error {
+		res, err := tx.ExecContext(ctx,
+			`UPDATE stream_sessions
+			 SET speaker_mode = ?,
+			     role_voices_json = ?,
+			     caption_enabled = ?,
+			     credit_badge_enabled = ?,
+			     updated_at = ?
+			 WHERE workspace_id = ? AND session_id = ?;`,
+			speakerMode, roleVoicesJSON, boolToInt(captionEnabled), boolToInt(creditBadgeEnabled),
+			updatedAt.Unix(), workspaceID, sessionID,
+		)
+		if err != nil {
+			return err
+		}
+		n, _ := res.RowsAffected()
+		updated = n > 0
+		return nil
+	})
+	return updated, err
+}
+
+// UpdateStreamSessionTokenHash atomically rotates obs_token_hash without clobbering concurrent settings updates (#2).
+func (s *Store) UpdateStreamSessionTokenHash(
+	ctx context.Context,
+	workspaceID, sessionID, obsTokenHash string,
+	updatedAt time.Time,
+) (bool, error) {
+	if updatedAt.IsZero() {
+		updatedAt = time.Now().UTC()
+	}
+	var updated bool
+	err := withImmediateTx(ctx, s.main.writer, func(tx *sql.Tx) error {
+		res, err := tx.ExecContext(ctx,
+			`UPDATE stream_sessions
+			 SET obs_token_hash = ?,
+			     updated_at = ?
+			 WHERE workspace_id = ? AND session_id = ?;`,
+			strings.TrimSpace(obsTokenHash), updatedAt.Unix(), workspaceID, sessionID,
+		)
+		if err != nil {
+			return err
+		}
+		n, _ := res.RowsAffected()
+		updated = n > 0
+		return nil
+	})
+	return updated, err
+}
+
 // DeleteStreamSession deletes a stream session belonging to workspaceID.
 func (s *Store) DeleteStreamSession(ctx context.Context, workspaceID, sessionID string) (bool, error) {
 	var deleted bool
@@ -793,9 +856,6 @@ func (s *Store) UpsertWorkspaceDictEntry(ctx context.Context, entry WorkspaceDic
 	now := entry.UpdatedAt
 	if now.IsZero() {
 		now = time.Now().UTC()
-	}
-	if entry.Priority == 0 {
-		entry.Priority = 100
 	}
 	var saved WorkspaceDictEntry
 	err := withImmediateTx(ctx, s.main.writer, func(tx *sql.Tx) error {

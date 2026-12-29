@@ -2,7 +2,10 @@ package bot
 
 import (
 	"context"
+	"encoding/json"
 	"log/slog"
+	"slices"
+	"strings"
 	"sync"
 	"time"
 
@@ -10,11 +13,15 @@ import (
 	"github.com/liria24/voicett/internal/session"
 	"github.com/liria24/voicett/internal/speech"
 	"github.com/liria24/voicett/internal/store"
+	"github.com/liria24/voicett/internal/streamsource"
 )
 
 const (
 	// streamDrainCap bounds active livestream utterance draining during Priority 20 deploy handoff (C6).
 	streamDrainCap = 15 * time.Second
+	// streamSourceIdleGrace avoids thrashing Twitch EventSub WS on brief OBS scene reloads
+	// while still guaranteeing zero idle network/CPU consumption when offline (Sleep-Safe).
+	streamSourceIdleGrace = 30 * time.Second
 )
 
 type managedStreamSession struct {
@@ -23,6 +30,15 @@ type managedStreamSession struct {
 	vvmKey      string
 	sink        *obs.OBSSink
 	reading     *session.ReadingSession
+}
+
+type workspacePolicyConfig struct {
+	URLPolicy       string  `json:"url_policy,omitempty"`
+	FilterCommands  *bool   `json:"filter_commands,omitempty"`
+	StripMentions   *bool   `json:"strip_mentions,omitempty"`
+	FoldRuns        *bool   `json:"fold_runs,omitempty"`
+	UserCooldownSec float64 `json:"user_cooldown_sec,omitempty"`
+	WaitTTLSec      int     `json:"wait_ttl_sec,omitempty"`
 }
 
 // OBSHub returns the Bot's OBS Browser Source WebSocket Hub.
@@ -126,6 +142,37 @@ func (b *Bot) RemoveStreamSession(ctx context.Context, sessionID string) {
 		_ = ms.reading.Close(ctx)
 		_ = ms.sink.Close(ctx)
 		b.coordinator.RemoveStreamSession(session.StreamSessionKey(ms.workspaceID, ms.sessionID))
+		if b.workspaceOBSClientCount(ms.workspaceID) == 0 {
+			b.stopWorkspaceSources(ms.workspaceID)
+		}
+	}
+}
+
+// RefreshWorkspaceStreamSessions updates live policy and invalidates dictionary caches
+// for all active ReadingSessions bound to workspaceID after Studio API mutations.
+func (b *Bot) RefreshWorkspaceStreamSessions(ctx context.Context, workspaceID string, invalidateDict bool) {
+	if b == nil || workspaceID == "" {
+		return
+	}
+	b.streamMu.Lock()
+	var targets []*managedStreamSession
+	for _, ms := range b.streamSessions {
+		if ms.workspaceID == workspaceID {
+			targets = append(targets, ms)
+		}
+	}
+	b.streamMu.Unlock()
+
+	for _, ms := range targets {
+		vvmKey, pol := b.resolveStreamSessionDefaults(ctx, ms.sessionID, workspaceID)
+		ms.reading.UpdatePolicy(pol)
+		if invalidateDict {
+			ms.reading.InvalidateDictCache()
+		}
+		b.streamMu.Lock()
+		ms.vvmKey = vvmKey
+		b.streamMu.Unlock()
+		b.syncStreamDemand(ms, b.obsHub.ClientCount(ms.sessionID))
 	}
 }
 
@@ -149,6 +196,7 @@ func (b *Bot) resolveStreamSessionDefaults(ctx context.Context, sessionID, works
 				if ws.MaxChars > 0 {
 					pol.MaxChunkRunes = ws.MaxChars
 				}
+				applyWorkspacePolicyJSON(&pol, ws.PolicyJSON)
 			}
 		}
 		if sessionID != "" {
@@ -158,6 +206,45 @@ func (b *Bot) resolveStreamSessionDefaults(ctx context.Context, sessionID, works
 		}
 	}
 	return session.VVMKeyForRequest(req), pol
+}
+
+func applyWorkspacePolicyJSON(pol *session.QueuePolicy, raw string) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" || trimmed == "{}" {
+		return
+	}
+	var cfg workspacePolicyConfig
+	if err := json.Unmarshal([]byte(trimmed), &cfg); err != nil {
+		return
+	}
+	switch strings.ToLower(strings.TrimSpace(cfg.URLPolicy)) {
+	case "omit", "omit_counted":
+		pol.SanitizeOptions.URLPolicy = speech.URLPolicyOmitCounted
+	case "strip":
+		pol.SanitizeOptions.URLPolicy = speech.URLPolicyStrip
+	}
+	if cfg.FilterCommands != nil {
+		pol.SanitizeOptions.DropBotCommands = *cfg.FilterCommands
+	}
+	if cfg.StripMentions != nil {
+		pol.SanitizeOptions.StripMentions = *cfg.StripMentions
+	}
+	if cfg.FoldRuns != nil {
+		pol.SanitizeOptions.FoldLivestreamRuns = *cfg.FoldRuns
+	}
+	if cfg.UserCooldownSec >= 0 && cfg.UserCooldownSec <= 60 {
+		pol.UserCooldown = time.Duration(cfg.UserCooldownSec * float64(time.Second))
+	}
+	if cfg.WaitTTLSec >= 5 && cfg.WaitTTLSec <= 60 {
+		pol.WaitTTL = time.Duration(cfg.WaitTTLSec) * time.Second
+	}
+}
+
+type managedStreamSource struct {
+	key            string
+	ownerAccountID string
+	workspaces     map[string]struct{}
+	source         streamsource.ChatSource
 }
 
 func (b *Bot) handleOBSClientCountChanged(change obs.SessionClientChange) {
@@ -179,11 +266,412 @@ func (b *Bot) handleOBSClientCountChanged(change obs.SessionClientChange) {
 	key := session.StreamSessionKey(change.WorkspaceID, change.SessionID)
 	if ms != nil {
 		b.syncStreamDemand(ms, change.ClientCount)
-		return
-	}
-	if change.ClientCount <= 0 {
+	} else if change.ClientCount <= 0 {
 		b.coordinator.RemoveStreamSession(key)
 	}
+
+	if change.WorkspaceID == "" {
+		return
+	}
+	if change.ClientCount > 0 {
+		gen := b.markWorkspaceDemand(change.WorkspaceID, true)
+		go func(wsID string, expectedGen uint64) {
+			rCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			b.reconcileWorkspaceSourcesWithGen(rCtx, wsID, expectedGen)
+		}(change.WorkspaceID, gen)
+	} else if b.workspaceOBSClientCount(change.WorkspaceID) == 0 {
+		b.scheduleWorkspaceSourceStop(change.WorkspaceID)
+	}
+}
+
+func (b *Bot) workspaceOBSClientCount(workspaceID string) int {
+	if b == nil || b.obsHub == nil || workspaceID == "" {
+		return 0
+	}
+	b.streamMu.Lock()
+	var sids []string
+	for sid, ms := range b.streamSessions {
+		if ms.workspaceID == workspaceID {
+			sids = append(sids, sid)
+		}
+	}
+	b.streamMu.Unlock()
+	total := 0
+	for _, sid := range sids {
+		total += b.obsHub.ClientCount(sid)
+	}
+	return total
+}
+
+func (b *Bot) markWorkspaceDemand(workspaceID string, active bool) uint64 {
+	b.streamSourceMu.Lock()
+	defer b.streamSourceMu.Unlock()
+	if t := b.sourceStopTimers[workspaceID]; t != nil {
+		t.Stop()
+		delete(b.sourceStopTimers, workspaceID)
+	}
+	b.sourceGen[workspaceID]++
+	b.workspaceDemand[workspaceID] = active
+	return b.sourceGen[workspaceID]
+}
+
+func (b *Bot) scheduleWorkspaceSourceStop(workspaceID string) {
+	if b == nil || workspaceID == "" || b.shuttingDown.Load() {
+		return
+	}
+	b.streamSourceMu.Lock()
+	b.sourceGen[workspaceID]++
+	stopGen := b.sourceGen[workspaceID]
+	b.workspaceDemand[workspaceID] = false
+	if prev := b.sourceStopTimers[workspaceID]; prev != nil {
+		prev.Stop()
+	}
+	hasAttached := false
+	for _, ms := range b.globalStreamSources {
+		if _, ok := ms.workspaces[workspaceID]; ok {
+			hasAttached = true
+			break
+		}
+	}
+	if !hasAttached {
+		delete(b.sourceStopTimers, workspaceID)
+		b.streamSourceMu.Unlock()
+		return
+	}
+	b.sourceStopTimers[workspaceID] = time.AfterFunc(streamSourceIdleGrace, func() {
+		b.stopWorkspaceSourcesIfGen(workspaceID, stopGen, false)
+	})
+	b.streamSourceMu.Unlock()
+}
+
+func (b *Bot) reconcileWorkspaceSources(ctx context.Context, workspaceID string) {
+	if b == nil || workspaceID == "" || b.shuttingDown.Load() {
+		return
+	}
+	if b.workspaceOBSClientCount(workspaceID) == 0 {
+		b.stopWorkspaceSources(workspaceID)
+		return
+	}
+	gen := b.markWorkspaceDemand(workspaceID, true)
+	b.reconcileWorkspaceSourcesWithGen(ctx, workspaceID, gen)
+}
+
+func (b *Bot) reconcileWorkspaceSourcesWithGen(ctx context.Context, workspaceID string, expectedGen uint64) {
+	if b == nil || b.store == nil || workspaceID == "" || b.shuttingDown.Load() {
+		return
+	}
+	// Sleep-Safe invariant: never connect external chat sources when no OBS client is attached.
+	if b.workspaceOBSClientCount(workspaceID) == 0 {
+		b.stopWorkspaceSourcesIfGen(workspaceID, expectedGen, true)
+		return
+	}
+
+	ws, found, err := b.store.GetWorkspace(ctx, workspaceID)
+	if err != nil || !found || strings.TrimSpace(ws.OwnerAccountID) == "" {
+		b.stopWorkspaceSourcesIfGen(workspaceID, expectedGen, true)
+		return
+	}
+	ownerAccountID := strings.TrimSpace(ws.OwnerAccountID)
+
+	bindings, err := b.store.ListWorkspaceBindings(ctx, workspaceID)
+	if err != nil {
+		b.logger.Warn("failed to load workspace bindings for stream source reconcile",
+			slog.String("workspace_id", workspaceID),
+			slog.Any("err", err),
+		)
+		return
+	}
+
+	desired := make(map[string]store.WorkspaceBinding)
+	for _, binding := range bindings {
+		if !binding.Enabled || binding.Role != "source" {
+			continue
+		}
+		if binding.Platform == "twitch" && strings.TrimSpace(binding.ExternalID) != "" {
+			desired["twitch:"+strings.TrimSpace(binding.ExternalID)] = binding
+		}
+	}
+
+	var toStart []streamsource.ChatSource
+	var toStop []streamsource.ChatSource
+
+	b.streamSourceMu.Lock()
+	// Abort if shutdown began OR a newer disconnect/reconcile superseded this SQLite read (#3).
+	if b.shuttingDown.Load() || b.sourceGen[workspaceID] != expectedGen || !b.workspaceDemand[workspaceID] {
+		b.streamSourceMu.Unlock()
+		return
+	}
+
+	// Detach workspaceID from any global source no longer desired (or mismatched owner).
+	for key, ms := range b.globalStreamSources {
+		if _, attached := ms.workspaces[workspaceID]; !attached {
+			continue
+		}
+		if _, keep := desired[key]; !keep || ms.ownerAccountID != ownerAccountID {
+			delete(ms.workspaces, workspaceID)
+			if len(ms.workspaces) == 0 {
+				delete(b.globalStreamSources, key)
+				toStop = append(toStop, ms.source)
+			}
+		}
+	}
+
+	// Attach or create global per-broadcaster source (strictly <= 1 WS/broadcaster across process, #1).
+	for key, binding := range desired {
+		if existing, exists := b.globalStreamSources[key]; exists {
+			if existing.ownerAccountID != ownerAccountID {
+				// Refuse cross-tenant attach to another owner's active broadcaster source (#1).
+				b.logger.Warn("refused cross-owner stream source attach",
+					slog.String("workspace_id", workspaceID),
+					slog.String("source_key", key),
+				)
+				continue
+			}
+			existing.workspaces[workspaceID] = struct{}{}
+			continue
+		}
+		src := b.buildStreamSource(key, ownerAccountID, binding)
+		if src != nil {
+			b.globalStreamSources[key] = &managedStreamSource{
+				key:            key,
+				ownerAccountID: ownerAccountID,
+				workspaces:     map[string]struct{}{workspaceID: {}},
+				source:         src,
+			}
+			toStart = append(toStart, src)
+		}
+	}
+	b.streamSourceMu.Unlock()
+
+	for _, src := range toStop {
+		src.Stop()
+	}
+	for _, src := range toStart {
+		src.Start(context.Background())
+	}
+}
+
+func (b *Bot) buildStreamSource(sourceKey, ownerAccountID string, binding store.WorkspaceBinding) streamsource.ChatSource {
+	if binding.Platform == "twitch" {
+		if b.streamTokenClient == nil || strings.TrimSpace(b.cfg.TwitchClientID) == "" || ownerAccountID == "" {
+			return nil
+		}
+		return streamsource.NewTwitchEventSubSource(streamsource.TwitchConfig{
+			WorkspaceID:       "global:" + sourceKey,
+			SessionKey:        session.StreamSessionKey("global", sourceKey),
+			BroadcasterUserID: strings.TrimSpace(binding.ExternalID),
+			ExpectedUserID:    ownerAccountID,
+			TwitchClientID:    strings.TrimSpace(b.cfg.TwitchClientID),
+			TokenProvider:     b.streamTokenClient,
+			OnMessage: func(msg session.InboundMessage) {
+				b.dispatchGlobalStreamMessage(sourceKey, msg)
+			},
+			OnModeration: func(mod session.ModerationEvent) {
+				b.dispatchGlobalStreamModeration(sourceKey, mod)
+			},
+			Logger: b.logger,
+			Now:    func() time.Time { return b.nowFn() },
+		})
+	}
+	return nil
+}
+
+func (b *Bot) subscribedWorkspacesForSource(sourceKey string) []string {
+	b.streamSourceMu.Lock()
+	ms := b.globalStreamSources[sourceKey]
+	var wsIDs []string
+	if ms != nil {
+		wsIDs = make([]string, 0, len(ms.workspaces))
+		for wsID := range ms.workspaces {
+			wsIDs = append(wsIDs, wsID)
+		}
+	}
+	b.streamSourceMu.Unlock()
+	return wsIDs
+}
+
+func (b *Bot) dispatchGlobalStreamMessage(sourceKey string, msg session.InboundMessage) {
+	if b == nil || sourceKey == "" || b.shuttingDown.Load() {
+		return
+	}
+	wsIDs := b.subscribedWorkspacesForSource(sourceKey)
+	if len(wsIDs) == 0 {
+		return
+	}
+	b.touchActivity()
+
+	wsSet := make(map[string]struct{}, len(wsIDs))
+	for _, id := range wsIDs {
+		wsSet[id] = struct{}{}
+	}
+	b.streamMu.Lock()
+	targets := make([]*managedStreamSession, 0, len(wsIDs))
+	for _, ms := range b.streamSessions {
+		if _, ok := wsSet[ms.workspaceID]; ok {
+			targets = append(targets, ms)
+		}
+	}
+	b.streamMu.Unlock()
+
+	enqCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	for _, target := range targets {
+		scoped := msg
+		scoped.WorkspaceID = target.workspaceID
+		scoped.SessionKey = session.StreamSessionKey(target.workspaceID, target.sessionID)
+		target.reading.Enqueue(enqCtx, scoped)
+	}
+}
+
+func (b *Bot) dispatchGlobalStreamModeration(sourceKey string, mod session.ModerationEvent) {
+	if b == nil || sourceKey == "" {
+		return
+	}
+	wsIDs := b.subscribedWorkspacesForSource(sourceKey)
+	if len(wsIDs) == 0 {
+		return
+	}
+	wsSet := make(map[string]struct{}, len(wsIDs))
+	for _, id := range wsIDs {
+		wsSet[id] = struct{}{}
+	}
+	b.streamMu.Lock()
+	targets := make([]*managedStreamSession, 0, len(wsIDs))
+	for _, ms := range b.streamSessions {
+		if _, ok := wsSet[ms.workspaceID]; ok {
+			targets = append(targets, ms)
+		}
+	}
+	b.streamMu.Unlock()
+
+	for _, target := range targets {
+		scoped := mod
+		scoped.SessionKey = session.StreamSessionKey(target.workspaceID, target.sessionID)
+		target.reading.ApplyModeration(scoped)
+	}
+}
+
+func (b *Bot) stopWorkspaceSourcesIfGen(workspaceID string, expectedGen uint64, clearDemand bool) {
+	if b == nil || workspaceID == "" {
+		return
+	}
+	var toStop []streamsource.ChatSource
+	b.streamSourceMu.Lock()
+	if b.shuttingDown.Load() || b.sourceGen[workspaceID] != expectedGen || (!clearDemand && b.workspaceDemand[workspaceID]) {
+		b.streamSourceMu.Unlock()
+		return
+	}
+	if clearDemand {
+		b.workspaceDemand[workspaceID] = false
+	}
+	if t := b.sourceStopTimers[workspaceID]; t != nil {
+		t.Stop()
+		delete(b.sourceStopTimers, workspaceID)
+	}
+	for key, ms := range b.globalStreamSources {
+		if _, attached := ms.workspaces[workspaceID]; !attached {
+			continue
+		}
+		delete(ms.workspaces, workspaceID)
+		if len(ms.workspaces) == 0 {
+			delete(b.globalStreamSources, key)
+			toStop = append(toStop, ms.source)
+		}
+	}
+	b.streamSourceMu.Unlock()
+
+	for _, src := range toStop {
+		src.Stop()
+	}
+}
+
+func (b *Bot) stopWorkspaceSources(workspaceID string) {
+	if b == nil || workspaceID == "" {
+		return
+	}
+	var toStop []streamsource.ChatSource
+	b.streamSourceMu.Lock()
+	b.sourceGen[workspaceID]++
+	b.workspaceDemand[workspaceID] = false
+	if t := b.sourceStopTimers[workspaceID]; t != nil {
+		t.Stop()
+		delete(b.sourceStopTimers, workspaceID)
+	}
+	for key, ms := range b.globalStreamSources {
+		if _, attached := ms.workspaces[workspaceID]; !attached {
+			continue
+		}
+		delete(ms.workspaces, workspaceID)
+		if len(ms.workspaces) == 0 {
+			delete(b.globalStreamSources, key)
+			toStop = append(toStop, ms.source)
+		}
+	}
+	b.streamSourceMu.Unlock()
+
+	for _, src := range toStop {
+		src.Stop()
+	}
+}
+
+func (b *Bot) stopAllStreamSources() {
+	if b == nil {
+		return
+	}
+	var toStop []streamsource.ChatSource
+	b.streamSourceMu.Lock()
+	for wsID, t := range b.sourceStopTimers {
+		if t != nil {
+			t.Stop()
+		}
+		delete(b.sourceStopTimers, wsID)
+	}
+	for wsID := range b.workspaceDemand {
+		b.workspaceDemand[wsID] = false
+		b.sourceGen[wsID]++
+	}
+	for key, ms := range b.globalStreamSources {
+		toStop = append(toStop, ms.source)
+		delete(b.globalStreamSources, key)
+	}
+	b.streamSourceMu.Unlock()
+
+	var wg sync.WaitGroup
+	for _, src := range toStop {
+		wg.Add(1)
+		go func(s streamsource.ChatSource) {
+			defer wg.Done()
+			s.Stop()
+		}(src)
+	}
+	wg.Wait()
+}
+
+func (b *Bot) workspaceSourceStatuses(workspaceID string) []streamsource.SourceStatus {
+	if b == nil || workspaceID == "" {
+		return nil
+	}
+	b.streamSourceMu.Lock()
+	var sources []streamsource.ChatSource
+	for _, ms := range b.globalStreamSources {
+		if _, attached := ms.workspaces[workspaceID]; attached {
+			sources = append(sources, ms.source)
+		}
+	}
+	b.streamSourceMu.Unlock()
+
+	statuses := make([]streamsource.SourceStatus, 0, len(sources))
+	for _, src := range sources {
+		statuses = append(statuses, src.Status())
+	}
+	slices.SortFunc(statuses, func(a, b streamsource.SourceStatus) int {
+		if a.Platform != b.Platform {
+			return strings.Compare(a.Platform, b.Platform)
+		}
+		return strings.Compare(a.ExternalID, b.ExternalID)
+	})
+	return statuses
 }
 
 func (b *Bot) syncStreamDemand(ms *managedStreamSession, clientCount int) {

@@ -63,6 +63,12 @@ func newES256SyncSigner(rawPEM string) (*es256SyncSigner, error) {
 }
 
 func (s *es256SyncSigner) Sign(now time.Time, subject string) (string, error) {
+	return s.SignWithBodyHash(now, subject, "")
+}
+
+// SignWithBodyHash signs a 60s ES256 bot-to-Web JWT optionally bound to the SHA-256 hex digest
+// of the exact raw request body via the `bh` claim (H-2).
+func (s *es256SyncSigner) SignWithBodyHash(now time.Time, subject, bodySHA256Hex string) (string, error) {
 	if s == nil || s.key == nil {
 		return "", errors.New("sync signer not configured")
 	}
@@ -94,6 +100,7 @@ func (s *es256SyncSigner) Sign(now time.Time, subject string) (string, error) {
 		Iat int64  `json:"iat"`
 		Exp int64  `json:"exp"`
 		Jti string `json:"jti"`
+		BH  string `json:"bh,omitempty"`
 	}{
 		Iss: webSyncJWTIssuer,
 		Aud: webSyncJWTAudience,
@@ -101,6 +108,7 @@ func (s *es256SyncSigner) Sign(now time.Time, subject string) (string, error) {
 		Iat: now.Unix(),
 		Exp: now.Add(webSyncJWTTTL).Unix(),
 		Jti: hex.EncodeToString(jtiBytes[:]),
+		BH:  strings.TrimSpace(bodySHA256Hex),
 	})
 	if err != nil {
 		return "", err
