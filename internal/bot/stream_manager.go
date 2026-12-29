@@ -2,6 +2,8 @@ package bot
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"log/slog"
 	"slices"
@@ -241,10 +243,16 @@ func applyWorkspacePolicyJSON(pol *session.QueuePolicy, raw string) {
 }
 
 type managedStreamSource struct {
-	key            string
-	ownerAccountID string
-	workspaces     map[string]struct{}
-	source         streamsource.ChatSource
+	key               string
+	ownerAccountID    string
+	configFingerprint string
+	workspaces        map[string]struct{}
+	source            streamsource.ChatSource
+}
+
+func bindingConfigFingerprint(raw string) string {
+	sum := sha256.Sum256([]byte(strings.TrimSpace(raw)))
+	return hex.EncodeToString(sum[:])
 }
 
 func (b *Bot) handleOBSClientCountChanged(change obs.SessionClientChange) {
@@ -388,8 +396,13 @@ func (b *Bot) reconcileWorkspaceSourcesWithGen(ctx context.Context, workspaceID 
 		if !binding.Enabled || binding.Role != "source" {
 			continue
 		}
-		if binding.Platform == "twitch" && strings.TrimSpace(binding.ExternalID) != "" {
-			desired["twitch:"+strings.TrimSpace(binding.ExternalID)] = binding
+		extID := strings.TrimSpace(binding.ExternalID)
+		if extID == "" {
+			continue
+		}
+		switch binding.Platform {
+		case "twitch", "youtube":
+			desired[binding.Platform+":"+extID] = binding
 		}
 	}
 
@@ -417,8 +430,9 @@ func (b *Bot) reconcileWorkspaceSourcesWithGen(ctx context.Context, workspaceID 
 		}
 	}
 
-	// Attach or create global per-broadcaster source (strictly <= 1 WS/broadcaster across process, #1).
+	// Attach or create global per-broadcaster source (strictly <= 1 WS/poller per broadcaster, #1).
 	for key, binding := range desired {
+		cfgFP := bindingConfigFingerprint(binding.ConfigJSON)
 		if existing, exists := b.globalStreamSources[key]; exists {
 			if existing.ownerAccountID != ownerAccountID {
 				// Refuse cross-tenant attach to another owner's active broadcaster source (#1).
@@ -428,16 +442,38 @@ func (b *Bot) reconcileWorkspaceSourcesWithGen(ctx context.Context, workspaceID 
 				)
 				continue
 			}
+			// If config_json changed (e.g. broadcaster added/rotated a BYO YouTube API key),
+			// recreate the source cleanly while preserving all attached workspaces for this owner.
+			if existing.configFingerprint != cfgFP {
+				wsSet := existing.workspaces
+				wsSet[workspaceID] = struct{}{}
+				toStop = append(toStop, existing.source)
+				src := b.buildStreamSource(key, ownerAccountID, binding)
+				if src != nil {
+					b.globalStreamSources[key] = &managedStreamSource{
+						key:               key,
+						ownerAccountID:    ownerAccountID,
+						configFingerprint: cfgFP,
+						workspaces:        wsSet,
+						source:            src,
+					}
+					toStart = append(toStart, src)
+				} else {
+					delete(b.globalStreamSources, key)
+				}
+				continue
+			}
 			existing.workspaces[workspaceID] = struct{}{}
 			continue
 		}
 		src := b.buildStreamSource(key, ownerAccountID, binding)
 		if src != nil {
 			b.globalStreamSources[key] = &managedStreamSource{
-				key:            key,
-				ownerAccountID: ownerAccountID,
-				workspaces:     map[string]struct{}{workspaceID: {}},
-				source:         src,
+				key:               key,
+				ownerAccountID:    ownerAccountID,
+				configFingerprint: cfgFP,
+				workspaces:        map[string]struct{}{workspaceID: {}},
+				source:            src,
 			}
 			toStart = append(toStart, src)
 		}
@@ -452,8 +488,27 @@ func (b *Bot) reconcileWorkspaceSourcesWithGen(ctx context.Context, workspaceID 
 	}
 }
 
+func parseYouTubeBindingConfig(raw string) (apiKey string, googleAccountID string) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" || trimmed == "{}" {
+		return "", ""
+	}
+	var obj map[string]any
+	if err := json.Unmarshal([]byte(trimmed), &obj); err != nil {
+		return "", ""
+	}
+	if v, ok := obj["api_key"].(string); ok {
+		apiKey = strings.TrimSpace(v)
+	}
+	if v, ok := obj["google_account_id"].(string); ok {
+		googleAccountID = strings.TrimSpace(v)
+	}
+	return apiKey, googleAccountID
+}
+
 func (b *Bot) buildStreamSource(sourceKey, ownerAccountID string, binding store.WorkspaceBinding) streamsource.ChatSource {
-	if binding.Platform == "twitch" {
+	switch binding.Platform {
+	case "twitch":
 		if b.streamTokenClient == nil || strings.TrimSpace(b.cfg.TwitchClientID) == "" || ownerAccountID == "" {
 			return nil
 		}
@@ -464,6 +519,35 @@ func (b *Bot) buildStreamSource(sourceKey, ownerAccountID string, binding store.
 			ExpectedUserID:    ownerAccountID,
 			TwitchClientID:    strings.TrimSpace(b.cfg.TwitchClientID),
 			TokenProvider:     b.streamTokenClient,
+			OnMessage: func(msg session.InboundMessage) {
+				b.dispatchGlobalStreamMessage(sourceKey, msg)
+			},
+			OnModeration: func(mod session.ModerationEvent) {
+				b.dispatchGlobalStreamModeration(sourceKey, mod)
+			},
+			Logger: b.logger,
+			Now:    func() time.Time { return b.nowFn() },
+		})
+
+	case "youtube":
+		apiKey, googleAccountID := parseYouTubeBindingConfig(binding.ConfigJSON)
+		if apiKey == "" && (b.streamTokenClient == nil || ownerAccountID == "") {
+			return nil
+		}
+		budget := b.cfg.YouTubeDailyQuotaBudget
+		if b.cfg.YouTubeSharedQuotaDisabled {
+			budget = -1
+		}
+		return streamsource.NewYouTubeLiveChatSource(streamsource.YouTubeConfig{
+			WorkspaceID:      "global:" + sourceKey,
+			SessionKey:       session.StreamSessionKey("global", sourceKey),
+			ExternalID:       strings.TrimSpace(binding.ExternalID),
+			ExpectedUserID:   ownerAccountID,
+			GoogleAccountID:  googleAccountID,
+			APIKey:           apiKey,
+			TokenProvider:    b.streamTokenClient,
+			QuotaStore:       b.store,
+			DailyQuotaBudget: budget,
 			OnMessage: func(msg session.InboundMessage) {
 				b.dispatchGlobalStreamMessage(sourceKey, msg)
 			},

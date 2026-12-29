@@ -36,7 +36,7 @@ export default defineHandler(async (event) => {
         typeof body.provider_account_id === "string" && body.provider_account_id.trim().length > 0
             ? body.provider_account_id.trim()
             : undefined;
-    if (!accountId && !providerAccountId) {
+    if (body.provider !== "google" && !accountId && !providerAccountId) {
         throw new HTTPError({
             status: 400,
             message: "account_id or provider_account_id is required.",

@@ -17,6 +17,14 @@ type AudioCacheBatchStore interface {
 	PutAudioCacheBatch(ctx context.Context, entries []AudioCacheEntry, maxBytes int64) error
 }
 
+// AudioCacheKeyHintStore is an optional extension implemented by *Store providing zero-I/O O(1)
+// in-memory L1 membership hints for prosody-safe sentence-terminal splitting (H6) and L1 eviction
+// counters for future L2 re-evaluation telemetry (C8).
+type AudioCacheKeyHintStore interface {
+	HasKnownCacheKey(cacheKey string) bool
+	AudioCacheEvictions() int64
+}
+
 // ConfigStore abstracts voicett.db guild settings, user preferences, dictionary,
 // speaker catalog, and active session persistence.
 type ConfigStore interface {
@@ -94,10 +102,11 @@ type WorkspaceStore interface {
 }
 
 var (
-	_ AudioCacheStore      = (*Store)(nil)
-	_ AudioCacheBatchStore = (*Store)(nil)
-	_ ConfigStore          = (*Store)(nil)
-	_ TelemetryStore       = (*Store)(nil)
-	_ SpeakerActivityStore = (*Store)(nil)
-	_ WorkspaceStore       = (*Store)(nil)
+	_ AudioCacheStore        = (*Store)(nil)
+	_ AudioCacheBatchStore   = (*Store)(nil)
+	_ AudioCacheKeyHintStore = (*Store)(nil)
+	_ ConfigStore            = (*Store)(nil)
+	_ TelemetryStore         = (*Store)(nil)
+	_ SpeakerActivityStore   = (*Store)(nil)
+	_ WorkspaceStore         = (*Store)(nil)
 )

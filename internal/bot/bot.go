@@ -100,19 +100,21 @@ type ResidencyConfig struct {
 
 // Config configures the private TTS bot module (`tts`).
 type Config struct {
-	Token                    string
-	DataDir                  string
-	PublicBaseURL            string
-	WebSyncSigningPrivateKey string
-	TwitchClientID           string
-	OwnerGuildID             snowflake.ID
-	DisableJoinPrewarm       bool
-	DisableTypingPrewarm     bool
-	Voicevox                 VoicevoxConfig
-	OpenJTalk                OpenJTalkConfig
-	Chibi                    ChibiConfig
-	Residency                ResidencyConfig
-	LogLevel                 slog.Level
+	Token                      string
+	DataDir                    string
+	PublicBaseURL              string
+	WebSyncSigningPrivateKey   string
+	TwitchClientID             string
+	YouTubeDailyQuotaBudget    int
+	YouTubeSharedQuotaDisabled bool
+	OwnerGuildID               snowflake.ID
+	DisableJoinPrewarm         bool
+	DisableTypingPrewarm       bool
+	Voicevox                   VoicevoxConfig
+	OpenJTalk                  OpenJTalkConfig
+	Chibi                      ChibiConfig
+	Residency                  ResidencyConfig
+	LogLevel                   slog.Level
 }
 
 // Bot implements the private owner VC reader module (`tts`) supporting built-in Open JTalk,
@@ -365,21 +367,27 @@ func buildSpeechStack(
 	if chibiSup := chibi.Supervisor(); chibiSup != nil {
 		chibiMetrics = chibiSup
 	}
+	var audioCacheEvictionsFn func() int64
+	if hs, ok := audioStore.(store.AudioCacheKeyHintStore); ok {
+		audioCacheEvictionsFn = hs.AudioCacheEvictions
+	}
 	telemetry := speech.NewTelemetryCollector(speech.TelemetryCollectorConfig{
-		Store:            telStore,
-		Residency:        residency,
-		VoicevoxMetrics:  vvMetrics,
-		OpenJTalkMetrics: ojtMetrics,
-		ChibiMetrics:     chibiMetrics,
-		Logger:           l,
-		OnFlush:          onTelFlush,
-		OnDailyPrune:     onTelDailyPrune,
+		Store:               telStore,
+		Residency:           residency,
+		VoicevoxMetrics:     vvMetrics,
+		OpenJTalkMetrics:    ojtMetrics,
+		ChibiMetrics:        chibiMetrics,
+		AudioCacheEvictions: audioCacheEvictionsFn,
+		Logger:              l,
+		OnFlush:             onTelFlush,
+		OnDailyPrune:        onTelDailyPrune,
 	})
 	routerOpts := []speech.RouterOption{speech.WithRouterTelemetry(telemetry)}
 	if rescaler, ok := sharedEnc.(speech.OpusRescaler); ok {
 		routerOpts = append(routerOpts, speech.WithRouterOpusRescaler(rescaler))
 	}
 	router := speech.NewRouter(audioStore, l, routerOpts, ojt, chibi, vv)
+	telemetry.SetSentenceSplitHitsFunc(router.SentenceSplitHits)
 	dictCache := speech.NewDictCache(configStore, l)
 	pipeline := speech.NewPipeline(router, l)
 

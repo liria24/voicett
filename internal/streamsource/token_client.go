@@ -86,7 +86,7 @@ func NewTokenClient(cfg TokenClientConfig) *TokenClient {
 
 type tokenRefreshRequest struct {
 	Provider          string `json:"provider"`
-	ProviderAccountID string `json:"provider_account_id"`
+	ProviderAccountID string `json:"provider_account_id,omitempty"`
 	ExpectedUserID    string `json:"expected_user_id"`
 	Force             bool   `json:"force"`
 }
@@ -107,8 +107,10 @@ func tokenCacheKey(provider, expectedUserID, providerAccountID string) string {
 }
 
 // GetAccessToken returns a fresh access token scoped to (provider, expectedUserID, providerAccountID),
-// cached until 5 minutes before expiry unless force=true. Uses detached singleflight contexts so one
-// caller's cancellation never breaks sibling callers (#5) and enforces owner binding (#1).
+// cached until 5 minutes before expiry unless force=true. For Google/YouTube bindings, providerAccountID
+// may be empty so Workers resolves the owning user's linked Google account via expected_user_id.
+// Uses detached singleflight contexts so one caller's cancellation never breaks sibling callers (#5)
+// and enforces owner binding (#1).
 func (c *TokenClient) GetAccessToken(ctx context.Context, provider, providerAccountID, expectedUserID string, force bool) (AccessToken, error) {
 	if c == nil || c.signer == nil || c.endpoint == "" {
 		return AccessToken{}, ErrTokenClientUnconfigured
@@ -116,8 +118,11 @@ func (c *TokenClient) GetAccessToken(ctx context.Context, provider, providerAcco
 	provider = strings.ToLower(strings.TrimSpace(provider))
 	providerAccountID = strings.TrimSpace(providerAccountID)
 	expectedUserID = strings.TrimSpace(expectedUserID)
-	if (provider != "twitch" && provider != "google") || providerAccountID == "" || expectedUserID == "" {
-		return AccessToken{}, errors.New("streamsource: invalid provider, provider_account_id, or expected_user_id")
+	if (provider != "twitch" && provider != "google") || expectedUserID == "" {
+		return AccessToken{}, errors.New("streamsource: invalid provider or expected_user_id")
+	}
+	if provider == "twitch" && providerAccountID == "" {
+		return AccessToken{}, errors.New("streamsource: twitch requires provider_account_id")
 	}
 
 	cacheKey := tokenCacheKey(provider, expectedUserID, providerAccountID)
@@ -195,7 +200,7 @@ func (c *TokenClient) storeCached(key string, startEpoch uint64, tok AccessToken
 	if c.invalidationEpoch[key] != startEpoch {
 		return
 	}
-	if existing, ok := c.cache[key]; ok && existing.TokenVersion > tok.TokenVersion {
+	if existing, ok := c.cache[key]; ok && existing.AccountID != "" && existing.AccountID == tok.AccountID && existing.TokenVersion > tok.TokenVersion {
 		return
 	}
 	if len(c.cache) >= maxCachedStreamTokens {
@@ -275,10 +280,15 @@ func (c *TokenClient) fetchFromWorkers(ctx context.Context, provider, providerAc
 		return AccessToken{}, errors.New("streamsource: refresh response missing access_token")
 	}
 
+	resolvedProviderAccountID := strings.TrimSpace(parsed.ProviderAccountID)
+	if resolvedProviderAccountID == "" {
+		resolvedProviderAccountID = providerAccountID
+	}
+
 	return AccessToken{
 		AccountID:         strings.TrimSpace(parsed.AccountID),
 		Provider:          provider,
-		ProviderAccountID: providerAccountID,
+		ProviderAccountID: resolvedProviderAccountID,
 		AccessToken:       strings.TrimSpace(parsed.AccessToken),
 		ExpiresAt:         time.Unix(parsed.ExpiresAt, 0).UTC(),
 		Scopes:            strings.TrimSpace(parsed.Scopes),

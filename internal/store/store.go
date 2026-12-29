@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/liria24/voicett/internal/pagecache"
@@ -63,6 +64,7 @@ type Store struct {
 	knownCacheKeys       map[[16]byte]uint16
 	knownCacheEntries    int
 	maxAudioCacheEntries int
+	audioCacheEvictions  atomic.Int64
 
 	cacheReady      chan struct{}
 	cacheErr        error

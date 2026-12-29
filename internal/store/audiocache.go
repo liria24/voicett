@@ -20,7 +20,8 @@ const (
 	// AudioCacheDecayHalfLife halves an entry's frequency score every 24 hours without hits.
 	AudioCacheDecayHalfLife = 24 * time.Hour
 	// MaxAudioCacheEntries caps the number of rows in audio_cache so the in-memory 16-byte prefix
-	// existence filter stays strictly bounded (~6.6 MiB) while letting the 256 MiB cache hold short phrases.
+	// existence filter stays strictly bounded (~10-12 MiB with map bucket overhead) while letting the
+	// 256 MiB cache hold short phrases.
 	MaxAudioCacheEntries = 262144
 
 	audioCacheTouchThrottle    = 5 * time.Minute
@@ -108,6 +109,43 @@ func (s *Store) hasKnownCacheKey(cacheKey string) bool {
 	ok := s.knownCacheKeys[p] > 0
 	s.cacheKeysMu.RUnlock()
 	return ok
+}
+
+// HasKnownCacheKey reports in O(1) without SQLite I/O whether cacheKey's 16-byte prefix is
+// currently present in the in-memory L1 audio cache index (H6). Returns false without blocking
+// while async audio_cache.db initialization is still in progress (Sleep-Safe).
+func (s *Store) HasKnownCacheKey(cacheKey string) bool {
+	if s == nil || cacheKey == "" {
+		return false
+	}
+	select {
+	case <-s.cacheReady:
+		if s.cacheErr != nil {
+			return false
+		}
+	default:
+		return false
+	}
+	return s.hasKnownCacheKey(cacheKey)
+}
+
+// KnownAudioCacheEntries returns the current in-memory tracked L1 entry count without SQLite I/O.
+func (s *Store) KnownAudioCacheEntries() int {
+	if s == nil {
+		return 0
+	}
+	s.cacheKeysMu.RLock()
+	n := s.knownCacheEntries
+	s.cacheKeysMu.RUnlock()
+	return n
+}
+
+// AudioCacheEvictions returns the cumulative count of L1 entries evicted since process boot (C8).
+func (s *Store) AudioCacheEvictions() int64 {
+	if s == nil {
+		return 0
+	}
+	return s.audioCacheEvictions.Load()
 }
 
 func (s *Store) addKnownCacheKeyLocked(cacheKey string) {
@@ -419,6 +457,9 @@ func (s *Store) putAudioCacheBatch(ctx context.Context, entries []AudioCacheEntr
 		return err
 	}
 
+	if len(evictedKeys) > 0 {
+		s.audioCacheEvictions.Add(int64(len(evictedKeys)))
+	}
 	s.cacheKeysMu.Lock()
 	for _, k := range insertedKeys {
 		s.addKnownCacheKeyLocked(k)
@@ -552,6 +593,9 @@ func (s *Store) updateInMemoryCacheState(
 	touches map[string]pendingCacheTouch,
 	evictedKeys []string,
 ) {
+	if len(evictedKeys) > 0 {
+		s.audioCacheEvictions.Add(int64(len(evictedKeys)))
+	}
 	s.cacheKeysMu.Lock()
 	if insertedNew {
 		s.addKnownCacheKeyLocked(cacheKey)

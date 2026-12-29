@@ -50,13 +50,14 @@ type Router struct {
 	flightsMu sync.Mutex
 	flights   map[string]*streamFlight
 
-	inFlightMu     sync.RWMutex
-	inFlightWrites map[string]inFlightWrite
-	writeSeq       uint64
-	cacheWriteCh   chan cacheWriteJob
-	closed         atomic.Bool
-	shutdownOnce   sync.Once
-	writeWG        sync.WaitGroup
+	inFlightMu        sync.RWMutex
+	inFlightWrites    map[string]inFlightWrite
+	writeSeq          uint64
+	cacheWriteCh      chan cacheWriteJob
+	closed            atomic.Bool
+	shutdownOnce      sync.Once
+	writeWG           sync.WaitGroup
+	sentenceSplitHits atomic.Int64
 }
 
 // RouterOption customizes Router.
@@ -253,6 +254,7 @@ type resolvedRoute struct {
 	cacheKey      string
 	textHash      string
 	useStream     bool
+	boosted       bool
 	shouldCache   bool
 	rescaleAfter  bool
 	frameRescaler OpusFrameRescaler
@@ -453,6 +455,7 @@ func (r *Router) buildMissRoute(ctx context.Context, in *routeInput) routeDecisi
 		provider:      in.provider,
 		isStreamProv:  in.isStreamProv,
 		useStream:     useStream,
+		boosted:       in.boosted,
 		guildID:       in.guildID,
 		start:         in.start,
 		now:           in.now,
@@ -484,6 +487,26 @@ func (r *Router) buildMissRoute(ctx context.Context, in *routeInput) routeDecisi
 	return routeDecision{route: route}
 }
 
+// SentenceSplitHits returns the cumulative count of multi-sentence buffered syntheses that
+// reused >= 1 confirmed L1 cached sentence via prosody-safe terminal splitting (H6).
+func (r *Router) SentenceSplitHits() int64 {
+	if r == nil {
+		return 0
+	}
+	return r.sentenceSplitHits.Load()
+}
+
+// AudioCacheEvictions returns cumulative L1 audio cache evictions reported by the backing store (C8).
+func (r *Router) AudioCacheEvictions() int64 {
+	if r == nil || r.store == nil {
+		return 0
+	}
+	if hs, ok := r.store.(store.AudioCacheKeyHintStore); ok {
+		return hs.AudioCacheEvictions()
+	}
+	return 0
+}
+
 // Synthesize resolves cache first (never waking voicevox-go on cache hit), coalesces concurrent
 // identical misses across guilds via waiter-refcounted singleflight, shares canonical vol100
 // entries across guilds via fast in-process Opus rescaling, and persists eligible results.
@@ -494,6 +517,18 @@ func (r *Router) Synthesize(ctx context.Context, req SynthesisRequest) ([]byte, 
 	}
 	if dec.hit {
 		return dec.cachedBlob, true, nil
+	}
+	if dec.route.norm.PreferBuffered && !dec.route.boosted {
+		if blob, allHits, handled, sErr := r.trySentenceSplitL1Synthesize(ctx, dec.route); sErr != nil {
+			if ctx.Err() != nil {
+				return nil, false, sErr
+			}
+			r.logger.Warn("sentence-split L1 synthesis failed; falling back to single-pass synthesis",
+				slog.String("provider", dec.route.norm.Provider),
+			)
+		} else if handled {
+			return blob, allHits, nil
+		}
 	}
 	return r.synthesizeBufferedRoute(ctx, dec.route)
 }
@@ -518,6 +553,24 @@ func (r *Router) SynthesizeStream(ctx context.Context, req SynthesisRequest) (Op
 	}
 
 	route := dec.route
+	if route.norm.PreferBuffered && !route.boosted {
+		if blob, allHits, handled, sErr := r.trySentenceSplitL1Synthesize(ctx, route); sErr != nil {
+			if ctx.Err() != nil {
+				if route.frameRescaler != nil {
+					route.frameRescaler.Close()
+				}
+				return nil, false, sErr
+			}
+			r.logger.Warn("sentence-split L1 stream synthesis failed; falling back to single-pass synthesis",
+				slog.String("provider", route.norm.Provider),
+			)
+		} else if handled {
+			if route.frameRescaler != nil {
+				route.frameRescaler.Close()
+			}
+			return newReadyOpusStream(blob, route.start), allHits, nil
+		}
+	}
 	f, joined, err := r.acquireStreamFlight(ctx, route)
 	if err != nil {
 		if route.frameRescaler != nil {
@@ -542,6 +595,119 @@ func (r *Router) SynthesizeStream(ctx context.Context, req SynthesisRequest) (Op
 		return newStreamingRescaleStream(ctx, rd, route.frameRescaler, follower, onLeaderErr), joined, nil
 	}
 	return newFlightStreamReader(r, ctx, route.flightKey, f, follower), joined, nil
+}
+
+func (r *Router) hasKnownSegmentL1(cacheKey string) bool {
+	if cacheKey == "" {
+		return false
+	}
+	if r.cacheWriteCh != nil {
+		r.inFlightMu.RLock()
+		pending, ok := r.inFlightWrites[cacheKey]
+		r.inFlightMu.RUnlock()
+		if ok && len(pending.blob) > 0 {
+			return true
+		}
+	}
+	if r.store != nil {
+		if hs, ok := r.store.(store.AudioCacheKeyHintStore); ok {
+			return hs.HasKnownCacheKey(cacheKey)
+		}
+	}
+	return false
+}
+
+// trySentenceSplitL1Synthesize implements H6: splits strictly on sentence-terminal boundaries ONLY
+// when at least one segment is already a confirmed L1 cache hit (checked via zero-I/O O(1) prefix
+// hints), synthesizing missed segments independently (warming L1) and joining canonical Opus blobs
+// with 12 DTX silence frames (240ms) between sentences.
+func (r *Router) trySentenceSplitL1Synthesize(ctx context.Context, route resolvedRoute) ([]byte, bool, bool, error) {
+	if r.store == nil {
+		return nil, false, false, nil
+	}
+	segments := SplitSentenceTerminal(route.norm.Text)
+	if len(segments) < 2 {
+		return nil, false, false, nil
+	}
+
+	type segSpec struct {
+		req      SynthesisRequest
+		cacheKey string
+	}
+	specs := make([]segSpec, len(segments))
+	hitHints := 0
+	for i, segText := range segments {
+		segReq := route.synthReq
+		segReq.Text = segText
+		segReq.PreferBuffered = true
+		segReq.SpeedBoostMultiplier = 1.0
+		segReq = NormalizeRequest(segReq)
+		segKey, _ := CacheKeyV3(segReq)
+		specs[i] = segSpec{req: segReq, cacheKey: segKey}
+		if r.hasKnownSegmentL1(segKey) {
+			hitHints++
+		}
+	}
+	// Strict H6 invariant: never split when 0 segments are confirmed in L1.
+	if hitHints == 0 {
+		return nil, false, false, nil
+	}
+
+	blobs := make([][]byte, 0, len(specs))
+	allHits := true
+	anyHit := false
+	for _, spec := range specs {
+		// Look up L1 directly without recording per-segment telemetry so one logical utterance
+		// does not inflate request/hit counts.
+		if cachedBlob, ok := r.lookupCache(ctx, spec.cacheKey, route.now); ok {
+			anyHit = true
+			blobs = append(blobs, cachedBlob)
+			continue
+		}
+		segDec, err := r.resolveCacheOrRoute(ctx, spec.req, false)
+		if err != nil {
+			return nil, false, false, err
+		}
+		if segDec.hit {
+			anyHit = true
+			blobs = append(blobs, segDec.cachedBlob)
+			continue
+		}
+		segBlob, coalescedHit, err := r.synthesizeBufferedRoute(ctx, segDec.route)
+		if err != nil {
+			return nil, false, false, err
+		}
+		if coalescedHit {
+			anyHit = true
+		} else {
+			allHits = false
+		}
+		blobs = append(blobs, segBlob)
+	}
+
+	joined, err := JoinLE32OpusWithSilence(blobs, sentenceSplitSilenceFrames)
+	if err != nil {
+		return nil, false, false, err
+	}
+	if anyHit {
+		r.sentenceSplitHits.Add(1)
+	}
+	outBlob := joined
+	outHit := allHits
+	if route.rescaleAfter {
+		rescaled, hit, rErr := r.rescaleOrFallbackDirect(ctx, route, joined, allHits)
+		if rErr != nil {
+			return nil, false, false, rErr
+		}
+		outBlob = rescaled
+		outHit = hit
+	}
+	if outHit {
+		// Record a single logical cache hit for the full joined utterance when every segment hit L1
+		// and any optional volume rescale succeeded without falling back to direct synthesis.
+		r.telemetry.RecordForGuild(route.guildID, route.norm.Provider, true, nil, r.nowFn().Sub(route.start).Milliseconds(), nil, outBlob)
+	}
+	return outBlob, outHit, true, nil
 }
 
 func (r *Router) synthesizeBufferedRoute(ctx context.Context, route resolvedRoute) ([]byte, bool, error) {
