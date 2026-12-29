@@ -174,7 +174,7 @@ func TestVoicevoxSupervisorEnvAllowlistAndPrivilegeConfig(t *testing.T) {
 		"VV_LAZY_CACHE_DIR=/var/cache/voicevox/models",
 		"VV_LAZY_CACHE_MAX_MB=1200",
 		"VV_ACQUIRE_WAIT_TIMEOUT=6s",
-		"VV_CPU_NUM_THREADS=2",
+		"VV_CPU_NUM_THREADS=4",
 		"VV_BASE_SLOTS=1",
 		"VV_MAX_SLOTS=5",
 		"VV_BASE_IDLE_TTL=2m0s",
@@ -188,7 +188,7 @@ func TestVoicevoxSupervisorEnvAllowlistAndPrivilegeConfig(t *testing.T) {
 		"VV_CORE_ORT_ARENA=shared",
 		"VV_CORE_ARENA_SHRINK=true",
 		"VV_CORE_ORT_OPT_LEVEL=3",
-		"VV_CORE_GLOBAL_THREADS=0",
+		"VV_CORE_GLOBAL_THREADS=4",
 		"VV_CORE_TALK_ONLY=true",
 		"VV_CORE_LAZY_JTALK=true",
 		"VV_CORE_PURGE_JTALK_ON_EMPTY=true",
@@ -206,6 +206,18 @@ func TestVoicevoxSupervisorEnvAllowlistAndPrivilegeConfig(t *testing.T) {
 		}
 	}
 	assertCommandCredential(t, rootSup.buildCommand(nil, nil, false), true)
+
+	// Explicit low intra-op override (VOICEVOX_THREADS=2) in shared-weight mode disables global pool.
+	supIntra2 := NewVoicevoxSupervisor(VoicevoxSupervisorConfig{
+		BinaryPath: "/usr/local/bin/voicevox-go",
+		ThreadsSet: true,
+		Threads:    2,
+		euidFn:     func() int { return 0 },
+	}, nil)
+	envIntra2 := strings.Join(supIntra2.BuildChildEnv(false), "\n")
+	if !strings.Contains(envIntra2, "VV_CPU_NUM_THREADS=2") || !strings.Contains(envIntra2, "VV_CORE_GLOBAL_THREADS=0") {
+		t.Fatalf("expected explicit Threads=2 in shared-weight mode to emit VV_CPU_NUM_THREADS=2 and VV_CORE_GLOBAL_THREADS=0:\n%s", envIntra2)
+	}
 
 	// Legacy rollback mode (ConcurrentSessions=false) restores multi-worker c=1 defaults.
 	legacyOff := false

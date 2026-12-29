@@ -35,7 +35,7 @@ const (
 	DefaultVoicevoxStopGrace           = 3 * time.Second
 	DefaultVoicevoxLazyCacheMaxMB      = 1200
 	DefaultVoicevoxMaxRSSMB            = 1024
-	DefaultVoicevoxThreads             = 2
+	DefaultVoicevoxThreads             = 4
 	DefaultVoicevoxLegacyThreads       = 6
 	MaxVoicevoxThreads                 = 8
 	DefaultVoicevoxMaxConcurrency      = 4
@@ -277,10 +277,12 @@ func (s *VoicevoxSupervisor) BuildChildEnv(forDumpSpeakers bool) []string {
 			threads = s.cfg.defaultThreads()
 		}
 		globalThreads := threads
-		if concurrent || threads == 1 {
-			// In shared-weight concurrent mode (or Threads=1), global_threads=0 avoids global
-			// thread-pool contention and lets each parallel session use its own intra-op threads
-			// without background spin-wait overhead (C1).
+		if threads == 1 || (concurrent && s.cfg.ThreadsSet && threads <= 2) {
+			// Explicit low per-session intra-op overrides (e.g. VOICEVOX_THREADS=1 or 2 for dedicated
+			// livestream-only cost profiles) disable the global pool so each concurrent call uses exact
+			// per-session intra-op threads. Default shared-weight mode uses a 4-thread shared global pool
+			// (VV_CORE_GLOBAL_THREADS=4) so c=1 streaming maintains RTF < 0.6 with 0 underruns while c=4
+			// shares the same 4 threads without 4x4 thread oversubscription.
 			globalThreads = 0
 		}
 		extra = append(extra,
