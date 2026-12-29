@@ -46,11 +46,15 @@ const EMAIL_AND_PASSWORD_CONFIG = {
 };
 // C3 & H-4: Explicitly disable implicit email-based linking in Better Auth 1.7+ (`disableImplicitLinking: true`)
 // alongside empty `trustedProviders: []` so cross-provider email matches can never merge accounts.
+// `allowDifferentEmails: true` allows explicit `/link-social` between synthetic Twitch & Google emails
+// (`@users.twitch.invalid` <-> `@users.google.invalid`) while `databaseHooks.account.create.before`
+// blocks linking `discord` onto any Studio broadcaster account.
 const ACCOUNT_CONFIG = {
     accountLinking: {
         enabled: true,
         disableImplicitLinking: true,
         trustedProviders: [] as string[],
+        allowDifferentEmails: true,
     },
 };
 
@@ -368,6 +372,35 @@ export default defineAuth(({ request, requestOrigin }) => {
         databaseHooks: {
             account: {
                 create: {
+                    before: async (account) => {
+                        if (account.providerId === "discord") {
+                            const userId =
+                                typeof account.userId === "string" ? account.userId.trim() : "";
+                            if (userId) {
+                                const rawD1 = resolveRawD1Binding(runtimeEnv);
+                                if (!rawD1) {
+                                    throw new APIError("SERVICE_UNAVAILABLE", {
+                                        code: "AUTH_STORAGE_UNAVAILABLE",
+                                        message: "Database binding unavailable.",
+                                    });
+                                }
+                                const existing = await rawD1
+                                    .prepare(
+                                        "SELECT provider_id FROM account WHERE user_id = ? AND provider_id != 'discord' LIMIT 1",
+                                    )
+                                    .bind(userId)
+                                    .first<{ provider_id: string }>();
+                                if (existing) {
+                                    throw new APIError("FORBIDDEN", {
+                                        code: "DISCORD_LINK_DISALLOWED",
+                                        message:
+                                            "Discord cannot be linked to a Studio broadcaster account.",
+                                    });
+                                }
+                            }
+                        }
+                        return { data: account };
+                    },
                     after: async (account) => {
                         await sealStreamAccountTokensFromHook(account, request);
                     },
