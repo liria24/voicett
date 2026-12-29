@@ -7,6 +7,7 @@ import (
 	"os"
 	"runtime"
 	"runtime/debug"
+	"sync"
 	"time"
 
 	"github.com/disgoorg/disgo"
@@ -15,6 +16,7 @@ import (
 	"github.com/disgoorg/disgo/discord"
 	"github.com/disgoorg/disgo/gateway"
 	"github.com/disgoorg/disgo/voice"
+	"github.com/liria24/voicett/internal/obs"
 	"github.com/liria24/voicett/internal/speech"
 	"github.com/liria24/voicett/internal/store"
 )
@@ -137,6 +139,7 @@ func (b *Bot) startTelemetryLoop(ctx context.Context) func() {
 }
 
 func (b *Bot) runNoTokenMode(ctx, bootCtx context.Context) error {
+	_, _ = b.consumeResumableHandoff()
 	if b.vvSupervisor != nil {
 		syncCtx, syncCancel := context.WithTimeout(bootCtx, 15*time.Second)
 		if err := b.SyncEmbeddedCatalogOnStartup(syncCtx); err != nil && bootCtx.Err() == nil {
@@ -170,7 +173,11 @@ func (b *Bot) consumeResumableHandoff() (*HandoffState, bool) {
 	if handoff == nil {
 		return nil, false
 	}
-	if !handoff.CanResume(b.nowFn().UTC()) {
+	now := b.nowFn().UTC()
+	if handoff.HasResumableStreams(now) {
+		b.restoreStreamHandoff(handoff.StreamSessions)
+	}
+	if !handoff.CanResume(now) {
 		b.logger.Info("skipping stale or incomplete deploy handoff state; using fresh IDENTIFY",
 			slog.Time("saved_at", handoff.SavedAt),
 		)
@@ -412,7 +419,11 @@ func (b *Bot) Shutdown(ctx context.Context) error {
 func (b *Bot) drainActiveUtterance(ctx context.Context) {
 	// Keep b.healthy true throughout active utterance drain so /health accurately reports
 	// live Discord voice availability (with draining=true) until Gateway actually closes.
+	// Also mark OBSHub draining (rejecting new /v1/obs/ws with 503) and broadcast drain_notice (C6).
 	b.pipeline.BeginDrain()
+	if b.obsHub != nil {
+		b.obsHub.BeginDrain(obs.DefaultReconnectAfterMs)
+	}
 	drainCtx := ctx
 	var drainCancel context.CancelFunc
 	if deadline, ok := ctx.Deadline(); ok {
@@ -422,9 +433,19 @@ func (b *Bot) drainActiveUtterance(ctx context.Context) {
 			drainCtx, drainCancel = context.WithDeadline(ctx, deadline.Add(-reserve))
 		}
 	}
-	if err := b.pipeline.WaitDrain(drainCtx); err != nil {
-		b.logger.Warn("tts utterance drain did not complete before deadline", slog.Any("err", err))
-	}
+	var wg sync.WaitGroup
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		if err := b.pipeline.WaitDrain(drainCtx); err != nil {
+			b.logger.Warn("tts utterance drain did not complete before deadline", slog.Any("err", err))
+		}
+	}()
+	go func() {
+		defer wg.Done()
+		b.drainStreamSessions(drainCtx)
+	}()
+	wg.Wait()
 	if drainCancel != nil {
 		drainCancel()
 	}
@@ -488,26 +509,49 @@ func (b *Bot) persistShutdownState(ctx context.Context, client *bot.Client, skip
 		}
 	}
 
-	if skipHandoff || client == nil || client.Gateway == nil || b.cfg.DataDir == "" {
+	if skipHandoff || b.cfg.DataDir == "" {
 		return false
 	}
-	state, ok := b.buildHandoffState(client, lastAcceptedSeq)
-	if !ok {
-		return false
+	streamSnaps := b.snapshotStreamHandoff()
+	if client != nil && client.Gateway != nil {
+		state, ok := b.buildHandoffState(client, lastAcceptedSeq)
+		if ok {
+			state.StreamSessions = streamSnaps
+			if err := WriteHandoffState(b.cfg.DataDir, state); err != nil {
+				b.logger.Warn("failed to write deploy handoff state; falling back to normal close", slog.Any("err", err))
+				return false
+			}
+			b.logger.Info("persisted deploy handoff state",
+				slog.Int("sessions", len(state.Sessions)),
+				slog.Int("stream_sessions", len(state.StreamSessions)),
+				slog.Int("sequence", state.Gateway.Sequence),
+				slog.Int("processed_ids", len(state.ProcessedMessageIDs)),
+			)
+			return true
+		}
 	}
-	if err := WriteHandoffState(b.cfg.DataDir, state); err != nil {
-		b.logger.Warn("failed to write deploy handoff state; falling back to normal close", slog.Any("err", err))
-		return false
+	// Stream-only fallback: persist stream_sessions even when Discord Gateway is absent.
+	if len(streamSnaps) > 0 {
+		state := HandoffState{
+			Version:        handoffStateVersion,
+			SavedAt:        b.nowFn().UTC(),
+			StreamSessions: streamSnaps,
+		}
+		if err := WriteHandoffState(b.cfg.DataDir, state); err != nil {
+			b.logger.Warn("failed to write stream-only deploy handoff state", slog.Any("err", err))
+		} else {
+			b.logger.Info("persisted stream-only deploy handoff state",
+				slog.Int("stream_sessions", len(state.StreamSessions)),
+			)
+		}
 	}
-	b.logger.Info("persisted deploy handoff state",
-		slog.Int("sessions", len(state.Sessions)),
-		slog.Int("sequence", state.Gateway.Sequence),
-		slog.Int("processed_ids", len(state.ProcessedMessageIDs)),
-	)
-	return true
+	return false
 }
 
 func (b *Bot) teardownVoiceAndHTTP(ctx context.Context, client *bot.Client, skipHandoff, handoffSaved bool) {
+	// Close all hijacked OBS WS sockets with Close 4000 (or 4010 on full stop) + explicit conn.Close()
+	// BEFORE stopping TTS workers and BEFORE Priority 30 http.Server.Shutdown (C6).
+	b.closeOBSForHandoff(ctx, skipHandoff)
 	if handoffSaved {
 		b.pipeline.ShutdownForHandoff(ctx)
 		if client != nil {

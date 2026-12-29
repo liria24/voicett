@@ -66,37 +66,63 @@ type HandoffStageChannel struct {
 	ChannelID snowflake.ID `json:"channel_id"`
 }
 
+// HandoffStreamSession captures privacy-safe livestream session coordinates across deploys (C6).
+// Raw viewer chat text and display names are NEVER persisted here.
+type HandoffStreamSession struct {
+	SessionID     string   `json:"session_id"`
+	WorkspaceID   string   `json:"workspace_id"`
+	NextSeq       uint64   `json:"next_seq"`
+	SeenMsgHashes []string `json:"seen_msg_hashes,omitempty"`
+}
+
 // HandoffState is the lightweight JSON document passed across Railway container replacements via Volume.
+// Keeps Version=1 with additive omitempty fields (and accepts Version 1 or 2) so both upgrades
+// and rollbacks preserve Discord VC and OBS livestream handoff cleanly (C6).
 type HandoffState struct {
-	Version             int                   `json:"version"`
-	SavedAt             time.Time             `json:"saved_at"`
-	BotUserID           snowflake.ID          `json:"bot_user_id"`
-	BotUser             *discord.OAuth2User   `json:"bot_user,omitempty"`
-	Gateway             HandoffGatewayState   `json:"gateway"`
-	Sessions            []HandoffVoiceSession `json:"sessions,omitempty"`
-	CachedVoiceStates   []HandoffVoiceState   `json:"cached_voice_states,omitempty"`
-	StageChannels       []HandoffStageChannel `json:"stage_channels,omitempty"`
-	GuildMetas          []GuildMeta           `json:"guild_metas,omitempty"`
-	ProcessedMessageIDs []snowflake.ID        `json:"processed_message_ids,omitempty"`
-	PresencePending     bool                  `json:"presence_pending,omitempty"`
+	Version             int                    `json:"version"`
+	SavedAt             time.Time              `json:"saved_at"`
+	BotUserID           snowflake.ID           `json:"bot_user_id"`
+	BotUser             *discord.OAuth2User    `json:"bot_user,omitempty"`
+	Gateway             HandoffGatewayState    `json:"gateway"`
+	Sessions            []HandoffVoiceSession  `json:"sessions,omitempty"`
+	StreamSessions      []HandoffStreamSession `json:"stream_sessions,omitempty"`
+	CachedVoiceStates   []HandoffVoiceState    `json:"cached_voice_states,omitempty"`
+	StageChannels       []HandoffStageChannel  `json:"stage_channels,omitempty"`
+	GuildMetas          []GuildMeta            `json:"guild_metas,omitempty"`
+	ProcessedMessageIDs []snowflake.ID         `json:"processed_message_ids,omitempty"`
+	PresencePending     bool                   `json:"presence_pending,omitempty"`
+}
+
+func isSupportedHandoffVersion(v int) bool {
+	return v == handoffStateVersion || v == 2
 }
 
 // CanResume reports whether h holds valid, non-stale Gateway RESUME credentials at now.
 func (h *HandoffState) CanResume(now time.Time) bool {
-	if h == nil || h.Version != handoffStateVersion {
+	if h == nil || !isSupportedHandoffVersion(h.Version) {
 		return false
 	}
 	if strings.TrimSpace(h.Gateway.SessionID) == "" || h.Gateway.Sequence <= 0 {
 		return false
 	}
+	return h.isFreshAt(now)
+}
+
+// HasResumableStreams reports whether h holds fresh livestream handoff sessions at now,
+// independent of Discord Gateway RESUME eligibility.
+func (h *HandoffState) HasResumableStreams(now time.Time) bool {
+	if h == nil || !isSupportedHandoffVersion(h.Version) || len(h.StreamSessions) == 0 {
+		return false
+	}
+	return h.isFreshAt(now)
+}
+
+func (h *HandoffState) isFreshAt(now time.Time) bool {
 	if h.SavedAt.IsZero() {
 		return false
 	}
 	age := now.UTC().Sub(h.SavedAt.UTC())
-	if age < -handoffMaxFutureSkew || age > handoffMaxAge {
-		return false
-	}
-	return true
+	return age >= -handoffMaxFutureSkew && age <= handoffMaxAge
 }
 
 // WriteHandoffState atomically persists state to <dataDir>/handoff.json via temp file + fsync + rename + dir fsync.
@@ -169,7 +195,7 @@ func ConsumeHandoffState(dataDir string) (*HandoffState, error) {
 	if err := json.Unmarshal(raw, &state); err != nil {
 		return nil, fmt.Errorf("handoff: decode %s: %w", finalPath, err)
 	}
-	if state.Version != handoffStateVersion {
+	if !isSupportedHandoffVersion(state.Version) {
 		return nil, fmt.Errorf("handoff: unsupported version %d", state.Version)
 	}
 	return &state, nil

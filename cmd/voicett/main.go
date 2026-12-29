@@ -192,6 +192,8 @@ func buildServerHandlers(voiceBot *bot.Bot) server.Handlers {
 		AdminFlagsList:   adminNoArg(voiceBot.AdminListFeatureFlags),
 		AdminFlagsUpdate: adminKeyJSONBody(voiceBot.AdminUpdateFeatureFlag),
 		AdminFlagsReset:  adminArg1(voiceBot.AdminResetFeatureFlag),
+
+		OBSWebSocket: voiceBot.OBSHub().ServeHTTP,
 	}
 }
 
