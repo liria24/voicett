@@ -101,6 +101,8 @@ type Handlers struct {
 	AdminFlagsList   func(context.Context) (any, error)
 	AdminFlagsUpdate func(context.Context, string, []byte) (any, error)
 	AdminFlagsReset  func(context.Context, string) (any, error)
+
+	OBSWebSocket http.HandlerFunc
 }
 
 // Server serves sleep-safe GET /health, OIDC-protected GET /v1/telemetry,
@@ -235,6 +237,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("PUT /v1/admin/flags/{key}", s.handleAdminFlagsUpdate)
 	mux.HandleFunc("DELETE /v1/admin/flags/{key}", s.handleAdminFlagsReset)
 	mux.HandleFunc("GET /v1/admin/security", s.handleAdminSecurity)
+	mux.HandleFunc("GET /v1/obs/ws", s.handleOBSWebSocket)
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.RequestURI != "*" {
 			h, pattern := mux.Handler(r)
@@ -301,6 +304,20 @@ func (s *Server) Start(ctx context.Context) error {
 	case err := <-errCh:
 		return err
 	}
+}
+
+func (s *Server) handleOBSWebSocket(w http.ResponseWriter, r *http.Request) {
+	if s.isDraining() {
+		w.Header().Set("Retry-After", "2")
+		http.Error(w, "service draining", http.StatusServiceUnavailable)
+		return
+	}
+	h := s.currentHandlers().OBSWebSocket
+	if h == nil {
+		http.Error(w, "obs websocket unavailable", http.StatusServiceUnavailable)
+		return
+	}
+	h(w, r)
 }
 
 // Shutdown gracefully drains HTTP connections.

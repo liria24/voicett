@@ -14,6 +14,7 @@ import (
 	"github.com/liria24/voicett/internal/appemoji"
 	"github.com/liria24/voicett/internal/authz"
 	"github.com/liria24/voicett/internal/discordx"
+	"github.com/liria24/voicett/internal/obs"
 	"github.com/liria24/voicett/internal/security"
 	"github.com/liria24/voicett/internal/session"
 	"github.com/liria24/voicett/internal/speech"
@@ -177,6 +178,10 @@ type Bot struct {
 	lastSeen             *lastSeenTracker
 	gcTuner              *gcTuner
 	coordinator          *session.Coordinator
+	obsHub               *obs.Hub
+	streamMu             sync.Mutex
+	streamSessions       map[string]*managedStreamSession
+	restoredStreams      map[string]HandoffStreamSession
 	dispatcher           *trackedEventDispatcher
 	handoff              *handoffCoordinator
 }
@@ -527,6 +532,19 @@ func NewBot(cfg Config, st *store.Store, az *authz.Authorizer, logger *slog.Logg
 		if err := b.store.DeleteActiveSession(dCtx, guildID.String()); err != nil {
 			b.logger.Warn("failed to delete tts active session", slog.String("guild_id", guildID.String()), slog.Any("err", err))
 		}
+	})
+
+	b.streamSessions = make(map[string]*managedStreamSession)
+	b.restoredStreams = make(map[string]HandoffStreamSession)
+	var obsAuth obs.TokenAuthenticator
+	if st != nil {
+		obsAuth = st
+	}
+	b.obsHub = obs.NewHub(obs.HubConfig{
+		Authenticator:        obsAuth,
+		Logger:               l,
+		OnClientCountChanged: b.handleOBSClientCountChanged,
+		NextSeqProvider:      b.nextStreamUtteranceSeq,
 	})
 
 	return b

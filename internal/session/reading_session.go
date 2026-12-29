@@ -3,6 +3,7 @@ package session
 import (
 	"context"
 	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"log/slog"
 	"strings"
@@ -18,6 +19,7 @@ import (
 const (
 	maxRecentActors   = 512
 	maxRecentTextHash = 512
+	maxSeenMsgHashes  = 128
 	dictCacheTTL      = 5 * time.Second
 )
 
@@ -83,6 +85,10 @@ type ReadingSession struct {
 	priorityQueue  []queuedUtterance
 	actorLastAt    map[actorKey]time.Time
 	textHashLastAt map[[32]byte]time.Time
+	seenMsgRing    []string
+	seenMsgHead    int
+	seenMsgCount   int
+	seenMsgSet     map[string]struct{}
 	signalCh       chan struct{}
 	closed         bool
 	draining       bool
@@ -166,6 +172,8 @@ func NewReadingSession(cfg ReadingSessionConfig) *ReadingSession {
 		policy:         pol,
 		actorLastAt:    make(map[actorKey]time.Time),
 		textHashLastAt: make(map[[32]byte]time.Time),
+		seenMsgRing:    make([]string, maxSeenMsgHashes),
+		seenMsgSet:     make(map[string]struct{}, maxSeenMsgHashes),
 		signalCh:       make(chan struct{}, 1),
 		ctx:            ctx,
 		cancel:         cancel,
@@ -218,6 +226,70 @@ func (s *ReadingSession) SeedUtteranceSeq(nextSeq uint64) {
 // CurrentUtteranceSeq returns the latest allocated utterance sequence number.
 func (s *ReadingSession) CurrentUtteranceSeq() uint64 {
 	return s.seqGen.Load()
+}
+
+// SeenMsgHashes returns a chronological snapshot of SHA-256 hex hashes of recently processed
+// SourceMessageIDs for privacy-safe deploy handoff deduplication (zero raw text).
+func (s *ReadingSession) SeenMsgHashes() []string {
+	if s == nil {
+		return nil
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.seenMsgCount == 0 {
+		return nil
+	}
+	out := make([]string, s.seenMsgCount)
+	first := min(s.seenMsgCount, len(s.seenMsgRing)-s.seenMsgHead)
+	copy(out[:first], s.seenMsgRing[s.seenMsgHead:s.seenMsgHead+first])
+	if first < s.seenMsgCount {
+		copy(out[first:], s.seenMsgRing[:s.seenMsgCount-first])
+	}
+	return out
+}
+
+// SeedSeenMsgHashes populates the SourceMessageID hash dedup ring from a deploy handoff snapshot.
+func (s *ReadingSession) SeedSeenMsgHashes(hashes []string) {
+	if s == nil || len(hashes) == 0 {
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for _, h := range hashes {
+		if h == "" {
+			continue
+		}
+		s.recordSeenMsgHashLocked(h)
+	}
+}
+
+func (s *ReadingSession) recordSeenMsgHashLocked(h string) {
+	if _, exists := s.seenMsgSet[h]; exists {
+		return
+	}
+	if len(s.seenMsgRing) == 0 {
+		s.seenMsgRing = make([]string, maxSeenMsgHashes)
+		s.seenMsgSet = make(map[string]struct{}, maxSeenMsgHashes)
+	}
+	if s.seenMsgCount < len(s.seenMsgRing) {
+		idx := (s.seenMsgHead + s.seenMsgCount) % len(s.seenMsgRing)
+		s.seenMsgRing[idx] = h
+		s.seenMsgCount++
+	} else {
+		oldest := s.seenMsgRing[s.seenMsgHead]
+		delete(s.seenMsgSet, oldest)
+		s.seenMsgRing[s.seenMsgHead] = h
+		s.seenMsgHead = (s.seenMsgHead + 1) % len(s.seenMsgRing)
+	}
+	s.seenMsgSet[h] = struct{}{}
+}
+
+func hashSourceMessageID(source, msgID string) string {
+	if msgID == "" {
+		return ""
+	}
+	sum := sha256.Sum256([]byte(source + "\x00" + msgID))
+	return hex.EncodeToString(sum[:16]) // 128-bit hex prefix: compact & collision-resistant for 128-entry ring
 }
 
 // Metrics returns a point-in-time snapshot of privacy-safe session counters.
@@ -310,6 +382,7 @@ func (s *ReadingSession) Enqueue(ctx context.Context, msg InboundMessage) bool {
 
 	// Hash all normalized spoken chunks for burst dedup so raw chat text is never retained in memory maps.
 	textDigest := hashSpokenChunks(chunks)
+	msgHash := hashSourceMessageID(msg.Source, msg.SourceMessageID)
 	aKey := actorKey{platform: msg.Actor.Platform, id: msg.Actor.ExternalID}
 	if aKey.platform == "" {
 		aKey.platform = msg.Source
@@ -319,6 +392,12 @@ func (s *ReadingSession) Enqueue(ctx context.Context, msg InboundMessage) bool {
 	defer s.mu.Unlock()
 	if s.closed || s.draining {
 		return false
+	}
+	if msgHash != "" {
+		if _, dup := s.seenMsgSet[msgHash]; dup {
+			s.droppedDedup.Add(1)
+			return false
+		}
 	}
 
 	// Normal viewer messages obey per-actor cooldown and short burst dedup; priority (superchat/broadcaster) bypasses.
@@ -363,6 +442,9 @@ func (s *ReadingSession) Enqueue(ctx context.Context, msg InboundMessage) bool {
 		}
 	}
 
+	if msgHash != "" {
+		s.recordSeenMsgHashLocked(msgHash)
+	}
 	s.enqueued.Add(1)
 	select {
 	case s.signalCh <- struct{}{}:
@@ -626,6 +708,14 @@ func (s *ReadingSession) playItem(item queuedUtterance, pending int) {
 	for i, chunk := range item.chunks {
 		if uttCtx.Err() != nil {
 			return
+		}
+		if i > 0 {
+			// Allocate a unique monotonic utterance_seq per chunk so OBS clients never see colliding
+			// utterance_start/utterance_end pairs or reset frame_seq on chunk 1+.
+			seq = s.seqGen.Add(1)
+			s.mu.Lock()
+			s.currentSeq = seq
+			s.mu.Unlock()
 		}
 		req := baseReq
 		req.Text = chunk
