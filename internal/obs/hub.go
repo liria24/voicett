@@ -71,6 +71,7 @@ type obsClient struct {
 	id            uint64
 	sessionID     string
 	workspaceID   string
+	tokenHash     string
 	conn          *websocket.Conn
 	webcodecs     bool
 	visible       bool
@@ -190,10 +191,11 @@ type Hub struct {
 	nextClient  atomic.Uint64
 	activeConns atomic.Int64
 
-	mu           sync.RWMutex
-	sessions     map[string]*sessionBucket
-	preAuthConns map[*websocket.Conn]struct{}
-	cbMu         sync.Mutex
+	mu            sync.RWMutex
+	sessions      map[string]*sessionBucket
+	preAuthConns  map[*websocket.Conn]struct{}
+	revokedHashes map[string]time.Time
+	cbMu          sync.Mutex
 
 	wg sync.WaitGroup
 }
@@ -241,8 +243,9 @@ func NewHub(cfg HubConfig) *Hub {
 			// via first-frame high-entropy token (never ambient browser cookies), so CSRF does not apply.
 			CheckOrigin: func(_ *http.Request) bool { return true },
 		},
-		sessions:     make(map[string]*sessionBucket),
-		preAuthConns: make(map[*websocket.Conn]struct{}),
+		sessions:      make(map[string]*sessionBucket),
+		preAuthConns:  make(map[*websocket.Conn]struct{}),
+		revokedHashes: make(map[string]time.Time),
 	}
 }
 
@@ -375,6 +378,7 @@ func (h *Hub) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		id:          h.nextClient.Add(1),
 		sessionID:   sess.SessionID,
 		workspaceID: sess.WorkspaceID,
+		tokenHash:   tokenHash,
 		conn:        conn,
 		webcodecs:   authMsg.Caps.WebCodecs,
 		visible:     visible,
@@ -450,6 +454,14 @@ func (h *Hub) registerClient(c *obsClient, resumed bool, nextSeq uint64) ([]lead
 	delete(h.preAuthConns, c.conn)
 	if h.draining.Load() {
 		return nil, 0, false, CloseCodeHandoff, "deploy handoff", false
+	}
+	if c.tokenHash != "" {
+		if expAt, revoked := h.revokedHashes[c.tokenHash]; revoked {
+			if time.Now().Before(expAt) {
+				return nil, 0, false, CloseCodeUnauthorized, "token revoked", false
+			}
+			delete(h.revokedHashes, c.tokenHash)
+		}
 	}
 	b := h.sessions[c.sessionID]
 	if b == nil {
@@ -812,20 +824,37 @@ func (h *Hub) SendBinaryToLeader(ctx context.Context, sessionID string, leaderID
 
 // DisconnectSession concurrently closes all active OBS tabs for sessionID (used on token rotation or session deletion).
 func (h *Hub) DisconnectSession(sessionID string, code int, reason string) {
+	h.RevokeTokenHashAndDisconnect(sessionID, "", code, reason)
+}
+
+// RevokeTokenHashAndDisconnect atomically records revokedTokenHash (if non-empty) and closes all
+// active OBS tabs for sessionID under h.mu so in-flight pre-auth connections authenticated with the
+// revoked hash right before rotation/deletion cannot slip through registerClient (#7).
+func (h *Hub) RevokeTokenHashAndDisconnect(sessionID, revokedTokenHash string, code int, reason string) {
 	if h == nil || sessionID == "" {
 		return
 	}
 	if code == 0 {
 		code = CloseCodeSessionClosed
 	}
-	h.mu.RLock()
-	b := h.sessions[sessionID]
 	var clients []*obsClient
-	if b != nil {
+	h.mu.Lock()
+	if trimmedHash := strings.TrimSpace(revokedTokenHash); trimmedHash != "" {
+		now := time.Now()
+		if len(h.revokedHashes) >= 256 {
+			for k, expAt := range h.revokedHashes {
+				if !expAt.After(now) {
+					delete(h.revokedHashes, k)
+				}
+			}
+		}
+		h.revokedHashes[trimmedHash] = now.Add(5 * time.Minute)
+	}
+	if b := h.sessions[sessionID]; b != nil {
 		clients = make([]*obsClient, len(b.clients))
 		copy(clients, b.clients)
 	}
-	h.mu.RUnlock()
+	h.mu.Unlock()
 
 	var wg sync.WaitGroup
 	for _, c := range clients {

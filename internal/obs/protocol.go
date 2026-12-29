@@ -1,6 +1,7 @@
 package obs
 
 import (
+	"crypto/rand"
 	"crypto/sha256"
 	"encoding/binary"
 	"encoding/hex"
@@ -98,6 +99,15 @@ type ServerCancelUtteranceMessage struct {
 type ServerDrainNoticeMessage struct {
 	Type             string `json:"type"`
 	ReconnectAfterMs int    `json:"reconnect_after_ms"`
+}
+
+// GenerateOBSToken generates a 256-bit CSPRNG lowercase hex token for OBS Browser Source URL fragments.
+func GenerateOBSToken() (string, error) {
+	var raw [32]byte
+	if _, err := rand.Read(raw[:]); err != nil {
+		return "", err
+	}
+	return hex.EncodeToString(raw[:]), nil
 }
 
 // HashOBSToken computes the canonical lowercase SHA-256 hex digest persisted in stream_sessions.obs_token_hash.

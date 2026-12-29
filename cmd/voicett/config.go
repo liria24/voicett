@@ -13,6 +13,7 @@ import (
 
 	"github.com/disgoorg/snowflake/v2"
 	"github.com/liria24/voicett/internal/bot"
+	"github.com/liria24/voicett/internal/oidc"
 	"github.com/liria24/voicett/internal/speech"
 )
 
@@ -27,6 +28,11 @@ type AppConfig struct {
 	OIDCJWKSURL                 string
 	OIDCAllowedSubjects         []string
 	OIDCAllowStaticBearer       bool
+	StudioOIDCAudience          string
+	StudioOIDCAllowedSubjects   []string
+	StudioDelegationPublicKeys  string
+	StudioDelegationKeyID       string
+	TwitchClientID              string
 	DiscordToken                string
 	OwnerGuildID                snowflake.ID
 	OwnerUserIDs                []snowflake.ID
@@ -225,6 +231,31 @@ func LoadConfig() (AppConfig, error) {
 		}
 	}
 
+	studioOIDCAudience := cmp.Or(strings.TrimSpace(os.Getenv("STUDIO_OIDC_AUDIENCE")), oidc.DefaultStudioOIDCAudience)
+	studioOIDCAllowedSubjects := parseCSV(os.Getenv("STUDIO_OIDC_ALLOWED_SUBJECTS"))
+	if len(studioOIDCAllowedSubjects) == 0 {
+		studioOIDCAllowedSubjects = oidcAllowedSubjects
+	}
+	studioDelegationPublicKeys := strings.TrimSpace(os.Getenv("STUDIO_DELEGATION_PUBLIC_KEYS"))
+	studioDelegationKeyID := strings.TrimSpace(os.Getenv("STUDIO_DELEGATION_KEY_ID"))
+	if studioDelegationPublicKeys != "" {
+		normStudioAud := oidc.NormalizeAudience(studioOIDCAudience)
+		if normStudioAud == "" ||
+			normStudioAud == oidc.NormalizeAudience(oidc.DefaultAdminOIDCAudience) ||
+			(oidcAudience != "" && normStudioAud == oidc.NormalizeAudience(oidcAudience)) {
+			p.check(fmt.Errorf("STUDIO_OIDC_AUDIENCE %q must be distinct from admin OIDC audience", studioOIDCAudience))
+		}
+		if parsedKeys, kErr := oidc.ParseDelegationPublicKeys(studioDelegationPublicKeys, studioDelegationKeyID); kErr != nil {
+			p.check(fmt.Errorf("STUDIO_DELEGATION_PUBLIC_KEYS: %w", kErr))
+		} else if _, vErr := oidc.NewDelegationVerifier(oidc.DelegationConfig{
+			Audience:   studioOIDCAudience,
+			PublicKeys: parsedKeys,
+		}); vErr != nil {
+			p.check(fmt.Errorf("STUDIO_DELEGATION_PUBLIC_KEYS: %w", vErr))
+		}
+	}
+	twitchClientID := strings.TrimSpace(os.Getenv("TWITCH_CLIENT_ID"))
+
 	shutdownTimeout := 25 * time.Second
 	if secs := p.positiveInt("RAILWAY_DEPLOYMENT_DRAINING_SECONDS", 0); secs > 0 {
 		total := time.Duration(secs) * time.Second
@@ -262,6 +293,11 @@ func LoadConfig() (AppConfig, error) {
 		OIDCJWKSURL:                 oidcJWKSURL,
 		OIDCAllowedSubjects:         oidcAllowedSubjects,
 		OIDCAllowStaticBearer:       oidcAllowStaticBearer,
+		StudioOIDCAudience:          studioOIDCAudience,
+		StudioOIDCAllowedSubjects:   studioOIDCAllowedSubjects,
+		StudioDelegationPublicKeys:  studioDelegationPublicKeys,
+		StudioDelegationKeyID:       studioDelegationKeyID,
+		TwitchClientID:              twitchClientID,
 		DiscordToken:                strings.TrimSpace(os.Getenv("DISCORD_TOKEN")),
 		OwnerGuildID:                ownerGuildID,
 		OwnerUserIDs:                ownerUsers,
@@ -318,6 +354,7 @@ func (c AppConfig) BotConfig() bot.Config {
 		DataDir:                  c.DataDir,
 		PublicBaseURL:            c.PublicBaseURL,
 		WebSyncSigningPrivateKey: c.WebSyncSigningPrivateKey,
+		TwitchClientID:           c.TwitchClientID,
 		OwnerGuildID:             c.OwnerGuildID,
 		DisableJoinPrewarm:       !c.PrewarmOnJoin,
 		DisableTypingPrewarm:     !c.PrewarmOnTyping,

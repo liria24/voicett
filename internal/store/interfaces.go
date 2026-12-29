@@ -81,6 +81,8 @@ type WorkspaceStore interface {
 	GetStreamSessionByTokenHash(ctx context.Context, tokenHash string) (*StreamSession, error)
 	ListStreamSessionsByWorkspace(ctx context.Context, workspaceID string) ([]StreamSession, error)
 	UpdateStreamSessionStatus(ctx context.Context, sessionID, status string, connectedAt time.Time) error
+	UpdateStreamSessionSettings(ctx context.Context, workspaceID, sessionID, speakerMode, roleVoicesJSON string, captionEnabled, creditBadgeEnabled bool, updatedAt time.Time) (bool, error)
+	UpdateStreamSessionTokenHash(ctx context.Context, workspaceID, sessionID, obsTokenHash string, updatedAt time.Time) (bool, error)
 	DeleteStreamSession(ctx context.Context, workspaceID, sessionID string) (bool, error)
 	ResolveActorVoicePref(ctx context.Context, workspaceID, platform, externalID string) (*ActorVoicePref, error)
 	UpsertActorVoicePref(ctx context.Context, p ActorVoicePref) error
