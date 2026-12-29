@@ -108,16 +108,20 @@ describe.runIf(process.env.VOICETT_TEST_BUILT_WORKER === "true")("built Worker",
         for (const path of paths) {
             const res = await app.server.fetch(path);
             expect(res.status, path).toBe(401);
+            await res.body?.cancel();
         }
         for (const method of ["PUT", "DELETE"] as const) {
             const presenceRes = await app.server.fetch("/api/admin/presence", { method });
             expect(presenceRes.status, `${method} /api/admin/presence`).toBe(401);
+            await presenceRes.body?.cancel();
 
             const officialRes = await app.server.fetch("/api/admin/official-server", { method });
             expect(officialRes.status, `${method} /api/admin/official-server`).toBe(401);
+            await officialRes.body?.cancel();
 
             const flagRes = await app.server.fetch("/api/admin/flags/prewarm.typing", { method });
             expect(flagRes.status, `${method} /api/admin/flags/prewarm.typing`).toBe(401);
+            await flagRes.body?.cancel();
         }
         for (const postPath of [
             "/api/admin/changelog/generate",
@@ -126,6 +130,7 @@ describe.runIf(process.env.VOICETT_TEST_BUILT_WORKER === "true")("built Worker",
         ]) {
             const res = await app.server.fetch(postPath, { method: "POST" });
             expect(res.status, `POST ${postPath}`).toBe(401);
+            await res.body?.cancel();
         }
         for (const internalPath of [
             "/api/internal/changelog/draft",
@@ -134,8 +139,9 @@ describe.runIf(process.env.VOICETT_TEST_BUILT_WORKER === "true")("built Worker",
         ]) {
             const res = await app.server.fetch(internalPath, { method: "POST" });
             expect([401, 503], `POST ${internalPath}`).toContain(res.status);
+            await res.body?.cancel();
         }
-    });
+    }, 30_000);
 
     test("renders locale-aware /uptime SSR HTML with index/follow and serves sanitized /api/public/uptime", async () => {
         const enRes = await app.server.fetch("/uptime", {
@@ -398,5 +404,80 @@ describe.runIf(process.env.VOICETT_TEST_BUILT_WORKER === "true")("built Worker",
         const html = await res.text();
         expect(html).toContain('name="referrer" content="no-referrer"');
         expect(html).toContain('name="robots" content="noindex, nofollow"');
-    });
+    }, 30_000);
+
+    test("renders /studio/login with strict noindex/no-store/no-referrer headers and rejects unauthenticated /api/studio/* with 401", async () => {
+        const loginRes = await app.server.fetch("/studio/login", {
+            headers: { Accept: "text/html" },
+        });
+        expect(loginRes.status).toBe(200);
+        expect(loginRes.headers.get("x-robots-tag")).toBe("noindex, nofollow");
+        expect(loginRes.headers.get("cache-control")).toBe("private, no-store");
+        expect(loginRes.headers.get("referrer-policy")).toBe("no-referrer");
+        const loginHtml = await loginRes.text();
+        expect(loginHtml).toContain('lang="ja"');
+        expect(loginHtml).toContain('content="noindex, nofollow"');
+        expect(loginHtml).toContain("Twitch");
+        expect(loginHtml).toContain("Google");
+
+        for (const studioPath of [
+            "/api/studio/me",
+            "/api/studio/workspaces",
+            "/api/studio/workspaces/ws_0123456789abcdef01234567",
+            "/api/studio/workspaces/ws_0123456789abcdef01234567/status",
+            "/api/studio/workspaces/ws_0123456789abcdef01234567/sessions",
+            "/api/studio/workspaces/ws_0123456789abcdef01234567/bindings",
+            "/api/studio/workspaces/ws_0123456789abcdef01234567/dict",
+        ]) {
+            const res = await app.server.fetch(studioPath);
+            expect(res.status, studioPath).toBe(401);
+            expect(res.headers.get("cache-control")).toBe("private, no-store");
+            expect(res.headers.get("referrer-policy")).toBe("no-referrer");
+            await res.body?.cancel();
+        }
+
+        const mutatingChecks: ReadonlyArray<{ method: string; path: string }> = [
+            { method: "POST", path: "/api/studio/workspaces" },
+            { method: "PATCH", path: "/api/studio/workspaces/ws_0123456789abcdef01234567" },
+            { method: "DELETE", path: "/api/studio/workspaces/ws_0123456789abcdef01234567" },
+            {
+                method: "POST",
+                path: "/api/studio/workspaces/ws_0123456789abcdef01234567/sessions",
+            },
+            {
+                method: "POST",
+                path: "/api/studio/workspaces/ws_0123456789abcdef01234567/sessions/sess_0123456789abcdef01234567/rotate-token",
+            },
+            {
+                method: "PATCH",
+                path: "/api/studio/workspaces/ws_0123456789abcdef01234567/sessions/sess_0123456789abcdef01234567",
+            },
+            {
+                method: "DELETE",
+                path: "/api/studio/workspaces/ws_0123456789abcdef01234567/sessions/sess_0123456789abcdef01234567",
+            },
+            {
+                method: "PUT",
+                path: "/api/studio/workspaces/ws_0123456789abcdef01234567/bindings",
+            },
+            {
+                method: "DELETE",
+                path: "/api/studio/workspaces/ws_0123456789abcdef01234567/bindings/1",
+            },
+            {
+                method: "PUT",
+                path: "/api/studio/workspaces/ws_0123456789abcdef01234567/dict",
+            },
+            {
+                method: "DELETE",
+                path: "/api/studio/workspaces/ws_0123456789abcdef01234567/dict/1",
+            },
+        ];
+        for (const check of mutatingChecks) {
+            const res = await app.server.fetch(check.path, { method: check.method });
+            expect(res.status, `${check.method} ${check.path}`).toBe(401);
+            expect(res.headers.get("cache-control")).toBe("private, no-store");
+            await res.body?.cancel();
+        }
+    }, 30_000);
 });
