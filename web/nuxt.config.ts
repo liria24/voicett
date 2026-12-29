@@ -111,6 +111,27 @@ export default defineNuxtConfig({
                 "X-Robots-Tag": "noindex, nofollow",
             },
         },
+        "/studio": {
+            headers: {
+                "Cache-Control": "private, no-store",
+                "Referrer-Policy": "no-referrer",
+                "X-Robots-Tag": "noindex, nofollow",
+            },
+        },
+        "/studio/**": {
+            headers: {
+                "Cache-Control": "private, no-store",
+                "Referrer-Policy": "no-referrer",
+                "X-Robots-Tag": "noindex, nofollow",
+            },
+        },
+        "/api/studio/**": {
+            headers: {
+                "Cache-Control": "private, no-store",
+                "Referrer-Policy": "no-referrer",
+                "X-Robots-Tag": "noindex, nofollow",
+            },
+        },
         "/icon.png": {
             headers: {
                 "Cache-Control": "public, max-age=604800, stale-while-revalidate=86400",
@@ -192,6 +213,11 @@ export default defineNuxtConfig({
                     {
                         binding: "VOICETT_OIDC",
                         audience: "https://voicett-api.internal",
+                        alg: "ES256",
+                    },
+                    {
+                        binding: "VOICETT_STUDIO_OIDC",
+                        audience: "https://voicett-studio.internal",
                         alg: "ES256",
                     },
                 ],

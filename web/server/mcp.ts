@@ -1,7 +1,7 @@
 import { defineMcpHooks } from "vite-hub/mcp";
 import { HTTPError } from "vite-hub/server";
 
-import { extractUserDiscordId, isBotOwner } from "./utils/owner";
+import { verifyAuthoritativeBotOwner } from "./utils/owner-boundary";
 import { getRuntimeEnv, scheduleWaitUntil } from "./utils/runtime-env";
 import { recordSecurityEvent, scheduleSecurityIncident } from "./utils/security-store";
 import {
@@ -72,13 +72,16 @@ export default defineMcpHooks({
                 message: "Authentication is required.",
             });
         }
-        const discordId = extractUserDiscordId(caller.user as Record<string, unknown>);
-        if (
-            !discordId ||
-            !(await isBotOwner(env, discordId, {
+        // C3: Per-request authoritative D1 user + owner verification bypassing any stale cookieCache.
+        const verified = await verifyAuthoritativeBotOwner(
+            env,
+            caller.user as Record<string, unknown>,
+            {
                 waitUntil: (promise) => scheduleWaitUntil(event, promise),
-            }))
-        ) {
+            },
+        );
+        const discordId = verified.discordId;
+        if (!verified.ok) {
             const net = extractRequestNetworkInfo(event);
             scheduleSecurityIncident(
                 event,
@@ -88,10 +91,11 @@ export default defineMcpHooks({
                     category: "mcp_abuse",
                     severity: "high",
                     title: `Non-owner MCP access blocked (${discordId || caller.user.id})`,
-                    description: `Authenticated non-owner user attempted to access the voicett Admin MCP server.`,
+                    description: `Authenticated non-owner user attempted to access the voicett Admin MCP server (${verified.reason ?? "forbidden"}).`,
                     evidence: {
                         user_id: caller.user.id,
                         discord_id: discordId || undefined,
+                        reason: verified.reason,
                         client_name: caller.clientName,
                         ip: net.ipAddress,
                         country: net.country,

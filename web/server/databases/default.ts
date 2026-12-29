@@ -168,6 +168,38 @@ export const securityMonitorState = sqliteTable("security_monitor_state", {
         .default(0),
 });
 
+export const streamOauthAccounts = sqliteTable(
+    "stream_oauth_accounts",
+    {
+        accountId: text("account_id").primaryKey(),
+        userId: text("user_id").notNull(),
+        provider: text("provider").notNull(),
+        providerAccountId: text("provider_account_id").notNull(),
+        sealedAccessToken: text("sealed_access_token").notNull(),
+        sealedRefreshToken: text("sealed_refresh_token").notNull(),
+        expiresAt: integer("expires_at").notNull(),
+        scopes: text("scopes").notNull().default(""),
+        tokenVersion: integer("token_version").notNull().default(1),
+        updatedAt: integer("updated_at").notNull(),
+    },
+    (table) => [
+        uniqueIndex("streamOauthAccounts_providerAccount_uidx").on(
+            table.provider,
+            table.providerAccountId,
+        ),
+        index("streamOauthAccounts_userId_idx").on(table.userId),
+    ],
+);
+
+export const internalJwtReplays = sqliteTable(
+    "internal_jwt_replays",
+    {
+        jti: text("jti").primaryKey(),
+        expiresAt: integer("expires_at").notNull(),
+    },
+    (table) => [index("internalJwtReplays_expiresAt_idx").on(table.expiresAt)],
+);
+
 export default defineDatabase({
     cloudflare: {
         binding: "DB",
@@ -185,5 +217,7 @@ export default defineDatabase({
         securityIncidents,
         securityKnownOrigins,
         securityMonitorState,
+        streamOauthAccounts,
+        internalJwtReplays,
     },
 });

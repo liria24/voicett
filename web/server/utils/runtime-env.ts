@@ -17,11 +17,14 @@ export function getServerEnv(eventOrRequest?: object): AppServerEnv {
 }
 
 /**
- * Resolves the Cloudflare Workers OIDC service binding (`VOICETT_OIDC`), which is a non-string
- * host object and therefore retrieved via `getHostBinding()` rather than `@vite-hub/env`.
+ * Resolves a named Cloudflare Workers OIDC service binding (`VOICETT_OIDC` or `VOICETT_STUDIO_OIDC`),
+ * which is a non-string host object retrieved via `getHostBinding()` rather than `@vite-hub/env`.
  */
-export function getOidcTokenBinding(eventOrRequest?: object): OidcTokenBinding | undefined {
-    const [error, binding] = getHostBinding<unknown>("VOICETT_OIDC", eventOrRequest);
+function getNamedOidcTokenBinding(
+    name: string,
+    eventOrRequest?: object,
+): OidcTokenBinding | undefined {
+    const [error, binding] = getHostBinding<unknown>(name, eventOrRequest);
     if (error || typeof binding !== "object" || binding === null) {
         return undefined;
     }
@@ -31,6 +34,14 @@ export function getOidcTokenBinding(eventOrRequest?: object): OidcTokenBinding |
     return binding as OidcTokenBinding;
 }
 
+export function getOidcTokenBinding(eventOrRequest?: object): OidcTokenBinding | undefined {
+    return getNamedOidcTokenBinding("VOICETT_OIDC", eventOrRequest);
+}
+
+export function getStudioOidcTokenBinding(eventOrRequest?: object): OidcTokenBinding | undefined {
+    return getNamedOidcTokenBinding("VOICETT_STUDIO_OIDC", eventOrRequest);
+}
+
 function setDefined(out: EnvRecord, key: string, value: unknown): void {
     if (value !== undefined) {
         out[key] = value;
@@ -38,7 +49,7 @@ function setDefined(out: EnvRecord, key: string, value: unknown): void {
 }
 
 /**
- * Projects `appEnv.useServerEnv(event)` plus the `VOICETT_OIDC` Worker binding into a memoized
+ * Projects `appEnv.useServerEnv(event)` plus the OIDC Worker bindings into a memoized
  * `EnvRecord` for request handlers, MCP tools, and Auth hooks (DB bindings are resolved natively
  * through `vite-hub/database` via `resolveAppDatabase()` / `resolveRawD1Binding()`).
  */
@@ -54,6 +65,7 @@ export function getRuntimeEnv(eventOrRequest?: object): EnvRecord {
     const out: EnvRecord = {};
 
     setDefined(out, "VOICETT_OIDC", getOidcTokenBinding(eventOrRequest));
+    setDefined(out, "VOICETT_STUDIO_OIDC", getStudioOidcTokenBinding(eventOrRequest));
     setDefined(out, "NODE_ENV", s.nodeEnv);
     setDefined(out, "VOICETT_ENV", s.voicettEnv);
     setDefined(out, "PUBLIC_BASE_URL", s.publicBaseUrl);
@@ -70,6 +82,15 @@ export function getRuntimeEnv(eventOrRequest?: object): EnvRecord {
 
     setDefined(out, "AUTH_DISCORD_CLIENT_ID", s.discord.clientId);
     setDefined(out, "AUTH_DISCORD_CLIENT_SECRET", s.discord.clientSecret);
+    setDefined(out, "AUTH_TWITCH_CLIENT_ID", s.twitch.clientId);
+    setDefined(out, "AUTH_TWITCH_CLIENT_SECRET", s.twitch.clientSecret);
+    setDefined(out, "AUTH_GOOGLE_CLIENT_ID", s.google.clientId);
+    setDefined(out, "AUTH_GOOGLE_CLIENT_SECRET", s.google.clientSecret);
+    setDefined(out, "STUDIO_OIDC_AUDIENCE", s.studio.oidcAudience);
+    setDefined(out, "STUDIO_DELEGATION_PRIVATE_KEY", s.studio.delegationPrivateKey);
+    setDefined(out, "STUDIO_DELEGATION_KEY_ID", s.studio.delegationKeyId);
+    setDefined(out, "STREAM_TOKEN_SEAL_SECRET", s.studio.tokenSealSecret);
+    setDefined(out, "STREAM_TOKEN_SEAL_SECRET_PREVIOUS", s.studio.tokenSealSecretPrevious);
     setDefined(out, "VITEHUB_SECRET", s.auth.vitehubSecret);
 
     setDefined(out, "RAILWAY_API_TOKEN", s.railway.apiToken);

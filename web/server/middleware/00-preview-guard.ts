@@ -27,12 +27,19 @@ function isBlockedInPreview(pathname: string): boolean {
         normalized.startsWith("/invite/") ||
         normalized === "/overlay" ||
         normalized.startsWith("/overlay/") ||
+        normalized === "/studio" ||
+        normalized.startsWith("/studio/") ||
+        normalized === "/api/studio" ||
+        normalized.startsWith("/api/studio/") ||
         normalized === "/oauth" ||
         normalized.startsWith("/oauth/") ||
         normalized.startsWith("/api/auth/oauth2/") ||
         normalized.startsWith("/api/invite/") ||
         normalized.startsWith("/api/internal/") ||
         normalized === "/.well-known/oauth-authorization-server" ||
+        normalized.startsWith("/.well-known/oauth-authorization-server/") ||
+        normalized === "/.well-known/openid-configuration" ||
+        normalized.startsWith("/.well-known/openid-configuration/") ||
         normalized === "/.well-known/oauth-protected-resource" ||
         normalized.startsWith("/.well-known/oauth-protected-resource/")
     );

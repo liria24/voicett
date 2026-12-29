@@ -191,6 +191,7 @@ describe("Internal OIDC & Bot ES256 JWT verification", () => {
             ok: true,
             sub: "changelog-post-publish",
             jti: "0123456789abcdef0123456789abcdef",
+            exp: nowSec + 60,
         });
 
         // Replaying the exact same jti within the isolate must be rejected.

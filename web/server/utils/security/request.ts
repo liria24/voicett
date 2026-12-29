@@ -76,9 +76,20 @@ export function extractPathnameFast(rawUrl: string): string {
     if (rawUrl.length === 0) {
         return "";
     }
+    const trimEnd = (start: number): string => {
+        let end = rawUrl.length;
+        const q = rawUrl.indexOf("?", start);
+        if (q >= 0 && q < end) {
+            end = q;
+        }
+        const h = rawUrl.indexOf("#", start);
+        if (h >= 0 && h < end) {
+            end = h;
+        }
+        return rawUrl.slice(start, end);
+    };
     if (rawUrl.charCodeAt(0) === 0x2f /* '/' */) {
-        const q = rawUrl.indexOf("?");
-        return q >= 0 ? rawUrl.slice(0, q) : rawUrl;
+        return trimEnd(0);
     }
     const schemeEnd = rawUrl.indexOf("://");
     if (schemeEnd >= 0) {
@@ -86,8 +97,7 @@ export function extractPathnameFast(rawUrl: string): string {
         if (pathStart < 0) {
             return "/";
         }
-        const q = rawUrl.indexOf("?", pathStart);
-        return q >= 0 ? rawUrl.slice(pathStart, q) : rawUrl.slice(pathStart);
+        return trimEnd(pathStart);
     }
     try {
         return new URL(rawUrl).pathname;
@@ -282,11 +292,42 @@ function decodePathnameSafely(pathname: string): string {
 
 export function normalizeProbePathname(pathname: string): string {
     let current = pathname;
-    if (current.includes("%")) {
-        current = decodePathnameSafely(current);
+    const hashIdx = current.indexOf("#");
+    if (hashIdx >= 0) {
+        current = current.slice(0, hashIdx);
+    }
+    const queryIdx = current.indexOf("?");
+    if (queryIdx >= 0) {
+        current = current.slice(0, queryIdx);
+    }
+    for (let i = 0; i < 3 && current.includes("%"); i++) {
+        const decoded = decodePathnameSafely(current);
+        if (decoded === current) {
+            break;
+        }
+        current = decoded;
+    }
+    if (current.includes("\\")) {
+        current = current.replaceAll("\\", "/");
     }
     if (current.includes("//")) {
         current = current.replaceAll(/\/{2,}/g, "/");
+    }
+    if (current.includes("/.") || current === ".") {
+        const trailingSlash = current.endsWith("/") && current.length > 1;
+        const segments = current.split("/");
+        const stack: string[] = [];
+        for (const seg of segments) {
+            if (!seg || seg === ".") {
+                continue;
+            }
+            if (seg === "..") {
+                stack.pop();
+                continue;
+            }
+            stack.push(seg);
+        }
+        current = `/${stack.join("/")}${trailingSlash && stack.length > 0 ? "/" : ""}`;
     }
     return current;
 }
@@ -310,6 +351,7 @@ export function classifyHighRiskProbePath(
         matchesRoutePrefix(normalized, "/changelog") ||
         matchesRoutePrefix(normalized, "/invite") ||
         matchesRoutePrefix(normalized, "/overlay") ||
+        matchesRoutePrefix(normalized, "/studio") ||
         matchesRoutePrefix(normalized, "/login") ||
         matchesRoutePrefix(normalized, "/oauth") ||
         matchesRoutePrefix(normalized, "/mcp") ||
