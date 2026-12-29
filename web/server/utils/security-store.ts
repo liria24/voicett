@@ -1,4 +1,17 @@
 export {
+    deleteSecurityAlertWebhook,
+    formatMaskedDiscordWebhookUrl,
+    parseDiscordWebhookUrl,
+    querySecurityAlertConfigResponse,
+    resolveSecurityAlertConfig,
+    resolveSecurityAlertDeliveryTarget,
+    sealSecurityWebhookUrl,
+    SecurityAlertConfigError,
+    unsealSecurityWebhookUrl,
+    upsertSecurityAlertConfig,
+} from "./security/alert-config";
+export { listAssignableSecurityOwners, validateSecurityAssignee } from "./security/assignees";
+export {
     emptyIncidentCounts,
     emptyMonitorState,
     normalizeSecurityStatusFilter,
@@ -12,7 +25,9 @@ export {
     reportSecurityIncident,
     resolveOpenIncidentsByFingerprint,
     scheduleSecurityIncident,
+    type UpdateSecurityIncidentInput,
     type UpsertSecurityIncidentResult,
+    updateSecurityIncident,
     updateSecurityIncidentStatus,
     upsertSecurityIncident,
 } from "./security/incidents";
@@ -42,6 +57,7 @@ export {
     resetSecuritySnapshotCacheForTest,
     type SecurityEventInput,
     SecurityIncidentConflictError,
+    SecurityIncidentValidationError,
     type SecurityIncidentCountsResult,
     type SecurityIncidentInput,
     type SecurityMonitorStateRow,

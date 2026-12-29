@@ -5,10 +5,11 @@ import type {
     AdminFeedbackItem,
     AdminFeedbackListResponse,
     AdminFeedbackUpdateResponse,
+    FeedbackCategory,
     FeedbackFilter,
     FeedbackStatus,
 } from "~~/shared/types/voicett";
-import { formatNumber } from "~~/shared/utils/format";
+import { formatFeedbackCategory, formatNumber } from "~~/shared/utils/format";
 
 import type { FeedbackIssueSubmitPayload } from "~/components/admin/feedback/IssueModal.vue";
 import { adminClientCache } from "~/utils/admin-cache";
@@ -26,7 +27,18 @@ useHead({
     title: "Feedback - voicett",
 });
 
+type CategoryFilter = "all" | FeedbackCategory;
+
+const CATEGORY_FILTER_OPTIONS: Array<{ label: string; value: CategoryFilter }> = [
+    { label: "All categories", value: "all" },
+    { label: formatFeedbackCategory("bug"), value: "bug" },
+    { label: formatFeedbackCategory("feature"), value: "feature" },
+    { label: formatFeedbackCategory("other"), value: "other" },
+];
+
 const selectedFilter = ref<FeedbackFilter>("open");
+const categoryFilter = ref<CategoryFilter>("all");
+const searchQuery = ref("");
 const errorMessage = ref<string | null>(null);
 const bannerNotice = ref<{ text: string; url?: string } | null>(null);
 const updatingIds = useBusySet<number>();
@@ -361,7 +373,32 @@ onMounted(() => {
 });
 
 const counts = computed(() => data.value?.counts ?? { open: 0, resolved: 0, total: 0 });
-const items = computed(() => data.value?.items ?? []);
+const rawItems = computed(() => data.value?.items ?? []);
+
+const filteredItems = computed(() => {
+    const q = searchQuery.value.trim().toLowerCase();
+    const cat = categoryFilter.value;
+    return rawItems.value.filter((item) => {
+        if (cat !== "all" && item.category !== cat) {
+            return false;
+        }
+        if (!q) {
+            return true;
+        }
+        return (
+            item.message.toLowerCase().includes(q) ||
+            item.guild_name.toLowerCase().includes(q) ||
+            item.user_name.toLowerCase().includes(q) ||
+            String(item.id) === q ||
+            `#${item.id}` === q
+        );
+    });
+});
+
+const hasActiveLocalFilter = computed(
+    () => categoryFilter.value !== "all" || searchQuery.value.trim().length > 0,
+);
+
 const pending = computed(
     () => (initialPending.value || filterTask.loading.value) && data.value === null,
 );
@@ -369,6 +406,9 @@ const issueCreationEnabled = computed(() => data.value?.issue_creation_enabled =
 const issueRepo = computed(() => data.value?.issue_repo ?? "liria24/voicett");
 
 const emptyMessage = computed(() => {
+    if (hasActiveLocalFilter.value) {
+        return "No feedback matches the current filter.";
+    }
     if (selectedFilter.value === "open") {
         return "No open feedback.";
     }
@@ -395,59 +435,80 @@ const filterTabs = computed<Array<{ id: FeedbackFilter; label: string; count: st
         title="Feedback"
         :loading="initialPending || filterTask.loading.value"
         :last-updated="data?.timestamp"
+        :flush="true"
         @refresh="loadFeedback(selectedFilter, true)"
     >
-        <UAlert
+        <div
             v-if="errorMessage"
-            color="error"
-            variant="subtle"
-            icon="i-ph-warning-circle"
-            :description="errorMessage"
-            class="mb-6"
-        />
-
-        <UAlert
-            v-if="bannerNotice"
-            color="success"
-            variant="subtle"
-            icon="i-ph-check-circle"
-            :description="bannerNotice.text"
-            :ui="{
-                root: 'flex-col items-stretch gap-3 md:flex-row md:items-center md:justify-between md:gap-4',
-                actions: 'mt-0 ps-7 md:ps-0 shrink-0',
-            }"
-            class="mb-6"
+            role="alert"
+            class="flex items-start gap-3 border-b border-neutral-200 bg-neutral-50/70 px-4 py-3 text-[13px]/5 text-neutral-900 sm:px-6 dark:border-neutral-800 dark:bg-neutral-900/50 dark:text-neutral-100"
         >
-            <template v-if="bannerNotice.url" #actions>
-                <UButton
-                    :to="bannerNotice.url"
-                    target="_blank"
-                    external
-                    color="neutral"
-                    variant="outline"
-                    size="xs"
-                    trailing-icon="i-ph-arrow-up-right"
-                    label="Open on GitHub"
+            <UIcon
+                name="i-ph-warning-circle"
+                class="mt-0.5 size-4 shrink-0 text-rose-600 dark:text-rose-400"
+            />
+            <span class="min-w-0 flex-1">{{ errorMessage }}</span>
+        </div>
+
+        <div
+            v-if="bannerNotice"
+            role="status"
+            class="flex flex-wrap items-center justify-between gap-3 border-b border-neutral-200 bg-neutral-50/70 px-4 py-3 text-[13px]/5 text-neutral-900 sm:px-6 dark:border-neutral-800 dark:bg-neutral-900/50 dark:text-neutral-100"
+        >
+            <div class="flex min-w-0 items-start gap-2.5">
+                <UIcon
+                    name="i-ph-check-circle"
+                    class="mt-0.5 size-4 shrink-0 text-emerald-600 dark:text-emerald-400"
                 />
-            </template>
-        </UAlert>
+                <span class="min-w-0">{{ bannerNotice.text }}</span>
+            </div>
+            <UButton
+                v-if="bannerNotice.url"
+                :to="bannerNotice.url"
+                target="_blank"
+                external
+                color="neutral"
+                variant="outline"
+                size="xs"
+                trailing-icon="i-ph-arrow-up-right"
+                label="Open on GitHub"
+            />
+        </div>
 
         <AdminTabbedCard
             :model-value="selectedFilter"
             :tabs="filterTabs"
             label="Filter feedback status"
             id-prefix="fb"
-            class="flex-1"
+            :flush="true"
+            body-class="p-0"
+            min-height-class="min-h-0"
             @update:model-value="loadFeedback($event)"
         >
             <template #controls>
-                <span class="text-[13px]/5 text-neutral-500 @xl:pe-2 dark:text-neutral-400">
-                    Received via /feedback
-                </span>
+                <USelect
+                    v-model="categoryFilter"
+                    :items="CATEGORY_FILTER_OPTIONS"
+                    value-key="value"
+                    label-key="label"
+                    color="neutral"
+                    variant="outline"
+                    size="sm"
+                    aria-label="Filter feedback category"
+                    class="w-36"
+                />
+                <UInput
+                    v-model="searchQuery"
+                    icon="i-ph-magnifying-glass"
+                    placeholder="Search feedback..."
+                    aria-label="Search feedback"
+                    size="sm"
+                    class="w-44 sm:w-52"
+                />
             </template>
 
             <AdminFeedbackList
-                :items="items"
+                :items="filteredItems"
                 :pending="pending"
                 :empty-message="emptyMessage"
                 :issue-creation-enabled="issueCreationEnabled"

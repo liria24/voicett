@@ -20,9 +20,11 @@ export type SecurityIncidentCategory =
     | "infra_anomaly"
     | "supply_chain";
 
-export type SecurityIncidentStatus = "open" | "acknowledged" | "resolved" | "false_positive";
+export type SecurityIncidentStatus = "open" | "resolved" | "dismissed";
 
-export type SecurityIncidentStatusFilter = SecurityIncidentStatus | "active" | "all";
+export type SecurityIncidentStatusFilter = SecurityIncidentStatus | "closed" | "all";
+
+export type SecurityAlertConfigSource = "d1" | "env" | "unset";
 
 export type SecurityOriginKind =
     | "owner_ip"
@@ -37,6 +39,13 @@ export interface PromptInjectionAssessment {
     risk_level: PromptInjectionRiskLevel;
     score: number;
     signals: string[];
+}
+
+export interface SecurityOwnerAssignee {
+    id: string;
+    discord_id: string;
+    name: string;
+    image?: string;
 }
 
 export interface GoSecurityCounters {
@@ -103,6 +112,7 @@ export interface SecurityIncidentItem {
     resolved_at?: string;
     resolved_by?: string;
     resolution_note?: string;
+    assignee?: SecurityOwnerAssignee | null;
 }
 
 export interface SecurityKnownOriginItem {
@@ -121,9 +131,8 @@ export interface SecurityIncidentCounts {
     open_medium: number;
     open_low: number;
     open_total: number;
-    acknowledged_total: number;
     resolved_total: number;
-    false_positive_total: number;
+    dismissed_total: number;
 }
 
 export interface SecurityMonitorHealth {
@@ -137,6 +146,23 @@ export interface SecurityMonitorHealth {
     last_sc_check_at?: string;
 }
 
+export interface AdminSecurityAlertConfigResponse {
+    timestamp: string;
+    webhook_configured: boolean;
+    webhook_source: SecurityAlertConfigSource;
+    webhook_host?: string;
+    webhook_id?: string;
+    webhook_thread_id?: string;
+    masked_url?: string;
+    alert_min_severity: SecurityIncidentSeverity;
+    alert_min_severity_source: "d1" | "env" | "default";
+    updated_at?: string;
+    updated_by?: string;
+    last_test_at?: string;
+    monitor: SecurityMonitorHealth;
+    railway_memory_pressure_mib: number;
+}
+
 export interface AdminSecuritySnapshot {
     timestamp: string;
     status_filter: SecurityIncidentStatusFilter;
@@ -146,6 +172,7 @@ export interface AdminSecuritySnapshot {
     incidents: SecurityIncidentItem[];
     recent_events: SecurityEventItem[];
     known_origins: SecurityKnownOriginItem[];
+    assignable_owners?: SecurityOwnerAssignee[];
     bot_security: GoAdminSecurityResponse | null;
     bot_security_error?: string;
 }

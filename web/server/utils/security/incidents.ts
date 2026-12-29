@@ -17,6 +17,8 @@ import type { VoicettDatabase } from "../d1";
 import type { EnvRecord } from "../env";
 import type { FetchLike } from "../http-client";
 import { scheduleWaitUntil } from "../runtime-env";
+import { resolveSecurityAlertDeliveryTarget } from "./alert-config";
+import { validateSecurityAssignee } from "./assignees";
 import {
     aggregateCounts,
     buildIncidentCountsQuery,
@@ -28,13 +30,12 @@ import {
     serializeBoundedJson,
     toIso,
 } from "./config-mappers";
+import { compareSeverity, sendDiscordSecurityAlert, shouldNotifyIncident } from "./notifier";
 import {
-    compareSeverity,
-    readAlertMinSeverity,
-    sendDiscordSecurityAlert,
-    shouldNotifyIncident,
-} from "./notifier";
-import { invalidateSecuritySnapshotCache, SecurityIncidentConflictError } from "./types";
+    invalidateSecuritySnapshotCache,
+    SecurityIncidentConflictError,
+    SecurityIncidentValidationError,
+} from "./types";
 import type {
     ReportEventMeta,
     SecurityEventInput,
@@ -42,7 +43,7 @@ import type {
     SecurityIncidentInput,
 } from "./types";
 
-const ACTIVE_STATUSES = ["open", "acknowledged"] as const;
+const ACTIVE_STATUSES = ["open"] as const;
 const MAX_CANDIDATE_FINGERPRINTS = 8;
 
 function buildCandidateFingerprints(
@@ -88,8 +89,8 @@ async function incrementActiveIncident(
         .update(securityIncidents)
         .set({
             severity: nextSev,
-            // On severity escalation, reopen acknowledged incidents and clear lastNotifiedAt
-            // so a transient webhook failure or tick cap never permanently drops the escalation alert.
+            // On severity escalation, clear lastNotifiedAt so a transient webhook failure
+            // or tick cap never permanently drops the escalation alert.
             ...(escalated ? { status: "open", lastNotifiedAt: null } : {}),
             title: params.title,
             description: params.description,
@@ -175,41 +176,37 @@ export async function upsertSecurityIncident(
                 nowSec,
             }));
         } else {
-            const [falsePositive] = await db
+            const [dismissed] = await db
                 .select()
                 .from(securityIncidents)
                 .where(
                     and(
                         fingerprintMatchCondition(candidateFingerprints),
-                        eq(securityIncidents.status, "false_positive"),
+                        eq(securityIncidents.status, "dismissed"),
                     ),
                 )
                 .orderBy(desc(securityIncidents.resolvedAt), desc(securityIncidents.id))
                 .limit(1);
 
-            if (falsePositive) {
+            if (dismissed) {
                 const isPermanent =
                     isPermanentSuppressionFingerprint(fingerprint) ||
-                    isPermanentSuppressionFingerprint(falsePositive.fingerprint);
+                    isPermanentSuppressionFingerprint(dismissed.fingerprint);
                 // Anchor the 24h window to resolvedAt (or immutable firstSeenAt if resolvedAt is NULL)
                 // so bumping lastSeenAt never slides the mute window forward indefinitely.
-                const suppressedAtSec = Number(
-                    falsePositive.resolvedAt ?? falsePositive.firstSeenAt,
-                );
-                const escalatedBeyondFp =
-                    compareSeverity(
-                        input.severity,
-                        normalizeIncidentSeverity(falsePositive.severity),
-                    ) > 0;
+                const suppressedAtSec = Number(dismissed.resolvedAt ?? dismissed.firstSeenAt);
+                const escalatedBeyondDismissed =
+                    compareSeverity(input.severity, normalizeIncidentSeverity(dismissed.severity)) >
+                    0;
                 const withinTemporaryWindow =
-                    !escalatedBeyondFp &&
+                    !escalatedBeyondDismissed &&
                     nowSec - suppressedAtSec < TEMPORARY_FP_SUPPRESSION_SECONDS;
 
                 if (isPermanent) {
                     // Permanent entity suppressions (e.g. dismissed CVEs) short-circuit with zero
                     // D1 writes so 30m polling neither burns writes nor floats muted rows in lists.
                     return {
-                        incident: mapIncidentRow(falsePositive),
+                        incident: mapIncidentRow(dismissed),
                         created: false,
                         notified: false,
                         escalated: false,
@@ -218,7 +215,7 @@ export async function upsertSecurityIncident(
                 }
 
                 if (withinTemporaryWindow) {
-                    const [updatedFp] = await db
+                    const [updatedDismissed] = await db
                         .update(securityIncidents)
                         .set({
                             occurrenceCount: sql`${securityIncidents.occurrenceCount} + 1`,
@@ -226,15 +223,15 @@ export async function upsertSecurityIncident(
                         })
                         .where(
                             and(
-                                eq(securityIncidents.id, falsePositive.id),
-                                eq(securityIncidents.status, "false_positive"),
+                                eq(securityIncidents.id, dismissed.id),
+                                eq(securityIncidents.status, "dismissed"),
                             ),
                         )
                         .returning();
-                    if (updatedFp) {
+                    if (updatedDismissed) {
                         invalidateSecuritySnapshotCache();
                         return {
-                            incident: mapIncidentRow(updatedFp),
+                            incident: mapIncidentRow(updatedDismissed),
                             created: false,
                             notified: false,
                             escalated: false,
@@ -305,10 +302,10 @@ export async function upsertSecurityIncident(
         const item = mapIncidentRow(row);
         let notified = false;
         if (input.notify !== false) {
-            const minSeverity = readAlertMinSeverity(env);
+            const delivery = await resolveSecurityAlertDeliveryTarget(env);
             const shouldSend = shouldNotifyIncident({
                 severity: item.severity,
-                minSeverity,
+                minSeverity: delivery.alertMinSeverity,
                 lastNotifiedAtSec: row.lastNotifiedAt ? Number(row.lastNotifiedAt) : null,
                 nowSec,
                 escalated,
@@ -316,9 +313,10 @@ export async function upsertSecurityIncident(
                 category: item.category,
                 fingerprint: item.fingerprint,
             });
-            if (shouldSend) {
+            if (shouldSend && delivery.webhookUrl) {
                 const res = await sendDiscordSecurityAlert(env, item, {
                     fetchImpl: input.fetchImpl,
+                    webhookUrl: delivery.webhookUrl,
                 });
                 if (res.sent) {
                     notified = true;
@@ -449,10 +447,14 @@ export async function resolveOpenIncidentsByFingerprint(
 
         const firstNotified = resolvedRows.find((r) => Boolean(r.lastNotifiedAt));
         if (options?.notify !== false && firstNotified) {
-            await sendDiscordSecurityAlert(env, mapIncidentRow(firstNotified), {
-                resolved: true,
-                fetchImpl: options?.fetchImpl,
-            });
+            const delivery = await resolveSecurityAlertDeliveryTarget(env);
+            if (delivery.webhookUrl) {
+                await sendDiscordSecurityAlert(env, mapIncidentRow(firstNotified), {
+                    resolved: true,
+                    fetchImpl: options?.fetchImpl,
+                    webhookUrl: delivery.webhookUrl,
+                });
+            }
         }
         return resolvedRows.length;
     } catch (err) {
@@ -461,23 +463,54 @@ export async function resolveOpenIncidentsByFingerprint(
     }
 }
 
-export async function updateSecurityIncidentStatus(
+export interface UpdateSecurityIncidentInput {
+    id: number;
+    status?: SecurityIncidentStatus;
+    assigneeId?: string | null;
+    resolutionNote?: string;
+    actor: string;
+    nowSec?: number;
+    waitUntil?: (promise: Promise<unknown>) => void;
+}
+
+export async function updateSecurityIncident(
     env: EnvRecord,
-    id: number,
-    status: SecurityIncidentStatus,
-    actor: string,
-    note?: string,
-    nowSec = Math.floor(Date.now() / 1000),
+    input: UpdateSecurityIncidentInput,
 ): Promise<{ incident: SecurityIncidentItem | null; counts: SecurityIncidentCounts }> {
     const db = resolveAppDatabase(env);
-    if (!db || !Number.isSafeInteger(id) || id <= 0) {
+    if (!db || !Number.isSafeInteger(input.id) || input.id <= 0) {
         return { incident: null, counts: emptyIncidentCounts() };
     }
-    const resolvedAt = status === "resolved" || status === "false_positive" ? nowSec : null;
-    const resolvedBy = resolvedAt ? clampString(actor, 96) : null;
-    const cleanNote = clampString(note, 500);
+    const nowSec = input.nowSec ?? Math.floor(Date.now() / 1000);
+    const hasStatus = input.status !== undefined;
+    const hasAssignee = input.assigneeId !== undefined;
+    const hasNote = input.resolutionNote !== undefined;
 
-    if (status === "open" || status === "acknowledged") {
+    if (!hasStatus && !hasAssignee && !hasNote) {
+        throw new SecurityIncidentValidationError(
+            400,
+            "empty_update",
+            "At least one of status, assignee_id, or resolution_note must be provided.",
+        );
+    }
+
+    const cleanNote = hasNote ? clampString(input.resolutionNote, 500) : undefined;
+
+    let validatedAssignee = null as Awaited<ReturnType<typeof validateSecurityAssignee>>;
+    if (input.assigneeId !== undefined && input.assigneeId !== null) {
+        validatedAssignee = await validateSecurityAssignee(env, input.assigneeId, {
+            waitUntil: input.waitUntil,
+        });
+        if (!validatedAssignee) {
+            throw new SecurityIncidentValidationError(
+                400,
+                "invalid_assignee",
+                "Assignee must be an active bot owner account.",
+            );
+        }
+    }
+
+    if (input.status === "open") {
         const target = alias(securityIncidents, "target");
         const other = alias(securityIncidents, "other");
         const [check] = await db
@@ -494,7 +527,7 @@ export async function updateSecurityIncidentStatus(
                     ne(other.id, target.id),
                 ),
             )
-            .where(eq(target.id, id))
+            .where(eq(target.id, input.id))
             .limit(1);
 
         if (!check) {
@@ -502,7 +535,7 @@ export async function updateSecurityIncidentStatus(
         }
         if (check.activeId !== null && check.activeId !== undefined) {
             throw new SecurityIncidentConflictError(
-                `Cannot reopen incident #${id}: active incident #${check.activeId} already exists for the same fingerprint.`,
+                `Cannot reopen incident #${input.id}: active incident #${check.activeId} already exists for the same fingerprint.`,
                 {
                     fingerprint: check.fingerprint,
                     activeIncidentId: Number(check.activeId),
@@ -511,23 +544,36 @@ export async function updateSecurityIncidentStatus(
         }
     }
 
+    const updateSet: Record<string, unknown> = {};
+    if (hasStatus && input.status) {
+        const isClosed = input.status === "resolved" || input.status === "dismissed";
+        updateSet.status = input.status;
+        updateSet.resolvedAt = isClosed ? nowSec : null;
+        updateSet.resolvedBy = isClosed ? clampString(input.actor, 96) : null;
+    }
+    if (hasAssignee) {
+        updateSet.assigneeId = validatedAssignee ? validatedAssignee.id : null;
+    }
+    if (hasNote) {
+        if (cleanNote !== null) {
+            updateSet.resolutionNote = cleanNote;
+        } else if (!hasStatus) {
+            updateSet.resolutionNote = null;
+        }
+    }
+
     let updated: SecurityIncidentDbRow | undefined;
     try {
         const [row] = await db
             .update(securityIncidents)
-            .set({
-                status,
-                resolvedAt,
-                resolvedBy,
-                resolutionNote: sql`COALESCE(${cleanNote}, ${securityIncidents.resolutionNote})`,
-            })
-            .where(eq(securityIncidents.id, id))
+            .set(updateSet)
+            .where(eq(securityIncidents.id, input.id))
             .returning();
         updated = row;
     } catch (err) {
         if (isUniqueConstraintError(err)) {
             throw new SecurityIncidentConflictError(
-                `Cannot reopen incident #${id}: another active incident with the same fingerprint already exists.`,
+                `Cannot reopen incident #${input.id}: another active incident with the same fingerprint already exists.`,
             );
         }
         throw err;
@@ -538,20 +584,72 @@ export async function updateSecurityIncidentStatus(
     }
     invalidateSecuritySnapshotCache();
 
+    const summaryParts: string[] = [];
+    if (hasStatus && input.status) {
+        summaryParts.push(`marked as ${input.status}`);
+    }
+    if (hasAssignee) {
+        summaryParts.push(
+            validatedAssignee ? `assigned to ${validatedAssignee.name}` : "unassigned",
+        );
+    }
+    if (hasNote && !hasStatus && !hasAssignee) {
+        summaryParts.push(cleanNote ? "resolution note updated" : "resolution note cleared");
+    }
+
+    const metadata: Record<string, unknown> = {};
+    if (hasStatus && input.status) {
+        metadata.status = input.status;
+    }
+    if (hasAssignee) {
+        metadata.assignee_id = validatedAssignee ? validatedAssignee.id : null;
+    }
+    if (cleanNote) {
+        metadata.note = cleanNote;
+    }
+
     const eventQuery = buildInsertEventQuery(db, {
         occurredAtSec: nowSec,
         source: "admin_api",
-        eventType: "incident_status_updated",
+        eventType: hasStatus ? "incident_status_updated" : "incident_updated",
         severity: "info",
-        actorId: actor,
-        summary: `Incident #${id} marked as ${status}`,
-        metadata: cleanNote ? { status, note: cleanNote } : { status },
-        incidentId: id,
+        actorId: input.actor,
+        summary: `Incident #${input.id} ${summaryParts.join(", ") || "updated"}`,
+        metadata,
+        incidentId: input.id,
     });
     const [, countRows] = await db.batch([eventQuery, buildIncidentCountsQuery(db)]);
 
+    const resolvedAssignee = hasAssignee
+        ? validatedAssignee
+        : updated.assigneeId
+          ? await validateSecurityAssignee(env, updated.assigneeId, {
+                waitUntil: input.waitUntil,
+            })
+          : null;
+    const assigneeMap = resolvedAssignee
+        ? new Map([[resolvedAssignee.id, resolvedAssignee]])
+        : undefined;
+
     return {
-        incident: mapIncidentRow(updated),
+        incident: mapIncidentRow(updated, assigneeMap),
         counts: aggregateCounts(countRows),
     };
+}
+
+export async function updateSecurityIncidentStatus(
+    env: EnvRecord,
+    id: number,
+    status: SecurityIncidentStatus,
+    actor: string,
+    note?: string,
+    nowSec = Math.floor(Date.now() / 1000),
+): Promise<{ incident: SecurityIncidentItem | null; counts: SecurityIncidentCounts }> {
+    return updateSecurityIncident(env, {
+        id,
+        status,
+        ...(note !== undefined ? { resolutionNote: note } : {}),
+        actor,
+        nowSec,
+    });
 }

@@ -2,7 +2,11 @@ import type { CloudflareCostSnapshot } from "~~/shared/types/cloudflare";
 import type { OverviewEnvelope } from "~~/shared/types/dashboard";
 import type { InfraSnapshot } from "~~/shared/types/infra";
 import type { CostRange, RailwayCostSnapshot } from "~~/shared/types/railway";
-import type { AdminSecuritySnapshot, SecurityIncidentStatusFilter } from "~~/shared/types/security";
+import type {
+    AdminSecurityAlertConfigResponse,
+    AdminSecuritySnapshot,
+    SecurityIncidentStatusFilter,
+} from "~~/shared/types/security";
 import type {
     SourceControlPackagesSnapshot,
     SourceControlSnapshot,
@@ -238,6 +242,7 @@ const infraSlot = createCacheSlot<InfraSnapshot>();
 const presenceSlot = createCacheSlot<AdminPresenceResponse>();
 const flagsSlot = createCacheSlot<AdminFeatureFlagsResponse>();
 const officialServerSlot = createCacheSlot<AdminOfficialServerResponse>();
+const securityAlertConfigSlot = createCacheSlot<AdminSecurityAlertConfigResponse>();
 
 let selectedUptimeWindow: UptimeWindow = "72h";
 slotResetters.push(() => {
@@ -376,6 +381,11 @@ export const adminClientCache = {
     getOfficialServer: officialServerSlot.get,
     isOfficialServerFresh: officialServerSlot.isFresh,
     setOfficialServer: officialServerSlot.set,
+
+    getSecurityAlertConfig: securityAlertConfigSlot.get,
+    isSecurityAlertConfigFresh: securityAlertConfigSlot.isFresh,
+    setSecurityAlertConfig: securityAlertConfigSlot.set,
+    clearSecurityAlertConfig: securityAlertConfigSlot.clear,
 
     /**
      * Clears all registered admin cache slots and in-flight dedup entries (e.g. on sign-out)

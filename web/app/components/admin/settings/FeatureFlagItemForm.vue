@@ -14,18 +14,18 @@ const ROLLOUT_PRESETS = [0, 10, 25, 50, 100] as const;
 
 type OverrideEffect = "allow" | "deny";
 
-interface OverrideScopeDraft {
-    entries: Record<string, boolean>;
-    inputId: string;
-    effect: OverrideEffect;
-    error: string | null;
+interface UnifiedOverrideRow {
+    scope: FeatureFlagRolloutScope;
+    id: string;
+    allowed: boolean;
 }
 
 interface FlagDraft {
     enabled: boolean;
     rolloutPercentInput: string;
     rolloutScope: FeatureFlagRolloutScope;
-    overrides: Record<FeatureFlagRolloutScope, OverrideScopeDraft>;
+    guildOverrides: Record<string, boolean>;
+    userOverrides: Record<string, boolean>;
 }
 
 const SCOPE_OPTIONS: readonly SegmentedOption<FeatureFlagRolloutScope>[] = [
@@ -33,32 +33,14 @@ const SCOPE_OPTIONS: readonly SegmentedOption<FeatureFlagRolloutScope>[] = [
     { value: "user", label: "User" },
 ];
 
+const OVERRIDE_SCOPE_OPTIONS: Array<{ label: string; value: FeatureFlagRolloutScope }> = [
+    { label: "User", value: "user" },
+    { label: "Guild", value: "guild" },
+];
+
 const EFFECT_OPTIONS: Array<{ label: string; value: OverrideEffect }> = [
     { label: "Allow", value: "allow" },
     { label: "Deny", value: "deny" },
-];
-
-const OVERRIDE_PANELS: ReadonlyArray<{
-    scope: FeatureFlagRolloutScope;
-    heading: string;
-    placeholder: string;
-    selectAriaLabel: string;
-    emptyText: string;
-}> = [
-    {
-        scope: "guild",
-        heading: "Guild overrides",
-        placeholder: "Discord guild ID (17–20 digits)",
-        selectAriaLabel: "Guild override effect",
-        emptyText: "No guild overrides configured.",
-    },
-    {
-        scope: "user",
-        heading: "User overrides",
-        placeholder: "Discord user ID (17–20 digits)",
-        selectAriaLabel: "User override effect",
-        emptyText: "User overrides take precedence over guild overrides and percentage rollout.",
-    },
 ];
 
 const props = defineProps<{
@@ -78,27 +60,23 @@ function createDraftFromConfig(cfg: FeatureFlagConfig): FlagDraft {
         enabled: cfg.enabled,
         rolloutPercentInput: String(cfg.rollout_percent),
         rolloutScope: cfg.rollout_scope === "user" ? "user" : "guild",
-        overrides: {
-            guild: {
-                entries: { ...(cfg.guild_overrides ?? {}) },
-                inputId: "",
-                effect: "allow",
-                error: null,
-            },
-            user: {
-                entries: { ...(cfg.user_overrides ?? {}) },
-                inputId: "",
-                effect: "allow",
-                error: null,
-            },
-        },
+        guildOverrides: { ...(cfg.guild_overrides ?? {}) },
+        userOverrides: { ...(cfg.user_overrides ?? {}) },
     };
 }
 
 const draft = reactive<FlagDraft>(createDraftFromConfig(props.flag.config));
 
+const showAddOverride = ref(false);
+const addScope = ref<FeatureFlagRolloutScope>("user");
+const addEffect = ref<OverrideEffect>("allow");
+const addId = ref("");
+const addError = ref<string | null>(null);
+
 function hydrateFromConfig(cfg: FeatureFlagConfig): void {
     Object.assign(draft, createDraftFromConfig(cfg));
+    addId.value = "";
+    addError.value = null;
 }
 
 function parseRolloutPercent(raw: string): number | null {
@@ -129,6 +107,12 @@ function mapsEqual(a: Record<string, boolean>, b: Record<string, boolean>): bool
 
 const idPrefix = computed(() => `flag-${props.flag.key.replaceAll(/[^a-z0-9_-]/gi, "-")}`);
 const parsedPercent = computed(() => parseRolloutPercent(draft.rolloutPercentInput));
+const sliderPercent = computed<number>({
+    get: () => parsedPercent.value ?? 0,
+    set: (val: number) => {
+        draft.rolloutPercentInput = String(Math.max(0, Math.min(100, Math.round(val))));
+    },
+});
 const isPercentInvalid = computed(() => parsedPercent.value === null);
 const isBusy = computed(() => props.saving || props.resetting);
 
@@ -140,18 +124,22 @@ const isDirty = computed(() => {
         draft.enabled !== props.flag.config.enabled ||
         parsedPercent.value !== props.flag.config.rollout_percent ||
         draft.rolloutScope !== props.flag.config.rollout_scope ||
-        !mapsEqual(draft.overrides.guild.entries, props.flag.config.guild_overrides ?? {}) ||
-        !mapsEqual(draft.overrides.user.entries, props.flag.config.user_overrides ?? {})
+        !mapsEqual(draft.guildOverrides, props.flag.config.guild_overrides ?? {}) ||
+        !mapsEqual(draft.userOverrides, props.flag.config.user_overrides ?? {})
     );
 });
+
+const guildOverrideCount = computed(() => Object.keys(draft.guildOverrides).length);
+const userOverrideCount = computed(() => Object.keys(draft.userOverrides).length);
+const totalOverrideCount = computed(() => guildOverrideCount.value + userOverrideCount.value);
 
 const canSave = computed(
     () =>
         !isBusy.value &&
         isDirty.value &&
         !isPercentInvalid.value &&
-        Object.keys(draft.overrides.guild.entries).length <= MAX_OVERRIDES_PER_SCOPE &&
-        Object.keys(draft.overrides.user.entries).length <= MAX_OVERRIDES_PER_SCOPE,
+        guildOverrideCount.value <= MAX_OVERRIDES_PER_SCOPE &&
+        userOverrideCount.value <= MAX_OVERRIDES_PER_SCOPE,
 );
 
 const canReset = computed(() => !props.flag.is_default && !isBusy.value);
@@ -191,35 +179,39 @@ const isLiveActive = computed(() => {
     );
 });
 
-function sortedEntries(map: Record<string, boolean>): Array<[string, boolean]> {
-    return Object.entries(map).sort(([a], [b]) => a.localeCompare(b));
-}
+/**
+ * Sorted by runtime evaluation precedence: User overrides first, then Guild overrides.
+ */
+const unifiedOverrides = computed<UnifiedOverrideRow[]>(() => {
+    const userRows: UnifiedOverrideRow[] = Object.entries(draft.userOverrides)
+        .sort(([a], [b]) => a.localeCompare(b))
+        .map(([id, allowed]) => ({ scope: "user", id, allowed }));
+    const guildRows: UnifiedOverrideRow[] = Object.entries(draft.guildOverrides)
+        .sort(([a], [b]) => a.localeCompare(b))
+        .map(([id, allowed]) => ({ scope: "guild", id, allowed }));
+    return [...userRows, ...guildRows];
+});
 
-const sortedOverrides = computed<Record<FeatureFlagRolloutScope, Array<[string, boolean]>>>(() => ({
-    guild: sortedEntries(draft.overrides.guild.entries),
-    user: sortedEntries(draft.overrides.user.entries),
-}));
-
-function addOverride(scope: FeatureFlagRolloutScope): void {
-    const panel = draft.overrides[scope];
-    const id = panel.inputId.trim();
+function handleAddOverride(): void {
+    const id = addId.value.trim();
     if (!SNOWFLAKE_RE.test(id)) {
-        panel.error = "Enter a valid 17–20 digit Discord Snowflake ID.";
+        addError.value = "Enter a valid 17–20 digit Discord Snowflake ID.";
         return;
     }
-    if (!(id in panel.entries) && Object.keys(panel.entries).length >= MAX_OVERRIDES_PER_SCOPE) {
-        panel.error = `Maximum ${MAX_OVERRIDES_PER_SCOPE} ${scope} overrides reached.`;
+    const targetMap = addScope.value === "user" ? draft.userOverrides : draft.guildOverrides;
+    if (!(id in targetMap) && Object.keys(targetMap).length >= MAX_OVERRIDES_PER_SCOPE) {
+        addError.value = `Maximum ${MAX_OVERRIDES_PER_SCOPE} ${addScope.value} overrides reached.`;
         return;
     }
-    panel.entries[id] = panel.effect === "allow";
-    panel.inputId = "";
-    panel.error = null;
+    targetMap[id] = addEffect.value === "allow";
+    addId.value = "";
+    addError.value = null;
 }
 
 function removeOverride(scope: FeatureFlagRolloutScope, id: string): void {
-    const panel = draft.overrides[scope];
-    delete panel.entries[id];
-    panel.error = null;
+    const targetMap = scope === "user" ? draft.userOverrides : draft.guildOverrides;
+    delete targetMap[id];
+    addError.value = null;
 }
 
 function handleSubmit(): void {
@@ -230,8 +222,8 @@ function handleSubmit(): void {
         enabled: draft.enabled,
         rollout_percent: parsedPercent.value,
         rollout_scope: draft.rolloutScope,
-        guild_overrides: { ...draft.overrides.guild.entries },
-        user_overrides: { ...draft.overrides.user.entries },
+        guild_overrides: { ...draft.guildOverrides },
+        user_overrides: { ...draft.userOverrides },
     });
 }
 
@@ -243,120 +235,132 @@ watch([() => props.flag, () => props.syncVersion], ([nextFlag, nextSync], [, pre
 </script>
 
 <template>
-    <form class="space-y-5 py-5 first:pt-0 last:pb-0" @submit.prevent="handleSubmit">
-        <div class="flex flex-wrap items-start justify-between gap-3">
-            <div class="min-w-0 flex-1 space-y-1">
-                <div class="flex flex-wrap items-center gap-2">
-                    <h3 class="text-[14px]/5 font-semibold text-neutral-950 dark:text-white">
-                        {{ flag.title }}
-                    </h3>
-                    <code
-                        class="font-id rounded-md border border-neutral-200 bg-neutral-50 px-1.5 py-0.5 text-[11px]/4 text-neutral-600 dark:border-neutral-800 dark:bg-neutral-900 dark:text-neutral-300"
-                    >
-                        {{ flag.key }}
-                    </code>
-                    <span
-                        v-if="isDirty"
-                        class="text-[12px]/4 font-medium text-neutral-500 dark:text-neutral-400"
-                    >
-                        Unsaved draft
-                    </span>
+    <form class="flex flex-1 flex-col justify-between p-4 sm:p-6" @submit.prevent="handleSubmit">
+        <div class="space-y-6">
+            <!-- Compact header + integrated master switch -->
+            <div class="flex flex-wrap items-start justify-between gap-4">
+                <div class="min-w-0 flex-1 space-y-1">
+                    <div class="flex flex-wrap items-center gap-2">
+                        <h3 class="text-[15px]/6 font-semibold text-neutral-950 dark:text-white">
+                            {{ flag.title }}
+                        </h3>
+                        <code
+                            class="font-id rounded-md border border-neutral-200 bg-neutral-50 px-1.5 py-0.5 text-[11px]/4 text-neutral-600 dark:border-neutral-800 dark:bg-neutral-900 dark:text-neutral-300"
+                        >
+                            {{ flag.key }}
+                        </code>
+                        <span
+                            class="inline-flex items-center gap-1.5 text-[12px]/4 tabular-nums text-neutral-500 dark:text-neutral-400"
+                        >
+                            <span
+                                class="size-1.5 shrink-0 rounded-full"
+                                :class="
+                                    isLiveActive
+                                        ? 'bg-emerald-500'
+                                        : 'bg-neutral-300 dark:bg-neutral-700'
+                                "
+                                aria-hidden="true"
+                            />
+                            <span>{{ liveStatusLabel }}</span>
+                        </span>
+                        <span
+                            v-if="isDirty"
+                            class="text-[12px]/4 font-medium text-amber-700 dark:text-amber-400"
+                        >
+                            · Unsaved
+                        </span>
+                    </div>
+                    <p class="text-[13px]/5 text-neutral-600 dark:text-neutral-400">
+                        {{ flag.description }}
+                    </p>
                 </div>
-                <p class="text-[13px]/5 text-neutral-600 dark:text-neutral-400">
-                    {{ flag.description }}
-                </p>
-            </div>
 
-            <div
-                class="inline-flex shrink-0 items-center gap-1.5 rounded-full border border-neutral-200 px-2.5 py-1 text-[12px]/4 tabular-nums text-neutral-700 dark:border-neutral-800 dark:text-neutral-300"
-            >
-                <span
-                    class="size-1.5 shrink-0 rounded-full"
-                    :class="isLiveActive ? 'bg-emerald-500' : 'bg-neutral-300 dark:bg-neutral-700'"
-                    aria-hidden="true"
-                />
-                <span>{{ liveStatusLabel }}</span>
-            </div>
-        </div>
-
-        <UAlert
-            v-if="!flag.runtime_gate_active"
-            color="warning"
-            variant="subtle"
-            icon="i-ph-warning"
-            title="Disabled by host configuration."
-            :description="
-                flag.runtime_gate_note ||
-                'This flag is gated off by an environment variable on the bot process. Changes saved here will take effect once re-enabled on the host.'
-            "
-        />
-
-        <div class="rounded-lg border border-neutral-200 px-3.5 py-3 dark:border-neutral-800">
-            <UCheckbox
-                :id="`${idPrefix}-enabled`"
-                v-model="draft.enabled"
-                label="Enable feature flag (master switch)"
-                description="Uncheck to immediately pause this feature across all guilds and users, including explicit allow overrides."
-                :disabled="isBusy"
-            />
-        </div>
-
-        <div class="grid grid-cols-1 gap-5 lg:grid-cols-2">
-            <div>
-                <p class="mb-2 text-[13px]/5 font-medium text-neutral-700 dark:text-neutral-300">
-                    Rollout bucket scope
-                </p>
-                <ResponsiveSegmentedControl
-                    v-model="draft.rolloutScope"
-                    :options="SCOPE_OPTIONS"
-                    label="Rollout bucket scope"
-                    breakpoint="sm"
-                    select-class="w-full"
-                    :disabled="isBusy"
-                />
-                <p class="mt-1.5 text-[12px]/4 text-neutral-500 dark:text-neutral-400">
-                    Deterministic SHA-256 bucketing by
-                    {{ draft.rolloutScope === "user" ? "user ID" : "guild ID" }}
-                    so assignment stays sticky across reconnects.
-                </p>
-            </div>
-
-            <div>
-                <div class="mb-1.5 flex items-baseline justify-between gap-2">
+                <div
+                    class="flex shrink-0 items-center gap-2.5 rounded-lg border border-neutral-200 bg-neutral-50/70 px-3 py-1.5 dark:border-neutral-800 dark:bg-neutral-900/50"
+                >
                     <label
-                        :for="`${idPrefix}-percent`"
-                        class="block text-[13px]/5 font-medium text-neutral-700 dark:text-neutral-300"
+                        :for="`${idPrefix}-enabled`"
+                        class="cursor-pointer text-[13px]/5 font-medium text-neutral-800 select-none dark:text-neutral-200"
                     >
-                        Rollout percentage
+                        {{ draft.enabled ? "Enabled" : "Paused" }}
                     </label>
-                    <span
-                        class="text-[12px]/4 tabular-nums"
-                        :class="
-                            isPercentInvalid
-                                ? 'font-medium text-rose-600 dark:text-rose-400'
-                                : 'text-neutral-500 dark:text-neutral-400'
-                        "
-                    >
-                        0–100%
-                    </span>
+                    <USwitch
+                        :id="`${idPrefix}-enabled`"
+                        v-model="draft.enabled"
+                        color="primary"
+                        size="sm"
+                        :disabled="isBusy"
+                        aria-label="Enable feature flag master switch"
+                    />
+                </div>
+            </div>
+
+            <UAlert
+                v-if="!flag.runtime_gate_active"
+                color="warning"
+                variant="subtle"
+                icon="i-ph-warning"
+                title="Disabled by host configuration."
+                :description="
+                    flag.runtime_gate_note ||
+                    'This flag is gated off by an environment variable on the bot process. Changes saved here will take effect once re-enabled on the host.'
+                "
+            />
+
+            <!-- Compact unified Rollout control -->
+            <div class="space-y-3 border-t border-neutral-200 pt-5 dark:border-neutral-800">
+                <div class="flex flex-wrap items-center justify-between gap-2">
+                    <div>
+                        <label
+                            :for="`${idPrefix}-percent`"
+                            class="text-[13px]/5 font-semibold text-neutral-950 dark:text-white"
+                        >
+                            Percentage rollout
+                        </label>
+                        <p class="text-[12px]/4 text-neutral-500 dark:text-neutral-400">
+                            Deterministic SHA-256 bucketing by
+                            {{ draft.rolloutScope === "user" ? "user ID" : "guild ID" }}.
+                        </p>
+                    </div>
+                    <SegmentedControl
+                        v-model="draft.rolloutScope"
+                        :options="SCOPE_OPTIONS"
+                        label="Rollout bucket scope"
+                        size="xs"
+                        :disabled="isBusy"
+                    />
                 </div>
 
-                <div class="flex flex-wrap items-center gap-2">
-                    <UInput
-                        :id="`${idPrefix}-percent`"
-                        v-model="draft.rolloutPercentInput"
-                        type="number"
+                <div class="flex flex-wrap items-center gap-3">
+                    <input
+                        v-model.number="sliderPercent"
+                        type="range"
                         min="0"
                         max="100"
                         step="1"
-                        inputmode="numeric"
-                        size="sm"
                         :disabled="isBusy"
-                        :aria-invalid="isPercentInvalid ? 'true' : undefined"
-                        class="w-24 tabular-nums"
+                        aria-label="Rollout percentage slider"
+                        class="h-1.5 min-w-36 flex-1 cursor-pointer accent-neutral-950 disabled:cursor-not-allowed disabled:opacity-50 dark:accent-white"
                     />
 
-                    <div class="flex flex-wrap items-center gap-1.5">
+                    <div class="flex items-center gap-1.5">
+                        <UInput
+                            :id="`${idPrefix}-percent`"
+                            v-model="draft.rolloutPercentInput"
+                            type="number"
+                            min="0"
+                            max="100"
+                            step="1"
+                            inputmode="numeric"
+                            size="sm"
+                            :disabled="isBusy"
+                            :aria-invalid="isPercentInvalid ? 'true' : undefined"
+                            class="w-18 tabular-nums"
+                        />
+                        <span class="text-[13px]/5 text-neutral-500 dark:text-neutral-400">%</span>
+                    </div>
+
+                    <div class="flex flex-wrap items-center gap-1">
                         <UButton
                             v-for="preset in ROLLOUT_PRESETS"
                             :key="preset"
@@ -375,101 +379,132 @@ watch([() => props.flag, () => props.syncVersion], ([nextFlag, nextSync], [, pre
                 <p
                     v-if="isPercentInvalid"
                     role="alert"
-                    class="mt-1.5 text-[12px]/4 text-rose-600 dark:text-rose-400"
+                    class="text-[12px]/4 text-rose-600 dark:text-rose-400"
                 >
                     Enter a whole number from 0 to 100.
                 </p>
-                <p v-else class="mt-1.5 text-[12px]/4 text-neutral-500 dark:text-neutral-400">
-                    At 0%, only explicit allow overrides match (zero hot-path overhead when no
-                    overrides are active).
-                </p>
             </div>
-        </div>
 
-        <div class="grid grid-cols-1 gap-5 lg:grid-cols-2">
-            <div
-                v-for="panel in OVERRIDE_PANELS"
-                :key="panel.scope"
-                class="space-y-3 rounded-lg border border-neutral-200 p-3.5 dark:border-neutral-800"
-            >
-                <div class="flex items-baseline justify-between gap-2">
-                    <label
-                        :for="`${idPrefix}-${panel.scope}-id`"
-                        class="text-[13px]/5 font-medium text-neutral-900 dark:text-neutral-100"
-                    >
-                        {{ panel.heading }}
-                    </label>
-                    <span class="text-[12px]/4 tabular-nums text-neutral-500 dark:text-neutral-400">
-                        {{ Object.keys(draft.overrides[panel.scope].entries).length }} /
-                        {{ MAX_OVERRIDES_PER_SCOPE }}
-                    </span>
-                </div>
+            <!-- Compact unified Overrides section (User > Guild precedence) -->
+            <div class="space-y-3 border-t border-neutral-200 pt-5 dark:border-neutral-800">
+                <div class="flex flex-wrap items-center justify-between gap-2">
+                    <div class="flex items-baseline gap-2">
+                        <h4 class="text-[13px]/5 font-semibold text-neutral-950 dark:text-white">
+                            Overrides
+                        </h4>
+                        <span
+                            class="text-[12px]/4 tabular-nums text-neutral-500 dark:text-neutral-400"
+                        >
+                            {{ totalOverrideCount }} configured
+                            <template v-if="totalOverrideCount > 0">
+                                ({{ userOverrideCount }} user · {{ guildOverrideCount }} guild)
+                            </template>
+                        </span>
+                    </div>
 
-                <div class="flex flex-wrap items-center gap-2">
-                    <UInput
-                        :id="`${idPrefix}-${panel.scope}-id`"
-                        v-model="draft.overrides[panel.scope].inputId"
-                        :placeholder="panel.placeholder"
-                        size="sm"
-                        :disabled="isBusy"
-                        :aria-invalid="draft.overrides[panel.scope].error ? 'true' : undefined"
-                        class="font-id min-w-0 flex-1"
-                        @keydown.enter.prevent="addOverride(panel.scope)"
-                    />
-                    <USelect
-                        v-model="draft.overrides[panel.scope].effect"
-                        :items="EFFECT_OPTIONS"
-                        value-key="value"
-                        label-key="label"
-                        color="neutral"
-                        variant="outline"
-                        size="sm"
-                        :aria-label="panel.selectAriaLabel"
-                        :disabled="isBusy"
-                        class="w-24"
-                    />
                     <UButton
                         type="button"
                         color="neutral"
                         variant="outline"
-                        size="sm"
+                        size="xs"
+                        :icon="showAddOverride ? 'i-ph-x' : 'i-ph-plus'"
                         :disabled="isBusy"
-                        @click="addOverride(panel.scope)"
+                        @click="showAddOverride = !showAddOverride"
                     >
-                        Add
+                        {{ showAddOverride ? "Close" : "Add override" }}
                     </UButton>
                 </div>
 
-                <p
-                    v-if="draft.overrides[panel.scope].error"
-                    role="alert"
-                    class="text-[12px]/4 text-rose-600 dark:text-rose-400"
+                <div
+                    v-if="showAddOverride"
+                    class="space-y-2 rounded-lg border border-neutral-200 bg-neutral-50/70 p-3 dark:border-neutral-800 dark:bg-neutral-900/50"
                 >
-                    {{ draft.overrides[panel.scope].error }}
-                </p>
+                    <div class="flex flex-wrap items-center gap-2">
+                        <USelect
+                            v-model="addScope"
+                            :items="OVERRIDE_SCOPE_OPTIONS"
+                            value-key="value"
+                            label-key="label"
+                            color="neutral"
+                            variant="outline"
+                            size="sm"
+                            aria-label="Override target scope"
+                            :disabled="isBusy"
+                            class="w-24"
+                        />
+                        <USelect
+                            v-model="addEffect"
+                            :items="EFFECT_OPTIONS"
+                            value-key="value"
+                            label-key="label"
+                            color="neutral"
+                            variant="outline"
+                            size="sm"
+                            aria-label="Override effect"
+                            :disabled="isBusy"
+                            class="w-24"
+                        />
+                        <UInput
+                            :id="`${idPrefix}-override-id`"
+                            v-model="addId"
+                            :placeholder="
+                                addScope === 'user'
+                                    ? 'Discord user ID (17–20 digits)'
+                                    : 'Discord guild ID (17–20 digits)'
+                            "
+                            size="sm"
+                            :disabled="isBusy"
+                            :aria-invalid="addError ? 'true' : undefined"
+                            class="font-id min-w-44 flex-1"
+                            @keydown.enter.prevent="handleAddOverride"
+                        />
+                        <UButton
+                            type="button"
+                            color="primary"
+                            variant="solid"
+                            size="sm"
+                            :disabled="isBusy"
+                            @click="handleAddOverride"
+                        >
+                            Add
+                        </UButton>
+                    </div>
+                    <p
+                        v-if="addError"
+                        role="alert"
+                        class="text-[12px]/4 text-rose-600 dark:text-rose-400"
+                    >
+                        {{ addError }}
+                    </p>
+                </div>
 
                 <ul
-                    v-if="sortedOverrides[panel.scope].length > 0"
-                    class="divide-y divide-neutral-100 dark:divide-neutral-900"
+                    v-if="unifiedOverrides.length > 0"
+                    class="divide-y divide-neutral-200/80 rounded-lg border border-neutral-200 dark:divide-neutral-800 dark:border-neutral-800"
                 >
                     <li
-                        v-for="[id, allowed] in sortedOverrides[panel.scope]"
-                        :key="`${panel.scope}-${id}`"
-                        class="flex items-center justify-between gap-2 py-1.5 text-[13px]/5 first:pt-0 last:pb-0"
+                        v-for="row in unifiedOverrides"
+                        :key="`${row.scope}-${row.id}`"
+                        class="flex items-center justify-between gap-2 px-3 py-2 text-[13px]/5"
                     >
                         <div class="flex min-w-0 items-center gap-2">
                             <span
                                 class="size-1.5 shrink-0 rounded-full"
-                                :class="allowed ? 'bg-emerald-500' : 'bg-rose-500'"
+                                :class="row.allowed ? 'bg-emerald-500' : 'bg-rose-500'"
                                 aria-hidden="true"
                             />
+                            <span
+                                class="text-micro shrink-0 rounded border border-neutral-200 bg-neutral-50 px-1.5 py-0.5 text-[10px]/3 text-neutral-600 dark:border-neutral-800 dark:bg-neutral-900 dark:text-neutral-300"
+                            >
+                                {{ row.scope }}
+                            </span>
                             <span class="font-id truncate text-neutral-900 dark:text-neutral-100">
-                                {{ id }}
+                                {{ row.id }}
                             </span>
                             <span
                                 class="shrink-0 text-[12px]/4 text-neutral-500 dark:text-neutral-400"
                             >
-                                {{ allowed ? "Allow" : "Deny" }}
+                                {{ row.allowed ? "Allow" : "Deny" }}
                             </span>
                         </div>
                         <UButton
@@ -479,21 +514,22 @@ watch([() => props.flag, () => props.syncVersion], ([nextFlag, nextSync], [, pre
                             size="xs"
                             icon="i-ph-x"
                             square
-                            :aria-label="`Remove ${panel.scope} override ${id}`"
+                            :aria-label="`Remove ${row.scope} override ${row.id}`"
                             :disabled="isBusy"
-                            @click="removeOverride(panel.scope, id)"
+                            @click="removeOverride(row.scope, row.id)"
                         />
                     </li>
                 </ul>
 
                 <p v-else class="text-[12px]/4 text-neutral-500 dark:text-neutral-400">
-                    {{ panel.emptyText }}
+                    No user or guild overrides configured. Evaluation order: Master switch -&gt;
+                    User override -&gt; Guild override -&gt; Percentage rollout.
                 </p>
             </div>
         </div>
 
         <div
-            class="flex flex-wrap items-center justify-between gap-3 border-t border-neutral-100 pt-4 dark:border-neutral-900"
+            class="mt-6 flex flex-wrap items-center justify-between gap-3 border-t border-neutral-200 pt-4 dark:border-neutral-800"
         >
             <div class="flex flex-wrap items-center gap-2">
                 <UButton

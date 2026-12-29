@@ -8,6 +8,7 @@ import type {
     SecurityOriginKind,
 } from "../../../shared/types/security";
 import type {
+    securityAlertConfig,
     securityEvents,
     securityIncidents,
     securityKnownOrigins,
@@ -26,6 +27,18 @@ export class SecurityIncidentConflictError extends Error {
         this.name = "SecurityIncidentConflictError";
         this.fingerprint = options?.fingerprint;
         this.activeIncidentId = options?.activeIncidentId;
+    }
+}
+
+export class SecurityIncidentValidationError extends Error {
+    readonly status: number;
+    readonly code: string;
+
+    constructor(status: number, code: string, message: string) {
+        super(message);
+        this.name = "SecurityIncidentValidationError";
+        this.status = status;
+        this.code = code;
     }
 }
 
@@ -72,6 +85,7 @@ export interface ReportEventMeta {
 
 export type SecurityEventDbRow = typeof securityEvents.$inferSelect;
 export type SecurityIncidentDbRow = typeof securityIncidents.$inferSelect;
+export type SecurityAlertConfigDbRow = typeof securityAlertConfig.$inferSelect;
 export type KnownOriginDbRow = typeof securityKnownOrigins.$inferSelect;
 export type SecurityMonitorStateDbRow = typeof securityMonitorState.$inferSelect;
 

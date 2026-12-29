@@ -165,18 +165,17 @@ describe("adminClientCache.clearAll and dedup (WB-M21)", () => {
             osv_status: { source: "osv", status: "unavailable", count: 0 },
             truncated_lookups: false,
         } satisfies SourceControlPackagesSnapshot);
-        adminClientCache.setSecurity("active", {
+        adminClientCache.setSecurity("open", {
             timestamp: "2026-12-24T00:00:00Z",
-            status_filter: "active",
+            status_filter: "open",
             counts: {
                 open_critical: 0,
                 open_high: 0,
                 open_medium: 0,
                 open_low: 0,
                 open_total: 0,
-                acknowledged_total: 0,
                 resolved_total: 0,
-                false_positive_total: 0,
+                dismissed_total: 0,
             },
             events_24h: 0,
             monitor: {
@@ -227,7 +226,7 @@ describe("adminClientCache.clearAll and dedup (WB-M21)", () => {
         expect(adminClientCache.getChangelog("all")).toBeNull();
         expect(adminClientCache.getSourceControl("open")).toBeNull();
         expect(adminClientCache.getSourceControlPackages()).toBeNull();
-        expect(adminClientCache.getSecurity("active")).toBeNull();
+        expect(adminClientCache.getSecurity("open")).toBeNull();
         expect(adminClientCache.getPresence()).toBeNull();
         expect(adminClientCache.getSelectedUptimeWindow()).toBe("72h");
     });

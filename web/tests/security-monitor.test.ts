@@ -336,10 +336,10 @@ describe("security-store deduplication, escalation, and pruning", () => {
         const reopened = await updateSecurityIncidentStatus(
             env,
             first.incident!.id,
-            "acknowledged",
+            "open",
             "owner-1",
         );
-        expect(reopened.incident?.status).toBe("acknowledged");
+        expect(reopened.incident?.status).toBe("open");
     });
 
     test("handles concurrent INSERT unique conflict with full escalation update and does not fallback on non-unique errors", async () => {
@@ -636,7 +636,7 @@ describe("security-cron layered detection", () => {
             fetchImpl: mockFeedbackFetch,
         });
         expect(r1.ran).toBe(true);
-        const snap1 = await querySecuritySnapshot(env, { status: "active" });
+        const snap1 = await querySecuritySnapshot(env, { status: "open" });
         expect(snap1.incidents.some((i) => i.fingerprint === "feedback:prompt_injection:55")).toBe(
             true,
         );
@@ -655,7 +655,7 @@ describe("security-cron layered detection", () => {
             fetchImpl: mockFeedbackFetch,
         });
         expect(downBotPolls).toBe(0);
-        const snapDown1 = await querySecuritySnapshot(env, { status: "active" });
+        const snapDown1 = await querySecuritySnapshot(env, { status: "open" });
         expect(snapDown1.incidents.some((i) => i.fingerprint === "uptime:outage")).toBe(false);
 
         // Tick 3 (+2 min): Second consecutive down minute + new unknown IP session + external OAuth DCR.
@@ -669,7 +669,7 @@ describe("security-cron layered detection", () => {
             botSecurityLoader: async () => botCounters,
             fetchImpl: mockFeedbackFetch,
         });
-        const snap2 = await querySecuritySnapshot(env, { status: "active" });
+        const snap2 = await querySecuritySnapshot(env, { status: "open" });
         expect(snap2.incidents.some((i) => i.fingerprint === "uptime:outage")).toBe(true);
         expect(
             snap2.incidents.some((i) => i.fingerprint === "auth:new_session_ip:203.0.113.99"),
@@ -697,7 +697,7 @@ describe("security-cron layered detection", () => {
         // so /v1/admin/feedback (SQLite) was NOT re-queried.
         expect(feedbackFetches).toBe(1);
 
-        const snap3 = await querySecuritySnapshot(env, { status: "active" });
+        const snap3 = await querySecuritySnapshot(env, { status: "open" });
         expect(snap3.incidents.some((i) => i.fingerprint === "uptime:outage")).toBe(false);
         expect(snap3.incidents.some((i) => i.fingerprint === "go:http_auth_failures")).toBe(true);
         expect(snap3.incidents.some((i) => i.fingerprint === "bot:dm_rejected_spike")).toBe(true);
@@ -729,7 +729,7 @@ describe("security-cron layered detection", () => {
             scheduledTimeMs: t0Ms,
             uptimeResult: { recorded: true, status: "operational", reason: null, bootId: "boot-1" },
         });
-        const snapInit = await querySecuritySnapshot(env, { status: "active", refresh: true });
+        const snapInit = await querySecuritySnapshot(env, { status: "open", refresh: true });
         expect(snapInit.monitor.baseline_initialized).toBe(true);
 
         // Step 2: Owner completes first Discord OAuth login from JP / AS12345.
@@ -764,7 +764,7 @@ describe("security-cron layered detection", () => {
             uptimeResult: { recorded: true, status: "operational", reason: null, bootId: "boot-1" },
         });
         const snapAfterFirst = await querySecuritySnapshot(env, {
-            status: "active",
+            status: "open",
             refresh: true,
         });
         expect(snapAfterFirst.incidents.some((i) => i.category === "account_takeover")).toBe(false);
@@ -785,7 +785,7 @@ describe("security-cron layered detection", () => {
         expect(secondLogin.countryObs?.trusted).toBe(false);
 
         const snapAfterSecond = await querySecuritySnapshot(env, {
-            status: "active",
+            status: "open",
             refresh: true,
         });
         const takeover = snapAfterSecond.incidents.find(
@@ -834,7 +834,7 @@ describe("security-cron layered detection", () => {
 
         await runSecurityCronChecks({ ...env, DB: countedDb }, { scheduledTimeMs: t0Ms + 60_000 });
 
-        const snap = await querySecuritySnapshot(env, { status: "active", refresh: true });
+        const snap = await querySecuritySnapshot(env, { status: "open", refresh: true });
         expect(
             snap.incidents.some((i) => i.fingerprint === "auth:new_session_ip:203.0.113.250"),
         ).toBe(true);
@@ -935,7 +935,7 @@ describe("security-cron layered detection", () => {
         expect(explicitTriggered).not.toContain("railway:cost_threshold");
     });
 
-    test("suppresses permanent false_positive CVEs across aliases, preserves them on prune, and enforces 24h dynamic false_positive windows with escalation breakthrough", async () => {
+    test("suppresses permanent dismissed CVEs across aliases, preserves them on prune, and enforces 24h dynamic dismissed windows with escalation breakthrough", async () => {
         resetSecuritySnapshotCacheForTest();
         const { db } = createTestD1();
         let webhookCalls = 0;
@@ -950,7 +950,7 @@ describe("security-cron layered detection", () => {
         };
         const t0 = 1_766_600_000;
 
-        // 1. Entity-scoped CVE marked false_positive under RUSTSEC alias permanently suppresses
+        // 1. Entity-scoped CVE marked dismissed under RUSTSEC alias permanently suppresses
         //    canonical GHSA alias with zero webhooks and zero duplicate security_events.
         const initialCve = await reportSecurityIncident(
             env,
@@ -972,7 +972,7 @@ describe("security-cron layered detection", () => {
         await updateSecurityIncidentStatus(
             env,
             initialCve.incident!.id,
-            "false_positive",
+            "dismissed",
             "owner-1",
             "Not reachable in runtime",
             t0 + 60,
@@ -999,13 +999,13 @@ describe("security-cron layered detection", () => {
         expect(suppressed.created).toBe(false);
         expect(suppressed.notified).toBe(false);
         expect(suppressed.incident?.id).toBe(initialCve.incident!.id);
-        // Permanent false_positive short-circuits with zero D1 writes (occurrence_count unchanged).
+        // Permanent dismissed short-circuits with zero D1 writes (occurrence_count unchanged).
         expect(suppressed.incident?.occurrence_count).toBe(1);
         expect(webhookCalls).toBe(1);
 
         const snapSuppressed = await querySecuritySnapshot(env, { status: "all", refresh: true });
         expect(snapSuppressed.counts.open_total).toBe(0);
-        expect(snapSuppressed.counts.false_positive_total).toBe(1);
+        expect(snapSuppressed.counts.dismissed_total).toBe(1);
         expect(
             snapSuppressed.recent_events.filter((e) => e.event_type === "cve_high_alert").length,
         ).toBe(1);
@@ -1029,17 +1029,17 @@ describe("security-cron layered detection", () => {
         expect(afterReopen.suppressed).toBe(false);
         expect(afterReopen.incident?.id).toBe(initialCve.incident!.id);
         expect(afterReopen.incident?.status).toBe("open");
-        // Re-mark false_positive so the pruning check below validates permanent preservation.
+        // Re-mark dismissed so the pruning check below validates permanent preservation.
         await updateSecurityIncidentStatus(
             env,
             initialCve.incident!.id,
-            "false_positive",
+            "dismissed",
             "owner-1",
             "Not reachable in runtime",
             t0 + 60,
         );
 
-        // 2. Dynamic burst false_positive suppresses same/lower severity for 24h,
+        // 2. Dynamic burst dismissed suppresses same/lower severity for 24h,
         //    breaks through immediately on severity escalation, and expires after 24h.
         const burst = await upsertSecurityIncident(env, {
             fingerprint: "admin_api:401_burst:198.51.100.77",
@@ -1056,7 +1056,7 @@ describe("security-cron layered detection", () => {
         await updateSecurityIncidentStatus(
             env,
             burst.incident!.id,
-            "false_positive",
+            "dismissed",
             "owner-1",
             "Known scanner",
             t0 + 10,
@@ -1090,11 +1090,11 @@ describe("security-cron layered detection", () => {
         expect(burstEscalated.notified).toBe(true);
         expect(webhookCalls).toBe(3);
 
-        // Mark escalated high incident false_positive; after 24h window expires it can reopen.
+        // Mark escalated high incident dismissed; after 24h window expires it can reopen.
         await updateSecurityIncidentStatus(
             env,
             burstEscalated.incident!.id,
-            "false_positive",
+            "dismissed",
             "owner-1",
             "Cleared",
             t0 + 7210,
@@ -1112,14 +1112,8 @@ describe("security-cron layered detection", () => {
         expect(burstAfter24h.created).toBe(true);
         expect(webhookCalls).toBe(4);
 
-        // 3. Acknowledged incident stops repeat notifications even past cooldown.
-        await updateSecurityIncidentStatus(
-            env,
-            burstAfter24h.incident!.id,
-            "acknowledged",
-            "owner-1",
-        );
-        const ackRepeat = await upsertSecurityIncident(env, {
+        // 3. Open incident does not send periodic repeat reminders without severity escalation.
+        const openRepeat = await upsertSecurityIncident(env, {
             fingerprint: "admin_api:401_burst:198.51.100.77",
             category: "unauthorized_access",
             severity: "high",
@@ -1128,10 +1122,10 @@ describe("security-cron layered detection", () => {
             nowSec: t0 + 7210 + 2 * 86400,
             fetchImpl: fakeFetch,
         });
-        expect(ackRepeat.notified).toBe(false);
+        expect(openRepeat.notified).toBe(false);
         expect(webhookCalls).toBe(4);
 
-        // 4. Pruning after 200 days removes dynamic false_positive rows but preserves permanent CVE false_positive rows.
+        // 4. Pruning after 200 days removes dynamic dismissed rows but preserves permanent CVE dismissed rows.
         await updateSecurityIncidentStatus(
             env,
             burstAfter24h.incident!.id,
@@ -1163,7 +1157,7 @@ describe("security-cron layered detection", () => {
         };
         const t0 = 1_766_700_000;
 
-        // 1. DLP incident marked false_positive is NOT permanently muted (expires after 24h)
+        // 1. DLP incident marked dismissed is NOT permanently muted (expires after 24h)
         //    and STILL writes security_events audit rows when alwaysRecordEvent is set.
         const dlp1 = await reportSecurityIncident(
             env,
@@ -1186,7 +1180,7 @@ describe("security-cron layered detection", () => {
         await updateSecurityIncidentStatus(
             env,
             dlp1.incident!.id,
-            "false_positive",
+            "dismissed",
             "owner-1",
             undefined,
             t0 + 10,
@@ -1215,7 +1209,7 @@ describe("security-cron layered detection", () => {
             snapDlp.recent_events.filter((e) => e.event_type === "dlp_changelog_blocked").length,
         ).toBe(2);
 
-        // After 24h, DLP false_positive expires and re-alerts.
+        // After 24h, DLP dismissed expires and re-alerts.
         const dlpAfter24h = await reportSecurityIncident(
             env,
             {
@@ -1236,13 +1230,13 @@ describe("security-cron layered detection", () => {
         expect(dlpAfter24h.suppressed).toBe(false);
         expect(dlpAfter24h.created).toBe(true);
 
-        // 2. Dynamic false_positive with NULL resolved_at anchors to first_seen_at (not sliding last_seen_at).
+        // 2. Dynamic dismissed with NULL resolved_at anchors to first_seen_at (not sliding last_seen_at).
         sqlite
             .prepare(
                 `INSERT INTO security_incidents (
                     fingerprint, category, severity, status, title, description,
                     occurrence_count, first_seen_at, last_seen_at, resolved_at
-                ) VALUES ('edge:probe:203.0.113.5', 'unauthorized_access', 'medium', 'false_positive', 'Probe', 'desc', 1, ?, ?, NULL)`,
+                ) VALUES ('edge:probe:203.0.113.5', 'unauthorized_access', 'medium', 'dismissed', 'Probe', 'desc', 1, ?, ?, NULL)`,
             )
             .run(t0, t0);
         const midWindow = await upsertSecurityIncident(env, {
@@ -1268,9 +1262,9 @@ describe("security-cron layered detection", () => {
         expect(afterAnchor.suppressed).toBe(false);
         expect(afterAnchor.created).toBe(true);
 
-        // 3. Escalation on an acknowledged incident reopens it and clears lastNotifiedAt so a
-        //    transient webhook failure (503) is retried on the next tick instead of being lost.
-        const ackInc = await upsertSecurityIncident(env, {
+        // 3. Escalation on an open incident clears lastNotifiedAt so a transient webhook
+        //    failure (503) is retried on the next tick instead of being lost.
+        const openInc = await upsertSecurityIncident(env, {
             fingerprint: "uptime:discord_disconnected",
             category: "infra_anomaly",
             severity: "high",
@@ -1279,8 +1273,7 @@ describe("security-cron layered detection", () => {
             nowSec: t0,
             fetchImpl: fakeFetch,
         });
-        expect(ackInc.notified).toBe(true);
-        await updateSecurityIncidentStatus(env, ackInc.incident!.id, "acknowledged", "owner-1");
+        expect(openInc.notified).toBe(true);
 
         const callsBeforeEscalation = webhookCalls;
         failWebhook = true;
@@ -1313,7 +1306,7 @@ describe("security-cron layered detection", () => {
         expect(webhookCalls).toBe(callsBeforeEscalation + 2);
     });
 
-    test("mergeAndDeduplicateSecurityAlerts merges OSV aliases/severity into overlapping GitHub alerts and preserves RUSTSEC false_positive suppression", async () => {
+    test("mergeAndDeduplicateSecurityAlerts merges OSV aliases/severity into overlapping GitHub alerts and preserves RUSTSEC dismissed suppression", async () => {
         const merged = mergeAndDeduplicateSecurityAlerts(
             [
                 {
@@ -1354,7 +1347,7 @@ describe("security-cron layered detection", () => {
             "RUSTSEC-2026-0429",
         ]);
 
-        // Verify checkSupplyChainAlerts uses merged aliases so an existing RUSTSEC false_positive
+        // Verify checkSupplyChainAlerts uses merged aliases so an existing RUSTSEC dismissed
         // stays suppressed even when GitHub Dependabot also reports GHSA-Q7V9-X93C-XQV3.
         resetSecuritySnapshotCacheForTest();
         const { db } = createTestD1();
@@ -1368,14 +1361,14 @@ describe("security-cron layered detection", () => {
             category: "supply_chain",
             severity: "high",
             title: "zip: symlink abort",
-            description: "Old RUSTSEC fp",
+            description: "Old RUSTSEC dismissed",
             nowSec: nowSec - 3600,
             notify: false,
         });
         await updateSecurityIncidentStatus(
             env,
             existingRustsec.incident!.id,
-            "false_positive",
+            "dismissed",
             "owner-1",
             "Unreachable",
             nowSec - 3500,
@@ -1488,7 +1481,7 @@ describe("security-cron layered detection", () => {
             },
         });
         expect(createdOrNotified).toBe(0);
-        const snap = await querySecuritySnapshot(env, { status: "active", refresh: true });
+        const snap = await querySecuritySnapshot(env, { status: "open", refresh: true });
         expect(snap.incidents.length).toBe(0);
     });
 
@@ -1660,7 +1653,7 @@ describe("security-cron layered detection", () => {
             },
         });
 
-        const snapAfterTwo = await querySecuritySnapshot(env, { status: "active", refresh: true });
+        const snapAfterTwo = await querySecuritySnapshot(env, { status: "open", refresh: true });
         expect(snapAfterTwo.incidents.map((i) => i.fingerprint)).toEqual([
             "cve:liry24/voicevox_core:GHSA-Q7V9-X93C-XQV3",
         ]);
@@ -1786,7 +1779,7 @@ describe("security-cron layered detection", () => {
 
         await runSecurityCronChecks(env, { scheduledTimeMs: t1Ms });
 
-        const snap = await querySecuritySnapshot(env, { status: "active", refresh: true });
+        const snap = await querySecuritySnapshot(env, { status: "open", refresh: true });
         const byFp = new Map(snap.incidents.map((i) => [i.fingerprint, i]));
         expect(byFp.get("oauth:new_client:orca-local")?.severity).toBe("low");
         expect(byFp.has("auth:rate_limit:61.197.223.94|/get-session")).toBe(false);
@@ -1804,7 +1797,7 @@ describe("security-cron layered detection", () => {
             .prepare(`UPDATE rate_limit SET count = 320, last_request = ? WHERE id = 'rl-1'`)
             .run(t2Ms - 1_000);
         await runSecurityCronChecks(env, { scheduledTimeMs: t2Ms });
-        const snap2 = await querySecuritySnapshot(env, { status: "active", refresh: true });
+        const snap2 = await querySecuritySnapshot(env, { status: "open", refresh: true });
         expect(
             snap2.incidents.find(
                 (i) => i.fingerprint === "auth:rate_limit:61.197.223.94|/get-session",

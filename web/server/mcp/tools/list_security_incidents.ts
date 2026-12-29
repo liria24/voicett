@@ -8,12 +8,12 @@ import { querySecuritySnapshot } from "../../utils/security-store";
 export default defineMcpTool({
     title: "List Security Incidents",
     description:
-        "List detected voicett security incidents, recent audit events, and known owner/OAuth origins for incident triage.",
+        "List detected voicett security incidents, recent audit events, assignable bot owners, and known owner/OAuth origins for incident triage.",
     input: z.object({
         status: z
-            .enum(["active", "open", "acknowledged", "resolved", "false_positive", "all"])
-            .default("active")
-            .describe("Filter incidents by status ('active' returns open + acknowledged)."),
+            .enum(["open", "closed", "resolved", "dismissed", "all"])
+            .default("open")
+            .describe("Filter incidents by status ('closed' returns resolved + dismissed)."),
         limit: z
             .number()
             .int()
@@ -51,6 +51,7 @@ export default defineMcpTool({
             events_24h: snap.events_24h,
             monitor: snap.monitor,
             incidents: snap.incidents,
+            assignable_owners: snap.assignable_owners ?? [],
             recent_events: include_events ? snap.recent_events : [],
             known_origins: snap.known_origins,
         };

@@ -6,7 +6,7 @@ import {
 } from "../../utils/security-store";
 
 export default defineAdminApiHandler(
-    async ({ env, refresh, query }) => {
+    async ({ env, refresh, query, waitUntil }) => {
         const status = normalizeSecurityStatusFilter(query.get("status") ?? undefined);
         const summaryOnly = query.get("summary") === "1" || query.get("summary") === "true";
         const rawLimit = Number(query.get("limit") ?? (summaryOnly ? "10" : "100"));
@@ -29,6 +29,7 @@ export default defineAdminApiHandler(
                 includeEvents,
                 includeOrigins,
                 refresh,
+                waitUntil,
             }),
             fetchOptionalBotSecurity(env, { includeBot, refresh }),
         ]);

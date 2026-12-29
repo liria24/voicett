@@ -113,15 +113,17 @@ export const securityIncidents = sqliteTable(
         resolvedAt: integer("resolved_at"),
         resolvedBy: text("resolved_by"),
         resolutionNote: text("resolution_note"),
+        assigneeId: text("assignee_id"),
     },
     (table) => [
         index("securityIncidents_statusLastSeen_idx").on(table.status, desc(table.lastSeenAt)),
         index("securityIncidents_statusResolvedAt_idx").on(table.status, table.resolvedAt),
         index("securityIncidents_lastSeen_idx").on(desc(table.lastSeenAt)),
         index("securityIncidents_statusSeverity_idx").on(table.status, table.severity),
+        index("securityIncidents_assigneeId_idx").on(table.assigneeId),
         uniqueIndex("securityIncidents_activeFingerprint_uidx")
             .on(table.fingerprint)
-            .where(sql`${table.status} IN ('open', 'acknowledged')`),
+            .where(sql`${table.status} = 'open'`),
         index("securityIncidents_statusFingerprint_idx").on(
             table.status,
             table.fingerprint,
@@ -130,6 +132,17 @@ export const securityIncidents = sqliteTable(
         ),
     ],
 );
+
+export const securityAlertConfig = sqliteTable("security_alert_config", {
+    id: integer("id").primaryKey(),
+    sealedWebhookUrl: text("sealed_webhook_url"),
+    webhookHost: text("webhook_host"),
+    webhookId: text("webhook_id"),
+    webhookThreadId: text("webhook_thread_id"),
+    alertMinSeverity: text("alert_min_severity"),
+    updatedAt: integer("updated_at").notNull(),
+    updatedBy: text("updated_by"),
+});
 
 export const securityKnownOrigins = sqliteTable(
     "security_known_origins",
@@ -215,6 +228,7 @@ export default defineDatabase({
         changelogCache,
         securityEvents,
         securityIncidents,
+        securityAlertConfig,
         securityKnownOrigins,
         securityMonitorState,
         streamOauthAccounts,

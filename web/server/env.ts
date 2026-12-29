@@ -221,6 +221,16 @@ export const appEnv = defineEnv({
             }),
         },
         security: {
+            configSealSecret: env({
+                optional: true,
+                secret: true,
+                source: env.source("SECURITY_CONFIG_SEAL_SECRET"),
+            }),
+            configSealSecretPrevious: env({
+                optional: true,
+                secret: true,
+                source: env.source("SECURITY_CONFIG_SEAL_SECRET_PREVIOUS"),
+            }),
             webhookUrl: env({
                 optional: true,
                 secret: true,

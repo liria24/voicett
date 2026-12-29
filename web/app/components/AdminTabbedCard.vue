@@ -58,7 +58,7 @@ function handleValueChange(next: string | null): void {
     >
         <div
             class="flex flex-col border-b border-neutral-200 @xl:flex-row @xl:items-stretch @xl:justify-between @xl:gap-3 dark:border-neutral-800"
-            :class="props.flush ? '@xl:ps-6 @xl:pe-4' : '@xl:ps-5 @xl:pe-3'"
+            :class="props.flush ? '@xl:ps-6 @xl:pe-3' : '@xl:ps-5 @xl:pe-3'"
         >
             <TabsList
                 :aria-label="props.label"
@@ -70,7 +70,7 @@ function handleValueChange(next: string | null): void {
                     :id="props.idPrefix ? `${props.idPrefix}-tab-${tab.id}` : undefined"
                     :key="tab.id"
                     :value="tab.id"
-                    class="inline-flex h-12 shrink-0 cursor-pointer items-center gap-1.5 border-b-2 border-transparent text-[14px]/5 font-medium text-neutral-500 transition-colors hover:text-neutral-950 focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-neutral-950 data-selected:border-neutral-950 data-selected:text-neutral-950 @xl:h-14 dark:text-neutral-400 dark:hover:text-white dark:focus-visible:outline-white dark:data-selected:border-white dark:data-selected:text-white"
+                    class="inline-flex h-12 shrink-0 scroll-mx-4 cursor-pointer items-center gap-1.5 border-b-2 border-transparent text-[14px]/5 font-medium text-neutral-500 transition-colors hover:text-neutral-950 focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-neutral-950 data-selected:border-neutral-950 data-selected:text-neutral-950 @xl:h-14 dark:text-neutral-400 dark:hover:text-white dark:focus-visible:outline-white dark:data-selected:border-white dark:data-selected:text-white"
                 >
                     <span
                         v-if="tab.dotClass"

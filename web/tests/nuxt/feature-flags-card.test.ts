@@ -118,6 +118,29 @@ const USkeletonStub = defineComponent({
     },
 });
 
+const USwitchStub = defineComponent({
+    name: "USwitch",
+    props: {
+        id: { type: String, default: undefined },
+        modelValue: { type: Boolean, default: false },
+        disabled: { type: Boolean, default: false },
+    },
+    emits: ["update:modelValue"],
+    setup(props, { emit, attrs }) {
+        return () =>
+            h("input", {
+                ...attrs,
+                id: props.id,
+                type: "checkbox",
+                role: "switch",
+                checked: props.modelValue,
+                disabled: props.disabled,
+                onChange: (e: Event) =>
+                    emit("update:modelValue", (e.target as HTMLInputElement).checked),
+            });
+    },
+});
+
 const globalConfig = {
     stubs: {
         UAlert: UAlertStub,
@@ -126,6 +149,7 @@ const globalConfig = {
         UInput: UInputStub,
         USelect: USelectStub,
         USkeleton: USkeletonStub,
+        USwitch: USwitchStub,
     },
 };
 
@@ -185,19 +209,31 @@ describe("AdminSettingsFeatureFlagsCard", () => {
             expect(preset25).toBeDefined();
             await preset25!.trigger("click");
             await nextTick();
-            expect(wrapper.text()).toContain("Unsaved draft");
+            expect(wrapper.text()).toContain("Unsaved");
+
+            // Open on-demand Add override composer and switch scope to guild.
+            const toggleAddBtn = wrapper
+                .findAll("button")
+                .find((b) => b.text().includes("Add override"));
+            expect(toggleAddBtn).toBeDefined();
+            await toggleAddBtn!.trigger("click");
+            await nextTick();
+
+            const scopeSelect = wrapper.find('select[aria-label="Override target scope"]');
+            await scopeSelect.setValue("guild");
+            await nextTick();
 
             // Invalid Snowflake ID displays error and does not add entry.
-            const guildInput = wrapper.find("#flag-prewarm-typing-guild-id");
-            await guildInput.setValue("not-a-snowflake");
-            const addButtons = wrapper.findAll("button").filter((b) => b.text().trim() === "Add");
-            await addButtons[0]!.trigger("click");
+            const overrideInput = wrapper.find("#flag-prewarm-typing-override-id");
+            await overrideInput.setValue("not-a-snowflake");
+            const addBtn = wrapper.findAll("button").find((b) => b.text().trim() === "Add");
+            await addBtn!.trigger("click");
             await nextTick();
             expect(wrapper.text()).toContain("Enter a valid 17–20 digit Discord Snowflake ID.");
 
             // Valid Snowflake ID adds guild override.
-            await guildInput.setValue("123456789012345678");
-            await addButtons[0]!.trigger("click");
+            await overrideInput.setValue("123456789012345678");
+            await addBtn!.trigger("click");
             await nextTick();
             expect(wrapper.text()).toContain("123456789012345678");
 

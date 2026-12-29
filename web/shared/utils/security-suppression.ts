@@ -2,7 +2,7 @@ export const TEMPORARY_FP_SUPPRESSION_SECONDS = 24 * 60 * 60;
 
 /**
  * Fingerprint prefixes representing a specific immutable advisory, alert, or entity instance.
- * Marking one of these incidents as `false_positive` permanently suppresses re-creation until
+ * Marking one of these incidents as `dismissed` permanently suppresses re-creation until
  * an operator explicitly reopens it.
  */
 export const PERMANENT_FP_FINGERPRINT_PREFIXES = [

@@ -28,6 +28,7 @@ export const ADMIN_CACHE_TTLS = {
     presence: 15_000,
     flags: 15_000,
     officialServer: 15_000,
+    securityAlertConfig: 15_000,
 } as const;
 
 export function costRangeCacheTtl(range: CostRange): number {
@@ -52,6 +53,7 @@ export const ADMIN_DEDUP_KEYS = {
     presence: "presence",
     flags: "flags",
     officialServer: "official-server",
+    securityAlertConfig: "security-alert-config",
 } as const;
 
 export const ADMIN_ENDPOINTS = {
@@ -76,6 +78,8 @@ export const ADMIN_ENDPOINTS = {
     changelogResync: "/api/admin/changelog/resync",
     security: (filter: SecurityIncidentStatusFilter, refresh = false) =>
         `/api/admin/security?status=${filter}&limit=100&event_limit=80&include_bot=0${refresh ? "&refresh=1" : ""}`,
+    securityAlertConfig: (refresh = false) =>
+        `/api/admin/security/alert-config${refresh ? "?refresh=1" : ""}`,
     sourceControlCacheOnly: (state: SourceControlThreadState) =>
         `/api/admin/source-control?state=${state}&cache_only=1`,
     sourceControlPackagesCacheOnly: "/api/admin/source-control/packages?cache_only=1",

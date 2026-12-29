@@ -39,6 +39,7 @@ const EVIDENCE_LABELS: Readonly<Record<string, string>> = {
     consecutive_minutes: "Consecutive minutes",
     status: "Status",
     reason: "Reason",
+    route_kind: "Route boundary",
 };
 
 const MONO_EVIDENCE_KEYS = new Set([
@@ -58,6 +59,7 @@ const MONO_EVIDENCE_KEYS = new Set([
     "metered_cycle_usd",
     "threshold_usd",
     "consecutive_minutes",
+    "route_kind",
 ]);
 
 const SEVERITY_PREFIX_RE = /^\[(?:CRITICAL|HIGH|MEDIUM|LOW)\]\s*/i;
@@ -142,15 +144,56 @@ export function formatIncidentStatus(status: SecurityIncidentStatus | string): s
     switch (status) {
         case "open":
             return "Open";
-        case "acknowledged":
-            return "Acknowledged";
         case "resolved":
             return "Resolved";
-        case "false_positive":
-            return "False positive";
+        case "dismissed":
+            return "Dismissed";
         default:
             return status.replaceAll("_", " ");
     }
+}
+
+export function incidentStatusIcon(status: SecurityIncidentStatus | string): string {
+    switch (status) {
+        case "resolved":
+            return "i-ph-check-circle";
+        case "dismissed":
+            return "i-ph-prohibit";
+        default:
+            return "i-ph-record";
+    }
+}
+
+export function incidentStatusIconClass(
+    status: SecurityIncidentStatus | string,
+    severity: SecurityIncidentSeverity,
+): string {
+    if (status === "resolved") {
+        return "text-emerald-600 dark:text-emerald-400";
+    }
+    if (status === "dismissed") {
+        return "text-neutral-400 dark:text-neutral-500";
+    }
+    switch (severity) {
+        case "critical":
+            return "text-rose-600 dark:text-rose-500";
+        case "high":
+            return "text-rose-500 dark:text-rose-400";
+        case "medium":
+            return "text-amber-500 dark:text-amber-400";
+        default:
+            return "text-neutral-500 dark:text-neutral-400";
+    }
+}
+
+export function incidentStatusAriaLabel(
+    status: SecurityIncidentStatus,
+    severity: SecurityIncidentSeverity,
+): string {
+    if (status === "open") {
+        return `Open (${formatSecurityEventSeverity(severity)})`;
+    }
+    return formatIncidentStatus(status);
 }
 
 function readEvidenceString(
