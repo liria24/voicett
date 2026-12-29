@@ -89,7 +89,7 @@ func TestLayer5TextProcessingParity(t *testing.T) {
 	}
 	rich := "```\ncode\n``` `inline` ||secret|| [リンク](https://example.com) <https://a.test> https://b.test <:wave_hand:123> <@456> **太字** __下線__ ~~取消~~ *斜体* ❗❗"
 	gotRich := SanitizeDiscordText(rich)
-	for _, want := range []string{"コード省略", "伏せ字", "リンク", "URL省略", "wave hand", "太字", "下線", "取消", "斜体", "！"} {
+	for _, want := range []string{"コード省略", "伏せ字", "リンク", "URLを2件省略", "wave hand", "太字", "下線", "取消", "斜体", "！"} {
 		if !strings.Contains(gotRich, want) {
 			t.Fatalf("missing %q in sanitized output %q", want, gotRich)
 		}
@@ -152,9 +152,9 @@ func TestChunkerPostDictRepetitionCapDuplicatePlaceholderAndSymbolSkip(t *testin
 		t.Fatalf("expected DefaultMaxMessageChunks=3, got %d", DefaultMaxMessageChunks)
 	}
 
-	// Adjacent duplicate placeholders collapse into a single spoken token.
-	if got := SanitizeDiscordText("https://a.example https://b.example https://c.example"); got != "URL省略" {
-		t.Fatalf("expected duplicate URLs collapsed to single URL省略, got %q", got)
+	// Adjacent duplicate placeholders collapse into a single spoken token (counted for URLs).
+	if got := SanitizeDiscordText("https://a.example https://b.example https://c.example"); got != "URLを3件省略" {
+		t.Fatalf("expected duplicate URLs collapsed to URLを3件省略, got %q", got)
 	}
 	if got := SanitizeDiscordText("```\na\n``` ```\nb\n```"); got != "コード省略" {
 		t.Fatalf("expected duplicate code blocks collapsed to single コード省略, got %q", got)
