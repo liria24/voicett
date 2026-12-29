@@ -2671,3 +2671,324 @@ func TestRouterStreamingCanonicalVolumeFullSharingAndLowLatency(t *testing.T) {
 		s2.Close()
 	})
 }
+
+type modeTrackingStreamProvider struct {
+	rawCalls    atomic.Int32
+	streamCalls atomic.Int32
+	blockRaw    chan struct{}
+	rawStarted  chan struct{}
+	blob        []byte
+	frames      [][]byte
+}
+
+func (p *modeTrackingStreamProvider) Name() string { return ProviderVoicevox }
+
+func (p *modeTrackingStreamProvider) SynthesizeRaw(ctx context.Context, _ SynthesisRequest) ([]byte, error) {
+	p.rawCalls.Add(1)
+	if p.rawStarted != nil {
+		select {
+		case p.rawStarted <- struct{}{}:
+		default:
+		}
+	}
+	if p.blockRaw != nil {
+		select {
+		case <-p.blockRaw:
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+	}
+	return p.blob, nil
+}
+
+func (p *modeTrackingStreamProvider) SynthesizeStream(_ context.Context, _ SynthesisRequest, onFrame func([]byte) error) error {
+	p.streamCalls.Add(1)
+	for _, f := range p.frames {
+		if err := onFrame(f); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func TestRouterPreferBufferedAndLongFlightKeySeparation(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+
+	// 1. CacheKeyV3 must NOT depend on transient PreferBuffered hint.
+	baseReq := SynthesisRequest{Provider: ProviderVoicevox, StyleID: 3, Text: "キャッシュキー同一性テスト", VolumePercent: 100}
+	bufReq := baseReq
+	bufReq.PreferBuffered = true
+	k1, h1 := CacheKeyV3(baseReq)
+	k2, h2 := CacheKeyV3(bufReq)
+	if k1 != k2 || h1 != h2 {
+		t.Fatalf("CacheKeyV3 must ignore PreferBuffered: got (%q,%q) vs (%q,%q)", k1, h1, k2, h2)
+	}
+
+	// 2. VoicevoxClient sends stream=false on SynthesizeRaw and stream=true on SynthesizeStream.
+	var lastStreamFlag atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/version" {
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(`"0.17.1"`))
+			return
+		}
+		var payload v1TTSRequest
+		if err := json.NewDecoder(r.Body).Decode(&payload); err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		if payload.Stream {
+			lastStreamFlag.Store(1)
+		} else {
+			lastStreamFlag.Store(0)
+		}
+		w.Header().Set("Content-Type", "application/x-opus-le32")
+		_, _ = w.Write(encodeLE32Frames(makeDistinctLE32OpusFrames(2)))
+	}))
+	defer srv.Close()
+
+	gate := NewWakeupGate(srv.URL, nil)
+	vv := NewVoicevoxClient(srv.URL, gate, nil)
+	rVV := NewRouter(nil, nil, nil, vv)
+	defer rVV.Shutdown(ctx)
+
+	if blob, _, err := rVV.Synthesize(ctx, SynthesisRequest{Provider: ProviderVoicevox, StyleID: 3, Text: "シングルパス", VolumePercent: 100, PreferBuffered: true}); err != nil || len(blob) == 0 {
+		t.Fatalf("PreferBuffered Synthesize failed: len=%d err=%v", len(blob), err)
+	}
+	if lastStreamFlag.Load() != 0 {
+		t.Fatalf("expected stream=false for PreferBuffered=true, got stream=true")
+	}
+	st, _, err := rVV.SynthesizeStream(ctx, SynthesisRequest{Provider: ProviderVoicevox, StyleID: 3, Text: "ストリーミング", VolumePercent: 100, PreferBuffered: false})
+	if err != nil {
+		t.Fatalf("SynthesizeStream failed: %v", err)
+	}
+	_, _ = drainOpusStream(t, st)
+	st.Close()
+	if lastStreamFlag.Load() != 1 {
+		t.Fatalf("expected stream=true for PreferBuffered=false, got stream=false")
+	}
+
+	// 3. Long (>20 runes) PreferBuffered flight must NOT block a concurrent stream=true Discord request on the same text (H2).
+	frames := makeDistinctLE32OpusFrames(3)
+	prov := &modeTrackingStreamProvider{
+		blockRaw:   make(chan struct{}),
+		rawStarted: make(chan struct{}, 1),
+		blob:       encodeLE32Frames(frames),
+		frames:     frames,
+	}
+	router := NewRouter(nil, nil, nil, prov)
+	defer router.Shutdown(ctx)
+
+	longText := "これは二十文字を超える長めの日本語テスト文章です、分離確認用"
+	bufDone := make(chan error, 1)
+	go func() {
+		_, _, err := router.Synthesize(ctx, SynthesisRequest{
+			Provider:       ProviderVoicevox,
+			StyleID:        3,
+			Text:           longText,
+			VolumePercent:  100,
+			PreferBuffered: true,
+		})
+		bufDone <- err
+	}()
+	select {
+	case <-prov.rawStarted:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for PreferBuffered SynthesizeRaw flight to start")
+	}
+
+	// Concurrent stream=true request on the same >20-rune text must proceed immediately via SynthesizeStream.
+	streamDone := make(chan error, 1)
+	go func() {
+		s, _, err := router.SynthesizeStream(ctx, SynthesisRequest{
+			Provider:       ProviderVoicevox,
+			StyleID:        3,
+			Text:           longText,
+			VolumePercent:  100,
+			PreferBuffered: false,
+		})
+		if err != nil {
+			streamDone <- err
+			return
+		}
+		_, dErr := drainOpusStream(t, s)
+		s.Close()
+		streamDone <- dErr
+	}()
+	select {
+	case err := <-streamDone:
+		if err != nil {
+			t.Fatalf("long streaming request failed: %v", err)
+		}
+	case <-time.After(2 * time.Second):
+		close(prov.blockRaw)
+		t.Fatal("H2 regression: long stream=true request stalled behind PreferBuffered flight")
+	}
+	close(prov.blockRaw)
+	if err := <-bufDone; err != nil {
+		t.Fatalf("PreferBuffered flight failed: %v", err)
+	}
+	if prov.rawCalls.Load() != 1 || prov.streamCalls.Load() != 1 {
+		t.Fatalf("expected 1 raw + 1 stream call for >20-rune separation, got raw=%d stream=%d",
+			prov.rawCalls.Load(), prov.streamCalls.Load())
+	}
+
+	// 4. Short (<=20 runes) requests still coalesce across PreferBuffered modes.
+	shortProv := &modeTrackingStreamProvider{
+		blockRaw:   make(chan struct{}),
+		rawStarted: make(chan struct{}, 1),
+		blob:       encodeLE32Frames(frames),
+		frames:     frames,
+	}
+	shortRouter := NewRouter(nil, nil, nil, shortProv)
+	defer shortRouter.Shutdown(ctx)
+
+	shortText := "おはよう"
+	shortBufDone := make(chan error, 1)
+	go func() {
+		_, _, err := shortRouter.Synthesize(ctx, SynthesisRequest{
+			Provider:       ProviderVoicevox,
+			StyleID:        3,
+			Text:           shortText,
+			VolumePercent:  100,
+			PreferBuffered: true,
+		})
+		shortBufDone <- err
+	}()
+	<-shortProv.rawStarted
+
+	shortStreamJoined := make(chan bool, 1)
+	go func() {
+		s, joined, err := shortRouter.SynthesizeStream(ctx, SynthesisRequest{
+			Provider:       ProviderVoicevox,
+			StyleID:        3,
+			Text:           shortText,
+			VolumePercent:  100,
+			PreferBuffered: false,
+		})
+		if err == nil {
+			_, _ = drainOpusStream(t, s)
+			s.Close()
+		}
+		shortStreamJoined <- joined
+	}()
+	time.Sleep(30 * time.Millisecond)
+	close(shortProv.blockRaw)
+
+	if err := <-shortBufDone; err != nil {
+		t.Fatalf("short PreferBuffered failed: %v", err)
+	}
+	if joined := <-shortStreamJoined; !joined {
+		t.Fatal("expected <=20-rune streaming caller to coalesce onto in-flight PreferBuffered flight")
+	}
+	if shortProv.rawCalls.Load() != 1 || shortProv.streamCalls.Load() != 0 {
+		t.Fatalf("expected <=20-rune coalescing to run only 1 raw call, got raw=%d stream=%d",
+			shortProv.rawCalls.Load(), shortProv.streamCalls.Load())
+	}
+
+	// 5. Exact 20-rune (coalesced) vs 21-rune (separated) boundary check.
+	exact20 := strings.Repeat("あ", 20)
+	exact21 := strings.Repeat("い", 21)
+	bProv := &modeTrackingStreamProvider{
+		blockRaw:   make(chan struct{}),
+		rawStarted: make(chan struct{}, 2),
+		blob:       encodeLE32Frames(frames),
+		frames:     frames,
+	}
+	bRouter := NewRouter(nil, nil, nil, bProv)
+	defer bRouter.Shutdown(ctx)
+
+	done20 := make(chan error, 1)
+	go func() {
+		_, _, err := bRouter.Synthesize(ctx, SynthesisRequest{Provider: ProviderVoicevox, StyleID: 3, Text: exact20, VolumePercent: 100, PreferBuffered: true})
+		done20 <- err
+	}()
+	<-bProv.rawStarted
+
+	done20Stream := make(chan bool, 1)
+	go func() {
+		s, joined, err := bRouter.SynthesizeStream(ctx, SynthesisRequest{Provider: ProviderVoicevox, StyleID: 3, Text: exact20, VolumePercent: 100, PreferBuffered: false})
+		if err == nil {
+			_, _ = drainOpusStream(t, s)
+			s.Close()
+		}
+		done20Stream <- joined
+	}()
+	time.Sleep(25 * time.Millisecond)
+
+	// Concurrently test 21-rune separation while blockRaw is still held.
+	done21 := make(chan error, 1)
+	go func() {
+		_, _, err := bRouter.Synthesize(ctx, SynthesisRequest{Provider: ProviderVoicevox, StyleID: 3, Text: exact21, VolumePercent: 100, PreferBuffered: true})
+		done21 <- err
+	}()
+	<-bProv.rawStarted
+
+	done21Stream := make(chan error, 1)
+	go func() {
+		s, _, err := bRouter.SynthesizeStream(ctx, SynthesisRequest{Provider: ProviderVoicevox, StyleID: 3, Text: exact21, VolumePercent: 100, PreferBuffered: false})
+		if err != nil {
+			done21Stream <- err
+			return
+		}
+		_, dErr := drainOpusStream(t, s)
+		s.Close()
+		done21Stream <- dErr
+	}()
+	select {
+	case err := <-done21Stream:
+		if err != nil {
+			t.Fatalf("21-rune stream failed: %v", err)
+		}
+	case <-time.After(2 * time.Second):
+		close(bProv.blockRaw)
+		t.Fatal("exact 21-rune streaming call stalled behind PreferBuffered flight")
+	}
+	close(bProv.blockRaw)
+	if err := <-done20; err != nil {
+		t.Fatalf("exact 20-rune buffered failed: %v", err)
+	}
+	if err := <-done21; err != nil {
+		t.Fatalf("exact 21-rune buffered failed: %v", err)
+	}
+	if joined := <-done20Stream; !joined {
+		t.Fatal("expected exact 20-rune streaming caller to coalesce with PreferBuffered flight")
+	}
+
+	// 6. SynthesizeStream with PreferBuffered=true and non-100% volume routes via SynthesizeRaw + batch rescaler without pinning stream rescaler.
+	rescaledProv := &modeTrackingStreamProvider{
+		blob:   encodeLE32Frames(frames),
+		frames: frames,
+	}
+	mockRescaler := &mockStreamingOpusRescaler{}
+	rescaledRouter := NewRouter(nil, nil, []RouterOption{WithRouterOpusRescaler(mockRescaler)}, rescaledProv)
+	defer rescaledRouter.Shutdown(ctx)
+
+	sVol75, _, err := rescaledRouter.SynthesizeStream(ctx, SynthesisRequest{
+		Provider:       ProviderVoicevox,
+		StyleID:        3,
+		Text:           "配信リスケール確認",
+		VolumePercent:  75,
+		PreferBuffered: true,
+	})
+	if err != nil {
+		t.Fatalf("PreferBuffered vol75 SynthesizeStream failed: %v", err)
+	}
+	if err := sVol75.WaitPrebuffer(ctx, 1); err != nil {
+		sVol75.Close()
+		t.Fatalf("PreferBuffered vol75 WaitPrebuffer failed: %v", err)
+	}
+	gotVol75, err := drainOpusStream(t, sVol75)
+	sVol75.Close()
+	if err != nil || len(gotVol75) != len(frames) {
+		t.Fatalf("PreferBuffered vol75 frames=%d want=%d err=%v", len(gotVol75), len(frames), err)
+	}
+	if rescaledProv.rawCalls.Load() != 1 || rescaledProv.streamCalls.Load() != 0 {
+		t.Fatalf("expected SynthesizeRaw only for PreferBuffered vol75, got raw=%d stream=%d",
+			rescaledProv.rawCalls.Load(), rescaledProv.streamCalls.Load())
+	}
+	if got := mockRescaler.openHandles.Load(); got != 0 {
+		t.Fatalf("expected 0 open streaming rescaler handles, got %d", got)
+	}
+}

@@ -117,7 +117,8 @@ func WithVoicevoxSupervisor(sup *VoicevoxSupervisor) VoicevoxOption {
 	}
 }
 
-// WithVoicevoxPool switches VoicevoxClient into embedded multi-process pool mode (strict c=1 per worker).
+// WithVoicevoxPool switches VoicevoxClient into embedded worker pool mode (default shared-weight
+// concurrency per worker, or legacy strict c=1 multi-worker when ConcurrentSessions is false).
 func WithVoicevoxPool(pool *VoicevoxPool) VoicevoxOption {
 	return func(c *VoicevoxClient) {
 		if pool != nil && pool.Primary() != nil {
@@ -217,7 +218,7 @@ type v1TTSRequest struct {
 	Stream          bool    `json:"stream,omitempty"`
 }
 
-func buildV1TTSPayload(norm SynthesisRequest) v1TTSRequest {
+func buildV1TTSPayload(norm SynthesisRequest, stream bool) v1TTSRequest {
 	return v1TTSRequest{
 		Text:            norm.Text,
 		StyleID:         norm.StyleID,
@@ -227,7 +228,7 @@ func buildV1TTSPayload(norm SynthesisRequest) v1TTSRequest {
 		VolumeScale:     EffectiveVolumeGain(norm.VolumePercent),
 		OutputFormat:    "length_prefixed_opus",
 		OpusBitrate:     defaultVoicevoxBitrate,
-		Stream:          true,
+		Stream:          stream,
 	}
 }
 
@@ -535,7 +536,7 @@ func (c *VoicevoxClient) postV1TTSOn(ctx context.Context, httpClient *http.Clien
 		httpClient,
 		c.baseURL+"/v1/tts",
 		"voicevox /v1/tts",
-		buildV1TTSPayload(norm),
+		buildV1TTSPayload(norm, false),
 		"application/x-opus-le32, application/x-length-prefixed-opus, application/x-opus-framed",
 		c.applyAuth,
 	)
@@ -614,7 +615,7 @@ func (c *VoicevoxClient) postV1TTSStreamOn(ctx context.Context, httpClient *http
 		httpClient,
 		c.baseURL+"/v1/tts",
 		"voicevox /v1/tts",
-		buildV1TTSPayload(norm),
+		buildV1TTSPayload(norm, true),
 		"application/x-opus-le32, application/x-length-prefixed-opus, application/x-opus-framed",
 		c.applyAuth,
 		onHeader,

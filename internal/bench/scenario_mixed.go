@@ -60,12 +60,16 @@ func RunMixed(ctx context.Context, opts Options) ScenarioResult {
 	res := ScenarioResult{
 		Name: "mixed",
 		Params: map[string]any{
-			"duration_sec":       dur.Seconds(),
-			"virtual_vcs":        vcs,
-			"speaking_duty":      duty,
-			"gateway_events_sec": gwRate,
-			"voicevox_threads":   opts.VoicevoxThreads,
-			"single_engine_mode": opts.SingleEngineMode,
+			"duration_sec":                   dur.Seconds(),
+			"virtual_vcs":                    vcs,
+			"speaking_duty":                  duty,
+			"gateway_events_sec":             gwRate,
+			"voicevox_threads":               opts.VoicevoxThreads,
+			"voicevox_max_workers":           opts.VoicevoxMaxWorkers,
+			"voicevox_concurrent_sessions":   opts.VoicevoxConcurrentSessions,
+			"voicevox_concurrent_per_worker": opts.VoicevoxConcurrentPerWorker,
+			"voicevox_ort_opt_level":         opts.VoicevoxORTOptLevel,
+			"single_engine_mode":             opts.SingleEngineMode,
 		},
 	}
 

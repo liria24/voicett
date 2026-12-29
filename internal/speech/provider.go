@@ -15,8 +15,8 @@ import (
 )
 
 const (
-	// DefaultTTSCacheMaxBytes caps /data/audio_cache.db at 64 MiB via Window-LRU + time-decaying LFU.
-	DefaultTTSCacheMaxBytes int64 = 64 * 1024 * 1024
+	// DefaultTTSCacheMaxBytes caps /data/audio_cache.db at 256 MiB via Window-LRU + time-decaying LFU.
+	DefaultTTSCacheMaxBytes int64 = 256 * 1024 * 1024
 
 	// minBurstBoostRunes excludes short reusable phrases (<= 20 runes) from burst speed-boost
 	// so hype/chat bursts still hit and populate normal-speed cache entries.
@@ -125,6 +125,7 @@ type SynthesisRequest struct {
 	AlphaScale           *float64 `json:"alpha_scale,omitempty"`
 	VolumePercent        int      `json:"volume_percent,omitempty"`
 	SpeedBoostMultiplier float64  `json:"-"` // transient per-message burst boost; excluded from CacheKeyV3 & handoff
+	PreferBuffered       bool     `json:"-"` // prefer single-pass buffered synthesis (stream=false); excluded from CacheKeyV3 & handoff
 }
 
 // BurstSpeedBoostMultiplier returns a temporary playback speed multiplier based on the number of

@@ -252,6 +252,7 @@ type resolvedRoute struct {
 	flightKey     string
 	cacheKey      string
 	textHash      string
+	useStream     bool
 	shouldCache   bool
 	rescaleAfter  bool
 	frameRescaler OpusFrameRescaler
@@ -302,7 +303,7 @@ func (r *Router) resolveCacheOrRoute(ctx context.Context, req SynthesisRequest, 
 	// always hit and populate the normal-speed cache during active multi-VC chat bursts.
 	boosted := norm.SpeedBoostMultiplier > 1.0 && runeCount >= minBurstBoostRunes
 
-	useStreamRescale := forStreaming && r.supportsStreamingCanonicalVolume(norm.Provider)
+	useStreamRescale := forStreaming && !norm.PreferBuffered && r.supportsStreamingCanonicalVolume(norm.Provider)
 	useCanonicalVol := useStreamRescale || r.supportsCanonicalVolume(norm.Provider)
 	needsRescale := useCanonicalVol && norm.VolumePercent != DefaultVolumePercent
 	gainRatio := float64(norm.VolumePercent) / float64(DefaultVolumePercent)
@@ -398,11 +399,13 @@ func (r *Router) lookupRescaledCache(ctx context.Context, in *routeInput) (route
 func (r *Router) buildMissRoute(ctx context.Context, in *routeInput) routeDecision {
 	// For live streaming providers (e.g. VOICEVOX) with streaming frame-level rescaling available,
 	// synthesize canonical vol100 on misses so every volume shares one synthesis flight and one
-	// vol100 cache entry with ~0ms extra TTFB. Non-streaming providers (Chibi/Open JTalk) keep
-	// rescaledFlightStream so they retain rescaleOrFallbackDirect without pinning C codec state.
+	// vol100 cache entry with ~0ms extra TTFB. Non-streaming providers (Chibi/Open JTalk) and
+	// PreferBuffered single-pass routes keep rescaledFlightStream so they retain
+	// rescaleOrFallbackDirect without pinning C codec state.
+	useStream := in.isStreamProv && !in.norm.PreferBuffered
 	var frameRescaler OpusFrameRescaler
 	directVolStream := false
-	if in.forStreaming && !in.boosted && in.needsRescale && in.isStreamProv {
+	if in.forStreaming && !in.boosted && in.needsRescale && useStream {
 		if in.useStreamRescale {
 			fr, err := r.newStreamRescalerForProvider(in.norm.Provider, in.gainRatio)
 			if err == nil {
@@ -432,11 +435,24 @@ func (r *Router) buildMissRoute(ctx context.Context, in *routeInput) routeDecisi
 		}
 	}
 
+	// Separate >20-rune streaming vs single-pass buffered singleflight keys so a long Discord
+	// stream=true request never stalls behind a PreferBuffered (stream=false) single-pass flight
+	// on the same text, while short <=20-rune phrases still coalesce across modes (H2).
+	flightModeTag := ""
+	if in.isStreamProv && in.runeCount >= minBurstBoostRunes {
+		if useStream {
+			flightModeTag = "|stream"
+		} else {
+			flightModeTag = "|buf"
+		}
+	}
+
 	route := resolvedRoute{
 		norm:          in.norm,
 		runeCount:     in.runeCount,
 		provider:      in.provider,
 		isStreamProv:  in.isStreamProv,
+		useStream:     useStream,
 		guildID:       in.guildID,
 		start:         in.start,
 		now:           in.now,
@@ -449,19 +465,19 @@ func (r *Router) buildMissRoute(ctx context.Context, in *routeInput) routeDecisi
 		route.synthReq = in.norm
 		route.synthReq.SpeedScale = ClampSpeedScale(in.norm.SpeedScale * in.norm.SpeedBoostMultiplier)
 		// Key includes effective speed & volume so boosted misses never collide with normal cache flights.
-		route.flightKey = fmt.Sprintf("boost|%s|spd%.2f|vol%d", in.cacheKey, route.synthReq.SpeedScale, route.synthReq.VolumePercent)
+		route.flightKey = fmt.Sprintf("boost|%s|spd%.2f|vol%d%s", in.cacheKey, route.synthReq.SpeedScale, route.synthReq.VolumePercent, flightModeTag)
 		route.shouldCache = false
 		route.rescaleAfter = false
 	case directVolStream:
 		route.synthReq = in.norm
 		route.cacheKey = exactCacheKey
 		route.textHash = exactTextHash
-		route.flightKey = fmt.Sprintf("direct|%s|spd%.2f|vol%d", exactCacheKey, route.synthReq.SpeedScale, route.synthReq.VolumePercent)
+		route.flightKey = fmt.Sprintf("direct|%s|spd%.2f|vol%d%s", exactCacheKey, route.synthReq.SpeedScale, route.synthReq.VolumePercent, flightModeTag)
 		route.shouldCache = r.store != nil && in.runeCount <= maxCacheableChunkRunes
 		route.rescaleAfter = false
 	default:
 		route.synthReq = in.lookupReq
-		route.flightKey = fmt.Sprintf("norm|%s|spd%.2f|vol%d", in.cacheKey, route.synthReq.SpeedScale, route.synthReq.VolumePercent)
+		route.flightKey = fmt.Sprintf("norm|%s|spd%.2f|vol%d%s", in.cacheKey, route.synthReq.SpeedScale, route.synthReq.VolumePercent, flightModeTag)
 		route.shouldCache = r.store != nil && in.runeCount <= maxCacheableChunkRunes
 		route.rescaleAfter = in.needsRescale && frameRescaler == nil
 	}
@@ -665,7 +681,7 @@ func (r *Router) runStreamFlight(route resolvedRoute, f *streamFlight) {
 	synthCtx = withStreamPrebufferSetter(synthCtx, f.setPrebufferTarget)
 
 	var err error
-	if sp, ok := route.provider.(StreamingSpeechProvider); ok {
+	if sp, ok := route.provider.(StreamingSpeechProvider); ok && route.useStream {
 		sink.Streamed = true
 		err = sp.SynthesizeStream(synthCtx, route.synthReq, f.appendFrame)
 	} else {

@@ -193,11 +193,15 @@ func TestLoadConfigValidationErrors(t *testing.T) {
 	if _, err := LoadConfig(); err == nil {
 		t.Fatal("expected VOICEVOX_MAX_CONCURRENCY=0 rejected")
 	}
-	t.Setenv("VOICEVOX_MAX_CONCURRENCY", "5")
+	t.Setenv("VOICEVOX_MAX_CONCURRENCY", "9")
 	if _, err := LoadConfig(); err == nil {
-		t.Fatal("expected VOICEVOX_MAX_CONCURRENCY=5 rejected")
+		t.Fatal("expected VOICEVOX_MAX_CONCURRENCY=9 rejected")
 	}
-	t.Setenv("VOICEVOX_MAX_CONCURRENCY", "2")
+	t.Setenv("VOICEVOX_MAX_CONCURRENCY", "8")
+	if cfg, err := LoadConfig(); err != nil || cfg.VoicevoxMaxConcurrency != 8 {
+		t.Fatalf("expected VOICEVOX_MAX_CONCURRENCY=8 accepted, got %d err=%v", cfg.VoicevoxMaxConcurrency, err)
+	}
+	t.Setenv("VOICEVOX_MAX_CONCURRENCY", "4")
 	t.Setenv("VOICEVOX_MAX_WORKERS", "0")
 	if _, err := LoadConfig(); err == nil {
 		t.Fatal("expected VOICEVOX_MAX_WORKERS=0 rejected")
@@ -209,6 +213,23 @@ func TestLoadConfigValidationErrors(t *testing.T) {
 	t.Setenv("VOICEVOX_MAX_WORKERS", "4")
 	if cfg, err := LoadConfig(); err != nil || cfg.VoicevoxMaxWorkers != 4 {
 		t.Fatalf("expected VOICEVOX_MAX_WORKERS=4 accepted, got workers=%d err=%v", cfg.VoicevoxMaxWorkers, err)
+	}
+	t.Setenv("VOICEVOX_ORT_OPT_LEVEL", "4")
+	if _, err := LoadConfig(); err == nil {
+		t.Fatal("expected VOICEVOX_ORT_OPT_LEVEL=4 rejected")
+	}
+	t.Setenv("VOICEVOX_ORT_OPT_LEVEL", "3")
+	t.Setenv("VOICEVOX_CONCURRENT_SESSIONS", "false")
+	t.Setenv("VOICEVOX_CONCURRENT_PER_WORKER", "2")
+	if _, err := LoadConfig(); err == nil {
+		t.Fatal("expected VOICEVOX_CONCURRENT_PER_WORKER>1 rejected when VOICEVOX_CONCURRENT_SESSIONS=false")
+	}
+	t.Setenv("VOICEVOX_CONCURRENT_PER_WORKER", "")
+	t.Setenv("VOICEVOX_THREADS", "")
+	t.Setenv("VOICEVOX_MAX_WORKERS", "")
+	t.Setenv("VOICEVOX_MAX_CONCURRENCY", "")
+	if cfg, err := LoadConfig(); err != nil || cfg.VoicevoxConcurrentSessions || cfg.VoicevoxThreads != speech.DefaultVoicevoxLegacyThreads || cfg.VoicevoxMaxWorkers != 2 || cfg.VoicevoxConcurrentPerWorker != 1 {
+		t.Fatalf("expected VOICEVOX_CONCURRENT_SESSIONS=false single-var rollback defaults, got %+v err=%v", cfg, err)
 	}
 }
 

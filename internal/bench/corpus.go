@@ -64,48 +64,79 @@ type SubcaseResult struct {
 
 // Options controls benchmark execution parameters.
 type Options struct {
-	DataDir               string
-	Duration              time.Duration
-	SampleInterval        time.Duration
-	VoicevoxThreads       int
-	VoicevoxMaxRSSMB      int
-	VoicevoxMaxWorkers    int
-	VoicevoxVVMTier       string
-	VoicevoxLazyCacheDir  string
-	SingleEngineMode      bool
-	TTSIterations         int
-	Concurrencies         []int
-	VoiceVCs              []int
-	StoreGuilds           int
-	StoreUsers            int
-	MixedVCs              int
-	MixedDutyCycle        float64
-	MixedGatewayEventsSec int
-	SkipVoicevox          bool
-	SkipChibi             bool
-	SkipOpenJTalk         bool
-	Verbose               bool
+	DataDir                     string
+	Duration                    time.Duration
+	SampleInterval              time.Duration
+	VoicevoxThreads             int
+	VoicevoxThreadsSet          bool
+	VoicevoxMaxRSSMB            int
+	VoicevoxMaxWorkers          int
+	VoicevoxConcurrentSessions  bool
+	VoicevoxConcurrentPerWorker int
+	VoicevoxORTOptLevel         int
+	VoicevoxVVMTier             string
+	VoicevoxLazyCacheDir        string
+	SingleEngineMode            bool
+	TTSIterations               int
+	Concurrencies               []int
+	VoiceVCs                    []int
+	StoreGuilds                 int
+	StoreUsers                  int
+	MixedVCs                    int
+	MixedDutyCycle              float64
+	MixedGatewayEventsSec       int
+	SkipVoicevox                bool
+	SkipChibi                   bool
+	SkipOpenJTalk               bool
+	Verbose                     bool
 }
 
 // DefaultOptions returns fast, reproducible defaults tailored for Railway staging/voicett-bench runs.
 func DefaultOptions() Options {
+	concurrent := envBoolOr("VOICEVOX_CONCURRENT_SESSIONS", true)
+	defThreads := speech.DefaultVoicevoxThreads
+	defWorkers := speech.DefaultVoicevoxMaxWorkers
+	defPerWorker := speech.DefaultVoicevoxConcurrentPerWorker
+	if !concurrent {
+		defThreads = speech.DefaultVoicevoxLegacyThreads
+		defWorkers = 2
+		defPerWorker = 1
+	}
+	_, threadsSet := os.LookupEnv("VOICEVOX_THREADS")
 	return Options{
-		DataDir:               filepath.Join(os.TempDir(), "voicett-bench"),
-		Duration:              10 * time.Second,
-		SampleInterval:        time.Second,
-		VoicevoxThreads:       envIntOr("VOICEVOX_THREADS", speech.DefaultVoicevoxThreads),
-		VoicevoxMaxRSSMB:      envIntOr("VOICEVOX_MAX_RSS_MB", speech.DefaultVoicevoxMaxRSSMB),
-		VoicevoxMaxWorkers:    envIntOr("VOICEVOX_MAX_WORKERS", speech.DefaultVoicevoxMaxWorkers),
-		VoicevoxVVMTier:       cmp.Or(strings.TrimSpace(os.Getenv("VOICEVOX_VVM_TIER")), speech.DefaultVoicevoxVVMTier),
-		SingleEngineMode:      false,
-		TTSIterations:         6,
-		Concurrencies:         []int{1, 2},
-		VoiceVCs:              []int{10, 50},
-		StoreGuilds:           250,
-		StoreUsers:            1000,
-		MixedVCs:              20,
-		MixedDutyCycle:        0.20,
-		MixedGatewayEventsSec: 500,
+		DataDir:                     filepath.Join(os.TempDir(), "voicett-bench"),
+		Duration:                    10 * time.Second,
+		SampleInterval:              time.Second,
+		VoicevoxThreads:             envIntOr("VOICEVOX_THREADS", defThreads),
+		VoicevoxThreadsSet:          threadsSet && strings.TrimSpace(os.Getenv("VOICEVOX_THREADS")) != "",
+		VoicevoxMaxRSSMB:            envIntOr("VOICEVOX_MAX_RSS_MB", speech.DefaultVoicevoxMaxRSSMB),
+		VoicevoxMaxWorkers:          envIntOr("VOICEVOX_MAX_WORKERS", defWorkers),
+		VoicevoxConcurrentSessions:  concurrent,
+		VoicevoxConcurrentPerWorker: envIntOr("VOICEVOX_CONCURRENT_PER_WORKER", defPerWorker),
+		VoicevoxORTOptLevel:         envIntOr("VOICEVOX_ORT_OPT_LEVEL", speech.DefaultVoicevoxORTOptLevel),
+		VoicevoxVVMTier:             cmp.Or(strings.TrimSpace(os.Getenv("VOICEVOX_VVM_TIER")), speech.DefaultVoicevoxVVMTier),
+		SingleEngineMode:            false,
+		TTSIterations:               6,
+		Concurrencies:               []int{1, 2},
+		VoiceVCs:                    []int{10, 50},
+		StoreGuilds:                 250,
+		StoreUsers:                  1000,
+		MixedVCs:                    20,
+		MixedDutyCycle:              0.20,
+		MixedGatewayEventsSec:       500,
+	}
+}
+
+func envBoolOr(key string, def bool) bool {
+	switch strings.ToLower(strings.TrimSpace(os.Getenv(key))) {
+	case "":
+		return def
+	case "1", "true", "yes", "on":
+		return true
+	case "0", "false", "no", "off":
+		return false
+	default:
+		return def
 	}
 }
 
@@ -197,11 +228,25 @@ func openBenchRuntime(ctx context.Context, baseDir, name string, opts Options, m
 		vvLazyDir = filepath.Join(dir, "voicevox", "models")
 	}
 	vvBin := cmp.Or(strings.TrimSpace(os.Getenv("VOICEVOX_BIN")), speech.DefaultVoicevoxBin)
+	vvConcurrent := opts.VoicevoxConcurrentSessions
 	vvWorkers := opts.VoicevoxMaxWorkers
-	if vvWorkers <= 0 {
-		vvWorkers = speech.DefaultVoicevoxMaxWorkers
+	vvPerWorker := opts.VoicevoxConcurrentPerWorker
+	if vvConcurrent {
+		if vvWorkers <= 0 {
+			vvWorkers = speech.DefaultVoicevoxMaxWorkers
+		}
+		vvWorkers = min(vvWorkers, speech.MaxVoicevoxWorkers)
+		if vvPerWorker <= 0 {
+			vvPerWorker = speech.DefaultVoicevoxConcurrentPerWorker
+		}
+		vvPerWorker = min(max(vvPerWorker, min(maxConc, speech.MaxVoicevoxConcurrentPerWorker)), speech.MaxVoicevoxConcurrentPerWorker)
+	} else {
+		if vvWorkers <= 0 {
+			vvWorkers = 2
+		}
+		vvWorkers = min(max(vvWorkers, min(maxConc, speech.MaxVoicevoxWorkers)), speech.MaxVoicevoxWorkers)
+		vvPerWorker = 1
 	}
-	vvWorkers = min(max(vvWorkers, min(maxConc, speech.MaxVoicevoxWorkers)), speech.MaxVoicevoxWorkers)
 
 	bcfg := bot.Config{
 		Token:                "",
@@ -210,18 +255,22 @@ func openBenchRuntime(ctx context.Context, baseDir, name string, opts Options, m
 		DisableJoinPrewarm:   true,
 		DisableTypingPrewarm: true,
 		Voicevox: bot.VoicevoxConfig{
-			Mode:           speech.VoicevoxModeEmbedded,
-			Bin:            vvBin,
-			ModelsDir:      cmp.Or(strings.TrimSpace(os.Getenv("VOICEVOX_MODELS_DIR")), speech.DefaultVoicevoxModelsDir),
-			VVMTier:        opts.VoicevoxVVMTier,
-			VVMTierSet:     true,
-			LazyCacheDir:   vvLazyDir,
-			MaxRSSMB:       opts.VoicevoxMaxRSSMB,
-			Threads:        opts.VoicevoxThreads,
-			MaxConcurrency: min(maxConc, 4),
-			MaxWorkers:     vvWorkers,
-			IdleTTL:        60 * time.Second,
-			StopGrace:      2 * time.Second,
+			Mode:                speech.VoicevoxModeEmbedded,
+			Bin:                 vvBin,
+			ModelsDir:           cmp.Or(strings.TrimSpace(os.Getenv("VOICEVOX_MODELS_DIR")), speech.DefaultVoicevoxModelsDir),
+			VVMTier:             opts.VoicevoxVVMTier,
+			VVMTierSet:          true,
+			LazyCacheDir:        vvLazyDir,
+			MaxRSSMB:            opts.VoicevoxMaxRSSMB,
+			Threads:             opts.VoicevoxThreads,
+			ThreadsSet:          opts.VoicevoxThreadsSet,
+			MaxConcurrency:      min(maxConc, speech.MaxVoicevoxConcurrency),
+			MaxWorkers:          vvWorkers,
+			ConcurrentSessions:  &vvConcurrent,
+			ConcurrentPerWorker: vvPerWorker,
+			ORTOptLevel:         opts.VoicevoxORTOptLevel,
+			IdleTTL:             60 * time.Second,
+			StopGrace:           2 * time.Second,
 		},
 		OpenJTalk: bot.OpenJTalkConfig{
 			Bin:            cmp.Or(strings.TrimSpace(os.Getenv("OPEN_JTALK_BIN")), "open_jtalk"),

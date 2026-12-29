@@ -21,31 +21,33 @@ const (
 	minMemoryPerBurstWorkerMB         = 300
 )
 
-// VoicevoxPoolConfig configures an on-demand multi-process pool of embedded voicevox-go workers.
-// Each worker strictly handles at most 1 in-flight synthesis (c=1) to avoid intra-process ONNX/lock
-// contention measured on multi-core hosts, while burst workers spawn lazily only under multi-VC
-// or sustained burst pressure so small-scale (idle / 1-2 VC) latency and memory remain unchanged.
+// VoicevoxPoolConfig configures an on-demand pool of embedded voicevox-go workers.
+// In shared-weight mode (default, ConcurrentSessions=true), a single primary worker handles up to
+// ConcurrentPerWorker (default 4) concurrent syntheses sharing VVM weights in memory. In legacy
+// multi-worker mode (ConcurrentSessions=false), each worker enforces strict c=1 and burst workers
+// spawn lazily only under multi-VC or sustained burst pressure.
 type VoicevoxPoolConfig struct {
-	BaseConfig     VoicevoxSupervisorConfig
-	MaxWorkers     int
-	BurstIdleTTL   time.Duration
-	BurstMinVCs    int
-	BurstWaitGrace time.Duration
-	ActiveVCsFn    func() int
-	ChildBudgetMB  int
-	NowFn          func() time.Time
+	BaseConfig          VoicevoxSupervisorConfig
+	MaxWorkers          int
+	ConcurrentPerWorker int
+	BurstIdleTTL        time.Duration
+	BurstMinVCs         int
+	BurstWaitGrace      time.Duration
+	ActiveVCsFn         func() int
+	ChildBudgetMB       int
+	NowFn               func() time.Time
 }
 
 type vvPoolSlot struct {
 	index       int
 	sup         *VoicevoxSupervisor
-	busy        bool
+	inFlight    int
 	warming     bool
 	hasStyle    bool
 	lastStyleID int
 }
 
-// VoicevoxPoolLease holds exclusive c=1 synthesis ownership of one voicevox-go worker process.
+// VoicevoxPoolLease holds one synthesis permit against a voicevox-go worker process.
 type VoicevoxPoolLease struct {
 	pool     *VoicevoxPool
 	slot     *vvPoolSlot
@@ -76,7 +78,7 @@ func (l *VoicevoxPoolLease) WorkerIndex() int {
 	return l.slot.index
 }
 
-// Release returns the worker slot to the pool and records the last synthesized style for affinity routing.
+// Release returns the worker slot permit to the pool and records the last synthesized style for affinity routing.
 func (l *VoicevoxPoolLease) Release(styleID int, succeeded bool) {
 	if l == nil || l.pool == nil || l.slot == nil {
 		return
@@ -86,13 +88,14 @@ func (l *VoicevoxPoolLease) Release(styleID int, succeeded bool) {
 
 // VoicevoxPool manages 1 primary + up to MaxWorkers-1 lazily spawned burst voicevox-go supervisors.
 type VoicevoxPool struct {
-	workers        []*vvPoolSlot
-	burstMinVCs    int
-	burstWaitGrace time.Duration
-	activeVCsFn    func() int
-	childBudgetMB  int
-	nowFn          func() time.Time
-	logger         *slog.Logger
+	workers                []*vvPoolSlot
+	maxConcurrentPerWorker int
+	burstMinVCs            int
+	burstWaitGrace         time.Duration
+	activeVCsFn            func() int
+	childBudgetMB          int
+	nowFn                  func() time.Time
+	logger                 *slog.Logger
 
 	poolCtx    context.Context
 	poolCancel context.CancelFunc
@@ -134,6 +137,14 @@ func NewVoicevoxPool(cfg VoicevoxPoolConfig, logger *slog.Logger) *VoicevoxPool 
 	if maxWorkers > MaxVoicevoxWorkers {
 		maxWorkers = MaxVoicevoxWorkers
 	}
+	maxConcurrentPerWorker := cfg.BaseConfig.resolvedConcurrentPerWorker()
+	if cfg.ConcurrentPerWorker > 0 {
+		if cfg.BaseConfig.concurrentSessionsEnabled() {
+			maxConcurrentPerWorker = min(cfg.ConcurrentPerWorker, MaxVoicevoxConcurrentPerWorker)
+		} else {
+			maxConcurrentPerWorker = 1
+		}
+	}
 	burstIdleTTL := cfg.BurstIdleTTL
 	if burstIdleTTL <= 0 {
 		burstIdleTTL = DefaultVoicevoxBurstWorkerIdleTTL
@@ -155,27 +166,33 @@ func NewVoicevoxPool(cfg VoicevoxPoolConfig, logger *slog.Logger) *VoicevoxPool 
 
 	poolCtx, poolCancel := context.WithCancel(context.Background())
 	p := &VoicevoxPool{
-		workers:        make([]*vvPoolSlot, maxWorkers),
-		burstMinVCs:    burstMinVCs,
-		burstWaitGrace: burstWaitGrace,
-		activeVCsFn:    cfg.ActiveVCsFn,
-		childBudgetMB:  cfg.ChildBudgetMB,
-		nowFn:          nowFn,
-		logger:         logger.With(slog.String("component", "voicevox-pool")),
-		poolCtx:        poolCtx,
-		poolCancel:     poolCancel,
-		notifyCh:       make(chan struct{}),
+		workers:                make([]*vvPoolSlot, maxWorkers),
+		maxConcurrentPerWorker: maxConcurrentPerWorker,
+		burstMinVCs:            burstMinVCs,
+		burstWaitGrace:         burstWaitGrace,
+		activeVCsFn:            cfg.ActiveVCsFn,
+		childBudgetMB:          cfg.ChildBudgetMB,
+		nowFn:                  nowFn,
+		logger:                 logger.With(slog.String("component", "voicevox-pool")),
+		poolCtx:                poolCtx,
+		poolCancel:             poolCancel,
+		notifyCh:               make(chan struct{}),
 	}
 
 	availCPUs := runtime.GOMAXPROCS(0)
 	if limit, ok := detectCgroupCPULimit(); ok && limit < availCPUs {
 		availCPUs = limit
 	}
-	primaryThreads, burstThreads := computePoolWorkerThreads(cfg.BaseConfig.Threads, maxWorkers, availCPUs)
+	baseThreads := cfg.BaseConfig.Threads
+	if baseThreads <= 0 {
+		baseThreads = cfg.BaseConfig.defaultThreads()
+	}
+	primaryThreads, burstThreads := computePoolWorkerThreads(baseThreads, maxWorkers, availCPUs)
 
 	// Build primary worker (index 0) with exact BaseConfig socket, tmp dir, IdleTTL, and callbacks.
 	primaryCfg := cfg.BaseConfig
 	primaryCfg.Threads = primaryThreads
+	primaryCfg.ConcurrentPerWorker = maxConcurrentPerWorker
 	primaryCfg.SharedPageCacheGuard = func() bool {
 		return p.anyOtherActive(0)
 	}
@@ -189,6 +206,7 @@ func NewVoicevoxPool(cfg VoicevoxPoolConfig, logger *slog.Logger) *VoicevoxPool 
 		idx := i
 		wCfg := cfg.BaseConfig
 		wCfg.Threads = burstThreads
+		wCfg.ConcurrentPerWorker = maxConcurrentPerWorker
 		wCfg.SocketPath = deriveWorkerSocketPath(baseSock, idx)
 		wCfg.TmpDir = fmt.Sprintf("%s-%d", baseTmp, idx)
 		wCfg.IdleTTL = burstIdleTTL
@@ -229,6 +247,14 @@ func (p *VoicevoxPool) MaxWorkers() int {
 		return 0
 	}
 	return len(p.workers)
+}
+
+// MaxConcurrentPerWorker returns the maximum in-flight syntheses permitted per worker process.
+func (p *VoicevoxPool) MaxConcurrentPerWorker() int {
+	if p == nil {
+		return 0
+	}
+	return p.maxConcurrentPerWorker
 }
 
 // RunningWorkers returns the current number of running voicevox-go worker processes.
@@ -334,15 +360,15 @@ func (p *VoicevoxPool) canAffordBurstWorkerLocked() bool {
 	activeCount := 0
 	for _, w := range p.workers {
 		st := w.sup.State()
-		if w.busy || w.warming || st == StateRunning || st == StateStarting {
+		if w.inFlight > 0 || w.warming || st == StateRunning || st == StateStarting {
 			activeCount++
 		}
 	}
 	return (activeCount+1)*minMemoryPerBurstWorkerMB <= p.childBudgetMB
 }
 
-// Acquire leases exclusive c=1 synthesis access to one worker in the pool.
-// Small-scale protection: when all running workers are busy, burst workers only warm when
+// Acquire leases one synthesis permit against a worker in the pool (up to maxConcurrentPerWorker).
+// Small-scale protection: when all running workers are saturated, burst workers only warm when
 // activeVCs >= BurstMinVCs, queued waiters >= 2, or wait time exceeds BurstWaitGrace —
 // and callers always race for the first available worker so burst cold-start never delays
 // a request if an already-warm worker finishes sooner.
@@ -373,37 +399,45 @@ func (p *VoicevoxPool) Acquire(ctx context.Context, styleID int) (*VoicevoxPoolL
 			return nil, ErrSupervisorClosed
 		}
 
-		// 1. Fast path: pick a RUNNING & idle worker, preferring VVM/style affinity first,
-		// then lowest index so low-concurrency traffic naturally stays on primary worker[0]
-		// allowing burst workers to idle-exit.
+		// 1. Fast path: pick a RUNNING worker with spare concurrency capacity, preferring VVM/style
+		// affinity first (lowest inFlight), then lowest inFlight / lowest index so low-concurrency
+		// traffic naturally stays on primary worker[0] allowing burst workers to idle-exit.
 		var chosen *vvPoolSlot
+		var chosenAffinity bool
 		for _, w := range p.workers {
-			if w.busy || !w.sup.IsRunning() {
+			if w.inFlight >= p.maxConcurrentPerWorker || !w.sup.IsRunning() {
 				continue
 			}
-			if w.hasStyle && w.lastStyleID == styleID {
-				chosen = w
-				break
-			}
+			aff := w.hasStyle && w.lastStyleID == styleID
 			if chosen == nil {
+				chosen = w
+				chosenAffinity = aff
+				continue
+			}
+			if aff && !chosenAffinity {
+				chosen = w
+				chosenAffinity = true
+				continue
+			}
+			if aff == chosenAffinity && w.inFlight < chosen.inFlight {
 				chosen = w
 			}
 		}
 		if chosen != nil {
-			chosen.busy = true
+			chosen.inFlight++
 			p.mu.Unlock()
 			return &VoicevoxPoolLease{pool: p, slot: chosen}, nil
 		}
 
-		// 2. If primary worker[0] is idle (stopped/cold), lease it immediately;
-		// the caller's ensureRunningGen will boot worker[0] cleanly.
-		if !p.workers[0].busy && !p.workers[0].warming {
-			p.workers[0].busy = true
+		// 2. If primary worker[0] has capacity (stopped/cold), lease it immediately;
+		// concurrent callers coalesce inside ensureRunningGen to boot worker[0] cleanly.
+		if p.workers[0].inFlight < p.maxConcurrentPerWorker && !p.workers[0].warming {
+			p.workers[0].inFlight++
 			p.mu.Unlock()
 			return &VoicevoxPoolLease{pool: p, slot: p.workers[0]}, nil
 		}
 
-		// 3. All active workers (including primary) are busy.
+		// 3. All active workers (including primary) are saturated.
 		if !waiterCounted {
 			p.waiters++
 			waiterCounted = true
@@ -455,7 +489,7 @@ func (p *VoicevoxPool) maybeStartBurstWorkerLocked() {
 	}
 	for i := 1; i < len(p.workers); i++ {
 		w := p.workers[i]
-		if w.busy || w.warming || w.sup.IsRunning() {
+		if w.inFlight > 0 || w.warming || w.sup.IsRunning() {
 			continue
 		}
 		w.warming = true
@@ -492,7 +526,9 @@ func (p *VoicevoxPool) release(l *VoicevoxPoolLease, styleID int, succeeded bool
 		l.slot.lastStyleID = styleID
 		l.slot.hasStyle = true
 	}
-	l.slot.busy = false
+	if l.slot.inFlight > 0 {
+		l.slot.inFlight--
+	}
 	p.broadcastLocked()
 	p.mu.Unlock()
 }

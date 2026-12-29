@@ -28,11 +28,15 @@ func RunTTS(ctx context.Context, opts Options) (res ScenarioResult) {
 	res = ScenarioResult{
 		Name: "tts",
 		Params: map[string]any{
-			"iterations_per_case": iters,
-			"concurrencies":       concs,
-			"voicevox_threads":    opts.VoicevoxThreads,
-			"voicevox_max_rss_mb": opts.VoicevoxMaxRSSMB,
-			"single_engine_mode":  opts.SingleEngineMode,
+			"iterations_per_case":            iters,
+			"concurrencies":                  concs,
+			"voicevox_threads":               opts.VoicevoxThreads,
+			"voicevox_max_rss_mb":            opts.VoicevoxMaxRSSMB,
+			"voicevox_max_workers":           opts.VoicevoxMaxWorkers,
+			"voicevox_concurrent_sessions":   opts.VoicevoxConcurrentSessions,
+			"voicevox_concurrent_per_worker": opts.VoicevoxConcurrentPerWorker,
+			"voicevox_ort_opt_level":         opts.VoicevoxORTOptLevel,
+			"single_engine_mode":             opts.SingleEngineMode,
 		},
 	}
 
@@ -43,7 +47,7 @@ func RunTTS(ctx context.Context, opts Options) (res ScenarioResult) {
 
 	runEngine := func(provider, prefix string, streaming bool) {
 		for _, c := range concs {
-			sc := runTTSSubcase(ctx, opts, provider, fmt.Sprintf("%s_c%d", prefix, c), c, iters, streaming)
+			sc := runTTSSubcase(ctx, opts, provider, fmt.Sprintf("%s_c%d", prefix, c), c, iters, streaming, false)
 			res.Subcases = append(res.Subcases, sc)
 			res.Errors += sc.Errors
 		}
@@ -56,6 +60,10 @@ func RunTTS(ctx context.Context, opts Options) (res ScenarioResult) {
 	}
 	if !opts.SkipVoicevox {
 		runEngine(speech.ProviderVoicevox, "voicevox", true)
+		// Single-pass buffered c=4 subcase models livestream mode (PreferBuffered=true, stream=false).
+		scSingle := runTTSSubcase(ctx, opts, speech.ProviderVoicevox, "voicevox_c4_single", 4, iters, false, true)
+		res.Subcases = append(res.Subcases, scSingle)
+		res.Errors += scSingle.Errors
 		scCache := runTTSCacheRescaleSubcase(ctx, opts)
 		res.Subcases = append(res.Subcases, scCache)
 		res.Errors += scCache.Errors
@@ -72,14 +80,16 @@ func runTTSSubcase(
 	concurrency int,
 	iterations int,
 	streaming bool,
+	preferBuffered bool,
 ) SubcaseResult {
 	sc := SubcaseResult{
 		Name: name,
 		Params: map[string]any{
-			"provider":    provider,
-			"concurrency": concurrency,
-			"iterations":  iterations,
-			"streaming":   streaming,
+			"provider":        provider,
+			"concurrency":     concurrency,
+			"iterations":      iterations,
+			"streaming":       streaming,
+			"prefer_buffered": preferBuffered,
 		},
 	}
 
@@ -107,6 +117,7 @@ func runTTSSubcase(
 
 	// Cold warmup call (measures cold spawn + model load time separately from steady-state throughput).
 	warmReq := buildBenchTTSRequest(provider, "ウォームアップ用の短い文章です", 100)
+	warmReq.PreferBuffered = preferBuffered
 	coldStart := time.Now()
 	warmBlob, _, warmErr := rt.bot.Router().Synthesize(ctx, warmReq)
 	coldMs := elapsedMs(coldStart)
@@ -129,6 +140,7 @@ func runTTSSubcase(
 			go func(idx int) {
 				defer wwg.Done()
 				req := buildBenchTTSRequest(provider, fmt.Sprintf("並列ウォームアップ用の文章です、%d", idx+1), 100)
+				req.PreferBuffered = preferBuffered
 				_, _, _ = rt.bot.Router().Synthesize(ctx, req)
 			}(i)
 		}
@@ -168,6 +180,7 @@ func runTTSSubcase(
 				base := JapaneseCorpus[idx%len(JapaneseCorpus)]
 				text := fmt.Sprintf("%s、%d", base, idx+1)
 				req := buildBenchTTSRequest(provider, text, 100)
+				req.PreferBuffered = preferBuffered
 
 				t0 := time.Now()
 				var (
@@ -213,9 +226,11 @@ func runTTSSubcase(
 	summary := sampler.Stop()
 	vvRunningEnd := 0
 	vvMaxWorkers := 0
+	vvPerWorker := 0
 	if pool := rt.bot.VoicevoxPool(); pool != nil {
 		vvRunningEnd = pool.RunningWorkers()
 		vvMaxWorkers = pool.MaxWorkers()
+		vvPerWorker = pool.MaxConcurrentPerWorker()
 	}
 
 	// Measure post-exit residual memory after leaving all VCs and stopping all workers.
@@ -238,16 +253,17 @@ func runTTSSubcase(
 	sc.TTFBMs = &ttfb
 	sc.Errors = int(errCount.Load())
 	sc.Metrics = map[string]any{
-		"cold_warmup_ms":           round3(coldMs),
-		"completed_calls":          completed,
-		"wall_sec":                 round3(wallSec),
-		"total_audio_sec":          round3(totalAudioSec),
-		"effective_wall_rtf":       round3(wallRTF),
-		"throughput_audio_per_sec": round3(throughputAudioSecPerWallSec),
-		"vcpu_sec_per_audio_sec":   round3(vcpuSecPerAudioSec),
-		"active_vcs":               numVCs,
-		"voicevox_max_workers":     vvMaxWorkers,
-		"voicevox_running_workers": vvRunningEnd,
+		"cold_warmup_ms":                 round3(coldMs),
+		"completed_calls":                completed,
+		"wall_sec":                       round3(wallSec),
+		"total_audio_sec":                round3(totalAudioSec),
+		"effective_wall_rtf":             round3(wallRTF),
+		"throughput_audio_per_sec":       round3(throughputAudioSecPerWallSec),
+		"vcpu_sec_per_audio_sec":         round3(vcpuSecPerAudioSec),
+		"active_vcs":                     numVCs,
+		"voicevox_max_workers":           vvMaxWorkers,
+		"voicevox_running_workers":       vvRunningEnd,
+		"voicevox_concurrent_per_worker": vvPerWorker,
 	}
 	mergePostExitMetrics(sc.Metrics, postExit, true)
 	return sc

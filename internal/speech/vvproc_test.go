@@ -172,19 +172,23 @@ func TestVoicevoxSupervisorEnvAllowlistAndPrivilegeConfig(t *testing.T) {
 		"VV_IDLE_EXIT_TTL=15s",
 		"VV_LAZY_VVM_TIER=commercial",
 		"VV_LAZY_CACHE_DIR=/var/cache/voicevox/models",
-		"VV_LAZY_CACHE_MAX_MB=384",
+		"VV_LAZY_CACHE_MAX_MB=1200",
 		"VV_ACQUIRE_WAIT_TIMEOUT=6s",
-		"VV_CPU_NUM_THREADS=6",
+		"VV_CPU_NUM_THREADS=2",
 		"VV_BASE_SLOTS=1",
 		"VV_MAX_SLOTS=5",
-		"VV_BASE_IDLE_TTL=10m0s",
-		"VV_BURST_IDLE_TTL=5m0s",
+		"VV_BASE_IDLE_TTL=2m0s",
+		"VV_BURST_IDLE_TTL=1m0s",
 		"VV_MIN_DWELL_TTL=15s",
 		"VV_UNCLAIMED_PREWARM_TTL=15s",
-		"VV_MAX_RSS_MB=640",
+		"VV_MAX_RSS_MB=1024",
+		"VV_MAX_CONCURRENT_SYNTH=4",
+		"VV_SYNTH_CONCURRENCY_PER_VVM=4",
+		"VV_CORE_CONCURRENT_SESSIONS=true",
 		"VV_CORE_ORT_ARENA=shared",
-		"VV_CORE_ORT_OPT_LEVEL=2",
-		"VV_CORE_GLOBAL_THREADS=6",
+		"VV_CORE_ARENA_SHRINK=true",
+		"VV_CORE_ORT_OPT_LEVEL=3",
+		"VV_CORE_GLOBAL_THREADS=0",
 		"VV_CORE_TALK_ONLY=true",
 		"VV_CORE_LAZY_JTALK=true",
 		"VV_CORE_PURGE_JTALK_ON_EMPTY=true",
@@ -194,23 +198,45 @@ func TestVoicevoxSupervisorEnvAllowlistAndPrivilegeConfig(t *testing.T) {
 		"VV_CORE_MMAP_VVM=true",
 		"VV_CORE_ORT_MEM_PATTERN=true",
 		"VV_CORE_ORT_FLUSH_TO_ZERO=true",
-		"GOMEMLIMIT=32MiB",
+		"GOMEMLIMIT=96MiB",
 		"GOGC=50",
 	} {
 		if !strings.Contains(workerJoined, want) {
 			t.Fatalf("worker env missing %q\nenv:\n%s", want, workerJoined)
 		}
 	}
-	if strings.Contains(workerJoined, "VV_CORE_ARENA_SHRINK=") {
-		t.Fatalf("dead env VV_CORE_ARENA_SHRINK must not be emitted:\n%s", workerJoined)
-	}
 	assertCommandCredential(t, rootSup.buildCommand(nil, nil, false), true)
 
-	// Threads=1 disables shared global thread pool (VV_CORE_GLOBAL_THREADS=0).
+	// Legacy rollback mode (ConcurrentSessions=false) restores multi-worker c=1 defaults.
+	legacyOff := false
+	legacySup := NewVoicevoxSupervisor(VoicevoxSupervisorConfig{
+		BinaryPath:         "/usr/local/bin/voicevox-go",
+		ConcurrentSessions: &legacyOff,
+		ThreadsSet:         true,
+		Threads:            6,
+		euidFn:             func() int { return 0 },
+	}, nil)
+	legacyEnv := strings.Join(legacySup.BuildChildEnv(false), "\n")
+	for _, want := range []string{
+		"VV_CPU_NUM_THREADS=6",
+		"VV_CORE_GLOBAL_THREADS=6",
+		"VV_CORE_CONCURRENT_SESSIONS=false",
+		"VV_CORE_ARENA_SHRINK=true",
+		"VV_MAX_CONCURRENT_SYNTH=1",
+		"VV_SYNTH_CONCURRENCY_PER_VVM=1",
+		"GOMEMLIMIT=32MiB",
+	} {
+		if !strings.Contains(legacyEnv, want) {
+			t.Fatalf("legacy rollback env missing %q\nenv:\n%s", want, legacyEnv)
+		}
+	}
+
+	// Threads=1 disables shared global thread pool (VV_CORE_GLOBAL_THREADS=0) even when ConcurrentSessions=false.
 	sup1 := NewVoicevoxSupervisor(VoicevoxSupervisorConfig{
-		BinaryPath: "/usr/local/bin/voicevox-go",
-		Threads:    1,
-		euidFn:     func() int { return 0 },
+		BinaryPath:         "/usr/local/bin/voicevox-go",
+		ConcurrentSessions: &legacyOff,
+		Threads:            1,
+		euidFn:             func() int { return 0 },
 	}, nil)
 	env1 := strings.Join(sup1.BuildChildEnv(false), "\n")
 	if !strings.Contains(env1, "VV_CPU_NUM_THREADS=1") || !strings.Contains(env1, "VV_CORE_GLOBAL_THREADS=0") {

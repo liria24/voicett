@@ -44,8 +44,8 @@ func TestAudioCacheExistenceFilterSkipsReaderOnMiss(t *testing.T) {
 
 func TestAudioCacheMaxEntriesEvictionAndFilterSync(t *testing.T) {
 	t.Parallel()
-	if MaxAudioCacheEntries != 65536 {
-		t.Fatalf("expected MaxAudioCacheEntries=65536, got %d", MaxAudioCacheEntries)
+	if MaxAudioCacheEntries != 262144 {
+		t.Fatalf("expected MaxAudioCacheEntries=262144, got %d", MaxAudioCacheEntries)
 	}
 
 	dir := t.TempDir()

@@ -93,7 +93,7 @@ func runSmoke() error {
 	if err := smokeChibiWorker(ctx, voiceBot, wantUID, euid); err != nil {
 		return err
 	}
-	if err := smokeVoicevoxWorker(ctx, voiceBot, wantUID, euid); err != nil {
+	if err := smokeVoicevoxWorker(ctx, cfg, voiceBot, wantUID, euid); err != nil {
 		return err
 	}
 	return smokeGracefulStop(ctx, cfg, voiceBot)
@@ -240,7 +240,7 @@ func smokeChibiWorker(ctx context.Context, voiceBot *bot.Bot, wantUID, euid int)
 }
 
 // 3. Join stub VC + VOICEVOX synthesis, streaming, residency policy, env isolation, and telemetry verification.
-func smokeVoicevoxWorker(ctx context.Context, voiceBot *bot.Bot, wantUID, euid int) error {
+func smokeVoicevoxWorker(ctx context.Context, cfg AppConfig, voiceBot *bot.Bot, wantUID, euid int) error {
 	voiceBot.Pipeline().SetVoiceManager(smokeVoiceMgr{}, snowflake.ID(999))
 	ready := make(chan error, 1)
 	if err := voiceBot.Pipeline().Join(ctx, snowflake.ID(1), snowflake.ID(10), snowflake.ID(100), map[snowflake.ID]struct{}{snowflake.ID(42): {}}, func(err error) {
@@ -273,6 +273,19 @@ func smokeVoicevoxWorker(ctx context.Context, voiceBot *bot.Bot, wantUID, euid i
 	})
 	if err != nil || !vvHit75 || len(vvBlob75) == 0 {
 		return fmt.Errorf("voicevox vol75 canonical cache rescale failed: hit=%v len=%d err=%w", vvHit75, len(vvBlob75), err)
+	}
+
+	// Verify single-pass buffered synthesis (PreferBuffered=true -> stream=false) end-to-end.
+	vvBufBlob, vvBufHit, err := voiceBot.Router().Synthesize(ctx, speech.SynthesisRequest{
+		Provider:       speech.ProviderVoicevox,
+		StyleID:        speech.DefaultStyleID,
+		Text:           "シングルパス合成の確認です",
+		SpeedScale:     1.0,
+		VolumePercent:  100,
+		PreferBuffered: true,
+	})
+	if err != nil || vvBufHit || len(vvBufBlob) == 0 {
+		return fmt.Errorf("voicevox PreferBuffered synthesize failed: hit=%v len=%d err=%w", vvBufHit, len(vvBufBlob), err)
 	}
 
 	// Verify progressive streaming synthesis directly against embedded voicevox-go.
@@ -342,14 +355,18 @@ func smokeVoicevoxWorker(ctx context.Context, voiceBot *bot.Bot, wantUID, euid i
 		return fmt.Errorf("GET /v1/status HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(statusBody)))
 	}
 	var stResp struct {
-		Allocator           string  `json:"allocator"`
-		BaseSlots           int     `json:"base_slots"`
-		MaxSlots            int     `json:"max_slots"`
-		BaseIdleTTLSeconds  float64 `json:"base_idle_ttl_seconds"`
-		BurstIdleTTLSeconds float64 `json:"burst_idle_ttl_seconds"`
-		MaxRSSMB            int     `json:"max_rss_mb"`
-		PurgeOnEvict        bool    `json:"purge_on_evict"`
-		FreeOSMemOnIdle     bool    `json:"free_os_mem_on_idle"`
+		Allocator              string  `json:"allocator"`
+		BaseSlots              int     `json:"base_slots"`
+		MaxSlots               int     `json:"max_slots"`
+		BaseIdleTTLSeconds     float64 `json:"base_idle_ttl_seconds"`
+		BurstIdleTTLSeconds    float64 `json:"burst_idle_ttl_seconds"`
+		MaxRSSMB               int     `json:"max_rss_mb"`
+		PurgeOnEvict           bool    `json:"purge_on_evict"`
+		FreeOSMemOnIdle        bool    `json:"free_os_mem_on_idle"`
+		ConcurrentSessions     bool    `json:"concurrent_sessions"`
+		MaxConcurrentSynth     int     `json:"max_concurrent_synth"`
+		SynthConcurrencyPerVVM int     `json:"synth_concurrency_per_vvm"`
+		InFlight               int     `json:"in_flight"`
 	}
 	if err := json.Unmarshal(statusBody, &stResp); err != nil {
 		return fmt.Errorf("decode /v1/status: %w (%s)", err, string(statusBody))
@@ -365,6 +382,18 @@ func smokeVoicevoxWorker(ctx context.Context, voiceBot *bot.Bot, wantUID, euid i
 		stResp.PurgeOnEvict != expectedPolicy.PurgeOnEvict ||
 		stResp.FreeOSMemOnIdle != expectedPolicy.FreeOSMemOnIdle {
 		return fmt.Errorf("unexpected /v1/status pool policy: got=%+v want=%+v (body: %s)", stResp, expectedPolicy, string(statusBody))
+	}
+	wantPerWorker := cfg.VoicevoxConcurrentPerWorker
+	if !cfg.VoicevoxConcurrentSessions {
+		wantPerWorker = 1
+	}
+	if stResp.ConcurrentSessions != cfg.VoicevoxConcurrentSessions ||
+		stResp.MaxConcurrentSynth != wantPerWorker ||
+		stResp.SynthConcurrencyPerVVM != wantPerWorker ||
+		stResp.InFlight != 0 {
+		return fmt.Errorf("unexpected /v1/status concurrency state (check voicevox-go image >= 0.6.4): got={concurrent=%v max_synth=%d per_vvm=%d in_flight=%d} want={concurrent=%v max_synth=%d per_vvm=%d in_flight=0} (body: %s)",
+			stResp.ConcurrentSessions, stResp.MaxConcurrentSynth, stResp.SynthConcurrencyPerVVM, stResp.InFlight,
+			cfg.VoicevoxConcurrentSessions, wantPerWorker, wantPerWorker, string(statusBody))
 	}
 
 	envCheck := "skipped (EACCES)"
@@ -383,8 +412,8 @@ func smokeVoicevoxWorker(ctx context.Context, voiceBot *bot.Bot, wantUID, euid i
 			return fmt.Errorf("expected voicevox-go TMPDIR decoupled from VV_LAZY_CACHE_DIR, both=%q", vvTmpDir)
 		}
 	}
-	fmt.Printf("smoke: voicevox OK (%d opus bytes, pid=%d, uid=%d, allocator=%s, max_slots=%d, base_idle_ttl=%.0fs, env=%s)\n",
-		len(vvBlob), child.PID, child.UID, stResp.Allocator, stResp.MaxSlots, stResp.BaseIdleTTLSeconds, envCheck)
+	fmt.Printf("smoke: voicevox OK (%d opus bytes, pid=%d, uid=%d, allocator=%s, max_slots=%d, base_idle_ttl=%.0fs, concurrent=%v, per_vvm=%d, env=%s)\n",
+		len(vvBlob), child.PID, child.UID, stResp.Allocator, stResp.MaxSlots, stResp.BaseIdleTTLSeconds, stResp.ConcurrentSessions, stResp.SynthConcurrencyPerVVM, envCheck)
 
 	telSnap, err := voiceBot.TelemetrySnapshot(ctx)
 	if err != nil {

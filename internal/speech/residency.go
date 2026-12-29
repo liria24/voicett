@@ -12,8 +12,8 @@ import (
 
 const (
 	// DefaultRecentVVMWindow bounds the sliding window of distinct VOICEVOX models counted for MaxSlots.
-	// Exceeds BaseIdleTTL (600s) + IdleExitTTL (15s) so active models never expire from tracking prematurely.
-	DefaultRecentVVMWindow = 12 * time.Minute
+	// Exceeds BaseIdleTTL (120s) + IdleExitTTL (15s) so active models never expire from tracking prematurely.
+	DefaultRecentVVMWindow = 4 * time.Minute
 	// DefaultDemoteDelay delays tier/slot demotions to avoid thrashing across brief VC reconnects.
 	DefaultDemoteDelay = 20 * time.Second
 	// DefaultParentReserveMB is reserved for the parent Go process when GOMEMLIMIT is unset.
@@ -95,6 +95,9 @@ type ResidencyController struct {
 	nowFn         func() time.Time
 	logger        *slog.Logger
 
+	// applyMu serializes HTTP PUT /v1/pool/policy calls between runPolicyApplier and ApplyCurrentPolicy
+	// so an older OnReady push can never overwrite a newer tier promotion. Lock order: applyMu -> mu.
+	applyMu           sync.Mutex
 	mu                sync.Mutex
 	closed            bool
 	activeVCs         int
@@ -208,7 +211,7 @@ func (c *ResidencyController) computePolicyLocked(activeVCs int, recentVVMs int)
 		}
 	case activeVCs <= 2:
 		tier = TierEco
-		// Allow MaxSlots=5 from the start in TierEco (BaseSlots=1, BaseTTL=600s, BurstTTL=300s):
+		// Allow MaxSlots=5 from the start in TierEco (BaseSlots=1, BaseTTL=120s, BurstTTL=60s):
 		// single-speaker VCs consume 0 extra RAM (unused slots stay empty), while multi-speaker
 		// conversations keep up to 5 VVMs resident without eviction/reload thrashing.
 		policy = VoicevoxPoolPolicy{
@@ -224,14 +227,15 @@ func (c *ResidencyController) computePolicyLocked(activeVCs int, recentVVMs int)
 	case activeVCs <= 7:
 		tier = TierWarm
 		// Strictly monotonic relative to TierEco so promoting 2 -> 3 VCs never triggers
-		// downward slot/TTL/RSS inversion evictions.
+		// downward slot/TTL/RSS inversion evictions. MaxRSSMB accommodates shared-weight
+		// c=4 transient vocoder scratch (~368 MiB) without triggering false evictions (C2).
 		policy = VoicevoxPoolPolicy{
 			BaseSlots:           2,
-			MaxSlots:            min(max(recentVVMs, DefaultVoicevoxMaxSlots), 6),
+			MaxSlots:            min(max(recentVVMs, DefaultVoicevoxMaxSlots), 8),
 			BaseIdleTTLSeconds:  DefaultVoicevoxBaseIdleTTL.Seconds(),
 			BurstIdleTTLSeconds: DefaultVoicevoxBurstIdleTTL.Seconds(),
 			MinDwellTTLSeconds:  20,
-			MaxRSSMB:            max(c.baseMaxRSSMB, 720),
+			MaxRSSMB:            max(c.baseMaxRSSMB, 1280),
 			PurgeOnEvict:        true,
 			FreeOSMemOnIdle:     true,
 		}
@@ -239,11 +243,11 @@ func (c *ResidencyController) computePolicyLocked(activeVCs int, recentVVMs int)
 		tier = TierScale
 		policy = VoicevoxPoolPolicy{
 			BaseSlots:           2,
-			MaxSlots:            min(max(recentVVMs, DefaultVoicevoxMaxSlots), 10),
+			MaxSlots:            min(max(recentVVMs, DefaultVoicevoxMaxSlots), 16),
 			BaseIdleTTLSeconds:  DefaultVoicevoxBaseIdleTTL.Seconds(),
 			BurstIdleTTLSeconds: DefaultVoicevoxBurstIdleTTL.Seconds(),
 			MinDwellTTLSeconds:  20,
-			MaxRSSMB:            max(c.baseMaxRSSMB, 1024),
+			MaxRSSMB:            max(c.baseMaxRSSMB, 1792),
 			PurgeOnEvict:        true,
 			FreeOSMemOnIdle:     false,
 		}
@@ -413,19 +417,23 @@ func (c *ResidencyController) runPolicyApplier() {
 			return
 		case <-c.applyWakeCh:
 			for {
+				c.applyMu.Lock()
 				c.mu.Lock()
 				if c.closed {
 					c.mu.Unlock()
+					c.applyMu.Unlock()
 					return
 				}
 				if c.tier == TierSleep {
 					c.hasAppliedPolicy = false
 					c.mu.Unlock()
+					c.applyMu.Unlock()
 					break
 				}
 				policy := c.currentPolicy
 				if c.hasAppliedPolicy && c.lastAppliedPolicy == policy {
 					c.mu.Unlock()
+					c.applyMu.Unlock()
 					break
 				}
 				c.mu.Unlock()
@@ -434,6 +442,7 @@ func (c *ResidencyController) runPolicyApplier() {
 				err := c.applyPolicy(ctx, policy)
 				cancel()
 				if err != nil && !errors.Is(err, ErrPolicyUnsupported) {
+					c.applyMu.Unlock()
 					c.logger.Debug("failed to apply dynamic voicevox pool policy", slog.Any("err", err))
 					// Do not commit lastAppliedPolicy on transient failure so subsequent events retry.
 					break
@@ -444,6 +453,7 @@ func (c *ResidencyController) runPolicyApplier() {
 					c.hasAppliedPolicy = true
 				}
 				c.mu.Unlock()
+				c.applyMu.Unlock()
 			}
 		}
 	}
@@ -556,11 +566,23 @@ func (c *ResidencyController) CurrentPolicy() VoicevoxPoolPolicy {
 }
 
 // ApplyCurrentPolicy pushes the active policy synchronously (used on voicevox-go worker startup).
+// Serialized with runPolicyApplier via applyMu and skipped while in TierSleep so non-VC startups
+// never downgrade a worker to TierSleep's 1-slot / 256 MiB policy or race with newer promotions.
 func (c *ResidencyController) ApplyCurrentPolicy(ctx context.Context) error {
 	if c == nil || c.applyPolicy == nil {
 		return nil
 	}
-	policy := c.CurrentPolicy()
+	c.applyMu.Lock()
+	defer c.applyMu.Unlock()
+
+	c.mu.Lock()
+	if c.closed || c.tier == TierSleep {
+		c.mu.Unlock()
+		return nil
+	}
+	policy := c.currentPolicy
+	c.mu.Unlock()
+
 	err := c.applyPolicy(ctx, policy)
 	if err != nil && !errors.Is(err, ErrPolicyUnsupported) {
 		return err

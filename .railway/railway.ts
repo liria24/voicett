@@ -18,7 +18,7 @@ function buildBotVariables(isStaging: boolean) {
         RAILWAY_RUN_UID: "0",
         RAILWAY_DEPLOYMENT_DRAINING_SECONDS: "60",
         DATA_DIR: "/data",
-        GOMEMLIMIT: "64MiB",
+        GOMEMLIMIT: "128MiB",
         MALLOC_ARENA_MAX: "2",
         VOICEVOX_VVM_TIER: "commercial",
         OIDC_AUDIENCE: "https://voicett-api.internal",
@@ -33,6 +33,10 @@ function buildBotVariables(isStaging: boolean) {
         LOG_LEVEL: preserve(),
         VOICEVOX_THREADS: preserve(),
         VOICEVOX_MAX_CONCURRENCY: preserve(),
+        VOICEVOX_MAX_WORKERS: preserve(),
+        VOICEVOX_CONCURRENT_SESSIONS: preserve(),
+        VOICEVOX_CONCURRENT_PER_WORKER: preserve(),
+        VOICEVOX_ORT_OPT_LEVEL: preserve(),
         VOICEVOX_MAX_RSS_MB: preserve(),
         SINGLE_ENGINE_MODE: preserve(),
         PREWARM_ON_JOIN: preserve(),
@@ -55,7 +59,7 @@ export default defineRailway((ctx) => {
 
     if (envName === "production") {
         const voicettData = volume("voicett-data", {
-            sizeMB: 1024,
+            sizeMB: 2048,
             region: REGION,
         });
 
@@ -98,11 +102,11 @@ export default defineRailway((ctx) => {
 
     if (envName === "staging") {
         const stagingData = volume("voicett-staging-data", {
-            sizeMB: 1024,
+            sizeMB: 2048,
             region: REGION,
         });
         const benchData = volume("voicett-bench-data", {
-            sizeMB: 1024,
+            sizeMB: 2048,
             region: REGION,
         });
 
@@ -156,7 +160,7 @@ export default defineRailway((ctx) => {
             },
             variables: {
                 RAILWAY_RUN_UID: "0",
-                GOMEMLIMIT: "64MiB",
+                GOMEMLIMIT: "128MiB",
                 MALLOC_ARENA_MAX: "2",
                 VOICEVOX_VVM_TIER: "commercial",
                 BENCH_DATA_DIR: "/data/bench-tmp",
@@ -168,6 +172,9 @@ export default defineRailway((ctx) => {
                 VOICEVOX_THREADS: preserve(),
                 VOICEVOX_MAX_CONCURRENCY: preserve(),
                 VOICEVOX_MAX_WORKERS: preserve(),
+                VOICEVOX_CONCURRENT_SESSIONS: preserve(),
+                VOICEVOX_CONCURRENT_PER_WORKER: preserve(),
+                VOICEVOX_ORT_OPT_LEVEL: preserve(),
                 VOICEVOX_MAX_RSS_MB: preserve(),
                 SINGLE_ENGINE_MODE: preserve(),
             },

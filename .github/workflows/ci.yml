@@ -362,7 +362,9 @@ jobs:
               assert.equal("DISCORD_TOKEN" in svc.variables, true, "DISCORD_TOKEN must be declared");
               assert.equal("DEV_IDLE_SHUTDOWN" in svc.variables, false, "production must not enable DEV_IDLE_SHUTDOWN");
               assert.equal("DEV_MAX_UPTIME" in svc.variables, false, "production must not enable DEV_MAX_UPTIME");
-              assert.deepEqual(svc.variables.GOMEMLIMIT, { type: "literal", value: "64MiB" }, "GOMEMLIMIT must be 64MiB");
+              assert.deepEqual(svc.variables.GOMEMLIMIT, { type: "literal", value: "128MiB" }, "GOMEMLIMIT must be 128MiB");
+              const vol = g.resources.find((r) => r.type === "volume" && r.name === "voicett-data");
+              assert.equal(vol?.config?.sizeMB, 2048, "voicett-data volume must be 2048 MB for commercial 19-VVM cache");
               assert.deepEqual(svc.variables.MALLOC_ARENA_MAX, { type: "literal", value: "2" }, "MALLOC_ARENA_MAX must be 2");
               assert.deepEqual(svc.variables.VOICEVOX_VVM_TIER, { type: "literal", value: "commercial" }, "VOICEVOX_VVM_TIER must be commercial");
               assert.equal(svc.deploy?.drainingSeconds, 60, "deploy.drainingSeconds must be 60 for zero-cut utterance drain");
@@ -388,9 +390,12 @@ jobs:
               "service:voicett",
               "service:voicett-bench",
             ]);
+            assert.equal(sg.resources.find((r) => r.type === "volume" && r.name === "voicett-staging-data")?.config?.sizeMB, 2048, "voicett-staging-data must be 2048 MB");
+            assert.equal(sg.resources.find((r) => r.type === "volume" && r.name === "voicett-bench-data")?.config?.sizeMB, 2048, "voicett-bench-data must be 2048 MB");
             const sBot = sg.resources.find((r) => r.type === "service" && r.name === "voicett");
             assert.ok(sBot, "missing staging service:voicett");
             assert.equal(sBot.source, undefined, "staging bot must not auto-deploy from GitHub");
+            assert.deepEqual(sBot.variables.GOMEMLIMIT, { type: "literal", value: "128MiB" }, "staging bot GOMEMLIMIT must be 128MiB");
             assert.equal(sBot.deploy?.healthcheckPath, "/health", "staging bot must keep /health for Handoff verification");
             assert.equal(sBot.deploy?.drainingSeconds, 60, "staging bot drainingSeconds must match production");
             assert.equal(sBot.deploy?.overlapSeconds, 0, "staging bot overlapSeconds must be 0");
@@ -403,6 +408,7 @@ jobs:
             assert.ok(sBench, "missing staging service:voicett-bench");
             assert.equal(sBench.source, undefined, "staging voicett-bench must not auto-deploy from GitHub");
             assert.equal("DISCORD_TOKEN" in sBench.variables, false, "voicett-bench must never receive DISCORD_TOKEN");
+            assert.deepEqual(sBench.variables.GOMEMLIMIT, { type: "literal", value: "128MiB" }, "voicett-bench GOMEMLIMIT must be 128MiB");
             assert.equal(sBench.deploy?.startCommand, "/usr/local/bin/voicett-bench");
             assert.equal(sBench.deploy?.healthcheckPath, undefined, "one-shot voicett-bench must not configure healthcheckPath");
             assert.equal(sBench.deploy?.sleepApplication, true, "voicett-bench must enable Serverless sleepApplication");

@@ -285,7 +285,7 @@ func (p *Pipeline) runVoiceRecovery(
 }
 
 // NewRecoveringConnCreateFunc wraps voice.NewConn with:
-//   - upstream voice.NewGateway (including disgo #693, #696, #697, and v8 seq/seq_ack)
+//   - upstream voice.NewGateway / voice.NewManager (including disgo #693, #696, #697, #700, #703, and v8 seq/seq_ack)
 //   - NewVoiceAudioSender (fixes nil cancelFunc panic, speaking retry, and silent death on transient reconnects)
 //   - Pipeline.RecoverVoiceConn interception for recoverable closes such as Discord 4006.
 func NewRecoveringConnCreateFunc(p *Pipeline) voice.ConnCreateFunc {

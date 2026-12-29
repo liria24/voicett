@@ -65,12 +65,12 @@ func TestResidencyControllerTiersHysteresisAndRecentModels(t *testing.T) {
 		t.Fatalf("initial snapshot unexpected: %+v", s)
 	}
 
-	// 1 VC -> immediate promotion to TierEco (Base=1, Max=5, BaseIdle=600s, BurstIdle=300s,
-	// MinDwell=15s, MaxRSS=640).
+	// 1 VC -> immediate promotion to TierEco (Base=1, Max=5, BaseIdle=120s, BurstIdle=60s,
+	// MinDwell=15s, MaxRSS=1024).
 	rc.OnSessionsChanged(1)
 	p := waitPolicy(t, "eco")
-	if p.BaseSlots != 1 || p.MaxSlots != 5 || p.BaseIdleTTLSeconds != 600 || p.BurstIdleTTLSeconds != 300 ||
-		p.MinDwellTTLSeconds != 15 || !p.PurgeOnEvict || !p.FreeOSMemOnIdle || p.MaxRSSMB != 640 {
+	if p.BaseSlots != 1 || p.MaxSlots != 5 || p.BaseIdleTTLSeconds != 120 || p.BurstIdleTTLSeconds != 60 ||
+		p.MinDwellTTLSeconds != 15 || !p.PurgeOnEvict || !p.FreeOSMemOnIdle || p.MaxRSSMB != 1024 {
 		t.Fatalf("unexpected eco policy: %+v", p)
 	}
 	if !rc.ShouldEnforceSingleEngine() {
@@ -91,30 +91,28 @@ func TestResidencyControllerTiersHysteresisAndRecentModels(t *testing.T) {
 		t.Fatal("expected single-engine disabled at 2 VCs")
 	}
 
-	// 3 VCs -> immediate promotion to TierWarm (strictly monotonic: Base=2, Max=5..6, BaseIdle=600s, BurstIdle=300s, MaxRSS=720).
+	// 3 VCs -> immediate promotion to TierWarm (strictly monotonic: Base=2, Max=5..8, BaseIdle=120s, BurstIdle=60s, MaxRSS=1280).
 	rc.OnSessionsChanged(3)
 	p = waitPolicy(t, "warm")
-	if p.BaseSlots != 2 || p.MaxSlots != 5 || p.BaseIdleTTLSeconds != 600 || p.BurstIdleTTLSeconds != 300 ||
-		p.MinDwellTTLSeconds != 20 || !p.PurgeOnEvict || !p.FreeOSMemOnIdle || p.MaxRSSMB != 720 {
+	if p.BaseSlots != 2 || p.MaxSlots != 5 || p.BaseIdleTTLSeconds != 120 || p.BurstIdleTTLSeconds != 60 ||
+		p.MinDwellTTLSeconds != 20 || !p.PurgeOnEvict || !p.FreeOSMemOnIdle || p.MaxRSSMB != 1280 {
 		t.Fatalf("unexpected warm policy: %+v", p)
 	}
 
-	// 8 VCs -> immediate promotion to TierScale (strictly monotonic: Base=2, Max=5..10, BaseIdle=600s, BurstIdle=300s, MaxRSS=1024, FreeOSMemOnIdle=false).
+	// 8 VCs -> immediate promotion to TierScale (strictly monotonic: Base=2, Max=5..16, BaseIdle=120s, BurstIdle=60s, MaxRSS=1792, FreeOSMemOnIdle=false).
 	rc.OnSessionsChanged(8)
 	p = waitPolicy(t, "scale")
-	if p.BaseSlots != 2 || p.MaxSlots != 5 || p.BaseIdleTTLSeconds != 600 || p.BurstIdleTTLSeconds != 300 ||
-		p.MinDwellTTLSeconds != 20 || !p.PurgeOnEvict || p.FreeOSMemOnIdle || p.MaxRSSMB != 1024 {
+	if p.BaseSlots != 2 || p.MaxSlots != 5 || p.BaseIdleTTLSeconds != 120 || p.BurstIdleTTLSeconds != 60 ||
+		p.MinDwellTTLSeconds != 20 || !p.PurgeOnEvict || p.FreeOSMemOnIdle || p.MaxRSSMB != 1792 {
 		t.Fatalf("unexpected scale policy: %+v", p)
 	}
-	// Expanding recent VVMs to 8 expands TierScale MaxSlots to 8 (capped at 10).
-	rc.RecordVoicevoxModel("m4")
-	rc.RecordVoicevoxModel("m5")
-	rc.RecordVoicevoxModel("m6")
-	rc.RecordVoicevoxModel("m7")
-	rc.RecordVoicevoxModel("m8")
+	// Expanding recent VVMs to 12 expands TierScale MaxSlots to 12 (capped at 16).
+	for _, m := range []string{"m4", "m5", "m6", "m7", "m8", "m9", "m10", "m11", "m12"} {
+		rc.RecordVoicevoxModel(m)
+	}
 	for {
-		p = waitPolicy(t, "scale-8-vvms")
-		if p.MaxSlots == 8 {
+		p = waitPolicy(t, "scale-12-vvms")
+		if p.MaxSlots == 12 {
 			break
 		}
 	}
@@ -134,7 +132,7 @@ func TestResidencyControllerTiersHysteresisAndRecentModels(t *testing.T) {
 	advance(4 * time.Minute)
 	rc.OnSessionsChanged(1)
 	p = waitPolicy(t, "debounced-eco")
-	if p.BaseSlots != 1 || p.MaxSlots != 5 || p.BaseIdleTTLSeconds != 600 || !p.PurgeOnEvict || p.MaxRSSMB != 640 {
+	if p.BaseSlots != 1 || p.MaxSlots != 5 || p.BaseIdleTTLSeconds != 120 || !p.PurgeOnEvict || p.MaxRSSMB != 1024 {
 		t.Fatalf("unexpected demoted eco policy: %+v", p)
 	}
 	if s := rc.Snapshot(); s.Tier != "eco" || s.RecentVVMs != 0 || !s.SingleEngineActive {
@@ -445,5 +443,75 @@ func TestResidencyControllerRetriesFailedPolicyAndReusesPruneTimer(t *testing.T)
 	rc.mu.Unlock()
 	if genAfter != genBefore {
 		t.Fatalf("expected pruneTimer reused when earliest expiry unchanged (gen %d -> %d)", genBefore, genAfter)
+	}
+}
+
+func TestResidencyApplyCurrentPolicySkipsSleepAndSerializes(t *testing.T) {
+	t.Parallel()
+
+	var (
+		mu      sync.Mutex
+		applied []VoicevoxPoolPolicy
+	)
+	blockFirst := make(chan struct{})
+	firstEntered := make(chan struct{}, 1)
+	var calls atomic.Int32
+
+	rc := NewResidencyController(ResidencyControllerConfig{
+		BaseMaxRSSMB:     DefaultVoicevoxMaxRSSMB,
+		CgroupLimitBytes: 8 << 30,
+		ParentReserveMB:  256,
+		ApplyPolicy: func(_ context.Context, p VoicevoxPoolPolicy) error {
+			n := calls.Add(1)
+			if n == 1 {
+				select {
+				case firstEntered <- struct{}{}:
+				default:
+				}
+				<-blockFirst
+			}
+			mu.Lock()
+			applied = append(applied, p)
+			mu.Unlock()
+			return nil
+		},
+	})
+	defer rc.Close()
+
+	// 1. In TierSleep (0 active VCs), ApplyCurrentPolicy must NOT push TierSleep's 1-slot/256MiB policy.
+	if err := rc.ApplyCurrentPolicy(context.Background()); err != nil {
+		t.Fatalf("ApplyCurrentPolicy in TierSleep: %v", err)
+	}
+	if got := calls.Load(); got != 0 {
+		t.Fatalf("expected 0 applyPolicy calls in TierSleep, got %d", got)
+	}
+
+	// 2. Serialize ApplyCurrentPolicy with concurrent OnSessionsChanged promotions so an older
+	// push never lands after a newer promotion.
+	rc.OnSessionsChanged(1) // TierEco (MaxRSS=1024)
+	<-firstEntered
+
+	// While TierEco PUT is in flight, promote to TierWarm (MaxRSS=1280) and invoke ApplyCurrentPolicy.
+	rc.OnSessionsChanged(3)
+	applyErrCh := make(chan error, 1)
+	go func() {
+		applyErrCh <- rc.ApplyCurrentPolicy(context.Background())
+	}()
+	time.Sleep(25 * time.Millisecond)
+	close(blockFirst)
+
+	if err := <-applyErrCh; err != nil {
+		t.Fatalf("ApplyCurrentPolicy during promotion: %v", err)
+	}
+	waitUntil(t, time.Second, "TierWarm applied last", func() bool {
+		mu.Lock()
+		defer mu.Unlock()
+		return len(applied) >= 2 && applied[len(applied)-1].MaxRSSMB == 1280
+	})
+	mu.Lock()
+	last := applied[len(applied)-1]
+	mu.Unlock()
+	if last.MaxRSSMB != 1280 {
+		t.Fatalf("expected final applied policy to be TierWarm (1280 MiB), got %+v", last)
 	}
 }
