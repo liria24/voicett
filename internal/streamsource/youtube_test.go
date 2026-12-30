@@ -578,3 +578,85 @@ func TestYouTubeFieldsProjectionOversizeAutoHalveAndBYOBackoff(t *testing.T) {
 		t.Fatalf("expected post-refresh 401 to invalidate google token, got %v", inv)
 	}
 }
+
+func TestYouTubeAPIErrorHandlingChatClosedAndQuietBackoff(t *testing.T) {
+	t.Parallel()
+
+	// 1. youtubeAPIError.Error() and isYouTubeChatClosedError classification.
+	if isYouTubeChatClosedError(nil) {
+		t.Fatal("nil error must not be treated as chat closed")
+	}
+	if !isYouTubeChatClosedError(&youtubeAPIError{Status: http.StatusNotFound, Reason: "notFound"}) {
+		t.Fatal("404 must be treated as chat closed")
+	}
+	for _, r := range []string{"liveChatEnded", "liveChatDisabled", "liveChatNotFound"} {
+		e := &youtubeAPIError{Status: http.StatusForbidden, Reason: r}
+		if !isYouTubeChatClosedError(e) || !strings.Contains(e.Error(), r) {
+			t.Fatalf("expected %q treated as chat closed and formatted in Error(): %q", r, e.Error())
+		}
+	}
+	if isYouTubeChatClosedError(&youtubeAPIError{Status: http.StatusInternalServerError, Reason: "backendError"}) {
+		t.Fatal("500 backendError must not be treated as chat closed")
+	}
+
+	// 2. handleAPIError branches across OAuth and BYO modes.
+	ytOAuth := NewYouTubeLiveChatSource(YouTubeConfig{
+		WorkspaceID:       "ws_oauth",
+		ExternalID:        "UC1234567890123456789012",
+		GoogleAccountID:   "g-1",
+		TokenProvider:     &sharedStubTokenProvider{},
+		BackoffInitial:    time.Second,
+		BackoffMax:        30 * time.Second,
+		MinPollInterval:   3 * time.Second,
+		QuietPollInterval: 12 * time.Second,
+	})
+	ytBYO := NewYouTubeLiveChatSource(YouTubeConfig{
+		WorkspaceID:       "ws_byo",
+		ExternalID:        "UC1234567890123456789012",
+		APIKey:            "AIza-test",
+		BackoffInitial:    time.Second,
+		BackoffMax:        30 * time.Second,
+		MinPollInterval:   3 * time.Second,
+		QuietPollInterval: 12 * time.Second,
+	})
+
+	if wait, force, _, _ := ytOAuth.handleAPIError(&youtubeAPIError{Status: http.StatusForbidden, Reason: "quotaExceeded"}, time.Second, false); force || wait <= 0 || ytOAuth.Status().LastErrorCode != "quota_exhausted" {
+		t.Fatalf("oauth quotaExceeded unexpected: wait=%s force=%v status=%+v", wait, force, ytOAuth.Status())
+	}
+	if wait, _, _, _ := ytBYO.handleAPIError(&youtubeAPIError{Status: http.StatusForbidden, Reason: "dailyLimitExceeded"}, time.Second, false); wait != youtubeTerminalAuthBackoff || ytBYO.Status().LastErrorCode != "quota_exhausted" {
+		t.Fatalf("byo dailyLimitExceeded unexpected: wait=%s status=%+v", wait, ytBYO.Status())
+	}
+	if wait, _, nextB, _ := ytOAuth.handleAPIError(&youtubeAPIError{Status: http.StatusTooManyRequests, Reason: "rateLimitExceeded"}, time.Second, false); wait <= 0 || nextB <= time.Second || ytOAuth.Status().LastErrorCode != "rate_limited" {
+		t.Fatalf("rateLimitExceeded unexpected: wait=%s nextB=%s status=%+v", wait, nextB, ytOAuth.Status())
+	}
+	if wait, _, _, _ := ytBYO.handleAPIError(&youtubeAPIError{Status: http.StatusBadRequest, Reason: "keyInvalid"}, time.Second, false); wait != youtubeTerminalAuthBackoff || ytBYO.Status().LastErrorCode != "invalid_api_key" {
+		t.Fatalf("keyInvalid unexpected: wait=%s status=%+v", wait, ytBYO.Status())
+	}
+	if wait, _, _, _ := ytOAuth.handleAPIError(&youtubeAPIError{Status: http.StatusForbidden, Reason: "insufficientPermissions"}, time.Second, false); wait != youtubeTerminalAuthBackoff || ytOAuth.Status().LastErrorCode != "token_revoked" {
+		t.Fatalf("insufficientPermissions unexpected: wait=%s status=%+v", wait, ytOAuth.Status())
+	}
+	if wait, _, _, _ := ytOAuth.handleAPIError(&youtubeAPIError{Status: http.StatusBadGateway, Reason: "backendError"}, time.Second, false); wait <= 0 || ytOAuth.Status().LastErrorCode != "api_http_502" {
+		t.Fatalf("502 default branch unexpected: wait=%s status=%+v", wait, ytOAuth.Status())
+	}
+
+	// 3. computePollDelay adaptive quiet-chat backoff and server floor.
+	if d := ytOAuth.computePollDelay(1000, 0); d != 3*time.Second {
+		t.Fatalf("expected minPollInterval 3s floor, got %s", d)
+	}
+	if d := ytOAuth.computePollDelay(5000, 0); d != 5*time.Second {
+		t.Fatalf("expected server pollingIntervalMillis 5s honored, got %s", d)
+	}
+	if d := ytOAuth.computePollDelay(1000, youtubeQuietStepThreshold); d != (3*time.Second+12*time.Second)/2 {
+		t.Fatalf("expected mid quiet backoff, got %s", d)
+	}
+	if d := ytOAuth.computePollDelay(1000, youtubeQuietMaxThreshold); d != 12*time.Second {
+		t.Fatalf("expected max quiet backoff 12s, got %s", d)
+	}
+
+	// 4. sleepWithJitter aborts immediately on canceled context.
+	cCtx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if sleepWithJitter(cCtx, time.Minute) {
+		t.Fatal("sleepWithJitter must return false on canceled context")
+	}
+}

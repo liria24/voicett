@@ -331,3 +331,45 @@ func TestStreamManagerIdleSessionReapingAndMonotonicRestore(t *testing.T) {
 		t.Fatalf("expected restoredStreams bounded to <=%d, got %d", maxRestoredStreams, gotLen)
 	}
 }
+
+func TestParseYouTubeBindingConfigAndBuildStreamSource(t *testing.T) {
+	t.Parallel()
+
+	if k, g := parseYouTubeBindingConfig(""); k != "" || g != "" {
+		t.Fatalf("empty config = (%q, %q)", k, g)
+	}
+	if k, g := parseYouTubeBindingConfig("{}"); k != "" || g != "" {
+		t.Fatalf("empty object = (%q, %q)", k, g)
+	}
+	if k, g := parseYouTubeBindingConfig("{bad-json"); k != "" || g != "" {
+		t.Fatalf("malformed json = (%q, %q)", k, g)
+	}
+	if k, g := parseYouTubeBindingConfig(`{"api_key":"  AIzaTest  ","google_account_id":" g-42 "}`); k != "AIzaTest" || g != "g-42" {
+		t.Fatalf("parsed config = (%q, %q), want (AIzaTest, g-42)", k, g)
+	}
+
+	b := NewBot(Config{Voicevox: VoicevoxConfig{Mode: speech.VoicevoxModeRemote}}, nil, nil, nil)
+	defer func() { _ = b.Shutdown(context.Background()) }()
+
+	// Missing TwitchClientID/token client returns nil safely.
+	if src := b.buildStreamSource("twitch:123", "owner-1", store.WorkspaceBinding{Platform: "twitch", ExternalID: "123"}); src != nil {
+		t.Fatalf("expected nil twitch source when token client missing, got %v", src)
+	}
+	// Missing YouTube BYO key and token client returns nil safely.
+	if src := b.buildStreamSource("youtube:UC1", "owner-1", store.WorkspaceBinding{Platform: "youtube", ExternalID: "UC1"}); src != nil {
+		t.Fatalf("expected nil youtube source when both BYO key and token client missing, got %v", src)
+	}
+	// Valid YouTube BYO API key builds a real YouTubeLiveChatSource without token client.
+	src := b.buildStreamSource("youtube:UC1234567890123456789012", "owner-1", store.WorkspaceBinding{
+		Platform:   "youtube",
+		ExternalID: "UC1234567890123456789012",
+		ConfigJSON: `{"api_key":"AIzaValidKey"}`,
+	})
+	if src == nil {
+		t.Fatal("expected non-nil YouTube source when BYO api_key is configured")
+	}
+	st := src.Status()
+	if st.Platform != "youtube" || st.ExternalID != "UC1234567890123456789012" {
+		t.Fatalf("unexpected YouTube source status: %+v", st)
+	}
+}

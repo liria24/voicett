@@ -324,3 +324,66 @@ func TestChangelogCRUDPublishSeqAndGuildState(t *testing.T) {
 		t.Fatalf("expected persisted locale=en, got %+v err=%v", gsReloaded, err)
 	}
 }
+
+func TestChangelogListingCountsLookupAndLeadEN(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	st := openTestStore(t)
+	base := time.Date(2026, 12, 30, 0, 0, 0, 0, time.UTC)
+
+	draft, err := st.CreateChangelog(ctx, ChangelogUpsertInput{
+		Version: "v2.0.0", Status: ChangelogStatusDraft, TitleJA: "下書き", BodyJA: "下書き本文", TitleEN: "Draft", BodyEN: "Draft lead paragraph.\n\n## More\n- detail",
+	}, base)
+	if err != nil {
+		t.Fatalf("create draft: %v", err)
+	}
+	if draft.LeadEN() != "Draft lead paragraph." {
+		t.Fatalf("LeadEN = %q, want %q", draft.LeadEN(), "Draft lead paragraph.")
+	}
+	pub, err := st.CreateChangelog(ctx, ChangelogUpsertInput{
+		Version: "v1.9.0", Status: ChangelogStatusPublished, TitleJA: "公開", BodyJA: "公開本文", TitleEN: "Published", BodyEN: "Published lead.",
+	}, base.Add(time.Minute))
+	if err != nil {
+		t.Fatalf("create published: %v", err)
+	}
+	arch, err := st.CreateChangelog(ctx, ChangelogUpsertInput{
+		Version: "v1.8.0", Status: ChangelogStatusArchived, TitleJA: "アーカイブ", BodyJA: "アーカイブ本文",
+	}, base.Add(2*time.Minute))
+	if err != nil {
+		t.Fatalf("create archived: %v", err)
+	}
+
+	// CountChangelog & ListChangelog with each status filter and "all" ordering (draft -> published -> archived).
+	counts, err := st.CountChangelog(ctx)
+	if err != nil || counts.Draft != 1 || counts.Published != 1 || counts.Archived != 1 || counts.Total != 3 {
+		t.Fatalf("CountChangelog unexpected: %+v err=%v", counts, err)
+	}
+	allItems, allCounts, err := st.ListChangelog(ctx, "", 0)
+	if err != nil || allCounts.Total != 3 || len(allItems) != 3 ||
+		allItems[0].Status != ChangelogStatusDraft || allItems[1].Status != ChangelogStatusPublished || allItems[2].Status != ChangelogStatusArchived {
+		t.Fatalf("ListChangelog(all) unexpected order/counts: items=%+v counts=%+v err=%v", allItems, allCounts, err)
+	}
+	for _, wantStatus := range []string{ChangelogStatusDraft, ChangelogStatusPublished, ChangelogStatusArchived} {
+		filtered, _, err := st.ListChangelog(ctx, wantStatus, 500)
+		if err != nil || len(filtered) != 1 || filtered[0].Status != wantStatus {
+			t.Fatalf("ListChangelog(%q) unexpected: %+v err=%v", wantStatus, filtered, err)
+		}
+	}
+
+	// GetChangelogByID & GetChangelogBySlug (case-insensitive normalization + missing + invalid).
+	if got, err := st.GetChangelogByID(ctx, pub.ID); err != nil || got == nil || got.Slug != "v1.9.0" {
+		t.Fatalf("GetChangelogByID(%d): %+v err=%v", pub.ID, got, err)
+	}
+	if got, err := st.GetChangelogByID(ctx, 999999); err != nil || got != nil {
+		t.Fatalf("GetChangelogByID(missing) expected nil, got %+v err=%v", got, err)
+	}
+	if got, err := st.GetChangelogBySlug(ctx, "V1.8.0"); err != nil || got == nil || got.ID != arch.ID {
+		t.Fatalf("GetChangelogBySlug(V1.8.0): %+v err=%v", got, err)
+	}
+	if got, err := st.GetChangelogBySlug(ctx, "v9.9.9"); err != nil || got != nil {
+		t.Fatalf("GetChangelogBySlug(missing) expected nil, got %+v err=%v", got, err)
+	}
+	if got, err := st.GetChangelogBySlug(ctx, "not-semver"); err != nil || got != nil {
+		t.Fatalf("GetChangelogBySlug(invalid) expected nil, got %+v err=%v", got, err)
+	}
+}

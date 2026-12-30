@@ -663,3 +663,52 @@ func TestTelemetryCollectorEventDrivenAndNonGuildDailyActivity(t *testing.T) {
 		t.Fatalf("expected DailyActivitySince to include non-guild livestream request delta (1), got %d (%+v)", totalReqs, days)
 	}
 }
+
+func TestTelemetryGuildActivityOverviewAndSentenceSplitHook(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	st, err := store.Open(ctx, t.TempDir())
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	defer func() { _ = st.Close(ctx) }()
+
+	var nowUnix atomic.Int64
+	base := time.Date(2026, 12, 30, 12, 0, 0, 0, time.UTC)
+	nowUnix.Store(base.Unix())
+	col := NewTelemetryCollector(TelemetryCollectorConfig{
+		Store: st,
+		Now:   func() time.Time { return time.Unix(nowUnix.Load(), 0).UTC() },
+	})
+	col.SetSentenceSplitHitsFunc(func() int64 { return 7 })
+
+	// Persisted historical activity (3 days ago -> counted in 7d & 30d, not 24h).
+	day3Ago := base.AddDate(0, 0, -3).Format("2006-01-02")
+	if err := st.UpsertGuildUsageDaily(ctx, []store.GuildUsageDailyRow{
+		{DayUTC: day3Ago, GuildID: "g-old", Requests: 5, ActiveVCSeconds: 120},
+	}); err != nil {
+		t.Fatalf("UpsertGuildUsageDaily: %v", err)
+	}
+
+	// Unflushed live pending activity for g-live today -> merged into 24h, 7d, and 30d totals.
+	col.RecordForGuild("g-live", "openjtalk", false, nil, 20, nil, nil)
+	col.ObserveGuildSessionJoined("g-live")
+	nowUnix.Store(base.Add(45 * time.Second).Unix())
+	col.ObserveGuildSessionLeft("g-live")
+
+	ov, err := col.GuildActivityOverview(ctx, time.Unix(nowUnix.Load(), 0).UTC())
+	if err != nil {
+		t.Fatalf("GuildActivityOverview: %v", err)
+	}
+	if ov.ActiveGuilds24h != 1 || ov.ActiveGuilds7d != 2 || ov.Requests30d != 6 || ov.ActiveVCSeconds30 != 165 {
+		t.Fatalf("unexpected GuildActivityOverview: %+v (want 24h=1, 7d=2, req30d=6, vcSec30d=165)", ov)
+	}
+
+	snap, err := col.Snapshot(ctx)
+	if err != nil {
+		t.Fatalf("Snapshot: %v", err)
+	}
+	if snap.Runtime.SentenceSplitHits != 7 {
+		t.Fatalf("Snapshot.Runtime.SentenceSplitHits = %d, want 7", snap.Runtime.SentenceSplitHits)
+	}
+}

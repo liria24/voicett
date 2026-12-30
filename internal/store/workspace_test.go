@@ -201,3 +201,147 @@ func TestWorkspaceAtomicOperationsOwnershipQuotaAndConflict(t *testing.T) {
 		t.Fatalf("expected ErrWorkspaceForbidden for empty owner on UpsertWorkspaceDictEntryAtomic, got %v", err)
 	}
 }
+
+func TestWorkspaceSessionsBindingsDictAndActorPrefCRUD(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	st := openTestStore(t)
+	base := time.Date(2026, 12, 30, 12, 0, 0, 0, time.UTC)
+
+	if err := st.UpsertWorkspace(ctx, Workspace{
+		WorkspaceID: "ws_crud", Kind: WorkspaceKindStreamChannel, OwnerAccountID: "owner-crud", UpdatedAt: base,
+	}); err != nil {
+		t.Fatalf("UpsertWorkspace: %v", err)
+	}
+
+	// 1. StreamSession Get, List, UpdateStatus, UpdateSettings, UpdateTokenHash, Delete.
+	if got, err := st.GetStreamSession(ctx, "missing"); err != nil || got != nil {
+		t.Fatalf("expected missing session nil, got %+v err=%v", got, err)
+	}
+	for _, id := range []string{"sess_1", "sess_2"} {
+		if err := st.UpsertStreamSession(ctx, StreamSession{
+			SessionID: id, WorkspaceID: "ws_crud", OBSTokenHash: "hash_" + id, Status: StreamStatusIdle, UpdatedAt: base,
+		}); err != nil {
+			t.Fatalf("UpsertStreamSession %s: %v", id, err)
+		}
+	}
+	if err := st.UpdateStreamSessionStatus(ctx, "sess_1", StreamStatusActive, base.Add(time.Minute)); err != nil {
+		t.Fatalf("UpdateStreamSessionStatus: %v", err)
+	}
+	if ok, err := st.UpdateStreamSessionSettings(ctx, "ws_crud", "sess_1", SpeakerModeRoleTiered, `{"mod":"yamato"}`, true, false, base.Add(2*time.Minute)); err != nil || !ok {
+		t.Fatalf("UpdateStreamSessionSettings: ok=%v err=%v", ok, err)
+	}
+	if ok, err := st.UpdateStreamSessionTokenHash(ctx, "ws_crud", "sess_1", "rotated_hash_1", base.Add(3*time.Minute)); err != nil || !ok {
+		t.Fatalf("UpdateStreamSessionTokenHash: ok=%v err=%v", ok, err)
+	}
+	gotS1, err := st.GetStreamSession(ctx, "sess_1")
+	if err != nil || gotS1 == nil || gotS1.Status != StreamStatusActive || gotS1.OBSTokenHash != "rotated_hash_1" ||
+		gotS1.SpeakerMode != SpeakerModeRoleTiered || !gotS1.CaptionEnabled || gotS1.CreditBadgeEnabled || gotS1.LastConnectedAt.IsZero() {
+		t.Fatalf("unexpected sess_1 after targeted updates: %+v err=%v", gotS1, err)
+	}
+	listSess, err := st.ListStreamSessionsByWorkspace(ctx, "ws_crud")
+	if err != nil || len(listSess) != 2 {
+		t.Fatalf("ListStreamSessionsByWorkspace expected 2 sessions, got %+v err=%v", listSess, err)
+	}
+	if del, err := st.DeleteStreamSession(ctx, "ws_crud", "sess_2"); err != nil || !del {
+		t.Fatalf("DeleteStreamSession sess_2: del=%v err=%v", del, err)
+	}
+	if del, err := st.DeleteStreamSession(ctx, "ws_crud", "sess_2"); err != nil || del {
+		t.Fatalf("repeat DeleteStreamSession expected false, got del=%v err=%v", del, err)
+	}
+
+	// 2. Binding deletion.
+	b, err := st.UpsertWorkspaceBinding(ctx, WorkspaceBinding{
+		WorkspaceID: "ws_crud", Platform: "twitch", ExternalID: "tw_del", Role: "source", Enabled: true, UpdatedAt: base,
+	})
+	if err != nil {
+		t.Fatalf("UpsertWorkspaceBinding: %v", err)
+	}
+	if del, err := st.DeleteWorkspaceBinding(ctx, "ws_crud", b.BindingID); err != nil || !del {
+		t.Fatalf("DeleteWorkspaceBinding: del=%v err=%v", del, err)
+	}
+	if del, err := st.DeleteWorkspaceBinding(ctx, "ws_crud", b.BindingID); err != nil || del {
+		t.Fatalf("repeat DeleteWorkspaceBinding expected false, got del=%v err=%v", del, err)
+	}
+
+	// 3. ActorVoicePref upsert/resolve for stream workspace (global fallback vs workspace override) + Discord dual-read/write.
+	alpha := 0.55
+	if err := st.UpsertActorVoicePref(ctx, ActorVoicePref{
+		WorkspaceID: "", ActorPlatform: "twitch", ActorExternalID: "u_tw", Provider: "openjtalk", VoiceID: "mei_normal", SpeedScale: 1.1, AlphaScale: &alpha, UpdatedAt: base,
+	}); err != nil {
+		t.Fatalf("UpsertActorVoicePref global: %v", err)
+	}
+	if p, err := st.ResolveActorVoicePref(ctx, "ws_crud", "twitch", "u_tw"); err != nil || p == nil || p.VoiceID != "mei_normal" || p.AlphaScale == nil || *p.AlphaScale != 0.55 {
+		t.Fatalf("ResolveActorVoicePref global fallback: %+v err=%v", p, err)
+	}
+	if err := st.UpsertActorVoicePref(ctx, ActorVoicePref{
+		WorkspaceID: "ws_crud", ActorPlatform: "twitch", ActorExternalID: "u_tw", Provider: "chibi", VoiceID: "yamato", SpeedScale: 1.2, UpdatedAt: base,
+	}); err != nil {
+		t.Fatalf("UpsertActorVoicePref ws override: %v", err)
+	}
+	if p, err := st.ResolveActorVoicePref(ctx, "ws_crud", "twitch", "u_tw"); err != nil || p == nil || p.Provider != "chibi" || p.VoiceID != "yamato" {
+		t.Fatalf("ResolveActorVoicePref workspace override: %+v err=%v", p, err)
+	}
+	// Discord Dual-Write/Dual-Read delegation.
+	if err := st.UpsertActorVoicePref(ctx, ActorVoicePref{
+		WorkspaceID: DiscordWorkspaceID("g_dual"), ActorPlatform: "discord", ActorExternalID: "u_dc", Provider: "voicevox", StyleID: 3, SpeedScale: 1.0, UpdatedAt: base,
+	}); err != nil {
+		t.Fatalf("UpsertActorVoicePref discord dual: %v", err)
+	}
+	if p, err := st.ResolveActorVoicePref(ctx, DiscordWorkspaceID("g_dual"), "discord", "u_dc"); err != nil || p == nil || p.StyleID != 3 || p.WorkspaceID != DiscordWorkspaceID("g_dual") {
+		t.Fatalf("ResolveActorVoicePref discord dual: %+v err=%v", p, err)
+	}
+	if legacyPref, err := st.GetUserPref(ctx, "g_dual", "u_dc"); err != nil || legacyPref == nil || legacyPref.Provider != "voicevox" || legacyPref.StyleID != 3 {
+		t.Fatalf("underlying Discord user_prefs row missing after dual-write: %+v err=%v", legacyPref, err)
+	}
+
+	// 4. WorkspaceDictEntries list/delete for both stream workspace and Discord Dual-Read/Write.
+	de, err := st.UpsertWorkspaceDictEntry(ctx, WorkspaceDictEntry{
+		WorkspaceID: "ws_crud", Pattern: "草", Replacement: "くさ", Priority: 100, UpdatedAt: base,
+	})
+	if err != nil {
+		t.Fatalf("UpsertWorkspaceDictEntry stream: %v", err)
+	}
+	if list, err := st.ListWorkspaceDictEntries(ctx, "ws_crud"); err != nil || len(list) != 1 || list[0].EntryID != de.EntryID {
+		t.Fatalf("ListWorkspaceDictEntries stream: %+v err=%v", list, err)
+	}
+	if del, err := st.DeleteWorkspaceDictEntry(ctx, "ws_crud", de.EntryID); err != nil || !del {
+		t.Fatalf("DeleteWorkspaceDictEntry stream: del=%v err=%v", del, err)
+	}
+	dcDe, err := st.UpsertWorkspaceDictEntry(ctx, WorkspaceDictEntry{
+		WorkspaceID: DiscordWorkspaceID("g_dual"), Pattern: "GG", Replacement: "じーじー", Priority: 50, UpdatedAt: base,
+	})
+	if err != nil {
+		t.Fatalf("UpsertWorkspaceDictEntry discord dual: %v", err)
+	}
+	if list, err := st.ListWorkspaceDictEntries(ctx, DiscordWorkspaceID("g_dual")); err != nil || len(list) != 1 || list[0].Pattern != "GG" {
+		t.Fatalf("ListWorkspaceDictEntries discord dual: %+v err=%v", list, err)
+	}
+	if legacyDict, err := st.ListDictEntries(ctx, "g_dual"); err != nil || len(legacyDict) != 1 || legacyDict[0].Pattern != "GG" || legacyDict[0].Replacement != "じーじー" {
+		t.Fatalf("underlying Discord dict_entries row missing after dual-write: %+v err=%v", legacyDict, err)
+	}
+	if del, err := st.DeleteWorkspaceDictEntry(ctx, DiscordWorkspaceID("g_dual"), dcDe.EntryID); err != nil || !del {
+		t.Fatalf("DeleteWorkspaceDictEntry discord dual: del=%v err=%v", del, err)
+	}
+	if legacyDict, err := st.ListDictEntries(ctx, "g_dual"); err != nil || len(legacyDict) != 0 {
+		t.Fatalf("underlying Discord dict_entries must be empty after dual-delete: %+v err=%v", legacyDict, err)
+	}
+
+	// 5. YouTubePTLocation & GetYouTubeQuotaDay.
+	loc := YouTubePTLocation()
+	if loc == nil || (loc.String() != "America/Los_Angeles" && loc.String() != "PST") {
+		t.Fatalf("YouTubePTLocation = %v, want America/Los_Angeles or PST", loc)
+	}
+	qEmpty, err := st.GetYouTubeQuotaDay(ctx, "2026-12-30", 0)
+	if err != nil || qEmpty.UnitsUsed != 0 || qEmpty.DailyBudget != DefaultYouTubeDailyQuotaBudget {
+		t.Fatalf("GetYouTubeQuotaDay absent: %+v err=%v", qEmpty, err)
+	}
+	if ok, _, err := st.ConsumeYouTubeQuota(ctx, base, 250, 1000); err != nil || !ok {
+		t.Fatalf("ConsumeYouTubeQuota: ok=%v err=%v", ok, err)
+	}
+	qDay := YouTubeQuotaDayPT(base)
+	qLoaded, err := st.GetYouTubeQuotaDay(ctx, qDay, 1000)
+	if err != nil || qLoaded.UnitsUsed != 250 || qLoaded.DailyBudget != 1000 {
+		t.Fatalf("GetYouTubeQuotaDay loaded: %+v err=%v", qLoaded, err)
+	}
+}

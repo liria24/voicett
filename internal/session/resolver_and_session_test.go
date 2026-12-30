@@ -421,3 +421,120 @@ func TestReadNextOpusFrameWaiterLegacyAndCancel(t *testing.T) {
 		t.Fatalf("expected context.Canceled, got %v", err)
 	}
 }
+
+func TestCoordinatorRemoveIfInactiveAndReadingSessionControls(t *testing.T) {
+	t.Parallel()
+
+	if got := DiscordSessionKey(12345); got != SessionKey("discord:vc:12345") {
+		t.Fatalf("DiscordSessionKey(12345) = %q, want discord:vc:12345", got)
+	}
+
+	coord := NewCoordinator(CoordinatorHooks{})
+	key := StreamSessionKey("ws-ctrl", "s-ctrl")
+	coord.SetStreamSession(key, StreamDemand{Audible: true})
+	// Audible session MUST NOT be removed by RemoveStreamSessionIfInactive.
+	coord.RemoveStreamSessionIfInactive(key)
+	if coord.TotalActiveSessions() != 1 {
+		t.Fatalf("audible session must remain after RemoveStreamSessionIfInactive, got %d", coord.TotalActiveSessions())
+	}
+	// Non-audible session MUST be removed cleanly.
+	coord.SetStreamSession(key, StreamDemand{Audible: false})
+	coord.RemoveStreamSessionIfInactive(key)
+	if snap := coord.Snapshot(); snap.TotalActiveSessions != 0 || snap.AudibleStreams != 0 {
+		t.Fatalf("expected 0 sessions after inactive removal, got %+v", snap)
+	}
+
+	// ReadingSession runtime controls: SeedUtteranceSeq monotonicity, UpdatePolicy, InvalidateDictCache.
+	ctx := context.Background()
+	st, err := store.Open(ctx, t.TempDir())
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	t.Cleanup(func() { _ = st.Close(context.Background()) })
+	if err := st.UpsertWorkspace(ctx, store.Workspace{WorkspaceID: "ws-ctrl", Kind: store.WorkspaceKindStreamChannel, OwnerAccountID: "o1"}); err != nil {
+		t.Fatalf("UpsertWorkspace: %v", err)
+	}
+	if _, err := st.UpsertWorkspaceDictEntry(ctx, store.WorkspaceDictEntry{
+		WorkspaceID: "ws-ctrl", Pattern: "草", Replacement: "くさ", Priority: 100,
+	}); err != nil {
+		t.Fatalf("UpsertWorkspaceDictEntry 1: %v", err)
+	}
+
+	sink := &fakeAudioSink{kind: "obs"}
+	sink.clients.Store(1)
+	synth := &fakeSynth{}
+	pol := DefaultLivestreamQueuePolicy()
+	pol.CaptionEnabled = false
+	pol.UserCooldown = 0
+	pol.BurstDedupWindow = 0
+
+	sess := NewReadingSession(ReadingSessionConfig{
+		Key:         key,
+		WorkspaceID: "ws-ctrl",
+		Mode:        SessionModeLivestream,
+		Synth:       synth,
+		Sink:        sink,
+		Store:       st,
+		Policy:      pol,
+	})
+	sess.SeedUtteranceSeq(10)
+	sess.SeedUtteranceSeq(5) // lower seed must not roll back sequence
+	if got := sess.CurrentUtteranceSeq(); got != 10 {
+		t.Fatalf("CurrentUtteranceSeq = %d, want monotonic 10", got)
+	}
+	sess.Start()
+	t.Cleanup(func() { _ = sess.Close(context.Background()) })
+
+	// 1st message: CaptionEnabled=false and dict maps "草" -> "くさ".
+	if !sess.Enqueue(ctx, InboundMessage{
+		WorkspaceID: "ws-ctrl", Source: "twitch", SourceMessageID: "m-ctrl-1",
+		Actor: ActorRef{Platform: "twitch", ExternalID: "u1", DisplayName: "Alice"}, RawText: "草",
+	}) {
+		t.Fatal("enqueue 1 rejected")
+	}
+	testkit.Eventually(t, 2*time.Second, "first utterance played", func() bool {
+		sink.mu.Lock()
+		defer sink.mu.Unlock()
+		return len(sink.played) == 1
+	})
+	sink.mu.Lock()
+	firstMeta := sink.played[0]
+	sink.mu.Unlock()
+	synth.mu.Lock()
+	firstText := synth.requests[0].Text
+	synth.mu.Unlock()
+	if firstMeta.CaptionText != "" || firstText != "くさ" || firstMeta.UtteranceSeq != 11 {
+		t.Fatalf("first utterance unexpected: seq=%d caption=%q synthText=%q", firstMeta.UtteranceSeq, firstMeta.CaptionText, firstText)
+	}
+
+	// Update dict rule + call InvalidateDictCache + toggle CaptionEnabled=true via UpdatePolicy.
+	if _, err := st.UpsertWorkspaceDictEntry(ctx, store.WorkspaceDictEntry{
+		WorkspaceID: "ws-ctrl", Pattern: "草", Replacement: "わら", Priority: 100,
+	}); err != nil {
+		t.Fatalf("UpsertWorkspaceDictEntry 2: %v", err)
+	}
+	sess.InvalidateDictCache()
+	pol.CaptionEnabled = true
+	sess.UpdatePolicy(pol)
+
+	if !sess.Enqueue(ctx, InboundMessage{
+		WorkspaceID: "ws-ctrl", Source: "twitch", SourceMessageID: "m-ctrl-2",
+		Actor: ActorRef{Platform: "twitch", ExternalID: "u2", DisplayName: "Bob"}, RawText: "草",
+	}) {
+		t.Fatal("enqueue 2 rejected")
+	}
+	testkit.Eventually(t, 2*time.Second, "second utterance played", func() bool {
+		sink.mu.Lock()
+		defer sink.mu.Unlock()
+		return len(sink.played) == 2
+	})
+	sink.mu.Lock()
+	secondMeta := sink.played[1]
+	sink.mu.Unlock()
+	synth.mu.Lock()
+	secondText := synth.requests[1].Text
+	synth.mu.Unlock()
+	if secondMeta.CaptionText == "" || secondText != "わら" || secondMeta.UtteranceSeq != 12 {
+		t.Fatalf("second utterance must reflect UpdatePolicy(CaptionEnabled=true) and InvalidateDictCache(わら): seq=%d caption=%q synthText=%q", secondMeta.UtteranceSeq, secondMeta.CaptionText, secondText)
+	}
+}

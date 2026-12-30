@@ -1135,3 +1135,206 @@ type blockingSynth struct {
 func (s blockingSynth) Synthesize(ctx context.Context, req speech.SynthesisRequest) ([]byte, bool, error) {
 	return s.onSynthesize(ctx, req)
 }
+
+type fakeChannelMessagesFetcher struct {
+	mu      sync.Mutex
+	msgs    map[snowflake.ID][]discord.Message
+	fetched []struct {
+		channelID snowflake.ID
+		afterID   snowflake.ID
+	}
+	calls atomic.Int32
+}
+
+func (f *fakeChannelMessagesFetcher) GetMessages(channelID, _, _, afterID snowflake.ID, _ int, _ ...rest.RequestOpt) ([]discord.Message, error) {
+	f.mu.Lock()
+	f.fetched = append(f.fetched, struct {
+		channelID snowflake.ID
+		afterID   snowflake.ID
+	}{channelID: channelID, afterID: afterID})
+	out := f.msgs[channelID]
+	f.mu.Unlock()
+	f.calls.Add(1)
+	return out, nil
+}
+
+type signalingVoiceConn struct {
+	voice.Conn
+	attachOnce sync.Once
+	attachedCh chan struct{}
+}
+
+func (c *signalingVoiceConn) Open(_ context.Context, _ snowflake.ID, _, _ bool) error { return nil }
+func (c *signalingVoiceConn) Close(_ context.Context)                                 {}
+func (c *signalingVoiceConn) SetOpusFrameProvider(_ voice.OpusFrameProvider) {
+	c.attachOnce.Do(func() { close(c.attachedCh) })
+}
+func (c *signalingVoiceConn) Gateway() voice.Gateway { return nil }
+func (c *signalingVoiceConn) UDP() voice.UDPConn     { return nil }
+
+type signalingVoiceMgr struct {
+	conn *signalingVoiceConn
+}
+
+func (m *signalingVoiceMgr) CreateConn(_ snowflake.ID) voice.Conn { return m.conn }
+func (m *signalingVoiceMgr) GetConn(_ snowflake.ID) voice.Conn    { return m.conn }
+func (m *signalingVoiceMgr) RemoveConn(_ snowflake.ID)            {}
+func (m *signalingVoiceMgr) Close(_ context.Context)              {}
+
+func TestHandoffFallbackCleanupRecoveryAndPresenceUpdate(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+
+	// 1. DrainUnresolvedFallback respects shuttingDown guard and clears pending sessions when active.
+	coord := newHandoffCoordinator()
+	coord.seedPending(HandoffVoiceSession{GuildID: 1001, VoiceChannelID: 2001, TextChannelID: 3001})
+	_, _ = coord.TriggerFallback(func() {})
+	if drained := coord.DrainUnresolvedFallback(func() bool { return true }); drained != nil {
+		t.Fatalf("DrainUnresolvedFallback during shutdown expected nil, got %v", drained)
+	}
+	drained := coord.DrainUnresolvedFallback(func() bool { return false })
+	if len(drained) != 1 || drained[0] != 1001 {
+		t.Fatalf("DrainUnresolvedFallback expected [1001], got %v", drained)
+	}
+	if _, ok := coord.PopFallback(1001); ok {
+		t.Fatal("drained fallback session must no longer pop")
+	}
+
+	// 2. cleanupUnresolvedHandoffFallbacks discards pending sessions on pipeline.
+	fix := newTestBotFixture(t, nil, nil, nil)
+	sigConn := &signalingVoiceConn{attachedCh: make(chan struct{})}
+	fix.bot.pipeline.SetVoiceManager(&signalingVoiceMgr{conn: sigConn}, 999999)
+
+	fix.bot.pipeline.RestoreHandoffSessions([]speech.HandoffSessionState{{
+		GuildID: 1002, VoiceChannelID: 2002, TextChannelID: 3002, VCMemberIDs: []snowflake.ID{42},
+	}})
+	fix.bot.handoff.seedPending(HandoffVoiceSession{GuildID: 1002, VoiceChannelID: 2002, TextChannelID: 3002})
+	_, _ = fix.bot.handoff.TriggerFallback(func() {})
+	fix.bot.cleanupUnresolvedHandoffFallbacks()
+	if _, ok := fix.bot.popHandoffFallbackSession(1002); ok {
+		t.Fatal("expected cleanupUnresolvedHandoffFallbacks to clear fallback session")
+	}
+	if _, _, connected := fix.bot.pipeline.MonitoredChannels(1002); connected {
+		t.Fatal("expected cleanupUnresolvedHandoffFallbacks to discard guild 1002 from pipeline")
+	}
+
+	// 3a. Stage VC and empty VC both discard handoff session cleanly without invoking REST recovery.
+	fetcher := &fakeChannelMessagesFetcher{
+		msgs: map[snowflake.ID][]discord.Message{
+			3004: {{
+				ID:        5001,
+				ChannelID: 3004,
+				Author:    discord.User{ID: 42},
+				Content:   "復旧テスト",
+				CreatedAt: time.Now().UTC(),
+			}},
+		},
+	}
+	fix.bot.pipeline.RestoreHandoffSessions([]speech.HandoffSessionState{
+		{GuildID: 1003, VoiceChannelID: 2003, TextChannelID: 3003, VCMemberIDs: []snowflake.ID{42}},
+		{GuildID: 1005, VoiceChannelID: 2005, TextChannelID: 3005, VCMemberIDs: []snowflake.ID{42}},
+	})
+	fix.bot.dispatcher.BeginGuildRESTRecovery(1003)
+	fix.bot.handleGuildReadyHandoffFallback(ctx, 1003, HandoffVoiceSession{GuildID: 1003, VoiceChannelID: 2003, TextChannelID: 3003}, fakeInspector{stage: map[snowflake.ID]bool{2003: true}}, map[snowflake.ID]struct{}{42: {}}, fetcher)
+	if _, _, connected := fix.bot.pipeline.MonitoredChannels(1003); connected {
+		t.Fatal("stage channel fallback must discard handoff session from pipeline")
+	}
+	fix.bot.dispatcher.BeginGuildRESTRecovery(1005)
+	fix.bot.handleGuildReadyHandoffFallback(ctx, 1005, HandoffVoiceSession{GuildID: 1005, VoiceChannelID: 2005, TextChannelID: 3005}, fakeInspector{}, nil, fetcher)
+	if _, _, connected := fix.bot.pipeline.MonitoredChannels(1005); connected {
+		t.Fatal("empty VC fallback must discard handoff session from pipeline")
+	}
+	if fetcher.calls.Load() != 0 || fix.bot.dispatcher.restRecoveringCount.Load() != 0 {
+		t.Fatalf("stage/empty fallbacks must skip REST fetch and release buffers: calls=%d recovering=%d", fetcher.calls.Load(), fix.bot.dispatcher.restRecoveringCount.Load())
+	}
+
+	// 3b. Populated VC reconnects voice AND completes REST differential recovery before test teardown.
+	hsLive := HandoffVoiceSession{
+		GuildID:          1004,
+		VoiceChannelID:   2004,
+		TextChannelID:    3004,
+		LastSeenMessages: map[snowflake.ID]snowflake.ID{3004: 5000},
+	}
+	fix.bot.pipeline.RestoreHandoffSessions([]speech.HandoffSessionState{{
+		GuildID:        1004,
+		VoiceChannelID: 2004,
+		TextChannelID:  3004,
+		AutoReadVCChat: false,
+		VCMemberIDs:    []snowflake.ID{42},
+	}})
+	fix.bot.dispatcher.BeginGuildRESTRecovery(1004)
+	fix.bot.handleGuildReadyHandoffFallback(ctx, 1004, hsLive, fakeInspector{}, map[snowflake.ID]struct{}{42: {}}, fetcher)
+
+	// Wait for BOTH detached goroutines: (a) ReconnectFallbackHandoffVoice attach, (b) FinishGuildRESTRecovery completion.
+	select {
+	case <-sigConn.attachedCh:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for ReconnectFallbackHandoffVoice to attach voice conn")
+	}
+	// FinishGuildRESTRecovery decrements restRecoveringCount before executing mergeFn, then deletes
+	// d.msgQueues[1004] in its defer once mergeFn (and handleIncomingGuildMessageWithID -> lastSeen.Record) finishes.
+	restRecoveryDone := func() bool {
+		if fetcher.calls.Load() == 0 || fix.bot.dispatcher.restRecoveringCount.Load() != 0 {
+			return false
+		}
+		fix.bot.dispatcher.msgMu.Lock()
+		_, stillRunning := fix.bot.dispatcher.msgQueues[1004]
+		fix.bot.dispatcher.msgMu.Unlock()
+		return !stillRunning
+	}
+	deadline := time.Now().Add(2 * time.Second)
+	for !restRecoveryDone() && time.Now().Before(deadline) {
+		time.Sleep(10 * time.Millisecond)
+	}
+	if !restRecoveryDone() {
+		t.Fatalf("REST recovery goroutine did not complete cleanly: calls=%d recovering=%d", fetcher.calls.Load(), fix.bot.dispatcher.restRecoveringCount.Load())
+	}
+	fetcher.mu.Lock()
+	var saw3004 bool
+	for _, f := range fetcher.fetched {
+		if f.channelID == 3004 && f.afterID == 5000 {
+			saw3004 = true
+		}
+	}
+	fetcher.mu.Unlock()
+	if !saw3004 {
+		t.Fatalf("expected GetMessages(channel=3004, after=5000), got %+v", fetcher.fetched)
+	}
+	if seen := fix.bot.lastSeen.GuildSnapshot(1004); seen[3004] != 5001 {
+		t.Fatalf("expected recovered message 5001 recorded in lastSeen, got %+v", seen)
+	}
+
+	// 4. buildGatewayPresenceUpdate constructs standalone presence payloads across statuses and activities.
+	wantActivityTypes := map[string]discord.ActivityType{
+		store.PresenceActivityPlaying:   discord.ActivityTypeGame,
+		store.PresenceActivityListening: discord.ActivityTypeListening,
+		store.PresenceActivityWatching:  discord.ActivityTypeWatching,
+		store.PresenceActivityCompeting: discord.ActivityTypeCompeting,
+		store.PresenceActivityCustom:    discord.ActivityTypeCustom,
+	}
+	for _, st := range []string{store.PresenceStatusOnline, store.PresenceStatusIdle, store.PresenceStatusDND, store.PresenceStatusInvisible} {
+		for _, act := range []string{store.PresenceActivityNone, store.PresenceActivityPlaying, store.PresenceActivityListening, store.PresenceActivityWatching, store.PresenceActivityCompeting, store.PresenceActivityCustom} {
+			p := store.BotPresence{Status: st, ActivityType: act, ActivityText: "読み上げ中"}
+			upd := buildGatewayPresenceUpdate(p)
+			if string(upd.Status) != st {
+				t.Fatalf("buildGatewayPresenceUpdate(%s/%s) status=%q, want %q", st, act, upd.Status, st)
+			}
+			if act == store.PresenceActivityNone {
+				if len(upd.Activities) != 0 {
+					t.Fatalf("PresenceActivityNone must produce 0 activities, got %+v", upd.Activities)
+				}
+				continue
+			}
+			if len(upd.Activities) != 1 || upd.Activities[0].Type != wantActivityTypes[act] {
+				t.Fatalf("buildGatewayPresenceUpdate(%s/%s) activities=%+v, want type %v", st, act, upd.Activities, wantActivityTypes[act])
+			}
+			if act == store.PresenceActivityCustom {
+				if upd.Activities[0].State == nil || *upd.Activities[0].State != "読み上げ中" {
+					t.Fatalf("custom activity expected State=読み上げ中, got %+v", upd.Activities[0])
+				}
+			} else if upd.Activities[0].Name != "読み上げ中" {
+				t.Fatalf("%s activity expected Name=読み上げ中, got %+v", act, upd.Activities[0])
+			}
+		}
+	}
+}

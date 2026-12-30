@@ -3,6 +3,7 @@ package obs
 import (
 	"context"
 	"encoding/binary"
+	"encoding/hex"
 	"encoding/json"
 	"io"
 	"net/http"
@@ -733,4 +734,77 @@ func TestHubClientCountCallbacksReflectLiveCount(t *testing.T) {
 	mu.Lock()
 	defer mu.Unlock()
 	t.Fatalf("expected final OnClientCountChanged to reflect live count 0, observed=%v live=%d", observed, hub.ClientCount("sess_order"))
+}
+
+func TestHubLeaderInfoDisconnectActiveSessionsAndGenerateToken(t *testing.T) {
+	t.Parallel()
+
+	t1, err := GenerateOBSToken()
+	if err != nil || !ValidateRawTokenSyntax(t1) {
+		t.Fatalf("GenerateOBSToken 1 invalid syntax: len=%d err=%v", len(t1), err)
+	}
+	if raw1, decErr := hex.DecodeString(t1); decErr != nil || len(raw1) < 16 {
+		t.Fatalf("GenerateOBSToken 1 must decode as >=128-bit hex: bytes=%d err=%v", len(raw1), decErr)
+	}
+	t2, err := GenerateOBSToken()
+	if err != nil || !ValidateRawTokenSyntax(t2) || t2 == t1 {
+		t.Fatalf("GenerateOBSToken 2 must be valid and distinct from token 1: err=%v", err)
+	}
+	if raw2, decErr := hex.DecodeString(t2); decErr != nil || len(raw2) < 16 {
+		t.Fatalf("GenerateOBSToken 2 must decode as >=128-bit hex: bytes=%d err=%v", len(raw2), decErr)
+	}
+
+	auth := &stubTokenAuth{
+		byHash: map[string]*store.StreamSession{
+			HashOBSToken(t1): {SessionID: "sess_info", WorkspaceID: "ws_info"},
+		},
+	}
+	hub := NewHub(HubConfig{Authenticator: auth, PingInterval: time.Second})
+	srv := httptest.NewServer(hub)
+	defer srv.Close()
+
+	if hub.IsDraining() {
+		t.Fatal("fresh hub must not be draining")
+	}
+	if _, _, ok := hub.LeaderInfo("sess_info"); ok {
+		t.Fatal("expected no leader before connection")
+	}
+
+	conn, _ := dialAndAuth(t, wsURL(srv), ClientMessage{Type: "auth", Token: t1, Visible: boolPtr(true), Caps: ClientCaps{WebCodecs: true}})
+	defer conn.Close()
+
+	leaderID, webcodecs, ok := hub.LeaderInfo("sess_info")
+	if !ok || leaderID == 0 || !webcodecs {
+		t.Fatalf("LeaderInfo = (%d, %v, %v), want active WebCodecs leader", leaderID, webcodecs, ok)
+	}
+	activeIDs := hub.ActiveSessionIDs()
+	if len(activeIDs) != 1 || activeIDs[0] != "sess_info" {
+		t.Fatalf("ActiveSessionIDs = %v, want [sess_info]", activeIDs)
+	}
+
+	sink := NewOBSSink(hub, "sess_info")
+	if sink.Kind() != "obs_ws" || sink.ActiveClientCount() != 1 {
+		t.Fatalf("unexpected OBSSink Kind=%q ActiveClientCount=%d", sink.Kind(), sink.ActiveClientCount())
+	}
+	if err := sink.Close(context.Background()); err != nil {
+		t.Fatalf("OBSSink.Close: %v", err)
+	}
+	_ = conn.SetReadDeadline(time.Now().Add(2 * time.Second))
+	if _, _, err := conn.ReadMessage(); err == nil {
+		t.Fatal("expected client connection closed after OBSSink.Close / DisconnectSession")
+	}
+	deadline := time.Now().Add(2 * time.Second)
+	for hub.ClientCount("sess_info") != 0 && time.Now().Before(deadline) {
+		time.Sleep(10 * time.Millisecond)
+	}
+	if hub.ClientCount("sess_info") != 0 {
+		t.Fatalf("expected 0 clients after DisconnectSession, got %d", hub.ClientCount("sess_info"))
+	}
+
+	if err := hub.CloseAllForHandoff(context.Background()); err != nil {
+		t.Fatalf("CloseAllForHandoff: %v", err)
+	}
+	if !hub.IsDraining() {
+		t.Fatal("expected hub.IsDraining() == true after CloseAllForHandoff")
+	}
 }

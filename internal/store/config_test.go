@@ -228,9 +228,24 @@ func TestSpeakerCatalogActiveSessionsAndMeta(t *testing.T) {
 	}, meta); err != nil {
 		t.Fatalf("ReplaceSpeakerCatalogWithMeta: %v", err)
 	}
-	gotMeta, err := s.GetCatalogMeta(ctx)
-	if err != nil || gotMeta == nil || gotMeta.VVMTier != "commercial" || gotMeta.BinFingerprint != meta.BinFingerprint {
+	if gotMeta, err := s.GetCatalogMeta(ctx); err != nil || gotMeta == nil || gotMeta.VVMTier != "commercial" || gotMeta.BinFingerprint != meta.BinFingerprint {
 		t.Fatalf("GetCatalogMeta: got %+v err=%v", gotMeta, err)
+	}
+	updatedMeta := CatalogMeta{VVMTier: "full", BinFingerprint: "99999:1750000100", SyncedAt: now.Add(time.Minute)}
+	if err := s.UpsertCatalogMeta(ctx, updatedMeta); err != nil {
+		t.Fatalf("UpsertCatalogMeta: %v", err)
+	}
+	if gotMeta, err := s.GetCatalogMeta(ctx); err != nil || gotMeta == nil || gotMeta.VVMTier != "full" || gotMeta.BinFingerprint != updatedMeta.BinFingerprint {
+		t.Fatalf("GetCatalogMeta after UpsertCatalogMeta: got %+v err=%v", gotMeta, err)
+	}
+	if absent, err := s.GetUserPref(ctx, "g-missing", "u-missing"); err != nil || absent != nil {
+		t.Fatalf("GetUserPref missing expected nil, got %+v err=%v", absent, err)
+	}
+	if err := s.UpsertUserPref(ctx, UserPref{GuildID: "g-exact", UserID: "u-exact", Provider: "chibi", VoiceID: "yamato", SpeedScale: 1.0}); err != nil {
+		t.Fatalf("UpsertUserPref exact: %v", err)
+	}
+	if exact, err := s.GetUserPref(ctx, "g-exact", "u-exact"); err != nil || exact == nil || exact.VoiceID != "yamato" {
+		t.Fatalf("GetUserPref exact: %+v err=%v", exact, err)
 	}
 
 	if err := s.SaveActiveSessions(ctx, []ActiveSession{

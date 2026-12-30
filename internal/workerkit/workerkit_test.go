@@ -318,3 +318,24 @@ func TestRunUnixServerPermissionsValidateTextReadJSON413AndFinishOpus(t *testing
 		t.Fatalf("expected unix socket removed on shutdown, stat err=%v", err)
 	}
 }
+
+func TestWorkerkitDrainingStateAndErrorResponse(t *testing.T) {
+	t.Parallel()
+
+	now := time.Date(2026, 12, 30, 12, 0, 0, 0, time.UTC)
+	lc := NewLifecycle(time.Minute, func() {})
+	lc.SetClock(func() time.Time { return now }, now)
+	if lc.IsDraining() {
+		t.Fatal("fresh Lifecycle must not be draining")
+	}
+	lc.MarkDraining()
+	if !lc.IsDraining() || lc.TryAcquire() {
+		t.Fatal("draining Lifecycle must report IsDraining()==true and reject TryAcquire()")
+	}
+
+	rec := httptest.NewRecorder()
+	WriteDrainingError(rec)
+	if rec.Code != http.StatusServiceUnavailable || rec.Header().Get("Connection") != "close" || !strings.Contains(rec.Body.String(), "worker_draining") {
+		t.Fatalf("unexpected WriteDrainingError response: code=%d conn=%q body=%q", rec.Code, rec.Header().Get("Connection"), rec.Body.String())
+	}
+}

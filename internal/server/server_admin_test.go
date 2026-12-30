@@ -275,3 +275,83 @@ func TestAdminOfficialServerErrorMapping503(t *testing.T) {
 		t.Fatalf("PUT official-server expected 503, got %d body=%s", recPut.Code, recPut.Body.String())
 	}
 }
+
+func TestAdminChangelogSyncDraftFailureAndOfficialServerRoutes(t *testing.T) {
+	t.Parallel()
+	srv := NewServer(Config{
+		OIDCVerifier: stubVerifier{validToken: "oidc-tok"},
+	}, nil, nil)
+
+	if srv.Name() != "http" || srv.Healthy() {
+		t.Fatalf("expected server Name=http and Healthy=false before Start, got Name=%q Healthy=%v", srv.Name(), srv.Healthy())
+	}
+	// OBS WS route fails closed with 503 when OBS hub is not configured.
+	recWS := doTestReq(srv, http.MethodGet, "/v1/obs/ws", "", "")
+	if recWS.Code != http.StatusServiceUnavailable {
+		t.Fatalf("GET /v1/obs/ws without hub expected 503, got %d", recWS.Code)
+	}
+
+	var (
+		syncedID     int64
+		draftBody    string
+		resetUserID  string
+		testReviewed bool
+	)
+	srv.SetHandlers(Handlers{
+		AdminChangelogSyncDiscord: func(_ context.Context, id int64) (any, error) {
+			syncedID = id
+			return map[string]any{"synced": true, "id": id}, nil
+		},
+		AdminChangelogDraftFailure: func(_ context.Context, body []byte) (any, error) {
+			draftBody = string(body)
+			return map[string]any{"notified": true}, nil
+		},
+		AdminOfficialServerReset: func(_ context.Context, userID string) (any, error) {
+			resetUserID = userID
+			return map[string]any{"configured": false}, nil
+		},
+		AdminOfficialServerTestReview: func(_ context.Context) (any, error) {
+			testReviewed = true
+			return map[string]any{"ok": true}, nil
+		},
+	})
+
+	// 1. POST /v1/admin/changelog/{id}/sync-discord requires auth, validates positive ID, and forwards call.
+	if rec := doTestReq(srv, http.MethodPost, "/v1/admin/changelog/42/sync-discord", "", ""); rec.Code != http.StatusUnauthorized {
+		t.Fatalf("unauthenticated sync-discord expected 401, got %d", rec.Code)
+	}
+	if rec := doTestReq(srv, http.MethodPost, "/v1/admin/changelog/0/sync-discord", "oidc-tok", ""); rec.Code != http.StatusBadRequest {
+		t.Fatalf("sync-discord id=0 expected 400, got %d", rec.Code)
+	}
+	if rec := doTestReq(srv, http.MethodPost, "/v1/admin/changelog/42/sync-discord", "oidc-tok", ""); rec.Code != http.StatusOK || syncedID != 42 || !strings.Contains(rec.Body.String(), `"synced":true`) {
+		t.Fatalf("sync-discord id=42 expected 200 & syncedID=42 & synced=true, got %d (%d) body=%s", rec.Code, syncedID, rec.Body.String())
+	}
+
+	// 2. POST /v1/admin/changelog/notify-draft-failure requires auth, forwards JSON, and enforces body size bound (413).
+	if rec := doTestReq(srv, http.MethodPost, "/v1/admin/changelog/notify-draft-failure", "", `{"reason":"x"}`); rec.Code != http.StatusUnauthorized {
+		t.Fatalf("unauthenticated notify-draft-failure expected 401, got %d", rec.Code)
+	}
+	if rec := doTestReq(srv, http.MethodPost, "/v1/admin/changelog/notify-draft-failure", "oidc-tok", `{"version":"v1.5.0","reason":"timeout"}`); rec.Code != http.StatusOK || !strings.Contains(draftBody, "timeout") || !strings.Contains(rec.Body.String(), `"notified":true`) {
+		t.Fatalf("notify-draft-failure expected 200 & notified=true, got %d forwarded=%q body=%s", rec.Code, draftBody, rec.Body.String())
+	}
+	oversize := `{"reason":"` + strings.Repeat("a", maxDraftFailureBodyBytes+16) + `"}`
+	if rec := doTestReq(srv, http.MethodPost, "/v1/admin/changelog/notify-draft-failure", "oidc-tok", oversize); rec.Code != http.StatusRequestEntityTooLarge {
+		t.Fatalf("oversize notify-draft-failure expected 413, got %d", rec.Code)
+	}
+
+	// 3. DELETE /v1/admin/official-server requires auth and forwards user_id query param.
+	if rec := doTestReq(srv, http.MethodDelete, "/v1/admin/official-server?user_id=777", "", ""); rec.Code != http.StatusUnauthorized {
+		t.Fatalf("unauthenticated DELETE official-server expected 401, got %d", rec.Code)
+	}
+	if rec := doTestReq(srv, http.MethodDelete, "/v1/admin/official-server?user_id=777", "oidc-tok", ""); rec.Code != http.StatusOK || resetUserID != "777" || !strings.Contains(rec.Body.String(), `"configured":false`) {
+		t.Fatalf("DELETE official-server expected 200 & user_id=777 & configured=false, got %d (%q) body=%s", rec.Code, resetUserID, rec.Body.String())
+	}
+
+	// 4. POST /v1/admin/official-server/test-review requires auth and invokes handler cleanly.
+	if rec := doTestReq(srv, http.MethodPost, "/v1/admin/official-server/test-review", "", ""); rec.Code != http.StatusUnauthorized {
+		t.Fatalf("unauthenticated POST official-server/test-review expected 401, got %d", rec.Code)
+	}
+	if rec := doTestReq(srv, http.MethodPost, "/v1/admin/official-server/test-review", "oidc-tok", ""); rec.Code != http.StatusOK || !testReviewed || !strings.Contains(rec.Body.String(), `"ok":true`) {
+		t.Fatalf("POST official-server/test-review expected 200 & called & ok=true, got %d (%v) body=%s", rec.Code, testReviewed, rec.Body.String())
+	}
+}
