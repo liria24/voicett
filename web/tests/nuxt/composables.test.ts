@@ -144,7 +144,40 @@ describe("Nuxt composables", () => {
             },
         ]);
 
-        const fetchMock = vi.spyOn(globalThis, "fetch");
+        let snapshotMode: "fail" | "ok" = "fail";
+        vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
+            const url = String(input);
+            if (url.includes("/api/admin/infra/logs/stream")) {
+                return new Response(null, {
+                    status: 503,
+                    headers: { "Content-Type": "text/plain" },
+                });
+            }
+            if (snapshotMode === "fail") {
+                return new Response(JSON.stringify({ message: "upstream down" }), { status: 503 });
+            }
+            return new Response(
+                JSON.stringify({
+                    deployment_id: "dep-live-1",
+                    type: "runtime",
+                    fetched_at: "2026-12-29T00:02:00Z",
+                    filter: "",
+                    entries: [
+                        {
+                            id: "l1",
+                            timestamp: "2026-12-29T00:02:00Z",
+                            message: "ready",
+                            level: "info",
+                            attributes: [],
+                        },
+                    ],
+                    http_entries: [],
+                    cursor: "2026-12-29T00:02:00Z",
+                }),
+                { status: 200, headers: { "Content-Type": "application/json" } },
+            );
+        });
+
         let logsApi!: ReturnType<typeof useInfraLogs>;
         const Host = defineComponent({
             setup() {
@@ -164,41 +197,13 @@ describe("Nuxt composables", () => {
             expect(logsApi.canLiveStream.value).toBe(true);
 
             // 1. Snapshot failure during setLiveEnabled(true) must reset liveEnabled back to false.
-            fetchMock.mockResolvedValueOnce(
-                new Response(JSON.stringify({ message: "upstream down" }), { status: 503 }),
-            );
             await logsApi.setLiveEnabled(true);
             expect(logsApi.liveEnabled.value).toBe(false);
             expect(logsApi.streamMode.value).toBe("idle");
             expect(logsApi.errorMessage.value).toContain("upstream down");
 
             // 2. When snapshot succeeds, liveEnabled turns on; transitioning deployment to REMOVED stops it.
-            fetchMock.mockResolvedValueOnce(
-                new Response(
-                    JSON.stringify({
-                        deployment_id: "dep-live-1",
-                        type: "runtime",
-                        fetched_at: "2026-12-29T00:02:00Z",
-                        filter: "",
-                        entries: [
-                            {
-                                id: "l1",
-                                timestamp: "2026-12-29T00:02:00Z",
-                                message: "ready",
-                                level: "info",
-                                attributes: [],
-                            },
-                        ],
-                        http_entries: [],
-                        cursor: "2026-12-29T00:02:00Z",
-                    }),
-                    { status: 200, headers: { "Content-Type": "application/json" } },
-                ),
-            );
-            // Stub SSE stream fetch so startSse doesn't hit network in test runtime.
-            fetchMock.mockResolvedValueOnce(
-                new Response(null, { status: 503, headers: { "Content-Type": "text/plain" } }),
-            );
+            snapshotMode = "ok";
             await logsApi.setLiveEnabled(true);
             expect(logsApi.liveEnabled.value).toBe(true);
 
