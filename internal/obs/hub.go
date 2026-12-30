@@ -741,8 +741,10 @@ func (h *Hub) BroadcastJSON(sessionID string, msg any) {
 
 // BroadcastUtteranceStart sends utterance_start to all tabs in sessionID, setting Codec to
 // "opus"/"ogg_opus" for the elected audible leader and "caption_only" for non-leader tabs (C7).
+// The audible leader uses ctx-aware backpressure (matching SendBinaryToLeader) so back-to-back
+// long utterances never falsely evict a healthy leader whose sendCh is transiently full.
 // Returns (leaderID, leaderWebCodecs, hasLeader).
-func (h *Hub) BroadcastUtteranceStart(sessionID string, base ServerUtteranceStartMessage) (uint64, bool, bool) {
+func (h *Hub) BroadcastUtteranceStart(ctx context.Context, sessionID string, base ServerUtteranceStartMessage) (uint64, bool, bool) {
 	if h == nil || sessionID == "" {
 		return 0, false, false
 	}
@@ -755,22 +757,33 @@ func (h *Hub) BroadcastUtteranceStart(sessionID string, base ServerUtteranceStar
 	leaderID := b.leaderID
 	clients := make([]*obsClient, len(b.clients))
 	copy(clients, b.clients)
-	var leaderWebCodecs bool
+	var leaderClient *obsClient
 	for _, c := range clients {
 		if c.id == leaderID {
-			leaderWebCodecs = c.webcodecs
+			leaderClient = c
 			break
 		}
 	}
 	h.mu.RUnlock()
+	if leaderClient == nil {
+		return 0, false, false
+	}
 
 	leaderMsg := base
-	if leaderWebCodecs {
+	if leaderClient.webcodecs {
 		leaderMsg.Codec = "opus"
 	} else {
 		leaderMsg.Codec = "ogg_opus"
 	}
 	leaderBytes, _ := json.Marshal(leaderMsg)
+
+	ok, timedOut := leaderClient.enqueueBlocking(ctx, outboundFrame{msgType: websocket.TextMessage, payload: leaderBytes}, h.writeTimeout)
+	if !ok {
+		if timedOut {
+			h.evictSlowClient(leaderClient)
+		}
+		return 0, false, false
+	}
 
 	var nonLeaderBytes []byte
 	if len(clients) > 1 {
@@ -780,18 +793,66 @@ func (h *Hub) BroadcastUtteranceStart(sessionID string, base ServerUtteranceStar
 	}
 
 	for _, c := range clients {
-		payload := nonLeaderBytes
-		if c.id == leaderID {
-			payload = leaderBytes
+		if c.id == leaderID || len(nonLeaderBytes) == 0 {
+			continue
 		}
-		if len(payload) == 0 {
+		if !c.enqueue(outboundFrame{msgType: websocket.TextMessage, payload: nonLeaderBytes}) {
+			h.evictSlowClient(c)
+		}
+	}
+	return leaderID, leaderClient.webcodecs, true
+}
+
+// BroadcastUtteranceEnd sends utterance_end to the target audible leader using ctx-aware
+// backpressure (so the final SendBinaryToLeader batch filling sendCh never triggers false
+// slow-consumer eviction), then broadcasts non-blocking to non-leader caption tabs.
+// Returns true iff the leader received utterance_end.
+func (h *Hub) BroadcastUtteranceEnd(ctx context.Context, sessionID string, leaderID uint64, msg ServerUtteranceEndMessage) bool {
+	if h == nil || sessionID == "" || leaderID == 0 {
+		return false
+	}
+	payload, err := json.Marshal(msg)
+	if err != nil {
+		return false
+	}
+	h.mu.RLock()
+	b := h.sessions[sessionID]
+	var (
+		clients      []*obsClient
+		leaderClient *obsClient
+	)
+	if b != nil && len(b.clients) > 0 {
+		clients = make([]*obsClient, len(b.clients))
+		copy(clients, b.clients)
+		for _, c := range clients {
+			if c.id == leaderID {
+				leaderClient = c
+				break
+			}
+		}
+	}
+	h.mu.RUnlock()
+	if leaderClient == nil {
+		return false
+	}
+
+	ok, timedOut := leaderClient.enqueueBlocking(ctx, outboundFrame{msgType: websocket.TextMessage, payload: payload}, h.writeTimeout)
+	if !ok {
+		if timedOut {
+			h.evictSlowClient(leaderClient)
+		}
+		return false
+	}
+
+	for _, c := range clients {
+		if c.id == leaderID {
 			continue
 		}
 		if !c.enqueue(outboundFrame{msgType: websocket.TextMessage, payload: payload}) {
 			h.evictSlowClient(c)
 		}
 	}
-	return leaderID, leaderWebCodecs, leaderID != 0
+	return true
 }
 
 // SendBinaryToLeader delivers a binary audio frame strictly to the target audible leader client (C7),
