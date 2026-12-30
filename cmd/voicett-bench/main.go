@@ -200,6 +200,7 @@ func runBench(args []string) error {
 	defer stop()
 
 	runStarted := time.Now().UTC()
+	wholeRunSampler := bench.StartResourceSampler(max(opts.SampleInterval, time.Second))
 	report := bench.SuiteReport{
 		SchemaVersion: 1,
 		GeneratedAt:   runStarted.Format(time.RFC3339),
@@ -261,8 +262,9 @@ func runBench(args []string) error {
 
 	_ = bench.CleanScratchDir(opts.DataDir)
 	scratchAfter := bench.DirSizeBytes(opts.DataDir)
+	wholeRunSummary := wholeRunSampler.Stop()
 	runEnded := time.Now().UTC()
-	runCost := bench.ComputeRunCost(runStarted, runEnded, report.Scenarios, scratchBefore, scratchAfter)
+	runCost := bench.ComputeRunCostFromSummary(runStarted, runEnded, wholeRunSummary, report.Scenarios, scratchBefore, scratchAfter)
 	report.RunCost = &runCost
 
 	fmt.Fprintf(out, "run-cost: window=%s..%s wall=%.1fs vcpu_sec=%.2f mem_gb_sec=%.2f peak_mem=%.1fMiB scratch=%d->%dB est_usd=$%.6f (cpu=$%.6f mem=$%.6f)\n",

@@ -64,6 +64,22 @@ func TestComputeRunCostAndCleanScratchDir(t *testing.T) {
 	if err := CleanScratchDir("/"); err == nil {
 		t.Fatal("expected CleanScratchDir(/) to be refused")
 	}
+
+	// Whole-run summary includes warmup/teardown outside per-scenario windows and takes max peak across whole+scenarios.
+	whole := ResourceSummary{
+		DurationSec: 120,
+		AvgVCPU:     1.0,
+		AvgMemMiB:   256,
+		PeakMemMiB:  500,
+		SampleCount: 120,
+	}
+	wholeCost := ComputeRunCostFromSummary(t0, t0.Add(120*time.Second), whole, scenarios, 2048, 0)
+	if wholeCost.TotalVCPUSeconds != 120 {
+		t.Fatalf("wholeCost.TotalVCPUSeconds=%v, want 120", wholeCost.TotalVCPUSeconds)
+	}
+	if wholeCost.PeakMemMiB != 600 {
+		t.Fatalf("wholeCost.PeakMemMiB=%v, want 600 (max of whole and scenarios)", wholeCost.PeakMemMiB)
+	}
 }
 
 func TestAssembleFromNDJSONAndRailwayEnvelope(t *testing.T) {

@@ -2,6 +2,7 @@ package bench
 
 import (
 	"context"
+	"os"
 	"testing"
 	"time"
 )
@@ -30,5 +31,12 @@ func TestRunLivestreamOfflineBurst(t *testing.T) {
 	frames, _ := metricFloat(res.Metrics, "obs_frames_received")
 	if frames <= 0 {
 		t.Fatalf("expected positive obs_frames_received over loopback WS, got %v (metrics=%+v)", frames, res.Metrics)
+	}
+	entries, err := os.ReadDir(opts.DataDir)
+	if err != nil {
+		t.Fatalf("ReadDir(DataDir): %v", err)
+	}
+	if len(entries) != 0 {
+		t.Fatalf("expected synthetic livestream scratch dir cleaned up, left %d entries", len(entries))
 	}
 }

@@ -194,7 +194,7 @@ func TestVoicevoxSupervisorEnvAllowlistAndPrivilegeConfig(t *testing.T) {
 		"VV_CORE_PURGE_JTALK_ON_EMPTY=true",
 		"VV_CORE_JTALK_MADV_RANDOM=true",
 		"VV_CORE_DECODE_CHUNK_FRAMES=250",
-		"VV_CORE_PURGE_ALLOCATOR=true",
+		"VV_CORE_PURGE_ALLOCATOR=false",
 		"VV_CORE_MMAP_VVM=true",
 		"VV_CORE_ORT_MEM_PATTERN=true",
 		"VV_CORE_ORT_FLUSH_TO_ZERO=true",

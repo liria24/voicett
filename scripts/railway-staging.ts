@@ -288,6 +288,37 @@ export function listActiveDeployments(
     );
 }
 
+function isGraphQLMutationFailure(res: ExecResult, fieldName: string): boolean {
+    if (res.stderr.includes("errors")) {
+        return true;
+    }
+    const raw = res.stdout.trim();
+    if (!raw) {
+        return false;
+    }
+    try {
+        const parsed: unknown = JSON.parse(raw);
+        if (parsed && typeof parsed === "object") {
+            const obj = parsed as { errors?: unknown; data?: unknown };
+            if ("errors" in obj) {
+                const errs = obj.errors;
+                if (Array.isArray(errs) ? errs.length > 0 : Boolean(errs)) {
+                    return true;
+                }
+            }
+            if (obj.data && typeof obj.data === "object") {
+                const val = (obj.data as Record<string, unknown>)[fieldName];
+                if (val === false) {
+                    return true;
+                }
+            }
+        }
+    } catch {
+        // Non-JSON stdout falls back to exitCode check.
+    }
+    return false;
+}
+
 export function stopDeploymentById(runner: CommandRunner, deploymentId: string): boolean {
     const stopRes = runner.run([
         "railway",
@@ -296,7 +327,7 @@ export function stopDeploymentById(runner: CommandRunner, deploymentId: string):
         "--variables",
         JSON.stringify({ id: deploymentId }),
     ]);
-    if (stopRes.exitCode === 0 && !stopRes.stderr.includes("errors")) {
+    if (stopRes.exitCode === 0 && !isGraphQLMutationFailure(stopRes, "deploymentStop")) {
         return true;
     }
     const rmRes = runner.run([
@@ -306,7 +337,7 @@ export function stopDeploymentById(runner: CommandRunner, deploymentId: string):
         "--variables",
         JSON.stringify({ id: deploymentId }),
     ]);
-    return rmRes.exitCode === 0;
+    return rmRes.exitCode === 0 && !isGraphQLMutationFailure(rmRes, "deploymentRemove");
 }
 
 export function stopServiceDeployments(runner: CommandRunner, project: string, service: string): string[] {
@@ -421,6 +452,7 @@ interface BenchRunOptions {
     outPath?: string;
     keepRunning: boolean;
     noDiff: boolean;
+    onInterrupt?: () => void;
 }
 
 export function buildBenchEnvOverrides(opts: {
@@ -445,15 +477,20 @@ function executeBenchRun(runner: CommandRunner, opts: BenchRunOptions): string {
     const latestPath = join(resultsDir, "latest.json");
     const prevReportPath = !opts.noDiff && existsSync(latestPath) ? latestPath : "";
     let prevSnapshot = "";
-    if (prevReportPath) {
-        prevSnapshot = join(tmpdir(), `voicett-bench-prev-${Date.now()}.json`);
-        writeFileSync(prevSnapshot, readFileSync(prevReportPath));
-    }
-
-    setBenchEnvOverrides(runner, opts.project, buildBenchEnvOverrides(opts));
-
+    let rawLogFile = "";
     let deploymentId = "";
     let stopped = false;
+
+    const cleanupLocalTempFiles = (): void => {
+        if (rawLogFile) {
+            rmSync(rawLogFile, { force: true });
+            rawLogFile = "";
+        }
+        if (prevSnapshot) {
+            rmSync(prevSnapshot, { force: true });
+            prevSnapshot = "";
+        }
+    };
     const cleanupStop = (): void => {
         if (stopped || opts.keepRunning) {
             return;
@@ -470,15 +507,28 @@ function executeBenchRun(runner: CommandRunner, opts: BenchRunOptions): string {
         }
     };
 
-    const onSignal = (): void => {
-        console.error("\nInterrupted; stopping staging/voicett-bench deployment...");
+    const onSignal = (sig: NodeJS.Signals): void => {
+        console.error(`\nInterrupted (${sig}); stopping staging/voicett-bench deployment...`);
+        cleanupLocalTempFiles();
         cleanupStop();
-        process.exit(130);
+        try {
+            opts.onInterrupt?.();
+        } catch {
+            // Best-effort outer cleanup (e.g. git worktree removal).
+        }
+        process.exit(sig === "SIGTERM" ? 143 : 130);
     };
-    process.on("SIGINT", onSignal);
-    process.on("SIGTERM", onSignal);
+    process.prependListener("SIGINT", onSignal);
+    process.prependListener("SIGTERM", onSignal);
 
     try {
+        if (prevReportPath) {
+            prevSnapshot = join(tmpdir(), `voicett-bench-prev-${Date.now()}.json`);
+            writeFileSync(prevSnapshot, readFileSync(prevReportPath));
+        }
+
+        setBenchEnvOverrides(runner, opts.project, buildBenchEnvOverrides(opts));
+
         console.log(`Deploying ${opts.cwd} to staging/${BENCH_SERVICE} (label=${opts.label})...`);
         deploymentId = deployStagingService(
             runner,
@@ -490,7 +540,7 @@ function executeBenchRun(runner: CommandRunner, opts: BenchRunOptions): string {
         console.log(`Tracking staging/${BENCH_SERVICE} deployment ${deploymentId || "(latest)"}...`);
 
         const rawLogs = waitForBenchCompletion(runner, opts.project, deploymentId, 20 * 60 * 1000);
-        const rawLogFile = join(tmpdir(), `voicett-bench-raw-${Date.now()}.log`);
+        rawLogFile = join(tmpdir(), `voicett-bench-raw-${Date.now()}.log`);
         writeFileSync(rawLogFile, rawLogs, "utf8");
 
         const ts = new Date().toISOString().replace(/[:.]/g, "-");
@@ -512,7 +562,6 @@ function executeBenchRun(runner: CommandRunner, opts: BenchRunOptions): string {
             ],
             { cwd: opts.repoRoot },
         );
-        rmSync(rawLogFile, { force: true });
         if (assembleRes.exitCode !== 0) {
             throw new Error(
                 `voicett-bench assemble failed: ${assembleRes.stderr.trim() || assembleRes.stdout.trim()}`,
@@ -539,9 +588,7 @@ function executeBenchRun(runner: CommandRunner, opts: BenchRunOptions): string {
     } finally {
         process.off("SIGINT", onSignal);
         process.off("SIGTERM", onSignal);
-        if (prevSnapshot) {
-            rmSync(prevSnapshot, { force: true });
-        }
+        cleanupLocalTempFiles();
         cleanupStop();
     }
 }
@@ -557,14 +604,47 @@ function runBenchCompare(runner: CommandRunner, parsed: ParsedCLI, repoRoot: str
         throw new Error(`Cannot resolve git ref "${baseRef}": ${revRes.stderr.trim()}`);
     }
     const baseSha = revRes.stdout.trim().slice(0, 8);
-    const wtDir = mkdtempSync(join(tmpdir(), "voicett-bench-base-"));
+    let wtDir = "";
+    let wtCleaned = false;
+    const cleanupWorktree = (): void => {
+        if (wtCleaned || !wtDir) {
+            return;
+        }
+        wtCleaned = true;
+        runner.run(["git", "worktree", "remove", "--force", wtDir], { cwd: repoRoot });
+        rmSync(wtDir, { recursive: true, force: true });
+    };
+    const onCompareSignal = (sig: NodeJS.Signals): void => {
+        cleanupWorktree();
+        process.exit(sig === "SIGTERM" ? 143 : 130);
+    };
+    process.on("SIGINT", onCompareSignal);
+    process.on("SIGTERM", onCompareSignal);
     try {
+        wtDir = mkdtempSync(join(tmpdir(), "voicett-bench-base-"));
         const wtAdd = runner.run(["git", "worktree", "add", "--detach", wtDir, baseRef], { cwd: repoRoot });
         if (wtAdd.exitCode !== 0) {
             throw new Error(`git worktree add failed: ${wtAdd.stderr.trim()}`);
         }
-        const shared = { project: parsed.project, repoRoot, scenario, duration, mixedDuration, keepRunning: false, noDiff: true };
-        const baseOut = executeBenchRun(runner, { ...shared, cwd: wtDir, label: `${baseRef}@${baseSha}` });
+        const shared = {
+            project: parsed.project,
+            repoRoot,
+            scenario,
+            duration,
+            mixedDuration,
+            keepRunning: false,
+            noDiff: true,
+        };
+        const baseOut = executeBenchRun(runner, {
+            ...shared,
+            cwd: wtDir,
+            label: `${baseRef}@${baseSha}`,
+            onInterrupt: cleanupWorktree,
+        });
+        cleanupWorktree();
+        process.off("SIGINT", onCompareSignal);
+        process.off("SIGTERM", onCompareSignal);
+
         const headLabel = stringFlag(parsed.flags, "label") ?? currentGitBranch(runner, repoRoot);
         const headOut = executeBenchRun(runner, { ...shared, cwd: repoRoot, label: headLabel });
 
@@ -577,8 +657,9 @@ function runBenchCompare(runner: CommandRunner, parsed: ParsedCLI, repoRoot: str
             throw new Error(`voicett-bench compare failed (exit ${cmpRes.exitCode})`);
         }
     } finally {
-        runner.run(["git", "worktree", "remove", "--force", wtDir], { cwd: repoRoot });
-        rmSync(wtDir, { recursive: true, force: true });
+        process.off("SIGINT", onCompareSignal);
+        process.off("SIGTERM", onCompareSignal);
+        cleanupWorktree();
         try {
             stopServiceDeployments(runner, parsed.project, BENCH_SERVICE);
         } catch {

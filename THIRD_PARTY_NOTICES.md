@@ -6,13 +6,16 @@ This repository and its container image bundle or integrate the following third-
 
 ## Open JTalk / hts_engine API
 
-- Packages: `open-jtalk`, `libhtsengine1` (Debian trixie)
+- Package: `libhtsengine1` (Debian trixie)
 - Resident worker static library: `r9y9/open_jtalk` (`1.11`, commit `462fc38e7520aa89e4d32b2611749208528c901e`, tarball SHA-256: `c2d9c5e83d8ae7c9f8564f73224523a70bab3e10aa808f60609a6ed59d3f9db3`) linked statically into `/usr/local/bin/ojt-worker` alongside dynamically linked `libhtsengine1`
 - License: Modified BSD License (3-Clause)
 - Copyright:
   - Copyright (c) 2008-2018 Nagoya Institute of Technology, Department of Computer Science
   - Copyright (c) 2001-2018 Tokyo Institute of Technology, Interdisciplinary Graduate School of Science and Engineering
-- Full Debian license text in container image: `/usr/share/licenses/voicett/open-jtalk-copyright`
+  - Copyright (c) 2001-2008 Taku Kudo / Nippon Telegraph and Telephone Corporation (bundled MeCab in `r9y9/open_jtalk`)
+- Full license texts in container image:
+  - `/usr/share/licenses/voicett/open-jtalk-copyright`
+  - `/usr/share/licenses/voicett/libhtsengine1-copyright`
 
 ## MeCab NAIST Japanese Dictionary (open-jtalk-mecab-naist-jdic)
 
@@ -67,18 +70,19 @@ This repository and its container image bundle or integrate the following third-
 
 - Library: `discord/libdave` (`v1.3.0`)
 - License: MIT License (with BoringSSL / OpenSSL third-party terms as published upstream)
+- Full license text in container image: `/usr/share/licenses/voicett/libdave/LICENSE` (SHA-256: `e486c73c9d08cef71a3c589aada4e31a68ddee0e26a13e54ddecc9499092d57e`)
 
-## VOICEVOX (`ghcr.io/liry24/voicevox-go:0.6.4-minimal`)
+## VOICEVOX (`ghcr.io/liry24/voicevox-go:0.6.5-minimal`)
 
 - Bundled via multi-stage OCI copy inside the `voicett` container image and spawned only on demand as an unprivileged child process (`UID 10001`) over a UNIX domain socket.
 - Bundled artifacts:
   - `/usr/local/bin/voicevox-go`
-  - `/usr/local/lib/libvoicevox_core.so` (`liry24/voicevox_core` `v0.17.1-liry.6`, fork of `0.17.1`)
+  - `/usr/local/lib/libvoicevox_core.so` (`liry24/voicevox_core` `v0.17.1-liry.7`, fork of `0.17.1`)
   - `/usr/local/lib/libvoicevox_onnxruntime.so*` (`voicevox_onnxruntime` `1.23.2`)
   - `/var/lib/voicevox/models/0.vvm` (`voicevox_vvm` `0.17.1`)
   - Runtime packages: `libjemalloc2` (loaded via `LD_PRELOAD` exclusively for the `voicevox-go` child process), `libgomp1`
 - Upstream licenses and terms copied into container image: `/usr/share/licenses/voicett/voicevox-go/` (including `TERMS.txt`, `ONNXRUNTIME_TERMS.txt`, `VOICEVOX_CORE_LICENSE`, `OPEN_JTALK_COPYING`, `LICENSE`, `THIRD_PARTY_NOTICES.md`).
-- Shares the system Open JTalk dictionary `/var/lib/mecab/dic/open-jtalk/naist-jdic` with `open-jtalk`.
+- Shares the system Open JTalk dictionary `/var/lib/mecab/dic/open-jtalk/naist-jdic` with `ojt-worker`.
 - Audio generated via VOICEVOX must follow the respective VOICEVOX character terms of use and include appropriate attribution (e.g., `VOICEVOX:ずんだもん`).
 
 ---

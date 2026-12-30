@@ -345,16 +345,18 @@ func runPlaybackFanoutSubcase(ctx context.Context, opts Options, vcCount int, du
 	}
 
 	var (
-		framesSent   atomic.Int64
-		bytesSent    atomic.Int64
-		writeErrs    atomic.Int64
-		jitterOver5  atomic.Int64
-		jitterOver20 atomic.Int64
-		jitterMu     sync.Mutex
-		jitterMs     = make([]float64, 0, min(vcCount*int(dur.Seconds())*5, 100000))
+		framesSent    atomic.Int64
+		bytesSent     atomic.Int64
+		writeErrs     atomic.Int64
+		jitterSamples atomic.Int64
+		jitterOver5   atomic.Int64
+		jitterOver20  atomic.Int64
+		jitterMu      sync.Mutex
+		jitterMs      = make([]float64, 0, min(vcCount*int(dur.Seconds())*5, 100000))
 	)
 	const maxJitterSamples = 100000
 	recordJitter := func(absJitterMs float64) {
+		jitterSamples.Add(1)
 		if absJitterMs > 5.0 {
 			jitterOver5.Add(1)
 		}
@@ -387,6 +389,7 @@ func runPlaybackFanoutSubcase(ctx context.Context, opts Options, vcCount int, du
 	time.Sleep(200 * time.Millisecond)
 	framesSent.Store(0)
 	bytesSent.Store(0)
+	jitterSamples.Store(0)
 	jitterOver5.Store(0)
 	jitterOver20.Store(0)
 	jitterMu.Lock()
@@ -430,9 +433,9 @@ func runPlaybackFanoutSubcase(ctx context.Context, opts Options, vcCount int, du
 		memPer100 = max(activeMem-baseMemMiB, 0) * scale
 		kbpsPerVC = (float64(totalBytes) * 8.0 / 1000.0) / max(wallSec*float64(len(sessions)), 1e-6)
 	}
-	if totalFrames > 0 {
-		over5Pct = (float64(jitterOver5.Load()) / float64(totalFrames)) * 100.0
-		over20Pct = (float64(jitterOver20.Load()) / float64(totalFrames)) * 100.0
+	if samples := jitterSamples.Load(); samples > 0 {
+		over5Pct = jitterOverPct(jitterOver5.Load(), samples)
+		over20Pct = jitterOverPct(jitterOver20.Load(), samples)
 	}
 
 	sc.Summary = summary
@@ -575,4 +578,14 @@ func (u *benchVoiceUDPConn) Close() error {
 		return u.conn.Close()
 	}
 	return nil
+}
+
+func jitterOverPct(exceeded, samples int64) float64 {
+	if samples <= 0 || exceeded <= 0 {
+		return 0
+	}
+	if exceeded > samples {
+		exceeded = samples
+	}
+	return (float64(exceeded) / float64(samples)) * 100.0
 }
