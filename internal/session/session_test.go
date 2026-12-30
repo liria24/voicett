@@ -10,6 +10,7 @@ import (
 
 	"github.com/liria24/voicett/internal/speech"
 	"github.com/liria24/voicett/internal/store"
+	"github.com/liria24/voicett/internal/testkit"
 )
 
 type spyIdleProvider struct {
@@ -397,8 +398,12 @@ func TestReadingSessionModerationScopedByPlatformAndDrain(t *testing.T) {
 		defer cancel()
 		drainDone <- rs.Drain(dCtx)
 	}()
-	// New messages while draining are rejected.
-	time.Sleep(20 * time.Millisecond)
+	// Wait until Drain marks the session draining, then verify new messages are rejected.
+	testkit.Eventually(t, 2*time.Second, "reading session enters draining state", func() bool {
+		rs.mu.Lock()
+		defer rs.mu.Unlock()
+		return rs.draining
+	})
 	if rs.Enqueue(ctx, InboundMessage{Source: "twitch", SourceMessageID: "after_drain", RawText: "ドレイン後", ReceivedAt: now}) {
 		t.Fatal("expected Enqueue rejected while draining")
 	}

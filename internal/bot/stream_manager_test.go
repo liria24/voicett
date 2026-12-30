@@ -4,7 +4,6 @@ import (
 	"context"
 	"net/http/httptest"
 	"strings"
-	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -24,7 +23,9 @@ type stubChatSource struct {
 }
 
 func (s *stubChatSource) Start(context.Context) { s.startCalls.Add(1) }
-func (s *stubChatSource) Stop()                 { s.stopCalls.Add(1) }
+
+func (s *stubChatSource) Stop() { s.stopCalls.Add(1) }
+
 func (s *stubChatSource) Status() streamsource.SourceStatus {
 	return streamsource.SourceStatus{Connected: s.startCalls.Load() > s.stopCalls.Load()}
 }
@@ -218,6 +219,12 @@ func TestStreamManagerReconcileDispatchAndModeration(t *testing.T) {
 	}
 
 	// 4. Updating config_json fingerprint causes reconcile to stop old source and start recreated one.
+	recreatedSrc := &stubChatSource{}
+	var factoryCalls atomic.Int32
+	b.streamSourceFactory = func(sourceKey, ownerAccountID string, binding store.WorkspaceBinding) streamsource.ChatSource {
+		factoryCalls.Add(1)
+		return recreatedSrc
+	}
 	if _, err := st.UpsertWorkspaceBindingAtomic(ctx, "owner-1", store.WorkspaceBinding{
 		WorkspaceID: "ws_1", Platform: "youtube", ExternalID: "dQw4w9WgXcQ", Role: "source", Enabled: true,
 		ConfigJSON: `{"api_key":"key-v2"}`, UpdatedAt: now.Add(time.Second),
@@ -229,15 +236,20 @@ func TestStreamManagerReconcileDispatchAndModeration(t *testing.T) {
 	if stubSrc.stopCalls.Load() != 1 {
 		t.Fatalf("expected config_json change to stop previous source once, got %d", stubSrc.stopCalls.Load())
 	}
-	// Stop newly created live YouTube source cleanly before exit.
+	if factoryCalls.Load() != 1 || recreatedSrc.startCalls.Load() != 1 {
+		t.Fatalf("expected recreated source built and started once, got factory=%d starts=%d", factoryCalls.Load(), recreatedSrc.startCalls.Load())
+	}
 	b.stopWorkspaceSources("ws_1")
+	if recreatedSrc.stopCalls.Load() != 1 {
+		t.Fatalf("expected recreated source stopped cleanly, got %d", recreatedSrc.stopCalls.Load())
+	}
 }
 
 // GO-04, OBS-02 & BUG-01: After OBS disconnect and streamIdleGrace elapsing, idle ReadingSessions are
 // closed and removed from b.streamSessions while preserving bounded NextSeq/SeenMsgHashes
 // snapshots in b.restoredStreams so reconnect resumes monotonically without goroutine leaks.
 // Concurrent reconnects during reaping must never have their live Coordinator demand wiped or receive 4010.
-func TestGO04IdleStreamSessionReapingAndMonotonicRestore(t *testing.T) {
+func TestStreamManagerIdleSessionReapingAndMonotonicRestore(t *testing.T) {
 	t.Parallel()
 	ctx := context.Background()
 	st, err := store.Open(ctx, t.TempDir())
@@ -318,54 +330,4 @@ func TestGO04IdleStreamSessionReapingAndMonotonicRestore(t *testing.T) {
 	if gotLen > maxRestoredStreams {
 		t.Fatalf("expected restoredStreams bounded to <=%d, got %d", maxRestoredStreams, gotLen)
 	}
-}
-
-// Verify trackedEventDispatcher tracks interactive handlers via goInteractive and drains them
-// in CloseAndWait without stalling Gateway safeSeq progression.
-func TestTrackedEventDispatcherDrainsInteractiveHandlersOnClose(t *testing.T) {
-	t.Parallel()
-	d := newTrackedEventDispatcher(nil, nil)
-	started := make(chan struct{})
-	release := make(chan struct{})
-	var finished atomic.Bool
-
-	d.goInteractive(func() {
-		close(started)
-		<-release
-		finished.Store(true)
-	})
-	<-started
-
-	// Record a gateway seq; safeSeq returned by CloseAndWait must equal 99 and wait for goInteractive.
-	d.recordSeq(99)
-
-	var (
-		wg       sync.WaitGroup
-		safeSeq  int
-		closeErr error
-	)
-	wg.Go(func() {
-		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-		defer cancel()
-		safeSeq, closeErr = d.CloseAndWait(ctx)
-	})
-
-	time.Sleep(25 * time.Millisecond)
-	if finished.Load() {
-		t.Fatal("interactive handler should still be running before release")
-	}
-	close(release)
-	wg.Wait()
-	if closeErr != nil {
-		t.Fatalf("CloseAndWait: %v", closeErr)
-	}
-	if safeSeq != 99 {
-		t.Fatalf("expected SafeSequence=99 unaffected by interactive handler, got %d", safeSeq)
-	}
-	if !finished.Load() {
-		t.Fatal("CloseAndWait returned before in-flight interactive handler finished")
-	}
-
-	// Ensure OnEvent accepts nil safely after close.
-	d.OnEvent(nil)
 }

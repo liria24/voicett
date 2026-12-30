@@ -538,6 +538,9 @@ func parseYouTubeBindingConfig(raw string) (apiKey string, googleAccountID strin
 }
 
 func (b *Bot) buildStreamSource(sourceKey, ownerAccountID string, binding store.WorkspaceBinding) streamsource.ChatSource {
+	if b.streamSourceFactory != nil {
+		return b.streamSourceFactory(sourceKey, ownerAccountID, binding)
+	}
 	switch binding.Platform {
 	case "twitch":
 		if b.streamTokenClient == nil || strings.TrimSpace(b.cfg.TwitchClientID) == "" || ownerAccountID == "" {

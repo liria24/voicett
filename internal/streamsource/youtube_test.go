@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
@@ -16,23 +17,6 @@ import (
 	"github.com/liria24/voicett/internal/session"
 	"github.com/liria24/voicett/internal/store"
 )
-
-type ytStubTokenProvider struct {
-	mu    sync.Mutex
-	calls int
-	tok   AccessToken
-	err   error
-}
-
-func (p *ytStubTokenProvider) GetAccessToken(_ context.Context, _, _, _ string, _ bool) (AccessToken, error) {
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	p.calls++
-	if p.err != nil {
-		return AccessToken{}, p.err
-	}
-	return p.tok, nil
-}
 
 func TestYouTubeLiveChatSourceOAuthQuotaEnforcementAndModeration(t *testing.T) {
 	ctx := context.Background()
@@ -171,7 +155,7 @@ func TestYouTubeLiveChatSourceOAuthQuotaEnforcementAndModeration(t *testing.T) {
 		ExternalID:        "UC1234567890123456789012",
 		ExpectedUserID:    "usr_owner_1",
 		APIBaseURL:        srv.URL,
-		TokenProvider:     &ytStubTokenProvider{tok: AccessToken{AccessToken: "yt_oauth_secret_123", ExpiresAt: now.Add(time.Hour)}},
+		TokenProvider:     &sharedStubTokenProvider{tok: AccessToken{AccessToken: "yt_oauth_secret_123", ExpiresAt: now.Add(time.Hour)}},
 		QuotaStore:        st,
 		DailyQuotaBudget:  6,
 		Logger:            logger,
@@ -369,7 +353,7 @@ func TestYouTubeLiveChatSourceBounded401RetryAndInvalidExternalIDGuard(t *testin
 	}))
 	defer srv401.Close()
 
-	tokProv := &ytStubTokenProvider{
+	tokProv := &sharedStubTokenProvider{
 		tok: AccessToken{
 			AccountID:   "google:sub1",
 			Provider:    "google",
@@ -418,12 +402,10 @@ func TestYouTubeLiveChatSourceBounded401RetryAndInvalidExternalIDGuard(t *testin
 		}
 		time.Sleep(10 * time.Millisecond)
 	}
+	gotBadCode := srcBadExt.Status().LastErrorCode
 	srcBadExt.Stop()
-	if srcBadExt.Status().LastErrorCode != "" && httpHits.Load() != 0 {
-		t.Fatalf("malformed external_id spent HTTP calls: %d", httpHits.Load())
-	}
-	if httpHits.Load() != 0 {
-		t.Fatalf("expected 0 HTTP calls for malformed external_id, got %d", httpHits.Load())
+	if gotBadCode != "invalid_external_id" || httpHits.Load() != 0 {
+		t.Fatalf("expected invalid_external_id with 0 HTTP calls, got code=%q hits=%d", gotBadCode, httpHits.Load())
 	}
 
 	// 3. Negative DailyQuotaBudget (-1, i.e. YOUTUBE_DAILY_QUOTA_BUDGET=0) disables shared OAuth with 0 HTTP calls.
@@ -449,5 +431,150 @@ func TestYouTubeLiveChatSourceBounded401RetryAndInvalidExternalIDGuard(t *testin
 	srcDisabled.Stop()
 	if gotCode != "quota_disabled" || httpHits.Load() != 0 {
 		t.Fatalf("expected quota_disabled with 0 HTTP calls, got code=%q hits=%d", gotCode, httpHits.Load())
+	}
+}
+
+func TestYouTubeFieldsProjectionOversizeAutoHalveAndBYOBackoff(t *testing.T) {
+	t.Parallel()
+
+	src := NewYouTubeLiveChatSource(YouTubeConfig{
+		WorkspaceID: "ws_yt",
+		ExternalID:  "UC1234567890123456789012",
+		APIKey:      "AIza-test-key",
+	})
+	w1 := src.nextBYOSearchOfflineWait(0)
+	w2 := src.nextBYOSearchOfflineWait(w1)
+	w3 := src.nextBYOSearchOfflineWait(w2)
+	w4 := src.nextBYOSearchOfflineWait(w3)
+	w5 := src.nextBYOSearchOfflineWait(w4)
+	if w1 != 60*time.Second || w2 != 120*time.Second || w3 != 300*time.Second || w4 != 600*time.Second || w5 != 600*time.Second {
+		t.Fatalf("unexpected BYO backoff progression: %s -> %s -> %s -> %s -> %s", w1, w2, w3, w4, w5)
+	}
+
+	var (
+		mu             sync.Mutex
+		seenFields     []string
+		seenMaxResults []string
+		oversizedOnce  atomic.Bool
+	)
+	msgDelivered := make(chan session.InboundMessage, 1)
+	now := time.Date(2026, 12, 30, 12, 0, 0, 0, time.UTC)
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/youtube/v3/videos":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"items": []map[string]any{
+					{"liveStreamingDetails": map[string]any{"activeLiveChatId": "LC_BIG"}},
+				},
+			})
+		case "/youtube/v3/liveChat/messages":
+			mu.Lock()
+			seenFields = append(seenFields, r.URL.Query().Get("fields"))
+			seenMaxResults = append(seenMaxResults, r.URL.Query().Get("maxResults"))
+			mu.Unlock()
+			if oversizedOnce.CompareAndSwap(false, true) {
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(http.StatusOK)
+				_, _ = w.Write([]byte(`{"items":[{"id":"big","pad":"` + strings.Repeat("a", youtubeMaxResponseBytes+64) + `"}]}`))
+				return
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"nextPageToken":         "NEXT_OK",
+				"pollingIntervalMillis": 20,
+				"items": []map[string]any{
+					{
+						"id": "m1",
+						"snippet": map[string]any{
+							"type":               "textMessageEvent",
+							"publishedAt":        now.Format(time.RFC3339),
+							"textMessageDetails": map[string]any{"messageText": "こんにちは"},
+						},
+						"authorDetails": map[string]any{
+							"channelId":   "UC_VIEWER",
+							"displayName": "Viewer",
+						},
+					},
+				},
+			})
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	yt := NewYouTubeLiveChatSource(YouTubeConfig{
+		WorkspaceID:    "ws_yt",
+		SessionKey:     session.StreamSessionKey("ws_yt", "s1"),
+		ExternalID:     "dQw4w9WgXcQ",
+		APIKey:         "AIza-test-key",
+		APIBaseURL:     srv.URL,
+		BackoffInitial: 5 * time.Millisecond,
+		BackoffMax:     20 * time.Millisecond,
+		Now:            func() time.Time { return now },
+		OnMessage: func(msg session.InboundMessage) {
+			select {
+			case msgDelivered <- msg:
+			default:
+			}
+		},
+	})
+	yt.Start(context.Background())
+	defer yt.Stop()
+
+	select {
+	case msg := <-msgDelivered:
+		if msg.RawText != "こんにちは" {
+			t.Fatalf("unexpected message text: %q", msg.RawText)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for YouTube message after oversized response auto-halve")
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	if len(seenFields) < 2 || seenFields[0] != youtubeLiveChatFields {
+		t.Fatalf("expected fields projection %q, got %v", youtubeLiveChatFields, seenFields)
+	}
+	if len(seenMaxResults) < 2 || seenMaxResults[0] != "100" || seenMaxResults[1] != "50" {
+		t.Fatalf("expected maxResults to shrink 100 -> 50 after oversized response, got %v", seenMaxResults)
+	}
+
+	tokProv := &sharedStubTokenProvider{
+		tok: AccessToken{Provider: "google", ProviderAccountID: "g-1", AccessToken: "stale-tok", ExpiresAt: now.Add(time.Hour)},
+	}
+	srv401 := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusUnauthorized)
+		_, _ = w.Write([]byte(`{"error":{"code":401,"errors":[{"reason":"authError"}]}}`))
+	}))
+	defer srv401.Close()
+
+	yt401 := NewYouTubeLiveChatSource(YouTubeConfig{
+		WorkspaceID:     "ws_401",
+		ExternalID:      "UC1234567890123456789012",
+		ExpectedUserID:  "user-1",
+		GoogleAccountID: "g-1",
+		TokenProvider:   tokProv,
+		APIBaseURL:      srv401.URL,
+	})
+	var dummy map[string]any
+	err := yt401.doYouTubeGet(context.Background(), "stale-tok", "/youtube/v3/liveBroadcasts", nil, &dummy)
+	var apiErr *youtubeAPIError
+	if !errors.As(err, &apiErr) || apiErr.Status != http.StatusUnauthorized {
+		t.Fatalf("expected 401 *youtubeAPIError from doYouTubeGet, got %v", err)
+	}
+	_, retryForce, _, nextRetried := yt401.handleAPIError(apiErr, time.Second, false)
+	if !retryForce || !nextRetried {
+		t.Fatalf("expected first 401 to request forced refresh, got retryForce=%v nextRetried=%v", retryForce, nextRetried)
+	}
+	if inv := tokProv.invalidatedSnapshot(); len(inv) != 0 {
+		t.Fatalf("did not expect invalidation before forced refresh retry, got %v", inv)
+	}
+	wait, retryForce2, _, nextRetried2 := yt401.handleAPIError(apiErr, time.Second, true)
+	if retryForce2 || nextRetried2 || wait != youtubeTerminalAuthBackoff {
+		t.Fatalf("expected terminal backoff after persistent 401, got wait=%s retryForce=%v nextRetried=%v", wait, retryForce2, nextRetried2)
+	}
+	if inv := tokProv.invalidatedSnapshot(); len(inv) != 1 || inv[0] != "google:g-1:user-1" {
+		t.Fatalf("expected post-refresh 401 to invalidate google token, got %v", inv)
 	}
 }

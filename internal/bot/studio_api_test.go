@@ -21,13 +21,18 @@ func newTestStudioBot(t *testing.T) *Bot {
 	t.Cleanup(func() {
 		_ = st.Close(context.Background())
 	})
-	return NewBot(Config{
+	b := NewBot(Config{
 		DataDir: t.TempDir(),
 	}, st, authz.NewAuthorizer(nil), nil)
+	t.Cleanup(func() {
+		_ = b.Shutdown(context.Background())
+	})
+	return b
 }
 
 func TestStudioAPIOwnershipIDORRotationBindingsAndDict(t *testing.T) {
-	ctx := context.Background()
+	t.Parallel()
+	ctx := t.Context()
 	b := newTestStudioBot(t)
 
 	ownerA := oidc.StudioActorClaims{Subject: "usr_alice", Scope: "studio:read studio:write studio:token:rotate"}

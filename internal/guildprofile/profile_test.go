@@ -11,14 +11,13 @@ import (
 	"net/url"
 	"strings"
 	"testing"
-	"unicode/utf8"
 
 	"github.com/disgoorg/disgo/discord"
 	"github.com/disgoorg/disgo/events"
 	"github.com/disgoorg/disgo/rest"
-	"github.com/disgoorg/omit"
 	"github.com/disgoorg/snowflake/v2"
 	"github.com/liria24/voicett/internal/i18n"
+	"github.com/liria24/voicett/internal/testkit"
 )
 
 type fakeMemberUpdater struct {
@@ -46,6 +45,7 @@ func makeTinyPNG(t *testing.T) []byte {
 }
 
 func TestProfileCardAndModalConstraints(t *testing.T) {
+	t.Parallel()
 	cmd := BuildCommand()
 	if cmd.Name != "profile" {
 		t.Fatalf("expected /profile, got %q", cmd.Name)
@@ -61,102 +61,29 @@ func TestProfileCardAndModalConstraints(t *testing.T) {
 	for _, loc := range []i18n.Locale{i18n.LocaleJA, i18n.LocaleEN} {
 		for _, avatar := range []string{"https://cdn.discordapp.com/embed/avatars/0.png", ""} {
 			card := BuildCardLocale(loc, "tts", "TTS Bot", avatar, "読み上げ機能を案内するサンプル Bio", 0x22C55E, "")
+			testkit.AssertComponentsV2(t, card, testkit.V2CheckOptions{
+				RequireNoSection: avatar == "",
+			})
 			raw, err := json.Marshal(card)
 			if err != nil {
 				t.Fatalf("marshal card: %v", err)
 			}
-			s := string(raw)
-			if avatar == "" && strings.Contains(s, `"type":9`) {
-				t.Fatalf("expected no Section when avatar empty, got %s", s)
-			}
-			if avatar != "" && !strings.Contains(s, `"type":9`) {
-				t.Fatalf("expected Section when avatar present, got %s", s)
-			}
-			for _, forbidden := range []string{"ManageGuild", "CHANGE_NICKNAME", "voicevox-go", "$0", "RE2", "%v"} {
-				if strings.Contains(s, forbidden) {
-					t.Fatalf("card JSON contains forbidden token %q", forbidden)
-				}
-			}
-			// Count components and overflow items.
-			var root any
-			_ = json.Unmarshal(raw, &root)
-			total, maxOverflow := 0, 0
-			var walk func(any)
-			walk = func(n any) {
-				switch v := n.(type) {
-				case []any:
-					for _, e := range v {
-						walk(e)
-					}
-				case map[string]any:
-					if tv, ok := v["type"].(float64); ok {
-						total++
-						if int(tv) == int(discord.ComponentTypeOverflowMenu) {
-							items := 0
-							if groups, ok := v["groups"].([]any); ok {
-								for _, g := range groups {
-									if gm, ok := g.(map[string]any); ok {
-										if gc, ok := gm["components"].([]any); ok {
-											items += len(gc)
-										}
-									}
-								}
-							}
-							if items > maxOverflow {
-								maxOverflow = items
-							}
-						}
-					}
-					for _, child := range v {
-						walk(child)
-					}
-				}
-			}
-			walk(root)
-			if total > 40 || maxOverflow > 8 {
-				t.Fatalf("locale=%s card exceeds limits: total=%d maxOverflow=%d", loc, total, maxOverflow)
+			if avatar != "" && !strings.Contains(string(raw), `"type":9`) {
+				t.Fatalf("expected Section when avatar present, got %s", string(raw))
 			}
 		}
 
-		modal := BuildEditModalLocale(loc, "vrcitems")
-		if utf8.RuneCountInString(modal.Title) > 45 {
-			t.Fatalf("locale=%s modal title exceeds 45 runes: %q", loc, modal.Title)
-		}
+		modal := BuildEditModalLocale(loc, "voicett")
+		testkit.AssertModalV2(t, modal)
 		if len(modal.Components) != 4 {
 			t.Fatalf("locale=%s expected 4 modal labels, got %d", loc, len(modal.Components))
 		}
-		for _, c := range modal.Components {
-			lbl, ok := c.(discord.LabelComponent)
-			if !ok {
-				t.Fatalf("locale=%s expected LabelComponent, got %T", loc, c)
-			}
-			if utf8.RuneCountInString(lbl.Label) > 45 || utf8.RuneCountInString(lbl.Description) > 100 {
-				t.Fatalf("locale=%s label/desc too long: %q / %q", loc, lbl.Label, lbl.Description)
-			}
-		}
-	}
-}
-
-func TestResetMarshalsNullAvatarAndBanner(t *testing.T) {
-	empty := ""
-	upd := discord.CurrentMemberUpdate{
-		Nick:   &empty,
-		Bio:    &empty,
-		Avatar: omit.New[*discord.Icon](nil),
-		Banner: omit.New[*discord.Icon](nil),
-	}
-	raw, err := json.Marshal(upd)
-	if err != nil {
-		t.Fatal(err)
-	}
-	s := string(raw)
-	if !strings.Contains(s, `"avatar":null`) || !strings.Contains(s, `"banner":null`) {
-		t.Fatalf("expected explicit null avatar & banner, got %s", s)
 	}
 }
 
 func TestFetchAttachmentIconSecurityAndMagicBytes(t *testing.T) {
-	ctx := context.Background()
+	t.Parallel()
+	ctx := t.Context()
 	tinyPNG := makeTinyPNG(t)
 
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -206,7 +133,8 @@ func TestFetchAttachmentIconSecurityAndMagicBytes(t *testing.T) {
 }
 
 func TestApplyUpdateAndResetForbiddenFallback(t *testing.T) {
-	ctx := context.Background()
+	t.Parallel()
+	ctx := t.Context()
 	forbiddenErr := &rest.Error{
 		Response: &http.Response{StatusCode: http.StatusForbidden},
 		Code:     rest.JSONErrorCodeMissingAccess,
@@ -243,7 +171,7 @@ func TestApplyUpdateAndResetForbiddenFallback(t *testing.T) {
 		t.Fatalf("unexpected nick-only result: msg=%q calls=%d err=%v", msg, len(upNickOnly.calls), err)
 	}
 
-	// 3. Reset with 403 -> retries without nick and clears avatar/banner/bio.
+	// 3. Reset with 403 -> retries without nick and explicitly clears avatar/banner/bio to nil/empty.
 	upReset := &fakeMemberUpdater{
 		fn: func(upd discord.CurrentMemberUpdate) error {
 			if upd.Nick != nil {
@@ -253,13 +181,18 @@ func TestApplyUpdateAndResetForbiddenFallback(t *testing.T) {
 		},
 	}
 	msg, err = ApplyResetLocale(ctx, i18n.LocaleJA, upReset, 100)
-	if err != nil || len(upReset.calls) != 2 || upReset.calls[1].Nick != nil || !upReset.calls[1].Avatar.OK {
+	if err != nil || len(upReset.calls) != 2 {
 		t.Fatalf("unexpected reset fallback: msg=%q calls=%+v err=%v", msg, upReset.calls, err)
+	}
+	retry := upReset.calls[1]
+	if retry.Nick != nil || !retry.Avatar.OK || retry.Avatar.Value != nil || !retry.Banner.OK || retry.Banner.Value != nil || retry.Bio == nil || *retry.Bio != "" {
+		t.Fatalf("expected reset retry to clear avatar=nil, banner=nil, bio=\"\" without nick, got %+v", retry)
 	}
 }
 
 func TestApplyUpdateSequentialAvatarAndBanner(t *testing.T) {
-	ctx := context.Background()
+	t.Parallel()
+	ctx := t.Context()
 	tinyPNG := makeTinyPNG(t)
 	avatar := discord.NewIconRaw(discord.IconTypePNG, tinyPNG)
 	banner := discord.NewIconRaw(discord.IconTypePNG, tinyPNG)
@@ -364,5 +297,106 @@ func TestHandleSlashCommandUsesConfiguredManageDeniedMsg(t *testing.T) {
 	h.HandleSlashCommand(e, false)
 	if gotContent != customDenied {
 		t.Fatalf("HandleSlashCommand denied message = %q, want %q", gotContent, customDenied)
+	}
+}
+
+func TestDetectDiscordIconTypeRedirectsChunkedOversizeAndHandlerModal(t *testing.T) {
+	t.Parallel()
+
+	// 1. Magic-byte detection for PNG, JPEG, GIF87a/89a, WEBP, and invalid payloads.
+	cases := []struct {
+		name string
+		data []byte
+		want discord.IconType
+		ok   bool
+	}{
+		{"png", []byte{0x89, 'P', 'N', 'G', '\r', '\n', 0x1a, '\n', 0x00}, discord.IconTypePNG, true},
+		{"jpeg", []byte{0xFF, 0xD8, 0xFF, 0xE0}, discord.IconTypeJPEG, true},
+		{"gif87a", []byte("GIF87a0000"), discord.IconTypeGIF, true},
+		{"gif89a", []byte("GIF89a0000"), discord.IconTypeGIF, true},
+		{"webp", []byte("RIFF\x00\x00\x00\x00WEBP"), discord.IconTypeWEBP, true},
+		{"svg rejected", []byte("<svg></svg>"), "", false},
+		{"truncated", []byte{0x89, 'P'}, "", false},
+	}
+	for _, tc := range cases {
+		got, ok := detectDiscordIconType(tc.data)
+		if ok != tc.ok || got != tc.want {
+			t.Errorf("%s: got (%q, %v), want (%q, %v)", tc.name, got, ok, tc.want, tc.ok)
+		}
+	}
+
+	// 2. Redirect loop exceeding maxRedirectHops and chunked response > maxProfileImageBytes must be rejected.
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/redir":
+			http.Redirect(w, r, "/redir", http.StatusFound)
+		case "/oversize-chunked":
+			if f, ok := w.(http.Flusher); ok {
+				f.Flush() // force chunked transfer encoding (Content-Length = -1)
+			}
+			chunk := make([]byte, 64*1024)
+			for written := 0; written <= maxProfileImageBytes; written += len(chunk) {
+				_, _ = w.Write(chunk)
+			}
+		}
+	}))
+	defer srv.Close()
+	su, _ := url.Parse(srv.URL)
+	allowed := map[string]bool{strings.ToLower(su.Hostname()): true}
+
+	if _, err := fetchAttachmentIconWithHosts(context.Background(), i18n.LocaleJA, srv.Client(), discord.Attachment{URL: srv.URL + "/redir"}, allowed, false); err == nil {
+		t.Fatal("expected redirect loop exceeding maxRedirectHops to fail")
+	}
+	if _, err := fetchAttachmentIconWithHosts(context.Background(), i18n.LocaleJA, srv.Client(), discord.Attachment{URL: srv.URL + "/oversize-chunked"}, allowed, false); err == nil {
+		t.Fatal("expected chunked image exceeding 8 MiB to fail")
+	}
+
+	// 3. Handler.HandleComponent(edit) opens Modal V2 directly (never calling DeferUpdateMessage).
+	h := NewHandler(HandlerConfig{Prefix: "voicett", BotDisplayName: "voicett"})
+	var respTypes []discord.InteractionResponseType
+	var gotModal discord.ModalCreate
+	compEv := &events.ComponentInteractionCreate{
+		Respond: func(rt discord.InteractionResponseType, data discord.InteractionResponseData, _ ...rest.RequestOpt) error {
+			respTypes = append(respTypes, rt)
+			if m, ok := data.(discord.ModalCreate); ok {
+				gotModal = m
+			}
+			return nil
+		},
+	}
+	if !h.HandleComponent(compEv, snowflake.ID(100), CustomIDEdit("voicett"), true) {
+		t.Fatal("expected HandleComponent to match edit custom_id")
+	}
+	if len(respTypes) != 1 || respTypes[0] != discord.InteractionResponseTypeModal {
+		t.Fatalf("HandleComponent(edit) must open modal directly without Defer, got %v", respTypes)
+	}
+	testkit.AssertModalV2(t, gotModal)
+
+	// Unrelated custom_id returns false without responding.
+	if h.HandleComponent(compEv, snowflake.ID(100), "unrelated:id", true) {
+		t.Fatal("expected unrelated custom_id to return false")
+	}
+
+	// HandleModalSubmit denies non-manager ephemerally and returns false for unrelated modal.
+	var modalDenied bool
+	modalEv := &events.ModalSubmitInteractionCreate{
+		ModalSubmitInteraction: discord.ModalSubmitInteraction{
+			Data: discord.ModalSubmitInteractionData{CustomID: CustomIDModal("voicett")},
+		},
+		Respond: func(rt discord.InteractionResponseType, data discord.InteractionResponseData, _ ...rest.RequestOpt) error {
+			if rt == discord.InteractionResponseTypeCreateMessage {
+				if mc, ok := data.(discord.MessageCreate); ok && mc.Flags.Has(discord.MessageFlagEphemeral) {
+					modalDenied = true
+				}
+			}
+			return nil
+		},
+	}
+	if !h.HandleModalSubmit(modalEv, snowflake.ID(100), false) || !modalDenied {
+		t.Fatalf("expected non-manager HandleModalSubmit to reply ephemerally, denied=%v", modalDenied)
+	}
+	modalEv.Data.CustomID = "other:modal"
+	if h.HandleModalSubmit(modalEv, snowflake.ID(100), true) {
+		t.Fatal("expected unrelated modal custom_id to return false")
 	}
 }

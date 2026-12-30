@@ -2,55 +2,26 @@ package oidc
 
 import (
 	"crypto/ecdsa"
-	"crypto/elliptic"
-	"crypto/rand"
-	"crypto/sha256"
-	"crypto/x509"
-	"encoding/base64"
 	"encoding/json"
-	"encoding/pem"
 	"errors"
 	"testing"
 	"time"
+
+	"github.com/liria24/voicett/internal/testkit"
 )
 
 func generateTestP256Key(t *testing.T) (*ecdsa.PrivateKey, string) {
 	t.Helper()
-	priv, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
-	if err != nil {
-		t.Fatalf("generate P-256 key: %v", err)
-	}
-	der, err := x509.MarshalPKIXPublicKey(&priv.PublicKey)
-	if err != nil {
-		t.Fatalf("marshal SPKI: %v", err)
-	}
-	pemBytes := pem.EncodeToMemory(&pem.Block{Type: "PUBLIC KEY", Bytes: der})
-	return priv, string(pemBytes)
+	return testkit.GenerateP256Key(t)
 }
 
 func signTestDelegationJWT(t *testing.T, priv *ecdsa.PrivateKey, header, claims map[string]any) string {
 	t.Helper()
-	hb, err := json.Marshal(header)
-	if err != nil {
-		t.Fatalf("marshal header: %v", err)
-	}
-	cb, err := json.Marshal(claims)
-	if err != nil {
-		t.Fatalf("marshal claims: %v", err)
-	}
-	input := base64.RawURLEncoding.EncodeToString(hb) + "." + base64.RawURLEncoding.EncodeToString(cb)
-	sum := sha256.Sum256([]byte(input))
-	r, s, err := ecdsa.Sign(rand.Reader, priv, sum[:])
-	if err != nil {
-		t.Fatalf("sign ES256: %v", err)
-	}
-	var rawSig [64]byte
-	r.FillBytes(rawSig[:32])
-	s.FillBytes(rawSig[32:])
-	return input + "." + base64.RawURLEncoding.EncodeToString(rawSig[:])
+	return testkit.SignES256JWT(t, priv, header, claims)
 }
 
 func TestDelegationVerifierVerifyRotationReplayAndBounds(t *testing.T) {
+	t.Parallel()
 	priv1, pubPEM1 := generateTestP256Key(t)
 	priv2, pubPEM2 := generateTestP256Key(t)
 
@@ -228,4 +199,90 @@ func mustJSON(t *testing.T, v any) string {
 		t.Fatal(err)
 	}
 	return string(b)
+}
+
+func TestDelegationSecurityBoundariesAndReplayCacheSaturation(t *testing.T) {
+	t.Parallel()
+	priv, pubPEM := generateTestP256Key(t)
+	now := time.Date(2026, 12, 30, 12, 0, 0, 0, time.UTC)
+	v, err := NewDelegationVerifier(DelegationConfig{
+		Audience:   DefaultStudioOIDCAudience,
+		PublicKeys: map[string]string{"studio-v1": pubPEM},
+		Now:        func() time.Time { return now },
+	})
+	if err != nil {
+		t.Fatalf("NewDelegationVerifier: %v", err)
+	}
+
+	validClaims := func(jti string) map[string]any {
+		return map[string]any{
+			"iss":   StudioDelegationIssuer,
+			"aud":   DefaultStudioOIDCAudience,
+			"sub":   "usr_1",
+			"scope": "studio:read",
+			"jti":   jti,
+			"iat":   now.Unix(),
+			"exp":   now.Add(30 * time.Second).Unix(),
+		}
+	}
+
+	// Reject alg != ES256, typ != JWT, and out-of-bounds jti lengths (<16 or >128).
+	badCases := []struct {
+		name   string
+		header map[string]any
+		claims map[string]any
+	}{
+		{
+			name:   "alg RS256 rejected",
+			header: map[string]any{"alg": "RS256", "typ": "JWT", "kid": "studio-v1"},
+			claims: validClaims("0123456789abcdef"),
+		},
+		{
+			name:   "typ JWE rejected",
+			header: map[string]any{"alg": "ES256", "typ": "JWE", "kid": "studio-v1"},
+			claims: validClaims("0123456789abcdef"),
+		},
+		{
+			name:   "jti too short (<16)",
+			header: map[string]any{"alg": "ES256", "typ": "JWT", "kid": "studio-v1"},
+			claims: validClaims("short-jti"),
+		},
+		{
+			name:   "jti too long (>128)",
+			header: map[string]any{"alg": "ES256", "typ": "JWT", "kid": "studio-v1"},
+			claims: validClaims("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"),
+		},
+	}
+	for _, tc := range badCases {
+		tok := signTestDelegationJWT(t, priv, tc.header, tc.claims)
+		if _, err := v.Verify(tok); err == nil {
+			t.Errorf("%s: expected rejection, got nil", tc.name)
+		}
+	}
+
+	// HasScope semantics: studio:* grants all; studio:write implies studio:read but not rotate; empty scope rejected.
+	star := StudioActorClaims{Scope: "studio:*"}
+	if !star.HasScope("studio:read") || !star.HasScope("studio:write") || !star.HasScope("studio:token:rotate") || star.HasScope("") {
+		t.Fatalf("unexpected studio:* HasScope behavior: %+v", star)
+	}
+	writer := StudioActorClaims{Scope: "studio:write"}
+	if !writer.HasScope("studio:read") || !writer.HasScope("studio:write") || writer.HasScope("studio:token:rotate") {
+		t.Fatalf("unexpected studio:write HasScope behavior: %+v", writer)
+	}
+
+	// Replay cache saturation (maxSeenDelegationID unexpired entries) must fail closed!
+	v.jtiMu.Lock()
+	futureExp := now.Add(time.Hour)
+	for i := range maxSeenDelegationID {
+		v.seenJTI["sat-"+string(rune('0'+(i%10)))+"-"+mustJSON(t, i)] = futureExp
+	}
+	v.jtiMu.Unlock()
+
+	satTok := signTestDelegationJWT(t, priv,
+		map[string]any{"alg": "ES256", "typ": "JWT", "kid": "studio-v1"},
+		validClaims("brand-new-jti-0123456789abcdef"),
+	)
+	if _, err := v.Verify(satTok); err == nil {
+		t.Fatal("expected replay cache saturation to fail closed, got nil")
+	}
 }

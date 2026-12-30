@@ -10,7 +10,6 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
-	"time"
 	"unicode/utf8"
 
 	"github.com/liria24/voicett/internal/store"
@@ -396,6 +395,7 @@ type DictCache struct {
 
 	mu      sync.RWMutex
 	version atomic.Uint64
+	useSeq  atomic.Int64
 	rules   map[string]*dictCacheEntry
 }
 
@@ -417,7 +417,7 @@ func (c *DictCache) loadAndCache(ctx context.Context, guildID string) (*dictCach
 	cached, ok := c.rules[guildID]
 	c.mu.RUnlock()
 	if ok {
-		cached.lastUsed.Store(time.Now().UnixNano())
+		cached.lastUsed.Store(c.useSeq.Add(1))
 		return cached, nil
 	}
 
@@ -451,7 +451,7 @@ func (c *DictCache) loadAndCache(ctx context.Context, guildID string) (*dictCach
 		rules:   compiled,
 		entries: indexed,
 	}
-	item.lastUsed.Store(time.Now().UnixNano())
+	item.lastUsed.Store(c.useSeq.Add(1))
 
 	c.mu.Lock()
 	if c.version.Load() == loadVer {

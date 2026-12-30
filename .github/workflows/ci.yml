@@ -147,10 +147,29 @@ jobs:
             echo "${unformatted}"
             exit 1
           fi
+      - name: Verify internal/testkit is test-only
+        if: needs.detect-changes.outputs.backend == 'true'
+        run: |
+          if grep -rn 'internal/testkit' cmd internal --exclude='*_test.go' --exclude-dir='testkit'; then
+            echo "internal/testkit must never be imported by production code"
+            exit 1
+          fi
       - if: needs.detect-changes.outputs.backend == 'true'
         run: go vet ./...
-      - if: needs.detect-changes.outputs.backend == 'true'
+      - name: Run pure-Go tests (CGO_ENABLED=0)
+        if: needs.detect-changes.outputs.backend == 'true'
         run: go test -count=1 ./...
+      - name: Run pure-Go race tests (noopus,nodave,nochibi,noopenjtalk)
+        if: needs.detect-changes.outputs.backend == 'true'
+        env:
+          CGO_ENABLED: "1"
+        run: go test -tags noopus,nodave,nochibi,noopenjtalk -race -count=1 ./...
+      - name: Verify Windows pure-Go test compilation
+        if: needs.detect-changes.outputs.backend == 'true'
+        run: |
+          for pkg in ./internal/speech ./internal/bot ./cmd/voicett; do
+            GOOS=windows CGO_ENABLED=0 go test -c -o /dev/null "$pkg"
+          done
 
   docker-cgo:
     needs: detect-changes
@@ -231,6 +250,8 @@ jobs:
                 go test -race -count=1 ./...
                 go test -tags nochibi -race -count=1 ./cmd/voicett ./cmd/chibi-worker
                 go test -tags nochibi -race -count=1 -run "Chibi" ./internal/speech
+                go test -tags noopus -race -count=1 ./internal/opusenc
+                go test -tags noopus -race -count=1 -run "Opus|WAV|Rescale" ./internal/speech
               '
           ) > "${cgo_log}" 2>&1 &
           cgo_pid=$!

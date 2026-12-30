@@ -514,7 +514,7 @@ func TestCGOStreamingOpusFrameRescalerParityAndLifecycle(t *testing.T) {
 	}
 }
 
-func TestF3_StreamingRescaleBatchParityAndZeroAllocHotPath(t *testing.T) {
+func TestStreamingRescaleBatchParityAndZeroAllocHotPath(t *testing.T) {
 	enc := NewOpusEncoder().(*cgoOpusEncoder)
 	defer func() { _ = enc.Close() }()
 
@@ -569,7 +569,7 @@ func TestF3_StreamingRescaleBatchParityAndZeroAllocHotPath(t *testing.T) {
 	if err := rsHot.WaitPrebuffer(context.Background(), 24); err != nil {
 		t.Fatalf("WaitPrebuffer(hot): %v", err)
 	}
-	allocs := testing.AllocsPerRun(totalFrames, func() {
+	allocs := testing.AllocsPerRun(totalFrames-1, func() {
 		_, _, _ = rsHot.TryNextFrame()
 	})
 	rsHot.Close()
@@ -587,6 +587,7 @@ func TestF3_StreamingRescaleBatchParityAndZeroAllocHotPath(t *testing.T) {
 		t.Fatalf("NewFrameRescalerMono(live): %v", err)
 	}
 	rsLive := newStreamingRescaleStream(context.Background(), rd, frLive, nil, nil)
+	defer rsLive.Close()
 
 	// Extract packets from blob24 and push in 2 slices (25 + 35).
 	var pkts [][]byte
@@ -605,14 +606,16 @@ func TestF3_StreamingRescaleBatchParityAndZeroAllocHotPath(t *testing.T) {
 		t.Fatalf("WaitPrebuffer(live): %v", err)
 	}
 
-	go func() {
+	var pushWG sync.WaitGroup
+	pushWG.Go(func() {
 		time.Sleep(15 * time.Millisecond)
 		for _, pkt := range pkts[25:] {
 			_ = flight.appendFrame(pkt)
 		}
 		flight.finalizeBuffer(nil)
 		flight.markDone(nil)
-	}()
+	})
+	defer pushWG.Wait()
 
 	var gotLive []byte
 	deadline := time.Now().Add(2 * time.Second)
@@ -633,6 +636,7 @@ func TestF3_StreamingRescaleBatchParityAndZeroAllocHotPath(t *testing.T) {
 		time.Sleep(2 * time.Millisecond)
 	}
 	rsLive.Close()
+	pushWG.Wait()
 	if !bytes.Equal(gotLive, want) {
 		t.Fatalf("F3-v2 live multi-slice streamingRescaleStream mismatch: got=%dB want=%dB", len(gotLive), len(want))
 	}

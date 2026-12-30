@@ -7,11 +7,11 @@ import (
 	"errors"
 	"log/slog"
 	"net/http"
-	"net/http/httptest"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/liria24/voicett/internal/store"
@@ -133,27 +133,34 @@ func TestTelemetryZeroWakeIdleSilentAndRollupRetention(t *testing.T) {
 	logger := slog.New(slog.NewJSONHandler(&logBuf, nil))
 
 	now := time.Unix(1750003200, 0).UTC()
-	var statusHits atomic.Int32
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		statusHits.Add(1)
-		w.WriteHeader(http.StatusOK)
-		_, _ = w.Write([]byte(`{"rss_mb":120.5,"loaded_slots":1,"evictions":0}`))
-	}))
-	defer srv.Close()
+	var childRSSProbes atomic.Int32
 
-	// Stopped supervisor -> SampleOnce MUST make zero HTTP calls.
+	// Stopped supervisors -> SampleOnce MUST never probe child /proc RSS or wake workers.
 	vvSup := NewVoicevoxSupervisor(VoicevoxSupervisorConfig{BinaryPath: "/nonexistent/voicevox-go"}, logger)
+	ojtSup := NewOpenJTalkSupervisor(OpenJTalkSupervisorConfig{BinaryPath: "/nonexistent/ojt-worker"}, logger)
+	chibiSup := NewChibiSupervisor(ChibiSupervisorConfig{BinaryPath: "/nonexistent/chibi-worker"}, logger)
 	col := NewTelemetryCollector(TelemetryCollectorConfig{
-		Store:           st,
-		VoicevoxMetrics: vvSup,
-		Logger:          logger,
-		Now:             func() time.Time { return now },
-		ReadRSS:         func(pid int) (float64, error) { return 48.0, nil },
+		Store:            st,
+		VoicevoxMetrics:  vvSup,
+		OpenJTalkMetrics: ojtSup,
+		ChibiMetrics:     chibiSup,
+		Logger:           logger,
+		Now:              func() time.Time { return now },
+		ReadRSS: func(pid int) (float64, error) {
+			if pid != 0 {
+				childRSSProbes.Add(1)
+			}
+			return 48.0, nil
+		},
 	})
 
 	col.SampleOnce(ctx)
-	if got := statusHits.Load(); got != 0 {
-		t.Fatalf("expected ZERO HTTP /v1/status calls while stopped, got %d", got)
+	if got := childRSSProbes.Load(); got != 0 {
+		t.Fatalf("expected ZERO child /proc RSS probes while stopped, got %d", got)
+	}
+	if vvSup.State() != StateStopped || ojtSup.State() != StateStopped || chibiSup.State() != StateStopped {
+		t.Fatalf("expected all stopped supervisors to remain StateStopped after SampleOnce, got vv=%s ojt=%s chibi=%s",
+			vvSup.State(), ojtSup.State(), chibiSup.State())
 	}
 
 	// Idle FlushWindow -> ZERO SQLite rows and ZERO slog output.
@@ -556,5 +563,103 @@ func TestTelemetryPrewarmRollupSilentIdleAndErrorRestore(t *testing.T) {
 	}
 	if snapPersisted.Last7d.Prewarm == nil || snapPersisted.Last7d.Prewarm.Attempts != 12 || snapPersisted.Last7d.Prewarm.Hits != 9 || snapPersisted.Last7d.Prewarm.HitRate != 0.75 {
 		t.Fatalf("unexpected last_7d prewarm: %+v", snapPersisted.Last7d.Prewarm)
+	}
+}
+
+type countingProcessMetrics struct {
+	running atomic.Bool
+	calls   atomic.Int32
+}
+
+func (m *countingProcessMetrics) IsRunning() bool {
+	return m.running.Load()
+}
+
+func (m *countingProcessMetrics) RuntimeMetrics(_ context.Context, _ func(pid int) (float64, error)) ProcessRuntimeMetrics {
+	m.calls.Add(1)
+	if !m.running.Load() {
+		return ProcessRuntimeMetrics{}
+	}
+	return ProcessRuntimeMetrics{Running: true, PID: 1234, RSSMB: 42.5}
+}
+
+// SPEC-02 & Telemetry non-guild delta: Verify TelemetryCollector.Run stays strictly event-driven
+// (zero idle polling before activity and after returning idle) and DailyActivitySince includes
+// non-guild livestream requests from nonGuildPending.
+func TestTelemetryCollectorEventDrivenAndNonGuildDailyActivity(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	st, err := store.Open(ctx, t.TempDir())
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	defer func() { _ = st.Close(context.Background()) }()
+
+	now := time.Date(2026, 12, 30, 10, 0, 0, 0, time.UTC)
+	var tel *TelemetryCollector
+	synctest.Test(t, func(t *testing.T) {
+		chibiSrc := &countingProcessMetrics{}
+		tel = NewTelemetryCollector(TelemetryCollectorConfig{
+			Store:          st,
+			ChibiMetrics:   chibiSrc,
+			Now:            func() time.Time { return now },
+			RollupInterval: time.Hour,
+			SampleInterval: 5 * time.Second,
+		})
+		runCtx, runCancel := context.WithCancel(context.Background())
+		runDone := make(chan struct{})
+		go func() {
+			defer close(runDone)
+			tel.Run(runCtx)
+		}()
+
+		// 1. Sleep-Safe idle: before any activity, Run() must not poll RuntimeMetrics even across minutes.
+		time.Sleep(2 * time.Minute)
+		synctest.Wait()
+		if got := chibiSrc.calls.Load(); got != 0 {
+			t.Fatalf("expected 0 idle RuntimeMetrics polls before activity, got %d", got)
+		}
+
+		// 2. When Chibi worker is active and activity is recorded, Run() starts sampling and captures Chibi RSS.
+		chibiSrc.running.Store(true)
+		tel.RecordForGuild("", ProviderVoicevox, false, nil, 120, nil, makeDummyOpusLE32(12))
+		tel.RecordErrorOnly("", ProviderVoicevox)
+
+		time.Sleep(6 * time.Second)
+		synctest.Wait()
+		if chibiSrc.calls.Load() == 0 {
+			t.Fatal("expected TelemetryCollector.Run to sample running ChibiMetrics after activity")
+		}
+
+		// 3. Once workers stop and a quiet tick elapses, the sample ticker stops (zero further polls while idle).
+		chibiSrc.running.Store(false)
+		time.Sleep(6 * time.Second)
+		synctest.Wait()
+		afterIdle := chibiSrc.calls.Load()
+		time.Sleep(2 * time.Minute)
+		synctest.Wait()
+		if got := chibiSrc.calls.Load(); got != afterIdle {
+			t.Fatalf("expected sample ticker to stop while idle, calls grew %d -> %d", afterIdle, got)
+		}
+
+		runCancel()
+		synctest.Wait()
+		select {
+		case <-runDone:
+		default:
+			t.Fatal("TelemetryCollector.Run did not exit promptly on cancel")
+		}
+	})
+
+	days, err := tel.DailyActivitySince(ctx, now.AddDate(0, 0, -7))
+	if err != nil {
+		t.Fatalf("DailyActivitySince: %v", err)
+	}
+	var totalReqs int64
+	for _, d := range days {
+		totalReqs += d.Requests
+	}
+	if totalReqs != 1 {
+		t.Fatalf("expected DailyActivitySince to include non-guild livestream request delta (1), got %d (%+v)", totalReqs, days)
 	}
 }

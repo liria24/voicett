@@ -2,9 +2,11 @@ package security
 
 import (
 	"fmt"
+	"strings"
 	"sync"
 	"testing"
 	"time"
+	"unicode/utf8"
 )
 
 func TestTrackerCountersAndRingBufferOrder(t *testing.T) {
@@ -198,5 +200,27 @@ func TestTrackerThrottlingSurvivesBackwardClockJump(t *testing.T) {
 	tr.RecordHTTPAuthFailure("/v1/admin/overview", "invalid_token")
 	if got := len(tr.Snapshot().RecentEvents); got != 3 {
 		t.Fatalf("expected event accepted after cooldown elapsed, got %d", got)
+	}
+}
+
+func TestClampFieldControlCharsAndRuneBounds(t *testing.T) {
+	t.Parallel()
+	// Control characters (\r, \n, \t, \x00, \x1b, \x7f) must be stripped/replaced cleanly.
+	cleaned := clampField("  /v1/admin\r\n\x00\x1b[31m\x7ftest  ", maxFieldRunes, true)
+	if strings.ContainsAny(cleaned, "\r\n\x00\x1b\x7f") {
+		t.Fatalf("clampField retained control characters: %q", cleaned)
+	}
+	if !strings.Contains(cleaned, "/v1/admin") || !strings.Contains(cleaned, "test") {
+		t.Fatalf("clampField corrupted valid content: %q", cleaned)
+	}
+
+	// Multi-byte UTF-8 input exceeding maxFieldRunes must truncate cleanly at rune boundary.
+	longJP := strings.Repeat("あ", maxFieldRunes+40)
+	clamped := clampField(longJP, maxFieldRunes, true)
+	if !utf8.ValidString(clamped) {
+		t.Fatalf("clampField produced invalid UTF-8: %q", clamped)
+	}
+	if got := utf8.RuneCountInString(clamped); got != maxFieldRunes {
+		t.Fatalf("clampField rune count = %d, want %d", got, maxFieldRunes)
 	}
 }

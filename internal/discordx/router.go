@@ -73,6 +73,32 @@ func (r *ComponentRouter) DispatchComponent(customID string, e *events.Component
 	return false
 }
 
+// HasComponentRoute reports whether customID matches a registered exact or prefix component route.
+func (r *ComponentRouter) HasComponentRoute(customID string) bool {
+	if _, ok := r.exactComponents[customID]; ok {
+		return true
+	}
+	for _, route := range r.prefixComponents {
+		if strings.HasPrefix(customID, route.pattern) {
+			return true
+		}
+	}
+	return false
+}
+
+// HasModalRoute reports whether customID matches a registered exact or prefix modal route.
+func (r *ComponentRouter) HasModalRoute(customID string) bool {
+	if _, ok := r.exactModals[customID]; ok {
+		return true
+	}
+	for _, route := range r.prefixModals {
+		if strings.HasPrefix(customID, route.pattern) {
+			return true
+		}
+	}
+	return false
+}
+
 // DispatchModal dispatches e to the matching modal submit route, returning true if handled.
 func (r *ComponentRouter) DispatchModal(customID string, e *events.ModalSubmitInteractionCreate) bool {
 	if handler, ok := r.exactModals[customID]; ok {

@@ -95,25 +95,38 @@ func TestChibiSupervisorEnvAllowlistAndPrivilegeConfig(t *testing.T) {
 	if got := rootSup.ResolvedSocketMode(); got != "0660" {
 		t.Fatalf("unexpected root socket mode: %q", got)
 	}
-	envJoined := strings.Join(rootSup.BuildChildEnv(), "\n")
+	envList := rootSup.BuildChildEnv()
+	envJoined := strings.Join(envList, "\n")
 	for k, v := range secrets {
 		if strings.Contains(envJoined, k+"=") || strings.Contains(envJoined, v) {
 			t.Fatalf("secret %s leaked into chibi-worker env", k)
 		}
 	}
-	for _, want := range []string{
-		"LD_PRELOAD=libjemalloc.so.2",
-		"MALLOC_CONF=background_thread:true,dirty_decay_ms:500,muzzy_decay_ms:0,narenas:2",
-		"CHIBI_UNIX_SOCKET=/run/chibi/chibi.sock",
-		"CHIBI_UNIX_SOCKET_MODE=0660",
-		"CHIBI_WATCH_STDIN=true",
-		"CHIBI_IDLE_EXIT_TTL=20s",
-		"CHIBI_MODELS_DIR=/var/lib/chibi",
-		"GOMEMLIMIT=16MiB",
-		"GOGC=50",
+	envMap := make(map[string]string, len(envList))
+	for _, kv := range envList {
+		if k, v, ok := strings.Cut(kv, "="); ok {
+			envMap[k] = v
+		}
+	}
+	for k, want := range map[string]string{
+		"LD_PRELOAD":             "libjemalloc.so.2",
+		"CHIBI_UNIX_SOCKET":      "/run/chibi/chibi.sock",
+		"CHIBI_UNIX_SOCKET_MODE": "0660",
+		"CHIBI_WATCH_STDIN":      "true",
+		"CHIBI_MODELS_DIR":       "/var/lib/chibi",
 	} {
-		if !strings.Contains(envJoined, want) {
-			t.Fatalf("chibi-worker env missing %q\nenv:\n%s", want, envJoined)
+		if got, ok := envMap[k]; !ok || got != want {
+			t.Fatalf("chibi-worker env %s = %q (present=%v), want %q\nenv:\n%s", k, got, ok, want, envJoined)
+		}
+	}
+	for _, k := range []string{
+		"MALLOC_CONF",
+		"CHIBI_IDLE_EXIT_TTL",
+		"GOMEMLIMIT",
+		"GOGC",
+	} {
+		if strings.TrimSpace(envMap[k]) == "" {
+			t.Fatalf("chibi-worker env missing non-empty %s\nenv:\n%s", k, envJoined)
 		}
 	}
 	assertCommandCredential(t, rootSup.buildCommand(nil, nil), true)

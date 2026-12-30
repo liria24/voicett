@@ -4,10 +4,12 @@ import (
 	"context"
 	"encoding/binary"
 	"encoding/json"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -107,9 +109,8 @@ func TestHubAuthLeaderFailoverAudioDeliveryAndDrain(t *testing.T) {
 	_ = badConn.WriteJSON(ClientMessage{Type: "auth", Token: "wrong-token"})
 	_ = badConn.SetReadDeadline(time.Now().Add(2 * time.Second))
 	_, _, err = badConn.ReadMessage()
-	var ce *websocket.CloseError
 	if err == nil || !websocket.IsCloseError(err, CloseCodeUnauthorized) {
-		t.Fatalf("expected close 4001 for bad token, got %v (ce=%v)", err, ce)
+		t.Fatalf("expected close 4001 for bad token, got %v", err)
 	}
 	_ = badConn.Close()
 
@@ -442,4 +443,294 @@ func TestHubSlowClientEvictionDoesNotBlockHealthyClient(t *testing.T) {
 	if hub.ClientCount("sess_slow") != 1 {
 		t.Fatalf("expected slow client evicted while healthy client stays connected (count=1), got %d", hub.ClientCount("sess_slow"))
 	}
+}
+
+func TestHubSecurityLimitsRevocationAndLeaderDisconnectCancel(t *testing.T) {
+	t.Parallel()
+
+	// 1. ValidateRawTokenSyntax enforces trimmed length in [16, 256].
+	if ValidateRawTokenSyntax("") || ValidateRawTokenSyntax("   too-short   ") || ValidateRawTokenSyntax(strings.Repeat("a", 257)) {
+		t.Fatal("expected invalid OBS raw tokens rejected")
+	}
+	if !ValidateRawTokenSyntax("obs-valid-token-0123456789abcdef") {
+		t.Fatal("expected valid OBS raw token accepted")
+	}
+
+	// 2. AuthTimeout closes silent pre-auth socket promptly without registering a client.
+	token := "obs-revoke-test-token-0123456789"
+	hash := HashOBSToken(token)
+	auth := &stubTokenAuth{
+		byHash: map[string]*store.StreamSession{
+			hash: {SessionID: "sess_rev", WorkspaceID: "ws_rev"},
+		},
+	}
+	hub := NewHub(HubConfig{
+		Authenticator: auth,
+		AuthTimeout:   80 * time.Millisecond,
+	})
+	srv := httptest.NewServer(hub)
+	defer srv.Close()
+
+	silentConn, _, err := websocket.DefaultDialer.Dial(wsURL(srv), nil)
+	if err != nil {
+		t.Fatalf("dial silent pre-auth: %v", err)
+	}
+	defer silentConn.Close()
+	_ = silentConn.SetReadDeadline(time.Now().Add(2 * time.Second))
+	if _, _, err := silentConn.ReadMessage(); err == nil {
+		t.Fatal("expected silent pre-auth connection closed after AuthTimeout")
+	}
+
+	// 3. RevokeTokenHashAndDisconnect kicks active clients holding the revoked token hash.
+	conn1, _ := dialAndAuth(t, wsURL(srv), ClientMessage{Type: "auth", Token: token, Visible: boolPtr(true), Caps: ClientCaps{WebCodecs: true}})
+	defer conn1.Close()
+	hub.RevokeTokenHashAndDisconnect("sess_rev", hash, CloseCodeUnauthorized, "token rotated")
+	_ = conn1.SetReadDeadline(time.Now().Add(2 * time.Second))
+	if _, _, err := conn1.ReadMessage(); err == nil {
+		t.Fatal("expected revoked token connection to close")
+	}
+	deadline := time.Now().Add(2 * time.Second)
+	for hub.ClientCount("sess_rev") != 0 && time.Now().Before(deadline) {
+		time.Sleep(10 * time.Millisecond)
+	}
+	if got := hub.ClientCount("sess_rev"); got != 0 {
+		t.Fatalf("expected 0 clients after revocation, got %d", got)
+	}
+
+	// 4. OBSSink mid-utterance leader disconnect emits cancel_utterance to remaining caption follower.
+	token2 := "obs-cancel-test-token-0123456789"
+	auth.byHash[HashOBSToken(token2)] = &store.StreamSession{SessionID: "sess_cancel", WorkspaceID: "ws_cancel"}
+	leaderConn, _ := dialAndAuth(t, wsURL(srv), ClientMessage{Type: "auth", Token: token2, Visible: boolPtr(true), Caps: ClientCaps{WebCodecs: true}})
+	defer leaderConn.Close()
+	followerConn, _ := dialAndAuth(t, wsURL(srv), ClientMessage{Type: "auth", Token: token2, Visible: boolPtr(false), Caps: ClientCaps{WebCodecs: true}})
+	defer followerConn.Close()
+
+	release := make(chan struct{})
+	var releaseOnce sync.Once
+	releaseStream := func() { releaseOnce.Do(func() { close(release) }) }
+	defer releaseStream()
+
+	stream := newGatedOpusStream(DefaultWebCodecsBatchFrames, DefaultWebCodecsBatchFrames*2, release)
+	sink := NewOBSSink(hub, "sess_cancel")
+	playDone := make(chan error, 1)
+	go func() {
+		playDone <- sink.PlayStream(context.Background(), session.UtteranceMeta{
+			UtteranceSeq:  77,
+			VolumePercent: 100,
+			CaptionText:   "aborted caption",
+		}, stream)
+	}()
+
+	// Wait until leader receives utterance_start AND the first binary Opus batch (utterance truly mid-flight).
+	var gotStart, gotBatch bool
+	for !(gotStart && gotBatch) {
+		_ = leaderConn.SetReadDeadline(time.Now().Add(2 * time.Second))
+		mt, raw, rErr := leaderConn.ReadMessage()
+		if rErr != nil {
+			t.Fatalf("read mid-flight leader frame (gotStart=%v gotBatch=%v): %v", gotStart, gotBatch, rErr)
+		}
+		if mt == websocket.TextMessage {
+			var env map[string]any
+			_ = json.Unmarshal(raw, &env)
+			if env["type"] == "utterance_start" && env["seq"] == float64(77) {
+				gotStart = true
+			}
+		} else if mt == websocket.BinaryMessage && len(raw) > 0 && raw[0] == BinaryKindRawOpusBatch {
+			gotBatch = true
+		}
+	}
+
+	// Disconnect audible leader mid-utterance and wait until Hub evicts it before releasing batch 2.
+	_ = leaderConn.Close()
+	evictDeadline := time.Now().Add(2 * time.Second)
+	for hub.ClientCount("sess_cancel") != 1 && time.Now().Before(evictDeadline) {
+		time.Sleep(10 * time.Millisecond)
+	}
+	if got := hub.ClientCount("sess_cancel"); got != 1 {
+		t.Fatalf("expected 1 remaining client (follower) after leader disconnect, got %d", got)
+	}
+
+	releaseStream()
+	select {
+	case pErr := <-playDone:
+		if pErr != nil {
+			t.Fatalf("PlayStream mid-utterance disconnect returned error: %v", pErr)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for PlayStream to finish after leader disconnect")
+	}
+
+	gotCancel := false
+	for range 6 {
+		_ = followerConn.SetReadDeadline(time.Now().Add(2 * time.Second))
+		_, raw, rErr := followerConn.ReadMessage()
+		if rErr != nil {
+			t.Fatalf("read follower cancel_utterance: %v", rErr)
+		}
+		var env map[string]any
+		_ = json.Unmarshal(raw, &env)
+		if env["type"] == "utterance_end" {
+			t.Fatalf("follower must NOT receive utterance_end after mid-utterance leader disconnect: %s", string(raw))
+		}
+		if env["type"] == "cancel_utterance" && env["seq"] == float64(77) {
+			gotCancel = true
+			break
+		}
+	}
+	if !gotCancel {
+		t.Fatal("expected cancel_utterance(seq=77) broadcast to follower when leader disconnects mid-utterance")
+	}
+}
+
+type gatedOpusStream struct {
+	mu          sync.Mutex
+	emitted     int
+	batch1Limit int
+	totalLimit  int
+	release     <-chan struct{}
+	done        chan struct{}
+	doneOnce    sync.Once
+}
+
+func newGatedOpusStream(batch1Limit, totalLimit int, release <-chan struct{}) *gatedOpusStream {
+	return &gatedOpusStream{
+		batch1Limit: batch1Limit,
+		totalLimit:  totalLimit,
+		release:     release,
+		done:        make(chan struct{}),
+	}
+}
+
+func (s *gatedOpusStream) WaitPrebuffer(ctx context.Context, minFrames int) error {
+	if minFrames <= s.batch1Limit {
+		return nil
+	}
+	select {
+	case <-s.release:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+func (s *gatedOpusStream) TryNextFrame() ([]byte, bool, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.emitted < s.batch1Limit {
+		s.emitted++
+		return []byte{0xF8, 0xFF, 0xFE}, true, nil
+	}
+	select {
+	case <-s.release:
+	default:
+		return nil, false, nil
+	}
+	if s.emitted < s.totalLimit {
+		s.emitted++
+		return []byte{0xF8, 0xFF, 0xFE}, true, nil
+	}
+	s.doneOnce.Do(func() { close(s.done) })
+	return nil, false, io.EOF
+}
+
+func (s *gatedOpusStream) UpstreamDone() <-chan struct{} { return s.done }
+func (s *gatedOpusStream) UpstreamErr() error            { return nil }
+func (s *gatedOpusStream) TotalFrames() (int, bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.emitted, s.emitted >= s.totalLimit
+}
+func (s *gatedOpusStream) LastUpstreamProgressUnixNano() int64 { return time.Now().UnixNano() }
+func (s *gatedOpusStream) Close()                              { s.doneOnce.Do(func() { close(s.done) }) }
+
+// Verify concurrent ServeHTTP registration and CloseAllForHandoff never panic on WaitGroup reuse or leak goroutines.
+func TestHubConcurrentServeHTTPAndCloseAllForHandoff(t *testing.T) {
+	t.Parallel()
+	token := "obs-race-token-0123456789abcdef"
+	auth := &stubTokenAuth{
+		byHash: map[string]*store.StreamSession{
+			HashOBSToken(token): {SessionID: "sess_race", WorkspaceID: "ws_race"},
+		},
+	}
+
+	for range 8 {
+		hub := NewHub(HubConfig{
+			Authenticator: auth,
+			PingInterval:  500 * time.Millisecond,
+		})
+		srv := httptest.NewServer(hub)
+
+		var wg sync.WaitGroup
+		for range 4 {
+			wg.Go(func() {
+				conn, _, err := websocket.DefaultDialer.Dial(wsURL(srv), nil)
+				if err != nil {
+					return
+				}
+				_ = conn.WriteJSON(ClientMessage{Type: "auth", Token: token, Caps: ClientCaps{WebCodecs: true}})
+				_ = conn.SetReadDeadline(time.Now().Add(200 * time.Millisecond))
+				_, _, _ = conn.ReadMessage()
+				_ = conn.Close()
+			})
+		}
+		time.Sleep(5 * time.Millisecond)
+		hub.CloseAllForHandoff(context.Background())
+		wg.Wait()
+		srv.Close()
+	}
+}
+
+// Verify every OnClientCountChanged callback receives the live authoritative ClientCount even under concurrent connect/disconnect.
+func TestHubClientCountCallbacksReflectLiveCount(t *testing.T) {
+	t.Parallel()
+	token := "obs-order-token-0123456789abcdef"
+	auth := &stubTokenAuth{
+		byHash: map[string]*store.StreamSession{
+			HashOBSToken(token): {SessionID: "sess_order", WorkspaceID: "ws_order"},
+		},
+	}
+
+	var (
+		mu       sync.Mutex
+		observed []int
+		inCB     atomic.Int32
+	)
+	hub := NewHub(HubConfig{
+		Authenticator: auth,
+		PingInterval:  500 * time.Millisecond,
+		OnClientCountChanged: func(ch SessionClientChange) {
+			if inCB.Add(1) == 1 {
+				time.Sleep(25 * time.Millisecond)
+			}
+			mu.Lock()
+			observed = append(observed, ch.ClientCount)
+			mu.Unlock()
+		},
+	})
+	srv := httptest.NewServer(hub)
+	defer srv.Close()
+
+	c1, _ := dialAndAuth(t, wsURL(srv), ClientMessage{Type: "auth", Token: token, Caps: ClientCaps{WebCodecs: true}})
+	c2, _ := dialAndAuth(t, wsURL(srv), ClientMessage{Type: "auth", Token: token, Caps: ClientCaps{WebCodecs: true}})
+	_ = c1.Close()
+	_ = c2.Close()
+
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if hub.ClientCount("sess_order") == 0 {
+			mu.Lock()
+			last := -1
+			if len(observed) > 0 {
+				last = observed[len(observed)-1]
+			}
+			mu.Unlock()
+			if last == 0 {
+				return
+			}
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	t.Fatalf("expected final OnClientCountChanged to reflect live count 0, observed=%v live=%d", observed, hub.ClientCount("sess_order"))
 }

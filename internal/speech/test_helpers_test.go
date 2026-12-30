@@ -704,9 +704,12 @@ type stubSenderConn struct {
 	speakingLog []voice.SpeakingFlags
 }
 
-func (c *stubSenderConn) DAVE() godave.Session   { return c.dave }
-func (c *stubSenderConn) UDP() voice.UDPConn     { return c.udp }
+func (c *stubSenderConn) DAVE() godave.Session { return c.dave }
+
+func (c *stubSenderConn) UDP() voice.UDPConn { return c.udp }
+
 func (c *stubSenderConn) Gateway() voice.Gateway { return c.gw }
+
 func (c *stubSenderConn) SetSpeaking(_ context.Context, flags voice.SpeakingFlags) error {
 	if c.speakingFn != nil {
 		if err := c.speakingFn(flags); err != nil {
@@ -725,6 +728,30 @@ type callbackProvider struct {
 }
 
 func (c *callbackProvider) Name() string { return c.name }
+
 func (c *callbackProvider) SynthesizeRaw(ctx context.Context, req SynthesisRequest) ([]byte, error) {
 	return c.fn(ctx, req)
 }
+
+func makeDistinctLE32OpusFrames(count int) [][]byte {
+	frames := make([][]byte, count)
+	for i := range count {
+		frames[i] = []byte{0x10, byte(i >> 8), byte(i & 0xff), 0xAA}
+	}
+	return frames
+}
+
+func encodeLE32Frames(frames [][]byte) []byte {
+	var buf bytes.Buffer
+	var hdr [4]byte
+	for _, f := range frames {
+		binary.LittleEndian.PutUint32(hdr[:], uint32(len(f)))
+		buf.Write(hdr[:])
+		buf.Write(f)
+	}
+	return buf.Bytes()
+}
+
+type roundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }

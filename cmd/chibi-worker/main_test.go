@@ -51,6 +51,7 @@ func (f *fakeChibiEngine) Close() error {
 }
 
 func TestChibiWorkerServerEndpointsAndValidation(t *testing.T) {
+	t.Parallel()
 	eng := &fakeChibiEngine{}
 	exitCh := make(chan struct{}, 1)
 	ws := newWorkerServer(eng, 20*time.Second, nil, func() {
@@ -135,5 +136,34 @@ func TestChibiWorkerServerEndpointsAndValidation(t *testing.T) {
 	handler.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/v1/tts", bytes.NewReader(body)))
 	if rec.Code != http.StatusServiceUnavailable {
 		t.Fatalf("expected 503 on /v1/tts while draining, got %d", rec.Code)
+	}
+}
+
+func TestLoadWorkerConfig(t *testing.T) {
+	t.Setenv("CHIBI_UNIX_SOCKET", "")
+	if _, err := loadWorkerConfig(); err == nil {
+		t.Fatal("expected error when CHIBI_UNIX_SOCKET is unset")
+	}
+
+	t.Setenv("CHIBI_UNIX_SOCKET", "/tmp/chibi-test.sock")
+	t.Setenv("CHIBI_MODELS_DIR", "/opt/models")
+	t.Setenv("CHIBI_TTS_MODEL_FILE", "tts.gguf")
+	t.Setenv("CHIBI_YOMI_MODEL_FILE", "yomi.gguf")
+	t.Setenv("CHIBI_WORDS_FILE", "custom.tsv")
+	cfg, err := loadWorkerConfig()
+	if err != nil {
+		t.Fatalf("loadWorkerConfig: %v", err)
+	}
+	if cfg.TTSPath != "/opt/models/tts.gguf" || cfg.YomiPath != "/opt/models/yomi.gguf" || cfg.WordsPath != "/opt/models/custom.tsv" {
+		t.Fatalf("unexpected paths: %+v", cfg)
+	}
+
+	t.Setenv("CHIBI_WORDS_FILE", "NONE")
+	cfg, err = loadWorkerConfig()
+	if err != nil {
+		t.Fatalf("loadWorkerConfig words=NONE: %v", err)
+	}
+	if cfg.WordsPath != "" {
+		t.Fatalf("expected empty WordsPath when CHIBI_WORDS_FILE=NONE, got %q", cfg.WordsPath)
 	}
 }

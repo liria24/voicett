@@ -756,3 +756,104 @@ func TestPipelineRestoreHandoffPreserves33ItemQueueAndLeavesEmptyVC(t *testing.T
 		t.Fatalf("expected Opcode 4 disconnect (conn.Close) sent for empty RESUME VC, got %d", leaveConn.closeCalls.Load())
 	}
 }
+
+func TestPipelineDiscardHandoffSessionAndReconnectFallbackVoice(t *testing.T) {
+	t.Parallel()
+
+	t.Run("DiscardHandoffSession_drops_locally_without_Opcode4", func(t *testing.T) {
+		t.Parallel()
+		conn := &handoffFakeVoiceConn{}
+		mgr := &handoffVoiceMgr{factory: func(snowflake.ID) voice.Conn { return conn }}
+		p := NewPipeline(callbackSynth{fn: func(_ context.Context, _ SynthesisRequest) ([]byte, bool, error) {
+			return makeDummyOpusLE32(1), false, nil
+		}}, nil)
+		p.SetVoiceManager(mgr, snowflake.ID(999))
+
+		if p.DiscardHandoffSession(170) {
+			t.Fatal("DiscardHandoffSession on absent guild should return false")
+		}
+		p.RestoreHandoffSessions([]HandoffSessionState{{
+			GuildID:        170,
+			VoiceChannelID: 270,
+			TextChannelID:  370,
+			VCMemberIDs:    []snowflake.ID{42},
+		}})
+		if !p.DiscardHandoffSession(170) {
+			t.Fatal("DiscardHandoffSession on restored guild should return true")
+		}
+		if _, _, ok := p.MonitoredChannels(170); ok {
+			t.Fatal("expected discarded session removed")
+		}
+		if conn.closeCalls.Load() != 0 {
+			t.Fatalf("DiscardHandoffSession must not send Opcode 4, got %d closes", conn.closeCalls.Load())
+		}
+	})
+
+	t.Run("ReconnectFallbackHandoffVoice_success_preserves_queue_and_updates_members", func(t *testing.T) {
+		t.Parallel()
+		gw := &handoffRecordingGateway{}
+		udp := &handoffRecordingUDP{}
+		conn := &handoffFakeVoiceConn{gw: gw, udp: udp}
+		mgr := &handoffVoiceMgr{factory: func(snowflake.ID) voice.Conn { return conn }}
+
+		spoken := make(chan string, 1)
+		p := NewPipeline(callbackSynth{fn: func(_ context.Context, req SynthesisRequest) ([]byte, bool, error) {
+			spoken <- req.Text
+			return makeDummyOpusLE32(1), false, nil
+		}}, nil)
+		p.SetVoiceManager(mgr, snowflake.ID(999))
+		t.Cleanup(func() { p.Shutdown(context.Background()) })
+
+		p.RestoreHandoffSessions([]HandoffSessionState{{
+			GuildID:        171,
+			VoiceChannelID: 271,
+			TextChannelID:  371,
+			PendingUtterances: []UtteranceTask{{
+				MessageID: 9001,
+				ChannelID: 371,
+				Request:   SynthesisRequest{Provider: ProviderOpenJTalk, VoiceID: "mei_normal"},
+				Chunks:    []string{"再接続後も発話"},
+			}},
+		}})
+
+		liveMembers := map[snowflake.ID]struct{}{snowflake.ID(555): {}}
+		if err := p.ReconnectFallbackHandoffVoice(context.Background(), 171, liveMembers); err != nil {
+			t.Fatalf("ReconnectFallbackHandoffVoice: %v", err)
+		}
+		if conn.openCalls.Load() != 1 {
+			t.Fatalf("expected 1 conn.Open call, got %d", conn.openCalls.Load())
+		}
+		if !p.IsMemberInVC(171, snowflake.ID(555)) {
+			t.Fatal("expected liveMembers applied to session vcMembers")
+		}
+		select {
+		case text := <-spoken:
+			if text != "再接続後も発話" {
+				t.Fatalf("spoken text = %q, want 再接続後も発話", text)
+			}
+		case <-time.After(3 * time.Second):
+			t.Fatal("timed out waiting for restored pending utterance after fallback reconnect")
+		}
+	})
+
+	t.Run("ReconnectFallbackHandoffVoice_open_failure_cleans_up_session", func(t *testing.T) {
+		t.Parallel()
+		conn := &handoffFakeVoiceConn{openErr: context.DeadlineExceeded}
+		mgr := &handoffVoiceMgr{factory: func(snowflake.ID) voice.Conn { return conn }}
+		p := NewPipeline(nil, nil)
+		p.SetVoiceManager(mgr, snowflake.ID(999))
+		t.Cleanup(func() { p.Shutdown(context.Background()) })
+
+		p.RestoreHandoffSessions([]HandoffSessionState{{
+			GuildID:        172,
+			VoiceChannelID: 272,
+			TextChannelID:  372,
+		}})
+		if err := p.ReconnectFallbackHandoffVoice(context.Background(), 172, nil); err == nil {
+			t.Fatal("expected error from ReconnectFallbackHandoffVoice on openErr")
+		}
+		if _, _, ok := p.MonitoredChannels(172); ok {
+			t.Fatal("expected failed fallback reconnect session cleaned up")
+		}
+	})
+}
