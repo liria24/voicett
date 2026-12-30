@@ -190,6 +190,7 @@ func (b *Bot) publicChangelogURL() string {
 
 func (b *Bot) invalidateChangelogCache() {
 	b.changelog.Invalidate()
+	b.invalidateAdminCache("changelog:")
 }
 
 func (b *Bot) evictGuildChangelogSeen(guildID string) {

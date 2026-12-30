@@ -112,6 +112,8 @@ func (s *Server) writeAdminMutationError(w http.ResponseWriter, action string, e
 	case errors.Is(err, ErrTooManyRequests):
 		w.Header().Set("Retry-After", "20")
 		writeJSONError(w, http.StatusTooManyRequests, "rate_limited", err.Error())
+	case errors.Is(err, ErrServiceUnavailable):
+		writeJSONError(w, http.StatusServiceUnavailable, "service_unavailable", err.Error())
 	default:
 		s.logger.Error(action+" failed", slog.Any("err", err))
 		writeJSONError(w, http.StatusInternalServerError, "admin_error", fallbackMsg)
@@ -369,8 +371,7 @@ func (s *Server) handleAdminOfficialServerGet(w http.ResponseWriter, r *http.Req
 	inspectGuildID := strings.TrimSpace(r.URL.Query().Get("inspect_guild_id"))
 	res, err := h.AdminOfficialServerGet(r.Context(), userID, inspectGuildID)
 	if err != nil {
-		s.logger.Error("admin official server get failed", slog.Any("err", err))
-		writeJSONError(w, http.StatusInternalServerError, "admin_error", "failed to load official server settings")
+		s.writeAdminMutationError(w, "admin official server get", err, "failed to load official server settings")
 		return
 	}
 	writeJSONForRequest(w, r, http.StatusOK, res, false)
@@ -485,6 +486,15 @@ func (s *Server) handleAdminFlagsReset(w http.ResponseWriter, r *http.Request) {
 	s.finishAdminMutation(w, r, http.StatusOK, "admin feature flag reset", "failed to reset feature flag", res, err, "flags")
 }
 
+// InvalidateAdminCache evicts cached admin JSON snapshots matching prefix (e.g. "changelog:", "feedback:").
+// Safe to call from out-of-band mutation paths such as Discord interactions (GO-01).
+func (s *Server) InvalidateAdminCache(prefix string) {
+	if s == nil || prefix == "" {
+		return
+	}
+	s.invalidateSnapCachePrefix(prefix)
+}
+
 func (s *Server) invalidateSnapCachePrefix(prefix string) {
 	s.snapMu.Lock()
 	defer s.snapMu.Unlock()
@@ -509,6 +519,11 @@ func (s *Server) snapGenerationLocked(cacheKey string) uint64 {
 	return gen
 }
 
+func requestBypassesCache(r *http.Request) bool {
+	cc := strings.ToLower(r.Header.Get("Cache-Control"))
+	return strings.Contains(cc, "no-cache") || strings.Contains(cc, "no-store")
+}
+
 func (s *Server) serveCachedAdminJSON(
 	w http.ResponseWriter,
 	r *http.Request,
@@ -517,18 +532,22 @@ func (s *Server) serveCachedAdminJSON(
 	errMessage string,
 	provider func(context.Context) (any, error),
 ) {
+	bypassCache := requestBypassesCache(r)
 	now := time.Now()
 	s.snapMu.RLock()
 	cached, ok := s.snapCache[cacheKey]
 	startGen := s.snapGenerationLocked(cacheKey)
 	s.snapMu.RUnlock()
 
-	if ok && now.Before(cached.expiresAt) {
+	if !bypassCache && ok && now.Before(cached.expiresAt) {
 		writeEncodedJSON(w, r, http.StatusOK, cached.body, cached.etag, true)
 		return
 	}
 
 	sfKey := fmt.Sprintf("%s#%d", cacheKey, startGen)
+	if bypassCache {
+		sfKey = fmt.Sprintf("%s#%d#nocache#%d", cacheKey, startGen, now.UnixNano())
+	}
 	ch := s.snapGroup.DoChan(sfKey, func() (any, error) {
 		callCtx, cancel := context.WithTimeout(context.Background(), 12*time.Second)
 		defer cancel()

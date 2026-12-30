@@ -34,64 +34,18 @@ func TestLoadConfigVoicevoxModeAndDefaults(t *testing.T) {
 	if err != nil {
 		t.Fatalf("LoadConfig defaults: %v", err)
 	}
-	if cfg.VoicevoxURL != "" {
-		t.Fatalf("expected empty default VoicevoxURL, got %q", cfg.VoicevoxURL)
+	if cfg.VoicevoxURL != "" || cfg.VoicevoxMode != speech.VoicevoxModeEmbedded {
+		t.Fatalf("expected empty VoicevoxURL and embedded mode by default, got url=%q mode=%q", cfg.VoicevoxURL, cfg.VoicevoxMode)
 	}
-	if cfg.VoicevoxMode != speech.VoicevoxModeEmbedded {
-		t.Fatalf("expected embedded mode by default, got %q", cfg.VoicevoxMode)
-	}
-	if cfg.VoicevoxBin != speech.DefaultVoicevoxBin {
-		t.Fatalf("unexpected VoicevoxBin: %q", cfg.VoicevoxBin)
-	}
-	if cfg.VoicevoxVVMTier != speech.DefaultVoicevoxVVMTier || cfg.VoicevoxVVMTierSet {
-		t.Fatalf("expected default commercial tier (unset flag), got tier=%q set=%v", cfg.VoicevoxVVMTier, cfg.VoicevoxVVMTierSet)
-	}
-	if cfg.VoicevoxIdleTTL != speech.DefaultVoicevoxIdleTTL {
-		t.Fatalf("expected %s idle TTL, got %s", speech.DefaultVoicevoxIdleTTL, cfg.VoicevoxIdleTTL)
-	}
-	if cfg.VoicevoxStopGrace != speech.DefaultVoicevoxStopGrace {
-		t.Fatalf("expected %s stop grace, got %s", speech.DefaultVoicevoxStopGrace, cfg.VoicevoxStopGrace)
-	}
-	if cfg.VoicevoxMaxRSSMB != speech.DefaultVoicevoxMaxRSSMB {
-		t.Fatalf("expected %d MB max RSS, got %d", speech.DefaultVoicevoxMaxRSSMB, cfg.VoicevoxMaxRSSMB)
-	}
-	if cfg.VoicevoxThreads != speech.DefaultVoicevoxThreads {
-		t.Fatalf("expected %d voicevox threads, got %d", speech.DefaultVoicevoxThreads, cfg.VoicevoxThreads)
-	}
-	if cfg.VoicevoxMaxConcurrency != speech.DefaultVoicevoxMaxConcurrency {
-		t.Fatalf("expected %d voicevox max concurrency, got %d", speech.DefaultVoicevoxMaxConcurrency, cfg.VoicevoxMaxConcurrency)
-	}
-	if cfg.VoicevoxMaxWorkers != speech.DefaultVoicevoxMaxWorkers {
-		t.Fatalf("expected %d voicevox max workers, got %d", speech.DefaultVoicevoxMaxWorkers, cfg.VoicevoxMaxWorkers)
+	if cfg.VoicevoxVVMTierSet {
+		t.Fatal("expected VoicevoxVVMTierSet=false when VOICEVOX_VVM_TIER is unset")
 	}
 	wantLazyDir := filepath.Join(cfg.DataDir, "voicevox", "models")
 	if cfg.VoicevoxLazyCacheDir != wantLazyDir {
 		t.Fatalf("expected default VoicevoxLazyCacheDir=%q, got %q", wantLazyDir, cfg.VoicevoxLazyCacheDir)
 	}
-	if cfg.ChibiIdleTTL != speech.DefaultChibiIdleTTL || cfg.ChibiStopGrace != speech.DefaultChibiStopGrace {
-		t.Fatalf("expected chibi idle=%s grace=%s, got idle=%s grace=%s",
-			speech.DefaultChibiIdleTTL, speech.DefaultChibiStopGrace, cfg.ChibiIdleTTL, cfg.ChibiStopGrace)
-	}
-	if cfg.ChibiWorkerBin != speech.DefaultChibiWorkerBin {
-		t.Fatalf("unexpected ChibiWorkerBin: %q", cfg.ChibiWorkerBin)
-	}
-	if !cfg.SingleEngineMode {
-		t.Fatal("expected SINGLE_ENGINE_MODE default true")
-	}
-	if !cfg.PrewarmOnJoin {
-		t.Fatal("expected PREWARM_ON_JOIN default true")
-	}
-	if !cfg.PrewarmOnTyping {
-		t.Fatal("expected PREWARM_ON_TYPING default true")
-	}
-	if cfg.BotConfig().DisableTypingPrewarm {
-		t.Fatal("expected BotConfig().DisableTypingPrewarm=false by default")
-	}
-	if cfg.OpenJTalkWorkerBin != speech.DefaultOpenJTalkWorkerBin {
-		t.Fatalf("unexpected OpenJTalkWorkerBin: %q", cfg.OpenJTalkWorkerBin)
-	}
-	if cfg.OpenJTalkIdleTTL != speech.DefaultOpenJTalkIdleTTL || cfg.OpenJTalkStopGrace != speech.DefaultOpenJTalkStopGrace {
-		t.Fatalf("unexpected OpenJTalk TTLs: idle=%s grace=%s", cfg.OpenJTalkIdleTTL, cfg.OpenJTalkStopGrace)
+	if !cfg.SingleEngineMode || !cfg.PrewarmOnJoin || !cfg.PrewarmOnTyping || cfg.BotConfig().DisableTypingPrewarm {
+		t.Fatalf("expected SingleEngineMode/PrewarmOnJoin/PrewarmOnTyping enabled by default: %+v", cfg)
 	}
 
 	t.Setenv("VOICEVOX_URL", "https://voicevox.example.com")

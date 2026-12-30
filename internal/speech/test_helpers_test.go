@@ -20,6 +20,7 @@ import (
 	"time"
 
 	"github.com/disgoorg/disgo/voice"
+	"github.com/disgoorg/godave"
 	"github.com/disgoorg/snowflake/v2"
 )
 
@@ -122,6 +123,11 @@ func runTestUDSHelper(cfg testUDSHelperConfig) {
 		go func() {
 			_, _ = io.ReadAll(os.Stdin)
 			draining.Store(true)
+			if delayStr := strings.TrimSpace(os.Getenv("TEST_VV_STDIN_DELAY_MS")); delayStr != "" {
+				if ms, err := strconv.Atoi(delayStr); err == nil && ms > 0 {
+					time.Sleep(time.Duration(ms) * time.Millisecond)
+				}
+			}
 			triggerStop()
 		}()
 	}
@@ -667,4 +673,58 @@ func (m *mockOpusRescaler) RescaleOpusMono(_ []byte, sampleRate int, gainRatio f
 	out.Write(hdr[:])
 	out.Write(frame)
 	return out.Bytes(), nil
+}
+
+type stubDaveReady struct {
+	godave.Session
+}
+
+func (stubDaveReady) Ready() bool { return true }
+
+type recordingUDP struct {
+	voice.UDPConn
+	mu     sync.Mutex
+	writes [][]byte
+}
+
+func (u *recordingUDP) Write(p []byte) (int, error) {
+	u.mu.Lock()
+	u.writes = append(u.writes, append([]byte(nil), p...))
+	u.mu.Unlock()
+	return len(p), nil
+}
+
+type stubSenderConn struct {
+	voice.Conn
+	gw          voice.Gateway
+	dave        godave.Session
+	udp         voice.UDPConn
+	speakingFn  func(voice.SpeakingFlags) error
+	mu          sync.Mutex
+	speakingLog []voice.SpeakingFlags
+}
+
+func (c *stubSenderConn) DAVE() godave.Session   { return c.dave }
+func (c *stubSenderConn) UDP() voice.UDPConn     { return c.udp }
+func (c *stubSenderConn) Gateway() voice.Gateway { return c.gw }
+func (c *stubSenderConn) SetSpeaking(_ context.Context, flags voice.SpeakingFlags) error {
+	if c.speakingFn != nil {
+		if err := c.speakingFn(flags); err != nil {
+			return err
+		}
+	}
+	c.mu.Lock()
+	c.speakingLog = append(c.speakingLog, flags)
+	c.mu.Unlock()
+	return nil
+}
+
+type callbackProvider struct {
+	name string
+	fn   func(ctx context.Context, req SynthesisRequest) ([]byte, error)
+}
+
+func (c *callbackProvider) Name() string { return c.name }
+func (c *callbackProvider) SynthesizeRaw(ctx context.Context, req SynthesisRequest) ([]byte, error) {
+	return c.fn(ctx, req)
 }

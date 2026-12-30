@@ -46,7 +46,15 @@ func (s *udsProcessSupervisor) ScheduleStop() {
 	gen := s.stopTimerGen
 	if s.stopTimer != nil {
 		s.stopTimer.Stop()
+		s.stopTimer = nil
 	}
+	if s.state == StateStopped && s.proc == nil && s.starting == nil {
+		// Sleep-Safe: avoid allocating a background timer while stopped, while still remembering
+		// the grace deadline in case an in-flight prewarm starts immediately after /leave.
+		s.stopPendingUntil = s.nowFn().Add(s.spec.stopGrace)
+		return
+	}
+	s.stopPendingUntil = time.Time{}
 	s.stopTimer = time.AfterFunc(s.spec.stopGrace, func() {
 		s.executeScheduledStop(gen)
 	})
@@ -80,6 +88,7 @@ func (s *udsProcessSupervisor) TryStopIfRunning(ctx context.Context) bool {
 
 func (s *udsProcessSupervisor) cancelStopTimerLocked() {
 	s.stopTimerGen++
+	s.stopPendingUntil = time.Time{}
 	if s.stopTimer != nil {
 		s.stopTimer.Stop()
 		s.stopTimer = nil

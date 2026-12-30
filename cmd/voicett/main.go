@@ -106,11 +106,16 @@ func runServer() error {
 		if err != nil {
 			return fmt.Errorf("init studio delegation verifier: %w", err)
 		}
+		var sharedJWKSCache *oidc.JWKSCache
+		if oidcVerifier != nil {
+			sharedJWKSCache = oidcVerifier.JWKSCache()
+		}
 		studioOIDCVerifier, err = oidc.NewVerifier(oidc.Config{
 			Issuer:          cfg.OIDCIssuer,
 			Audience:        cfg.StudioOIDCAudience,
 			JWKSURL:         cfg.OIDCJWKSURL,
 			AllowedSubjects: cfg.StudioOIDCAllowedSubjects,
+			JWKSCache:       sharedJWKSCache,
 		})
 		if err != nil {
 			return fmt.Errorf("init studio oidc verifier: %w", err)
@@ -119,13 +124,15 @@ func runServer() error {
 			slog.String("audience", cfg.StudioOIDCAudience),
 			slog.Int("delegation_keys", len(parsedKeys)),
 		)
-		go func(v *oidc.Verifier) {
-			wCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
-			defer cancel()
-			if err := v.Warmup(wCtx); err != nil {
-				logger.Warn("initial studio oidc jwks warmup failed; will retry on demand", slog.Any("err", err))
-			}
-		}(studioOIDCVerifier)
+		if sharedJWKSCache == nil {
+			go func(v *oidc.Verifier) {
+				wCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+				defer cancel()
+				if err := v.Warmup(wCtx); err != nil {
+					logger.Warn("initial studio oidc jwks warmup failed; will retry on demand", slog.Any("err", err))
+				}
+			}(studioOIDCVerifier)
+		}
 	}
 
 	var sup *supervisor.Supervisor
@@ -155,6 +162,7 @@ func runServer() error {
 		logger,
 	)
 	httpMod.SetHandlers(buildServerHandlers(voiceBot))
+	voiceBot.SetAdminCacheInvalidator(httpMod.InvalidateAdminCache)
 	if secTracker := voiceBot.SecurityTracker(); secTracker != nil {
 		secTracker.SetBootID(httpMod.BootID())
 		httpMod.SetSecurityTracker(secTracker)
@@ -199,187 +207,128 @@ func runServer() error {
 
 func buildServerHandlers(voiceBot *bot.Bot) server.Handlers {
 	return server.Handlers{
-		Telemetry:       adminNoArg(voiceBot.TelemetrySnapshot),
-		AdminOwners:     adminNoArg(voiceBot.AdminOwnersSnapshot),
-		AdminOverview:   adminNoArg(voiceBot.AdminOverviewSnapshot),
-		AdminTimeSeries: adminArg1(voiceBot.AdminTimeSeriesSnapshot),
-		AdminGuilds:     adminArg2(voiceBot.AdminGuildsSnapshot),
-		AdminActivity:   adminArg1(voiceBot.AdminDailyActivitySnapshot),
-		AdminSecurity:   adminNoArg(voiceBot.AdminSecuritySnapshot),
+		Telemetry:       adapt0(voiceBot.TelemetrySnapshot),
+		AdminOwners:     adapt0(voiceBot.AdminOwnersSnapshot),
+		AdminOverview:   adapt0(voiceBot.AdminOverviewSnapshot),
+		AdminTimeSeries: adapt1(voiceBot.AdminTimeSeriesSnapshot),
+		AdminGuilds:     adapt2(voiceBot.AdminGuildsSnapshot),
+		AdminActivity:   adapt1(voiceBot.AdminDailyActivitySnapshot),
+		AdminSecurity:   adapt0(voiceBot.AdminSecuritySnapshot),
 
-		AdminFeedbackList:   adminArg2(voiceBot.AdminListFeedback),
-		AdminFeedbackUpdate: adminArg2(voiceBot.AdminUpdateFeedbackStatus),
+		AdminFeedbackList:   adapt2(voiceBot.AdminListFeedback),
+		AdminFeedbackUpdate: adapt2(voiceBot.AdminUpdateFeedbackStatus),
 
-		AdminChangelogList:         adminArg2(voiceBot.AdminListChangelog),
-		AdminChangelogCreate:       adminJSONBody(voiceBot.AdminCreateChangelog),
-		AdminChangelogUpsertBySlug: adminKeyJSONBody(voiceBot.AdminUpsertChangelogBySlug),
-		AdminChangelogUpdate:       adminKeyJSONBody(voiceBot.AdminUpdateChangelog),
-		AdminChangelogSyncDiscord:  adminArg1(voiceBot.AdminSyncChangelogDiscord),
-		AdminChangelogDraftFailure: adminJSONBody(voiceBot.AdminNotifyChangelogDraftFailure),
-		AdminChangelogDelete:       adminArg1(voiceBot.AdminDeleteChangelog),
+		AdminChangelogList:         adapt2(voiceBot.AdminListChangelog),
+		AdminChangelogCreate:       adaptJSON0(voiceBot.AdminCreateChangelog),
+		AdminChangelogUpsertBySlug: adaptJSON1(voiceBot.AdminUpsertChangelogBySlug),
+		AdminChangelogUpdate:       adaptJSON1(voiceBot.AdminUpdateChangelog),
+		AdminChangelogSyncDiscord:  adapt1(voiceBot.AdminSyncChangelogDiscord),
+		AdminChangelogDraftFailure: adaptJSON0(voiceBot.AdminNotifyChangelogDraftFailure),
+		AdminChangelogDelete:       adapt1(voiceBot.AdminDeleteChangelog),
 
-		AdminOfficialServerGet:        adminArg2(voiceBot.AdminGetOfficialServer),
-		AdminOfficialServerUpdate:     adminKeyJSONBody(voiceBot.AdminUpdateOfficialServer),
-		AdminOfficialServerReset:      adminArg1(voiceBot.AdminResetOfficialServer),
-		AdminOfficialServerTestReview: adminNoArg(voiceBot.AdminTestOfficialReviewChannel),
+		AdminOfficialServerGet:        adapt2(voiceBot.AdminGetOfficialServer),
+		AdminOfficialServerUpdate:     adaptJSON1(voiceBot.AdminUpdateOfficialServer),
+		AdminOfficialServerReset:      adapt1(voiceBot.AdminResetOfficialServer),
+		AdminOfficialServerTestReview: adapt0(voiceBot.AdminTestOfficialReviewChannel),
 
-		AdminPresenceGet:    adminNoArg(voiceBot.AdminGetPresence),
-		AdminPresenceUpdate: adminJSONBody(voiceBot.AdminUpdatePresence),
-		AdminPresenceReset:  adminNoArg(voiceBot.AdminResetPresence),
+		AdminPresenceGet:    adapt0(voiceBot.AdminGetPresence),
+		AdminPresenceUpdate: adaptJSON0(voiceBot.AdminUpdatePresence),
+		AdminPresenceReset:  adapt0(voiceBot.AdminResetPresence),
 
-		AdminFlagsList:   adminNoArg(voiceBot.AdminListFeatureFlags),
-		AdminFlagsUpdate: adminKeyJSONBody(voiceBot.AdminUpdateFeatureFlag),
-		AdminFlagsReset:  adminArg1(voiceBot.AdminResetFeatureFlag),
+		AdminFlagsList:   adapt0(voiceBot.AdminListFeatureFlags),
+		AdminFlagsUpdate: adaptJSON1(voiceBot.AdminUpdateFeatureFlag),
+		AdminFlagsReset:  adapt1(voiceBot.AdminResetFeatureFlag),
 
-		StudioWorkspacesList:     studioNoArg(voiceBot.StudioListWorkspaces),
-		StudioWorkspacesCreate:   studioJSONBody(voiceBot.StudioCreateWorkspace),
-		StudioWorkspaceGet:       studioArg1(voiceBot.StudioGetWorkspace),
-		StudioWorkspaceUpdate:    studioKeyJSONBody(voiceBot.StudioUpdateWorkspace),
-		StudioWorkspaceDelete:    studioArg1(voiceBot.StudioDeleteWorkspace),
-		StudioSessionsList:       studioArg1(voiceBot.StudioListSessions),
-		StudioSessionsCreate:     studioKeyJSONBody(voiceBot.StudioCreateSession),
-		StudioSessionUpdate:      studioKey2JSONBody(voiceBot.StudioUpdateSession),
-		StudioSessionDelete:      studioArg2(voiceBot.StudioDeleteSession),
-		StudioSessionRotateToken: studioArg2(voiceBot.StudioRotateSessionToken),
-		StudioBindingsList:       studioArg1(voiceBot.StudioListBindings),
-		StudioBindingsUpsert:     studioKeyJSONBody(voiceBot.StudioUpsertBinding),
-		StudioBindingsDelete:     studioArg2(voiceBot.StudioDeleteBinding),
-		StudioDictList:           studioArg1(voiceBot.StudioListDict),
-		StudioDictUpsert:         studioKeyJSONBody(voiceBot.StudioUpsertDict),
-		StudioDictDelete:         studioArg2(voiceBot.StudioDeleteDict),
-		StudioWorkspaceStatus:    studioArg1(voiceBot.StudioWorkspaceStatus),
+		StudioWorkspacesList:     adapt1(voiceBot.StudioListWorkspaces),
+		StudioWorkspacesCreate:   adaptJSON1(voiceBot.StudioCreateWorkspace),
+		StudioWorkspaceGet:       adapt2(voiceBot.StudioGetWorkspace),
+		StudioWorkspaceUpdate:    adaptJSON2(voiceBot.StudioUpdateWorkspace),
+		StudioWorkspaceDelete:    adapt2(voiceBot.StudioDeleteWorkspace),
+		StudioSessionsList:       adapt2(voiceBot.StudioListSessions),
+		StudioSessionsCreate:     adaptJSON2(voiceBot.StudioCreateSession),
+		StudioSessionUpdate:      adaptJSON3(voiceBot.StudioUpdateSession),
+		StudioSessionDelete:      adapt3(voiceBot.StudioDeleteSession),
+		StudioSessionRotateToken: adapt3(voiceBot.StudioRotateSessionToken),
+		StudioBindingsList:       adapt2(voiceBot.StudioListBindings),
+		StudioBindingsUpsert:     adaptJSON2(voiceBot.StudioUpsertBinding),
+		StudioBindingsDelete:     adapt3(voiceBot.StudioDeleteBinding),
+		StudioDictList:           adapt2(voiceBot.StudioListDict),
+		StudioDictUpsert:         adaptJSON2(voiceBot.StudioUpsertDict),
+		StudioDictDelete:         adapt3(voiceBot.StudioDeleteDict),
+		StudioWorkspaceStatus:    adapt2(voiceBot.StudioWorkspaceStatus),
 
 		OBSWebSocket: voiceBot.OBSHub().ServeHTTP,
 	}
 }
 
-func studioNoArg[Res any](fn func(context.Context, oidc.StudioActorClaims) (Res, error)) func(context.Context, oidc.StudioActorClaims) (any, error) {
-	return func(ctx context.Context, actor oidc.StudioActorClaims) (any, error) {
-		res, err := fn(ctx, actor)
-		if err != nil {
-			return nil, mapBotAdminError(err)
-		}
-		return res, nil
+func adaptResult[Res any](res Res, err error) (any, error) {
+	if err != nil {
+		return nil, mapBotAdminError(err)
 	}
+	return res, nil
 }
 
-func studioArg1[A, Res any](fn func(context.Context, oidc.StudioActorClaims, A) (Res, error)) func(context.Context, oidc.StudioActorClaims, A) (any, error) {
-	return func(ctx context.Context, actor oidc.StudioActorClaims, a A) (any, error) {
-		res, err := fn(ctx, actor, a)
-		if err != nil {
-			return nil, mapBotAdminError(err)
-		}
-		return res, nil
+func decodeJSONPayload[Req any](raw []byte) (Req, error) {
+	var req Req
+	if err := json.Unmarshal(raw, &req); err != nil {
+		return req, cleanServerError{sentinel: server.ErrBadRequest, message: "invalid JSON payload"}
 	}
+	return req, nil
 }
 
-func studioArg2[A, B, Res any](fn func(context.Context, oidc.StudioActorClaims, A, B) (Res, error)) func(context.Context, oidc.StudioActorClaims, A, B) (any, error) {
-	return func(ctx context.Context, actor oidc.StudioActorClaims, a A, b B) (any, error) {
-		res, err := fn(ctx, actor, a, b)
-		if err != nil {
-			return nil, mapBotAdminError(err)
-		}
-		return res, nil
-	}
+func adapt0[Res any](fn func(context.Context) (Res, error)) func(context.Context) (any, error) {
+	return func(ctx context.Context) (any, error) { return adaptResult(fn(ctx)) }
 }
 
-func studioJSONBody[Req, Res any](fn func(context.Context, oidc.StudioActorClaims, Req) (Res, error)) func(context.Context, oidc.StudioActorClaims, []byte) (any, error) {
-	return func(ctx context.Context, actor oidc.StudioActorClaims, raw []byte) (any, error) {
-		var req Req
-		if err := json.Unmarshal(raw, &req); err != nil {
-			return nil, cleanServerError{sentinel: server.ErrBadRequest, message: "invalid JSON payload"}
-		}
-		res, err := fn(ctx, actor, req)
-		if err != nil {
-			return nil, mapBotAdminError(err)
-		}
-		return res, nil
-	}
+func adapt1[A, Res any](fn func(context.Context, A) (Res, error)) func(context.Context, A) (any, error) {
+	return func(ctx context.Context, a A) (any, error) { return adaptResult(fn(ctx, a)) }
 }
 
-func studioKeyJSONBody[K, Req, Res any](fn func(context.Context, oidc.StudioActorClaims, K, Req) (Res, error)) func(context.Context, oidc.StudioActorClaims, K, []byte) (any, error) {
-	return func(ctx context.Context, actor oidc.StudioActorClaims, key K, raw []byte) (any, error) {
-		var req Req
-		if err := json.Unmarshal(raw, &req); err != nil {
-			return nil, cleanServerError{sentinel: server.ErrBadRequest, message: "invalid JSON payload"}
-		}
-		res, err := fn(ctx, actor, key, req)
-		if err != nil {
-			return nil, mapBotAdminError(err)
-		}
-		return res, nil
-	}
+func adapt2[A, B, Res any](fn func(context.Context, A, B) (Res, error)) func(context.Context, A, B) (any, error) {
+	return func(ctx context.Context, a A, b B) (any, error) { return adaptResult(fn(ctx, a, b)) }
 }
 
-func studioKey2JSONBody[K1, K2, Req, Res any](fn func(context.Context, oidc.StudioActorClaims, K1, K2, Req) (Res, error)) func(context.Context, oidc.StudioActorClaims, K1, K2, []byte) (any, error) {
-	return func(ctx context.Context, actor oidc.StudioActorClaims, k1 K1, k2 K2, raw []byte) (any, error) {
-		var req Req
-		if err := json.Unmarshal(raw, &req); err != nil {
-			return nil, cleanServerError{sentinel: server.ErrBadRequest, message: "invalid JSON payload"}
-		}
-		res, err := fn(ctx, actor, k1, k2, req)
-		if err != nil {
-			return nil, mapBotAdminError(err)
-		}
-		return res, nil
-	}
+func adapt3[A, B, C, Res any](fn func(context.Context, A, B, C) (Res, error)) func(context.Context, A, B, C) (any, error) {
+	return func(ctx context.Context, a A, b B, c C) (any, error) { return adaptResult(fn(ctx, a, b, c)) }
 }
 
-func adminNoArg[Res any](fn func(context.Context) (Res, error)) func(context.Context) (any, error) {
-	return func(ctx context.Context) (any, error) {
-		res, err := fn(ctx)
-		if err != nil {
-			return nil, mapBotAdminError(err)
-		}
-		return res, nil
-	}
-}
-
-func adminArg1[A, Res any](fn func(context.Context, A) (Res, error)) func(context.Context, A) (any, error) {
-	return func(ctx context.Context, a A) (any, error) {
-		res, err := fn(ctx, a)
-		if err != nil {
-			return nil, mapBotAdminError(err)
-		}
-		return res, nil
-	}
-}
-
-func adminArg2[A, B, Res any](fn func(context.Context, A, B) (Res, error)) func(context.Context, A, B) (any, error) {
-	return func(ctx context.Context, a A, b B) (any, error) {
-		res, err := fn(ctx, a, b)
-		if err != nil {
-			return nil, mapBotAdminError(err)
-		}
-		return res, nil
-	}
-}
-
-func adminJSONBody[Req, Res any](fn func(context.Context, Req) (Res, error)) func(context.Context, []byte) (any, error) {
+func adaptJSON0[Req, Res any](fn func(context.Context, Req) (Res, error)) func(context.Context, []byte) (any, error) {
 	return func(ctx context.Context, raw []byte) (any, error) {
-		var req Req
-		if err := json.Unmarshal(raw, &req); err != nil {
-			return nil, cleanServerError{sentinel: server.ErrBadRequest, message: "invalid JSON payload"}
-		}
-		res, err := fn(ctx, req)
+		req, err := decodeJSONPayload[Req](raw)
 		if err != nil {
-			return nil, mapBotAdminError(err)
+			return nil, err
 		}
-		return res, nil
+		return adaptResult(fn(ctx, req))
 	}
 }
 
-func adminKeyJSONBody[K, Req, Res any](fn func(context.Context, K, Req) (Res, error)) func(context.Context, K, []byte) (any, error) {
-	return func(ctx context.Context, key K, raw []byte) (any, error) {
-		var req Req
-		if err := json.Unmarshal(raw, &req); err != nil {
-			return nil, cleanServerError{sentinel: server.ErrBadRequest, message: "invalid JSON payload"}
-		}
-		res, err := fn(ctx, key, req)
+func adaptJSON1[A, Req, Res any](fn func(context.Context, A, Req) (Res, error)) func(context.Context, A, []byte) (any, error) {
+	return func(ctx context.Context, a A, raw []byte) (any, error) {
+		req, err := decodeJSONPayload[Req](raw)
 		if err != nil {
-			return nil, mapBotAdminError(err)
+			return nil, err
 		}
-		return res, nil
+		return adaptResult(fn(ctx, a, req))
+	}
+}
+
+func adaptJSON2[A, B, Req, Res any](fn func(context.Context, A, B, Req) (Res, error)) func(context.Context, A, B, []byte) (any, error) {
+	return func(ctx context.Context, a A, b B, raw []byte) (any, error) {
+		req, err := decodeJSONPayload[Req](raw)
+		if err != nil {
+			return nil, err
+		}
+		return adaptResult(fn(ctx, a, b, req))
+	}
+}
+
+func adaptJSON3[A, B, C, Req, Res any](fn func(context.Context, A, B, C, Req) (Res, error)) func(context.Context, A, B, C, []byte) (any, error) {
+	return func(ctx context.Context, a A, b B, c C, raw []byte) (any, error) {
+		req, err := decodeJSONPayload[Req](raw)
+		if err != nil {
+			return nil, err
+		}
+		return adaptResult(fn(ctx, a, b, c, req))
 	}
 }
 
@@ -397,10 +346,11 @@ func mapBotAdminError(err error) error {
 		return cleanServerError{sentinel: server.ErrConflict, message: err.Error()}
 	case errors.Is(err, bot.ErrPresenceRateLimited):
 		return cleanServerError{sentinel: server.ErrTooManyRequests, message: err.Error()}
+	case errors.Is(err, bot.ErrOfficialServerUnavailable):
+		return cleanServerError{sentinel: server.ErrServiceUnavailable, message: err.Error()}
 	case errors.Is(err, bot.ErrInvalidFeedbackStatus),
 		errors.Is(err, bot.ErrChangelogBadRequest),
 		errors.Is(err, bot.ErrOfficialServerBadRequest),
-		errors.Is(err, bot.ErrOfficialServerUnavailable),
 		errors.Is(err, bot.ErrPresenceBadRequest),
 		errors.Is(err, bot.ErrFeatureFlagBadRequest),
 		errors.Is(err, bot.ErrStudioBadRequest):

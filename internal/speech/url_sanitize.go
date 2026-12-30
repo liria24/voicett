@@ -753,6 +753,9 @@ func scanHostLabels(s string, start int, schemed bool) (hostEnd, lastLabelStart,
 		}
 		// Reject label with leading or trailing hyphen.
 		if s[lStart] == '-' || s[pos-1] == '-' {
+			if !schemed {
+				return 0, 0, 0, 0, pos, false, false, false
+			}
 			return 0, 0, 0, 0, 0, false, false, false
 		}
 		// Reject bare domain containing '@' right after a label (email address like user@example.com).

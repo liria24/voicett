@@ -146,13 +146,35 @@ func (s *readyOpusStream) LastUpstreamProgressUnixNano() int64 {
 	return s.startedAt
 }
 
+// OpusFrameWaiter is optionally implemented by OpusStream types to block until the next unread
+// frame is buffered (or the stream finishes/errors) without polling timers.
+type OpusFrameWaiter interface {
+	WaitNextFrame(ctx context.Context) error
+}
+
+func (s *readyOpusStream) WaitNextFrame(ctx context.Context) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	s.mu.Lock()
+	closed := s.closed
+	s.mu.Unlock()
+	if closed {
+		return context.Canceled
+	}
+	return nil
+}
+
 func (s *readyOpusStream) Close() {
 	s.mu.Lock()
 	s.closed = true
 	s.mu.Unlock()
 }
 
-var _ OpusStream = (*readyOpusStream)(nil)
+var (
+	_ OpusStream      = (*readyOpusStream)(nil)
+	_ OpusFrameWaiter = (*readyOpusStream)(nil)
+)
 
 // streamFlight coalesces concurrent synthesis misses into a single backend flight whose frames
 // are stored in a single flat LE32 []byte buffer so concurrent guild readers can stream live
@@ -581,6 +603,50 @@ func (r *flightStreamReader) LastUpstreamProgressUnixNano() int64 {
 	return r.flight.lastProgressNano.Load()
 }
 
+func (r *flightStreamReader) WaitNextFrame(ctx context.Context) error {
+	for {
+		if r.closed.Load() {
+			return context.Canceled
+		}
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+
+		r.mu.Lock()
+		offset := r.offset
+		r.mu.Unlock()
+
+		f := r.flight
+		f.mu.Lock()
+		hasUnread := offset < len(f.raw)
+		done := f.doneClosed
+		err := f.err
+		var notifyCh <-chan struct{}
+		if !hasUnread && !done {
+			notifyCh = f.waitChLocked()
+		}
+		f.mu.Unlock()
+
+		if hasUnread {
+			return nil
+		}
+		if done {
+			if err != nil {
+				return err
+			}
+			return nil
+		}
+
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-r.closedCh:
+			return context.Canceled
+		case <-notifyCh:
+		}
+	}
+}
+
 func (r *flightStreamReader) Close() {
 	r.closeOnce.Do(func() {
 		r.closed.Store(true)
@@ -610,7 +676,10 @@ func (r *flightStreamReader) Close() {
 	})
 }
 
-var _ OpusStream = (*flightStreamReader)(nil)
+var (
+	_ OpusStream      = (*flightStreamReader)(nil)
+	_ OpusFrameWaiter = (*flightStreamReader)(nil)
+)
 
 // rescaledFlightStream wraps a canonical vol100 streamFlight for non-100% guilds so
 // Router.SynthesizeStream never blocks synchronously before returning an OpusStream.
@@ -800,6 +869,10 @@ func (s *rescaledFlightStream) LastUpstreamProgressUnixNano() int64 {
 	return s.lastProgress.Load()
 }
 
+func (s *rescaledFlightStream) WaitNextFrame(ctx context.Context) error {
+	return s.WaitPrebuffer(ctx, 1)
+}
+
 func (s *rescaledFlightStream) Close() {
 	s.closeOnce.Do(func() {
 		s.closed.Store(true)
@@ -820,7 +893,10 @@ func (s *rescaledFlightStream) Close() {
 	})
 }
 
-var _ OpusStream = (*rescaledFlightStream)(nil)
+var (
+	_ OpusStream      = (*rescaledFlightStream)(nil)
+	_ OpusFrameWaiter = (*rescaledFlightStream)(nil)
+)
 
 type rawLE32ChunkDrainer interface {
 	drainRawLE32() (chunk []byte, done bool, waitCh <-chan struct{}, err error)
@@ -857,6 +933,7 @@ type streamingRescaleStream struct {
 	mu            sync.Mutex
 	stopAfterFunc func() bool
 	rescaler      OpusFrameRescaler
+	notifyCh      chan struct{}
 	outRaw        []byte
 	outOffset     int
 	outFrames     int
@@ -920,6 +997,20 @@ func (s *streamingRescaleStream) finishPumpAndCloseRescaler() {
 	}
 }
 
+func (s *streamingRescaleStream) waitChLocked() <-chan struct{} {
+	if s.notifyCh == nil {
+		s.notifyCh = make(chan struct{})
+	}
+	return s.notifyCh
+}
+
+func (s *streamingRescaleStream) broadcastLocked() {
+	if s.notifyCh != nil {
+		close(s.notifyCh)
+		s.notifyCh = nil
+	}
+}
+
 func (s *streamingRescaleStream) pumpBatchOnce(drainer rawLE32ChunkDrainer, batchRescaler chunkOpusFrameRescaler) (<-chan struct{}, bool) {
 	if s.closed.Load() {
 		return nil, true
@@ -938,9 +1029,13 @@ func (s *streamingRescaleStream) pumpBatchOnce(drainer rawLE32ChunkDrainer, batc
 		}
 		if rErr != nil {
 			s.rescaleErr = rErr
+			s.broadcastLocked()
 			s.mu.Unlock()
 			s.reportRescaleError(rErr)
 			return nil, true
+		}
+		if len(rescaled) > 0 {
+			s.broadcastLocked()
 		}
 		s.mu.Unlock()
 		return nil, false
@@ -948,6 +1043,7 @@ func (s *streamingRescaleStream) pumpBatchOnce(drainer rawLE32ChunkDrainer, batc
 	if upErr != nil {
 		s.mu.Lock()
 		s.rescaleErr = upErr
+		s.broadcastLocked()
 		s.mu.Unlock()
 		s.follower.record(upErr, nil, 0)
 		return nil, true
@@ -958,6 +1054,7 @@ func (s *streamingRescaleStream) pumpBatchOnce(drainer rawLE32ChunkDrainer, batc
 		s.flushed = true
 		if fErr != nil {
 			s.rescaleErr = fErr
+			s.broadcastLocked()
 			s.mu.Unlock()
 			s.reportRescaleError(fErr)
 			return nil, true
@@ -966,6 +1063,7 @@ func (s *streamingRescaleStream) pumpBatchOnce(drainer rawLE32ChunkDrainer, batc
 			s.outRaw = appendLE32OpusFrame(s.outRaw, flushedPkt)
 			s.outFrames++
 		}
+		s.broadcastLocked()
 		s.mu.Unlock()
 		return nil, true
 	}
@@ -1011,7 +1109,6 @@ func (s *streamingRescaleStream) WaitPrebuffer(ctx context.Context, minFrames in
 		}
 		return err
 	}
-	s.committed.Store(true)
 
 	drainer, okDrain := s.inner.(rawLE32ChunkDrainer)
 	s.mu.Lock()
@@ -1036,9 +1133,16 @@ func (s *streamingRescaleStream) WaitPrebuffer(ctx context.Context, minFrames in
 			}
 		}
 	}
+	s.mu.Lock()
+	rErr := s.rescaleErr
+	s.mu.Unlock()
+	if rErr != nil {
+		return rErr
+	}
 	if s.closed.Load() {
 		return context.Canceled
 	}
+	s.committed.Store(true)
 	return nil
 }
 
@@ -1182,6 +1286,40 @@ func (s *streamingRescaleStream) LastUpstreamProgressUnixNano() int64 {
 	return s.inner.LastUpstreamProgressUnixNano()
 }
 
+func (s *streamingRescaleStream) WaitNextFrame(ctx context.Context) error {
+	for {
+		if s.closed.Load() {
+			return context.Canceled
+		}
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		s.mu.Lock()
+		if s.outOffset < len(s.outRaw) || s.flushed || s.rescaleErr != nil {
+			err := s.rescaleErr
+			s.mu.Unlock()
+			return err
+		}
+		if !s.pumpStarted {
+			s.mu.Unlock()
+			if w, ok := s.inner.(OpusFrameWaiter); ok {
+				return w.WaitNextFrame(ctx)
+			}
+			return s.inner.WaitPrebuffer(ctx, 1)
+		}
+		notifyCh := s.waitChLocked()
+		s.mu.Unlock()
+
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-s.closedCh:
+			return context.Canceled
+		case <-notifyCh:
+		}
+	}
+}
+
 func (s *streamingRescaleStream) Close() {
 	s.closeOnce.Do(func() {
 		s.closed.Store(true)
@@ -1191,6 +1329,7 @@ func (s *streamingRescaleStream) Close() {
 		s.stopAfterFunc = nil
 		s.outRaw = nil
 		s.outOffset = 0
+		s.broadcastLocked()
 		var rescaler OpusFrameRescaler
 		if !s.pumpRunning {
 			rescaler = s.rescaler
@@ -1219,5 +1358,8 @@ func (s *streamingRescaleStream) Close() {
 	})
 }
 
-var _ OpusStream = (*streamingRescaleStream)(nil)
-var _ bufferedFrameCounter = (*streamingRescaleStream)(nil)
+var (
+	_ OpusStream           = (*streamingRescaleStream)(nil)
+	_ OpusFrameWaiter      = (*streamingRescaleStream)(nil)
+	_ bufferedFrameCounter = (*streamingRescaleStream)(nil)
+)

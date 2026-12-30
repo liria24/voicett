@@ -166,6 +166,7 @@ func (b *Bot) submitFeedback(
 		return store.FeedbackEntry{}, "", err
 	}
 
+	b.invalidateAdminCache("feedback:")
 	b.security.RecordFeedbackSubmitted(saved.ID)
 	b.logger.Info("received user feedback",
 		slog.Int64("feedback_id", saved.ID),

@@ -172,13 +172,20 @@ func TestGCTunerSmallScaleIdleAndBurstTransitions(t *testing.T) {
 		t.Fatalf("expected boost to 400 at 2 VCs, got %v", calls)
 	}
 
-	// OnIdle -> restores to 100.
-	tuner.OnIdle()
+	// Dropping 2 -> 1 VC restores GOGC to 100 so small-scale memory doesn't stay stuck at 400%.
+	tuner.OnSessionsChanged(1)
 	if len(calls) != 2 || calls[1] != 100 {
-		t.Fatalf("expected restore to 100 on idle, got %v", calls)
+		t.Fatalf("expected restore to 100 when dropping 2 -> 1 VC, got %v", calls)
 	}
 
-	// High Gateway event rate (>=100 eps) boosts even at 0 VCs.
+	// Re-boost via 2 VCs then OnIdle -> restores to 100.
+	tuner.OnSessionsChanged(2)
+	tuner.OnIdle()
+	if len(calls) != 4 || calls[2] != 400 || calls[3] != 100 {
+		t.Fatalf("expected boost(400) + OnIdle restore(100), got %v", calls)
+	}
+
+	// High Gateway event rate at 0 VCs (e.g. startup GUILD_CREATE storm) must NOT boost GOGC (Sleep-Safe).
 	for i := 0; i < 256; i++ {
 		tuner.ObserveEvent()
 	}
@@ -186,17 +193,28 @@ func TestGCTunerSmallScaleIdleAndBurstTransitions(t *testing.T) {
 	for i := 0; i < 256; i++ {
 		tuner.ObserveEvent()
 	}
-	if len(calls) != 3 || calls[2] != 400 {
-		t.Fatalf("expected burst event rate to boost GOGC to 400, got %v", calls)
+	if len(calls) != 4 {
+		t.Fatalf("expected 0-VC event burst NOT to boost GOGC, got %v", calls)
 	}
 
-	// Quiet period (<25 eps at 0 VCs) restores to 100.
+	// High Gateway event rate while at least 1 VC is active boosts to 400, then quiet restores to 100.
+	tuner.OnSessionsChanged(1)
+	for i := 0; i < 256; i++ {
+		tuner.ObserveEvent()
+	}
+	advance(100 * time.Millisecond)
+	for i := 0; i < 256; i++ {
+		tuner.ObserveEvent()
+	}
+	if len(calls) != 5 || calls[4] != 400 {
+		t.Fatalf("expected 1-VC burst event rate to boost GOGC to 400, got %v", calls)
+	}
 	advance(20 * time.Second) // 256 events / 20s = 12.8 eps
 	for i := 0; i < 256; i++ {
 		tuner.ObserveEvent()
 	}
-	if len(calls) != 4 || calls[3] != 100 {
-		t.Fatalf("expected low event rate to restore GOGC to 100, got %v", calls)
+	if len(calls) != 6 || calls[5] != 100 {
+		t.Fatalf("expected low event rate at 1 VC to restore GOGC to 100, got %v", calls)
 	}
 
 	// Disabled tuner (explicit GOGC env) never invokes SetGCPercent.

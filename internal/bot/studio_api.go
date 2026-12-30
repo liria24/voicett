@@ -408,6 +408,21 @@ func (b *Bot) StudioListWorkspaces(ctx context.Context, actor oidc.StudioActorCl
 	return map[string]any{"workspaces": items}, nil
 }
 
+func mapStoreWorkspaceErr(err error, quotaMsg string) error {
+	switch {
+	case errors.Is(err, store.ErrWorkspaceNotFound):
+		return ErrStudioNotFound
+	case errors.Is(err, store.ErrWorkspaceForbidden):
+		return ErrStudioForbidden
+	case errors.Is(err, store.ErrWorkspaceConflict):
+		return fmt.Errorf("%w: source is already bound to another workspace", ErrStudioConflict)
+	case errors.Is(err, store.ErrWorkspaceQuotaExceeded):
+		return fmt.Errorf("%w: %s", ErrStudioConflict, quotaMsg)
+	default:
+		return err
+	}
+}
+
 // StudioCreateWorkspace creates a new livestream workspace owned by actor.Subject.
 func (b *Bot) StudioCreateWorkspace(ctx context.Context, actor oidc.StudioActorClaims, req StudioWorkspaceCreateRequest) (StudioWorkspaceDTO, error) {
 	if b == nil || b.store == nil {
@@ -416,13 +431,6 @@ func (b *Bot) StudioCreateWorkspace(ctx context.Context, actor oidc.StudioActorC
 	sub := strings.TrimSpace(actor.Subject)
 	if sub == "" || actor.WorkspaceID != "" {
 		return StudioWorkspaceDTO{}, ErrStudioForbidden
-	}
-	existing, err := b.store.ListWorkspacesByOwner(ctx, sub)
-	if err != nil {
-		return StudioWorkspaceDTO{}, err
-	}
-	if len(existing) >= maxStudioWorkspacesPerOwner {
-		return StudioWorkspaceDTO{}, fmt.Errorf("%w: workspace limit reached (%d)", ErrStudioConflict, maxStudioWorkspacesPerOwner)
 	}
 
 	kind := strings.ToLower(strings.TrimSpace(req.Kind))
@@ -466,8 +474,8 @@ func (b *Bot) StudioCreateWorkspace(ctx context.Context, actor oidc.StudioActorC
 	if err := validateWorkspaceSettings(&ws); err != nil {
 		return StudioWorkspaceDTO{}, err
 	}
-	if err := b.store.UpsertWorkspace(ctx, ws); err != nil {
-		return StudioWorkspaceDTO{}, err
+	if err := b.store.CreateWorkspaceAtomic(ctx, ws, maxStudioWorkspacesPerOwner); err != nil {
+		return StudioWorkspaceDTO{}, mapStoreWorkspaceErr(err, fmt.Sprintf("workspace limit reached (%d)", maxStudioWorkspacesPerOwner))
 	}
 	return workspaceToDTO(ws), nil
 }
@@ -516,8 +524,8 @@ func (b *Bot) StudioUpdateWorkspace(ctx context.Context, actor oidc.StudioActorC
 	if err := validateWorkspaceSettings(&ws); err != nil {
 		return StudioWorkspaceDTO{}, err
 	}
-	if err := b.store.UpsertWorkspace(ctx, ws); err != nil {
-		return StudioWorkspaceDTO{}, err
+	if err := b.store.UpdateWorkspaceAtomic(ctx, actor.Subject, ws); err != nil {
+		return StudioWorkspaceDTO{}, mapStoreWorkspaceErr(err, "")
 	}
 	b.RefreshWorkspaceStreamSessions(ctx, ws.WorkspaceID, false)
 	return workspaceToDTO(ws), nil
@@ -573,13 +581,6 @@ func (b *Bot) StudioCreateSession(ctx context.Context, actor oidc.StudioActorCla
 	if err != nil {
 		return StudioSessionDTO{}, err
 	}
-	existing, err := b.store.ListStreamSessionsByWorkspace(ctx, ws.WorkspaceID)
-	if err != nil {
-		return StudioSessionDTO{}, err
-	}
-	if len(existing) >= maxStudioSessionsPerWorkspace {
-		return StudioSessionDTO{}, fmt.Errorf("%w: session limit reached (%d)", ErrStudioConflict, maxStudioSessionsPerWorkspace)
-	}
 
 	mode, err := validateSpeakerMode(req.SpeakerMode)
 	if err != nil {
@@ -618,8 +619,8 @@ func (b *Bot) StudioCreateSession(ctx context.Context, actor oidc.StudioActorCla
 		CreditBadgeEnabled: creditBadge,
 		UpdatedAt:          b.nowFn().UTC(),
 	}
-	if err := b.store.UpsertStreamSession(ctx, ss); err != nil {
-		return StudioSessionDTO{}, err
+	if err := b.store.CreateStreamSessionAtomic(ctx, actor.Subject, ss, maxStudioSessionsPerWorkspace); err != nil {
+		return StudioSessionDTO{}, mapStoreWorkspaceErr(err, fmt.Sprintf("session limit reached (%d)", maxStudioSessionsPerWorkspace))
 	}
 	return sessionToDTO(ss, rawToken), nil
 }
@@ -820,51 +821,29 @@ func (b *Bot) StudioUpsertBinding(ctx context.Context, actor oidc.StudioActorCla
 		enabled = *req.Enabled
 	}
 
-	// Enforce single active workspace per external livestream source to prevent cross-tenant hijack
-	// and preserve the max-1-WS/broadcaster invariant (#1).
-	if enabled && role == "source" && (platform == "twitch" || platform == "youtube") {
-		if conflictBind, fErr := b.store.FindWorkspaceByBinding(ctx, platform, externalID, "source"); fErr != nil {
-			return StudioBindingDTO{}, fErr
-		} else if conflictBind != nil && conflictBind.WorkspaceID != ws.WorkspaceID {
-			otherWS, foundOther, oErr := b.store.GetWorkspace(ctx, conflictBind.WorkspaceID)
-			if oErr != nil {
-				return StudioBindingDTO{}, oErr
-			}
-			if foundOther && otherWS.OwnerAccountID != "" && otherWS.OwnerAccountID != actor.Subject {
-				return StudioBindingDTO{}, ErrStudioForbidden
-			}
-			return StudioBindingDTO{}, fmt.Errorf("%w: %s source is already bound to another workspace", ErrStudioConflict, platform)
-		}
-	}
-
-	existing, err := b.store.ListWorkspaceBindings(ctx, ws.WorkspaceID)
-	if err != nil {
-		return StudioBindingDTO{}, err
-	}
-	isUpdate := false
-	for _, ex := range existing {
-		if ex.Platform == platform && ex.ExternalID == externalID && ex.Role == role {
-			isUpdate = true
-			// Preserve an existing BYO api_key when omitted during an unrelated config update.
+	mergeConfig := func(existingConfigJSON string) (string, error) {
+		// Preserve an existing BYO api_key when omitted during an unrelated config update.
+		if cfgObj != nil {
 			if _, hasNewKey := cfgObj["api_key"]; !hasNewKey {
 				var exObj map[string]any
-				if json.Unmarshal([]byte(ex.ConfigJSON), &exObj) == nil {
+				if json.Unmarshal([]byte(existingConfigJSON), &exObj) == nil {
 					if oldKey, ok := exObj["api_key"]; ok {
-						cfgObj["api_key"] = oldKey
-						if merged, mErr := json.Marshal(cfgObj); mErr == nil {
-							cfgJSON = string(merged)
+						mergedObj := make(map[string]any, len(cfgObj)+1)
+						for k, v := range cfgObj {
+							mergedObj[k] = v
+						}
+						mergedObj["api_key"] = oldKey
+						if merged, mErr := json.Marshal(mergedObj); mErr == nil {
+							return string(merged), nil
 						}
 					}
 				}
 			}
-			break
 		}
-	}
-	if !isUpdate && len(existing) >= maxStudioBindingsPerWorkspace {
-		return StudioBindingDTO{}, fmt.Errorf("%w: binding limit reached (%d)", ErrStudioConflict, maxStudioBindingsPerWorkspace)
+		return cfgJSON, nil
 	}
 
-	saved, err := b.store.UpsertWorkspaceBinding(ctx, store.WorkspaceBinding{
+	saved, err := b.store.UpsertWorkspaceBindingAtomic(ctx, actor.Subject, store.WorkspaceBinding{
 		WorkspaceID: ws.WorkspaceID,
 		Platform:    platform,
 		ExternalID:  externalID,
@@ -872,9 +851,12 @@ func (b *Bot) StudioUpsertBinding(ctx context.Context, actor oidc.StudioActorCla
 		Enabled:     enabled,
 		ConfigJSON:  cfgJSON,
 		UpdatedAt:   b.nowFn().UTC(),
-	})
+	}, maxStudioBindingsPerWorkspace, mergeConfig)
 	if err != nil {
-		return StudioBindingDTO{}, err
+		if errors.Is(err, store.ErrWorkspaceConflict) {
+			return StudioBindingDTO{}, fmt.Errorf("%w: %s source is already bound to another workspace", ErrStudioConflict, platform)
+		}
+		return StudioBindingDTO{}, mapStoreWorkspaceErr(err, fmt.Sprintf("binding limit reached (%d)", maxStudioBindingsPerWorkspace))
 	}
 	b.reconcileWorkspaceSources(ctx, ws.WorkspaceID)
 	return bindingToDTO(saved), nil
@@ -929,21 +911,6 @@ func (b *Bot) StudioUpsertDict(ctx context.Context, actor oidc.StudioActorClaims
 		return StudioDictEntryDTO{}, fmt.Errorf("%w: replacement exceeds %d characters", ErrStudioBadRequest, speech.MaxDictReplacementRunes)
 	}
 
-	existing, err := b.store.ListWorkspaceDictEntries(ctx, ws.WorkspaceID)
-	if err != nil {
-		return StudioDictEntryDTO{}, err
-	}
-	isUpdate := false
-	for _, ex := range existing {
-		if ex.Pattern == pattern && ex.IsRegex == req.IsRegex {
-			isUpdate = true
-			break
-		}
-	}
-	if !isUpdate && len(existing) >= speech.MaxDictEntriesPerGuild {
-		return StudioDictEntryDTO{}, fmt.Errorf("%w: dictionary limit reached (%d)", ErrStudioConflict, speech.MaxDictEntriesPerGuild)
-	}
-
 	priority := 100
 	if req.Priority != nil {
 		if *req.Priority < -1000 || *req.Priority > 1000 {
@@ -952,7 +919,7 @@ func (b *Bot) StudioUpsertDict(ctx context.Context, actor oidc.StudioActorClaims
 		priority = *req.Priority
 	}
 
-	saved, err := b.store.UpsertWorkspaceDictEntry(ctx, store.WorkspaceDictEntry{
+	saved, err := b.store.UpsertWorkspaceDictEntryAtomic(ctx, actor.Subject, store.WorkspaceDictEntry{
 		WorkspaceID: ws.WorkspaceID,
 		Pattern:     pattern,
 		IsRegex:     req.IsRegex,
@@ -960,9 +927,9 @@ func (b *Bot) StudioUpsertDict(ctx context.Context, actor oidc.StudioActorClaims
 		Priority:    priority,
 		CreatedBy:   actor.Subject,
 		UpdatedAt:   b.nowFn().UTC(),
-	})
+	}, speech.MaxDictEntriesPerGuild)
 	if err != nil {
-		return StudioDictEntryDTO{}, err
+		return StudioDictEntryDTO{}, mapStoreWorkspaceErr(err, fmt.Sprintf("dictionary limit reached (%d)", speech.MaxDictEntriesPerGuild))
 	}
 	b.RefreshWorkspaceStreamSessions(ctx, ws.WorkspaceID, true)
 	return dictEntryToDTO(saved), nil

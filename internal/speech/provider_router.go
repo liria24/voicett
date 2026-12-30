@@ -544,8 +544,9 @@ func (r *Router) SynthesizeStream(ctx context.Context, req SynthesisRequest) (Op
 	if dec.hit {
 		ready := newReadyOpusStream(dec.cachedBlob, dec.route.start)
 		if dec.hitRescaler != nil {
-			onErr := func(rErr error) {
-				r.telemetry.RecordForGuild(dec.route.guildID, dec.route.norm.Provider, false, rErr, r.nowFn().Sub(dec.route.start).Milliseconds(), nil, nil)
+			// Cache hit request was already counted by resolveCacheOrRoute; only record the rescale error.
+			onErr := func(_ error) {
+				r.telemetry.RecordErrorOnly(dec.route.guildID, dec.route.norm.Provider)
 			}
 			return newStreamingRescaleStream(ctx, ready, dec.hitRescaler, nil, onErr), true, nil
 		}
@@ -588,9 +589,11 @@ func (r *Router) SynthesizeStream(ctx context.Context, req SynthesisRequest) (Op
 	if route.frameRescaler != nil {
 		// Pass nil ctx and nil follower telemetry to inner flightStreamReader so streamingRescaleStream
 		// owns both the single context.AfterFunc and follower outcome reporting without downcasting.
+		// Leader flight already counts the logical request in runStreamFlight, so leader rescale failures
+		// increment only the error counter without double-counting requests.
 		rd := newFlightStreamReader(r, nil, route.flightKey, f, nil)
-		onLeaderErr := func(rErr error) {
-			r.telemetry.RecordForGuild(route.guildID, route.synthReq.Provider, false, rErr, r.nowFn().Sub(route.start).Milliseconds(), nil, nil)
+		onLeaderErr := func(_ error) {
+			r.telemetry.RecordErrorOnly(route.guildID, route.synthReq.Provider)
 		}
 		return newStreamingRescaleStream(ctx, rd, route.frameRescaler, follower, onLeaderErr), joined, nil
 	}
@@ -619,8 +622,8 @@ func (r *Router) hasKnownSegmentL1(cacheKey string) bool {
 
 // trySentenceSplitL1Synthesize implements H6: splits strictly on sentence-terminal boundaries ONLY
 // when at least one segment is already a confirmed L1 cache hit (checked via zero-I/O O(1) prefix
-// hints), synthesizing missed segments independently (warming L1) and joining canonical Opus blobs
-// with 12 DTX silence frames (240ms) between sentences.
+// hints and verified against L1 before synthesizing any missed segments), synthesizing missed
+// segments independently (warming L1) and joining canonical Opus blobs with 12 DTX silence frames.
 func (r *Router) trySentenceSplitL1Synthesize(ctx context.Context, route resolvedRoute) ([]byte, bool, bool, error) {
 	if r.store == nil {
 		return nil, false, false, nil
@@ -653,15 +656,24 @@ func (r *Router) trySentenceSplitL1Synthesize(ctx context.Context, route resolve
 		return nil, false, false, nil
 	}
 
-	blobs := make([][]byte, 0, len(specs))
-	allHits := true
-	anyHit := false
-	for _, spec := range specs {
-		// Look up L1 directly without recording per-segment telemetry so one logical utterance
-		// does not inflate request/hit counts.
+	// Pass 1: resolve all L1 hits upfront before synthesizing any missed segment so false-positive
+	// prefix hints or concurrent evictions fall back to single-pass synthesis with zero wasted work.
+	blobs := make([][]byte, len(specs))
+	realHits := 0
+	for i, spec := range specs {
 		if cachedBlob, ok := r.lookupCache(ctx, spec.cacheKey, route.now); ok {
-			anyHit = true
-			blobs = append(blobs, cachedBlob)
+			blobs[i] = cachedBlob
+			realHits++
+		}
+	}
+	if realHits == 0 {
+		return nil, false, false, nil
+	}
+
+	allHits := realHits == len(specs)
+	recordedSubTelemetry := false
+	for i, spec := range specs {
+		if len(blobs[i]) > 0 {
 			continue
 		}
 		segDec, err := r.resolveCacheOrRoute(ctx, spec.req, false)
@@ -669,29 +681,26 @@ func (r *Router) trySentenceSplitL1Synthesize(ctx context.Context, route resolve
 			return nil, false, false, err
 		}
 		if segDec.hit {
-			anyHit = true
-			blobs = append(blobs, segDec.cachedBlob)
+			recordedSubTelemetry = true
+			blobs[i] = segDec.cachedBlob
 			continue
 		}
 		segBlob, coalescedHit, err := r.synthesizeBufferedRoute(ctx, segDec.route)
 		if err != nil {
 			return nil, false, false, err
 		}
-		if coalescedHit {
-			anyHit = true
-		} else {
+		recordedSubTelemetry = true
+		if !coalescedHit {
 			allHits = false
 		}
-		blobs = append(blobs, segBlob)
+		blobs[i] = segBlob
 	}
 
 	joined, err := JoinLE32OpusWithSilence(blobs, sentenceSplitSilenceFrames)
 	if err != nil {
 		return nil, false, false, err
 	}
-	if anyHit {
-		r.sentenceSplitHits.Add(1)
-	}
+	r.sentenceSplitHits.Add(1)
 	outBlob := joined
 	outHit := allHits
 	if route.rescaleAfter {
@@ -702,9 +711,9 @@ func (r *Router) trySentenceSplitL1Synthesize(ctx context.Context, route resolve
 		outBlob = rescaled
 		outHit = hit
 	}
-	if outHit {
+	if outHit && !recordedSubTelemetry {
 		// Record a single logical cache hit for the full joined utterance when every segment hit L1
-		// and any optional volume rescale succeeded without falling back to direct synthesis.
+		// directly and no sub-segment route already recorded telemetry.
 		r.telemetry.RecordForGuild(route.guildID, route.norm.Provider, true, nil, r.nowFn().Sub(route.start).Milliseconds(), nil, outBlob)
 	}
 	return outBlob, outHit, true, nil

@@ -276,6 +276,22 @@ func (b *Bot) checkUserManageGuild(ctx context.Context, g GuildMeta, userID snow
 }
 
 func (b *Bot) listEligibleOfficialGuilds(ctx context.Context, userID snowflake.ID, configuredGuildID string) []OfficialServerGuildOption {
+	key := userID.String() + ":" + configuredGuildID
+	ch := b.officialGuildScanGroup.DoChan(key, func() (any, error) {
+		scanCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		return b.scanEligibleOfficialGuilds(scanCtx, userID, configuredGuildID), nil
+	})
+	select {
+	case <-ctx.Done():
+		return nil
+	case res := <-ch:
+		opts, _ := res.Val.([]OfficialServerGuildOption)
+		return slices.Clone(opts)
+	}
+}
+
+func (b *Bot) scanEligibleOfficialGuilds(ctx context.Context, userID snowflake.ID, configuredGuildID string) []OfficialServerGuildOption {
 	all := b.guildMeta.All()
 	slices.SortFunc(all, func(a, b GuildMeta) int {
 		if a.ID.String() == configuredGuildID {
@@ -733,12 +749,12 @@ func (b *Bot) AdminUpdateOfficialServer(ctx context.Context, userIDRaw string, r
 		return AdminOfficialServerResponse{}, badOfficialServerReq("guild_id must be a valid Discord server ID")
 	}
 
-	var prefetchedChannels []OfficialServerChannelOption
-	if b.discordClient() != nil {
-		prefetchedChannels, err = b.validateOfficialServerLiveAccess(ctx, guildID, userIDRaw, req)
-		if err != nil {
-			return AdminOfficialServerResponse{}, err
-		}
+	if b.discordClient() == nil {
+		return AdminOfficialServerResponse{}, ErrOfficialServerUnavailable
+	}
+	prefetchedChannels, err := b.validateOfficialServerLiveAccess(ctx, guildID, userIDRaw, req)
+	if err != nil {
+		return AdminOfficialServerResponse{}, err
 	}
 
 	saved, err := b.store.UpsertOfficialServerSettings(ctx, store.OfficialServerSettingsInput{

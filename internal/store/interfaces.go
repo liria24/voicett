@@ -78,13 +78,17 @@ type SpeakerActivityStore interface {
 type WorkspaceStore interface {
 	GetWorkspace(ctx context.Context, workspaceID string) (Workspace, bool, error)
 	UpsertWorkspace(ctx context.Context, ws Workspace) error
+	CreateWorkspaceAtomic(ctx context.Context, ws Workspace, maxPerOwner int) error
+	UpdateWorkspaceAtomic(ctx context.Context, ownerAccountID string, ws Workspace) error
 	ListWorkspacesByOwner(ctx context.Context, ownerAccountID string) ([]Workspace, error)
 	DeleteWorkspace(ctx context.Context, workspaceID string) (bool, error)
 	UpsertWorkspaceBinding(ctx context.Context, b WorkspaceBinding) (WorkspaceBinding, error)
+	UpsertWorkspaceBindingAtomic(ctx context.Context, ownerAccountID string, b WorkspaceBinding, maxPerWorkspace int, mergeConfig func(existingConfigJSON string) (string, error)) (WorkspaceBinding, error)
 	ListWorkspaceBindings(ctx context.Context, workspaceID string) ([]WorkspaceBinding, error)
 	DeleteWorkspaceBinding(ctx context.Context, workspaceID string, bindingID int64) (bool, error)
 	FindWorkspaceByBinding(ctx context.Context, platform, externalID, role string) (*WorkspaceBinding, error)
 	UpsertStreamSession(ctx context.Context, ss StreamSession) error
+	CreateStreamSessionAtomic(ctx context.Context, ownerAccountID string, ss StreamSession, maxPerWorkspace int) error
 	GetStreamSession(ctx context.Context, sessionID string) (*StreamSession, error)
 	GetStreamSessionByTokenHash(ctx context.Context, tokenHash string) (*StreamSession, error)
 	ListStreamSessionsByWorkspace(ctx context.Context, workspaceID string) ([]StreamSession, error)
@@ -96,6 +100,7 @@ type WorkspaceStore interface {
 	UpsertActorVoicePref(ctx context.Context, p ActorVoicePref) error
 	ListWorkspaceDictEntries(ctx context.Context, workspaceID string) ([]WorkspaceDictEntry, error)
 	UpsertWorkspaceDictEntry(ctx context.Context, entry WorkspaceDictEntry) (WorkspaceDictEntry, error)
+	UpsertWorkspaceDictEntryAtomic(ctx context.Context, ownerAccountID string, entry WorkspaceDictEntry, maxPerWorkspace int) (WorkspaceDictEntry, error)
 	DeleteWorkspaceDictEntry(ctx context.Context, workspaceID string, entryID int64) (bool, error)
 	GetYouTubeQuotaDay(ctx context.Context, dayPT string, defaultBudget int) (YouTubeQuotaDay, error)
 	ConsumeYouTubeQuota(ctx context.Context, now time.Time, units int, dailyBudget int) (bool, YouTubeQuotaDay, error)

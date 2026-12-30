@@ -144,6 +144,7 @@ type udsProcessSupervisor struct {
 	stoppingDone     chan struct{}
 	stopTimer        *time.Timer
 	stopTimerGen     uint64
+	stopPendingUntil time.Time
 	crashCount       int
 	nextStartAllowed time.Time
 	beforeStartFn    func(ctx context.Context)
@@ -400,6 +401,19 @@ func (s *udsProcessSupervisor) ensureRunningGen(ctx context.Context) (uint64, er
 			}
 			s.state = StateStarting
 			s.starting = attempt
+			if !s.stopPendingUntil.IsZero() {
+				rem := s.stopPendingUntil.Sub(s.nowFn())
+				s.stopPendingUntil = time.Time{}
+				if rem > 0 {
+					timerGen := s.stopTimerGen
+					if s.stopTimer != nil {
+						s.stopTimer.Stop()
+					}
+					s.stopTimer = time.AfterFunc(rem, func() {
+						s.executeScheduledStop(timerGen)
+					})
+				}
+			}
 			s.mu.Unlock()
 
 			go s.runStartup(attempt, attemptCtx, gen)

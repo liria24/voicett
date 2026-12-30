@@ -24,6 +24,7 @@ func (c *TelemetryCollector) Snapshot(ctx context.Context) (TelemetryResponse, e
 
 	vvRunning := c.vvMetrics != nil && c.vvMetrics.IsRunning()
 	ojtRunning := c.ojtMetrics != nil && c.ojtMetrics.IsRunning()
+	chibiRunning := c.chibiMetrics != nil && c.chibiMetrics.IsRunning()
 	var audioCacheEvictions int64
 	if c.audioCacheEvictionsFn != nil {
 		audioCacheEvictions = c.audioCacheEvictionsFn()
@@ -40,6 +41,8 @@ func (c *TelemetryCollector) Snapshot(ctx context.Context) (TelemetryResponse, e
 		VoicevoxLoadedSlot:  int(c.liveVVSlots.Load()),
 		OJTRunning:          ojtRunning,
 		OJTRSSMB:            round1(math.Float64frombits(c.liveOJTRSS.Load())),
+		ChibiRunning:        chibiRunning,
+		ChibiRSSMB:          round1(math.Float64frombits(c.liveChibiRSS.Load())),
 		AudioCacheEvictions: audioCacheEvictions,
 		SentenceSplitHits:   sentenceSplitHits,
 	}
@@ -94,6 +97,7 @@ func (c *TelemetryCollector) currentWindowSummary(now time.Time) TelemetryWindow
 		PeakParentRSSMB:   round1(math.Float64frombits(c.peakParentRSS.Load())),
 		PeakVoicevoxRSSMB: round1(math.Float64frombits(c.peakVoicevoxRSS.Load())),
 		PeakOJTRSSMB:      round1(math.Float64frombits(c.peakOJTRSS.Load())),
+		PeakChibiRSSMB:    round1(math.Float64frombits(c.peakChibiRSS.Load())),
 		VVMEvictions:      c.windowEvictions.Load(),
 		Providers:         make(map[string]TelemetryProviderSummary, len(knownTelemetryProviders)),
 	}
@@ -638,21 +642,6 @@ func (c *TelemetryCollector) DailyActivitySince(ctx context.Context, since time.
 	pendingByDay, flushedCopyByDay := c.guilds.mergePendingDaily(now, sinceDay, byDay)
 	today := now.Format("2006-01-02")
 	c.reconcileDailyActiveGuildCounts(ctx, today, byDay, pendingByDay, flushedCopyByDay)
-
-	// Ensure un-flushed requests without guild context also appear for today.
-	cur := c.currentWindowSummary(now)
-	if today >= sinceDay && cur.Requests > 0 {
-		agg := byDay[today]
-		if agg == nil {
-			agg = &store.DailyActivityRow{DayUTC: today}
-			byDay[today] = agg
-		}
-		if cur.Requests > agg.Requests {
-			agg.Requests = cur.Requests
-			agg.CacheHits = cur.CacheHits
-			agg.Errors = cur.Errors
-		}
-	}
 
 	out := make([]store.DailyActivityRow, 0, len(byDay))
 	for _, r := range byDay {

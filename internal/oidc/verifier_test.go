@@ -587,3 +587,65 @@ func TestVerifierAnonymousKeyIsolationAndDuplicateKid(t *testing.T) {
 		t.Fatalf("expected kid=_anon_0 rejected against single anonymous JWK, got %v", err)
 	}
 }
+
+func TestSharedJWKSCacheDeduplicatesFetchesAcrossVerifiers(t *testing.T) {
+	t.Parallel()
+	ecKey, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatalf("generate EC key: %v", err)
+	}
+	var fetches atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		fetches.Add(1)
+		_ = json.NewEncoder(w).Encode(jwksDocument{
+			Keys: []jwkEntry{ecJWK("shared-1", &ecKey.PublicKey)},
+		})
+	}))
+	defer srv.Close()
+
+	now := time.Date(2026, 12, 30, 12, 0, 0, 0, time.UTC)
+	vAdmin, err := NewVerifier(Config{
+		Issuer:          "https://oidc.cloudflare.com/accounts/acc123",
+		Audience:        "https://voicett-api.internal/admin",
+		JWKSURL:         srv.URL,
+		AllowedSubjects: []string{"worker:voicett-web"},
+		Now:             func() time.Time { return now },
+	})
+	if err != nil {
+		t.Fatalf("NewVerifier admin: %v", err)
+	}
+	vStudio, err := NewVerifier(Config{
+		Issuer:          "https://oidc.cloudflare.com/accounts/acc123",
+		Audience:        "https://voicett-api.internal/studio",
+		JWKSURL:         srv.URL,
+		JWKSCache:       vAdmin.JWKSCache(),
+		AllowedSubjects: []string{"worker:voicett-web"},
+		Now:             func() time.Time { return now },
+	})
+	if err != nil {
+		t.Fatalf("NewVerifier studio: %v", err)
+	}
+
+	adminTok := signES256Token(t, ecKey, map[string]any{"alg": "ES256", "kid": "shared-1"}, map[string]any{
+		"iss": "https://oidc.cloudflare.com/accounts/acc123",
+		"sub": "worker:voicett-web",
+		"aud": "https://voicett-api.internal/admin",
+		"exp": now.Add(5 * time.Minute).Unix(),
+	})
+	studioTok := signES256Token(t, ecKey, map[string]any{"alg": "ES256", "kid": "shared-1"}, map[string]any{
+		"iss": "https://oidc.cloudflare.com/accounts/acc123",
+		"sub": "worker:voicett-web",
+		"aud": "https://voicett-api.internal/studio",
+		"exp": now.Add(5 * time.Minute).Unix(),
+	})
+
+	if _, err := vAdmin.Verify(context.Background(), adminTok); err != nil {
+		t.Fatalf("vAdmin.Verify: %v", err)
+	}
+	if _, err := vStudio.Verify(context.Background(), studioTok); err != nil {
+		t.Fatalf("vStudio.Verify: %v", err)
+	}
+	if got := fetches.Load(); got != 1 {
+		t.Fatalf("expected shared JWKSCache to fetch JWKS once across both verifiers, got %d", got)
+	}
+}

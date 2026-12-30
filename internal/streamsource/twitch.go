@@ -8,7 +8,6 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
-	"math/rand/v2"
 	"net/http"
 	"net/url"
 	"strings"
@@ -85,9 +84,7 @@ type TwitchEventSubSource struct {
 	lastEventAt   time.Time
 	lastErrorCode string
 
-	dedupRing [twitchDedupRingSize]string
-	dedupHead int
-	dedupSet  map[string]struct{}
+	seen seenIDRing
 }
 
 // NewTwitchEventSubSource constructs a TwitchEventSubSource ready to Start().
@@ -141,7 +138,7 @@ func NewTwitchEventSubSource(cfg TwitchConfig) *TwitchEventSubSource {
 		nowFn:          nowFn,
 		backoffInitial: backoffInit,
 		backoffMax:     backoffMax,
-		dedupSet:       make(map[string]struct{}, twitchDedupRingSize),
+		seen:           newSeenIDRing(twitchDedupRingSize),
 	}
 }
 
@@ -203,22 +200,6 @@ func (s *TwitchEventSubSource) markEvent(now time.Time) {
 	s.statusMu.Lock()
 	s.lastEventAt = now
 	s.statusMu.Unlock()
-}
-
-func (s *TwitchEventSubSource) seenMessageID(id string) bool {
-	if id == "" {
-		return false
-	}
-	if _, exists := s.dedupSet[id]; exists {
-		return true
-	}
-	if prev := s.dedupRing[s.dedupHead]; prev != "" {
-		delete(s.dedupSet, prev)
-	}
-	s.dedupRing[s.dedupHead] = id
-	s.dedupHead = (s.dedupHead + 1) % len(s.dedupRing)
-	s.dedupSet[id] = struct{}{}
-	return false
 }
 
 func (s *TwitchEventSubSource) runLoop(ctx context.Context) {
@@ -357,7 +338,7 @@ func (s *TwitchEventSubSource) runConnection(ctx context.Context, accessToken st
 		if err := json.Unmarshal(raw, &env); err != nil {
 			continue
 		}
-		if env.Metadata.MessageID != "" && s.seenMessageID(env.Metadata.MessageID) {
+		if env.Metadata.MessageID != "" && s.seen.Seen(env.Metadata.MessageID) {
 			continue
 		}
 
@@ -397,8 +378,23 @@ func (s *TwitchEventSubSource) runConnection(ctx context.Context, accessToken st
 			s.logger.Info("twitch eventsub reconnected seamlessly")
 
 		case "revocation":
-			s.logger.Warn("twitch eventsub subscription revoked", slog.String("subscription_type", env.Metadata.SubscriptionType))
-			return false, "subscription_revoked"
+			subType := strings.TrimSpace(env.Metadata.SubscriptionType)
+			if subType == "" && len(env.Payload) > 0 {
+				var revPayload struct {
+					Subscription struct {
+						Type string `json:"type"`
+					} `json:"subscription"`
+				}
+				if err := json.Unmarshal(env.Payload, &revPayload); err == nil {
+					subType = strings.TrimSpace(revPayload.Subscription.Type)
+				}
+			}
+			s.logger.Warn("twitch eventsub subscription revoked", slog.String("subscription_type", subType))
+			// Only disconnect and enter terminal backoff when the required chat subscription itself is revoked;
+			// optional moderation subscription revocations should not interrupt live chat TTS.
+			if subType == "channel.chat.message" {
+				return false, "subscription_revoked"
+			}
 		}
 	}
 }
@@ -505,11 +501,17 @@ func (s *TwitchEventSubSource) subscribeAll(ctx context.Context, sessionID, acce
 			status, err = s.createSubscription(ctx, sessionID, spec.subType, tok)
 		}
 		if err != nil {
-			if !spec.required && status == http.StatusForbidden {
-				// Optional moderation subscription omitted when scope was not granted.
-				continue
+			if status == http.StatusForbidden {
+				if !spec.required {
+					// Optional moderation subscription omitted when scope was not granted.
+					continue
+				}
+				return ErrTokenForbidden
 			}
 			if status == http.StatusUnauthorized {
+				if inv, ok := s.cfg.TokenProvider.(tokenInvalidator); ok {
+					inv.Invalidate("twitch", s.cfg.BroadcasterUserID, s.cfg.ExpectedUserID)
+				}
 				return ErrTokenRevoked
 			}
 			return err
@@ -746,19 +748,4 @@ func ParseTwitchModeration(sessionKey session.SessionKey, subType string, rawEve
 		}, true
 	}
 	return session.ModerationEvent{}, false
-}
-
-func sleepWithJitter(ctx context.Context, base time.Duration) bool {
-	if base <= 0 {
-		base = time.Second
-	}
-	jitter := time.Duration(rand.Int64N(int64(base/2) + 1))
-	timer := time.NewTimer(base + jitter)
-	defer timer.Stop()
-	select {
-	case <-ctx.Done():
-		return false
-	case <-timer.C:
-		return true
-	}
 }

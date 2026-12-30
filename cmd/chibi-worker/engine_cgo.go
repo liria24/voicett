@@ -11,39 +11,6 @@ package main
 #include <chibi_tts.h>
 #include <opus/opus.h>
 
-static OpusEncoder *chibi_create_opus_encoder(int sample_rate, int bitrate, int complexity, int *out_err) {
-	int err = OPUS_OK;
-	OpusEncoder *enc = opus_encoder_create((opus_int32)sample_rate, 1, OPUS_APPLICATION_VOIP, &err);
-	if (err != OPUS_OK || enc == NULL) {
-		if (out_err != NULL) {
-			*out_err = err;
-		}
-		return NULL;
-	}
-	err = opus_encoder_ctl(enc, OPUS_SET_BITRATE((opus_int32)bitrate));
-	if (err == OPUS_OK) {
-		err = opus_encoder_ctl(enc, OPUS_SET_COMPLEXITY((opus_int32)complexity));
-	}
-	if (err == OPUS_OK) {
-		err = opus_encoder_ctl(enc, OPUS_SET_SIGNAL(OPUS_SIGNAL_VOICE));
-	}
-	if (err != OPUS_OK) {
-		opus_encoder_destroy(enc);
-		if (out_err != NULL) {
-			*out_err = err;
-		}
-		return NULL;
-	}
-	if (out_err != NULL) {
-		*out_err = OPUS_OK;
-	}
-	return enc;
-}
-
-static int chibi_reset_opus_encoder(OpusEncoder *enc) {
-	return opus_encoder_ctl(enc, OPUS_RESET_STATE);
-}
-
 static void chibi_write_le32(unsigned char *dst, uint32_t v) {
 	dst[0] = (unsigned char)(v & 0xffu);
 	dst[1] = (unsigned char)((v >> 8) & 0xffu);
@@ -126,14 +93,15 @@ import (
 	"sync"
 	"unsafe"
 
+	"github.com/liria24/voicett/internal/opusenc"
 	"github.com/liria24/voicett/internal/pagecache"
 )
 
 const (
 	chibiSampleRate     = 24000
 	chibiFrameSamples   = 480 // 20ms at 24kHz
-	chibiOpusBitrate    = 24000
-	chibiOpusComplexity = 3
+	chibiOpusBitrate    = opusenc.DefaultBitrate
+	chibiOpusComplexity = opusenc.DefaultComplexity
 	chibiBatchFrames    = 20 // 400ms per batch flush
 	chibiBatchBufBytes  = 32 * 1024
 	chibiEncodePoolCap  = 8
@@ -141,15 +109,14 @@ const (
 )
 
 type chibiEncodeSlot struct {
-	opusEnc  *C.OpusEncoder
+	opusEnc  *opusenc.Encoder
 	batchBuf []byte
 }
 
 func newChibiEncodeSlot() (*chibiEncodeSlot, error) {
-	var opusErr C.int
-	opusEnc := C.chibi_create_opus_encoder(chibiSampleRate, chibiOpusBitrate, chibiOpusComplexity, &opusErr)
-	if opusEnc == nil {
-		return nil, fmt.Errorf("failed to initialize Opus encoder (code=%d)", int(opusErr))
+	opusEnc, err := opusenc.NewMonoVOIP(chibiSampleRate, chibiOpusBitrate, chibiOpusComplexity)
+	if err != nil {
+		return nil, fmt.Errorf("failed to initialize Opus encoder: %w", err)
 	}
 	return &chibiEncodeSlot{
 		opusEnc:  opusEnc,
@@ -162,7 +129,7 @@ func (s *chibiEncodeSlot) close() {
 		return
 	}
 	if s.opusEnc != nil {
-		C.opus_encoder_destroy(s.opusEnc)
+		s.opusEnc.Close()
 		s.opusEnc = nil
 	}
 }
@@ -335,8 +302,8 @@ func (e *nativeChibiWorkerEngine) SynthesizeStream(
 	}
 	defer e.releaseEncodeSlot(slot)
 
-	if ctl := C.chibi_reset_opus_encoder(slot.opusEnc); ctl != C.OPUS_OK {
-		return fmt.Errorf("opus reset failed (code=%d)", int(ctl))
+	if err := slot.opusEnc.Reset(); err != nil {
+		return err
 	}
 
 	fGain := float32(0)
@@ -349,7 +316,7 @@ func (e *nativeChibiWorkerEngine) SynthesizeStream(
 		var written C.size_t
 		var frames C.size_t
 		encRC := C.chibi_encode_f32_24k_mono_batch(
-			slot.opusEnc,
+			(*C.OpusEncoder)(slot.opusEnc.RawPtr()),
 			(*C.float)(unsafe.Pointer(&borrowed[offset])),
 			C.size_t(total-offset),
 			C.float(fGain),
@@ -359,6 +326,7 @@ func (e *nativeChibiWorkerEngine) SynthesizeStream(
 			&written,
 			&frames,
 		)
+		runtime.KeepAlive(slot.opusEnc)
 		runtime.KeepAlive(slot.batchBuf)
 		if encRC != 0 {
 			return fmt.Errorf("opus_encode_float failed (code=%d)", int(encRC))

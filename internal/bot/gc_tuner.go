@@ -83,6 +83,8 @@ func (t *gcTuner) OnSessionsChanged(activeVCs int) {
 	t.activeVCs = max(0, activeVCs)
 	if t.activeVCs >= gcBoostMinActiveVCs {
 		t.setBoostedLocked(true)
+	} else {
+		t.setBoostedLocked(false)
 	}
 	t.mu.Unlock()
 }
@@ -99,6 +101,14 @@ func (t *gcTuner) ObserveEvent() {
 	}
 	now := t.nowFn()
 	t.mu.Lock()
+	// Avoid latching GOGC=400% during idle startup guild bursts when no voice/stream session is active.
+	if t.activeVCs == 0 {
+		t.windowStart = time.Time{}
+		t.windowCount = n
+		t.setBoostedLocked(false)
+		t.mu.Unlock()
+		return
+	}
 	if t.windowStart.IsZero() {
 		t.windowStart = now
 		t.windowCount = n

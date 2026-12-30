@@ -328,6 +328,7 @@ type TelemetryWindowSummary struct {
 	PeakParentRSSMB   float64                             `json:"peak_parent_rss_mb"`
 	PeakVoicevoxRSSMB float64                             `json:"peak_voicevox_rss_mb"`
 	PeakOJTRSSMB      float64                             `json:"peak_ojt_rss_mb"`
+	PeakChibiRSSMB    float64                             `json:"peak_chibi_rss_mb,omitempty"`
 	Providers         map[string]TelemetryProviderSummary `json:"providers,omitempty"`
 	Prewarm           *TelemetryPrewarmSummary            `json:"prewarm,omitempty"`
 }
@@ -341,6 +342,8 @@ type TelemetryRuntimeSnapshot struct {
 	VoicevoxLoadedSlot  int               `json:"voicevox_loaded_slots"`
 	OJTRunning          bool              `json:"ojt_running"`
 	OJTRSSMB            float64           `json:"ojt_rss_mb"`
+	ChibiRunning        bool              `json:"chibi_running"`
+	ChibiRSSMB          float64           `json:"chibi_rss_mb"`
 	AudioCacheEvictions int64             `json:"audio_cache_evictions,omitempty"`
 	SentenceSplitHits   int64             `json:"sentence_split_hits,omitempty"`
 }
@@ -387,20 +390,22 @@ type guildUsagePending struct {
 	activeVCSeconds int64
 }
 
-// guildUsageLedger owns privacy-safe per-guild daily pending counters, active VC start
-// timestamps, and recently flushed guild sets so TelemetryCollector stays focused on window metrics.
+// guildUsageLedger owns privacy-safe per-guild daily pending counters, non-guild (livestream)
+// daily pending deltas, active VC start timestamps, and recently flushed guild sets.
 type guildUsageLedger struct {
-	mu           sync.Mutex
-	pending      map[guildDayKey]*guildUsagePending
-	activeGuilds map[string]time.Time
-	flushedByDay map[string]map[string]struct{}
+	mu              sync.Mutex
+	pending         map[guildDayKey]*guildUsagePending
+	nonGuildPending map[string]*guildUsagePending
+	activeGuilds    map[string]time.Time
+	flushedByDay    map[string]map[string]struct{}
 }
 
 func newGuildUsageLedger() guildUsageLedger {
 	return guildUsageLedger{
-		pending:      make(map[guildDayKey]*guildUsagePending),
-		activeGuilds: make(map[string]time.Time),
-		flushedByDay: make(map[string]map[string]struct{}),
+		pending:         make(map[guildDayKey]*guildUsagePending),
+		nonGuildPending: make(map[string]*guildUsagePending),
+		activeGuilds:    make(map[string]time.Time),
+		flushedByDay:    make(map[string]map[string]struct{}),
 	}
 }
 
@@ -409,6 +414,15 @@ func (l *guildUsageLedger) pendingEntryLocked(k guildDayKey) *guildUsagePending 
 	if p == nil {
 		p = &guildUsagePending{}
 		l.pending[k] = p
+	}
+	return p
+}
+
+func (l *guildUsageLedger) nonGuildEntryLocked(dayUTC string) *guildUsagePending {
+	p := l.nonGuildPending[dayUTC]
+	if p == nil {
+		p = &guildUsagePending{}
+		l.nonGuildPending[dayUTC] = p
 	}
 	return p
 }
@@ -440,11 +454,13 @@ func (l *guildUsageLedger) left(guildID string, now time.Time) {
 
 func (l *guildUsageLedger) recordDelta(guildID, dayUTC string, reqs, hits, errs, audioMs int64) {
 	gid := strings.TrimSpace(guildID)
-	if gid == "" {
-		return
-	}
 	l.mu.Lock()
-	p := l.pendingEntryLocked(guildDayKey{dayUTC: dayUTC, guildID: gid})
+	var p *guildUsagePending
+	if gid == "" {
+		p = l.nonGuildEntryLocked(dayUTC)
+	} else {
+		p = l.pendingEntryLocked(guildDayKey{dayUTC: dayUTC, guildID: gid})
+	}
 	p.requests += reqs
 	p.cacheHits += hits
 	p.errors += errs
@@ -481,7 +497,7 @@ func (l *guildUsageLedger) creditDurationLocked(guildID string, since, now time.
 	return sec
 }
 
-func (l *guildUsageLedger) drainPending(now time.Time) []store.GuildUsageDailyRow {
+func (l *guildUsageLedger) drainPending(now time.Time) ([]store.GuildUsageDailyRow, map[string]guildUsagePending) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	if len(l.activeGuilds) > 0 {
@@ -505,7 +521,18 @@ func (l *guildUsageLedger) drainPending(now time.Time) []store.GuildUsageDailyRo
 	if len(l.pending) > 0 {
 		l.pending = make(map[guildDayKey]*guildUsagePending)
 	}
-	return rows
+	var nonGuild map[string]guildUsagePending
+	if len(l.nonGuildPending) > 0 {
+		nonGuild = make(map[string]guildUsagePending, len(l.nonGuildPending))
+		for day, p := range l.nonGuildPending {
+			if p.requests == 0 && p.errors == 0 && p.audioMsSum == 0 {
+				continue
+			}
+			nonGuild[day] = *p
+		}
+		l.nonGuildPending = make(map[string]*guildUsagePending)
+	}
+	return rows, nonGuild
 }
 
 func (l *guildUsageLedger) restorePending(rows []store.GuildUsageDailyRow) {
@@ -517,6 +544,21 @@ func (l *guildUsageLedger) restorePending(rows []store.GuildUsageDailyRow) {
 		p.errors += r.Errors
 		p.audioMsSum += r.AudioMsSum
 		p.activeVCSeconds += r.ActiveVCSeconds
+	}
+	l.mu.Unlock()
+}
+
+func (l *guildUsageLedger) restoreNonGuildPending(rows map[string]guildUsagePending) {
+	if len(rows) == 0 {
+		return
+	}
+	l.mu.Lock()
+	for day, r := range rows {
+		p := l.nonGuildEntryLocked(day)
+		p.requests += r.requests
+		p.cacheHits += r.cacheHits
+		p.errors += r.errors
+		p.audioMsSum += r.audioMsSum
 	}
 	l.mu.Unlock()
 }
@@ -582,6 +624,20 @@ func (l *guildUsageLedger) mergePendingDaily(now time.Time, sinceDay string, byD
 		}
 		pendingByDay[k.dayUTC][k.guildID] = struct{}{}
 	}
+	for day, p := range l.nonGuildPending {
+		if day < sinceDay || (p.requests == 0 && p.errors == 0 && p.audioMsSum == 0) {
+			continue
+		}
+		agg := byDay[day]
+		if agg == nil {
+			agg = &store.DailyActivityRow{DayUTC: day}
+			byDay[day] = agg
+		}
+		agg.Requests += p.requests
+		agg.CacheHits += p.cacheHits
+		agg.Errors += p.errors
+		agg.AudioMsSum += p.audioMsSum
+	}
 	for day := range pendingByDay {
 		if src := l.flushedByDay[day]; len(src) > 0 {
 			flushedCopyByDay[day] = maps.Clone(src)
@@ -636,13 +692,16 @@ type TelemetryCollector struct {
 	liveParentRSS    atomic.Uint64
 	liveVoicevoxRSS  atomic.Uint64
 	liveOJTRSS       atomic.Uint64
+	liveChibiRSS     atomic.Uint64
 	liveVVSlots      atomic.Int64
 	peakParentRSS    atomic.Uint64
 	peakVoicevoxRSS  atomic.Uint64
 	peakOJTRSS       atomic.Uint64
+	peakChibiRSS     atomic.Uint64
 	windowEvictions  atomic.Int64
 
 	windowStartUnix atomic.Int64
+	wakeCh          chan struct{}
 
 	sampleMu        sync.Mutex
 	sampleInFlight  bool
@@ -714,10 +773,21 @@ func NewTelemetryCollector(cfg TelemetryCollectorConfig) *TelemetryCollector {
 		onDailyPrune:          cfg.OnDailyPrune,
 		providers:             providers,
 		prewarms:              prewarms,
+		wakeCh:                make(chan struct{}, 1),
 		guilds:                newGuildUsageLedger(),
 	}
 	c.windowStartUnix.Store(truncateWindowStart(nowFn().UTC(), rollupInterval).Unix())
 	return c
+}
+
+func (c *TelemetryCollector) notifyActivity() {
+	if c == nil || c.wakeCh == nil {
+		return
+	}
+	select {
+	case c.wakeCh <- struct{}{}:
+	default:
+	}
 }
 
 // SetSentenceSplitHitsFunc attaches a lock-free reader for cumulative H6 sentence-split L1 hits.
@@ -744,6 +814,7 @@ func (c *TelemetryCollector) prewarmCountersFor(source string) *prewarmCounters 
 func (c *TelemetryCollector) RecordPrewarmAttempt(source string) {
 	if pc := c.prewarmCountersFor(source); pc != nil {
 		pc.attempts.Add(1)
+		c.notifyActivity()
 	}
 }
 
@@ -751,6 +822,7 @@ func (c *TelemetryCollector) RecordPrewarmAttempt(source string) {
 func (c *TelemetryCollector) RecordPrewarmHit(source string) {
 	if pc := c.prewarmCountersFor(source); pc != nil {
 		pc.hits.Add(1)
+		c.notifyActivity()
 	}
 }
 
@@ -758,6 +830,7 @@ func (c *TelemetryCollector) RecordPrewarmHit(source string) {
 func (c *TelemetryCollector) RecordPrewarmSkippedGuard(source string) {
 	if pc := c.prewarmCountersFor(source); pc != nil {
 		pc.skippedGuard.Add(1)
+		c.notifyActivity()
 	}
 }
 
@@ -765,6 +838,7 @@ func (c *TelemetryCollector) RecordPrewarmSkippedGuard(source string) {
 func (c *TelemetryCollector) RecordPrewarmSkippedCooldown(source string) {
 	if pc := c.prewarmCountersFor(source); pc != nil {
 		pc.skippedCooldown.Add(1)
+		c.notifyActivity()
 	}
 }
 
@@ -772,6 +846,7 @@ func (c *TelemetryCollector) RecordPrewarmSkippedCooldown(source string) {
 func (c *TelemetryCollector) RecordPrewarmError(source string) {
 	if pc := c.prewarmCountersFor(source); pc != nil {
 		pc.errors.Add(1)
+		c.notifyActivity()
 	}
 }
 
@@ -793,6 +868,9 @@ func (c *TelemetryCollector) ObserveActiveVCs(n int) {
 	}
 	c.currentActiveVCs.Store(int64(n))
 	updateAtomicMaxInt64(&c.peakActiveVCs, int64(n))
+	if n > 0 {
+		c.notifyActivity()
+	}
 }
 
 // ObserveGuildSessionJoined starts tracking active VC duration for guildID.
@@ -801,6 +879,7 @@ func (c *TelemetryCollector) ObserveGuildSessionJoined(guildID string) {
 		return
 	}
 	c.guilds.joined(guildID, c.nowFn().UTC())
+	c.notifyActivity()
 }
 
 // ObserveGuildSessionLeft credits elapsed VC duration for guildID and removes it from active tracking.
@@ -816,6 +895,18 @@ func (c *TelemetryCollector) Record(provider string, cacheHit bool, err error, w
 	c.RecordForGuild("", provider, cacheHit, err, wallMs, sink, opusBlob)
 }
 
+// RecordErrorOnly increments the error counter without double-counting requests (used when a
+// downstream streaming rescaler fails after the logical request was already counted).
+func (c *TelemetryCollector) RecordErrorOnly(guildID, provider string) {
+	if c == nil {
+		return
+	}
+	pc := c.countersFor(provider)
+	pc.errors.Add(1)
+	c.guilds.recordDelta(guildID, c.nowFn().UTC().Format("2006-01-02"), 0, 0, 1, 0)
+	c.notifyActivity()
+}
+
 // RecordForGuild updates global provider telemetry and optional privacy-safe per-guild daily counters.
 func (c *TelemetryCollector) RecordForGuild(guildID, provider string, cacheHit bool, err error, wallMs int64, sink *SynthesisMetrics, opusBlob []byte) {
 	if c == nil {
@@ -829,6 +920,7 @@ func (c *TelemetryCollector) RecordForGuild(guildID, provider string, cacheHit b
 	if err != nil {
 		pc.errors.Add(1)
 		c.guilds.recordDelta(guildID, c.nowFn().UTC().Format("2006-01-02"), 1, boolToInt64(cacheHit), 1, 0)
+		c.notifyActivity()
 		return
 	}
 
@@ -868,6 +960,7 @@ func (c *TelemetryCollector) RecordForGuild(guildID, provider string, cacheHit b
 		pc.hist[latencyBucketIndex(max(histMs, 0))].Add(1)
 	}
 	c.guilds.recordDelta(guildID, c.nowFn().UTC().Format("2006-01-02"), 1, boolToInt64(cacheHit), 0, audioMs)
+	c.notifyActivity()
 }
 
 func boolToInt64(b bool) int64 {
@@ -926,6 +1019,18 @@ func (c *TelemetryCollector) SampleOnce(ctx context.Context) {
 			}
 		} else {
 			c.liveOJTRSS.Store(0)
+		}
+	}
+
+	if c.chibiMetrics != nil {
+		m := c.chibiMetrics.RuntimeMetrics(ctx, c.readRSS)
+		if m.Running {
+			if m.RSSMB > 0 {
+				c.liveChibiRSS.Store(math.Float64bits(m.RSSMB))
+				updateAtomicMaxFloat64(&c.peakChibiRSS, m.RSSMB)
+			}
+		} else {
+			c.liveChibiRSS.Store(0)
 		}
 	}
 

@@ -281,11 +281,9 @@ func (b *Bot) rerollUserRandomVoice(ctx context.Context, loc i18n.Locale, guildI
 		exclude.StyleID = 0
 	}
 	pick, ok := speech.PickRandomVoiceCandidate(pool, counts, &exclude, nil)
+	m := i18n.Catalog(loc)
 	if !ok {
-		if loc == i18n.LocaleEN {
-			return curReq, guildCfg, "guild_default", "⚠️ Could not find another voice to roll.", nil
-		}
-		return curReq, guildCfg, "guild_default", "⚠️ 抽選できる声が見つかりませんでした。", nil
+		return curReq, guildCfg, "guild_default", m.VoiceRerollNone, nil
 	}
 
 	styleID := speech.DefaultStyleID
@@ -321,12 +319,7 @@ func (b *Bot) rerollUserRandomVoice(ctx context.Context, loc i18n.Locale, guildI
 	}
 	label := b.formatVoiceLabel(loc, updatedReq.Provider, updatedReq.VoiceID, updatedReq.StyleID)
 	dice := b.emojis.Markdown(appemoji.EmojiDice, "🎲")
-	var notice string
-	if loc == i18n.LocaleEN {
-		notice = fmt.Sprintf("%s Rolled a new voice: **%s**", dice, label)
-	} else {
-		notice = fmt.Sprintf("%s ボイスを引き直しました: **%s**", dice, label)
-	}
+	notice := fmt.Sprintf(m.VoiceRerollSuccessFmt, dice, label)
 	return updatedReq, updatedCfg, newSource, notice, nil
 }
 

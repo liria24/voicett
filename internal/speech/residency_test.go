@@ -60,7 +60,10 @@ func TestResidencyControllerTiersHysteresisAndRecentModels(t *testing.T) {
 		}
 	}
 
-	// Starts in TierSleep with single-engine enabled.
+	// Starts in TierSleep with single-engine enabled; recent-model window must exceed idle+exit horizon.
+	if minWindow := DefaultVoicevoxBaseIdleTTL + DefaultVoicevoxIdleTTL; DefaultRecentVVMWindow <= minWindow {
+		t.Fatalf("DefaultRecentVVMWindow (%s) must exceed BaseIdleTTL+IdleExitTTL (%s)", DefaultRecentVVMWindow, minWindow)
+	}
 	if s := rc.Snapshot(); s.Tier != "sleep" || !s.SingleEngineActive {
 		t.Fatalf("initial snapshot unexpected: %+v", s)
 	}

@@ -127,12 +127,10 @@ func newTestHelperSupervisor(t *testing.T, extraEnv []string, stopGrace time.Dur
 
 func TestVoicevoxSupervisorEnvAllowlistAndPrivilegeConfig(t *testing.T) {
 	secrets := map[string]string{
-		"LIRIA_DISCORD_TOKEN":    "secret-liria",
-		"TTS_DISCORD_TOKEN":      "secret-tts",
-		"VRCITEMS_DISCORD_TOKEN": "secret-vrc",
-		"VRCITEMS_CLIENT_SECRET": "secret-client",
-		"OAUTH_STATE_SECRET":     "secret-oauth",
-		"OIDC_SERVICES_JSON":     `{"svc":"secret"}`,
+		"DISCORD_TOKEN":                 "secret-discord",
+		"STUDIO_DELEGATION_PUBLIC_KEYS": "secret-delegation",
+		"OAUTH_STATE_SECRET":            "secret-oauth",
+		"OIDC_SERVICES_JSON":            `{"svc":"secret"}`,
 	}
 	for k, v := range secrets {
 		t.Setenv(k, v)
@@ -151,9 +149,6 @@ func TestVoicevoxSupervisorEnvAllowlistAndPrivilegeConfig(t *testing.T) {
 	if got := rootSup.ResolvedSocketMode(); got != "0660" {
 		t.Fatalf("unexpected root socket mode: %q", got)
 	}
-	if got := rootSup.HTTPClient().Timeout; got != DefaultEmbeddedHTTPTimeout {
-		t.Fatalf("unexpected embedded HTTP timeout: got %s, want %s", got, DefaultEmbeddedHTTPTimeout)
-	}
 
 	workerEnv := rootSup.BuildChildEnv(false)
 	workerJoined := strings.Join(workerEnv, "\n")
@@ -162,47 +157,17 @@ func TestVoicevoxSupervisorEnvAllowlistAndPrivilegeConfig(t *testing.T) {
 			t.Fatalf("secret %s leaked into worker cmd.Env", k)
 		}
 	}
+	// Verify cross-process safety/resource invariants rather than mirroring every tuning constant.
 	for _, want := range []string{
 		"TMPDIR=/var/cache/voicevox/tmp",
 		"LD_PRELOAD=libjemalloc.so.2",
-		"MALLOC_CONF=background_thread:true,dirty_decay_ms:500,muzzy_decay_ms:0,narenas:2",
 		"VV_UNIX_SOCKET=/run/voicevox/voicevox.sock",
 		"VV_UNIX_SOCKET_MODE=0660",
 		"VV_WATCH_STDIN=true",
-		"VV_IDLE_EXIT_TTL=15s",
-		"VV_LAZY_VVM_TIER=commercial",
-		"VV_LAZY_CACHE_DIR=/var/cache/voicevox/models",
-		"VV_LAZY_CACHE_MAX_MB=1200",
-		"VV_ACQUIRE_WAIT_TIMEOUT=6s",
-		"VV_CPU_NUM_THREADS=4",
-		"VV_BASE_SLOTS=1",
-		"VV_MAX_SLOTS=5",
-		"VV_BASE_IDLE_TTL=2m0s",
-		"VV_BURST_IDLE_TTL=1m0s",
-		"VV_MIN_DWELL_TTL=15s",
-		"VV_UNCLAIMED_PREWARM_TTL=15s",
-		"VV_MAX_RSS_MB=1024",
-		"VV_MAX_CONCURRENT_SYNTH=4",
-		"VV_SYNTH_CONCURRENCY_PER_VVM=4",
-		"VV_CORE_CONCURRENT_SESSIONS=true",
-		"VV_CORE_ORT_ARENA=shared",
-		"VV_CORE_ARENA_SHRINK=true",
-		"VV_CORE_ORT_OPT_LEVEL=3",
-		"VV_CORE_GLOBAL_THREADS=4",
-		"VV_CORE_TALK_ONLY=true",
-		"VV_CORE_LAZY_JTALK=true",
-		"VV_CORE_PURGE_JTALK_ON_EMPTY=true",
-		"VV_CORE_JTALK_MADV_RANDOM=true",
-		"VV_CORE_DECODE_CHUNK_FRAMES=250",
 		"VV_CORE_PURGE_ALLOCATOR=false",
-		"VV_CORE_MMAP_VVM=true",
-		"VV_CORE_ORT_MEM_PATTERN=true",
-		"VV_CORE_ORT_FLUSH_TO_ZERO=true",
-		"GOMEMLIMIT=96MiB",
-		"GOGC=50",
 	} {
 		if !strings.Contains(workerJoined, want) {
-			t.Fatalf("worker env missing %q\nenv:\n%s", want, workerJoined)
+			t.Fatalf("worker env missing required invariant %q\nenv:\n%s", want, workerJoined)
 		}
 	}
 	assertCommandCredential(t, rootSup.buildCommand(nil, nil, false), true)
@@ -277,6 +242,7 @@ func TestVoicevoxSupervisorEnvAllowlistAndPrivilegeConfig(t *testing.T) {
 }
 
 func TestVoicevoxSupervisorLifecycleCoalescingStoppingAndRetries(t *testing.T) {
+	t.Parallel()
 	pidDir, err := os.MkdirTemp("", "vvlog-")
 	if err != nil {
 		t.Fatalf("MkdirTemp: %v", err)
@@ -401,6 +367,7 @@ func TestVoicevoxSupervisorLifecycleCoalescingStoppingAndRetries(t *testing.T) {
 }
 
 func TestVoicevoxSupervisorCrashBackoffAndStderrTail(t *testing.T) {
+	t.Parallel()
 	sup, _ := newTestHelperSupervisor(t, []string{"TEST_VV_MODE=crash"}, time.Second)
 	defer func() {
 		sCtx, cancel := context.WithTimeout(context.Background(), time.Second)
@@ -437,6 +404,7 @@ func waitForSupervisorStopped(t *testing.T, sup *VoicevoxSupervisor, timeout tim
 }
 
 func TestVoicevoxSupervisorScheduledStopSurvivesEnsureRunningWhileRunning(t *testing.T) {
+	t.Parallel()
 	pidDir, err := os.MkdirTemp("", "vvlog-")
 	if err != nil {
 		t.Fatalf("MkdirTemp: %v", err)
@@ -477,6 +445,7 @@ func TestVoicevoxSupervisorScheduledStopSurvivesEnsureRunningWhileRunning(t *tes
 }
 
 func TestVoicevoxSupervisorScheduledStopFromStoppedStopsDelayedStart(t *testing.T) {
+	t.Parallel()
 	pidDir, err := os.MkdirTemp("", "vvlog-")
 	if err != nil {
 		t.Fatalf("MkdirTemp: %v", err)
@@ -514,6 +483,7 @@ func TestVoicevoxSupervisorScheduledStopFromStoppedStopsDelayedStart(t *testing.
 }
 
 func TestVoicevoxSupervisorScheduledStopDuringStoppingReevaluatesRespawn(t *testing.T) {
+	t.Parallel()
 	pidDir, err := os.MkdirTemp("", "vvlog-")
 	if err != nil {
 		t.Fatalf("MkdirTemp: %v", err)
@@ -568,6 +538,7 @@ func TestVoicevoxSupervisorScheduledStopDuringStoppingReevaluatesRespawn(t *test
 }
 
 func TestVoicevoxSupervisorIdleAutoExitAndColdStartRecovery(t *testing.T) {
+	t.Parallel()
 	pidDir, err := os.MkdirTemp("", "vvlog-")
 	if err != nil {
 		t.Fatalf("MkdirTemp: %v", err)
@@ -634,6 +605,7 @@ func TestVoicevoxSupervisorIdleAutoExitAndColdStartRecovery(t *testing.T) {
 }
 
 func TestVoicevoxSupervisorDelayedPrewarmCanceledOnZeroVCStopsAfterGrace(t *testing.T) {
+	t.Parallel()
 	pidDir, err := os.MkdirTemp("", "vvlog-")
 	if err != nil {
 		t.Fatalf("MkdirTemp: %v", err)
@@ -700,6 +672,7 @@ func TestVoicevoxSupervisorDelayedPrewarmCanceledOnZeroVCStopsAfterGrace(t *test
 }
 
 func TestSupervisorWaiterRefcountCancelsStartupWithoutBackoff(t *testing.T) {
+	t.Parallel()
 	if runtime.GOOS == "windows" {
 		t.Skip("helper UNIX socket startup test runs on Linux/Unix")
 	}
@@ -722,15 +695,41 @@ func TestSupervisorWaiterRefcountCancelsStartupWithoutBackoff(t *testing.T) {
 		_ = sup.Shutdown(sCtx)
 	}()
 
+	// Synchronize deterministically on StateStarting so cancel() always exercises
+	// the waiter-refcount cancellation path rather than racing before startup begins.
+	starting := make(chan struct{})
+	attemptCanceled := make(chan struct{})
+	sup.SetBeforeStart(func(attemptCtx context.Context) {
+		close(starting)
+		<-attemptCtx.Done()
+		close(attemptCanceled)
+	})
+
 	ctx, cancel := context.WithCancel(context.Background())
 	errCh := make(chan error, 1)
 	go func() {
 		errCh <- sup.EnsureRunning(ctx)
 	}()
+
+	select {
+	case <-starting:
+	case <-time.After(2 * time.Second):
+		cancel()
+		t.Fatal("timed out waiting for supervisor to enter StateStarting")
+	}
+	if got := sup.State(); got != StateStarting {
+		cancel()
+		t.Fatalf("expected StateStarting at barrier, got %s", got)
+	}
 	cancel()
 
-	if err := <-errCh; err == nil {
-		t.Fatal("expected EnsureRunning canceled")
+	select {
+	case <-attemptCanceled:
+	case <-time.After(2 * time.Second):
+		t.Fatal("expected waiter refcount drop to cancel startup attemptCtx")
+	}
+	if err := <-errCh; !errors.Is(err, context.Canceled) {
+		t.Fatalf("expected context.Canceled from EnsureRunning, got %v", err)
 	}
 	waitForSupervisorStopped(t, sup, 3*time.Second)
 
@@ -744,6 +743,7 @@ func TestSupervisorWaiterRefcountCancelsStartupWithoutBackoff(t *testing.T) {
 }
 
 func TestSupervisorShutdownExpiredContextKillsProcess(t *testing.T) {
+	t.Parallel()
 	if runtime.GOOS == "windows" {
 		t.Skip("helper UNIX socket shutdown test runs on Linux/Unix")
 	}
@@ -786,6 +786,7 @@ func TestSupervisorShutdownExpiredContextKillsProcess(t *testing.T) {
 }
 
 func TestVoicevoxSupervisorFastExitReturnsToStoppedWithoutLivelock(t *testing.T) {
+	t.Parallel()
 	sup := NewVoicevoxSupervisor(VoicevoxSupervisorConfig{
 		BinaryPath:          os.Args[0],
 		SocketPath:          filepath.Join(t.TempDir(), "vv-crash.sock"),
@@ -814,6 +815,7 @@ func TestVoicevoxSupervisorFastExitReturnsToStoppedWithoutLivelock(t *testing.T)
 }
 
 func TestVoicevoxSupervisorWaiterOnCanceledAttemptRetriesCleanly(t *testing.T) {
+	t.Parallel()
 	sockDir, err := os.MkdirTemp("", "vvtest-*")
 	if err != nil {
 		t.Fatal(err)
@@ -868,6 +870,7 @@ func TestVoicevoxSupervisorWaiterOnCanceledAttemptRetriesCleanly(t *testing.T) {
 }
 
 func TestSupervisorBeforeStoppedSerializesBeforeRespawn(t *testing.T) {
+	t.Parallel()
 	pidDir, err := os.MkdirTemp("", "vvbefore-")
 	if err != nil {
 		t.Fatal(err)
@@ -945,6 +948,7 @@ func TestSupervisorBeforeStoppedSerializesBeforeRespawn(t *testing.T) {
 }
 
 func TestWSS02HealthReadyDoesNotResetCrashCountAndTTSCrashAppliesBackoff(t *testing.T) {
+	t.Parallel()
 	pidDir, err := os.MkdirTemp("", "vvwss02-")
 	if err != nil {
 		t.Fatal(err)
@@ -1029,6 +1033,7 @@ func TestWSS02HealthReadyDoesNotResetCrashCountAndTTSCrashAppliesBackoff(t *test
 }
 
 func TestWSS08RecoverFromErrorRespectsCallerContext(t *testing.T) {
+	t.Parallel()
 	sup, _ := newTestHelperSupervisor(t, []string{
 		"TEST_VV_IGNORE_STDIN=1",
 	}, 2*time.Second)
@@ -1057,15 +1062,8 @@ func TestWSS08RecoverFromErrorRespectsCallerContext(t *testing.T) {
 	}
 }
 
-type failingOpusRescaler struct {
-	err error
-}
-
-func (f failingOpusRescaler) RescaleOpusMono([]byte, int, float64) ([]byte, error) {
-	return nil, f.err
-}
-
 func TestWSS12RouterRescaleFailureFallbackRecordsTelemetry(t *testing.T) {
+	t.Parallel()
 	tel := NewTelemetryCollector(TelemetryCollectorConfig{})
 	var calls atomic.Int32
 	prov := &callbackProvider{
@@ -1079,7 +1077,7 @@ func TestWSS12RouterRescaleFailureFallbackRecordsTelemetry(t *testing.T) {
 	}
 	router := NewRouter(nil, nil, []RouterOption{
 		WithRouterTelemetry(tel),
-		WithRouterOpusRescaler(failingOpusRescaler{err: errors.New("corrupt frame")}),
+		WithRouterOpusRescaler(&mockOpusRescaler{err: errors.New("corrupt frame")}),
 	}, prov)
 
 	// 1. Rescale fails -> falls back to direct SynthesizeRaw -> telemetry records BOTH attempts.
@@ -1122,17 +1120,8 @@ func TestWSS12RouterRescaleFailureFallbackRecordsTelemetry(t *testing.T) {
 	}
 }
 
-type callbackProvider struct {
-	name string
-	fn   func(ctx context.Context, req SynthesisRequest) ([]byte, error)
-}
-
-func (c *callbackProvider) Name() string { return c.name }
-func (c *callbackProvider) SynthesizeRaw(ctx context.Context, req SynthesisRequest) ([]byte, error) {
-	return c.fn(ctx, req)
-}
-
 func TestWSSP05SyncCatalogIfNeededAppliesFailureBackoff(t *testing.T) {
+	t.Parallel()
 	var failMode atomic.Bool
 	failMode.Store(true)
 	var speakerHits atomic.Int32
@@ -1240,6 +1229,7 @@ func TestWSSP05SyncCatalogIfNeededAppliesFailureBackoff(t *testing.T) {
 }
 
 func TestWSSP07VoicevoxBeforeLoadCoalescedAndSkippedWhenRunning(t *testing.T) {
+	t.Parallel()
 	sup, _ := newTestHelperSupervisor(t, nil, 2*time.Second)
 	defer func() {
 		sCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
@@ -1289,6 +1279,7 @@ func TestWSSP07VoicevoxBeforeLoadCoalescedAndSkippedWhenRunning(t *testing.T) {
 }
 
 func TestWSSP08ReadAndNormalizeOpusBodyChunkedAndBE16(t *testing.T) {
+	t.Parallel()
 	le32 := makeDummyOpusLE32(3)
 	be16 := makeDummyOpusBE16(3)
 

@@ -28,7 +28,9 @@ func assertCommandCredential(t *testing.T, cmd *exec.Cmd, wantDrop bool) {
 }
 
 func platformBaseTestEnv() []string {
-	return nil
+	// Disable ThreadSanitizer's default 1s os.Exit sleep in helper subprocesses under -race
+	// so graceful stdin-EOF exits are not misclassified as hanging past the 500ms SIGTERM threshold.
+	return []string{"GORACE=atexit_sleep_ms=0"}
 }
 
 func isProcessAlive(pid int) bool {

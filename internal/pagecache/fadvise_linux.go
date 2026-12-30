@@ -14,6 +14,13 @@ func isSkippableBaseName(base string) bool {
 	return strings.HasPrefix(base, ".") || strings.HasSuffix(base, ".part") || strings.HasSuffix(base, ".tmp")
 }
 
+var evictFD = func(fd int, syncFirst bool) {
+	if syncFirst {
+		_ = unix.Fdatasync(fd)
+	}
+	_ = unix.Fadvise(fd, 0, 0, unix.FADV_DONTNEED)
+}
+
 // EvictFile advises Linux to drop clean page-cache pages for path.
 // Non-regular, empty, hidden, and temporary (.part/.tmp) files are ignored.
 // When syncFirst is true (for writable files such as SQLite DB/WAL or lazy-downloaded VVMs),
@@ -37,11 +44,7 @@ func EvictFile(path string, syncFirst bool) {
 	if err != nil || !fi.Mode().IsRegular() || fi.Size() <= 0 {
 		return
 	}
-	fd := int(f.Fd())
-	if syncFirst {
-		_ = unix.Fdatasync(fd)
-	}
-	_ = unix.Fadvise(fd, 0, 0, unix.FADV_DONTNEED)
+	evictFD(int(f.Fd()), syncFirst)
 }
 
 // EvictFiles cleans and evicts clean page-cache pages for each non-empty path in paths.

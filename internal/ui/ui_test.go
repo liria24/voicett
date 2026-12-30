@@ -159,8 +159,24 @@ func TestCardsAndModalsRespectDiscordLimitsAllLocales(t *testing.T) {
 			BuildChangelogCard(loc, changelogEntries, 0, "https://voicett.liria.me/changelog"),
 			BuildDisconnectedPanelComponents(loc, "https://example.com/a.png"),
 			BuildVoiceCard(loc, req, cfg, "guild_override", "メイ", "https://example.com/a.png", "", voiceOpts, nil, 0, nil),
+			BuildVoiceCard(loc, req, cfg, "global_pref", "メイ", "", "", voiceOpts, nil, 0, nil),
+			BuildVoiceCard(
+				loc,
+				speech.SynthesisRequest{Provider: speech.ProviderVoicevox, StyleID: 3, SpeedScale: 1.0, PitchScale: 0.075},
+				cfg, "global_pref", "ずんだもん (ID: 3)", "https://example.com/a.png", "",
+				[]discord.StringSelectMenuOption{discord.NewStringSelectMenuOption("ノーマル", "3").WithDefault(true)},
+				[]discord.StringSelectMenuOption{discord.NewStringSelectMenuOption("ずんだもん", "3").WithDefault(true)},
+				30, nil,
+			),
+			BuildVoiceCard(
+				loc,
+				speech.SynthesisRequest{Provider: speech.ProviderChibi, VoiceID: "yamato", SpeedScale: 1.0, PitchScale: 1.5},
+				cfg, "global_pref", "ヤマト", "https://example.com/a.png", "", voiceOpts, nil, 0, nil,
+			),
 			BuildSettingsCard(loc, cfg, "メイ", "https://example.com/a.png", true, "", voiceOpts, nil, 0, nil),
+			BuildSettingsCard(loc, cfg, "メイ", "", false, "", voiceOpts, nil, 0, nil),
 			BuildDictListComponents(loc, dictEntries, 0, true, true, ""),
+			BuildDictListComponents(loc, nil, 0, true, true, ""),
 		}
 		for i, comps := range cards {
 			total, maxOverflow := countComponentsAndOverflow(t, comps)
@@ -170,11 +186,37 @@ func TestCardsAndModalsRespectDiscordLimitsAllLocales(t *testing.T) {
 			if maxOverflow > 8 {
 				t.Fatalf("locale=%s card %d overflow menu count %d exceeds 8", loc, i, maxOverflow)
 			}
+			raw, err := json.Marshal(comps)
+			if err != nil {
+				t.Fatalf("locale=%s card %d marshal: %v", loc, i, err)
+			}
+			s := string(raw)
+			for _, forbidden := range []string{"/usr/share/licenses/", "$0", "voicevox-go", "ManageGuild", "RE2", "%v"} {
+				if strings.Contains(s, forbidden) {
+					t.Fatalf("locale=%s card %d exposes forbidden token %q", loc, i, forbidden)
+				}
+			}
+		}
+		for _, noAvatarComps := range [][]discord.LayoutComponent{
+			BuildJoinPanelComponents(loc, 1, 2, cfg, "", nil),
+			BuildVoiceCard(loc, req, cfg, "global_pref", "メイ", "", "", voiceOpts, nil, 0, nil),
+			BuildSettingsCard(loc, cfg, "メイ", "", false, "", voiceOpts, nil, 0, nil),
+		} {
+			raw, _ := json.Marshal(noAvatarComps)
+			if strings.Contains(string(raw), `"type":9`) {
+				t.Fatalf("locale=%s expected no Section component when avatar is empty: %s", loc, string(raw))
+			}
 		}
 
+		chibiCfg := cfg
+		chibiCfg.DefaultProvider = speech.ProviderChibi
+		chibiCfg.DefaultVoiceID = "yamato"
 		modals := []discord.ModalCreate{
 			BuildVoiceEditModal(loc, req, "global", voiceOpts),
+			BuildVoiceEditModal(loc, speech.SynthesisRequest{Provider: speech.ProviderVoicevox, StyleID: 3, SpeedScale: 1.0}, "guild", voiceOpts),
+			BuildVoiceEditModal(loc, speech.SynthesisRequest{Provider: speech.ProviderChibi, VoiceID: "yamato", SpeedScale: 1.0, PitchScale: 1.5}, "global", voiceOpts),
 			BuildSettingsEditModal(loc, cfg, voiceOpts),
+			BuildSettingsEditModal(loc, chibiCfg, voiceOpts),
 			BuildDictAddModal(loc, 0, true),
 			BuildDictAddModal(loc, 0, false),
 			BuildDictRemoveModal(loc, 0),

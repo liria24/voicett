@@ -57,8 +57,9 @@ func TestMigrationV8ToV9PreservesDiscordDataAndSupportsDualRead(t *testing.T) {
 	}()
 
 	var ver int
-	if err := st.MainReader().QueryRowContext(ctx, `SELECT MAX(version) FROM schema_migrations;`).Scan(&ver); err != nil || ver != 9 {
-		t.Fatalf("expected upgraded schema version 9, got %d err=%v", ver, err)
+	expectedVer := mainMigrations[len(mainMigrations)-1].version
+	if err := st.MainReader().QueryRowContext(ctx, `SELECT MAX(version) FROM schema_migrations;`).Scan(&ver); err != nil || ver != expectedVer {
+		t.Fatalf("expected upgraded schema version %d, got %d err=%v", expectedVer, ver, err)
 	}
 
 	ws, found, err := st.GetWorkspace(ctx, DiscordWorkspaceID("123456"))

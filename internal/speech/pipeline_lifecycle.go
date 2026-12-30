@@ -565,6 +565,9 @@ func (p *Pipeline) shutdownAll(ctx context.Context, localOnly bool) {
 		s := sess
 		wg.Go(func() {
 			cCtx, cancel := context.WithTimeout(ctx, voiceCloseTimeout)
+			defer cancel()
+			unlockGuild := p.lockGuildConn(s.guildID)
+			defer unlockGuild()
 			waitWorkerDone(cCtx, s.getWorkerDone())
 			if conn := s.takeConn(); conn != nil {
 				if localOnly {
@@ -573,7 +576,6 @@ func (p *Pipeline) shutdownAll(ctx context.Context, localOnly bool) {
 					closeVoiceConn(cCtx, conn)
 				}
 			}
-			cancel()
 		})
 	}
 	wg.Wait()

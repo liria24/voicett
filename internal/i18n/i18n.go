@@ -440,6 +440,28 @@ type Messages struct {
 	ProfileNoticePartialFmt   string // (parts, nickPerm)
 	ProfileNoticeResetDone    string
 	ProfileNoticeResetPartial string
+
+	// Changelog review publish result card (official review channel)
+	ChangelogReviewSkipTitle          string
+	ChangelogReviewFailTitle          string
+	ChangelogReviewFailBody           string
+	ChangelogReviewPublishedTitle     string
+	ChangelogReviewSummaryHeaderFmt   string // (version, title)
+	ChangelogReviewSummaryAnnounced   string
+	ChangelogReviewSummaryCrossposted string
+	ChangelogReviewSummaryAnnWarnFmt  string // (warn)
+	ChangelogReviewSummaryWebOK       string
+	ChangelogReviewSummaryReleaseFmt  string // (url)
+	ChangelogReviewSummaryWebWarnFmt  string // (warn)
+	ChangelogReviewSummaryPageFmt     string // (url)
+
+	// Voice validation & reroll notices
+	VoiceErrPitchRangeVVFmt    string // (min, max, got)
+	VoiceErrPitchRangeChibiFmt string // (min, max, got)
+	VoiceErrPitchRangeOJTFmt   string // (min, max, got)
+	VoiceErrTimbreRangeOJTFmt  string // (min, max, got)
+	VoiceRerollNone            string
+	VoiceRerollSuccessFmt      string // (emoji, label)
 }
 
 // Catalog returns the immutable message catalog for loc (defaulting to Japanese).

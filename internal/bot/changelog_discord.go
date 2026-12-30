@@ -358,34 +358,40 @@ func (b *Bot) handleChangelogReviewPublish(e *events.ComponentInteractionCreate)
 }
 
 func (b *Bot) formatChangelogPublishSummary(
+	loc i18n.Locale,
 	publishedEnt store.ChangelogEntry,
 	crossposted bool,
 	annWarn string,
 	webRes webPostPublishResult,
 ) string {
+	m := i18n.Catalog(loc)
+	title := publishedEnt.TitleJA
+	if loc == i18n.LocaleEN && strings.TrimSpace(publishedEnt.TitleEN) != "" {
+		title = publishedEnt.TitleEN
+	}
 	var summary strings.Builder
-	fmt.Fprintf(&summary, "`%s` **%s** を公開しました。\n", publishedEnt.Version, publishedEnt.TitleJA)
+	fmt.Fprintf(&summary, m.ChangelogReviewSummaryHeaderFmt, publishedEnt.Version, title)
 	if publishedEnt.AnnounceMessageID != "" {
 		if crossposted {
-			summary.WriteString("• 公式お知らせチャンネルへ投稿＆Crosspost 完了\n")
+			summary.WriteString(m.ChangelogReviewSummaryCrossposted)
 		} else {
-			summary.WriteString("• 公式お知らせチャンネルへ投稿完了\n")
+			summary.WriteString(m.ChangelogReviewSummaryAnnounced)
 		}
 	}
 	if annWarn != "" {
-		fmt.Fprintf(&summary, "• ⚠️ Discord お知らせ: %s\n", annWarn)
+		fmt.Fprintf(&summary, m.ChangelogReviewSummaryAnnWarnFmt, annWarn)
 	}
 	if webRes.OK {
-		summary.WriteString("• Web キャッシュ更新＆GitHub Release 同期完了\n")
+		summary.WriteString(m.ChangelogReviewSummaryWebOK)
 		if webRes.GitHubReleaseURL != "" {
-			fmt.Fprintf(&summary, "• GitHub Release: <%s>\n", webRes.GitHubReleaseURL)
+			fmt.Fprintf(&summary, m.ChangelogReviewSummaryReleaseFmt, webRes.GitHubReleaseURL)
 		}
 	}
 	if webRes.Warning != "" {
-		fmt.Fprintf(&summary, "• ⚠️ Web / GitHub 同期: %s\n", webRes.Warning)
+		fmt.Fprintf(&summary, m.ChangelogReviewSummaryWebWarnFmt, webRes.Warning)
 	}
 	if anchor := b.publicChangelogAnchorURL(publishedEnt.Version); anchor != "" {
-		fmt.Fprintf(&summary, "• Web 公開ページ: <%s>", anchor)
+		fmt.Fprintf(&summary, m.ChangelogReviewSummaryPageFmt, anchor)
 	}
 	return summary.String()
 }
@@ -416,7 +422,7 @@ func (b *Bot) handleChangelogConfirmPublish(e *events.ComponentInteractionCreate
 	version := strings.TrimPrefix(customID, ttsui.CustomIDChangelogConfirmPublishPrefix)
 	ent, err := b.store.GetChangelogBySlug(ctx, version)
 	if err != nil || ent == nil || ent.Status != store.ChangelogStatusDraft {
-		b.editComponentEphemeralCard(e, "ℹ️ 公開スキップ", m.ChangelogReviewNotDraft, ttsui.MutedAccentColor)
+		b.editComponentEphemeralCard(e, m.ChangelogReviewSkipTitle, m.ChangelogReviewNotDraft, ttsui.MutedAccentColor)
 		return
 	}
 
@@ -426,12 +432,12 @@ func (b *Bot) handleChangelogConfirmPublish(e *events.ComponentInteractionCreate
 		RequireStatus: store.ChangelogStatusDraft,
 	}, b.nowFn().UTC())
 	if errors.Is(err, store.ErrChangelogAlreadyPublished) || (err == nil && prevStatus == store.ChangelogStatusPublished) {
-		b.editComponentEphemeralCard(e, "ℹ️ 公開スキップ", m.ChangelogReviewNotDraft, ttsui.MutedAccentColor)
+		b.editComponentEphemeralCard(e, m.ChangelogReviewSkipTitle, m.ChangelogReviewNotDraft, ttsui.MutedAccentColor)
 		return
 	}
 	if err != nil || updated == nil {
 		b.logger.Error("failed to publish changelog from discord review", slog.String("version", ent.Version), slog.Any("err", err))
-		b.editComponentEphemeralCard(e, "❌ 公開に失敗しました", "データベースの更新に失敗しました。管理画面から再度お試しください。", ttsui.DangerAccentColor)
+		b.editComponentEphemeralCard(e, m.ChangelogReviewFailTitle, m.ChangelogReviewFailBody, ttsui.DangerAccentColor)
 		return
 	}
 	b.invalidateChangelogCache()
@@ -444,7 +450,7 @@ func (b *Bot) handleChangelogConfirmPublish(e *events.ComponentInteractionCreate
 	if annWarn != "" || webRes.Warning != "" {
 		accent = ttsui.WarningAccentColor
 	}
-	b.editComponentEphemeralCard(e, "✅ リリースを公開しました", b.formatChangelogPublishSummary(publishedEnt, crossposted, annWarn, webRes), accent)
+	b.editComponentEphemeralCard(e, m.ChangelogReviewPublishedTitle, b.formatChangelogPublishSummary(loc, publishedEnt, crossposted, annWarn, webRes), accent)
 }
 
 func (b *Bot) handleChangelogCancelPublish(e *events.ComponentInteractionCreate) {
