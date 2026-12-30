@@ -103,6 +103,13 @@ export interface SegmentedOption<V extends string = string> {
     dotClass?: string;
 }
 
+export interface AdminTabItem<V extends string = string> {
+    id: V;
+    label: string;
+    count?: number | string | null;
+    dotClass?: string;
+}
+
 export interface AdminNavBadgesResponse {
     timestamp: string;
     feedback_open: number | null;

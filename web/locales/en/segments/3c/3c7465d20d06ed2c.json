@@ -1,0 +1,10 @@
+{
+  "hash": "3c7465d20d06ed2c",
+  "source": "オーバーレイURLの末尾にセッショントークン（#...）が含まれていません。",
+  "text": "The overlay URL is missing its session token (#...).",
+  "origin": "human",
+  "review": "edited",
+  "derived": "fresh",
+  "by": "antigravity",
+  "updatedAt": "2026-12-30T06:22:38.589Z"
+}

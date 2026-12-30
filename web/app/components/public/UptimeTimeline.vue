@@ -16,116 +16,30 @@ const props = defineProps<{
     loading?: boolean;
 }>();
 
-const activeIndex = ref<number | null>(null);
 const barsContainerRef = ref<HTMLElement | null>(null);
-
-function resolveIndexFromClientX(clientX: number): number | null {
-    const count = buckets.value.length;
-    const el = barsContainerRef.value;
-    if (count === 0 || !el) {
-        return null;
-    }
-    const rect = el.getBoundingClientRect();
-    if (rect.width <= 0) {
-        return null;
-    }
-    const ratio = (clientX - rect.left) / rect.width;
-    return Math.min(count - 1, Math.max(0, Math.floor(ratio * count)));
-}
-
-function onBarsPointerEnter(event: PointerEvent): void {
-    if (event.pointerType !== "touch") {
-        const idx = resolveIndexFromClientX(event.clientX);
-        if (idx !== null) {
-            activeIndex.value = idx;
-        }
-    }
-}
-
-function onBarsPointerDown(event: PointerEvent): void {
-    const idx = resolveIndexFromClientX(event.clientX);
-    if (idx === null) {
-        return;
-    }
-    if (event.pointerType === "touch" && activeIndex.value === idx) {
-        activeIndex.value = null;
-        return;
-    }
-    activeIndex.value = idx;
-}
-
-function onBarsPointerMove(event: PointerEvent): void {
-    const idx = resolveIndexFromClientX(event.clientX);
-    if (idx !== null && activeIndex.value !== idx) {
-        activeIndex.value = idx;
-    }
-}
-
-function onBarsPointerLeave(event: PointerEvent): void {
-    if (event.pointerType === "touch") {
-        return;
-    }
-    activeIndex.value = null;
-}
-
-function onDocumentPointerDown(event: PointerEvent): void {
-    if (activeIndex.value === null) {
-        return;
-    }
-    const el = barsContainerRef.value;
-    const target = event.target;
-    if (el && target instanceof Node && el.contains(target)) {
-        return;
-    }
-    activeIndex.value = null;
-}
-
-function onBarsKeydown(event: KeyboardEvent): void {
-    const count = buckets.value.length;
-    if (count === 0) {
-        return;
-    }
-    if (event.key === "ArrowRight") {
-        event.preventDefault();
-        activeIndex.value =
-            activeIndex.value === null ? 0 : Math.min(count - 1, activeIndex.value + 1);
-    } else if (event.key === "ArrowLeft") {
-        event.preventDefault();
-        activeIndex.value =
-            activeIndex.value === null ? count - 1 : Math.max(0, activeIndex.value - 1);
-    } else if (event.key === "Home") {
-        event.preventDefault();
-        activeIndex.value = 0;
-    } else if (event.key === "End") {
-        event.preventDefault();
-        activeIndex.value = count - 1;
-    } else if (event.key === "Escape") {
-        activeIndex.value = null;
-    }
-}
-
-function onBarsBlur(): void {
-    activeIndex.value = null;
-}
-
-onMounted(() => {
-    window.addEventListener("pointerdown", onDocumentPointerDown, { passive: true });
-});
-
-onBeforeUnmount(() => {
-    window.removeEventListener("pointerdown", onDocumentPointerDown);
-});
-
 const buckets = computed(() => props.uptime?.buckets ?? []);
 
-watch(
-    () => buckets.value.length,
-    (len) => {
-        if (activeIndex.value !== null && activeIndex.value >= len) {
-            activeIndex.value = null;
-        }
+const {
+    activeIndex,
+    clear: clearActiveSlot,
+    onPointerEnter: onBarsPointerEnter,
+    onPointerMove: onBarsPointerMove,
+    onPointerLeave: onBarsPointerLeave,
+    onClick: onBarsClick,
+    onKeyDown: onBarsKeydown,
+    onBlur: onBarsBlur,
+} = useLinearSlotInteraction({
+    containerRef: barsContainerRef,
+    slotCount: () => buckets.value.length,
+    resetKey: () => buckets.value.length,
+    keepHoverOnNullMove: true,
+    activateOnPointerEnter: true,
+    dismissOnOutsidePointerDown: true,
+    resolveIndex: (clientX, rect, count) => {
+        const ratio = (clientX - rect.left) / rect.width;
+        return Math.min(count - 1, Math.max(0, Math.floor(ratio * count)));
     },
-);
+});
 
 const activeBucket = computed<AdminUptimeBucket | null>(() => {
     if (activeIndex.value === null) {
@@ -390,10 +304,10 @@ const activeLiveSummary = computed(() => {
             role="img"
             :aria-label="chartAriaLabel"
             @pointerenter="onBarsPointerEnter"
-            @pointerdown="onBarsPointerDown"
+            @click="onBarsClick"
             @pointermove="onBarsPointerMove"
             @pointerleave="onBarsPointerLeave"
-            @pointercancel="activeIndex = null"
+            @pointercancel="clearActiveSlot"
             @keydown="onBarsKeydown"
             @blur="onBarsBlur"
         >

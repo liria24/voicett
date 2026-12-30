@@ -209,20 +209,7 @@ const adoptionRates = computed(() => {
 <template>
     <div v-if="overview || cacheSummary" class="mt-6 grid grid-cols-1 gap-6 xl:grid-cols-3">
         <!-- 1. Cache & audio store -->
-        <section
-            class="flex flex-col rounded-xl border border-neutral-200 bg-white p-4 sm:p-5 dark:border-neutral-800 dark:bg-neutral-950"
-        >
-            <div class="mb-3.5 flex items-baseline justify-between gap-2">
-                <h2
-                    class="whitespace-nowrap text-[14px]/5 font-semibold text-neutral-950 dark:text-white"
-                >
-                    Cache &amp; audio store
-                </h2>
-                <span class="text-[13px]/5 tabular-nums text-neutral-500 dark:text-neutral-400">
-                    {{ range }}
-                </span>
-            </div>
-
+        <AdminCard title="Cache & audio store" :meta="range">
             <div v-if="cachePending" class="flex-1 space-y-3" aria-hidden="true">
                 <USkeleton class="h-7 w-24 rounded" />
                 <USkeleton class="h-1.5 w-full rounded-full" />
@@ -335,22 +322,10 @@ const adoptionRates = computed(() => {
                     </p>
                 </div>
             </div>
-        </section>
+        </AdminCard>
 
         <!-- 2. Engine distribution (Guild defaults + User preferences unified) -->
-        <section
-            v-if="overview"
-            class="flex flex-col rounded-xl border border-neutral-200 bg-white p-4 sm:p-5 dark:border-neutral-800 dark:bg-neutral-950"
-        >
-            <div class="mb-3.5 flex items-baseline justify-between gap-2">
-                <h2
-                    class="whitespace-nowrap text-[14px]/5 font-semibold text-neutral-950 dark:text-white"
-                >
-                    Engine distribution
-                </h2>
-                <span class="text-[13px]/5 text-neutral-500 dark:text-neutral-400">All time</span>
-            </div>
-
+        <AdminCard v-if="overview" title="Engine distribution" meta="All time">
             <div
                 v-for="(group, gIdx) in providerDistributionGroups"
                 :key="group.id"
@@ -419,25 +394,15 @@ const adoptionRates = computed(() => {
                     </p>
                 </template>
             </div>
-        </section>
+        </AdminCard>
         <USkeleton v-else-if="pending" class="h-60 rounded-xl" aria-hidden="true" />
 
         <!-- 3. Feature adoption (includes Custom dictionary) -->
-        <section
+        <AdminCard
             v-if="overview"
-            class="flex flex-col rounded-xl border border-neutral-200 bg-white p-4 sm:p-5 dark:border-neutral-800 dark:bg-neutral-950"
+            title="Feature adoption"
+            :meta="`${formatNumber(overview.store.configured_guilds)} guilds`"
         >
-            <div class="mb-3.5 flex items-baseline justify-between gap-2">
-                <h2
-                    class="whitespace-nowrap text-[14px]/5 font-semibold text-neutral-950 dark:text-white"
-                >
-                    Feature adoption
-                </h2>
-                <span class="text-[13px]/5 tabular-nums text-neutral-500 dark:text-neutral-400">
-                    {{ formatNumber(overview.store.configured_guilds) }} guilds
-                </span>
-            </div>
-
             <div
                 v-if="adoptionRates.length === 0"
                 class="flex flex-1 items-center justify-center py-6"
@@ -472,7 +437,7 @@ const adoptionRates = computed(() => {
                     />
                 </div>
             </div>
-        </section>
+        </AdminCard>
         <USkeleton v-else-if="pending" class="h-60 rounded-xl" aria-hidden="true" />
     </div>
 

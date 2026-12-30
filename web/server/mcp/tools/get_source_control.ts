@@ -1,6 +1,7 @@
 import { defineMcpTool } from "vite-hub/mcp";
 import { z } from "zod";
 
+import { UNTRUSTED_EXTERNAL_CONTENT_NOTICE } from "../../../shared/utils/prompt-injection";
 import { getRequestContext } from "../../utils/runtime-env";
 import {
     fetchSourceControlSnapshot,
@@ -39,6 +40,9 @@ export default defineMcpTool({
             refresh,
             waitUntil,
         });
-        return filterSourceControlSnapshot(snapshot, repo);
+        return {
+            untrusted_external_content_notice: UNTRUSTED_EXTERNAL_CONTENT_NOTICE,
+            ...filterSourceControlSnapshot(snapshot, repo),
+        };
     },
 });

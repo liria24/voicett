@@ -469,6 +469,7 @@ export interface UpdateSecurityIncidentInput {
     assigneeId?: string | null;
     resolutionNote?: string;
     actor: string;
+    source?: "admin_api" | "mcp";
     nowSec?: number;
     waitUntil?: (promise: Promise<unknown>) => void;
 }
@@ -610,7 +611,7 @@ export async function updateSecurityIncident(
 
     const eventQuery = buildInsertEventQuery(db, {
         occurredAtSec: nowSec,
-        source: "admin_api",
+        source: input.source ?? "admin_api",
         eventType: hasStatus ? "incident_status_updated" : "incident_updated",
         severity: "info",
         actorId: input.actor,

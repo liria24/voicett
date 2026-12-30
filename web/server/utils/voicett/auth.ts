@@ -1,5 +1,6 @@
-import { isRecord, readEnvString, readOidcBinding } from "../env";
+import { readEnvString, readOidcBinding } from "../env";
 import type { EnvRecord } from "../env";
+import { parseJwtExpiryMs } from "../jwt";
 
 const OIDC_EXPIRY_BUFFER_MS = 60_000;
 const OIDC_FALLBACK_CACHE_TTL_MS = 60_000;
@@ -33,30 +34,6 @@ function isProductionEnv(env: EnvRecord): boolean {
         return false;
     }
     return true;
-}
-
-function parseJwtExpiryMs(token: string): number | null {
-    const parts = token.split(".");
-    if (parts.length !== 3) {
-        return null;
-    }
-    const payloadPart = parts[1];
-    if (!payloadPart) {
-        return null;
-    }
-    try {
-        const padded = payloadPart
-            .replaceAll("-", "+")
-            .replaceAll("_", "/")
-            .padEnd(Math.ceil(payloadPart.length / 4) * 4, "=");
-        const decoded: unknown = JSON.parse(atob(padded));
-        if (isRecord(decoded) && typeof decoded.exp === "number" && Number.isFinite(decoded.exp)) {
-            return decoded.exp * 1000;
-        }
-    } catch {
-        // Non-JWT or non-JSON payload.
-    }
-    return null;
 }
 
 export function oidcCacheKey(env: EnvRecord): string {

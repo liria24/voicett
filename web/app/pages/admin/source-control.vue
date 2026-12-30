@@ -97,54 +97,21 @@ const adminTabs = computed<AdminTabItem<WorkspaceTab>[]>(() =>
             />
         </template>
 
-        <div
-            v-if="errorMessage"
-            role="alert"
-            class="flex items-start gap-3 border-b border-neutral-200 bg-neutral-50/70 px-4 py-3 text-[13px]/5 text-neutral-900 sm:px-6 dark:border-neutral-800 dark:bg-neutral-900/50 dark:text-neutral-100"
-        >
-            <UIcon
-                name="i-ph-warning-circle"
-                class="mt-0.5 size-4 shrink-0 text-rose-600 dark:text-rose-400"
-            />
-            <span class="min-w-0 flex-1">{{ errorMessage }}</span>
-        </div>
+        <AdminFlushBanner v-if="errorMessage" tone="error" :description="errorMessage" />
 
-        <div
+        <AdminFlushBanner
             v-else-if="activeSnapshot && !activeSnapshot.configured"
-            role="status"
-            class="flex items-start gap-3 border-b border-neutral-200 bg-neutral-50/70 px-4 py-3 text-[13px]/5 text-neutral-900 sm:px-6 dark:border-neutral-800 dark:bg-neutral-900/50 dark:text-neutral-100"
-        >
-            <UIcon
-                name="i-ph-info"
-                class="mt-0.5 size-4 shrink-0 text-neutral-500 dark:text-neutral-400"
-            />
-            <div class="min-w-0 flex-1">
-                <p class="font-medium text-neutral-950 dark:text-white">
-                    Source Control not configured.
-                </p>
-                <p class="text-[12px]/4 text-neutral-600 dark:text-neutral-400">
-                    Configure a GitHub App via FORGES_GITHUB_APP_ID, FORGES_GITHUB_PRIVATE_KEY, and
-                    FORGES_GITHUB_INSTALLATION_ID to enable Source Control.
-                </p>
-            </div>
-        </div>
+            tone="info"
+            title="Source Control not configured."
+            description="Configure a GitHub App via FORGES_GITHUB_APP_ID, FORGES_GITHUB_PRIVATE_KEY, and FORGES_GITHUB_INSTALLATION_ID to enable Source Control."
+        />
 
-        <div
+        <AdminFlushBanner
             v-else-if="activeSnapshot?.error"
-            role="status"
-            class="flex items-start gap-3 border-b border-neutral-200 bg-neutral-50/70 px-4 py-3 text-[13px]/5 text-neutral-900 sm:px-6 dark:border-neutral-800 dark:bg-neutral-900/50 dark:text-neutral-100"
-        >
-            <UIcon
-                name="i-ph-warning"
-                class="mt-0.5 size-4 shrink-0 text-amber-600 dark:text-amber-400"
-            />
-            <div class="min-w-0 flex-1">
-                <p class="font-medium text-neutral-950 dark:text-white">Partial repository data.</p>
-                <p class="text-[12px]/4 text-neutral-600 dark:text-neutral-400">
-                    {{ activeSnapshot.error }}
-                </p>
-            </div>
-        </div>
+            tone="warning"
+            title="Partial repository data."
+            :description="activeSnapshot.error"
+        />
 
         <AdminSourceControlRepoHealthStrip
             :repos="repoSummaries"

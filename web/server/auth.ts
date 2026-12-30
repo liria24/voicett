@@ -8,6 +8,7 @@ import { readDiscordClientId, readDiscordClientSecret, readEnvString } from "./u
 import { resolveTrustedOrigins } from "./utils/origin";
 import { extractUserDiscordId, isBotOwner } from "./utils/owner";
 import {
+    assertAccountLinkAllowed,
     classifyOwnerOnlyRoute,
     syncDiscordUserIdFromAccount,
     verifyAuthoritativeBotOwner,
@@ -52,7 +53,7 @@ const EMAIL_AND_PASSWORD_CONFIG = {
 // alongside empty `trustedProviders: []` so cross-provider email matches can never merge accounts.
 // `allowDifferentEmails: true` allows explicit `/link-social` between synthetic Twitch & Google emails
 // (`@users.twitch.invalid` <-> `@users.google.invalid`) while `databaseHooks.account.create.before`
-// blocks linking `discord` onto any Studio broadcaster account.
+// enforces bidirectional isolation between Discord owner accounts and Studio broadcaster providers.
 const ACCOUNT_CONFIG = {
     accountLinking: {
         enabled: true,
@@ -414,31 +415,14 @@ export default defineAuth(({ request, requestOrigin }) => {
             account: {
                 create: {
                     before: async (account) => {
-                        if (account.providerId === "discord") {
-                            const userId =
-                                typeof account.userId === "string" ? account.userId.trim() : "";
-                            if (userId) {
-                                const rawD1 = resolveRawD1Binding(runtimeEnv);
-                                if (!rawD1) {
-                                    throw new APIError("SERVICE_UNAVAILABLE", {
-                                        code: "AUTH_STORAGE_UNAVAILABLE",
-                                        message: "Database binding unavailable.",
-                                    });
-                                }
-                                const existing = await rawD1
-                                    .prepare(
-                                        "SELECT provider_id FROM account WHERE user_id = ? AND provider_id != 'discord' LIMIT 1",
-                                    )
-                                    .bind(userId)
-                                    .first<{ provider_id: string }>();
-                                if (existing) {
-                                    throw new APIError("FORBIDDEN", {
-                                        code: "DISCORD_LINK_DISALLOWED",
-                                        message:
-                                            "Discord cannot be linked to a Studio broadcaster account.",
-                                    });
-                                }
-                            }
+                        const rawD1 = resolveRawD1Binding(runtimeEnv);
+                        const check = await assertAccountLinkAllowed(rawD1, account);
+                        if (!check.ok) {
+                            throw new APIError(check.status ?? "FORBIDDEN", {
+                                code: check.code ?? "ACCOUNT_LINK_DISALLOWED",
+                                message:
+                                    check.message ?? "This provider cannot be linked to this user.",
+                            });
                         }
                         return { data: account };
                     },

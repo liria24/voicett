@@ -124,6 +124,15 @@ describe("security alert config URL validation & ViteHub sealing", () => {
         expect(await unsealSecurityWebhookUrl(vitehubEnv, sealedWithFallback)).toBe(
             ENV_WEBHOOK_URL,
         );
+        // SEC-04: Rotating VITEHUB_SECRET with VITEHUB_SECRET_PREVIOUS keeps fallback-sealed webhooks readable,
+        // including comma-separated multi-rotation lists matching @vite-hub/env's format.
+        const rotatedVitehubEnv: EnvRecord = {
+            VITEHUB_SECRET: "rotated-vitehub-fallback-secret-9876543210fedcba",
+            VITEHUB_SECRET_PREVIOUS: `another-retired-secret-0000000000000000000000, ${VALID_VITEHUB_SECRET}`,
+        };
+        expect(await unsealSecurityWebhookUrl(rotatedVitehubEnv, sealedWithFallback)).toBe(
+            ENV_WEBHOOK_URL,
+        );
 
         // Short SECURITY_CONFIG_SEAL_SECRET rejects explicitly instead of silently falling back.
         const shortPrimaryEnv: EnvRecord = {

@@ -60,6 +60,7 @@ export default defineMcpTool({
                 ...(assignee_id !== undefined ? { assigneeId: assignee_id } : {}),
                 ...(resolution_note !== undefined ? { resolutionNote: resolution_note } : {}),
                 actor,
+                source: "mcp",
             });
         } catch (cause) {
             if (

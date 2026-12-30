@@ -4,6 +4,7 @@ import type { AdminChangelogMutationResponse } from "~~/shared/types/voicett";
 import type { ChangelogEditorSubmitPayload } from "~/components/admin/changelog/EditorForm.vue";
 import { adminClientCache } from "~/utils/admin-cache";
 import { ADMIN_ENDPOINTS, readAdminResponseError } from "~/utils/admin-resources";
+import { buildChangelogPublishedNotice, useChangelogFlashNotice } from "~/utils/changelog-notice";
 
 definePageMeta({
     auth: "user",
@@ -13,15 +14,8 @@ useHead({
     title: "New changelog entry - voicett",
 });
 
-interface ChangelogNotice {
-    text: string;
-    url?: string;
-    urlLabel?: string;
-    tone?: "success" | "warning";
-}
-
 const { handleAuthFailure } = useAdminAuth();
-const flashNotice = useState<ChangelogNotice | null>("admin-changelog-notice", () => null);
+const flashNotice = useChangelogFlashNotice();
 
 const formRef = ref<{
     submitStatus: (status: "draft" | "published" | "archived") => void;
@@ -70,22 +64,9 @@ async function handleSubmit(payload: ChangelogEditorSubmitPayload): Promise<void
         adminClientCache.clearChangelog();
         formRef.value?.markSaved();
         isDirty.value = false;
-        const warnings = [
-            saved.discord_warning ? `Discord: ${saved.discord_warning}` : "",
-            saved.github_warning ? `GitHub: ${saved.github_warning}` : "",
-        ]
-            .filter(Boolean)
-            .join(" ");
         flashNotice.value =
             saved.item.status === "published"
-                ? {
-                      text: warnings
-                          ? `Published ${saved.item.version} to Web and Atom, with external sync notice: ${warnings}`
-                          : `Published ${saved.item.version} across Web, Atom, Discord, and GitHub.`,
-                      url: `/changelog#${saved.item.version}`,
-                      urlLabel: "Open /changelog",
-                      tone: warnings ? "warning" : "success",
-                  }
+                ? buildChangelogPublishedNotice(saved.item.version, saved, "publish")
                 : {
                       text: `Created draft ${saved.item.version}.`,
                       tone: "success",

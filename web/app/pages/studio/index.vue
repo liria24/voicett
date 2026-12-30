@@ -47,7 +47,8 @@ useHead({
 });
 
 const loading = ref(true);
-const busy = ref(false);
+const inFlightCount = ref(0);
+const busy = computed(() => inFlightCount.value > 0);
 const notice = ref<string | null>(null);
 const errorMessage = ref<string | null>(null);
 const confirmDeleteWorkspace = ref(false);
@@ -97,6 +98,54 @@ function setError(msg: string): void {
     notice.value = null;
 }
 
+function extractHttpStatus(err: unknown): number | null {
+    if (!err || typeof err !== "object") {
+        return null;
+    }
+    const rec = err as Record<string, unknown>;
+    if (typeof rec.statusCode === "number") {
+        return rec.statusCode;
+    }
+    if (typeof rec.status === "number") {
+        return rec.status;
+    }
+    const response = rec.response;
+    if (response && typeof response === "object") {
+        const status = (response as Record<string, unknown>).status;
+        if (typeof status === "number") {
+            return status;
+        }
+    }
+    return null;
+}
+
+async function handleStudioApiError(err: unknown, fallbackMessage: string): Promise<void> {
+    if (extractHttpStatus(err) === 401) {
+        transientObsTokens.value = {};
+        setError(t`セッションの有効期限が切れました。再度ログインしてください。`);
+        await navigateTo("/studio/login?error=session_expired", { replace: true });
+        return;
+    }
+    setError(fallbackMessage);
+}
+
+async function runStudioMutation(
+    fn: () => Promise<void>,
+    fallbackErrorMessage: string,
+): Promise<void> {
+    if (busy.value) {
+        return;
+    }
+    inFlightCount.value++;
+    try {
+        await fn();
+    } catch (err) {
+        await handleStudioApiError(err, fallbackErrorMessage);
+    } finally {
+        inFlightCount.value = Math.max(0, inFlightCount.value - 1);
+    }
+}
+
 function clearWorkspaceDetails(): void {
     sessions.value = [];
     bindings.value = [];
@@ -132,7 +181,14 @@ async function refreshDetailsAfterMutation(wsId: string, successNotice?: string)
     }
     try {
         await loadWorkspaceDetails(wsId);
-    } catch {
+    } catch (err) {
+        if (extractHttpStatus(err) === 401) {
+            await handleStudioApiError(
+                err,
+                t`セッションの有効期限が切れました。再度ログインしてください。`,
+            );
+            return;
+        }
         // Mutation already succeeded; warn gently instead of reporting a false mutation failure (M-3).
         errorMessage.value = t`変更は保存されましたが、最新状態の再取得に失敗しました。「状態を再読込」をお試しください。`;
     }
@@ -160,8 +216,11 @@ async function loadAll(): Promise<void> {
         } else {
             clearWorkspaceDetails();
         }
-    } catch {
-        setError(t`設定を読み込めませんでした。時間をおいてページを再読み込みしてください。`);
+    } catch (err) {
+        await handleStudioApiError(
+            err,
+            t`設定を読み込めませんでした。時間をおいてページを再読み込みしてください。`,
+        );
     } finally {
         loading.value = false;
     }
@@ -188,58 +247,52 @@ onBeforeUnmount(() => {
 });
 
 async function selectWorkspace(wsId: string): Promise<void> {
-    if (wsId === activeWorkspaceId.value || busy.value) {
+    if (wsId === activeWorkspaceId.value) {
         return;
     }
-    confirmDeleteWorkspace.value = false;
-    activeWorkspaceId.value = wsId;
-    clearWorkspaceDetails();
-    busy.value = true;
-    try {
-        await loadWorkspaceDetails(wsId);
-    } catch {
-        setError(t`ワークスペースの切り替えに失敗しました。`);
-    } finally {
-        busy.value = false;
-    }
+    await runStudioMutation(
+        async () => {
+            confirmDeleteWorkspace.value = false;
+            activeWorkspaceId.value = wsId;
+            clearWorkspaceDetails();
+            await loadWorkspaceDetails(wsId);
+        },
+        t`ワークスペースの切り替えに失敗しました。`,
+    );
 }
 
 async function reloadActiveWorkspace(): Promise<void> {
     const wsId = activeWorkspaceId.value;
-    if (!wsId || busy.value) {
+    if (!wsId) {
         return;
     }
-    busy.value = true;
-    try {
-        await loadWorkspaceDetails(wsId);
-        setNotice(t`最新の状態を読み込みました。`);
-    } catch {
-        setError(t`最新状態の読み込みに失敗しました。`);
-    } finally {
-        busy.value = false;
-    }
+    await runStudioMutation(
+        async () => {
+            await loadWorkspaceDetails(wsId);
+            setNotice(t`最新の状態を読み込みました。`);
+        },
+        t`最新状態の読み込みに失敗しました。`,
+    );
 }
 
 async function createWorkspace(): Promise<void> {
-    busy.value = true;
-    confirmDeleteWorkspace.value = false;
-    try {
-        const created = await $fetch<StudioWorkspace>("/api/studio/workspaces", {
-            method: "POST",
-            body: {},
-        });
-        workspaces.value = [created, ...workspaces.value];
-        activeWorkspaceId.value = created.workspace_id;
-        clearWorkspaceDetails();
-        await refreshDetailsAfterMutation(
-            created.workspace_id,
-            t`新しい配信ワークスペースを作成しました。`,
-        );
-    } catch {
-        setError(t`ワークスペースを作成できませんでした。上限数または設定を確認してください。`);
-    } finally {
-        busy.value = false;
-    }
+    await runStudioMutation(
+        async () => {
+            confirmDeleteWorkspace.value = false;
+            const created = await $fetch<StudioWorkspace>("/api/studio/workspaces", {
+                method: "POST",
+                body: {},
+            });
+            workspaces.value = [created, ...workspaces.value];
+            activeWorkspaceId.value = created.workspace_id;
+            clearWorkspaceDetails();
+            await refreshDetailsAfterMutation(
+                created.workspace_id,
+                t`新しい配信ワークスペースを作成しました。`,
+            );
+        },
+        t`ワークスペースを作成できませんでした。上限数または設定を確認してください。`,
+    );
 }
 
 async function deleteActiveWorkspace(): Promise<void> {
@@ -247,33 +300,31 @@ async function deleteActiveWorkspace(): Promise<void> {
     if (!wsId) {
         return;
     }
-    const deletedSessionIds = new Set(sessions.value.map((s) => s.session_id));
-    confirmDeleteWorkspace.value = false;
-    busy.value = true;
-    try {
-        await $fetch(`/api/studio/workspaces/${wsId}`, { method: "DELETE" });
-        // Scope token eviction strictly to sessions belonging to the deleted workspace (M-2).
-        if (deletedSessionIds.size > 0) {
-            const nextTokens: Record<string, string> = {};
-            for (const [sid, tok] of Object.entries(transientObsTokens.value)) {
-                if (!deletedSessionIds.has(sid)) {
-                    nextTokens[sid] = tok;
+    await runStudioMutation(
+        async () => {
+            const deletedSessionIds = new Set(sessions.value.map((s) => s.session_id));
+            confirmDeleteWorkspace.value = false;
+            await $fetch(`/api/studio/workspaces/${wsId}`, { method: "DELETE" });
+            // Scope token eviction strictly to sessions belonging to the deleted workspace (M-2).
+            if (deletedSessionIds.size > 0) {
+                const nextTokens: Record<string, string> = {};
+                for (const [sid, tok] of Object.entries(transientObsTokens.value)) {
+                    if (!deletedSessionIds.has(sid)) {
+                        nextTokens[sid] = tok;
+                    }
                 }
+                transientObsTokens.value = nextTokens;
             }
-            transientObsTokens.value = nextTokens;
-        }
-        workspaces.value = workspaces.value.filter((w) => w.workspace_id !== wsId);
-        activeWorkspaceId.value = workspaces.value[0]?.workspace_id ?? "";
-        clearWorkspaceDetails();
-        await refreshDetailsAfterMutation(
-            activeWorkspaceId.value,
-            t`ワークスペースを削除しました。`,
-        );
-    } catch {
-        setError(t`ワークスペースを削除できませんでした。`);
-    } finally {
-        busy.value = false;
-    }
+            workspaces.value = workspaces.value.filter((w) => w.workspace_id !== wsId);
+            activeWorkspaceId.value = workspaces.value[0]?.workspace_id ?? "";
+            clearWorkspaceDetails();
+            await refreshDetailsAfterMutation(
+                activeWorkspaceId.value,
+                t`ワークスペースを削除しました。`,
+            );
+        },
+        t`ワークスペースを削除できませんでした。`,
+    );
 }
 
 async function saveVoiceSettings(payload: {
@@ -290,21 +341,19 @@ async function saveVoiceSettings(payload: {
     if (!wsId) {
         return;
     }
-    busy.value = true;
-    try {
-        const updated = await $fetch<StudioWorkspace>(`/api/studio/workspaces/${wsId}`, {
-            method: "PATCH",
-            body: payload,
-        });
-        workspaces.value = workspaces.value.map((w) =>
-            w.workspace_id === updated.workspace_id ? updated : w,
-        );
-        setNotice(t`音声・読み上げフィルタ設定を保存しました。`);
-    } catch {
-        setError(t`音声設定を保存できませんでした。入力範囲をご確認ください。`);
-    } finally {
-        busy.value = false;
-    }
+    await runStudioMutation(
+        async () => {
+            const updated = await $fetch<StudioWorkspace>(`/api/studio/workspaces/${wsId}`, {
+                method: "PATCH",
+                body: payload,
+            });
+            workspaces.value = workspaces.value.map((w) =>
+                w.workspace_id === updated.workspace_id ? updated : w,
+            );
+            setNotice(t`音声・読み上げフィルタ設定を保存しました。`);
+        },
+        t`音声設定を保存できませんでした。入力範囲をご確認ください。`,
+    );
 }
 
 async function createObsSession(): Promise<void> {
@@ -312,27 +361,25 @@ async function createObsSession(): Promise<void> {
     if (!wsId) {
         return;
     }
-    busy.value = true;
-    try {
-        const created = await $fetch<StudioSession>(`/api/studio/workspaces/${wsId}/sessions`, {
-            method: "POST",
-            body: { caption_enabled: false, credit_badge_enabled: true },
-        });
-        if (created.obs_token) {
-            transientObsTokens.value = {
-                ...transientObsTokens.value,
-                [created.session_id]: created.obs_token,
-            };
-        }
-        await refreshDetailsAfterMutation(
-            wsId,
-            t`OBS ブラウザソース URL を発行しました。コピーして OBS へ貼り付けてください。`,
-        );
-    } catch {
-        setError(t`OBS URL を発行できませんでした。`);
-    } finally {
-        busy.value = false;
-    }
+    await runStudioMutation(
+        async () => {
+            const created = await $fetch<StudioSession>(`/api/studio/workspaces/${wsId}/sessions`, {
+                method: "POST",
+                body: { caption_enabled: false, credit_badge_enabled: true },
+            });
+            if (created.obs_token) {
+                transientObsTokens.value = {
+                    ...transientObsTokens.value,
+                    [created.session_id]: created.obs_token,
+                };
+            }
+            await refreshDetailsAfterMutation(
+                wsId,
+                t`OBS ブラウザソース URL を発行しました。コピーして OBS へ貼り付けてください。`,
+            );
+        },
+        t`OBS URL を発行できませんでした。`,
+    );
 }
 
 async function rotateObsToken(sessionId: string): Promise<void> {
@@ -340,24 +387,25 @@ async function rotateObsToken(sessionId: string): Promise<void> {
     if (!wsId) {
         return;
     }
-    busy.value = true;
-    try {
-        const rotated = await $fetch<StudioSession>(
-            `/api/studio/workspaces/${wsId}/sessions/${sessionId}/rotate-token`,
-            { method: "POST" },
-        );
-        if (rotated.obs_token) {
-            transientObsTokens.value = {
-                ...transientObsTokens.value,
-                [sessionId]: rotated.obs_token,
-            };
-        }
-        await refreshDetailsAfterMutation(wsId, t`OBS URL を再発行し、古い URL を無効化しました。`);
-    } catch {
-        setError(t`OBS URL の再発行に失敗しました。`);
-    } finally {
-        busy.value = false;
-    }
+    await runStudioMutation(
+        async () => {
+            const rotated = await $fetch<StudioSession>(
+                `/api/studio/workspaces/${wsId}/sessions/${sessionId}/rotate-token`,
+                { method: "POST" },
+            );
+            if (rotated.obs_token) {
+                transientObsTokens.value = {
+                    ...transientObsTokens.value,
+                    [sessionId]: rotated.obs_token,
+                };
+            }
+            await refreshDetailsAfterMutation(
+                wsId,
+                t`OBS URL を再発行し、古い URL を無効化しました。`,
+            );
+        },
+        t`OBS URL の再発行に失敗しました。`,
+    );
 }
 
 async function updateSessionFlag(
@@ -368,18 +416,16 @@ async function updateSessionFlag(
     if (!wsId) {
         return;
     }
-    busy.value = true;
-    try {
-        await $fetch(`/api/studio/workspaces/${wsId}/sessions/${sessionId}`, {
-            method: "PATCH",
-            body: patch,
-        });
-        await refreshDetailsAfterMutation(wsId);
-    } catch {
-        setError(t`OBS 表示設定の更新に失敗しました。`);
-    } finally {
-        busy.value = false;
-    }
+    await runStudioMutation(
+        async () => {
+            await $fetch(`/api/studio/workspaces/${wsId}/sessions/${sessionId}`, {
+                method: "PATCH",
+                body: patch,
+            });
+            await refreshDetailsAfterMutation(wsId);
+        },
+        t`OBS 表示設定の更新に失敗しました。`,
+    );
 }
 
 async function deleteObsSession(sessionId: string): Promise<void> {
@@ -387,23 +433,25 @@ async function deleteObsSession(sessionId: string): Promise<void> {
     if (!wsId) {
         return;
     }
-    busy.value = true;
-    try {
-        await $fetch(`/api/studio/workspaces/${wsId}/sessions/${sessionId}`, {
-            method: "DELETE",
-        });
-        const nextTokens = { ...transientObsTokens.value };
-        delete nextTokens[sessionId];
-        transientObsTokens.value = nextTokens;
-        await refreshDetailsAfterMutation(wsId, t`OBS セッションを削除しました。`);
-    } catch {
-        setError(t`OBS セッションを削除できませんでした。`);
-    } finally {
-        busy.value = false;
-    }
+    await runStudioMutation(
+        async () => {
+            await $fetch(`/api/studio/workspaces/${wsId}/sessions/${sessionId}`, {
+                method: "DELETE",
+            });
+            const nextTokens = { ...transientObsTokens.value };
+            delete nextTokens[sessionId];
+            transientObsTokens.value = nextTokens;
+            await refreshDetailsAfterMutation(wsId, t`OBS セッションを削除しました。`);
+        },
+        t`OBS セッションを削除できませんでした。`,
+    );
 }
 
 async function linkSocialProvider(provider: "twitch" | "google"): Promise<void> {
+    if (busy.value) {
+        return;
+    }
+    inFlightCount.value++;
     try {
         const res = await client.linkSocial({
             provider,
@@ -415,6 +463,8 @@ async function linkSocialProvider(provider: "twitch" | "google"): Promise<void> 
         }
     } catch {
         setError(t`外部アカウントの連携画面を開けませんでした。`);
+    } finally {
+        inFlightCount.value--;
     }
 }
 
@@ -429,21 +479,17 @@ async function upsertBinding(payload: {
     if (!wsId) {
         return;
     }
-    busy.value = true;
-    try {
-        await $fetch(`/api/studio/workspaces/${wsId}/bindings`, {
-            method: "PUT",
-            body: payload,
-        });
-        bindingResetCounter.value++;
-        await refreshDetailsAfterMutation(wsId, t`配信チャット連携を保存しました。`);
-    } catch {
-        setError(
-            t`配信チャット連携を保存できませんでした。対象アカウントが連携済みか確認してください。`,
-        );
-    } finally {
-        busy.value = false;
-    }
+    await runStudioMutation(
+        async () => {
+            await $fetch(`/api/studio/workspaces/${wsId}/bindings`, {
+                method: "PUT",
+                body: payload,
+            });
+            bindingResetCounter.value++;
+            await refreshDetailsAfterMutation(wsId, t`配信チャット連携を保存しました。`);
+        },
+        t`配信チャット連携を保存できませんでした。対象アカウントが連携済みか確認してください。`,
+    );
 }
 
 async function removeBinding(bindingId: number): Promise<void> {
@@ -451,17 +497,15 @@ async function removeBinding(bindingId: number): Promise<void> {
     if (!wsId) {
         return;
     }
-    busy.value = true;
-    try {
-        await $fetch(`/api/studio/workspaces/${wsId}/bindings/${bindingId}`, {
-            method: "DELETE",
-        });
-        await refreshDetailsAfterMutation(wsId, t`配信チャット連携を解除しました。`);
-    } catch {
-        setError(t`配信チャット連携の解除に失敗しました。`);
-    } finally {
-        busy.value = false;
-    }
+    await runStudioMutation(
+        async () => {
+            await $fetch(`/api/studio/workspaces/${wsId}/bindings/${bindingId}`, {
+                method: "DELETE",
+            });
+            await refreshDetailsAfterMutation(wsId, t`配信チャット連携を解除しました。`);
+        },
+        t`配信チャット連携の解除に失敗しました。`,
+    );
 }
 
 async function addDictEntry(payload: {
@@ -474,19 +518,17 @@ async function addDictEntry(payload: {
     if (!wsId) {
         return;
     }
-    busy.value = true;
-    try {
-        await $fetch(`/api/studio/workspaces/${wsId}/dict`, {
-            method: "PUT",
-            body: payload,
-        });
-        dictResetCounter.value++;
-        await refreshDetailsAfterMutation(wsId, t`読み上げ辞書へ登録しました。`);
-    } catch {
-        setError(t`辞書項目を登録できませんでした。パターンの書式を確認してください。`);
-    } finally {
-        busy.value = false;
-    }
+    await runStudioMutation(
+        async () => {
+            await $fetch(`/api/studio/workspaces/${wsId}/dict`, {
+                method: "PUT",
+                body: payload,
+            });
+            dictResetCounter.value++;
+            await refreshDetailsAfterMutation(wsId, t`読み上げ辞書へ登録しました。`);
+        },
+        t`辞書項目を登録できませんでした。パターンの書式を確認してください。`,
+    );
 }
 
 async function removeDictEntry(entryId: number): Promise<void> {
@@ -494,17 +536,15 @@ async function removeDictEntry(entryId: number): Promise<void> {
     if (!wsId) {
         return;
     }
-    busy.value = true;
-    try {
-        await $fetch(`/api/studio/workspaces/${wsId}/dict/${entryId}`, {
-            method: "DELETE",
-        });
-        await refreshDetailsAfterMutation(wsId, t`辞書項目を削除しました。`);
-    } catch {
-        setError(t`辞書項目を削除できませんでした。`);
-    } finally {
-        busy.value = false;
-    }
+    await runStudioMutation(
+        async () => {
+            await $fetch(`/api/studio/workspaces/${wsId}/dict/${entryId}`, {
+                method: "DELETE",
+            });
+            await refreshDetailsAfterMutation(wsId, t`辞書項目を削除しました。`);
+        },
+        t`辞書項目を削除できませんでした。`,
+    );
 }
 
 async function handleSignOut(): Promise<void> {
@@ -655,7 +695,7 @@ async function handleSignOut(): Promise<void> {
                         }}
                     </div>
 
-                    <div v-else class="mt-8 space-y-10">
+                    <div v-else :key="activeWorkspaceId" class="mt-8 space-y-10">
                         <PublicStudioObsPanel
                             :sessions="sessions"
                             :session-statuses="liveStatus?.sessions ?? []"

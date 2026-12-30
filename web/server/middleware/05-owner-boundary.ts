@@ -6,6 +6,7 @@ import {
     classifyOwnerOnlyRoute,
     evaluateOwnerBoundaryRequest,
     lookupLiveD1SessionUser,
+    setVerifiedRequestOwner,
     verifySignedSessionCookieToken,
 } from "../utils/owner-boundary";
 import { createWaitUntil, getRuntimeEnv } from "../utils/runtime-env";
@@ -46,6 +47,7 @@ export default defineHandler(async (event) => {
     const env = getRuntimeEnv(event);
     const cookieHeader = event.req.headers.get("cookie");
     let sessionUser: Record<string, unknown> | null = null;
+    let liveDiscordId: string | null | undefined;
     let sessionLookupFailed = false;
 
     if (hasBetterAuthSessionCookie(cookieHeader)) {
@@ -71,6 +73,7 @@ export default defineHandler(async (event) => {
                             id: liveUser.id,
                             discordId: liveUser.discordId ?? undefined,
                         };
+                        liveDiscordId = liveUser.discordId;
                     }
                 }
             }
@@ -83,12 +86,16 @@ export default defineHandler(async (event) => {
         pathname,
         env,
         sessionUser,
+        liveDiscordId,
         sessionLookupFailed,
         forceRefresh: routeKind === "oauth_api" || routeKind === "oauth_page",
         waitUntil: createWaitUntil(event),
     });
 
     if (decision.action === "allow") {
+        if (decision.verifiedOwner) {
+            setVerifiedRequestOwner(event, decision.verifiedOwner);
+        }
         return;
     }
 

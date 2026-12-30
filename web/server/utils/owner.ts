@@ -161,7 +161,5 @@ export function extractUserDiscordId(user: Record<string, unknown>): string {
     if (typeof direct === "string" && direct.trim().length > 0) {
         return direct.trim();
     }
-    const email = typeof user.email === "string" ? user.email : "";
-    const match = /^(\d{17,22})@users\.discord\.invalid$/i.exec(email);
-    return match?.[1] ?? "";
+    return "";
 }

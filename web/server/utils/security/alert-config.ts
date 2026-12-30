@@ -1,6 +1,4 @@
 import { desc, eq } from "drizzle-orm";
-import { SecretEnv, seal, unseal } from "vite-hub/env";
-import { runWithCloudflareEnv } from "vite-hub/env/server";
 import type { ViteHubContext } from "vite-hub/runtime";
 import { z } from "zod";
 
@@ -15,6 +13,12 @@ import { securityAlertConfig, securityEvents, securityMonitorState } from "../..
 import { executeDrizzleBatch, resolveAppDatabase } from "../d1";
 import { readEnvString } from "../env";
 import type { EnvRecord } from "../env";
+import {
+    resolveDedicatedOrVitehubSealSecrets,
+    SealSecretError,
+    sealValue,
+    unsealValue,
+} from "../seal";
 import {
     buildInsertEventQuery,
     buildMonitorHealth,
@@ -117,61 +121,18 @@ export function parseDiscordWebhookUrl(raw: string): ParsedDiscordWebhookMetadat
     };
 }
 
-/**
- * Resolves encryption secrets strictly (isolated from `BETTER_AUTH_SECRET`):
- * - When `SECURITY_CONFIG_SEAL_SECRET` is configured, it MUST be >= 32 chars (never silently
- *   falls back to `VITEHUB_SECRET`).
- * - Optional `SECURITY_CONFIG_SEAL_SECRET_PREVIOUS` (>= 32 chars) enables zero-downtime rotation.
- * - Falls back to `VITEHUB_SECRET` only when `SECURITY_CONFIG_SEAL_SECRET` is completely unset.
- */
 function resolveConfigSealSecrets(env: EnvRecord): string[] {
-    const primary = readEnvString(env, "SECURITY_CONFIG_SEAL_SECRET");
-    const previous = readEnvString(env, "SECURITY_CONFIG_SEAL_SECRET_PREVIOUS");
-
-    if (primary !== undefined) {
-        if (primary.length < 32) {
-            throw new SecurityAlertConfigError(
-                503,
-                "seal_secret_invalid",
-                "SECURITY_CONFIG_SEAL_SECRET must be at least 32 characters.",
-            );
+    try {
+        return resolveDedicatedOrVitehubSealSecrets(env, {
+            primaryEnvKey: "SECURITY_CONFIG_SEAL_SECRET",
+            previousEnvKey: "SECURITY_CONFIG_SEAL_SECRET_PREVIOUS",
+        });
+    } catch (err) {
+        if (err instanceof SealSecretError) {
+            throw new SecurityAlertConfigError(err.status, err.code, err.message);
         }
-        const secrets = [primary];
-        if (previous !== undefined) {
-            if (previous.length < 32) {
-                throw new SecurityAlertConfigError(
-                    503,
-                    "seal_secret_invalid",
-                    "SECURITY_CONFIG_SEAL_SECRET_PREVIOUS must be at least 32 characters.",
-                );
-            }
-            if (!secrets.includes(previous)) {
-                secrets.push(previous);
-            }
-        }
-        return secrets;
+        throw err;
     }
-
-    const vitehub = readEnvString(env, "VITEHUB_SECRET");
-    if (vitehub && vitehub.length >= 32) {
-        return [vitehub];
-    }
-    throw new SecurityAlertConfigError(
-        503,
-        "seal_secret_missing",
-        "SECURITY_CONFIG_SEAL_SECRET or VITEHUB_SECRET (>= 32 chars) is required.",
-    );
-}
-
-function toCloudflareSealEnv(env: EnvRecord): EnvRecord {
-    const secret = env.VITEHUB_SECRET;
-    if (!(secret instanceof SecretEnv)) {
-        return env;
-    }
-    return {
-        ...env,
-        VITEHUB_SECRET: secret.unseal(),
-    };
 }
 
 export async function sealSecurityWebhookUrl(
@@ -190,12 +151,7 @@ export async function sealSecurityWebhookUrl(
     const secrets = resolveConfigSealSecrets(env);
     const primarySecret = secrets[0]!;
     const payload = { webhookUrl: parsed.url, version: 1 as const };
-    if (event) {
-        return seal(SECURITY_WEBHOOK_SEAL_PURPOSE, payload, { event, secret: primarySecret });
-    }
-    return runWithCloudflareEnv(toCloudflareSealEnv(env), () =>
-        seal(SECURITY_WEBHOOK_SEAL_PURPOSE, payload, { secret: primarySecret }),
-    );
+    return sealValue(env, SECURITY_WEBHOOK_SEAL_PURPOSE, payload, { event, secret: primarySecret });
 }
 
 export async function unsealSecurityWebhookUrl(
@@ -204,19 +160,11 @@ export async function unsealSecurityWebhookUrl(
     event?: ViteHubContext,
 ): Promise<string> {
     const secrets = resolveConfigSealSecrets(env);
-    const secretOpt = secrets.length === 1 ? secrets[0]! : secrets;
-    const [err, payload] = event
-        ? await unseal(SECURITY_WEBHOOK_SEAL_PURPOSE, sealedUrl, {
-              event,
-              secret: secretOpt,
-              schema: sealedWebhookPayloadSchema,
-          })
-        : await runWithCloudflareEnv(toCloudflareSealEnv(env), () =>
-              unseal(SECURITY_WEBHOOK_SEAL_PURPOSE, sealedUrl, {
-                  secret: secretOpt,
-                  schema: sealedWebhookPayloadSchema,
-              }),
-          );
+    const [err, payload] = await unsealValue(env, SECURITY_WEBHOOK_SEAL_PURPOSE, sealedUrl, {
+        event,
+        secrets,
+        schema: sealedWebhookPayloadSchema,
+    });
     if (err !== undefined || !payload || !isValidDiscordWebhookUrl(payload.webhookUrl)) {
         throw new SecurityAlertConfigError(
             500,

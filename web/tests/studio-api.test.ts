@@ -1,7 +1,3 @@
-import { readFileSync } from "node:fs";
-import { resolve } from "node:path";
-import { DatabaseSync } from "node:sqlite";
-
 import { describe, expect, test } from "vitest";
 
 import { upsertSealedStreamOAuthAccount } from "../server/utils/stream-tokens";
@@ -14,32 +10,13 @@ import {
 } from "../server/utils/studio-api";
 import { VoicettApiError } from "../server/utils/voicett/auth";
 import { buildObsOverlayFragmentUrl } from "../shared/types/studio";
-import { createSqliteD1 } from "./helpers/sqlite-d1";
+import { openMigratedTestD1 } from "./helpers/sqlite-d1";
 
 const TEST_SEAL_SECRET = "0123456789abcdef0123456789abcdef0123456789abcdef";
 
 function createStudioTestD1() {
-    const sqlite = new DatabaseSync(":memory:");
-    const d1 = createSqliteD1(sqlite);
-    sqlite.exec(`
-        CREATE TABLE user (
-            id TEXT PRIMARY KEY NOT NULL,
-            name TEXT NOT NULL,
-            email TEXT NOT NULL,
-            email_verified INTEGER NOT NULL DEFAULT 0,
-            created_at INTEGER NOT NULL,
-            updated_at INTEGER NOT NULL
-        );
-    `);
-    const migrationSql = readFileSync(
-        resolve(
-            process.cwd(),
-            "server/databases/default/migrations/20261229000000_stream_oauth_accounts/migration.sql",
-        ),
-        "utf8",
-    );
-    sqlite.exec(migrationSql);
-    return { sqlite, d1 };
+    const { sqlite, db } = openMigratedTestD1();
+    return { sqlite, d1: db };
 }
 
 describe("Phase 3c Studio BFF validators, ownership guard, and OBS URL hygiene", () => {

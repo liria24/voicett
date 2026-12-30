@@ -123,6 +123,11 @@ export const appEnv = defineEnv({
                 secret: true,
                 source: env.source("VITEHUB_SECRET"),
             }),
+            vitehubSecretPrevious: env({
+                optional: true,
+                secret: true,
+                source: env.source("VITEHUB_SECRET_PREVIOUS"),
+            }),
         },
         railway: {
             apiToken: env({

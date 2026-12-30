@@ -545,4 +545,119 @@ describe("OverlayAudioEngine & OverlayClient runtime invariants", () => {
 
         client.dispose();
     });
+
+    test("FE-01 & F-PERF-3: WebCodecs holds ACK until decoder.flush() settles, reuses one GainNode per utterance, and schedules gaplessly", async () => {
+        const finishedSeqs: number[] = [];
+        const engine = new OverlayAudioEngine({
+            onUtteranceFinished: (seq) => finishedSeqs.push(seq),
+        });
+        await engine.init();
+
+        const pkt = new Uint8Array(new ArrayBuffer(3));
+        pkt.set([0xf8, 0xff, 0xfe]);
+
+        engine.startUtterance(10, 80, "opus");
+        engine.feedRawOpusBatch(10, 0, [pkt, pkt]);
+        const dec = FakeAudioDecoder.instances[0]!;
+
+        const emitFrame = () => {
+            dec.output({
+                numberOfFrames: 960,
+                sampleRate: 48_000,
+                numberOfChannels: 1,
+                format: "f32-planar",
+                copyTo(dest) {
+                    if (dest instanceof Float32Array) {
+                        dest.fill(0.1);
+                    }
+                },
+                close: vi.fn(),
+            });
+        };
+
+        // Decode frame 1 (20ms at 48kHz -> 0.02s duration), start flushing, and finish frame 1 BEFORE flush settles.
+        lastAudioCtx!.currentTime = 2.0;
+        emitFrame();
+        expect(lastAudioCtx!.sources).toHaveLength(1);
+        expect(lastAudioCtx!.sources[0]!.startedAt).toBeCloseTo(2.02, 5);
+
+        engine.finishUtterance(10);
+        // Frame 1 ends while decoder.flush() is still pending — MUST NOT fire onUtteranceFinished yet!
+        lastAudioCtx!.sources[0]!.onended?.();
+        expect(finishedSeqs).toEqual([]);
+
+        // Flush yields trailing frame 2, reusing the SAME per-utterance GainNode and scheduling gaplessly.
+        lastAudioCtx!.currentTime = 2.035; // Slight clock drift behind nextPlayTime=2.04
+        emitFrame();
+        expect(lastAudioCtx!.sources).toHaveLength(2);
+        // Gapless: nextPlayTime was 2.04 (> now 2.035), so frame 2 starts at 2.04 (NOT now + 0.02 = 2.055!).
+        expect(lastAudioCtx!.sources[1]!.startedAt).toBeCloseTo(2.04, 5);
+        // Only ONE GainNode was created for the entire utterance (F-PERF-3).
+        expect(lastAudioCtx!.gains).toHaveLength(1);
+        expect(lastAudioCtx!.gains[0]!.gain.value).toBeCloseTo(0.8, 5);
+
+        // Flush settles while frame 2 is still playing -> still waiting on frame 2.
+        dec.flushDeferred[0]?.resolve();
+        await Promise.resolve();
+        await Promise.resolve();
+        expect(finishedSeqs).toEqual([]);
+
+        // Once trailing frame 2 ends, utterance finishes and disconnects its GainNode.
+        lastAudioCtx!.sources[1]!.onended?.();
+        expect(finishedSeqs).toEqual([10]);
+        expect(lastAudioCtx!.gains[0]!.disconnect).toHaveBeenCalledTimes(1);
+        engine.dispose();
+    });
+
+    test("FE-02 & BLK-03: Ogg mid-decode suspend, decode error, and source.start() throw notify onUtteranceFinished strictly once", async () => {
+        const finishedSeqs: number[] = [];
+        const engine = new OverlayAudioEngine({
+            onUtteranceFinished: (seq) => finishedSeqs.push(seq),
+        });
+        await engine.init();
+
+        const ogg = new Uint8Array(new ArrayBuffer(8));
+        ogg.set([0x4f, 0x67, 0x67, 0x53, 0, 2, 0, 0]);
+
+        // Case 1: AudioContext becomes suspended mid-decode; finishUtterance arrives AFTER settle -> fires once.
+        const p1 = engine.playOggOpusUtterance(21, ogg);
+        lastAudioCtx!.state = "suspended";
+        lastAudioCtx!.decodeDeferred[0]?.resolve({
+            duration: 0.4,
+            sampleRate: 48_000,
+            copyToChannel: vi.fn(),
+        });
+        await p1;
+        engine.finishUtterance(21);
+        expect(finishedSeqs).toEqual([21]);
+
+        // Case 2: decodeAudioData rejects; finishUtterance arrives BEFORE settle -> fires once and cleans state.
+        lastAudioCtx!.state = "running";
+        const p2 = engine.playOggOpusUtterance(22, ogg);
+        engine.finishUtterance(22);
+        lastAudioCtx!.decodeDeferred[1]?.reject(new Error("EncodingError"));
+        await p2;
+        engine.finishUtterance(22);
+        expect(finishedSeqs).toEqual([21, 22]);
+
+        // Case 3: AudioContext running, source.start() throws; finishUtterance arrives AFTER -> fires once.
+        const origCreateBufferSource = lastAudioCtx!.createBufferSource.bind(lastAudioCtx!);
+        lastAudioCtx!.createBufferSource = () => {
+            const node = origCreateBufferSource();
+            node.start = vi.fn(() => {
+                throw new Error("InvalidStateError");
+            });
+            return node;
+        };
+        const p3 = engine.playOggOpusUtterance(23, ogg);
+        lastAudioCtx!.decodeDeferred[2]?.resolve({
+            duration: 0.4,
+            sampleRate: 48_000,
+            copyToChannel: vi.fn(),
+        });
+        await p3;
+        engine.finishUtterance(23);
+        expect(finishedSeqs).toEqual([21, 22, 23]);
+        engine.dispose();
+    });
 });

@@ -39,10 +39,6 @@ const unavailableScannerCache = createTwoTierCache<true>({
     namespace: "scanner-unavail",
     maxEntries: MAX_SC_CACHE_ENTRIES,
     validateValue: (value): value is true => value === true,
-    parseLegacy: (raw) =>
-        isRecord(raw) && typeof raw.expiresAt === "number"
-            ? { value: true as const, expiresAt: raw.expiresAt }
-            : null,
 });
 
 export function clearRepoCommonCaches(): void {

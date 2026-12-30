@@ -43,9 +43,7 @@ const visibleBreakdown = computed(() => props.web?.breakdown ?? []);
         </div>
 
         <template v-else-if="web && !web.configured">
-            <section
-                class="rounded-xl border border-neutral-200 bg-white p-4 sm:p-5 dark:border-neutral-800 dark:bg-neutral-950"
-            >
+            <AdminCard>
                 <div class="grid grid-cols-1 gap-6 md:grid-cols-2">
                     <div>
                         <h3
@@ -88,16 +86,18 @@ const visibleBreakdown = computed(() => props.web?.breakdown ?? []);
                         </p>
                     </div>
                 </div>
-            </section>
+            </AdminCard>
         </template>
 
         <template v-else-if="web">
-            <section
-                class="rounded-xl border border-neutral-200 bg-white p-4 sm:p-5 dark:border-neutral-800 dark:bg-neutral-950"
-            >
-                <h3 class="mb-4 text-[14px]/5 font-semibold text-neutral-950 dark:text-white">
-                    Usage &amp; quota
-                </h3>
+            <AdminCard>
+                <template #title>
+                    <h3
+                        class="text-trim whitespace-nowrap text-[14px]/5 font-semibold text-neutral-950 dark:text-white"
+                    >
+                        Usage &amp; quota
+                    </h3>
+                </template>
 
                 <AdminEmptyState
                     v-if="visibleBreakdown.length === 0"
@@ -140,7 +140,7 @@ const visibleBreakdown = computed(() => props.web?.breakdown ?? []);
                         </tr>
                     </tbody>
                 </AdminTable>
-            </section>
+            </AdminCard>
 
             <div class="mt-6">
                 <LineChart

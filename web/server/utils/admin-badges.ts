@@ -16,30 +16,35 @@ function pickLatestIsoTimestamp(a: string | null, b: string | null): string | nu
 }
 
 /**
- * Loads open feedback and open security incident badge counts in parallel with graceful
- * partial degradation (e.g., if the Go backend or D1 is unreachable, the other badge still
- * populates without fabricating `0`). Derives `timestamp` deterministically from upstream cache
- * timestamps so `defineAdminApiHandler` weak ETags produce 304 Not Modified hits.
+ * Loads sidebar badge counts in a Sleep-Safe manner:
+ * - Always reads open security incident counts from D1 (zero Railway/Go wakeups).
+ * - Only queries Go `/v1/admin/feedback` (which faults `voicett.db` into cgroup page cache) when
+ *   explicitly requested (`includeFeedback: true` or explicit `fetchFeedback` override).
+ * Derives `timestamp` deterministically from upstream cache timestamps so weak ETags yield 304s.
  */
 export async function loadAdminNavBadges(
     env: EnvRecord,
     options?: {
         refresh?: boolean;
+        includeFeedback?: boolean;
         fetchFeedback?: typeof fetchVoicettFeedback;
         loadSecurity?: typeof querySecurityIncidentCounts;
     },
 ): Promise<AdminNavBadgesResponse> {
+    const shouldFetchFeedback = options?.includeFeedback ?? Boolean(options?.fetchFeedback);
     const feedbackLoader = options?.fetchFeedback ?? fetchVoicettFeedback;
     const securityLoader = options?.loadSecurity ?? querySecurityIncidentCounts;
 
     const [feedbackRes, securityRes] = await Promise.allSettled([
-        feedbackLoader(env, "open", 1, { refresh: options?.refresh }),
+        shouldFetchFeedback
+            ? feedbackLoader(env, "open", 1, { refresh: options?.refresh })
+            : Promise.resolve(null),
         securityLoader(env, { refresh: options?.refresh }),
     ]);
 
-    const feedbackOpen = feedbackRes.status === "fulfilled" ? feedbackRes.value.counts.open : null;
-    const feedbackTimestamp =
-        feedbackRes.status === "fulfilled" ? feedbackRes.value.timestamp : null;
+    const feedbackValue = feedbackRes.status === "fulfilled" ? feedbackRes.value : null;
+    const feedbackOpen = feedbackValue ? feedbackValue.counts.open : null;
+    const feedbackTimestamp = feedbackValue ? feedbackValue.timestamp : null;
 
     const securityResult =
         securityRes.status === "fulfilled" && securityRes.value !== null ? securityRes.value : null;

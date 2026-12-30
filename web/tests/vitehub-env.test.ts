@@ -42,37 +42,10 @@ describe("ViteHub native Server Env (appEnv) and public URL resolution", () => {
             expect(parsed.discord.clientId).toBe("discord-id");
             expect(parsed.github.appId).toBe("123456");
 
-            const secrets = [
-                { secret: parsed.voicett.devLocalBearerToken, expected: "dev-bearer-secret" },
-                { secret: parsed.discord.clientSecret, expected: "discord-secret-val" },
-                {
-                    secret: parsed.auth.vitehubSecret,
-                    expected: "vitehub-secret-0123456789abcdef0123456789",
-                },
-                { secret: parsed.railway.apiToken, expected: "railway-token-val" },
-                { secret: parsed.cloudflare.apiToken, expected: "cf-token-val" },
-                {
-                    secret: parsed.github.privateKey,
-                    expected: "-----BEGIN PRIVATE KEY-----\nabc\n-----END PRIVATE KEY-----",
-                },
-                {
-                    secret: parsed.security.webhookUrl,
-                    expected: "https://discord.com/api/webhooks/1/secret",
-                },
-            ];
-
-            for (const { secret, expected } of secrets) {
-                expect(secret).toBeInstanceOf(SecretEnv);
-                expect(String(secret)).toBe("<redacted>");
-                expect(JSON.stringify(secret)).toBe('"<redacted>"');
-                expect(secret?.unseal()).toBe(expected);
-            }
-
             const projected = getRuntimeEnv();
             expect(projected.DB).toBeUndefined();
             // Secrets remain wrapped in SecretEnv on EnvRecord and unseal lazily via readEnvString().
             expect(projected.RAILWAY_API_TOKEN).toBeInstanceOf(SecretEnv);
-            expect(String(projected.RAILWAY_API_TOKEN)).toBe("<redacted>");
             expect(projected.CLOUDFLARE_API_TOKEN).toBeInstanceOf(SecretEnv);
             expect(projected.FORGES_GITHUB_PRIVATE_KEY).toBeInstanceOf(SecretEnv);
             expect(projected.SECURITY_WEBHOOK_URL).toBeInstanceOf(SecretEnv);

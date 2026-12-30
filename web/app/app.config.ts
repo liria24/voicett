@@ -174,6 +174,14 @@ export default defineAppConfig({
                     "mt-0.5 text-[13px]/5 text-pretty text-neutral-600 dark:text-neutral-400",
                 icon: "shrink-0 size-4 mt-0.5",
             },
+            variants: {
+                orientation: {
+                    horizontal: {
+                        root: "flex-col items-stretch gap-3 md:flex-row md:items-center md:justify-between md:gap-4",
+                        actions: "mt-0 ps-7 md:ps-0 shrink-0",
+                    },
+                },
+            },
             compoundVariants: [
                 // Pure monochrome surfaces with surgical semantic icon accent only
                 {

@@ -65,11 +65,21 @@ const runtimeRows = computed<RuntimeRow[]>(() => {
             { name: "Chibi-TTS", active: false, state: "-", memory: "-", detail: "-" },
         ];
     }
-    const voicevoxDetailBase = `${rt.value.voicevox_loaded_slots} / ${rt.value.residency.policy.max_slots} slots · ${rt.value.residency.policy.max_rss_mb} MB cap`;
-    const voicevoxDetail =
-        prewarm24h.value && prewarm24h.value.attempts > 0
-            ? `${voicevoxDetailBase} · ${formatPercent(prewarm24h.value.hitRate, 0)} prewarm hit`
-            : voicevoxDetailBase;
+    const voicevoxParts = [
+        `${rt.value.voicevox_loaded_slots} / ${rt.value.residency.policy.max_slots} slots`,
+        `${rt.value.residency.policy.max_rss_mb} MB cap`,
+        `${rt.value.residency.recent_vvms} recent VVMs (2m)`,
+        `${ov.telemetry.current_window.vvm_loads} loads · ${ov.telemetry.current_window.vvm_evictions} evictions`,
+    ];
+    if (prewarm24h.value && prewarm24h.value.attempts > 0) {
+        voicevoxParts.push(`${formatPercent(prewarm24h.value.hitRate, 0)} prewarm hit`);
+    }
+    const chibiRunning = rt.value.chibi_running ?? ov.chibi_loaded;
+    const chibiRssMb = rt.value.chibi_rss_mb;
+    const chibiMemory =
+        chibiRunning && typeof chibiRssMb === "number" && chibiRssMb > 0
+            ? `${chibiRssMb.toFixed(1)} MB`
+            : "-";
     return [
         {
             name: "Core",
@@ -85,39 +95,41 @@ const runtimeRows = computed<RuntimeRow[]>(() => {
             active: rt.value.voicevox_running,
             state: rt.value.voicevox_running ? "Running" : "Sleep",
             memory: rt.value.voicevox_running ? `${rt.value.voicevox_rss_mb.toFixed(1)} MB` : "-",
-            detail: voicevoxDetail,
+            detail: voicevoxParts.join(" · "),
         },
         {
             name: "Open JTalk",
             active: rt.value.ojt_running,
             state: rt.value.ojt_running ? "Running" : "Sleep",
             memory: rt.value.ojt_running ? `${rt.value.ojt_rss_mb.toFixed(1)} MB` : "-",
-            detail: `${rt.value.residency.recent_vvms} recent VVMs (2m)`,
+            detail: rt.value.ojt_running ? "Active subprocess" : "On-demand subprocess",
         },
         {
             name: "Chibi-TTS",
-            active: ov.chibi_loaded,
-            state: ov.chibi_loaded ? "Loaded" : "Idle",
-            memory: ov.chibi_loaded ? "mmap" : "-",
-            detail: `${ov.telemetry.current_window.vvm_loads} loads · ${ov.telemetry.current_window.vvm_evictions} evictions`,
+            active: chibiRunning,
+            state: chibiRunning ? "Running" : "Sleep",
+            memory: chibiMemory,
+            detail: chibiRunning ? "Active subprocess" : "On-demand subprocess",
         },
     ];
+});
+
+const runtimeCardMeta = computed<string | undefined>(() => {
+    if (!rt.value) {
+        return undefined;
+    }
+    if (rt.value.residency.single_engine_active) {
+        return "Single-engine lock";
+    }
+    return rt.value.residency.child_budget_mb
+        ? `${rt.value.residency.child_budget_mb} MB budget`
+        : "Auto budget";
 });
 </script>
 
 <template>
     <div class="mt-6 grid grid-cols-1 gap-6 lg:grid-cols-2">
-        <AdminCard
-            title="Runtime"
-            micro-subtitle="Subprocesses"
-            :meta="
-                rt
-                    ? rt.residency.single_engine_active
-                        ? 'Single-engine lock'
-                        : '384 MB limit'
-                    : undefined
-            "
-        >
+        <AdminCard title="Runtime" micro-subtitle="Subprocesses" :meta="runtimeCardMeta">
             <ul class="divide-y divide-neutral-100 dark:divide-neutral-900">
                 <li
                     v-for="row in runtimeRows"

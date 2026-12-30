@@ -40,28 +40,24 @@ const recentBotEvents = computed(() => (props.botSecurity?.recent_events ?? []).
 
 <template>
     <div class="flex flex-1 flex-col">
-        <div
+        <AdminFlushBanner
             v-if="botSecurityError"
+            tone="warning"
             role="alert"
-            class="flex flex-wrap items-center justify-between gap-3 border-b border-neutral-200 bg-neutral-50/70 px-4 py-3 text-[13px]/5 text-neutral-900 sm:px-6 dark:border-neutral-800 dark:bg-neutral-900/50 dark:text-neutral-100"
+            :description="botSecurityError"
         >
-            <div class="flex min-w-0 items-start gap-2.5">
-                <UIcon
-                    name="i-ph-warning"
-                    class="mt-0.5 size-4 shrink-0 text-amber-600 dark:text-amber-400"
+            <template #actions>
+                <UButton
+                    color="neutral"
+                    variant="outline"
+                    size="xs"
+                    icon="i-ph-arrows-clockwise"
+                    label="Retry"
+                    :loading="loading"
+                    @click="emit('retry')"
                 />
-                <span class="min-w-0">{{ botSecurityError }}</span>
-            </div>
-            <UButton
-                color="neutral"
-                variant="outline"
-                size="xs"
-                icon="i-ph-arrows-clockwise"
-                label="Retry"
-                :loading="loading"
-                @click="emit('retry')"
-            />
-        </div>
+            </template>
+        </AdminFlushBanner>
 
         <div v-if="loading && !botSecurity" class="space-y-3 p-4 sm:p-6" aria-hidden="true">
             <USkeleton class="h-10 w-full rounded-lg" />

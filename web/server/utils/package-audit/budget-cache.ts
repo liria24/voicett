@@ -72,8 +72,6 @@ const osvDetailCache = createTwoTierCache<Record<string, unknown>>({
     namespace: "osv-vuln",
     maxEntries: MAX_OSV_DETAIL_CACHE_ENTRIES,
     validateValue: isRecord,
-    parseLegacy: (raw, nowMs) =>
-        isRecord(raw) ? { value: raw, expiresAt: nowMs + OSV_DETAIL_CACHE_TTL_MS } : null,
 });
 
 const registryItemCache = createTwoTierCache<RegistryLookupResult>({
@@ -81,16 +79,6 @@ const registryItemCache = createTwoTierCache<RegistryLookupResult>({
     namespace: "registry-latest",
     maxEntries: MAX_REGISTRY_MEMORY_ENTRIES,
     validateValue: isStoredRegistryResult,
-    parseLegacy: (raw, nowMs) =>
-        isStoredRegistryResult(raw)
-            ? {
-                  value: {
-                      latestVersion: raw.latestVersion,
-                      ...(typeof raw.error === "string" ? { error: raw.error } : {}),
-                  },
-                  expiresAt: nowMs + REGISTRY_ITEM_CACHE_TTL_MS,
-              }
-            : null,
 });
 
 export function readOsvDetailMemory(vulnId: string, nowMs: number): Record<string, unknown> | null {

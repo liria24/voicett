@@ -86,7 +86,14 @@ export async function runSecurityCronChecks(
     }
 
     // 2. Better Auth D1 tables: session, oauth_client (MCP DCR), rate_limit (every minute)
-    if (rawDb && (await checkBetterAuthTables(rawDb, appDb, state, nowMs, nowSec, trigger))) {
+    if (
+        rawDb &&
+        (await checkBetterAuthTables(rawDb, appDb, state, nowMs, nowSec, trigger, {
+            env,
+            fetchImpl: options?.fetchImpl,
+            waitUntil: options?.waitUntil,
+        }))
+    ) {
         stateChanged = true;
     }
 

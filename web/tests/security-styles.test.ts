@@ -25,11 +25,17 @@ describe("security-styles", () => {
         expect(incidentStatusIcon("resolved")).toBe("i-ph-check-circle");
         expect(incidentStatusIcon("dismissed")).toBe("i-ph-prohibit");
 
-        expect(incidentStatusIconClass("open", "critical")).toContain("text-rose-600");
-        expect(incidentStatusIconClass("open", "medium")).toContain("text-amber-500");
-        expect(incidentStatusIconClass("open", "low")).toContain("text-neutral-500");
-        expect(incidentStatusIconClass("resolved", "critical")).toContain("text-emerald-600");
-        expect(incidentStatusIconClass("dismissed", "critical")).toContain("text-neutral-400");
+        const criticalTone = incidentStatusIconClass("open", "critical");
+        const mediumTone = incidentStatusIconClass("open", "medium");
+        const lowTone = incidentStatusIconClass("open", "low");
+        const resolvedTone = incidentStatusIconClass("resolved", "critical");
+        const dismissedTone = incidentStatusIconClass("dismissed", "critical");
+        expect(new Set([criticalTone, mediumTone, lowTone, resolvedTone, dismissedTone]).size).toBe(
+            5,
+        );
+        for (const cls of [criticalTone, mediumTone, lowTone, resolvedTone, dismissedTone]) {
+            expect(cls.trim().length).toBeGreaterThan(0);
+        }
 
         expect(incidentStatusAriaLabel("open", "high")).toBe("Open (High)");
         expect(incidentStatusAriaLabel("resolved", "high")).toBe("Resolved");

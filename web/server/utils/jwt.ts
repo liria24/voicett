@@ -81,6 +81,22 @@ export function parseJwtSegments(token: string): ParsedJwtSegments | null {
 }
 
 /**
+ * Extracts the `exp` claim from a compact JWT in Unix milliseconds without signature verification.
+ */
+export function parseJwtExpiryMs(token: string): number | null {
+    const parts = token.split(".");
+    if (parts.length !== 3 || !parts[1]) {
+        return null;
+    }
+    const payload = decodeJwtJsonPart(parts[1]);
+    if (!payload) {
+        return null;
+    }
+    const exp = payload.exp;
+    return typeof exp === "number" && Number.isFinite(exp) ? exp * 1000 : null;
+}
+
+/**
  * Checks whether a JWT `aud` claim (string or string array) matches `expectedAud`.
  */
 export function audienceMatches(aud: unknown, expectedAud: string): boolean {

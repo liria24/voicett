@@ -73,20 +73,20 @@ const driverByMeasurement = computed(() => {
             </span>
         </div>
 
-        <section
-            class="flex flex-col rounded-xl border border-neutral-200 bg-white p-4 sm:p-5 dark:border-neutral-800 dark:bg-neutral-950"
+        <AdminCard
+            :meta="
+                !pending && core?.available && core.metered_monthly_usd > 0
+                    ? `${formatUsd(core.metered_monthly_usd)}/mo metered`
+                    : undefined
+            "
         >
-            <div class="mb-4 flex flex-wrap items-baseline justify-between gap-2">
-                <h3 class="text-[14px]/5 font-semibold text-neutral-950 dark:text-white">
+            <template #title>
+                <h3
+                    class="text-trim whitespace-nowrap text-[14px]/5 font-semibold text-neutral-950 dark:text-white"
+                >
                     Usage &amp; billing
                 </h3>
-                <span
-                    v-if="!pending && core?.available && core.metered_monthly_usd > 0"
-                    class="text-[12px]/4 tabular-nums text-neutral-500 dark:text-neutral-400"
-                >
-                    {{ formatUsd(core.metered_monthly_usd) }}/mo metered
-                </span>
-            </div>
+            </template>
 
             <USkeleton v-if="pending" class="h-44 w-full rounded-lg" aria-hidden="true" />
 
@@ -268,7 +268,7 @@ const driverByMeasurement = computed(() => {
                     </div>
                 </div>
             </template>
-        </section>
+        </AdminCard>
 
         <div class="mt-6">
             <LineChart

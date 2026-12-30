@@ -1,6 +1,5 @@
 import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
-import { DatabaseSync } from "node:sqlite";
 
 import { beforeEach, describe, expect, test } from "vitest";
 
@@ -12,9 +11,12 @@ import {
 } from "../server/utils/internal-jwt";
 import { resetOwnerCacheForTest } from "../server/utils/owner";
 import {
+    assertAccountLinkAllowed,
     classifyOwnerOnlyRoute,
     evaluateOwnerBoundaryRequest,
+    getVerifiedRequestOwner,
     lookupLiveD1SessionUser,
+    setVerifiedRequestOwner,
     syncDiscordUserIdFromAccount,
     verifyAuthoritativeBotOwner,
     verifySignedSessionCookieToken,
@@ -34,15 +36,12 @@ import {
     studioOidcAudience,
     verifyStudioActorJwt,
 } from "../server/utils/studio-delegation";
-import { createSqliteD1, loadBaselineMigrationStatements } from "./helpers/sqlite-d1";
+import { openMigratedTestD1 } from "./helpers/sqlite-d1";
 import { base64UrlEncode, encodeJsonBase64Url } from "./helpers/test-crypto";
 
 function createMigratedTestD1() {
-    const sqlite = new DatabaseSync(":memory:");
-    for (const stmt of loadBaselineMigrationStatements()) {
-        sqlite.exec(stmt);
-    }
-    return { sqlite, d1: createSqliteD1(sqlite) };
+    const { sqlite, db } = openMigratedTestD1();
+    return { sqlite, d1: db };
 }
 
 function bytesToPem(label: string, bytes: Uint8Array): string {
@@ -215,7 +214,7 @@ describe("Phase 3a C3 Owner Boundary, H4 Token CAS Refresh & C4 Studio Delegatio
         );
         expect(noD1Check).toEqual({ ok: false, discordId: "", reason: "d1_unavailable" });
 
-        // Legitimate Bot Owner passes.
+        // Legitimate Bot Owner passes and returns verifiedOwner for PERF-03 memoization.
         const ownerDecision = await evaluateOwnerBoundaryRequest({
             pathname: "/api/admin/overview",
             env,
@@ -225,7 +224,38 @@ describe("Phase 3a C3 Owner Boundary, H4 Token CAS Refresh & C4 Studio Delegatio
             },
             d1,
         });
-        expect(ownerDecision).toEqual({ action: "allow" });
+        expect(ownerDecision).toEqual({
+            action: "allow",
+            verifiedOwner: {
+                userId: "user_owner",
+                discordId: OWNER_DISCORD_ID,
+            },
+        });
+
+        // PERF-03: Request-scoped owner cache + liveDiscordId avoids redundant live D1 user queries.
+        const reqKey = {};
+        setVerifiedRequestOwner(reqKey, { userId: "user_owner", discordId: OWNER_DISCORD_ID });
+        expect(getVerifiedRequestOwner(reqKey)).toEqual({
+            userId: "user_owner",
+            discordId: OWNER_DISCORD_ID,
+        });
+        let userQueries = 0;
+        const countedD1 = {
+            prepare(sql: string) {
+                if (sql.includes("FROM user")) {
+                    userQueries++;
+                }
+                return d1.prepare(sql);
+            },
+            batch: d1.batch.bind(d1),
+        };
+        const reusedCheck = await verifyAuthoritativeBotOwner(
+            env,
+            { id: "user_owner", discordId: OWNER_DISCORD_ID },
+            { d1: countedD1, liveDiscordId: OWNER_DISCORD_ID },
+        );
+        expect(reusedCheck).toEqual({ ok: true, discordId: OWNER_DISCORD_ID });
+        expect(userQueries).toBe(0);
 
         // H-5: Clearing ONLY `discord_id = NULL` (keeping `@users.discord.invalid` email intact!)
         // must immediately revoke owner access with ZERO email-prefix fallback!
@@ -942,5 +972,191 @@ describe("Phase 3a C3 Owner Boundary, H4 Token CAS Refresh & C4 Studio Delegatio
         expect(res.ok).toBe(true);
         expect(capturedAuth).toBe("Bearer studio-oidc-for-https://voicett-studio.internal");
         expect((await verifyStudioActorJwt(capturedActor, publicKeyPem)).ok).toBe(true);
+    });
+
+    test("SEC-01: enforces bidirectional account linking isolation between Discord and Studio providers and fails closed without D1", async () => {
+        const { sqlite, d1 } = createMigratedTestD1();
+        const nowMs = Date.now();
+
+        // Fail closed when D1 is unavailable.
+        await expect(
+            assertAccountLinkAllowed(null, { userId: "u1", providerId: "twitch" }),
+        ).resolves.toMatchObject({ ok: false, code: "AUTH_STORAGE_UNAVAILABLE" });
+
+        // Existing Discord owner user (discord_id set + discord account row).
+        sqlite
+            .prepare(
+                "INSERT INTO user (id, name, email, email_verified, created_at, updated_at, discord_id) VALUES (?, ?, ?, 1, ?, ?, ?)",
+            )
+            .run(
+                "u_discord",
+                "Owner",
+                "owner@users.discord.invalid",
+                nowMs,
+                nowMs,
+                OWNER_DISCORD_ID,
+            );
+        sqlite
+            .prepare(
+                "INSERT INTO account (id, account_id, provider_id, user_id, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?)",
+            )
+            .run("acc_disc", OWNER_DISCORD_ID, "discord", "u_discord", nowMs, nowMs);
+
+        // Existing Studio user (Twitch account, no discord_id).
+        sqlite
+            .prepare(
+                "INSERT INTO user (id, name, email, email_verified, created_at, updated_at, discord_id) VALUES (?, ?, ?, 1, ?, ?, NULL)",
+            )
+            .run("u_studio", "Streamer", "123@users.twitch.invalid", nowMs, nowMs);
+        sqlite
+            .prepare(
+                "INSERT INTO account (id, account_id, provider_id, user_id, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?)",
+            )
+            .run("acc_tw", "tw_123", "twitch", "u_studio", nowMs, nowMs);
+
+        // Reverse direction (SEC-01): linking Twitch or Google onto a Discord user is BLOCKED.
+        await expect(
+            assertAccountLinkAllowed(d1, { userId: "u_discord", providerId: "twitch" }),
+        ).resolves.toMatchObject({ ok: false, code: "STUDIO_LINK_DISALLOWED" });
+        await expect(
+            assertAccountLinkAllowed(d1, { userId: "u_discord", providerId: "google" }),
+        ).resolves.toMatchObject({ ok: false, code: "STUDIO_LINK_DISALLOWED" });
+
+        // Forward direction: linking Discord onto an existing Studio user is BLOCKED.
+        await expect(
+            assertAccountLinkAllowed(d1, { userId: "u_studio", providerId: "discord" }),
+        ).resolves.toMatchObject({ ok: false, code: "DISCORD_LINK_DISALLOWED" });
+
+        // Legitimate cross-stream link (Google onto Twitch Studio user) is ALLOWED.
+        await expect(
+            assertAccountLinkAllowed(d1, { userId: "u_studio", providerId: "google" }),
+        ).resolves.toEqual({ ok: true });
+
+        // Brand-new Discord account creation for a fresh user with no other providers is ALLOWED.
+        sqlite
+            .prepare(
+                "INSERT INTO user (id, name, email, email_verified, created_at, updated_at, discord_id) VALUES (?, ?, ?, 1, ?, ?, NULL)",
+            )
+            .run("u_fresh", "Fresh", "fresh@example.com", nowMs, nowMs);
+        await expect(
+            assertAccountLinkAllowed(d1, { userId: "u_fresh", providerId: "discord" }),
+        ).resolves.toEqual({ ok: true });
+    });
+
+    test("WEB-BUG-02: partial re-auth without refresh token preserves existing custom account_id AAD and rejects cross-user overwrite", async () => {
+        const { sqlite, d1 } = createMigratedTestD1();
+        const nowSec = Math.floor(Date.now() / 1000);
+        const nowMs = nowSec * 1000;
+        const env = { DB: d1, STREAM_TOKEN_SEAL_SECRET: TEST_SEAL_SECRET_1 };
+
+        sqlite
+            .prepare(
+                "INSERT INTO user (id, name, email, email_verified, created_at, updated_at) VALUES (?, ?, ?, 1, ?, ?)",
+            )
+            .run("u_alice", "Alice", "alice@users.google.invalid", nowMs, nowMs);
+        sqlite
+            .prepare(
+                "INSERT INTO user (id, name, email, email_verified, created_at, updated_at) VALUES (?, ?, ?, 1, ?, ?)",
+            )
+            .run("u_mallory", "Mallory", "mallory@users.google.invalid", nowMs, nowMs);
+
+        // Initial full auth stores a custom account_id distinct from `google:sub_123`.
+        await upsertSealedStreamOAuthAccount(
+            env,
+            d1,
+            {
+                accountId: "custom_acct_001",
+                userId: "u_alice",
+                provider: "google",
+                providerAccountId: "sub_123",
+                accessToken: "initial-access",
+                refreshToken: "initial-refresh",
+                expiresAt: nowSec + 3600,
+                scopes: "youtube.readonly",
+            },
+            { nowSec },
+        );
+
+        // Partial re-auth omits refreshToken and omits custom accountId: must reuse `custom_acct_001` as AAD!
+        const partialResult = await upsertSealedStreamOAuthAccount(
+            env,
+            d1,
+            {
+                userId: "u_alice",
+                provider: "google",
+                providerAccountId: "sub_123",
+                accessToken: "rotated-access-2",
+                refreshToken: "",
+                expiresAt: nowSec + 7200,
+                scopes: "youtube.readonly",
+            },
+            { nowSec: nowSec + 60 },
+        );
+        expect(partialResult.accountId).toBe("custom_acct_001");
+
+        const readStoredTokens = async () => {
+            const row = sqlite
+                .prepare(
+                    "SELECT account_id, user_id, sealed_access_token, sealed_refresh_token FROM stream_oauth_accounts WHERE provider = 'google' AND provider_account_id = 'sub_123'",
+                )
+                .get() as
+                | {
+                      account_id: string;
+                      user_id: string;
+                      sealed_access_token: string;
+                      sealed_refresh_token: string;
+                  }
+                | undefined;
+            expect(row).toBeDefined();
+            const accessToken = await unsealStreamToken(env, row!.sealed_access_token, {
+                provider: "google",
+                accountId: row!.account_id,
+            });
+            const refreshToken = await unsealStreamToken(env, row!.sealed_refresh_token, {
+                provider: "google",
+                accountId: row!.account_id,
+            });
+            return {
+                accountId: row!.account_id,
+                userId: row!.user_id,
+                accessToken,
+                refreshToken,
+            };
+        };
+
+        const loaded = await readStoredTokens();
+        expect(loaded).toEqual({
+            accountId: "custom_acct_001",
+            userId: "u_alice",
+            accessToken: "rotated-access-2",
+            refreshToken: "initial-refresh",
+        });
+
+        // Cross-user partial re-auth must NEVER inherit or overwrite Alice's sealed tokens.
+        await expect(
+            upsertSealedStreamOAuthAccount(
+                env,
+                d1,
+                {
+                    userId: "u_mallory",
+                    provider: "google",
+                    providerAccountId: "sub_123",
+                    accessToken: "mallory-access",
+                    refreshToken: "",
+                    expiresAt: nowSec + 7200,
+                    scopes: "youtube.readonly",
+                },
+                { nowSec: nowSec + 120 },
+            ),
+        ).rejects.toThrow(/refresh_token/i);
+
+        // Alice's record remains completely intact.
+        const afterAttack = await readStoredTokens();
+        expect(afterAttack).toEqual({
+            accountId: "custom_acct_001",
+            userId: "u_alice",
+            accessToken: "rotated-access-2",
+            refreshToken: "initial-refresh",
+        });
     });
 });

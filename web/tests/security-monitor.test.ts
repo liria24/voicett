@@ -8,6 +8,7 @@ import { resolveAppDatabase } from "../server/utils/d1";
 import type { D1DatabaseLike, D1PreparedStatementLike } from "../server/utils/d1";
 import { readEnvString } from "../server/utils/env";
 import type { EnvRecord } from "../server/utils/env";
+import { resetOwnerCacheForTest } from "../server/utils/owner";
 import { resetRailwayCacheForTest } from "../server/utils/railway/cost-api";
 import { getRuntimeEnv } from "../server/utils/runtime-env";
 import { runSecurityCronChecks } from "../server/utils/security-cron";
@@ -53,6 +54,8 @@ function createTestD1(): { sqlite: DatabaseSync; db: SqliteTestD1 } {
     return openMigratedTestD1();
 }
 
+const TEST_OWNER_DISCORD_ID = "111111111111111111";
+
 function insertAuthSession(
     sqlite: DatabaseSync,
     id: string,
@@ -60,13 +63,21 @@ function insertAuthSession(
     ip: string,
     ua: string,
     createdAtMs: number,
+    discordId: string | null = TEST_OWNER_DISCORD_ID,
 ): void {
     sqlite
         .prepare(
-            `INSERT OR IGNORE INTO user (id, name, email, email_verified, created_at, updated_at)
-             VALUES (?, ?, ?, 1, ?, ?)`,
+            `INSERT OR IGNORE INTO user (id, name, email, email_verified, created_at, updated_at, discord_id)
+             VALUES (?, ?, ?, 1, ?, ?, ?)`,
         )
-        .run(userId, userId, `${userId}@users.discord.invalid`, createdAtMs, createdAtMs);
+        .run(
+            userId,
+            userId,
+            discordId ? `${discordId}@users.discord.invalid` : `${userId}@users.twitch.invalid`,
+            createdAtMs,
+            createdAtMs,
+            discordId,
+        );
     sqlite
         .prepare(
             `INSERT INTO session (id, expires_at, token, created_at, updated_at, ip_address, user_agent, user_id)
@@ -591,6 +602,7 @@ describe("security-cron layered detection", () => {
 
         const env: EnvRecord = {
             DB: db,
+            OWNER_USER_IDS: TEST_OWNER_DISCORD_ID,
             VOICETT_API_BASE_URL: "https://voicett.internal",
             NODE_ENV: "test",
             DEV_LOCAL_BEARER_TOKEN: "dev-token",
@@ -799,7 +811,7 @@ describe("security-cron layered detection", () => {
         resetSecuritySnapshotCacheForTest();
         const { sqlite, db } = createTestD1();
         const t0Ms = Date.UTC(2026, 11, 24, 1, 0, 0);
-        const env: EnvRecord = { DB: db };
+        const env: EnvRecord = { DB: db, OWNER_USER_IDS: TEST_OWNER_DISCORD_ID };
 
         // Bootstrap with 1 known session
         insertAuthSession(sqlite, "seed-0", "u1", "198.51.100.1", "KnownUA", t0Ms - 10_000);
@@ -843,6 +855,254 @@ describe("security-cron layered detection", () => {
         ).toBe(true);
         // Batched & deduplicated origin writes keep total batch calls minimal (read batch + 1 origin batch)
         expect(batchCalls).toBeLessThanOrEqual(4);
+    });
+
+    test("SEC-02 & PERF-02: ignores Studio/non-owner sessions and persists last_session_id across cold starts", async () => {
+        resetSecuritySnapshotCacheForTest();
+        const { sqlite, db } = createTestD1();
+        const t0Ms = Date.UTC(2026, 11, 24, 2, 0, 0);
+        const env: EnvRecord = { DB: db, OWNER_USER_IDS: TEST_OWNER_DISCORD_ID };
+
+        // Bootstrap with 1 legitimate owner session.
+        insertAuthSession(sqlite, "own-0", "u-owner", "198.51.100.1", "OwnerBrowser", t0Ms - 5_000);
+        await runSecurityCronChecks(env, { scheduledTimeMs: t0Ms });
+
+        // Studio broadcaster (discord_id = NULL) and non-owner Discord user log in from unseen IPs.
+        insertAuthSession(
+            sqlite,
+            "studio-1",
+            "u-twitch",
+            "203.0.113.77",
+            "StreamerBrowser/1.0",
+            t0Ms + 10_000,
+            null,
+        );
+        insertAuthSession(
+            sqlite,
+            "non-owner-1",
+            "u-random-discord",
+            "203.0.113.88",
+            "OtherBrowser/1.0",
+            t0Ms + 11_000,
+            "999999999999999999",
+        );
+
+        await runSecurityCronChecks(env, { scheduledTimeMs: t0Ms + 60_000 });
+        const snap = await querySecuritySnapshot(env, { status: "open", refresh: true });
+        expect(snap.incidents.some((i) => i.category === "account_takeover")).toBe(false);
+        const originVals = snap.known_origins.map((o) => `${o.kind}:${o.value}`);
+        expect(originVals).not.toContain("owner_ip:203.0.113.77");
+        expect(originVals).not.toContain("owner_ip:203.0.113.88");
+        expect(originVals).not.toContain("owner_ua:StreamerBrowser/1.0");
+
+        // PERF-02: Verify persisted composite cursor advances past scanned Discord-linked rows
+        // (while skipping incidents & known_origins for non-owners) so cold starts never re-scan them.
+        const stateRow = sqlite
+            .prepare(
+                "SELECT last_session_created_at_ms, last_session_id FROM security_monitor_state WHERE id = 1",
+            )
+            .get() as { last_session_created_at_ms: number; last_session_id: string };
+        expect(stateRow.last_session_created_at_ms).toBe(t0Ms + 11_000);
+        expect(stateRow.last_session_id).toBe("non-owner-1");
+
+        // Simulate a brand new Worker isolate with a fresh DB wrapper object: zero sessions should re-process.
+        let originWrites = 0;
+        const freshDb: D1DatabaseLike = {
+            prepare(sql: string) {
+                if (
+                    /\b(INSERT|UPDATE|DELETE)\b/i.test(sql) &&
+                    sql.includes("security_known_origins")
+                ) {
+                    originWrites++;
+                }
+                return db.prepare(sql);
+            },
+            batch: db.batch.bind(db),
+        };
+        await runSecurityCronChecks({ ...env, DB: freshDb }, { scheduledTimeMs: t0Ms + 120_000 });
+        expect(originWrites).toBe(0);
+    });
+
+    test("BLK-01: holds bootstrap and session cursor when OWNER_USER_IDS is unset and Go /v1/admin/owners returns 503, then alerts after recovery", async () => {
+        resetSecuritySnapshotCacheForTest();
+        resetOwnerCacheForTest();
+        const { sqlite, db } = createTestD1();
+        const t0Ms = Date.UTC(2026, 11, 24, 2, 30, 0);
+        const env: EnvRecord = {
+            DB: db,
+            VOICETT_API_BASE_URL: "https://voicett.internal",
+            NODE_ENV: "test",
+            DEV_LOCAL_BEARER_TOKEN: "dev-token",
+        };
+
+        insertAuthSession(
+            sqlite,
+            "own-base",
+            "u-owner",
+            "198.51.100.1",
+            "OwnerBrowser",
+            t0Ms - 5_000,
+        );
+
+        let ownersAvailable = false;
+        const fetchImpl: FetchLike = async (input) => {
+            const url = String(input);
+            if (url.includes("/v1/admin/owners")) {
+                if (!ownersAvailable) {
+                    return new Response("down", { status: 503 });
+                }
+                return new Response(
+                    JSON.stringify({
+                        owner_ids: [TEST_OWNER_DISCORD_ID],
+                        synced: true,
+                    }),
+                    { status: 200, headers: { "Content-Type": "application/json" } },
+                );
+            }
+            return new Response("not found", { status: 404 });
+        };
+
+        // 1. Outage during bootstrap: must NOT finalize baseline_initialized or advance cursor.
+        await runSecurityCronChecks(env, { scheduledTimeMs: t0Ms, fetchImpl });
+        const stateAfterBootstrapOutage = sqlite
+            .prepare(
+                "SELECT baseline_initialized, last_session_created_at_ms, last_session_id FROM security_monitor_state WHERE id = 1",
+            )
+            .get() as {
+            baseline_initialized: number;
+            last_session_created_at_ms: number;
+            last_session_id: string;
+        };
+        expect(stateAfterBootstrapOutage.baseline_initialized).toBe(0);
+        expect(stateAfterBootstrapOutage.last_session_created_at_ms).toBe(0);
+        expect(stateAfterBootstrapOutage.last_session_id).toBe("");
+
+        // 2. Go recovers: bootstrap seeds baseline owner_ip and advances cursor cleanly.
+        ownersAvailable = true;
+        await runSecurityCronChecks(env, { scheduledTimeMs: t0Ms + 60_000, fetchImpl });
+        const stateAfterBootstrap = sqlite
+            .prepare(
+                "SELECT baseline_initialized, last_session_created_at_ms, last_session_id FROM security_monitor_state WHERE id = 1",
+            )
+            .get() as {
+            baseline_initialized: number;
+            last_session_created_at_ms: number;
+            last_session_id: string;
+        };
+        expect(stateAfterBootstrap.baseline_initialized).toBe(1);
+        expect(stateAfterBootstrap.last_session_id).toBe("own-base");
+
+        // 3. Cold isolate + transient 503 when an attacker logs in as owner from an unseen IP.
+        resetOwnerCacheForTest();
+        ownersAvailable = false;
+        insertAuthSession(
+            sqlite,
+            "own-intrusion",
+            "u-owner",
+            "203.0.113.199",
+            "AttackerBrowser",
+            t0Ms + 70_000,
+        );
+        await runSecurityCronChecks(env, { scheduledTimeMs: t0Ms + 120_000, fetchImpl });
+        const stateDuringOutage = sqlite
+            .prepare("SELECT last_session_id FROM security_monitor_state WHERE id = 1")
+            .get() as { last_session_id: string };
+        expect(stateDuringOutage.last_session_id).toBe("own-base");
+
+        // 4. Next tick after Go recovers: unseen owner session is alerted and cursor advances.
+        ownersAvailable = true;
+        await runSecurityCronChecks(env, { scheduledTimeMs: t0Ms + 180_000, fetchImpl });
+        const stateAfterRecovery = sqlite
+            .prepare("SELECT last_session_id FROM security_monitor_state WHERE id = 1")
+            .get() as { last_session_id: string };
+        expect(stateAfterRecovery.last_session_id).toBe("own-intrusion");
+
+        const snap = await querySecuritySnapshot(env, { status: "open", refresh: true });
+        expect(
+            snap.incidents.some((i) => i.fingerprint === "auth:new_session_ip:203.0.113.199"),
+        ).toBe(true);
+    });
+
+    test("PERF-01: feedback resolved within 5m still advances last_feedback_scan_id and stops repeated polling", async () => {
+        resetSecuritySnapshotCacheForTest();
+        const { sqlite, db } = createTestD1();
+        const t0Ms = Date.UTC(2026, 11, 24, 3, 0, 0);
+        const env: EnvRecord = {
+            DB: db,
+            OWNER_USER_IDS: TEST_OWNER_DISCORD_ID,
+            VOICETT_API_BASE_URL: "https://voicett.internal",
+            NODE_ENV: "test",
+            DEV_LOCAL_BEARER_TOKEN: "dev-token",
+        };
+        const baseCounters: GoAdminSecurityResponse = {
+            timestamp: new Date(t0Ms).toISOString(),
+            boot_id: "boot-perf1",
+            started_at: new Date(t0Ms - 60_000).toISOString(),
+            latest_feedback_id: 100,
+            counters: {
+                dm_rejected: 0,
+                permission_denied: 0,
+                feedback_cooldown_hits: 0,
+                dict_invalid_regex: 0,
+                dict_mutations: 0,
+                guild_joins: 0,
+                guild_leaves: 0,
+                tts_enqueue_errors: 0,
+                http_auth_failures: 0,
+                http_static_bearer_uses: 0,
+                http_not_found_probes: 0,
+            },
+            recent_events: [],
+        };
+
+        const seenUrls: string[] = [];
+        const fetchFeedback = async (input: RequestInfo | URL) => {
+            const url = String(input);
+            seenUrls.push(url);
+            // Simulate feedback #100 already resolved (or empty page) before the 5m scan ran.
+            return new Response(
+                JSON.stringify({
+                    timestamp: new Date(t0Ms).toISOString(),
+                    status: "all",
+                    counts: { open: 0, resolved: 1, total: 1 },
+                    items: [],
+                }),
+                { status: 200, headers: { "Content-Type": "application/json" } },
+            );
+        };
+
+        // First tick: scans with status=all and advances cursor to latest_feedback_id (100).
+        await runSecurityCronChecks(env, {
+            scheduledTimeMs: t0Ms,
+            uptimeResult: {
+                recorded: true,
+                status: "operational",
+                reason: null,
+                bootId: "boot-perf1",
+            },
+            botSecurityLoader: async () => baseCounters,
+            fetchImpl: fetchFeedback,
+        });
+        expect(seenUrls.length).toBe(1);
+        expect(seenUrls[0]).toContain("status=all");
+        const cursorRow = sqlite
+            .prepare("SELECT last_feedback_scan_id FROM security_monitor_state WHERE id = 1")
+            .get() as { last_feedback_scan_id: number };
+        expect(cursorRow.last_feedback_scan_id).toBe(100);
+
+        // Next 5m tick with the same latest_feedback_id=100 must NOT poll /v1/admin/feedback again.
+        await runSecurityCronChecks(env, {
+            scheduledTimeMs: t0Ms + 6 * 60_000,
+            uptimeResult: {
+                recorded: true,
+                status: "operational",
+                reason: null,
+                bootId: "boot-perf1",
+            },
+            botSecurityLoader: async () => baseCounters,
+            fetchImpl: fetchFeedback,
+        });
+        expect(seenUrls.length).toBe(1);
     });
 
     test("evaluates Railway cost anomaly threshold against metered spend rather than Hobby $5 base plan", async () => {

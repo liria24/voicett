@@ -92,6 +92,7 @@ export type SecurityMonitorStateDbRow = typeof securityMonitorState.$inferSelect
 export interface SecurityMonitorStateRow {
     baseline_initialized: number;
     last_session_created_at_ms: number;
+    last_session_id: string;
     last_oauth_client_created_at_ms: number;
     last_go_poll_at: number;
     last_go_boot_id: string | null;

@@ -70,6 +70,16 @@ export default defineAdminApiHandler(
                     },
                 });
             }
+            if (result.status === "prompt_injection_blocked") {
+                throw createAdminHttpError(
+                    422,
+                    "prompt_injection_blocked",
+                    `Feedback #${feedbackId} was flagged for indirect prompt injection (${result.signals.join(", ")}).`,
+                );
+            }
+            if (result.status === "feedback_verification_failed") {
+                throw createAdminHttpError(503, "feedback_verification_failed", result.reason);
+            }
             if (result.status === "already_linked") {
                 const existing = result.linkedIssue;
                 throw createAdminHttpError(

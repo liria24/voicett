@@ -189,10 +189,8 @@ const srAnnouncement = computed(() => {
 </script>
 
 <template>
-    <section
-        class="rounded-xl border border-neutral-200 bg-white p-4 sm:p-5 dark:border-neutral-800 dark:bg-neutral-950"
-    >
-        <div class="mb-3.5 flex flex-wrap items-center justify-between gap-3">
+    <AdminCard>
+        <template #title>
             <div class="flex items-center gap-2.5">
                 <h2
                     class="text-trim whitespace-nowrap text-[14px]/5 font-semibold text-neutral-950 dark:text-white"
@@ -206,7 +204,9 @@ const srAnnouncement = computed(() => {
                     {{ uptime.overall_pct.toFixed(2) }}%
                 </span>
             </div>
+        </template>
 
+        <template #actions>
             <div class="flex items-center gap-4">
                 <div
                     class="hidden items-center gap-3 text-[12px]/4 text-neutral-500 sm:flex dark:text-neutral-400"
@@ -233,7 +233,7 @@ const srAnnouncement = computed(() => {
                     @update:model-value="emit('update:window', $event)"
                 />
             </div>
-        </div>
+        </template>
 
         <USkeleton
             v-if="loading && buckets.length === 0"
@@ -313,5 +313,5 @@ const srAnnouncement = computed(() => {
             <USeparator class="hidden flex-1 sm:block" />
             <span class="text-trim shrink-0">{{ endAxisLabel }}</span>
         </div>
-    </section>
+    </AdminCard>
 </template>

@@ -189,6 +189,8 @@ export class OverlayAudioEngine {
     private utteranceDecodeEnded = new Set<number>();
     private pendingOggDecodes = new Set<number>();
     private cancelledSeqs = new Set<number>();
+    private finishedSeqs = new Set<number>();
+    private utteranceGainNodes = new Map<number, GainNode>();
     private activeSources: ScheduledSource[] = [];
     private disposed = false;
     private readonly callbacks: OverlayAudioEngineCallbacks;
@@ -257,6 +259,7 @@ export class OverlayAudioEngine {
             return;
         }
         this.cancelledSeqs.delete(seq);
+        this.finishedSeqs.delete(seq);
         this.utteranceDecodeEnded.delete(seq);
         this.recordUtteranceGain(seq, volumePercentToGain(volumePct));
 
@@ -343,9 +346,12 @@ export class OverlayAudioEngine {
             if (
                 this.disposed ||
                 epoch !== this.cancelAllEpoch ||
-                this.cancelledSeqs.has(utteranceSeq) ||
-                this.isAutoplayBlocked()
+                this.cancelledSeqs.has(utteranceSeq)
             ) {
+                return;
+            }
+            if (this.isAutoplayBlocked()) {
+                this.emitUtteranceFinished(utteranceSeq);
                 return;
             }
             this.scheduleAudioBuffer(utteranceSeq, audioBuffer, true);
@@ -356,7 +362,7 @@ export class OverlayAudioEngine {
                 epoch === this.cancelAllEpoch &&
                 !this.cancelledSeqs.has(utteranceSeq)
             ) {
-                this.callbacks.onUtteranceFinished?.(utteranceSeq);
+                this.emitUtteranceFinished(utteranceSeq);
             }
         } finally {
             this.pendingOggDecodes.delete(utteranceSeq);
@@ -364,10 +370,9 @@ export class OverlayAudioEngine {
     }
 
     finishUtterance(seq: number): void {
-        if (this.disposed || this.cancelledSeqs.has(seq)) {
+        if (this.disposed || this.cancelledSeqs.has(seq) || this.finishedSeqs.has(seq)) {
             return;
         }
-        this.utteranceDecodeEnded.add(seq);
         const decoder = this.decoders.get(seq);
         if (decoder && decoder.state === "configured") {
             const epoch = this.cancelAllEpoch;
@@ -379,21 +384,27 @@ export class OverlayAudioEngine {
                 .finally(() => {
                     this.closeAndDeleteDecoder(seq, decoder);
                     if (
-                        !this.disposed &&
-                        epoch === this.cancelAllEpoch &&
-                        !this.cancelledSeqs.has(seq) &&
-                        !this.hasActiveSourcesFor(seq)
+                        this.disposed ||
+                        epoch !== this.cancelAllEpoch ||
+                        this.cancelledSeqs.has(seq)
                     ) {
-                        this.utteranceDecodeEnded.delete(seq);
-                        this.callbacks.onUtteranceFinished?.(seq);
+                        this.cleanupUtteranceGainNode(seq);
+                        return;
+                    }
+                    // Mark decode ended ONLY after flush() resolves so earlier frames' onended
+                    // callbacks cannot prematurely fire onUtteranceFinished / ACK before trailing
+                    // flushed frames are decoded and scheduled (FE-01).
+                    this.utteranceDecodeEnded.add(seq);
+                    if (!this.hasActiveSourcesFor(seq)) {
+                        this.emitUtteranceFinished(seq);
                     }
                 });
             return;
         }
 
+        this.utteranceDecodeEnded.add(seq);
         if (!this.pendingOggDecodes.has(seq) && !this.hasActiveSourcesFor(seq)) {
-            this.utteranceDecodeEnded.delete(seq);
-            this.callbacks.onUtteranceFinished?.(seq);
+            this.emitUtteranceFinished(seq);
         }
     }
 
@@ -401,8 +412,12 @@ export class OverlayAudioEngine {
         if (seq === undefined) {
             this.cancelAllEpoch++;
             this.utteranceDecodeEnded.clear();
+            this.finishedSeqs.clear();
             for (const [key, dec] of this.decoders.entries()) {
                 this.closeAndDeleteDecoder(key, dec);
+            }
+            for (const key of Array.from(this.utteranceGainNodes.keys())) {
+                this.cleanupUtteranceGainNode(key);
             }
         } else {
             this.cancelledSeqs.add(seq);
@@ -412,11 +427,13 @@ export class OverlayAudioEngine {
                     this.cancelledSeqs.delete(oldest);
                 }
             }
+            this.finishedSeqs.delete(seq);
             this.utteranceDecodeEnded.delete(seq);
             const dec = this.decoders.get(seq);
             if (dec) {
                 this.closeAndDeleteDecoder(seq, dec);
             }
+            this.cleanupUtteranceGainNode(seq);
         }
 
         const remaining: ScheduledSource[] = [];
@@ -428,11 +445,6 @@ export class OverlayAudioEngine {
                     item.node.disconnect();
                 } catch {
                     // Already stopped.
-                }
-                try {
-                    item.gain.disconnect();
-                } catch {
-                    // Already disconnected.
                 }
             } else {
                 remaining.push(item);
@@ -460,11 +472,54 @@ export class OverlayAudioEngine {
             this.audioCtx = null;
         }
         this.utteranceGains.clear();
+        this.utteranceGainNodes.clear();
         this.pendingOggDecodes.clear();
+        this.finishedSeqs.clear();
+    }
+
+    private emitUtteranceFinished(seq: number): void {
+        this.utteranceDecodeEnded.delete(seq);
+        this.cleanupUtteranceGainNode(seq);
+        if (this.disposed || this.cancelledSeqs.has(seq) || this.finishedSeqs.has(seq)) {
+            return;
+        }
+        this.finishedSeqs.add(seq);
+        if (this.finishedSeqs.size > MAX_TRACKED_SEQS) {
+            const oldest = this.finishedSeqs.values().next().value;
+            if (oldest !== undefined) {
+                this.finishedSeqs.delete(oldest);
+            }
+        }
+        this.callbacks.onUtteranceFinished?.(seq);
     }
 
     private hasActiveSourcesFor(seq: number): boolean {
         return this.activeSources.some((item) => item.seq === seq && !item.cancelled);
+    }
+
+    private getOrCreateUtteranceGainNode(seq: number, ctx: AudioContext): GainNode {
+        const existing = this.utteranceGainNodes.get(seq);
+        if (existing) {
+            return existing;
+        }
+        const gainNode = ctx.createGain();
+        gainNode.gain.value = this.utteranceGains.get(seq) ?? 1;
+        gainNode.connect(ctx.destination);
+        this.utteranceGainNodes.set(seq, gainNode);
+        return gainNode;
+    }
+
+    private cleanupUtteranceGainNode(seq: number): void {
+        const gainNode = this.utteranceGainNodes.get(seq);
+        if (!gainNode) {
+            return;
+        }
+        this.utteranceGainNodes.delete(seq);
+        try {
+            gainNode.disconnect();
+        } catch {
+            // Already disconnected.
+        }
     }
 
     private recordUtteranceGain(seq: number, gain: number): void {
@@ -617,13 +672,13 @@ export class OverlayAudioEngine {
             return;
         }
         const now = this.audioCtx.currentTime;
-        const startAt = Math.max(now + 0.02, this.nextPlayTime);
+        // Apply 20ms lead-in ONLY when starting from idle/underrun so contiguous 20ms frames
+        // chain seamlessly without injecting 20ms silence gaps on minor scheduling jitter.
+        const startAt = this.nextPlayTime > now ? this.nextPlayTime : now + 0.02;
         const endAt = startAt + buffer.duration;
         this.nextPlayTime = endAt;
 
-        const gainNode = this.audioCtx.createGain();
-        gainNode.gain.value = this.utteranceGains.get(seq) ?? 1;
-        gainNode.connect(this.audioCtx.destination);
+        const gainNode = this.getOrCreateUtteranceGainNode(seq, this.audioCtx);
 
         const source = this.audioCtx.createBufferSource();
         source.buffer = buffer;
@@ -647,20 +702,17 @@ export class OverlayAudioEngine {
             } catch {
                 // Already disconnected.
             }
-            try {
-                gainNode.disconnect();
-            } catch {
-                // Already disconnected.
-            }
             if (entry.cancelled || this.disposed || this.cancelledSeqs.has(seq)) {
+                if (!this.hasActiveSourcesFor(seq)) {
+                    this.cleanupUtteranceGainNode(seq);
+                }
                 return;
             }
             const done =
                 isSingleUtteranceBuffer ||
                 (this.utteranceDecodeEnded.has(seq) && !this.hasActiveSourcesFor(seq));
             if (done) {
-                this.utteranceDecodeEnded.delete(seq);
-                this.callbacks.onUtteranceFinished?.(seq);
+                this.emitUtteranceFinished(seq);
             }
         };
 
@@ -674,9 +726,14 @@ export class OverlayAudioEngine {
             }
             try {
                 source.disconnect();
-                gainNode.disconnect();
             } catch {
                 // Ignore cleanup error.
+            }
+            const done =
+                isSingleUtteranceBuffer ||
+                (this.utteranceDecodeEnded.has(seq) && !this.hasActiveSourcesFor(seq));
+            if (done) {
+                this.emitUtteranceFinished(seq);
             }
         }
     }

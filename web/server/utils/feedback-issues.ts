@@ -12,6 +12,8 @@ import { assessPromptInjection } from "../../shared/utils/prompt-injection";
 import { feedbackIssues } from "../databases/default";
 import { executeDrizzleBatch, readAffectedRows, resolveAppDatabase } from "./d1";
 import type { EnvRecord } from "./env";
+import type { FetchLike } from "./http-client";
+import { scheduleSecurityIncident } from "./security-store";
 import { runOutboundDlpGuard } from "./security/dlp";
 import { createRepositoryIssue, resolveSourceControlConfig } from "./source-control-client";
 import { fetchVoicettFeedback, updateVoicettFeedbackStatus } from "./voicett-client";
@@ -440,11 +442,14 @@ export interface CreateFeedbackIssueWorkflowInput {
     source: "admin_api" | "mcp";
     actorId?: string;
     clientName?: string;
+    fetchImpl?: FetchLike;
     waitUntil?: (promise: Promise<unknown>) => void;
 }
 
 export type CreateFeedbackIssueWorkflowResult =
     | { status: "dlp_blocked"; hits: string[] }
+    | { status: "prompt_injection_blocked"; riskLevel: "medium" | "high"; signals: string[] }
+    | { status: "feedback_verification_failed"; reason: string }
     | { status: "already_linked"; linkedIssue: FeedbackLinkedIssue }
     | { status: "in_progress" }
     | { status: "created"; response: AdminFeedbackIssueCreateResponse };
@@ -452,10 +457,92 @@ export type CreateFeedbackIssueWorkflowResult =
 const LINK_SAVE_WARNING =
     "GitHub issue was created, but persisting the feedback-to-issue link in D1 failed. Avoid retrying immediately to prevent duplicate issues.";
 
+async function verifyMcpFeedbackPromptInjectionSafe(params: {
+    event?: H3Event;
+    env: EnvRecord;
+    feedbackId: number;
+    actorId?: string;
+    clientName?: string;
+    fetchImpl?: FetchLike;
+}): Promise<
+    | { ok: true }
+    | { status: "prompt_injection_blocked"; riskLevel: "medium" | "high"; signals: string[] }
+    | { status: "feedback_verification_failed"; reason: string }
+> {
+    const { event, env, feedbackId, actorId, clientName, fetchImpl } = params;
+    let feedbackList: AdminFeedbackListResponse;
+    try {
+        feedbackList = await fetchVoicettFeedback(env, "all", 200, {
+            refresh: true,
+            fetchImpl,
+        });
+    } catch {
+        return {
+            status: "feedback_verification_failed",
+            reason: `Unable to verify feedback #${feedbackId} from the voicett bot before creating an issue via MCP.`,
+        };
+    }
+
+    const target = feedbackList.items.find((item) => item.id === feedbackId);
+    if (!target) {
+        return {
+            status: "feedback_verification_failed",
+            reason: `Feedback #${feedbackId} was not found among recent submissions and cannot be verified for MCP issue creation.`,
+        };
+    }
+
+    const assessment = assessPromptInjection(target.message, target.user_name, target.guild_name);
+    if (assessment.risk_level === "medium" || assessment.risk_level === "high") {
+        const joinedSignals = assessment.signals.join(", ");
+        scheduleSecurityIncident(
+            event,
+            env,
+            {
+                fingerprint: `mcp:prompt_injection_blocked:${feedbackId}`,
+                category: "prompt_injection",
+                severity: "high",
+                title: `Blocked MCP issue creation for flagged feedback #${feedbackId}`,
+                description: `Refused MCP create_feedback_issue for feedback #${feedbackId} because prompt injection heuristics flagged it as ${assessment.risk_level} (${joinedSignals}). Manual review in /admin/feedback is required.`,
+                evidence: {
+                    feedback_id: feedbackId,
+                    risk_level: assessment.risk_level,
+                    score: assessment.score,
+                    signals: joinedSignals,
+                    source: "mcp",
+                    ...(clientName ? { client: clientName } : {}),
+                    ...(actorId ? { actor: actorId } : {}),
+                },
+            },
+            {
+                source: "mcp",
+                eventType: "mcp_prompt_injection_blocked",
+                actorId,
+                path: "mcp:create_feedback_issue",
+                summary: `Blocked MCP create_feedback_issue for feedback #${feedbackId} (${assessment.risk_level}: ${joinedSignals})`,
+                metadata: {
+                    feedback_id: feedbackId,
+                    risk_level: assessment.risk_level,
+                    signals: assessment.signals,
+                    client: clientName,
+                },
+                alwaysRecordEvent: true,
+            },
+        );
+        return {
+            status: "prompt_injection_blocked",
+            riskLevel: assessment.risk_level,
+            signals: assessment.signals,
+        };
+    }
+
+    return { ok: true };
+}
+
 /**
  * Unified Feedback -> GitHub Issue orchestrator shared by the Admin REST API and MCP tool.
- * Enforces DLP scanning, atomic D1 reservation (TOCTOU protection), rollback on upstream failure,
- * commit via UPDATE with explicit error logging/warning, and optional feedback resolution.
+ * Enforces DLP scanning, server-side prompt-injection blocking for MCP calls, atomic D1
+ * reservation (TOCTOU protection), rollback on upstream failure, commit via UPDATE with explicit
+ * error logging/warning, and optional feedback resolution.
  */
 export async function createFeedbackIssueWorkflow(
     input: CreateFeedbackIssueWorkflowInput,
@@ -471,6 +558,7 @@ export async function createFeedbackIssueWorkflow(
         source,
         actorId,
         clientName,
+        fetchImpl,
         waitUntil,
     } = input;
 
@@ -486,6 +574,20 @@ export async function createFeedbackIssueWorkflow(
     });
     if (dlpHits.length > 0) {
         return { status: "dlp_blocked", hits: dlpHits };
+    }
+
+    if (source === "mcp") {
+        const safety = await verifyMcpFeedbackPromptInjectionSafe({
+            event,
+            env,
+            feedbackId,
+            actorId,
+            clientName,
+            fetchImpl,
+        });
+        if (!("ok" in safety)) {
+            return safety;
+        }
     }
 
     const reservation = await reserveFeedbackIssueCreation(env, feedbackId);
@@ -545,7 +647,7 @@ export async function createFeedbackIssueWorkflow(
 
     const [saveRes, updateRes] = await Promise.allSettled([
         persistLink(),
-        updateVoicettFeedbackStatus(env, feedbackId, "resolved"),
+        updateVoicettFeedbackStatus(env, feedbackId, "resolved", { fetchImpl }),
     ]);
     const linkSaved = saveRes.status === "fulfilled" && saveRes.value === true;
     if (!linkSaved) {

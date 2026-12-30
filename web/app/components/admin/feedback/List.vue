@@ -17,6 +17,7 @@ const props = defineProps<{
     issueCreationEnabled: boolean;
     updatingIds: ReadonlySet<number>;
     timeZone: string;
+    snapshotNowMs?: number;
 }>();
 
 const emit = defineEmits<{
@@ -143,7 +144,7 @@ function selectItem(item: AdminFeedbackItem): void {
                     <span
                         class="shrink-0 text-[12px]/4 tabular-nums text-neutral-500 dark:text-neutral-400"
                     >
-                        {{ formatRelativeTime(item.created_at) }}
+                        {{ formatRelativeTime(item.created_at, snapshotNowMs) }}
                     </span>
                 </div>
 

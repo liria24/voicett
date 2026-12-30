@@ -39,36 +39,36 @@ interface NamedVoicePreset {
 }
 
 // Synced with Go bundled 0.vvm fallbackStyles in internal/speech/catalog.go.
-const VOICEVOX_PRESETS: readonly VoicevoxPreset[] = [
-    { styleId: 3, label: "ずんだもん（ノーマル）", credit: "VOICEVOX:ずんだもん" },
-    { styleId: 1, label: "ずんだもん（あまあま）", credit: "VOICEVOX:ずんだもん" },
-    { styleId: 7, label: "ずんだもん（ツンツン）", credit: "VOICEVOX:ずんだもん" },
-    { styleId: 5, label: "ずんだもん（セクシー）", credit: "VOICEVOX:ずんだもん" },
-    { styleId: 2, label: "四国めたん（ノーマル）", credit: "VOICEVOX:四国めたん" },
-    { styleId: 0, label: "四国めたん（あまあま）", credit: "VOICEVOX:四国めたん" },
-    { styleId: 6, label: "四国めたん（ツンツン）", credit: "VOICEVOX:四国めたん" },
-    { styleId: 4, label: "四国めたん（セクシー）", credit: "VOICEVOX:四国めたん" },
-    { styleId: 8, label: "春日部つむぎ（ノーマル）", credit: "VOICEVOX:春日部つむぎ" },
-    { styleId: 10, label: "雨晴はう（ノーマル）", credit: "VOICEVOX:雨晴はう" },
-];
+const voicevoxPresets = computed<readonly VoicevoxPreset[]>(() => [
+    { styleId: 3, label: t`ずんだもん（ノーマル）`, credit: "VOICEVOX:ずんだもん" },
+    { styleId: 1, label: t`ずんだもん（あまあま）`, credit: "VOICEVOX:ずんだもん" },
+    { styleId: 7, label: t`ずんだもん（ツンツン）`, credit: "VOICEVOX:ずんだもん" },
+    { styleId: 5, label: t`ずんだもん（セクシー）`, credit: "VOICEVOX:ずんだもん" },
+    { styleId: 2, label: t`四国めたん（ノーマル）`, credit: "VOICEVOX:四国めたん" },
+    { styleId: 0, label: t`四国めたん（あまあま）`, credit: "VOICEVOX:四国めたん" },
+    { styleId: 6, label: t`四国めたん（ツンツン）`, credit: "VOICEVOX:四国めたん" },
+    { styleId: 4, label: t`四国めたん（セクシー）`, credit: "VOICEVOX:四国めたん" },
+    { styleId: 8, label: t`春日部つむぎ（ノーマル）`, credit: "VOICEVOX:春日部つむぎ" },
+    { styleId: 10, label: t`雨晴はう（ノーマル）`, credit: "VOICEVOX:雨晴はう" },
+]);
 
-const CHIBI_PRESETS: readonly NamedVoicePreset[] = [
-    { id: "mio", label: "ミオ（女性・標準）" },
-    { id: "yamato", label: "ヤマト（男性・標準）" },
-];
+const chibiPresets = computed<readonly NamedVoicePreset[]>(() => [
+    { id: "mio", label: t`ミオ（女性・標準）` },
+    { id: "yamato", label: t`ヤマト（男性・標準）` },
+]);
 
-const OPENJTALK_PRESETS: readonly NamedVoicePreset[] = [
-    { id: "mei_normal", label: "メイ（ノーマル）" },
-    { id: "mei_happy", label: "メイ（ハッピー）" },
-    { id: "mei_angry", label: "メイ（怒り）" },
-    { id: "mei_sad", label: "メイ（悲しみ）" },
-    { id: "mei_bashful", label: "メイ（照れ）" },
-    { id: "takumi_normal", label: "タクミ（ノーマル）" },
-    { id: "takumi_happy", label: "タクミ（ハッピー）" },
-    { id: "takumi_angry", label: "タクミ（怒り）" },
-    { id: "takumi_sad", label: "タクミ（悲しみ）" },
-    { id: "nitech_jp_atr503_m001", label: "ATR503（男性・標準）" },
-];
+const openjtalkPresets = computed<readonly NamedVoicePreset[]>(() => [
+    { id: "mei_normal", label: t`メイ（ノーマル）` },
+    { id: "mei_happy", label: t`メイ（ハッピー）` },
+    { id: "mei_angry", label: t`メイ（怒り）` },
+    { id: "mei_sad", label: t`メイ（悲しみ）` },
+    { id: "mei_bashful", label: t`メイ（照れ）` },
+    { id: "takumi_normal", label: t`タクミ（ノーマル）` },
+    { id: "takumi_happy", label: t`タクミ（ハッピー）` },
+    { id: "takumi_angry", label: t`タクミ（怒り）` },
+    { id: "takumi_sad", label: t`タクミ（悲しみ）` },
+    { id: "nitech_jp_atr503_m001", label: t`ATR503（男性・標準）` },
+]);
 
 const provider = ref<StudioProvider>("voicevox");
 const voiceId = ref("mei_normal");
@@ -142,23 +142,24 @@ watch(
 );
 
 function onProviderChange(): void {
-    if (provider.value === "chibi" && !CHIBI_PRESETS.some((p) => p.id === voiceId.value)) {
+    if (provider.value === "chibi" && !chibiPresets.value.some((p) => p.id === voiceId.value)) {
         voiceId.value = "mio";
     } else if (
         provider.value === "openjtalk" &&
-        !OPENJTALK_PRESETS.some((p) => p.id === voiceId.value)
+        !openjtalkPresets.value.some((p) => p.id === voiceId.value)
     ) {
         voiceId.value = "mei_normal";
     }
 }
 
 const activeVoicePresets = computed<readonly NamedVoicePreset[]>(() =>
-    provider.value === "chibi" ? CHIBI_PRESETS : OPENJTALK_PRESETS,
+    provider.value === "chibi" ? chibiPresets.value : openjtalkPresets.value,
 );
 
 const hasCustomStyleId = computed<boolean>(
     () =>
-        provider.value === "voicevox" && !VOICEVOX_PRESETS.some((p) => p.styleId === styleId.value),
+        provider.value === "voicevox" &&
+        !voicevoxPresets.value.some((p) => p.styleId === styleId.value),
 );
 
 const hasCustomVoiceId = computed<boolean>(
@@ -169,7 +170,7 @@ const hasCustomVoiceId = computed<boolean>(
 );
 
 const matchedVoicevoxPreset = computed<VoicevoxPreset | undefined>(() =>
-    VOICEVOX_PRESETS.find((p) => p.styleId === styleId.value),
+    voicevoxPresets.value.find((p) => p.styleId === styleId.value),
 );
 
 const creditAttribution = computed<string>(() => {
@@ -253,7 +254,7 @@ function submitSettings(): void {
                         class="mt-1.5 w-full border border-(--pub-rule) bg-(--pub-canvas) px-3 py-2 text-[13px] text-(--pub-ink) focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-(--pub-ring)"
                     >
                         <option
-                            v-for="preset in VOICEVOX_PRESETS"
+                            v-for="preset in voicevoxPresets"
                             :key="preset.styleId"
                             :value="preset.styleId"
                         >

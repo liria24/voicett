@@ -370,10 +370,7 @@ defineExpose({
             icon="i-ph-floppy-disk"
             title="Restored local draft."
             description="Your unfinished changelog draft was recovered from this browser."
-            :ui="{
-                root: 'flex-col items-stretch gap-3 md:flex-row md:items-center md:justify-between md:gap-4',
-                actions: 'mt-0 ps-7 md:ps-0 shrink-0',
-            }"
+            orientation="horizontal"
         >
             <template #actions>
                 <UButton
