@@ -1,5 +1,3 @@
-import { SecretEnv, seal, unseal } from "vite-hub/env";
-import { runWithCloudflareEnv } from "vite-hub/env/server";
 import type { Duration, ViteHubContext } from "vite-hub/runtime";
 import { z } from "zod";
 
@@ -8,12 +6,14 @@ import type { EnvRecord } from "./env";
 import { fetchJsonWithTimeout } from "./http-client";
 import type { FetchLike } from "./http-client";
 import { resolvePublicOrigin } from "./origin";
+import { sealValue, unsealValue } from "./seal";
 
 export const INVITE_STATE_COOKIE_NAME = "voicett_invite_state";
 const INVITE_STATE_PURPOSE = "voicett:invite-state";
 const INVITE_STATE_TTL: Duration = "10m";
 const INVITE_STATE_TTL_SECONDS = 600;
 const DISCORD_TOKEN_TIMEOUT_MS = 6000;
+const DISCORD_OAUTH_USER_AGENT = "voicett-web/1.0 (+https://voicett.liria.me)";
 // Minimal permissions required for voicett slash commands & voice playback:
 // View Channels (1024) + Send Messages (2048) + Connect (1048576) + Speak (2097152) = 3148800
 export const VOICETT_BOT_PERMISSIONS = "3148800";
@@ -53,17 +53,6 @@ export interface InviteStateUnsealOptions {
     event?: ViteHubContext;
 }
 
-function toCloudflareSealEnv(env: EnvRecord): EnvRecord {
-    const secret = env.VITEHUB_SECRET;
-    if (!(secret instanceof SecretEnv)) {
-        return env;
-    }
-    return {
-        ...env,
-        VITEHUB_SECRET: secret.unseal(),
-    };
-}
-
 /**
  * Generates an AES-GCM encrypted, authenticated, expiring invite OAuth state token via
  * ViteHub's `seal()` derived from `VITEHUB_SECRET` (with `VITEHUB_SECRET_PREVIOUS` rotation).
@@ -74,12 +63,7 @@ export async function createSignedInviteState(
 ): Promise<string> {
     const payload = { nonce: generateRandomNonceHex() };
     const ttl = options?.ttl ?? INVITE_STATE_TTL;
-    if (options?.event) {
-        return seal(INVITE_STATE_PURPOSE, payload, { ttl, event: options.event });
-    }
-    return runWithCloudflareEnv(toCloudflareSealEnv(env), () =>
-        seal(INVITE_STATE_PURPOSE, payload, { ttl }),
-    );
+    return sealValue(env, INVITE_STATE_PURPOSE, payload, { ttl, event: options?.event });
 }
 
 export async function verifySignedInviteState(
@@ -95,16 +79,10 @@ export async function verifySignedInviteState(
         return false;
     }
     try {
-        const [error, payload] = options?.event
-            ? await unseal(INVITE_STATE_PURPOSE, queryState, {
-                  event: options.event,
-                  schema: inviteStatePayloadSchema,
-              })
-            : await runWithCloudflareEnv(toCloudflareSealEnv(env), () =>
-                  unseal(INVITE_STATE_PURPOSE, queryState, {
-                      schema: inviteStatePayloadSchema,
-                  }),
-              );
+        const [error, payload] = await unsealValue(env, INVITE_STATE_PURPOSE, queryState, {
+            event: options?.event,
+            schema: inviteStatePayloadSchema,
+        });
         return error === undefined && payload !== undefined;
     } catch {
         return false;
@@ -224,6 +202,7 @@ export async function exchangeDiscordInviteCode(
                 headers: {
                     "Content-Type": "application/x-www-form-urlencoded",
                     Accept: "application/json",
+                    "User-Agent": DISCORD_OAUTH_USER_AGENT,
                 },
                 body: body.toString(),
             },

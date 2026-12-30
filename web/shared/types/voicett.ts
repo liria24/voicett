@@ -31,6 +31,8 @@ export interface TelemetryRuntimeSnapshot {
     voicevox_loaded_slots: number;
     ojt_running: boolean;
     ojt_rss_mb: number;
+    chibi_running?: boolean;
+    chibi_rss_mb?: number;
 }
 
 export interface TelemetryProviderSummary {
@@ -83,6 +85,7 @@ export interface TelemetryWindowSummary {
     peak_parent_rss_mb: number;
     peak_voicevox_rss_mb: number;
     peak_ojt_rss_mb: number;
+    peak_chibi_rss_mb?: number;
     providers?: Record<string, TelemetryProviderSummary>;
     prewarm?: TelemetryPrewarmSummary;
 }

@@ -22,7 +22,7 @@ export default defineMcpTool({
         readOnlyHint: false,
         destructiveHint: false,
         idempotentHint: true,
-        openWorldHint: false,
+        openWorldHint: true,
     },
     async handler({ id, status }, { event }) {
         const env = getRuntimeEnv(event);

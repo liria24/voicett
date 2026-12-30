@@ -8,7 +8,6 @@ import {
 import type { ForgeProvider, ForgeResponseCache, GitHubProvider, RepoRef } from "vite-hub/forge";
 
 import { createTwoTierCache, getEdgeCache } from "../edge-cache";
-import { isRecord } from "../env";
 import type { FetchLike } from "../http-client";
 import {
     createGitHubUserAgentFetch,
@@ -30,13 +29,6 @@ const installationIdCache = createTwoTierCache<number>({
     namespace: "install-id",
     maxEntries: MAX_AUTH_CACHE_ENTRIES,
     validateValue: (value): value is number => typeof value === "number" && value > 0,
-    parseLegacy: (raw) =>
-        isRecord(raw) &&
-        typeof raw.id === "number" &&
-        raw.id > 0 &&
-        typeof raw.expiresAt === "number"
-            ? { value: raw.id, expiresAt: raw.expiresAt }
-            : null,
 });
 let restConditionalCache: ForgeResponseCache = createRestConditionalCache();
 

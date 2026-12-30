@@ -28,7 +28,51 @@ const emit = defineEmits<{
     hover: [value: T];
 }>();
 
+const HOVER_PREFETCH_DEBOUNCE_MS = 150;
+let hoverTimer: ReturnType<typeof setTimeout> | null = null;
+
+function cancelHoverPrefetch(): void {
+    if (hoverTimer !== null) {
+        clearTimeout(hoverTimer);
+        hoverTimer = null;
+    }
+}
+
+function shouldSkipPrefetch(): boolean {
+    if (typeof navigator === "undefined") {
+        return false;
+    }
+    const nav = navigator as Navigator & { connection?: { saveData?: boolean } };
+    return nav.connection?.saveData === true;
+}
+
+function scheduleHoverPrefetch(value: T, event?: Event): void {
+    if (props.disabled || value === props.modelValue || shouldSkipPrefetch()) {
+        cancelHoverPrefetch();
+        return;
+    }
+    if (
+        typeof PointerEvent !== "undefined" &&
+        event instanceof PointerEvent &&
+        event.pointerType === "touch"
+    ) {
+        return;
+    }
+    cancelHoverPrefetch();
+    hoverTimer = setTimeout(() => {
+        hoverTimer = null;
+        if (!props.disabled && value !== props.modelValue) {
+            emit("hover", value);
+        }
+    }, HOVER_PREFETCH_DEBOUNCE_MS);
+}
+
+onBeforeUnmount(() => {
+    cancelHoverPrefetch();
+});
+
 function handleValueChange(next: string | null): void {
+    cancelHoverPrefetch();
     if (props.disabled || next === null || next === props.modelValue) {
         return;
     }
@@ -69,8 +113,10 @@ function handleValueChange(next: string | null): void {
                               : 'h-7 rounded-[6px] px-2.5 text-[13px]/4',
                       ]
             "
-            @pointerenter="emit('hover', opt.value)"
-            @focus="emit('hover', opt.value)"
+            @pointerenter="scheduleHoverPrefetch(opt.value, $event)"
+            @pointerleave="cancelHoverPrefetch"
+            @focus="scheduleHoverPrefetch(opt.value, $event)"
+            @blur="cancelHoverPrefetch"
         >
             <span
                 v-if="opt.dotClass"

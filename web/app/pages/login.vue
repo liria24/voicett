@@ -8,10 +8,21 @@ useHead({
     },
 });
 
+const DISCORD_SNOWFLAKE_RE = /^\d{17,22}$/;
+
+function hasDiscordOwnerIdentity(sessionUser: unknown): boolean {
+    if (!sessionUser || typeof sessionUser !== "object") {
+        return false;
+    }
+    const raw = (sessionUser as Record<string, unknown>).discordId;
+    return typeof raw === "string" && DISCORD_SNOWFLAKE_RE.test(raw.trim());
+}
+
 const route = useRoute();
-const { signIn, loggedIn, ready, refresh } = useUserSession();
+const { signIn, signOut, loggedIn, ready, refresh, user } = useUserSession();
 
 const loading = ref(false);
+const switchingAccount = ref(false);
 const devLoading = ref(false);
 const previewLoading = ref(false);
 const devAuthAvailable = ref(false);
@@ -25,15 +36,6 @@ const hasOAuthQuery = computed(
 );
 
 const safeRedirectTarget = computed(() => resolveSafeRedirectTarget(route.query.redirect));
-
-if (import.meta.server) {
-    const existing = await refresh();
-    if (existing?.user) {
-        const search = route.fullPath.slice(route.path.length);
-        const target = hasOAuthQuery.value ? `/oauth/consent${search}` : safeRedirectTarget.value;
-        await navigateTo(target, { replace: true });
-    }
-}
 
 const queryErrorMessage = computed<string | null>(() => {
     const raw = route.query.error;
@@ -50,10 +52,22 @@ const queryErrorMessage = computed<string | null>(() => {
     return "Sign-in failed. Try again.";
 });
 
+const hasOwnerSession = computed(() => hasDiscordOwnerIdentity(user.value));
+const isNonOwnerSignedIn = computed(() => ready.value && loggedIn.value && !hasOwnerSession.value);
+
+if (import.meta.server) {
+    const existing = await refresh();
+    if (existing?.user && !queryErrorMessage.value && hasDiscordOwnerIdentity(existing.user)) {
+        const search = route.fullPath.slice(route.path.length);
+        const target = hasOAuthQuery.value ? `/oauth/consent${search}` : safeRedirectTarget.value;
+        await navigateTo(target, { replace: true });
+    }
+}
+
 watch(
-    [ready, loggedIn],
-    async ([isReady, isLoggedIn]) => {
-        if (!import.meta.client || !isReady || !isLoggedIn) {
+    [ready, loggedIn, hasOwnerSession, queryErrorMessage],
+    async ([isReady, isLoggedIn, isOwner, qErr]) => {
+        if (!import.meta.client || !isReady || !isLoggedIn || !isOwner || qErr) {
             return;
         }
         if (hasOAuthQuery.value) {
@@ -78,6 +92,19 @@ if (import.meta.dev && import.meta.client) {
             // Keep local dev bypass hidden if probe fails.
         }
     });
+}
+
+async function signOutCurrentSession(): Promise<void> {
+    switchingAccount.value = true;
+    clientError.value = null;
+    try {
+        await signOut({ redirectTo: "/login" });
+        await refresh();
+    } catch {
+        clientError.value = "Unable to sign out right now. Try again.";
+    } finally {
+        switchingAccount.value = false;
+    }
 }
 
 async function signInWithDevOwner(): Promise<void> {
@@ -135,6 +162,9 @@ async function signInWithDiscord(): Promise<void> {
     loading.value = true;
     clientError.value = null;
     try {
+        if (loggedIn.value && !hasOwnerSession.value) {
+            await signOut();
+        }
         const res = await signIn.social({
             provider: "discord",
             callbackURL: safeRedirectTarget.value,
@@ -186,6 +216,37 @@ async function signInWithDiscord(): Promise<void> {
                     class="mt-6"
                 />
 
+                <div
+                    v-if="isNonOwnerSignedIn"
+                    class="mt-6 rounded-xl border border-neutral-200 bg-neutral-50 p-4 text-[13px]/5 text-neutral-700 dark:border-neutral-800 dark:bg-neutral-900/60 dark:text-neutral-300"
+                >
+                    <p class="font-medium text-neutral-950 dark:text-white">
+                        Signed in as {{ user?.name || "Studio account" }}
+                    </p>
+                    <p class="mt-1 text-[12px]/4 text-neutral-500 dark:text-neutral-400">
+                        This session does not have owner console access. Switch to a Discord owner
+                        account or return to Studio.
+                    </p>
+                    <div class="mt-3 flex flex-wrap gap-2">
+                        <UButton
+                            color="neutral"
+                            variant="outline"
+                            size="sm"
+                            :loading="switchingAccount"
+                            :disabled="loading"
+                            label="Sign out"
+                            @click="signOutCurrentSession"
+                        />
+                        <UButton
+                            to="/studio"
+                            color="neutral"
+                            variant="ghost"
+                            size="sm"
+                            label="Open Studio"
+                        />
+                    </div>
+                </div>
+
                 <UButton
                     v-if="previewAuthAvailable"
                     color="primary"
@@ -194,7 +255,7 @@ async function signInWithDiscord(): Promise<void> {
                     block
                     icon="i-ph-shield-check"
                     :loading="previewLoading"
-                    :disabled="loading || devLoading"
+                    :disabled="loading || devLoading || switchingAccount"
                     label="Continue with Cloudflare Access"
                     class="mt-7 h-10 justify-center text-[14px]"
                     @click="signInWithCloudflareAccess"
@@ -207,8 +268,10 @@ async function signInWithDiscord(): Promise<void> {
                     size="lg"
                     block
                     :loading="loading"
-                    :disabled="devLoading"
-                    label="Continue with Discord"
+                    :disabled="devLoading || switchingAccount"
+                    :label="
+                        isNonOwnerSignedIn ? 'Switch to Discord owner' : 'Continue with Discord'
+                    "
                     class="mt-7 h-10 justify-center text-[14px]"
                     @click="signInWithDiscord"
                 />
@@ -220,7 +283,7 @@ async function signInWithDiscord(): Promise<void> {
                     size="lg"
                     block
                     :loading="devLoading"
-                    :disabled="loading"
+                    :disabled="loading || switchingAccount"
                     label="Continue as local dev owner"
                     class="mt-2.5 h-10 justify-center text-[14px]"
                     @click="signInWithDevOwner"

@@ -2,7 +2,7 @@ import { readEnvString, readOidcBinding } from "./env";
 import type { EnvRecord } from "./env";
 import { cancelResponseBody, fetchWithTimeout } from "./http-client";
 import type { FetchLike } from "./http-client";
-import { audienceMatches, decodeBase64ToBytes, parseJwtSegments } from "./jwt";
+import { audienceMatches, decodeBase64ToBytes, parseJwtExpiryMs, parseJwtSegments } from "./jwt";
 import { normalizePrivateKeyPem } from "./source-control/config";
 import { VoicettApiError } from "./voicett/auth";
 
@@ -48,18 +48,6 @@ function generateJtiHex(): string {
         hex += byte.toString(16).padStart(2, "0");
     }
     return hex;
-}
-
-function parseJwtExpiryMs(token: string): number | null {
-    const parsed = parseJwtSegments(token);
-    if (!parsed) {
-        return null;
-    }
-    const exp = parsed.payload.exp;
-    if (typeof exp === "number" && Number.isFinite(exp)) {
-        return exp * 1000;
-    }
-    return null;
 }
 
 function decodePemPkcs8ToBytes(pem: string): Uint8Array<ArrayBuffer> | null {

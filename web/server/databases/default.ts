@@ -168,6 +168,7 @@ export const securityMonitorState = sqliteTable("security_monitor_state", {
     id: integer("id").primaryKey(),
     baselineInitialized: integer("baseline_initialized").notNull().default(0),
     lastSessionCreatedAtMs: integer("last_session_created_at_ms").notNull().default(0),
+    lastSessionId: text("last_session_id").notNull().default(""),
     lastOauthClientCreatedAtMs: integer("last_oauth_client_created_at_ms").notNull().default(0),
     lastGoPollAt: integer("last_go_poll_at").notNull().default(0),
     lastGoBootId: text("last_go_boot_id"),

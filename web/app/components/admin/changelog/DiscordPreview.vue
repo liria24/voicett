@@ -131,12 +131,13 @@ const collapsibleDesc = computed(() => {
     return truncateCodePoints(headline, 100);
 });
 
+const previewUtcDate = useState<string>("voicett-discord-preview-utc-day", () =>
+    new Date().toISOString().slice(0, 10),
+);
+
 const todayLabel = computed(() => {
-    const now = new Date();
-    const y = now.getUTCFullYear();
-    const m = String(now.getUTCMonth() + 1).padStart(2, "0");
-    const d = String(now.getUTCDate()).padStart(2, "0");
-    return previewLocale.value === "en" ? `${y}-${m}-${d}` : `${y}/${m}/${d}`;
+    const isoDate = previewUtcDate.value;
+    return previewLocale.value === "en" ? isoDate : isoDate.replaceAll("-", "/");
 });
 
 const announceExcerptJa = computed(() => {

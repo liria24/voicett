@@ -9,22 +9,21 @@ import type {
 import type { ChangelogEditorSubmitPayload } from "~/components/admin/changelog/EditorForm.vue";
 import { adminClientCache } from "~/utils/admin-cache";
 import { ADMIN_ENDPOINTS, readAdminResponseError } from "~/utils/admin-resources";
+import type { ChangelogNotice } from "~/utils/changelog-notice";
+import {
+    buildChangelogPublishedNotice,
+    buildChangelogResyncNotice,
+    useChangelogFlashNotice,
+} from "~/utils/changelog-notice";
 
 definePageMeta({
     auth: "user",
 });
 
-interface ChangelogNotice {
-    text: string;
-    url?: string;
-    urlLabel?: string;
-    tone?: "success" | "warning";
-}
-
 const route = useRoute();
 const reqFetch = useRequestFetch();
 const { handleAuthFailure, handleFetchError } = useAdminAuth();
-const flashNotice = useState<ChangelogNotice | null>("admin-changelog-notice", () => null);
+const flashNotice = useChangelogFlashNotice();
 
 const entryId = computed<number | null>(() => {
     const raw = Array.isArray(route.params.id) ? route.params.id[0] : route.params.id;
@@ -101,15 +100,6 @@ const resyncNotice = ref<ChangelogNotice | null>(null);
 const isDirty = ref(false);
 const { leaveModalOpen, navigateWithoutGuard, confirmLeave } = useUnsavedLeaveGuard(isDirty);
 
-function formatSyncWarnings(result: { discord_warning?: string; github_warning?: string }): string {
-    return [
-        result.discord_warning ? `Discord: ${result.discord_warning}` : "",
-        result.github_warning ? `GitHub: ${result.github_warning}` : "",
-    ]
-        .filter(Boolean)
-        .join(" ");
-}
-
 async function handleSubmit(payload: ChangelogEditorSubmitPayload): Promise<void> {
     if (submitting.value || deleting.value || resyncing.value) {
         return;
@@ -137,17 +127,9 @@ async function handleSubmit(payload: ChangelogEditorSubmitPayload): Promise<void
         adminClientCache.clearChangelog();
         formRef.value?.markSaved();
         isDirty.value = false;
-        const warnings = formatSyncWarnings(saved);
         flashNotice.value =
             saved.item.status === "published"
-                ? {
-                      text: warnings
-                          ? `Saved published ${saved.item.version} with external sync notice: ${warnings}`
-                          : `Saved published ${saved.item.version} and refreshed public /changelog & Atom caches.`,
-                      url: `/changelog#${saved.item.version}`,
-                      urlLabel: "Open /changelog",
-                      tone: warnings ? "warning" : "success",
-                  }
+                ? buildChangelogPublishedNotice(saved.item.version, saved, "save")
                 : {
                       text: `Saved changes to ${saved.item.version}.`,
                       tone: "success",
@@ -197,15 +179,7 @@ async function handleResyncExternal(): Promise<void> {
         const result = (await res.json()) as AdminChangelogResyncResponse;
         loadedEntry.value = result.item;
         adminClientCache.clearChangelog();
-        const warnings = formatSyncWarnings(result);
-        resyncNotice.value = {
-            text: warnings
-                ? `Resynced ${result.item.version} with warnings: ${warnings}`
-                : `Resynced ${result.item.version} to Discord #announcements, GitHub Release, and Web caches.`,
-            url: result.item.github_release_url || `/changelog#${result.item.version}`,
-            urlLabel: result.item.github_release_url ? "Open GitHub Release" : "Open /changelog",
-            tone: warnings ? "warning" : "success",
-        };
+        resyncNotice.value = buildChangelogResyncNotice(result.item, result);
     } catch {
         errorMessage.value = "Failed to resync changelog entry externally.";
     } finally {
@@ -317,10 +291,7 @@ async function handleDelete(target: AdminChangelogItem): Promise<void> {
             variant="subtle"
             :icon="resyncNotice.tone === 'warning' ? 'i-ph-warning' : 'i-ph-check-circle'"
             :description="resyncNotice.text"
-            :ui="{
-                root: 'flex-col items-stretch gap-3 md:flex-row md:items-center md:justify-between md:gap-4',
-                actions: 'mt-0 ps-7 md:ps-0 shrink-0',
-            }"
+            orientation="horizontal"
             class="mb-6"
         >
             <template v-if="resyncNotice.url" #actions>

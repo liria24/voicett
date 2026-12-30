@@ -5,6 +5,8 @@ import type {
     FeatureFlagUpdatePayload,
 } from "~~/shared/types/voicett";
 
+import { formatFeatureFlagSummary, isFeatureFlagLive } from "~/utils/feature-flag-status";
+
 const props = withDefaults(
     defineProps<{
         data: AdminFeatureFlagsResponse | null;
@@ -48,31 +50,17 @@ const activeFlag = computed<FeatureFlagItem | null>(
     () => flags.value.find((f) => f.key === selectedKey.value) ?? flags.value[0] ?? null,
 );
 
-function flagSummaryLine(flag: FeatureFlagItem): string {
-    if (!flag.runtime_gate_active) {
-        return "Host gate off";
+const flagSummaryLine = (flag: FeatureFlagItem): string =>
+    formatFeatureFlagSummary(flag, "compact");
+const isFlagLive = (flag: FeatureFlagItem): boolean => isFeatureFlagLive(flag);
+const snapshotNowMs = computed<number | undefined>(() => {
+    const raw = props.data?.timestamp;
+    if (!raw) {
+        return undefined;
     }
-    if (!flag.config.enabled) {
-        return "Paused";
-    }
-    const overrides =
-        Object.keys(flag.config.guild_overrides ?? {}).length +
-        Object.keys(flag.config.user_overrides ?? {}).length;
-    return overrides > 0
-        ? `${flag.config.rollout_percent}% ${flag.config.rollout_scope} · ${overrides} ovr`
-        : `${flag.config.rollout_percent}% ${flag.config.rollout_scope}`;
-}
-
-function isFlagLive(flag: FeatureFlagItem): boolean {
-    if (!flag.runtime_gate_active || !flag.config.enabled) {
-        return false;
-    }
-    return (
-        flag.config.rollout_percent > 0 ||
-        Object.values(flag.config.guild_overrides ?? {}).some(Boolean) ||
-        Object.values(flag.config.user_overrides ?? {}).some(Boolean)
-    );
-}
+    const parsed = Date.parse(raw);
+    return Number.isFinite(parsed) ? parsed : undefined;
+});
 </script>
 
 <template>
@@ -120,6 +108,7 @@ function isFlagLive(flag: FeatureFlagItem): boolean {
                 :saving="props.savingKey === activeFlag.key"
                 :resetting="props.resettingKey === activeFlag.key"
                 :sync-version="props.syncVersion"
+                :snapshot-now-ms="snapshotNowMs"
                 @save="emit('save', activeFlag.key, $event)"
                 @reset="emit('reset', activeFlag.key)"
             />
@@ -240,6 +229,7 @@ function isFlagLive(flag: FeatureFlagItem): boolean {
                 :saving="props.savingKey === activeFlag.key"
                 :resetting="props.resettingKey === activeFlag.key"
                 :sync-version="props.syncVersion"
+                :snapshot-now-ms="snapshotNowMs"
                 @save="emit('save', activeFlag.key, $event)"
                 @reset="emit('reset', activeFlag.key)"
             />

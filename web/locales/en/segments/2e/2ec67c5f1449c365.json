@@ -1,0 +1,10 @@
+{
+  "hash": "2ec67c5f1449c365",
+  "source": "発行された URL を OBS の「ブラウザ」ソースへ貼り付けるだけで音声が再生されます（配信画面への映り込み防止のため既定でマスク表示されます）。",
+  "text": "Paste the generated URL into an OBS Browser Source to play speech audio (masked by default to prevent accidental exposure on stream).",
+  "origin": "human",
+  "review": "edited",
+  "derived": "fresh",
+  "by": "antigravity",
+  "updatedAt": "2026-12-30T06:22:38.589Z"
+}

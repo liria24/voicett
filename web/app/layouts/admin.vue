@@ -23,7 +23,7 @@ function warmChartChunk(): void {
 
 const route = useRoute();
 const { user, signOut } = useUserSession();
-const { badges, activateNavBadges, refreshNavBadges, resetNavBadges } = useAdminNavBadges();
+const { badges, activateNavBadges, resetNavBadges } = useAdminNavBadges();
 
 useHead({
     htmlAttrs: {
@@ -418,18 +418,10 @@ async function handleSignOut(): Promise<void> {
 let idleHandle: number | null = null;
 let fallbackTimer: ReturnType<typeof setTimeout> | null = null;
 
-function handleVisibilityChange(): void {
-    if (typeof document !== "undefined" && !document.hidden) {
-        void refreshNavBadges(false);
-    }
-}
-
 onMounted(() => {
     clientHydrated.value = true;
     activateNavBadges();
-    void refreshNavBadges(false);
     if (typeof document !== "undefined") {
-        document.addEventListener("visibilitychange", handleVisibilityChange);
         document.addEventListener("keydown", handleGlobalKeyDown);
     }
     if (chartChunkWarmed || typeof window === "undefined") {
@@ -451,7 +443,6 @@ onMounted(() => {
 onBeforeUnmount(() => {
     cancelAdminRoutePrefetch();
     if (typeof document !== "undefined") {
-        document.removeEventListener("visibilitychange", handleVisibilityChange);
         document.removeEventListener("keydown", handleGlobalKeyDown);
     }
     if (

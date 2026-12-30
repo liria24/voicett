@@ -41,7 +41,7 @@ export default defineMcpTool({
         readOnlyHint: false,
         destructiveHint: false,
         idempotentHint: true,
-        openWorldHint: false,
+        openWorldHint: true,
     },
     async handler({ reset, status, activity_type, activity_text }, { event, caller }) {
         const env = getRuntimeEnv(event);

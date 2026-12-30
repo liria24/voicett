@@ -113,6 +113,25 @@ function executeConfirmed(): void {
         emit("remove", action.sessionId);
     }
 }
+
+function handleFlagChange(event: Event, kind: "caption" | "credit", sess: StudioSession): void {
+    const input = event.target as HTMLInputElement | null;
+    if (!input) {
+        return;
+    }
+    const nextValue = input.checked;
+    const currentValue = kind === "caption" ? sess.caption_enabled : sess.credit_badge_enabled;
+    // Revert DOM checkbox immediately so failed PATCHes never leave UI out of sync with server state.
+    input.checked = currentValue;
+    if (props.busy || nextValue === currentValue) {
+        return;
+    }
+    if (kind === "caption") {
+        emit("toggleCaption", sess.session_id, nextValue);
+    } else {
+        emit("toggleCreditBadge", sess.session_id, nextValue);
+    }
+}
 </script>
 
 <template>
@@ -280,13 +299,7 @@ function executeConfirmed(): void {
                             :checked="sess.caption_enabled"
                             :disabled="busy"
                             class="h-4 w-4 accent-(--pub-ink)"
-                            @change="
-                                emit(
-                                    'toggleCaption',
-                                    sess.session_id,
-                                    ($event.target as HTMLInputElement).checked,
-                                )
-                            "
+                            @change="handleFlagChange($event, 'caption', sess)"
                         />
                         <span>{{ t`画面に読み上げ字幕を表示` }}</span>
                     </label>
@@ -296,13 +309,7 @@ function executeConfirmed(): void {
                             :checked="sess.credit_badge_enabled"
                             :disabled="busy"
                             class="h-4 w-4 accent-(--pub-ink)"
-                            @change="
-                                emit(
-                                    'toggleCreditBadge',
-                                    sess.session_id,
-                                    ($event.target as HTMLInputElement).checked,
-                                )
-                            "
+                            @change="handleFlagChange($event, 'credit', sess)"
                         />
                         <span>{{ t`OBS 画面に音声クレジット表記を表示` }}</span>
                     </label>

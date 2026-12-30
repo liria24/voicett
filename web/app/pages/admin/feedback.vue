@@ -418,6 +418,15 @@ const emptyMessage = computed(() => {
     return "No feedback submissions yet. Users can send reports with /feedback in Discord.";
 });
 
+const snapshotNowMs = computed<number | undefined>(() => {
+    const raw = data.value?.timestamp;
+    if (!raw) {
+        return undefined;
+    }
+    const parsed = Date.parse(raw);
+    return Number.isFinite(parsed) ? parsed : undefined;
+});
+
 const filterTabs = computed<Array<{ id: FeedbackFilter; label: string; count: string }>>(() => [
     { id: "open", label: "Open", count: data.value ? formatNumber(counts.value.open) : "-" },
     {
@@ -438,42 +447,22 @@ const filterTabs = computed<Array<{ id: FeedbackFilter; label: string; count: st
         :flush="true"
         @refresh="loadFeedback(selectedFilter, true)"
     >
-        <div
-            v-if="errorMessage"
-            role="alert"
-            class="flex items-start gap-3 border-b border-neutral-200 bg-neutral-50/70 px-4 py-3 text-[13px]/5 text-neutral-900 sm:px-6 dark:border-neutral-800 dark:bg-neutral-900/50 dark:text-neutral-100"
-        >
-            <UIcon
-                name="i-ph-warning-circle"
-                class="mt-0.5 size-4 shrink-0 text-rose-600 dark:text-rose-400"
-            />
-            <span class="min-w-0 flex-1">{{ errorMessage }}</span>
-        </div>
+        <AdminFlushBanner v-if="errorMessage" tone="error" :description="errorMessage" />
 
-        <div
-            v-if="bannerNotice"
-            role="status"
-            class="flex flex-wrap items-center justify-between gap-3 border-b border-neutral-200 bg-neutral-50/70 px-4 py-3 text-[13px]/5 text-neutral-900 sm:px-6 dark:border-neutral-800 dark:bg-neutral-900/50 dark:text-neutral-100"
-        >
-            <div class="flex min-w-0 items-start gap-2.5">
-                <UIcon
-                    name="i-ph-check-circle"
-                    class="mt-0.5 size-4 shrink-0 text-emerald-600 dark:text-emerald-400"
+        <AdminFlushBanner v-if="bannerNotice" tone="success" :description="bannerNotice.text">
+            <template v-if="bannerNotice.url" #actions>
+                <UButton
+                    :to="bannerNotice.url"
+                    target="_blank"
+                    external
+                    color="neutral"
+                    variant="outline"
+                    size="xs"
+                    trailing-icon="i-ph-arrow-up-right"
+                    label="Open on GitHub"
                 />
-                <span class="min-w-0">{{ bannerNotice.text }}</span>
-            </div>
-            <UButton
-                v-if="bannerNotice.url"
-                :to="bannerNotice.url"
-                target="_blank"
-                external
-                color="neutral"
-                variant="outline"
-                size="xs"
-                trailing-icon="i-ph-arrow-up-right"
-                label="Open on GitHub"
-            />
-        </div>
+            </template>
+        </AdminFlushBanner>
 
         <AdminTabbedCard
             :model-value="selectedFilter"
@@ -514,6 +503,7 @@ const filterTabs = computed<Array<{ id: FeedbackFilter; label: string; count: st
                 :issue-creation-enabled="issueCreationEnabled"
                 :updating-ids="updatingIds.busy.value"
                 :time-zone="timeZone"
+                :snapshot-now-ms="snapshotNowMs"
                 @create-issue="openCreateIssueModal($event)"
                 @toggle-status="toggleStatus($event)"
             />

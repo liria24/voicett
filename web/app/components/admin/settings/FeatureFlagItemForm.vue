@@ -8,6 +8,8 @@ import type {
 } from "~~/shared/types/voicett";
 import { formatRelativeTime } from "~~/shared/utils/format";
 
+import { formatFeatureFlagSummary, isFeatureFlagLive } from "~/utils/feature-flag-status";
+
 const SNOWFLAKE_RE = /^\d{17,20}$/;
 const MAX_OVERRIDES_PER_SCOPE = 100;
 const ROLLOUT_PRESETS = [0, 10, 25, 50, 100] as const;
@@ -48,6 +50,7 @@ const props = defineProps<{
     saving: boolean;
     resetting: boolean;
     syncVersion: number;
+    snapshotNowMs?: number;
 }>();
 
 const emit = defineEmits<{
@@ -144,40 +147,9 @@ const canSave = computed(
 
 const canReset = computed(() => !props.flag.is_default && !isBusy.value);
 
-const liveStatusLabel = computed(() => {
-    const cfg = props.flag.config;
-    if (!props.flag.runtime_gate_active) {
-        return "Host gate off";
-    }
-    if (!cfg.enabled) {
-        return "Paused";
-    }
-    const overrideCount =
-        Object.keys(cfg.guild_overrides ?? {}).length +
-        Object.keys(cfg.user_overrides ?? {}).length;
-    if (cfg.rollout_percent === 0 && overrideCount === 0) {
-        return "0% rollout";
-    }
-    const parts = [`${cfg.rollout_percent}% ${cfg.rollout_scope}`];
-    if (overrideCount > 0) {
-        parts.push(`${overrideCount} override${overrideCount === 1 ? "" : "s"}`);
-    }
-    return parts.join(" · ");
-});
+const liveStatusLabel = computed(() => formatFeatureFlagSummary(props.flag, "detailed"));
 
-const isLiveActive = computed(() => {
-    const cfg = props.flag.config;
-    if (!props.flag.runtime_gate_active || !cfg.enabled) {
-        return false;
-    }
-    if (cfg.rollout_percent > 0) {
-        return true;
-    }
-    return (
-        Object.values(cfg.guild_overrides ?? {}).some(Boolean) ||
-        Object.values(cfg.user_overrides ?? {}).some(Boolean)
-    );
-});
+const isLiveActive = computed(() => isFeatureFlagLive(props.flag));
 
 /**
  * Sorted by runtime evaluation precedence: User overrides first, then Guild overrides.
@@ -548,7 +520,7 @@ watch([() => props.flag, () => props.syncVersion], ([nextFlag, nextSync], [, pre
                     v-if="flag.updated_at"
                     class="hidden text-[12px]/4 text-neutral-500 sm:inline dark:text-neutral-400"
                 >
-                    Updated {{ formatRelativeTime(flag.updated_at) }}
+                    Updated {{ formatRelativeTime(flag.updated_at, snapshotNowMs) }}
                 </span>
                 <span
                     v-else

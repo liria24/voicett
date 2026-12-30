@@ -1,12 +1,8 @@
 <script setup lang="ts" generic="T extends string">
 import { Tabs, TabsList, TabsPanel, TabsTab } from "@ui-sdk/vue/tabs";
+import type { AdminTabItem } from "~~/shared/types/dashboard";
 
-export interface AdminTabItem<V extends string = string> {
-    id: V;
-    label: string;
-    count?: number | string | null;
-    dotClass?: string;
-}
+export type { AdminTabItem };
 
 const props = withDefaults(
     defineProps<{

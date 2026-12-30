@@ -60,6 +60,14 @@ export default defineMcpTool({
                     `Issue creation blocked by DLP rules (${result.hits.join(", ")}). Remove sensitive credentials or external tracking images first.`,
                 );
             }
+            if (result.status === "prompt_injection_blocked") {
+                throw new McpToolError(
+                    `Feedback #${feedback_id} was flagged for indirect prompt injection (${result.riskLevel}: ${result.signals.join(", ")}) and cannot be converted to a GitHub issue via MCP. Review it manually in /admin/feedback.`,
+                );
+            }
+            if (result.status === "feedback_verification_failed") {
+                throw new McpToolError(result.reason);
+            }
             if (result.status === "already_linked") {
                 return {
                     linked_issue: result.linkedIssue,

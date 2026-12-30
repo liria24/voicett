@@ -142,6 +142,7 @@ export function emptyMonitorState(): SecurityMonitorStateRow {
     return {
         baseline_initialized: 0,
         last_session_created_at_ms: 0,
+        last_session_id: "",
         last_oauth_client_created_at_ms: 0,
         last_go_poll_at: 0,
         last_go_boot_id: null,
@@ -164,6 +165,7 @@ export function normalizeMonitorStateRow(
     return {
         baseline_initialized: Number(row.baselineInitialized ?? 0),
         last_session_created_at_ms: Number(row.lastSessionCreatedAtMs ?? 0),
+        last_session_id: typeof row.lastSessionId === "string" ? row.lastSessionId : "",
         last_oauth_client_created_at_ms: Number(row.lastOauthClientCreatedAtMs ?? 0),
         last_go_poll_at: Number(row.lastGoPollAt ?? 0),
         last_go_boot_id: row.lastGoBootId ?? null,

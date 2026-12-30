@@ -4,6 +4,7 @@ import type { SecurityIncidentCounts } from "~~/shared/types/security";
 import { adminClientCache } from "~/utils/admin-cache";
 
 const BADGE_CACHE_TTL_MS = 60_000;
+const BADGE_FAILURE_COOLDOWN_MS = 30_000;
 
 export interface AdminNavBadgesState {
     feedbackOpen: number;
@@ -15,6 +16,7 @@ export interface AdminNavBadgesState {
 let feedbackRevision = 0;
 let securityRevision = 0;
 let clientMounted = false;
+let lastFailedAt = 0;
 let pendingFeedbackOpen: number | null = null;
 let pendingSecurityCounts: SecurityIncidentCounts | null = null;
 
@@ -33,6 +35,7 @@ export function resetNavBadgesInternalsForTest(): void {
     feedbackRevision = 0;
     securityRevision = 0;
     clientMounted = false;
+    lastFailedAt = 0;
     pendingFeedbackOpen = null;
     pendingSecurityCounts = null;
 }
@@ -109,6 +112,7 @@ export function useAdminNavBadges() {
     function resetNavBadges(): void {
         feedbackRevision++;
         securityRevision++;
+        lastFailedAt = 0;
         pendingFeedbackOpen = null;
         pendingSecurityCounts = null;
         badges.value = {
@@ -124,12 +128,13 @@ export function useAdminNavBadges() {
             return;
         }
         const now = Date.now();
-        if (
-            !force &&
-            badges.value.fetchedAt > 0 &&
-            now - badges.value.fetchedAt < BADGE_CACHE_TTL_MS
-        ) {
-            return;
+        if (!force) {
+            if (badges.value.fetchedAt > 0 && now - badges.value.fetchedAt < BADGE_CACHE_TTL_MS) {
+                return;
+            }
+            if (lastFailedAt > 0 && now - lastFailedAt < BADGE_FAILURE_COOLDOWN_MS) {
+                return;
+            }
         }
 
         const fbRev = feedbackRevision;
@@ -147,6 +152,7 @@ export function useAdminNavBadges() {
                         return null;
                     }
                     if (!res.ok) {
+                        lastFailedAt = Date.now();
                         return null;
                     }
                     return (await res.json()) as AdminNavBadgesResponse;
@@ -169,6 +175,12 @@ export function useAdminNavBadges() {
                 typeof feedbackOpen === "number" &&
                 typeof securityOpen === "number";
 
+            if (bothFresh) {
+                lastFailedAt = 0;
+            } else if (feedbackOpen === null || securityOpen === null) {
+                lastFailedAt = Date.now();
+            }
+
             const next: AdminNavBadgesState = {
                 ...badges.value,
                 fetchedAt: bothFresh ? Date.now() : badges.value.fetchedAt,
@@ -185,6 +197,7 @@ export function useAdminNavBadges() {
             }
             badges.value = next;
         } catch {
+            lastFailedAt = Date.now();
             // Keep previously known badge counts on transient network errors.
         }
     }

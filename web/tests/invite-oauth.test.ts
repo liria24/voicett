@@ -97,19 +97,23 @@ describe("Discord invite OAuth & domain-agnostic origin", () => {
         const cookieHeader = `other=1; ${INVITE_STATE_COOKIE_NAME}=abc.123.sig; path=/`;
         expect(parseCookieValue(cookieHeader, INVITE_STATE_COOKIE_NAME)).toBe("abc.123.sig");
 
-        const mockFetch: FetchLike = async () =>
-            new Response(
+        let capturedUserAgent: string | null = null;
+        const mockFetch: FetchLike = async (_url, init) => {
+            capturedUserAgent = new Headers(init?.headers).get("User-Agent");
+            return new Response(
                 JSON.stringify({
                     guild: { id: "987654321098765432", name: "Voice Lounge", icon: "a_hash" },
                 }),
                 { status: 200 },
             );
+        };
         const guild = await exchangeDiscordInviteCode(
             env,
             "oauth-code",
             "https://voicett.liria.me/invite/callback",
             mockFetch,
         );
+        expect(capturedUserAgent).toContain("voicett-web/");
         expect(guild?.id).toBe("987654321098765432");
         expect(guild?.name).toBe("Voice Lounge");
         expect(guild?.iconUrl).toContain("/icons/987654321098765432/a_hash.png");

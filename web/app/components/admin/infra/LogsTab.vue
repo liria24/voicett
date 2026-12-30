@@ -375,7 +375,7 @@ function buildHttpDetailFields(row: InfraHttpLogEntry): HttpDetailField[] {
                         color="neutral"
                         :variant="liveEnabled ? 'solid' : 'outline'"
                         size="sm"
-                        :disabled="!canLiveStream"
+                        :disabled="!canLiveStream && !liveEnabled"
                         :aria-pressed="liveEnabled"
                         @click="emit('toggleLive', !liveEnabled)"
                     >

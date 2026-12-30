@@ -4,6 +4,9 @@ import type { SecurityIncidentSeverity } from "../../../shared/types/security";
 import { securityKnownOrigins } from "../../databases/default";
 import { executeD1QueryBatch } from "../d1";
 import type { D1DatabaseLike, VoicettDatabase } from "../d1";
+import type { EnvRecord } from "../env";
+import type { FetchLike } from "../http-client";
+import { resolveBotOwnerIds } from "../owner";
 import { knownOriginBatchKey, observeKnownOriginsBatch } from "../security-store";
 import type {
     BatchOriginObservationInput,
@@ -23,18 +26,10 @@ const RATE_LIMIT_SCAN_LIMIT = 50;
 const AUTH_SCAN_BATCH_LIMIT = 50;
 const AUTH_SAME_MS_EXTRA_PAGES = 5;
 
-interface SessionBoundaryCursor {
-    ms: number;
-    ids: Set<string>;
-    saturated: boolean;
-    lastId: string;
-}
-
-const sessionBoundaryCursors = new WeakMap<D1DatabaseLike, SessionBoundaryCursor>();
-
 interface SessionRow {
     id: string;
     user_id: string;
+    discord_id: string;
     ip_address: string | null;
     user_agent: string | null;
     created_at: number | null;
@@ -131,42 +126,32 @@ function parseRedirectUris(raw: string): string[] {
 async function queryBetterAuthBatch(
     db: D1DatabaseLike,
     state: SecurityMonitorStateRow,
-    prevBoundary: SessionBoundaryCursor | undefined,
     nowMs: number,
 ): Promise<{
     sessions: SessionRow[];
     clients: OAuthClientRow[];
     rateLimits: RateLimitRow[];
 } | null> {
-    const useCompositeCursor =
-        prevBoundary !== undefined &&
-        prevBoundary.saturated &&
-        prevBoundary.ms === state.last_session_created_at_ms;
-
-    const sessionStmt = useCompositeCursor
-        ? db
-              .prepare(
-                  `SELECT id, user_id, ip_address, user_agent, created_at
-                   FROM session
-                   WHERE created_at > ? OR (created_at = ? AND id > ?)
-                   ORDER BY created_at ASC, id ASC
-                   LIMIT ?`,
-              )
-              .bind(
-                  state.last_session_created_at_ms,
-                  state.last_session_created_at_ms,
-                  prevBoundary.lastId,
-                  AUTH_SCAN_BATCH_LIMIT,
-              )
-        : db
-              .prepare(
-                  `SELECT id, user_id, ip_address, user_agent, created_at
-                   FROM session
-                   WHERE created_at >= ? OR created_at IS NULL
-                   ORDER BY COALESCE(created_at, 0) ASC, id ASC
-                   LIMIT ?`,
-              )
-              .bind(state.last_session_created_at_ms, AUTH_SCAN_BATCH_LIMIT);
+    // Only scan Discord-linked accounts (Studio Twitch/Google broadcasters have discord_id = NULL)
+    // and use the persisted composite cursor `(last_session_created_at_ms, last_session_id)` so
+    // isolate cold starts never re-scan boundary sessions and SQLite can use (created_at, id).
+    const sessionStmt = db
+        .prepare(
+            `SELECT s.id, s.user_id, u.discord_id, s.ip_address, s.user_agent, s.created_at
+             FROM session s
+             INNER JOIN user u ON u.id = s.user_id
+             WHERE u.discord_id IS NOT NULL
+               AND TRIM(u.discord_id) != ''
+               AND (s.created_at > ? OR (s.created_at = ? AND s.id > ?))
+             ORDER BY s.created_at ASC, s.id ASC
+             LIMIT ?`,
+        )
+        .bind(
+            state.last_session_created_at_ms,
+            state.last_session_created_at_ms,
+            state.last_session_id,
+            AUTH_SCAN_BATCH_LIMIT,
+        );
 
     // Handle same-ms ties and NULL timestamps safely by excluding already-observed client_ids.
     const clientStmt = db
@@ -256,10 +241,14 @@ async function drainSameMsSessionTies(
         try {
             const extra = await db
                 .prepare(
-                    `SELECT id, user_id, ip_address, user_agent, created_at
-                     FROM session
-                     WHERE created_at = ? AND id > ?
-                     ORDER BY id ASC
+                    `SELECT s.id, s.user_id, u.discord_id, s.ip_address, s.user_agent, s.created_at
+                     FROM session s
+                     INNER JOIN user u ON u.id = s.user_id
+                     WHERE u.discord_id IS NOT NULL
+                       AND TRIM(u.discord_id) != ''
+                       AND s.created_at = ?
+                       AND s.id > ?
+                     ORDER BY s.id ASC
                      LIMIT ?`,
                 )
                 .bind(tieMs, afterId, AUTH_SCAN_BATCH_LIMIT)
@@ -283,65 +272,23 @@ async function drainSameMsSessionTies(
     return false;
 }
 
-function advanceSessionBoundaryCursor(
-    db: D1DatabaseLike,
+function advanceSessionCursor(
     state: SecurityMonitorStateRow,
-    prevBoundary: SessionBoundaryCursor | undefined,
     sessions: readonly SessionRow[],
-    sameMsSaturated: boolean,
-): { newSessions: SessionRow[]; changed: boolean } {
-    const boundaryIds =
-        prevBoundary && prevBoundary.ms === state.last_session_created_at_ms
-            ? prevBoundary.ids
-            : null;
-    const newSessions = sessions.filter((sess) => {
-        const createdMs = toSafeCreatedMs(sess.created_at);
-        return !(
-            boundaryIds &&
-            createdMs === state.last_session_created_at_ms &&
-            boundaryIds.has(sess.id)
-        );
-    });
-
+): boolean {
     let changed = false;
-    let nextBoundaryMs = state.last_session_created_at_ms;
-    const nextBoundaryIds = new Set<string>(
-        prevBoundary && prevBoundary.ms === state.last_session_created_at_ms
-            ? prevBoundary.ids
-            : [],
-    );
-    let nextLastId =
-        prevBoundary && prevBoundary.ms === state.last_session_created_at_ms
-            ? prevBoundary.lastId
-            : "";
-
-    for (const sess of newSessions) {
+    for (const sess of sessions) {
         const createdMs = toSafeCreatedMs(sess.created_at);
-        if (createdMs > nextBoundaryMs) {
-            nextBoundaryMs = createdMs;
-            nextBoundaryIds.clear();
-            nextBoundaryIds.add(sess.id);
-            nextLastId = sess.id;
+        if (
+            createdMs > state.last_session_created_at_ms ||
+            (createdMs === state.last_session_created_at_ms && sess.id > state.last_session_id)
+        ) {
+            state.last_session_created_at_ms = createdMs;
+            state.last_session_id = sess.id;
             changed = true;
-        } else if (createdMs === nextBoundaryMs) {
-            nextBoundaryIds.add(sess.id);
-            if (sess.id > nextLastId) {
-                nextLastId = sess.id;
-            }
         }
     }
-    if (nextBoundaryMs > state.last_session_created_at_ms) {
-        state.last_session_created_at_ms = nextBoundaryMs;
-    }
-    if (newSessions.length > 0) {
-        sessionBoundaryCursors.set(db, {
-            ms: state.last_session_created_at_ms,
-            ids: nextBoundaryIds,
-            saturated: sameMsSaturated || nextBoundaryIds.size >= AUTH_SCAN_BATCH_LIMIT,
-            lastId: nextLastId,
-        });
-    }
-    return { newSessions, changed };
+    return changed;
 }
 
 async function alertUnrecognizedAuthOrigins(
@@ -472,6 +419,12 @@ async function alertAuthRateLimitSpikes(
     }
 }
 
+export interface CheckBetterAuthOptions {
+    env?: EnvRecord;
+    fetchImpl?: FetchLike;
+    waitUntil?: (promise: Promise<unknown>) => void;
+}
+
 export async function checkBetterAuthTables(
     db: D1DatabaseLike,
     appDb: VoicettDatabase,
@@ -479,10 +432,10 @@ export async function checkBetterAuthTables(
     nowMs: number,
     nowSec: number,
     trigger: TriggerFn,
+    options?: CheckBetterAuthOptions,
 ): Promise<boolean> {
     const isBootstrap = state.baseline_initialized === 0;
-    const prevBoundary = sessionBoundaryCursors.get(db);
-    const batch = await queryBetterAuthBatch(db, state, prevBoundary, nowMs);
+    const batch = await queryBetterAuthBatch(db, state, nowMs);
     if (!batch) {
         return false;
     }
@@ -492,22 +445,48 @@ export async function checkBetterAuthTables(
     const initialClientBatchFull = clients.length >= AUTH_SCAN_BATCH_LIMIT;
     const sameMsSaturated = await drainSameMsSessionTies(db, sessions);
 
+    // Filter Discord-linked sessions against the authoritative Bot Owner set only when at least
+    // one new Discord session exists (zero extra API calls during idle minutes).
+    // Resolve owners BEFORE advancing the persisted session cursor or finalizing bootstrap so a
+    // transient Go API outage (when OWNER_USER_IDS is unset) never permanently drops owner alerts.
+    let ownerSessions: SessionRow[] = [];
+    let ownerResolutionUnavailable = false;
+    if (sessions.length > 0) {
+        if (!options?.env) {
+            ownerResolutionUnavailable = true;
+        } else {
+            const resolvedOwners = await resolveBotOwnerIds(options.env, {
+                nowMs,
+                fetchImpl: options.fetchImpl,
+                waitUntil: options.waitUntil,
+            });
+            if (resolvedOwners.source === "fallback" && resolvedOwners.ids.size === 0) {
+                ownerResolutionUnavailable = true;
+            } else {
+                ownerSessions = sessions.filter((sess) =>
+                    resolvedOwners.ids.has(sess.discord_id.trim()),
+                );
+            }
+        }
+    }
+
     let changed = false;
-    // Only finalize bootstrap once all pre-existing history fits within the batch limit.
-    if (isBootstrap && !initialSessionBatchFull && !initialClientBatchFull) {
+    // Only finalize bootstrap once all pre-existing history fits within the batch limit
+    // and owner resolution succeeded for any discovered Discord sessions.
+    if (
+        isBootstrap &&
+        !ownerResolutionUnavailable &&
+        !initialSessionBatchFull &&
+        !initialClientBatchFull &&
+        !sameMsSaturated
+    ) {
         state.baseline_initialized = 1;
         changed = true;
     }
 
-    const cursorRes = advanceSessionBoundaryCursor(
-        db,
-        state,
-        prevBoundary,
-        sessions,
-        sameMsSaturated,
-    );
-    changed = changed || cursorRes.changed;
-    const { newSessions } = cursorRes;
+    if (!ownerResolutionUnavailable && advanceSessionCursor(state, sessions)) {
+        changed = true;
+    }
 
     for (const client of clients) {
         const createdMs = toSafeCreatedMs(client.created_at);
@@ -519,7 +498,7 @@ export async function checkBetterAuthTables(
 
     // Batch & deduplicate all security_known_origins observations into a single D1 round-trip.
     const batchInputs: BatchOriginObservationInput[] = [];
-    for (const sess of newSessions) {
+    for (const sess of ownerSessions) {
         const ip = sess.ip_address?.trim();
         const ua = sess.user_agent?.trim();
         if (ip) {
@@ -556,7 +535,7 @@ export async function checkBetterAuthTables(
 
     const originResults = await observeKnownOriginsBatch(appDb, batchInputs);
     if (!isBootstrap) {
-        await alertUnrecognizedAuthOrigins(newSessions, clients, originResults, trigger);
+        await alertUnrecognizedAuthOrigins(ownerSessions, clients, originResults, trigger);
     }
     await alertAuthRateLimitSpikes(appDb, rateLimits, trigger);
     return changed;

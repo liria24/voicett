@@ -133,11 +133,15 @@ describe("useAdminNavBadges", () => {
             expect(api.badges.value.securityOpenHighPlus).toBe(1);
             expect(api.badges.value.fetchedAt).toBe(0);
 
-            // Because fetchedAt was not stamped on partial outage, a non-forced refresh retries immediately.
+            // F-SPEC-2: Within the 30s failure cooldown, a non-forced refresh is suppressed.
+            await api.refreshNavBadges(false);
+            expect(fetchSpy).toHaveBeenCalledTimes(1);
+
+            // A forced refresh bypasses cooldown and handles 401 by resetting badges.
             fetchSpy.mockResolvedValueOnce(
                 new Response(JSON.stringify({ error: "unauthorized" }), { status: 401 }),
             );
-            await api.refreshNavBadges(false);
+            await api.refreshNavBadges(true);
             expect(fetchSpy).toHaveBeenCalledTimes(2);
             expect(api.badges.value.feedbackOpen).toBe(0);
             expect(api.badges.value.securityOpen).toBe(0);
@@ -151,7 +155,7 @@ describe("useAdminNavBadges", () => {
                         resolveSignOutRace = resolve;
                     }),
             );
-            const inFlight = api.refreshNavBadges(false);
+            const inFlight = api.refreshNavBadges(true);
             api.resetNavBadges();
             resolveSignOutRace(
                 new Response(

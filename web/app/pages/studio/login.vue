@@ -12,6 +12,21 @@ const { signIn, loggedIn, ready, refresh } = useUserSession();
 const busyProvider = ref<"twitch" | "google" | null>(null);
 const clientError = ref<string | null>(null);
 
+const queryErrorMessage = computed<string | null>(() => {
+    const raw = route.query.error;
+    const code = typeof raw === "string" ? raw.trim().toLowerCase() : "";
+    if (!code) {
+        return null;
+    }
+    if (code === "access_denied") {
+        return t`ログインがキャンセルされました。もう一度お試しください。`;
+    }
+    if (code === "session_expired") {
+        return t`セッションの有効期限が切れました。再度ログインしてください。`;
+    }
+    return t`ログインを完了できませんでした。しばらくしてから再度お試しください。`;
+});
+
 if (import.meta.server) {
     const cacheControl = useResponseHeader("Cache-Control");
     const referrerPolicy = useResponseHeader("Referrer-Policy");
@@ -23,7 +38,7 @@ if (import.meta.server) {
     vary.value = "Accept-Language, Cookie";
 
     const existing = await refresh();
-    if (existing?.user) {
+    if (existing?.user && !queryErrorMessage.value) {
         await navigateTo("/studio", { replace: true });
     }
 }
@@ -44,22 +59,10 @@ useHead({
     ],
 });
 
-const queryErrorMessage = computed<string | null>(() => {
-    const raw = route.query.error;
-    const code = typeof raw === "string" ? raw.trim().toLowerCase() : "";
-    if (!code) {
-        return null;
-    }
-    if (code === "access_denied") {
-        return t`ログインがキャンセルされました。もう一度お試しください。`;
-    }
-    return t`ログインを完了できませんでした。しばらくしてから再度お試しください。`;
-});
-
 watch(
-    [ready, loggedIn],
-    async ([isReady, isLoggedIn]) => {
-        if (!import.meta.client || !isReady || !isLoggedIn) {
+    [ready, loggedIn, queryErrorMessage],
+    async ([isReady, isLoggedIn, qErr]) => {
+        if (!import.meta.client || !isReady || !isLoggedIn || qErr) {
             return;
         }
         await navigateTo("/studio", { replace: true });

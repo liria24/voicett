@@ -43,6 +43,14 @@ const emit = defineEmits<{
 }>();
 
 const { timeZone } = useAdminTimeZone();
+const snapshotNowMs = computed<number | undefined>(() => {
+    const raw = props.data?.timestamp;
+    if (!raw) {
+        return undefined;
+    }
+    const parsed = Date.parse(raw);
+    return Number.isFinite(parsed) ? parsed : undefined;
+});
 
 const webhookInput = ref("");
 const showWebhook = ref(false);
@@ -622,7 +630,7 @@ function handleDiscardSeverity(): void {
                             >
                                 {{
                                     props.data.last_test_at
-                                        ? formatRelativeTime(props.data.last_test_at)
+                                        ? formatRelativeTime(props.data.last_test_at, snapshotNowMs)
                                         : "Never"
                                 }}
                             </dd>

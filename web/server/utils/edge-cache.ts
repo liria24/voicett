@@ -168,8 +168,6 @@ export interface TwoTierCacheOptions<T> {
     namespace: string;
     maxEntries: number;
     validateValue?: (value: unknown) => value is T;
-    /** Optional fallback parser for legacy unwrapped Edge Cache payloads during rolling deploys. */
-    parseLegacy?: (raw: unknown, nowMs: number) => { value: T; expiresAt: number } | null;
 }
 
 export interface TwoTierCache<T> {
@@ -274,13 +272,6 @@ export function createTwoTierCache<T>(options: TwoTierCacheOptions<T>): TwoTierC
                         return value;
                     }
                     return null;
-                }
-                if (options.parseLegacy) {
-                    const legacy = options.parseLegacy(raw, nowMs);
-                    if (legacy && legacy.expiresAt > nowMs) {
-                        storeMemory(key, legacy.value, legacy.expiresAt, nowMs);
-                        return legacy.value;
-                    }
                 }
             } catch {
                 // Fall through to live fetch on Edge Cache read errors.

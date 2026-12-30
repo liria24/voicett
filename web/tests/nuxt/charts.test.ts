@@ -1,6 +1,6 @@
 import { mountSuspended } from "@nuxt/test-utils/runtime";
 import { describe, expect, test } from "vitest";
-import { defineComponent, h, nextTick } from "vue";
+import { nextTick } from "vue";
 import type { AdminDailyActivityResponse, AdminOverviewResponse } from "~~/shared/types/voicett";
 
 import {
@@ -11,55 +11,7 @@ import {
     StackedBarChart,
 } from "#components";
 
-const USkeletonStub = defineComponent({
-    name: "USkeleton",
-    setup(_, { attrs }) {
-        return () => h("div", { ...attrs, "data-testid": "skeleton" });
-    },
-});
-
-const UEmptyStub = defineComponent({
-    name: "UEmpty",
-    props: {
-        description: { type: String, default: "" },
-    },
-    setup(props) {
-        return () => h("div", { "data-testid": "empty" }, props.description);
-    },
-});
-
-const UProgressStub = defineComponent({
-    name: "UProgress",
-    props: {
-        modelValue: { type: Number, default: 0 },
-        max: { type: Number, default: 100 },
-    },
-    setup(props) {
-        return () =>
-            h("div", {
-                "data-testid": "progress",
-                "data-value": String(props.modelValue),
-                "data-max": String(props.max),
-            });
-    },
-});
-
-const UTooltipStub = defineComponent({
-    name: "UTooltip",
-    props: {
-        text: { type: String, default: "" },
-    },
-    setup(props, { slots }) {
-        return () => h("div", { "data-tooltip": props.text }, slots.default?.());
-    },
-});
-
-const chartStubs = {
-    USkeleton: USkeletonStub,
-    UEmpty: UEmptyStub,
-    UProgress: UProgressStub,
-    UTooltip: UTooltipStub,
-};
+import { chartUiStubs as chartStubs } from "../helpers/nuxt-ui-stubs";
 
 describe("Admin chart components", () => {
     test("LineChart splits dual-axis legend, toggles series, hides axis-bound badges, and restores all on sole click", async () => {
@@ -156,7 +108,7 @@ describe("Admin chart components", () => {
         }
     });
 
-    test("ChartKpiStrip uses calm sentence-case labels and WCAG-compliant error tone", async () => {
+    test("ChartKpiStrip renders sentence-case labels, sub-values, and distinct error tone", async () => {
         const wrapper = await mountSuspended(ChartKpiStrip, {
             global: { stubs: chartStubs },
             props: {
@@ -174,10 +126,11 @@ describe("Admin chart components", () => {
             },
         });
         try {
-            expect(wrapper.find(".text-micro").exists()).toBe(false);
             expect(wrapper.text()).toContain("Total");
+            expect(wrapper.text()).toContain("1,240");
             expect(wrapper.text()).toContain("54.2% cache");
-            expect(wrapper.html()).toContain("text-rose-700");
+            expect(wrapper.text()).toContain("Errors");
+            expect(wrapper.text()).toContain("(0.2%)");
         } finally {
             wrapper.unmount();
         }

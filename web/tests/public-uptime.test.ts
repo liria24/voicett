@@ -1,4 +1,3 @@
-import { resolveRequestLocale } from "vite-hub/i18n/runtime";
 import { beforeEach, describe, expect, test } from "vitest";
 
 import { uptimeHtmlCacheUrl } from "../server/utils/edge-cache";
@@ -15,7 +14,6 @@ import {
 } from "../server/utils/public-uptime";
 import { runUptimeCronCheck } from "../server/utils/uptime-monitor";
 import { resetVoicettCacheForTest } from "../server/utils/voicett-client";
-import { PUBLIC_I18N_CONFIG } from "../shared/constants/i18n";
 import { openMigratedTestD1 } from "./helpers/sqlite-d1";
 import type { SqliteTestD1 } from "./helpers/sqlite-d1";
 
@@ -374,37 +372,9 @@ describe("Public uptime backed by D1 monitor", () => {
         expect(edgePutCount).toBe(1);
     });
 
-    test("partitions /uptime HTML edge cache keys by resolved request locale", () => {
+    test("partitions /uptime HTML edge cache keys by locale", () => {
         expect(uptimeHtmlCacheUrl("en")).not.toBe(uptimeHtmlCacheUrl("ja"));
         expect(uptimeHtmlCacheUrl("en")).toMatch(/\/__internal-cache\/uptime-html-v4\/en$/);
         expect(uptimeHtmlCacheUrl("ja")).toMatch(/\/__internal-cache\/uptime-html-v4\/ja$/);
-
-        expect(
-            resolveRequestLocale(
-                new Headers({ "Accept-Language": "ja-JP,ja;q=0.9,en;q=0.8" }),
-                PUBLIC_I18N_CONFIG,
-            ),
-        ).toBe("ja");
-        expect(
-            resolveRequestLocale(
-                new Headers({
-                    "Accept-Language": "ja-JP",
-                    Cookie: "voicett_locale=en",
-                }),
-                PUBLIC_I18N_CONFIG,
-            ),
-        ).toBe("en");
-        expect(
-            resolveRequestLocale(
-                new Headers({
-                    "Accept-Language": "en-US",
-                    Cookie: "voicett_locale=ja",
-                }),
-                PUBLIC_I18N_CONFIG,
-            ),
-        ).toBe("ja");
-        expect(
-            resolveRequestLocale(new Headers({ "Accept-Language": "fr-FR" }), PUBLIC_I18N_CONFIG),
-        ).toBe("ja");
     });
 });

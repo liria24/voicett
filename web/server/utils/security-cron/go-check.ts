@@ -253,7 +253,7 @@ export async function checkGoSecurityAndFeedback(params: {
         return;
     }
 
-    const feedbackRes = await fetchVoicettFeedback(env, "open", 50, {
+    const feedbackRes = await fetchVoicettFeedback(env, "all", 50, {
         fetchImpl,
         refresh: true,
     }).catch(() => null);
@@ -263,6 +263,9 @@ export async function checkGoSecurityAndFeedback(params: {
     }
 
     let maxId = state.last_feedback_scan_id;
+    if (Number.isFinite(latestFeedbackId) && latestFeedbackId > maxId) {
+        maxId = latestFeedbackId;
+    }
     for (const item of feedbackRes.items) {
         if (item.id <= state.last_feedback_scan_id) {
             continue;

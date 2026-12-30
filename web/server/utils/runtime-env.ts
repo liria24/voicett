@@ -92,6 +92,7 @@ export function getRuntimeEnv(eventOrRequest?: object): EnvRecord {
     setDefined(out, "STREAM_TOKEN_SEAL_SECRET", s.studio.tokenSealSecret);
     setDefined(out, "STREAM_TOKEN_SEAL_SECRET_PREVIOUS", s.studio.tokenSealSecretPrevious);
     setDefined(out, "VITEHUB_SECRET", s.auth.vitehubSecret);
+    setDefined(out, "VITEHUB_SECRET_PREVIOUS", s.auth.vitehubSecretPrevious);
 
     setDefined(out, "RAILWAY_API_TOKEN", s.railway.apiToken);
     setDefined(out, "RAILWAY_PROJECT_ID", s.railway.projectId);

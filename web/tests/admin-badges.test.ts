@@ -70,6 +70,26 @@ describe("loadAdminNavBadges", () => {
         expect(result.timestamp).toBe("2026-12-25T01:05:00Z");
     });
 
+    test("F-SPEC-2: defaults to Sleep-Safe D1-only mode without querying Go /v1/admin/feedback", async () => {
+        const fetchSpy = vi.spyOn(globalThis, "fetch");
+        const result = await loadAdminNavBadges(
+            { VOICETT_API_BASE_URL: "https://voicett.internal" },
+            {
+                loadSecurity: async () =>
+                    makeSecurityCounts(
+                        { open_total: 3, open_critical: 1, open_high: 1 },
+                        "2026-12-25T01:30:00Z",
+                    ),
+            },
+        );
+
+        expect(fetchSpy).not.toHaveBeenCalled();
+        expect(result.feedback_open).toBeNull();
+        expect(result.security_open).toBe(3);
+        expect(result.security_open_high_plus).toBe(2);
+        expect(result.timestamp).toBe("2026-12-25T01:30:00Z");
+    });
+
     test("degrades gracefully when feedback or security D1 is unavailable (never fabricating 0)", async () => {
         const feedbackDown = await loadAdminNavBadges(
             {},

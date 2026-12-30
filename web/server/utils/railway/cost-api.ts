@@ -9,7 +9,7 @@ import type {
     RailwayVolumeStatus,
 } from "../../../shared/types/railway";
 import { createTwoTierCache, getEdgeCache } from "../edge-cache";
-import { isRecord, readEnvString } from "../env";
+import { readEnvString } from "../env";
 import type { EnvRecord } from "../env";
 import type { FetchLike } from "../http-client";
 import {
@@ -97,62 +97,24 @@ const metaCache = createTwoTierCache<CachedProjectMeta>({
     prefix: RAILWAY_CACHE_PREFIX,
     namespace: "meta",
     maxEntries: MAX_RAILWAY_CACHE_ENTRIES,
-    parseLegacy(raw, nowMs) {
-        if (!isRecord(raw) || typeof raw.fetched_at !== "string") {
-            return null;
-        }
-        const value = raw as unknown as CachedProjectMeta;
-        return { value, expiresAt: computeMetaExpiry(value, nowMs) };
-    },
 });
 
 const coreCache = createTwoTierCache<CachedCoreSnapshot>({
     prefix: RAILWAY_CACHE_PREFIX,
     namespace: "core",
     maxEntries: MAX_RAILWAY_CACHE_ENTRIES,
-    parseLegacy(raw, nowMs) {
-        if (!isRecord(raw) || typeof raw.fetched_at !== "string") {
-            return null;
-        }
-        const value = raw as unknown as CachedCoreSnapshot;
-        const ttlMs = value.error ? RAILWAY_DEGRADED_CACHE_TTL_MS : RAILWAY_CACHE_TTL_MS;
-        return { value, expiresAt: computeRemainingExpiry(value.fetched_at, ttlMs, nowMs) };
-    },
 });
 
 const metricsCache = createTwoTierCache<CachedMetricsSnapshot>({
     prefix: RAILWAY_CACHE_PREFIX,
     namespace: "metrics",
     maxEntries: MAX_RAILWAY_CACHE_ENTRIES,
-    parseLegacy(raw, nowMs) {
-        if (!isRecord(raw) || typeof raw.fetched_at !== "string" || !Array.isArray(raw.metrics)) {
-            return null;
-        }
-        const value = raw as unknown as CachedMetricsSnapshot;
-        const ttlMs = value.error
-            ? RAILWAY_DEGRADED_CACHE_TTL_MS
-            : value.metrics.length > 0
-              ? RAILWAY_CACHE_TTL_MS
-              : RAILWAY_EMPTY_METRICS_TTL_MS;
-        return { value, expiresAt: computeRemainingExpiry(value.fetched_at, ttlMs, nowMs) };
-    },
 });
 
 const dailyCostCache = createTwoTierCache<CachedDailyCostsSnapshot>({
     prefix: RAILWAY_CACHE_PREFIX,
     namespace: "daily-costs",
     maxEntries: MAX_RAILWAY_CACHE_ENTRIES,
-    parseLegacy(raw, nowMs) {
-        if (!isRecord(raw) || typeof raw.fetched_at !== "string" || !Array.isArray(raw.items)) {
-            return null;
-        }
-        const value = raw as unknown as CachedDailyCostsSnapshot;
-        const ttlMs =
-            value.items.length > 0
-                ? RAILWAY_DAILY_COST_CACHE_TTL_MS
-                : RAILWAY_DEGRADED_CACHE_TTL_MS;
-        return { value, expiresAt: computeRemainingExpiry(value.fetched_at, ttlMs, nowMs) };
-    },
 });
 
 export function resetRailwayCacheForTest(): void {

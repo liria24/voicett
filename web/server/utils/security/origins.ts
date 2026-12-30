@@ -50,6 +50,7 @@ export async function writeSecurityMonitorState(
             id: 1,
             baselineInitialized: state.baseline_initialized,
             lastSessionCreatedAtMs: state.last_session_created_at_ms,
+            lastSessionId: state.last_session_id,
             lastOauthClientCreatedAtMs: state.last_oauth_client_created_at_ms,
             lastGoPollAt: state.last_go_poll_at,
             lastGoBootId: state.last_go_boot_id,
@@ -65,6 +66,7 @@ export async function writeSecurityMonitorState(
             set: {
                 baselineInitialized: sql`excluded.baseline_initialized`,
                 lastSessionCreatedAtMs: sql`excluded.last_session_created_at_ms`,
+                lastSessionId: sql`excluded.last_session_id`,
                 lastOauthClientCreatedAtMs: sql`excluded.last_oauth_client_created_at_ms`,
                 lastGoPollAt: sql`excluded.last_go_poll_at`,
                 lastGoBootId: sql`excluded.last_go_boot_id`,

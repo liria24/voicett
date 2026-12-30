@@ -1,6 +1,4 @@
 import { and, desc, eq, sql } from "drizzle-orm";
-import { SecretEnv, seal, unseal } from "vite-hub/env";
-import { runWithCloudflareEnv } from "vite-hub/env/server";
 import type { ViteHubContext } from "vite-hub/runtime";
 import { z } from "zod";
 
@@ -11,6 +9,12 @@ import { isRecord, readEnvString } from "./env";
 import type { EnvRecord } from "./env";
 import { fetchJsonWithTimeout } from "./http-client";
 import type { FetchLike } from "./http-client";
+import {
+    resolveDedicatedOrVitehubSealSecrets,
+    SealSecretError,
+    sealValue,
+    unsealValue,
+} from "./seal";
 
 export type StreamOAuthProvider = "twitch" | "google";
 
@@ -52,61 +56,18 @@ function buildSealPurpose(binding: StreamTokenBinding): string {
     return `${STREAM_TOKEN_SEAL_PURPOSE_PREFIX}:${binding.provider}:${binding.accountId}`;
 }
 
-/**
- * Resolves encryption secrets strictly (M-6):
- * - If `STREAM_TOKEN_SEAL_SECRET` is configured, it MUST be >= 32 chars (never silently falls
- *   back to `VITEHUB_SECRET`, preserving key isolation during emergency session rotations).
- * - Optional `STREAM_TOKEN_SEAL_SECRET_PREVIOUS` (>= 32 chars) is appended for zero-downtime rotation.
- * - Falls back to `VITEHUB_SECRET` only when `STREAM_TOKEN_SEAL_SECRET` is completely unset.
- */
 function resolveSealSecrets(env: EnvRecord): string[] {
-    const primary = readEnvString(env, "STREAM_TOKEN_SEAL_SECRET");
-    const previous = readEnvString(env, "STREAM_TOKEN_SEAL_SECRET_PREVIOUS");
-
-    if (primary !== undefined) {
-        if (primary.length < 32) {
-            throw new StreamTokenError(
-                503,
-                "seal_secret_invalid",
-                "STREAM_TOKEN_SEAL_SECRET must be at least 32 characters.",
-            );
+    try {
+        return resolveDedicatedOrVitehubSealSecrets(env, {
+            primaryEnvKey: "STREAM_TOKEN_SEAL_SECRET",
+            previousEnvKey: "STREAM_TOKEN_SEAL_SECRET_PREVIOUS",
+        });
+    } catch (err) {
+        if (err instanceof SealSecretError) {
+            throw new StreamTokenError(err.status, err.code, err.message);
         }
-        const secrets = [primary];
-        if (previous !== undefined) {
-            if (previous.length < 32) {
-                throw new StreamTokenError(
-                    503,
-                    "seal_secret_invalid",
-                    "STREAM_TOKEN_SEAL_SECRET_PREVIOUS must be at least 32 characters.",
-                );
-            }
-            if (!secrets.includes(previous)) {
-                secrets.push(previous);
-            }
-        }
-        return secrets;
+        throw err;
     }
-
-    const vitehub = readEnvString(env, "VITEHUB_SECRET");
-    if (vitehub && vitehub.length >= 32) {
-        return [vitehub];
-    }
-    throw new StreamTokenError(
-        503,
-        "seal_secret_missing",
-        "STREAM_TOKEN_SEAL_SECRET or VITEHUB_SECRET (>= 32 chars) is required.",
-    );
-}
-
-function toCloudflareSealEnv(env: EnvRecord): EnvRecord {
-    const secret = env.VITEHUB_SECRET;
-    if (!(secret instanceof SecretEnv)) {
-        return env;
-    }
-    return {
-        ...env,
-        VITEHUB_SECRET: secret.unseal(),
-    };
 }
 
 /**
@@ -128,12 +89,7 @@ export async function sealStreamToken(
     const primarySecret = secrets[0]!;
     const purpose = buildSealPurpose({ provider: binding.provider, accountId });
     const payload = { token: trimmed, provider: binding.provider, accountId };
-    if (event) {
-        return seal(purpose, payload, { event, secret: primarySecret });
-    }
-    return runWithCloudflareEnv(toCloudflareSealEnv(env), () =>
-        seal(purpose, payload, { secret: primarySecret }),
-    );
+    return sealValue(env, purpose, payload, { event, secret: primarySecret });
 }
 
 /**
@@ -147,20 +103,12 @@ export async function unsealStreamToken(
 ): Promise<string> {
     const accountId = binding.accountId.trim();
     const secrets = resolveSealSecrets(env);
-    const secretOpt = secrets.length === 1 ? secrets[0]! : secrets;
     const purpose = buildSealPurpose({ provider: binding.provider, accountId });
-    const [err, payload] = event
-        ? await unseal(purpose, sealedToken, {
-              event,
-              secret: secretOpt,
-              schema: sealedTokenPayloadSchema,
-          })
-        : await runWithCloudflareEnv(toCloudflareSealEnv(env), () =>
-              unseal(purpose, sealedToken, {
-                  secret: secretOpt,
-                  schema: sealedTokenPayloadSchema,
-              }),
-          );
+    const [err, payload] = await unsealValue(env, purpose, sealedToken, {
+        event,
+        secrets,
+        schema: sealedTokenPayloadSchema,
+    });
     if (
         err !== undefined ||
         !payload ||
@@ -189,8 +137,9 @@ export interface UpsertStreamOAuthAccountInput {
 
 /**
  * Seals external Twitch/Google tokens and upserts them into D1 `stream_oauth_accounts`,
- * supporting partial access-token-only updates (preserving existing `sealed_refresh_token` on
- * Google re-auth when `refreshToken` is omitted, H-1) and incrementing `token_version`.
+ * supporting partial access-token-only updates (preserving existing `sealed_refresh_token` and
+ * matching existing `(account_id, user_id)` AAD binding on Google re-auth when `refreshToken` is
+ * omitted, H-1) and incrementing `token_version`.
  */
 export async function upsertSealedStreamOAuthAccount(
     env: EnvRecord,
@@ -201,26 +150,44 @@ export async function upsertSealedStreamOAuthAccount(
     const db = toAppDatabase(dbInput);
     const nowSec = options?.nowSec ?? Math.floor(Date.now() / 1000);
     const providerAccountId = input.providerAccountId.trim();
-    const accountId = input.accountId?.trim() || `${input.provider}:${providerAccountId}`;
-    const binding: StreamTokenBinding = { provider: input.provider, accountId };
     const expiresAt = Math.floor(input.expiresAt);
     const scopes = input.scopes.trim();
     const userId = input.userId.trim();
-
-    const sealedAccessToken = await sealStreamToken(
-        env,
-        input.accessToken,
-        binding,
-        options?.event,
-    );
     const trimmedRefresh = input.refreshToken?.trim() ?? "";
 
     if (!trimmedRefresh) {
-        // Partial re-auth (e.g. Google omitting refresh_token): update existing row's access token.
+        // Partial re-auth (e.g. Google omitting refresh_token): bind to the existing row's
+        // persisted `account_id` and require `user_id` ownership so another user's refresh token
+        // can never be inherited and custom `account_id` AAD never drifts out of sync.
+        const [existing] = await db
+            .select({ accountId: streamOauthAccounts.accountId })
+            .from(streamOauthAccounts)
+            .where(
+                and(
+                    eq(streamOauthAccounts.provider, input.provider),
+                    eq(streamOauthAccounts.providerAccountId, providerAccountId),
+                    eq(streamOauthAccounts.userId, userId),
+                ),
+            )
+            .limit(1);
+        if (!existing) {
+            throw new StreamTokenError(
+                400,
+                "refresh_token_required",
+                "Initial stream OAuth enrollment requires a refresh_token.",
+            );
+        }
+
+        const existingAccountId = existing.accountId;
+        const sealedAccessToken = await sealStreamToken(
+            env,
+            input.accessToken,
+            { provider: input.provider, accountId: existingAccountId },
+            options?.event,
+        );
         const updateRes = await db
             .update(streamOauthAccounts)
             .set({
-                userId,
                 sealedAccessToken,
                 expiresAt,
                 ...(scopes ? { scopes } : {}),
@@ -229,8 +196,10 @@ export async function upsertSealedStreamOAuthAccount(
             })
             .where(
                 and(
+                    eq(streamOauthAccounts.accountId, existingAccountId),
                     eq(streamOauthAccounts.provider, input.provider),
                     eq(streamOauthAccounts.providerAccountId, providerAccountId),
+                    eq(streamOauthAccounts.userId, userId),
                 ),
             );
         if (readAffectedRows(updateRes) === 0) {
@@ -240,10 +209,31 @@ export async function upsertSealedStreamOAuthAccount(
                 "Initial stream OAuth enrollment requires a refresh_token.",
             );
         }
-        return { accountId, expiresAt };
+        return { accountId: existingAccountId, expiresAt };
     }
 
-    const sealedRefreshToken = await sealStreamToken(env, trimmedRefresh, binding, options?.event);
+    // Align AAD binding with any existing row's primary-key `account_id` so ON CONFLICT DO UPDATE
+    // never stores tokens sealed under a different `accountId` than the preserved PK.
+    const [existingRow] = await db
+        .select({ accountId: streamOauthAccounts.accountId })
+        .from(streamOauthAccounts)
+        .where(
+            and(
+                eq(streamOauthAccounts.provider, input.provider),
+                eq(streamOauthAccounts.providerAccountId, providerAccountId),
+            ),
+        )
+        .limit(1);
+    const accountId =
+        existingRow?.accountId ||
+        input.accountId?.trim() ||
+        `${input.provider}:${providerAccountId}`;
+    const binding: StreamTokenBinding = { provider: input.provider, accountId };
+
+    const [sealedAccessToken, sealedRefreshToken] = await Promise.all([
+        sealStreamToken(env, input.accessToken, binding, options?.event),
+        sealStreamToken(env, trimmedRefresh, binding, options?.event),
+    ]);
     await db
         .insert(streamOauthAccounts)
         .values({

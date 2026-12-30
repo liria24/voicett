@@ -12,6 +12,8 @@ export interface LinearSlotInteractionOptions {
     resolveIndex: (clientX: number, rect: LinearSlotRect, count: number) => number | null;
     resetKey: WatchSource<unknown>;
     keepHoverOnNullMove?: boolean;
+    activateOnPointerEnter?: boolean;
+    dismissOnOutsidePointerDown?: boolean;
     onResize?: (el: HTMLElement) => void;
 }
 
@@ -42,6 +44,11 @@ export function useLinearSlotInteraction(options: LinearSlotInteractionOptions) 
     let cachedRect: LinearSlotRect | null = null;
     let resizeObserver: ResizeObserver | null = null;
 
+    function clear(): void {
+        pinnedIndex.value = null;
+        activeIndex.value = null;
+    }
+
     function syncRect(): LinearSlotRect | null {
         const el = options.interactionElRef
             ? options.interactionElRef.value
@@ -67,8 +74,14 @@ export function useLinearSlotInteraction(options: LinearSlotInteractionOptions) 
         return options.resolveIndex(clientX, rect, count);
     }
 
-    function onPointerEnter(): void {
+    function onPointerEnter(event?: PointerEvent): void {
         syncRect();
+        if (options.activateOnPointerEnter && event && event.pointerType !== "touch") {
+            const idx = resolveIndexFromClientX(event.clientX);
+            if (idx !== null) {
+                activeIndex.value = idx;
+            }
+        }
     }
 
     function onPointerMove(event: PointerEvent): void {
@@ -85,7 +98,10 @@ export function useLinearSlotInteraction(options: LinearSlotInteractionOptions) 
         activeIndex.value = idx;
     }
 
-    function onPointerLeave(): void {
+    function onPointerLeave(event?: PointerEvent): void {
+        if (event?.pointerType === "touch") {
+            return;
+        }
         activeIndex.value = pinnedIndex.value;
         cachedRect = null;
     }
@@ -93,8 +109,7 @@ export function useLinearSlotInteraction(options: LinearSlotInteractionOptions) 
     function onClick(event: MouseEvent): void {
         const idx = resolveIndexFromClientX(event.clientX);
         if (idx === null || pinnedIndex.value === idx) {
-            pinnedIndex.value = null;
-            activeIndex.value = null;
+            clear();
             return;
         }
         pinnedIndex.value = idx;
@@ -117,8 +132,7 @@ export function useLinearSlotInteraction(options: LinearSlotInteractionOptions) 
         } else if (event.key === "End") {
             next = count - 1;
         } else if (event.key === "Escape") {
-            pinnedIndex.value = null;
-            activeIndex.value = null;
+            clear();
             return;
         } else {
             return;
@@ -129,8 +143,19 @@ export function useLinearSlotInteraction(options: LinearSlotInteractionOptions) 
     }
 
     function onBlur(): void {
-        pinnedIndex.value = null;
-        activeIndex.value = null;
+        clear();
+    }
+
+    function onDocumentPointerDown(event: PointerEvent): void {
+        if (activeIndex.value === null && pinnedIndex.value === null) {
+            return;
+        }
+        const el = options.containerRef.value;
+        const target = event.target;
+        if (el && target instanceof Node && el.contains(target)) {
+            return;
+        }
+        clear();
     }
 
     function bindResizeObserver(): void {
@@ -153,6 +178,9 @@ export function useLinearSlotInteraction(options: LinearSlotInteractionOptions) 
 
     onMounted(() => {
         bindResizeObserver();
+        if (options.dismissOnOutsidePointerDown) {
+            window.addEventListener("pointerdown", onDocumentPointerDown, { passive: true });
+        }
     });
 
     watch(options.containerRef, () => {
@@ -161,19 +189,22 @@ export function useLinearSlotInteraction(options: LinearSlotInteractionOptions) 
     });
 
     watch(options.resetKey, () => {
-        activeIndex.value = null;
-        pinnedIndex.value = null;
+        clear();
         cachedRect = null;
     });
 
     onBeforeUnmount(() => {
         resizeObserver?.disconnect();
         resizeObserver = null;
+        if (options.dismissOnOutsidePointerDown) {
+            window.removeEventListener("pointerdown", onDocumentPointerDown);
+        }
     });
 
     return {
         activeIndex,
         pinnedIndex,
+        clear,
         onPointerEnter,
         onPointerMove,
         onPointerLeave,

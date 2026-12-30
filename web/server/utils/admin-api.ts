@@ -5,7 +5,7 @@ import type { H3Event } from "vite-hub/server";
 import type { OwnerProfile } from "../../shared/types/dashboard";
 import { isRecord } from "./env";
 import type { EnvRecord } from "./env";
-import { verifyAuthoritativeBotOwner } from "./owner-boundary";
+import { getVerifiedRequestOwner, verifyAuthoritativeBotOwner } from "./owner-boundary";
 import { createWaitUntil, getRuntimeEnv, scheduleWaitUntil } from "./runtime-env";
 import { recordSecurityEvent, scheduleSecurityIncident } from "./security-store";
 import {
@@ -188,7 +188,11 @@ export function defineAdminApiHandler<T>(
         }
 
         const waitUntil = createWaitUntil(event);
-        const verified = await verifyAuthoritativeBotOwner(env, user, { waitUntil });
+        const preverified = getVerifiedRequestOwner(event);
+        const verified =
+            preverified && preverified.userId === user.id && preverified.discordId
+                ? { ok: true, discordId: preverified.discordId }
+                : await verifyAuthoritativeBotOwner(env, user, { waitUntil });
         const discordId = verified.discordId;
         if (!verified.ok) {
             const net = extractRequestNetworkInfo(event);

@@ -2,7 +2,12 @@ import { beforeEach, describe, expect, test } from "vitest";
 
 import type { EnvRecord } from "../server/utils/env";
 import type { FetchLike } from "../server/utils/http-client";
-import { isBotOwner, resetOwnerCacheForTest, resolveBotOwnerIds } from "../server/utils/owner";
+import {
+    extractUserDiscordId,
+    isBotOwner,
+    resetOwnerCacheForTest,
+    resolveBotOwnerIds,
+} from "../server/utils/owner";
 
 function jsonResponse(body: unknown, status = 200): Response {
     return new Response(JSON.stringify(body), {
@@ -85,5 +90,31 @@ describe("Bot owner resolution", () => {
         expect(await isBotOwner(env, "100000000000000001", { fetchImpl: failingFetch })).toBe(
             false,
         );
+    });
+
+    test("SEC-05: extractUserDiscordId reads explicit discordId only and never falls back to synthetic email prefix", () => {
+        expect(
+            extractUserDiscordId({
+                discordId: "123456789012345678",
+                email: "999999999999999999@users.discord.invalid",
+            }),
+        ).toBe("123456789012345678");
+        expect(
+            extractUserDiscordId({
+                discordId: null,
+                email: "123456789012345678@users.discord.invalid",
+            }),
+        ).toBe("");
+        expect(
+            extractUserDiscordId({
+                discordId: "",
+                email: "123456789012345678@users.discord.invalid",
+            }),
+        ).toBe("");
+        expect(
+            extractUserDiscordId({
+                email: "123456789012345678@users.discord.invalid",
+            }),
+        ).toBe("");
     });
 });

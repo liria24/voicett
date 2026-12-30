@@ -1,113 +1,14 @@
 import { mountSuspended } from "@nuxt/test-utils/runtime";
 import { describe, expect, test } from "vitest";
-import { defineComponent, h, nextTick } from "vue";
+import { nextTick } from "vue";
 import type { AdminPresenceResponse } from "~~/shared/types/voicett";
 
 import { AdminSettingsBotPresenceCard } from "#components";
 
-const UInputStub = defineComponent({
-    name: "UInput",
-    props: {
-        id: { type: String, default: undefined },
-        modelValue: { type: String, default: "" },
-        disabled: { type: Boolean, default: false },
-        placeholder: { type: String, default: undefined },
-        ariaInvalid: { type: String, default: undefined },
-        ariaDescribedby: { type: String, default: undefined },
-    },
-    emits: ["update:modelValue"],
-    setup(props, { emit, attrs }) {
-        return () =>
-            h("input", {
-                ...attrs,
-                id: props.id,
-                value: props.modelValue,
-                disabled: props.disabled,
-                placeholder: props.placeholder,
-                "aria-invalid": props.ariaInvalid ?? attrs["aria-invalid"],
-                "aria-describedby": props.ariaDescribedby ?? attrs["aria-describedby"],
-                onInput: (e: Event) =>
-                    emit("update:modelValue", (e.target as HTMLInputElement).value),
-            });
-    },
-});
-
-const USelectStub = defineComponent({
-    name: "USelect",
-    props: {
-        id: { type: String, default: undefined },
-        modelValue: { type: String, default: "" },
-        items: { type: Array as () => Array<{ value: string; label: string }>, default: () => [] },
-        disabled: { type: Boolean, default: false },
-    },
-    emits: ["update:modelValue"],
-    setup(props, { emit, attrs }) {
-        return () =>
-            h(
-                "select",
-                {
-                    ...attrs,
-                    id: props.id,
-                    value: props.modelValue,
-                    disabled: props.disabled,
-                    onChange: (e: Event) =>
-                        emit("update:modelValue", (e.target as HTMLSelectElement).value),
-                },
-                props.items.map((item) => h("option", { value: item.value }, item.label)),
-            );
-    },
-});
-
-const UButtonStub = defineComponent({
-    name: "UButton",
-    props: {
-        type: { type: String, default: "button" },
-        disabled: { type: Boolean, default: false },
-    },
-    setup(props, { slots, attrs }) {
-        return () =>
-            h(
-                "button",
-                {
-                    ...attrs,
-                    type: props.type,
-                    disabled: props.disabled,
-                },
-                slots.default?.(),
-            );
-    },
-});
-
-const USkeletonStub = defineComponent({
-    name: "USkeleton",
-    setup() {
-        return () => h("div", { class: "skeleton" });
-    },
-});
-
-const UAlertStub = defineComponent({
-    name: "UAlert",
-    props: {
-        title: { type: String, default: undefined },
-        description: { type: String, default: undefined },
-    },
-    setup(props) {
-        return () =>
-            h("div", { role: "alert" }, [
-                props.title ? h("p", props.title) : null,
-                props.description ? h("p", props.description) : null,
-            ]);
-    },
-});
+import { adminFormUiStubs } from "../helpers/nuxt-ui-stubs";
 
 const globalConfig = {
-    stubs: {
-        UAlert: UAlertStub,
-        UButton: UButtonStub,
-        UInput: UInputStub,
-        USelect: USelectStub,
-        USkeleton: USkeletonStub,
-    },
+    stubs: adminFormUiStubs,
 };
 
 function makePresenceResponse(overrides?: Partial<AdminPresenceResponse>): AdminPresenceResponse {

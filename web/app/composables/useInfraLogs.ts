@@ -543,6 +543,10 @@ export function useInfraLogs(options: UseInfraLogsOptions) {
         if (!snapshotLoaded.value) {
             const loaded = await loadSnapshot();
             if (!loaded) {
+                if (gen === streamGeneration) {
+                    liveEnabled.value = false;
+                    streamMode.value = "idle";
+                }
                 return;
             }
         }
@@ -680,6 +684,13 @@ export function useInfraLogs(options: UseInfraLogsOptions) {
             }
         } else if (liveEnabled.value) {
             stopLiveInternal(true);
+        }
+    });
+
+    // Stop live streaming automatically if the selected deployment transitions to REMOVED/FAILED/etc.
+    watch(canLiveStream, (can) => {
+        if (!can && liveEnabled.value) {
+            stopLiveInternal(false);
         }
     });
 
