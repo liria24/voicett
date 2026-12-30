@@ -166,7 +166,6 @@ func (s *OBSSink) playWebCodecs(ctx context.Context, seq, leaderID uint64, strea
 
 func (s *OBSSink) playOggFallback(ctx context.Context, seq, leaderID uint64, stream speech.OpusStream) (bool, error) {
 	frames := make([][]byte, 0, 64)
-	truncated := false
 	for {
 		pkt, err := session.ReadNextOpusFrame(ctx, stream, len(frames))
 		if errors.Is(err, io.EOF) {
@@ -175,10 +174,7 @@ func (s *OBSSink) playOggFallback(ctx context.Context, seq, leaderID uint64, str
 		if err != nil {
 			return false, err
 		}
-		if len(frames) < MaxOggOpusUtteranceFrames {
-			frames = append(frames, pkt)
-		} else if !truncated {
-			truncated = true
+		if len(frames) >= MaxOggOpusUtteranceFrames {
 			if s.hub != nil && s.hub.logger != nil {
 				s.hub.logger.Warn("ogg fallback utterance truncated at max frame cap",
 					slog.String("session_id", s.sessionID),
@@ -186,7 +182,9 @@ func (s *OBSSink) playOggFallback(ctx context.Context, seq, leaderID uint64, str
 					slog.Int("max_frames", MaxOggOpusUtteranceFrames),
 				)
 			}
+			break
 		}
+		frames = append(frames, pkt)
 	}
 	if len(frames) == 0 {
 		return false, nil

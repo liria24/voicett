@@ -39,6 +39,8 @@ var (
 	ErrConflict = errors.New("conflict")
 	// ErrTooManyRequests maps rate-limit errors to HTTP 429.
 	ErrTooManyRequests = errors.New("too many requests")
+	// ErrServiceUnavailable maps upstream/dependency unavailability (e.g. disconnected Discord client) to HTTP 503.
+	ErrServiceUnavailable = errors.New("service unavailable")
 )
 
 // HealthProvider supplies current module statuses for GET /health.

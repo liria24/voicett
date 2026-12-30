@@ -120,6 +120,25 @@ func (c *Coordinator) RemoveStreamSession(key SessionKey) {
 	c.reconcile(context.Background(), snap, seq)
 }
 
+// RemoveStreamSessionIfInactive removes a livestream session only if it is currently marked
+// non-audible, preventing idle session reapers from racing a concurrent OBS reconnect.
+func (c *Coordinator) RemoveStreamSessionIfInactive(key SessionKey) {
+	if c == nil || key == "" {
+		return
+	}
+	c.mu.Lock()
+	d, ok := c.streams[key]
+	if !ok || d.Audible {
+		c.mu.Unlock()
+		return
+	}
+	delete(c.streams, key)
+	snap, seq := c.snapshotLocked()
+	c.mu.Unlock()
+
+	c.reconcile(context.Background(), snap, seq)
+}
+
 // TotalActiveSessions returns discordVCs + audibleStreamSessions.
 func (c *Coordinator) TotalActiveSessions() int {
 	if c == nil {

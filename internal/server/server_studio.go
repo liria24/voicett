@@ -1,6 +1,7 @@
 package server
 
 import (
+	"context"
 	"errors"
 	"log/slog"
 	"net/http"
@@ -74,17 +75,123 @@ func (s *Server) writeStudioError(w http.ResponseWriter, action string, err erro
 	}
 }
 
+func (s *Server) finishStudioResult(w http.ResponseWriter, r *http.Request, status int, action, fallbackMsg string, payload any, err error) {
+	if err != nil {
+		s.writeStudioError(w, action, err, fallbackMsg)
+		return
+	}
+	writeJSONForRequest(w, r, status, payload, false)
+}
+
+func (s *Server) handleStudioWorkspaceAction(
+	w http.ResponseWriter,
+	r *http.Request,
+	scope string,
+	status int,
+	action string,
+	fallbackMsg string,
+	fn func(context.Context, oidc.StudioActorClaims, string) (any, error),
+) {
+	wsID, ok := requirePathParam(w, r, "id", "invalid_workspace_id", "workspace id")
+	if !ok {
+		return
+	}
+	var (
+		actor oidc.StudioActorClaims
+		auth  bool
+	)
+	if scope == studioScopeRead {
+		_, actor, auth = s.requireStudioRead(w, r, wsID)
+	} else {
+		_, actor, auth = s.requireStudioWrite(w, r, scope, wsID)
+	}
+	if !auth || !requireStudioProvider(w, fn != nil, action) {
+		return
+	}
+	payload, err := fn(r.Context(), actor, wsID)
+	s.finishStudioResult(w, r, status, action, fallbackMsg, payload, err)
+}
+
+func (s *Server) handleStudioWorkspaceBodyAction(
+	w http.ResponseWriter,
+	r *http.Request,
+	status int,
+	action string,
+	fallbackMsg string,
+	fn func(context.Context, oidc.StudioActorClaims, string, []byte) (any, error),
+) {
+	wsID, ok := requirePathParam(w, r, "id", "invalid_workspace_id", "workspace id")
+	if !ok {
+		return
+	}
+	_, actor, ok := s.requireStudioWrite(w, r, studioScopeWrite, wsID)
+	if !ok || !requireStudioProvider(w, fn != nil, action) {
+		return
+	}
+	body, ok := s.readBoundedJSONBody(w, r, maxStudioBodyBytes)
+	if !ok {
+		return
+	}
+	payload, err := fn(r.Context(), actor, wsID, body)
+	s.finishStudioResult(w, r, status, action, fallbackMsg, payload, err)
+}
+
+func (s *Server) handleStudioSessionAction(
+	w http.ResponseWriter,
+	r *http.Request,
+	scope string,
+	action string,
+	fallbackMsg string,
+	fn func(context.Context, oidc.StudioActorClaims, string, string) (any, error),
+) {
+	wsID, ok := requirePathParam(w, r, "id", "invalid_workspace_id", "workspace id")
+	if !ok {
+		return
+	}
+	sid, ok := requirePathParam(w, r, "sid", "invalid_session_id", "session id")
+	if !ok {
+		return
+	}
+	_, actor, ok := s.requireStudioWrite(w, r, scope, wsID)
+	if !ok || !requireStudioProvider(w, fn != nil, action) {
+		return
+	}
+	payload, err := fn(r.Context(), actor, wsID, sid)
+	s.finishStudioResult(w, r, http.StatusOK, action, fallbackMsg, payload, err)
+}
+
+func (s *Server) handleStudioNumericDelete(
+	w http.ResponseWriter,
+	r *http.Request,
+	param string,
+	label string,
+	action string,
+	fallbackMsg string,
+	fn func(context.Context, oidc.StudioActorClaims, string, int64) (any, error),
+) {
+	wsID, ok := requirePathParam(w, r, "id", "invalid_workspace_id", "workspace id")
+	if !ok {
+		return
+	}
+	itemID, ok := parsePositiveNamedPathID(w, r, param, label)
+	if !ok {
+		return
+	}
+	_, actor, ok := s.requireStudioWrite(w, r, studioScopeWrite, wsID)
+	if !ok || !requireStudioProvider(w, fn != nil, action) {
+		return
+	}
+	payload, err := fn(r.Context(), actor, wsID, itemID)
+	s.finishStudioResult(w, r, http.StatusOK, action, fallbackMsg, payload, err)
+}
+
 func (s *Server) handleStudioWorkspacesList(w http.ResponseWriter, r *http.Request) {
 	h, actor, ok := s.requireStudioRead(w, r, "")
 	if !ok || !requireStudioProvider(w, h.StudioWorkspacesList != nil, "studio workspaces") {
 		return
 	}
 	payload, err := h.StudioWorkspacesList(r.Context(), actor)
-	if err != nil {
-		s.writeStudioError(w, "studio workspaces list", err, "failed to list workspaces")
-		return
-	}
-	writeJSONForRequest(w, r, http.StatusOK, payload, false)
+	s.finishStudioResult(w, r, http.StatusOK, "studio workspaces list", "failed to list workspaces", payload, err)
 }
 
 func (s *Server) handleStudioWorkspacesCreate(w http.ResponseWriter, r *http.Request) {
@@ -97,104 +204,27 @@ func (s *Server) handleStudioWorkspacesCreate(w http.ResponseWriter, r *http.Req
 		return
 	}
 	payload, err := h.StudioWorkspacesCreate(r.Context(), actor, body)
-	if err != nil {
-		s.writeStudioError(w, "studio workspaces create", err, "failed to create workspace")
-		return
-	}
-	writeJSONForRequest(w, r, http.StatusCreated, payload, false)
+	s.finishStudioResult(w, r, http.StatusCreated, "studio workspaces create", "failed to create workspace", payload, err)
 }
 
 func (s *Server) handleStudioWorkspaceGet(w http.ResponseWriter, r *http.Request) {
-	wsID, ok := requirePathParam(w, r, "id", "invalid_workspace_id", "workspace id")
-	if !ok {
-		return
-	}
-	h, actor, ok := s.requireStudioRead(w, r, wsID)
-	if !ok || !requireStudioProvider(w, h.StudioWorkspaceGet != nil, "studio workspace get") {
-		return
-	}
-	payload, err := h.StudioWorkspaceGet(r.Context(), actor, wsID)
-	if err != nil {
-		s.writeStudioError(w, "studio workspace get", err, "failed to load workspace")
-		return
-	}
-	writeJSONForRequest(w, r, http.StatusOK, payload, false)
+	s.handleStudioWorkspaceAction(w, r, studioScopeRead, http.StatusOK, "studio workspace get", "failed to load workspace", s.currentHandlers().StudioWorkspaceGet)
 }
 
 func (s *Server) handleStudioWorkspaceUpdate(w http.ResponseWriter, r *http.Request) {
-	wsID, ok := requirePathParam(w, r, "id", "invalid_workspace_id", "workspace id")
-	if !ok {
-		return
-	}
-	h, actor, ok := s.requireStudioWrite(w, r, studioScopeWrite, wsID)
-	if !ok || !requireStudioProvider(w, h.StudioWorkspaceUpdate != nil, "studio workspace update") {
-		return
-	}
-	body, ok := s.readBoundedJSONBody(w, r, maxStudioBodyBytes)
-	if !ok {
-		return
-	}
-	payload, err := h.StudioWorkspaceUpdate(r.Context(), actor, wsID, body)
-	if err != nil {
-		s.writeStudioError(w, "studio workspace update", err, "failed to update workspace")
-		return
-	}
-	writeJSONForRequest(w, r, http.StatusOK, payload, false)
+	s.handleStudioWorkspaceBodyAction(w, r, http.StatusOK, "studio workspace update", "failed to update workspace", s.currentHandlers().StudioWorkspaceUpdate)
 }
 
 func (s *Server) handleStudioWorkspaceDelete(w http.ResponseWriter, r *http.Request) {
-	wsID, ok := requirePathParam(w, r, "id", "invalid_workspace_id", "workspace id")
-	if !ok {
-		return
-	}
-	h, actor, ok := s.requireStudioWrite(w, r, studioScopeWrite, wsID)
-	if !ok || !requireStudioProvider(w, h.StudioWorkspaceDelete != nil, "studio workspace delete") {
-		return
-	}
-	payload, err := h.StudioWorkspaceDelete(r.Context(), actor, wsID)
-	if err != nil {
-		s.writeStudioError(w, "studio workspace delete", err, "failed to delete workspace")
-		return
-	}
-	writeJSONForRequest(w, r, http.StatusOK, payload, false)
+	s.handleStudioWorkspaceAction(w, r, studioScopeWrite, http.StatusOK, "studio workspace delete", "failed to delete workspace", s.currentHandlers().StudioWorkspaceDelete)
 }
 
 func (s *Server) handleStudioSessionsList(w http.ResponseWriter, r *http.Request) {
-	wsID, ok := requirePathParam(w, r, "id", "invalid_workspace_id", "workspace id")
-	if !ok {
-		return
-	}
-	h, actor, ok := s.requireStudioRead(w, r, wsID)
-	if !ok || !requireStudioProvider(w, h.StudioSessionsList != nil, "studio sessions list") {
-		return
-	}
-	payload, err := h.StudioSessionsList(r.Context(), actor, wsID)
-	if err != nil {
-		s.writeStudioError(w, "studio sessions list", err, "failed to list stream sessions")
-		return
-	}
-	writeJSONForRequest(w, r, http.StatusOK, payload, false)
+	s.handleStudioWorkspaceAction(w, r, studioScopeRead, http.StatusOK, "studio sessions list", "failed to list stream sessions", s.currentHandlers().StudioSessionsList)
 }
 
 func (s *Server) handleStudioSessionsCreate(w http.ResponseWriter, r *http.Request) {
-	wsID, ok := requirePathParam(w, r, "id", "invalid_workspace_id", "workspace id")
-	if !ok {
-		return
-	}
-	h, actor, ok := s.requireStudioWrite(w, r, studioScopeWrite, wsID)
-	if !ok || !requireStudioProvider(w, h.StudioSessionsCreate != nil, "studio sessions create") {
-		return
-	}
-	body, ok := s.readBoundedJSONBody(w, r, maxStudioBodyBytes)
-	if !ok {
-		return
-	}
-	payload, err := h.StudioSessionsCreate(r.Context(), actor, wsID, body)
-	if err != nil {
-		s.writeStudioError(w, "studio sessions create", err, "failed to create stream session")
-		return
-	}
-	writeJSONForRequest(w, r, http.StatusCreated, payload, false)
+	s.handleStudioWorkspaceBodyAction(w, r, http.StatusCreated, "studio sessions create", "failed to create stream session", s.currentHandlers().StudioSessionsCreate)
 }
 
 func (s *Server) handleStudioSessionUpdate(w http.ResponseWriter, r *http.Request) {
@@ -215,186 +245,41 @@ func (s *Server) handleStudioSessionUpdate(w http.ResponseWriter, r *http.Reques
 		return
 	}
 	payload, err := h.StudioSessionUpdate(r.Context(), actor, wsID, sid, body)
-	if err != nil {
-		s.writeStudioError(w, "studio session update", err, "failed to update stream session")
-		return
-	}
-	writeJSONForRequest(w, r, http.StatusOK, payload, false)
+	s.finishStudioResult(w, r, http.StatusOK, "studio session update", "failed to update stream session", payload, err)
 }
 
 func (s *Server) handleStudioSessionDelete(w http.ResponseWriter, r *http.Request) {
-	wsID, ok := requirePathParam(w, r, "id", "invalid_workspace_id", "workspace id")
-	if !ok {
-		return
-	}
-	sid, ok := requirePathParam(w, r, "sid", "invalid_session_id", "session id")
-	if !ok {
-		return
-	}
-	h, actor, ok := s.requireStudioWrite(w, r, studioScopeWrite, wsID)
-	if !ok || !requireStudioProvider(w, h.StudioSessionDelete != nil, "studio session delete") {
-		return
-	}
-	payload, err := h.StudioSessionDelete(r.Context(), actor, wsID, sid)
-	if err != nil {
-		s.writeStudioError(w, "studio session delete", err, "failed to delete stream session")
-		return
-	}
-	writeJSONForRequest(w, r, http.StatusOK, payload, false)
+	s.handleStudioSessionAction(w, r, studioScopeWrite, "studio session delete", "failed to delete stream session", s.currentHandlers().StudioSessionDelete)
 }
 
 func (s *Server) handleStudioSessionRotateToken(w http.ResponseWriter, r *http.Request) {
-	wsID, ok := requirePathParam(w, r, "id", "invalid_workspace_id", "workspace id")
-	if !ok {
-		return
-	}
-	sid, ok := requirePathParam(w, r, "sid", "invalid_session_id", "session id")
-	if !ok {
-		return
-	}
-	h, actor, ok := s.requireStudioWrite(w, r, studioScopeRotateToken, wsID)
-	if !ok || !requireStudioProvider(w, h.StudioSessionRotateToken != nil, "studio session rotate token") {
-		return
-	}
-	payload, err := h.StudioSessionRotateToken(r.Context(), actor, wsID, sid)
-	if err != nil {
-		s.writeStudioError(w, "studio session rotate token", err, "failed to rotate OBS token")
-		return
-	}
-	writeJSONForRequest(w, r, http.StatusOK, payload, false)
+	s.handleStudioSessionAction(w, r, studioScopeRotateToken, "studio session rotate token", "failed to rotate OBS token", s.currentHandlers().StudioSessionRotateToken)
 }
 
 func (s *Server) handleStudioBindingsList(w http.ResponseWriter, r *http.Request) {
-	wsID, ok := requirePathParam(w, r, "id", "invalid_workspace_id", "workspace id")
-	if !ok {
-		return
-	}
-	h, actor, ok := s.requireStudioRead(w, r, wsID)
-	if !ok || !requireStudioProvider(w, h.StudioBindingsList != nil, "studio bindings list") {
-		return
-	}
-	payload, err := h.StudioBindingsList(r.Context(), actor, wsID)
-	if err != nil {
-		s.writeStudioError(w, "studio bindings list", err, "failed to list workspace bindings")
-		return
-	}
-	writeJSONForRequest(w, r, http.StatusOK, payload, false)
+	s.handleStudioWorkspaceAction(w, r, studioScopeRead, http.StatusOK, "studio bindings list", "failed to list workspace bindings", s.currentHandlers().StudioBindingsList)
 }
 
 func (s *Server) handleStudioBindingsUpsert(w http.ResponseWriter, r *http.Request) {
-	wsID, ok := requirePathParam(w, r, "id", "invalid_workspace_id", "workspace id")
-	if !ok {
-		return
-	}
-	h, actor, ok := s.requireStudioWrite(w, r, studioScopeWrite, wsID)
-	if !ok || !requireStudioProvider(w, h.StudioBindingsUpsert != nil, "studio bindings upsert") {
-		return
-	}
-	body, ok := s.readBoundedJSONBody(w, r, maxStudioBodyBytes)
-	if !ok {
-		return
-	}
-	payload, err := h.StudioBindingsUpsert(r.Context(), actor, wsID, body)
-	if err != nil {
-		s.writeStudioError(w, "studio bindings upsert", err, "failed to save workspace binding")
-		return
-	}
-	writeJSONForRequest(w, r, http.StatusOK, payload, false)
+	s.handleStudioWorkspaceBodyAction(w, r, http.StatusOK, "studio bindings upsert", "failed to save workspace binding", s.currentHandlers().StudioBindingsUpsert)
 }
 
 func (s *Server) handleStudioBindingsDelete(w http.ResponseWriter, r *http.Request) {
-	wsID, ok := requirePathParam(w, r, "id", "invalid_workspace_id", "workspace id")
-	if !ok {
-		return
-	}
-	bid, ok := parsePositiveNamedPathID(w, r, "bid", "binding")
-	if !ok {
-		return
-	}
-	h, actor, ok := s.requireStudioWrite(w, r, studioScopeWrite, wsID)
-	if !ok || !requireStudioProvider(w, h.StudioBindingsDelete != nil, "studio bindings delete") {
-		return
-	}
-	payload, err := h.StudioBindingsDelete(r.Context(), actor, wsID, bid)
-	if err != nil {
-		s.writeStudioError(w, "studio bindings delete", err, "failed to delete workspace binding")
-		return
-	}
-	writeJSONForRequest(w, r, http.StatusOK, payload, false)
+	s.handleStudioNumericDelete(w, r, "bid", "binding", "studio bindings delete", "failed to delete workspace binding", s.currentHandlers().StudioBindingsDelete)
 }
 
 func (s *Server) handleStudioDictList(w http.ResponseWriter, r *http.Request) {
-	wsID, ok := requirePathParam(w, r, "id", "invalid_workspace_id", "workspace id")
-	if !ok {
-		return
-	}
-	h, actor, ok := s.requireStudioRead(w, r, wsID)
-	if !ok || !requireStudioProvider(w, h.StudioDictList != nil, "studio dict list") {
-		return
-	}
-	payload, err := h.StudioDictList(r.Context(), actor, wsID)
-	if err != nil {
-		s.writeStudioError(w, "studio dict list", err, "failed to list workspace dictionary")
-		return
-	}
-	writeJSONForRequest(w, r, http.StatusOK, payload, false)
+	s.handleStudioWorkspaceAction(w, r, studioScopeRead, http.StatusOK, "studio dict list", "failed to list workspace dictionary", s.currentHandlers().StudioDictList)
 }
 
 func (s *Server) handleStudioDictUpsert(w http.ResponseWriter, r *http.Request) {
-	wsID, ok := requirePathParam(w, r, "id", "invalid_workspace_id", "workspace id")
-	if !ok {
-		return
-	}
-	h, actor, ok := s.requireStudioWrite(w, r, studioScopeWrite, wsID)
-	if !ok || !requireStudioProvider(w, h.StudioDictUpsert != nil, "studio dict upsert") {
-		return
-	}
-	body, ok := s.readBoundedJSONBody(w, r, maxStudioBodyBytes)
-	if !ok {
-		return
-	}
-	payload, err := h.StudioDictUpsert(r.Context(), actor, wsID, body)
-	if err != nil {
-		s.writeStudioError(w, "studio dict upsert", err, "failed to save dictionary entry")
-		return
-	}
-	writeJSONForRequest(w, r, http.StatusOK, payload, false)
+	s.handleStudioWorkspaceBodyAction(w, r, http.StatusOK, "studio dict upsert", "failed to save dictionary entry", s.currentHandlers().StudioDictUpsert)
 }
 
 func (s *Server) handleStudioDictDelete(w http.ResponseWriter, r *http.Request) {
-	wsID, ok := requirePathParam(w, r, "id", "invalid_workspace_id", "workspace id")
-	if !ok {
-		return
-	}
-	eid, ok := parsePositiveNamedPathID(w, r, "eid", "dictionary entry")
-	if !ok {
-		return
-	}
-	h, actor, ok := s.requireStudioWrite(w, r, studioScopeWrite, wsID)
-	if !ok || !requireStudioProvider(w, h.StudioDictDelete != nil, "studio dict delete") {
-		return
-	}
-	payload, err := h.StudioDictDelete(r.Context(), actor, wsID, eid)
-	if err != nil {
-		s.writeStudioError(w, "studio dict delete", err, "failed to delete dictionary entry")
-		return
-	}
-	writeJSONForRequest(w, r, http.StatusOK, payload, false)
+	s.handleStudioNumericDelete(w, r, "eid", "dictionary entry", "studio dict delete", "failed to delete dictionary entry", s.currentHandlers().StudioDictDelete)
 }
 
 func (s *Server) handleStudioWorkspaceStatus(w http.ResponseWriter, r *http.Request) {
-	wsID, ok := requirePathParam(w, r, "id", "invalid_workspace_id", "workspace id")
-	if !ok {
-		return
-	}
-	h, actor, ok := s.requireStudioRead(w, r, wsID)
-	if !ok || !requireStudioProvider(w, h.StudioWorkspaceStatus != nil, "studio workspace status") {
-		return
-	}
-	payload, err := h.StudioWorkspaceStatus(r.Context(), actor, wsID)
-	if err != nil {
-		s.writeStudioError(w, "studio workspace status", err, "failed to load workspace status")
-		return
-	}
-	writeJSONForRequest(w, r, http.StatusOK, payload, false)
+	s.handleStudioWorkspaceAction(w, r, studioScopeRead, http.StatusOK, "studio workspace status", "failed to load workspace status", s.currentHandlers().StudioWorkspaceStatus)
 }

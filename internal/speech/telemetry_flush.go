@@ -24,10 +24,12 @@ type windowFlushBatch struct {
 	peakParent           float64
 	peakVV               float64
 	peakOJT              float64
+	peakChibi            float64
 	evictions            int64
 	providerSnaps        map[string]providerSnapshot
 	prewarmSnaps         map[string]prewarmSnapshot
 	guildRows            []store.GuildUsageDailyRow
+	nonGuildRows         map[string]guildUsagePending
 	totalReqs            int64
 	totalHits            int64
 	totalErrors          int64
@@ -39,7 +41,7 @@ type windowFlushBatch struct {
 }
 
 func (b *windowFlushBatch) isIdle() bool {
-	return b.peakActive == 0 && b.totalReqs == 0 && b.evictions == 0 && len(b.guildRows) == 0 && b.totalPrewarmActivity == 0
+	return b.peakActive == 0 && b.totalReqs == 0 && b.evictions == 0 && len(b.guildRows) == 0 && len(b.nonGuildRows) == 0 && b.totalPrewarmActivity == 0
 }
 
 func (c *TelemetryCollector) swapWindowBatch(now time.Time) windowFlushBatch {
@@ -52,6 +54,7 @@ func (c *TelemetryCollector) swapWindowBatch(now time.Time) windowFlushBatch {
 
 	curActive := c.currentActiveVCs.Load()
 	peakActive := max(c.peakActiveVCs.Swap(curActive), curActive)
+	guildRows, nonGuildRows := c.guilds.drainPending(now)
 
 	b := windowFlushBatch{
 		oldStart:      oldStart,
@@ -61,10 +64,12 @@ func (c *TelemetryCollector) swapWindowBatch(now time.Time) windowFlushBatch {
 		peakParent:    math.Float64frombits(c.peakParentRSS.Swap(0)),
 		peakVV:        math.Float64frombits(c.peakVoicevoxRSS.Swap(0)),
 		peakOJT:       math.Float64frombits(c.peakOJTRSS.Swap(0)),
+		peakChibi:     math.Float64frombits(c.peakChibiRSS.Swap(0)),
 		evictions:     c.windowEvictions.Swap(0),
 		providerSnaps: make(map[string]providerSnapshot, len(knownTelemetryProviders)),
 		prewarmSnaps:  make(map[string]prewarmSnapshot, len(knownPrewarmSources)),
-		guildRows:     c.guilds.drainPending(now),
+		guildRows:     guildRows,
+		nonGuildRows:  nonGuildRows,
 	}
 	for _, name := range knownTelemetryProviders {
 		s := c.providers[name].swap()
@@ -156,10 +161,12 @@ func (c *TelemetryCollector) restoreRollupBatch(b *windowFlushBatch) {
 	if b.evictions > 0 {
 		c.windowEvictions.Add(b.evictions)
 	}
+	c.guilds.restoreNonGuildPending(b.nonGuildRows)
 	updateAtomicMaxInt64(&c.peakActiveVCs, b.peakActive)
 	updateAtomicMaxFloat64(&c.peakParentRSS, b.peakParent)
 	updateAtomicMaxFloat64(&c.peakVoicevoxRSS, b.peakVV)
 	updateAtomicMaxFloat64(&c.peakOJTRSS, b.peakOJT)
+	updateAtomicMaxFloat64(&c.peakChibiRSS, b.peakChibi)
 	c.windowStartUnix.CompareAndSwap(b.newStart, b.oldStart)
 }
 
@@ -177,6 +184,12 @@ func (c *TelemetryCollector) persistFlushBatch(
 			rollupFailed = true
 			// Restore swapped window counters so transient SQLite errors (e.g. SQLITE_BUSY) do not lose telemetry.
 			c.restoreRollupBatch(b)
+		} else {
+			// Invalidate cached rollup backfill unconditionally so flushed Discord or livestream counts
+			// are immediately reflected in DailyActivitySince on mixed days.
+			c.rollupBackfillMu.Lock()
+			c.rollupBackfillAt = time.Time{}
+			c.rollupBackfillMu.Unlock()
 		}
 	}
 	if len(prewarmRows) > 0 {
@@ -260,6 +273,7 @@ func (c *TelemetryCollector) logWindowSummary(b *windowFlushBatch) {
 		slog.Float64("peak_parent_rss_mb", round1(b.peakParent)),
 		slog.Float64("peak_voicevox_rss_mb", round1(b.peakVV)),
 		slog.Float64("peak_ojt_rss_mb", round1(b.peakOJT)),
+		slog.Float64("peak_chibi_rss_mb", round1(b.peakChibi)),
 	)
 }
 
@@ -313,6 +327,27 @@ func (c *TelemetryCollector) isIdleForSampling() bool {
 	return true
 }
 
+func (c *TelemetryCollector) hasPendingWindowActivity() bool {
+	if c.peakActiveVCs.Load() > 0 || c.windowEvictions.Load() > 0 {
+		return true
+	}
+	for _, name := range knownTelemetryProviders {
+		s := c.providers[name].read()
+		if s.requests > 0 || s.errors > 0 {
+			return true
+		}
+	}
+	for _, src := range knownPrewarmSources {
+		if c.prewarms[src].read().activityCount() > 0 {
+			return true
+		}
+	}
+	c.guilds.mu.Lock()
+	hasGuild := len(c.guilds.pending) > 0 || len(c.guilds.nonGuildPending) > 0 || len(c.guilds.activeGuilds) > 0
+	c.guilds.mu.Unlock()
+	return hasGuild
+}
+
 func nextWindowBoundaryDelay(now time.Time, interval time.Duration) time.Duration {
 	if interval <= 0 {
 		interval = defaultTelemetryRollupInterval
@@ -326,29 +361,69 @@ func nextWindowBoundaryDelay(now time.Time, interval time.Duration) time.Duratio
 	return d
 }
 
-// Run executes the periodic sampler and UTC boundary-aligned hourly rollup loop until ctx is canceled.
+// Run executes the Sleep-Safe event-driven sampler and UTC boundary-aligned hourly rollup loop.
+// While completely idle (0 active VCs, 0 running workers, 0 pending counters), both the sampling
+// ticker and hourly rollup timer are stopped so the process incurs zero periodic timer wakeups.
 func (c *TelemetryCollector) Run(ctx context.Context) {
 	if c == nil {
 		return
 	}
-	sampleTicker := time.NewTicker(c.sampleInterval)
-	defer sampleTicker.Stop()
-	rollupTimer := time.NewTimer(nextWindowBoundaryDelay(c.nowFn(), c.rollupInterval))
-	defer rollupTimer.Stop()
+	var (
+		sampleTicker *time.Ticker
+		sampleC      <-chan time.Time
+		rollupTimer  *time.Timer
+		rollupC      <-chan time.Time
+	)
+	stopSample := func() {
+		if sampleTicker != nil {
+			sampleTicker.Stop()
+			sampleTicker = nil
+			sampleC = nil
+		}
+	}
+	stopRollup := func() {
+		if rollupTimer != nil {
+			rollupTimer.Stop()
+			rollupTimer = nil
+			rollupC = nil
+		}
+	}
+	ensureTimers := func() {
+		if sampleTicker == nil && !c.isIdleForSampling() {
+			sampleTicker = time.NewTicker(c.sampleInterval)
+			sampleC = sampleTicker.C
+		}
+		if rollupTimer == nil && (!c.isIdleForSampling() || c.hasPendingWindowActivity()) {
+			rollupTimer = time.NewTimer(nextWindowBoundaryDelay(c.nowFn(), c.rollupInterval))
+			rollupC = rollupTimer.C
+		}
+	}
+	defer stopSample()
+	defer stopRollup()
+
+	ensureTimers()
 
 	for {
 		select {
 		case <-ctx.Done():
 			return
-		case <-sampleTicker.C:
-			if !c.isIdleForSampling() {
+		case <-c.wakeCh:
+			ensureTimers()
+		case <-sampleC:
+			if c.isIdleForSampling() {
+				// One final sleep-safe SampleOnce clears stale live child RSS to 0 without waking workers.
 				c.SampleOnce(ctx)
+				stopSample()
+				continue
 			}
-		case <-rollupTimer.C:
+			c.SampleOnce(ctx)
+		case <-rollupC:
+			rollupTimer = nil
+			rollupC = nil
 			fCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
 			_ = c.FlushWindow(fCtx)
 			cancel()
-			rollupTimer.Reset(nextWindowBoundaryDelay(c.nowFn(), c.rollupInterval))
+			ensureTimers()
 		}
 	}
 }

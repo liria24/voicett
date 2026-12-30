@@ -29,6 +29,17 @@ const (
 	DefaultYouTubeDailyQuotaBudget = 10000
 )
 
+var (
+	// ErrWorkspaceNotFound is returned by atomic workspace mutations when the target workspace does not exist.
+	ErrWorkspaceNotFound = errors.New("workspace not found")
+	// ErrWorkspaceForbidden is returned by atomic workspace mutations when the actor does not own the workspace or conflicting source.
+	ErrWorkspaceForbidden = errors.New("workspace forbidden")
+	// ErrWorkspaceConflict is returned when an enabled external source binding is already bound to another workspace owned by the same actor.
+	ErrWorkspaceConflict = errors.New("workspace conflict")
+	// ErrWorkspaceQuotaExceeded is returned when an atomic create/upsert would exceed per-owner or per-workspace limits.
+	ErrWorkspaceQuotaExceeded = errors.New("workspace quota exceeded")
+)
+
 // Workspace represents a platform-agnostic reading configuration unit (Discord guild, livestream channel, or hybrid).
 type Workspace struct {
 	WorkspaceID     string
@@ -225,36 +236,103 @@ func (s *Store) GetWorkspace(ctx context.Context, workspaceID string) (Workspace
 }
 
 // UpsertWorkspace inserts or updates a non-Discord workspace row (or delegates discord:<guild_id>
-// back to guild_settings to maintain zero split-brain during dual-read).
+// back to guild_settings inside a single IMMEDIATE transaction to maintain zero split-brain during dual-read).
 func (s *Store) UpsertWorkspace(ctx context.Context, ws Workspace) error {
 	ws.WorkspaceID = strings.TrimSpace(ws.WorkspaceID)
 	if ws.WorkspaceID == "" {
 		return errors.New("upsert workspace: empty workspace_id")
 	}
 	if guildID, ok := ParseDiscordWorkspaceID(ws.WorkspaceID); ok {
-		existing, err := s.GetGuildSettings(ctx, guildID)
-		if err != nil {
+		now := ws.UpdatedAt
+		if now.IsZero() {
+			now = time.Now().UTC()
+		}
+		return withImmediateTx(ctx, s.main.writer, func(tx *sql.Tx) error {
+			existing := GuildSettings{
+				GuildID:             guildID,
+				DefaultProvider:     "voicevox",
+				DefaultVoiceID:      "mei_normal",
+				AutoAssignVoice:     false,
+				StyleID:             3,
+				SpeedScale:          1.0,
+				VolumePercent:       100,
+				MaxChars:            90,
+				AutoReadTextInVoice: true,
+				ReadVCMembersOnly:   false,
+				AllowMemberDict:     true,
+				Locale:              "",
+			}
+			var autoRead, autoAssign, readVCMembersOnly, allowMemberDict int
+			var updatedAt int64
+			err := tx.QueryRowContext(ctx,
+				`SELECT guild_id, default_provider, default_voice_id, auto_assign_voice,
+				        style_id, speed_scale, volume_percent, max_chars, auto_read_text_in_voice,
+				        read_vc_members_only, allow_member_dict, locale, updated_at
+				 FROM guild_settings
+				 WHERE guild_id = ?;`,
+				guildID,
+			).Scan(
+				&existing.GuildID, &existing.DefaultProvider, &existing.DefaultVoiceID, &autoAssign,
+				&existing.StyleID, &existing.SpeedScale, &existing.VolumePercent, &existing.MaxChars, &autoRead,
+				&readVCMembersOnly, &allowMemberDict, &existing.Locale, &updatedAt,
+			)
+			if err != nil && !errors.Is(err, sql.ErrNoRows) {
+				return fmt.Errorf("load guild settings for workspace upsert: %w", err)
+			}
+			if err == nil {
+				existing.AutoAssignVoice = autoAssign != 0
+				existing.AutoReadTextInVoice = autoRead != 0
+				existing.ReadVCMembersOnly = readVCMembersOnly != 0
+				existing.AllowMemberDict = allowMemberDict != 0
+			}
+			existing.DefaultProvider = cmp.Or(strings.TrimSpace(ws.DefaultProvider), existing.DefaultProvider)
+			existing.DefaultVoiceID = cmp.Or(strings.TrimSpace(ws.DefaultVoiceID), existing.DefaultVoiceID)
+			if ws.DefaultStyleID >= 0 {
+				existing.StyleID = ws.DefaultStyleID
+			}
+			if ws.SpeedScale > 0 {
+				existing.SpeedScale = ws.SpeedScale
+			}
+			if ws.VolumePercent > 0 {
+				existing.VolumePercent = ws.VolumePercent
+			}
+			if ws.MaxChars > 0 {
+				existing.MaxChars = ws.MaxChars
+			}
+			switch strings.ToLower(strings.TrimSpace(ws.Locale)) {
+			case "auto":
+				existing.Locale = ""
+			case "":
+				// Preserve existing guild locale when omitted on partial update.
+			default:
+				existing.Locale = normalizeGuildLocale(ws.Locale)
+			}
+			normalizeGuildSettings(&existing)
+			_, err = tx.ExecContext(ctx,
+				`INSERT INTO guild_settings
+				   (guild_id, default_provider, default_voice_id, auto_assign_voice,
+				    style_id, speed_scale, volume_percent, max_chars, auto_read_text_in_voice,
+				    read_vc_members_only, allow_member_dict, locale, updated_at)
+				 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+				 ON CONFLICT(guild_id) DO UPDATE SET
+				   default_provider = excluded.default_provider,
+				   default_voice_id = excluded.default_voice_id,
+				   auto_assign_voice = excluded.auto_assign_voice,
+				   style_id = excluded.style_id,
+				   speed_scale = excluded.speed_scale,
+				   volume_percent = excluded.volume_percent,
+				   max_chars = excluded.max_chars,
+				   auto_read_text_in_voice = excluded.auto_read_text_in_voice,
+				   read_vc_members_only = excluded.read_vc_members_only,
+				   allow_member_dict = excluded.allow_member_dict,
+				   locale = excluded.locale,
+				   updated_at = excluded.updated_at;`,
+				existing.GuildID, existing.DefaultProvider, existing.DefaultVoiceID, boolToInt(existing.AutoAssignVoice),
+				existing.StyleID, existing.SpeedScale, existing.VolumePercent, existing.MaxChars, boolToInt(existing.AutoReadTextInVoice),
+				boolToInt(existing.ReadVCMembersOnly), boolToInt(existing.AllowMemberDict), existing.Locale, now.Unix(),
+			)
 			return err
-		}
-		existing.DefaultProvider = cmp.Or(ws.DefaultProvider, existing.DefaultProvider)
-		existing.DefaultVoiceID = cmp.Or(ws.DefaultVoiceID, existing.DefaultVoiceID)
-		if ws.DefaultStyleID >= 0 {
-			existing.StyleID = ws.DefaultStyleID
-		}
-		if ws.SpeedScale > 0 {
-			existing.SpeedScale = ws.SpeedScale
-		}
-		if ws.VolumePercent > 0 {
-			existing.VolumePercent = ws.VolumePercent
-		}
-		if ws.MaxChars > 0 {
-			existing.MaxChars = ws.MaxChars
-		}
-		if ws.Locale != "" {
-			existing.Locale = ws.Locale
-		}
-		existing.UpdatedAt = ws.UpdatedAt
-		return s.UpsertGuildSettings(ctx, existing)
+		})
 	}
 
 	now := ws.UpdatedAt
@@ -284,6 +362,101 @@ func (s *Store) UpsertWorkspace(ctx context.Context, ws Workspace) error {
 			ws.DefaultStyleID, ws.SpeedScale, ws.VolumePercent, ws.MaxChars, ws.Locale, ws.PolicyJSON, now.Unix(),
 		)
 		return err
+	})
+}
+
+func verifyOwnedWorkspaceTx(ctx context.Context, tx *sql.Tx, workspaceID, ownerAccountID string) error {
+	var owner string
+	err := tx.QueryRowContext(ctx, `SELECT owner_account_id FROM workspaces WHERE workspace_id = ?;`, workspaceID).Scan(&owner)
+	if errors.Is(err, sql.ErrNoRows) {
+		return ErrWorkspaceNotFound
+	}
+	if err != nil {
+		return err
+	}
+	if ownerAccountID == "" || owner == "" || owner != ownerAccountID {
+		return ErrWorkspaceForbidden
+	}
+	return nil
+}
+
+// CreateWorkspaceAtomic enforces per-owner workspace quota and inserts ws inside a single IMMEDIATE transaction.
+func (s *Store) CreateWorkspaceAtomic(ctx context.Context, ws Workspace, maxPerOwner int) error {
+	ws.WorkspaceID = strings.TrimSpace(ws.WorkspaceID)
+	ws.OwnerAccountID = strings.TrimSpace(ws.OwnerAccountID)
+	if ws.WorkspaceID == "" || strings.HasPrefix(ws.WorkspaceID, DiscordWorkspacePrefix) {
+		return errors.New("create workspace: invalid workspace_id")
+	}
+	if ws.OwnerAccountID == "" {
+		return ErrWorkspaceForbidden
+	}
+	now := ws.UpdatedAt
+	if now.IsZero() {
+		now = time.Now().UTC()
+	}
+	normalizeWorkspace(&ws)
+	return withImmediateTx(ctx, s.main.writer, func(tx *sql.Tx) error {
+		if maxPerOwner > 0 {
+			var count int
+			if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM workspaces WHERE owner_account_id = ?;`, ws.OwnerAccountID).Scan(&count); err != nil {
+				return err
+			}
+			if count >= maxPerOwner {
+				return ErrWorkspaceQuotaExceeded
+			}
+		}
+		_, err := tx.ExecContext(ctx,
+			`INSERT INTO workspaces
+			   (workspace_id, kind, owner_account_id, default_provider, default_voice_id,
+			    default_style_id, speed_scale, volume_percent, max_chars, locale, policy_json, updated_at)
+			 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);`,
+			ws.WorkspaceID, ws.Kind, ws.OwnerAccountID, ws.DefaultProvider, ws.DefaultVoiceID,
+			ws.DefaultStyleID, ws.SpeedScale, ws.VolumePercent, ws.MaxChars, ws.Locale, ws.PolicyJSON, now.Unix(),
+		)
+		return err
+	})
+}
+
+// UpdateWorkspaceAtomic updates an existing owned workspace inside a single IMMEDIATE transaction,
+// preventing resurrection of a concurrently deleted workspace.
+func (s *Store) UpdateWorkspaceAtomic(ctx context.Context, ownerAccountID string, ws Workspace) error {
+	ws.WorkspaceID = strings.TrimSpace(ws.WorkspaceID)
+	ownerAccountID = strings.TrimSpace(ownerAccountID)
+	if ws.WorkspaceID == "" || strings.HasPrefix(ws.WorkspaceID, DiscordWorkspacePrefix) {
+		return ErrWorkspaceNotFound
+	}
+	now := ws.UpdatedAt
+	if now.IsZero() {
+		now = time.Now().UTC()
+	}
+	normalizeWorkspace(&ws)
+	return withImmediateTx(ctx, s.main.writer, func(tx *sql.Tx) error {
+		if err := verifyOwnedWorkspaceTx(ctx, tx, ws.WorkspaceID, ownerAccountID); err != nil {
+			return err
+		}
+		res, err := tx.ExecContext(ctx,
+			`UPDATE workspaces
+			 SET default_provider = ?,
+			     default_voice_id = ?,
+			     default_style_id = ?,
+			     speed_scale = ?,
+			     volume_percent = ?,
+			     max_chars = ?,
+			     locale = ?,
+			     policy_json = ?,
+			     updated_at = ?
+			 WHERE workspace_id = ?;`,
+			ws.DefaultProvider, ws.DefaultVoiceID, ws.DefaultStyleID, ws.SpeedScale,
+			ws.VolumePercent, ws.MaxChars, ws.Locale, ws.PolicyJSON, now.Unix(), ws.WorkspaceID,
+		)
+		if err != nil {
+			return err
+		}
+		n, _ := res.RowsAffected()
+		if n == 0 {
+			return ErrWorkspaceNotFound
+		}
+		return nil
 	})
 }
 
@@ -385,6 +558,103 @@ func (s *Store) UpsertWorkspaceBinding(ctx context.Context, b WorkspaceBinding) 
 	})
 	if err != nil {
 		return WorkspaceBinding{}, fmt.Errorf("upsert workspace binding: %w", err)
+	}
+	out.Enabled = b.Enabled
+	out.UpdatedAt = now.UTC()
+	return out, nil
+}
+
+// UpsertWorkspaceBindingAtomic verifies workspace ownership, single-active-source uniqueness, and
+// per-workspace binding limits inside a single IMMEDIATE transaction, preventing cross-tenant TOCTOU races.
+func (s *Store) UpsertWorkspaceBindingAtomic(
+	ctx context.Context,
+	ownerAccountID string,
+	b WorkspaceBinding,
+	maxPerWorkspace int,
+	mergeConfig func(existingConfigJSON string) (string, error),
+) (WorkspaceBinding, error) {
+	now := b.UpdatedAt
+	if now.IsZero() {
+		now = time.Now().UTC()
+	}
+	b.ConfigJSON = cmp.Or(strings.TrimSpace(b.ConfigJSON), "{}")
+	var out WorkspaceBinding
+	err := withImmediateTx(ctx, s.main.writer, func(tx *sql.Tx) error {
+		if err := verifyOwnedWorkspaceTx(ctx, tx, b.WorkspaceID, strings.TrimSpace(ownerAccountID)); err != nil {
+			return err
+		}
+		if b.Enabled && b.Role == "source" && (b.Platform == "twitch" || b.Platform == "youtube") {
+			var conflictWSID, conflictOwner string
+			cErr := tx.QueryRowContext(ctx,
+				`SELECT b.workspace_id, w.owner_account_id
+				 FROM workspace_bindings b
+				 JOIN workspaces w ON w.workspace_id = b.workspace_id
+				 WHERE b.platform = ? AND b.external_id = ? AND b.role = 'source' AND b.enabled = 1 AND b.workspace_id != ?
+				 LIMIT 1;`,
+				b.Platform, b.ExternalID, b.WorkspaceID,
+			).Scan(&conflictWSID, &conflictOwner)
+			if cErr == nil {
+				if conflictOwner != "" && conflictOwner != strings.TrimSpace(ownerAccountID) {
+					return ErrWorkspaceForbidden
+				}
+				return ErrWorkspaceConflict
+			}
+			if !errors.Is(cErr, sql.ErrNoRows) {
+				return cErr
+			}
+		}
+
+		var existingConfig string
+		exErr := tx.QueryRowContext(ctx,
+			`SELECT config_json
+			 FROM workspace_bindings
+			 WHERE workspace_id = ? AND platform = ? AND external_id = ? AND role = ?;`,
+			b.WorkspaceID, b.Platform, b.ExternalID, b.Role,
+		).Scan(&existingConfig)
+		isUpdate := exErr == nil
+		if exErr != nil && !errors.Is(exErr, sql.ErrNoRows) {
+			return exErr
+		}
+		if isUpdate && mergeConfig != nil {
+			merged, mErr := mergeConfig(existingConfig)
+			if mErr != nil {
+				return mErr
+			}
+			b.ConfigJSON = cmp.Or(strings.TrimSpace(merged), "{}")
+		}
+		if !isUpdate && maxPerWorkspace > 0 {
+			var count int
+			if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM workspace_bindings WHERE workspace_id = ?;`, b.WorkspaceID).Scan(&count); err != nil {
+				return err
+			}
+			if count >= maxPerWorkspace {
+				return ErrWorkspaceQuotaExceeded
+			}
+		}
+
+		if _, err := tx.ExecContext(ctx,
+			`INSERT INTO workspace_bindings
+			   (workspace_id, platform, external_id, role, enabled, config_json, updated_at)
+			 VALUES (?, ?, ?, ?, ?, ?, ?)
+			 ON CONFLICT(workspace_id, platform, external_id, role) DO UPDATE SET
+			   enabled = excluded.enabled,
+			   config_json = excluded.config_json,
+			   updated_at = excluded.updated_at;`,
+			b.WorkspaceID, b.Platform, b.ExternalID, b.Role, boolToInt(b.Enabled), b.ConfigJSON, now.Unix(),
+		); err != nil {
+			return err
+		}
+		var enabled int
+		var updatedAt int64
+		return tx.QueryRowContext(ctx,
+			`SELECT binding_id, workspace_id, platform, external_id, role, enabled, config_json, updated_at
+			 FROM workspace_bindings
+			 WHERE workspace_id = ? AND platform = ? AND external_id = ? AND role = ?;`,
+			b.WorkspaceID, b.Platform, b.ExternalID, b.Role,
+		).Scan(&out.BindingID, &out.WorkspaceID, &out.Platform, &out.ExternalID, &out.Role, &enabled, &out.ConfigJSON, &updatedAt)
+	})
+	if err != nil {
+		return WorkspaceBinding{}, err
 	}
 	out.Enabled = b.Enabled
 	out.UpdatedAt = now.UTC()
@@ -507,6 +777,45 @@ func (s *Store) UpsertStreamSession(ctx context.Context, ss StreamSession) error
 			   credit_badge_enabled = excluded.credit_badge_enabled,
 			   last_connected_at = excluded.last_connected_at,
 			   updated_at = excluded.updated_at;`,
+			ss.SessionID, ss.WorkspaceID, ss.OBSTokenHash, ss.Status, ss.SpeakerMode, ss.RoleVoicesJSON,
+			boolToInt(ss.CaptionEnabled), boolToInt(ss.CreditBadgeEnabled), lastConn, now.Unix(),
+		)
+		return err
+	})
+}
+
+// CreateStreamSessionAtomic verifies workspace ownership and session quota inside a single IMMEDIATE transaction,
+// preventing orphaned OBS tokens when racing against concurrent DeleteWorkspace.
+func (s *Store) CreateStreamSessionAtomic(ctx context.Context, ownerAccountID string, ss StreamSession, maxPerWorkspace int) error {
+	now := ss.UpdatedAt
+	if now.IsZero() {
+		now = time.Now().UTC()
+	}
+	ss.Status = cmp.Or(strings.TrimSpace(ss.Status), StreamStatusIdle)
+	ss.SpeakerMode = cmp.Or(strings.TrimSpace(ss.SpeakerMode), SpeakerModeFixed)
+	ss.RoleVoicesJSON = cmp.Or(strings.TrimSpace(ss.RoleVoicesJSON), "{}")
+	var lastConn int64
+	if !ss.LastConnectedAt.IsZero() {
+		lastConn = ss.LastConnectedAt.Unix()
+	}
+	return withImmediateTx(ctx, s.main.writer, func(tx *sql.Tx) error {
+		if err := verifyOwnedWorkspaceTx(ctx, tx, ss.WorkspaceID, strings.TrimSpace(ownerAccountID)); err != nil {
+			return err
+		}
+		if maxPerWorkspace > 0 {
+			var count int
+			if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM stream_sessions WHERE workspace_id = ?;`, ss.WorkspaceID).Scan(&count); err != nil {
+				return err
+			}
+			if count >= maxPerWorkspace {
+				return ErrWorkspaceQuotaExceeded
+			}
+		}
+		_, err := tx.ExecContext(ctx,
+			`INSERT INTO stream_sessions
+			   (session_id, workspace_id, obs_token_hash, status, speaker_mode, role_voices_json,
+			    caption_enabled, credit_badge_enabled, last_connected_at, updated_at)
+			 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?);`,
 			ss.SessionID, ss.WorkspaceID, ss.OBSTokenHash, ss.Status, ss.SpeakerMode, ss.RoleVoicesJSON,
 			boolToInt(ss.CaptionEnabled), boolToInt(ss.CreditBadgeEnabled), lastConn, now.Unix(),
 		)
@@ -890,6 +1199,71 @@ func (s *Store) UpsertWorkspaceDictEntry(ctx context.Context, entry WorkspaceDic
 	return saved, nil
 }
 
+// UpsertWorkspaceDictEntryAtomic verifies workspace ownership and dictionary entry quota inside
+// a single IMMEDIATE transaction.
+func (s *Store) UpsertWorkspaceDictEntryAtomic(
+	ctx context.Context,
+	ownerAccountID string,
+	entry WorkspaceDictEntry,
+	maxPerWorkspace int,
+) (WorkspaceDictEntry, error) {
+	now := entry.UpdatedAt
+	if now.IsZero() {
+		now = time.Now().UTC()
+	}
+	var saved WorkspaceDictEntry
+	err := withImmediateTx(ctx, s.main.writer, func(tx *sql.Tx) error {
+		if err := verifyOwnedWorkspaceTx(ctx, tx, entry.WorkspaceID, strings.TrimSpace(ownerAccountID)); err != nil {
+			return err
+		}
+		var existingID int64
+		exErr := tx.QueryRowContext(ctx,
+			`SELECT entry_id FROM workspace_dict_entries WHERE workspace_id = ? AND pattern = ? AND is_regex = ?;`,
+			entry.WorkspaceID, entry.Pattern, boolToInt(entry.IsRegex),
+		).Scan(&existingID)
+		isUpdate := exErr == nil
+		if exErr != nil && !errors.Is(exErr, sql.ErrNoRows) {
+			return exErr
+		}
+		if !isUpdate && maxPerWorkspace > 0 {
+			var count int
+			if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM workspace_dict_entries WHERE workspace_id = ?;`, entry.WorkspaceID).Scan(&count); err != nil {
+				return err
+			}
+			if count >= maxPerWorkspace {
+				return ErrWorkspaceQuotaExceeded
+			}
+		}
+		if _, err := tx.ExecContext(ctx,
+			`INSERT INTO workspace_dict_entries
+			   (workspace_id, pattern, is_regex, replacement, priority, created_by, updated_at)
+			 VALUES (?, ?, ?, ?, ?, ?, ?)
+			 ON CONFLICT(workspace_id, pattern, is_regex) DO UPDATE SET
+			   replacement = excluded.replacement,
+			   priority = excluded.priority,
+			   created_by = excluded.created_by,
+			   updated_at = excluded.updated_at;`,
+			entry.WorkspaceID, entry.Pattern, boolToInt(entry.IsRegex), entry.Replacement, entry.Priority, entry.CreatedBy, now.Unix(),
+		); err != nil {
+			return err
+		}
+		var isRegex int
+		var updatedAt int64
+		return tx.QueryRowContext(ctx,
+			`SELECT workspace_id, entry_id, pattern, is_regex, replacement, priority, created_by, updated_at
+			 FROM workspace_dict_entries
+			 WHERE workspace_id = ? AND pattern = ? AND is_regex = ?;`,
+			entry.WorkspaceID, entry.Pattern, boolToInt(entry.IsRegex),
+		).Scan(&saved.WorkspaceID, &saved.EntryID, &saved.Pattern, &isRegex, &saved.Replacement, &saved.Priority, &saved.CreatedBy, &updatedAt)
+	})
+	if err != nil {
+		return WorkspaceDictEntry{}, err
+	}
+	saved.IsRegex = entry.IsRegex
+	saved.UpdatedAt = now.UTC()
+	return saved, nil
+}
+
 // DeleteWorkspaceDictEntry deletes a dictionary rule from workspaceID.
 func (s *Store) DeleteWorkspaceDictEntry(ctx context.Context, workspaceID string, entryID int64) (bool, error) {
 	if guildID, ok := ParseDiscordWorkspaceID(workspaceID); ok {
@@ -916,6 +1290,11 @@ var youtubeQuotaLocation = func() *time.Location {
 	}
 	return loc
 }()
+
+// YouTubePTLocation returns the America/Los_Angeles timezone used for YouTube Data API v3 daily quota resets.
+func YouTubePTLocation() *time.Location {
+	return youtubeQuotaLocation
+}
 
 // YouTubeQuotaDayPT formats t as the YouTube Data API v3 reset day ("YYYY-MM-DD" in America/Los_Angeles).
 func YouTubeQuotaDayPT(t time.Time) string {

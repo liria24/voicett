@@ -81,8 +81,9 @@ func TestGuildSettingsDefaultAndPersistence(t *testing.T) {
 	if err := s.MainReader().QueryRowContext(ctx, `SELECT COALESCE(MAX(version), 0) FROM schema_migrations;`).Scan(&version); err != nil {
 		t.Fatalf("query voicett.db schema_migrations: %v", err)
 	}
-	if version != 9 {
-		t.Fatalf("expected voicett.db schema_migrations version 9, got %d", version)
+	expectedVersion := mainMigrations[len(mainMigrations)-1].version
+	if version != expectedVersion {
+		t.Fatalf("expected voicett.db schema_migrations version %d, got %d", expectedVersion, version)
 	}
 
 	var cacheVersion int
@@ -437,7 +438,7 @@ func TestAudioCacheTimeDecayingLFU(t *testing.T) {
 
 func TestBuildSQLiteDSNBusyTimeoutBeforeWAL(t *testing.T) {
 	t.Parallel()
-	dsn := buildSQLiteDSN("/tmp/voicett.db", true)
+	dsn := buildSQLiteDSNWithOptions("/tmp/voicett.db", true, mainCacheSizeKB, 0)
 	busyIdx := strings.Index(dsn, "busy_timeout")
 	walIdx := strings.Index(dsn, "journal_mode")
 	if busyIdx < 0 || walIdx < 0 || busyIdx >= walIdx {
@@ -494,7 +495,7 @@ func TestSQLiteIndexPragmasResolveAndAsyncTouchPower(t *testing.T) {
 		t.Fatalf("expected idx_user_prefs_user_guild index, got %q err=%v", idxName, err)
 	}
 
-	dsn := buildSQLiteDSNWithCache("/tmp/audio_cache.db", false, -8000)
+	dsn := buildSQLiteDSNWithOptions("/tmp/audio_cache.db", false, -8000, 0)
 	if !strings.Contains(dsn, "temp_store%28MEMORY%29") && !strings.Contains(dsn, "temp_store(MEMORY)") {
 		t.Fatalf("expected temp_store(MEMORY) pragma in dsn=%s", dsn)
 	}

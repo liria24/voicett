@@ -111,6 +111,9 @@ func (b *Bot) Start(ctx context.Context) error {
 	b.healthy.Store(true)
 	b.mu.Unlock()
 	defer b.setHealthyIfRunning(false)
+	if b.ActiveSessionCount() == 0 {
+		b.scheduleIdleMaintenance()
+	}
 
 	<-ctx.Done()
 	return nil
@@ -157,6 +160,9 @@ func (b *Bot) runNoTokenMode(ctx, bootCtx context.Context) error {
 	b.healthy.Store(true)
 	b.mu.Unlock()
 	defer b.setHealthyIfRunning(false)
+	if b.ActiveSessionCount() == 0 {
+		b.scheduleIdleMaintenance()
+	}
 	<-ctx.Done()
 	return nil
 }

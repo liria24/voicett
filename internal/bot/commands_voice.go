@@ -46,11 +46,7 @@ func validateVoiceSetParams(loc i18n.Locale, provider string, pitchOpt *float64,
 		}
 		if pitchOpt != nil {
 			if *pitchOpt < speech.MinVoicevoxPitch || *pitchOpt > speech.MaxVoicevoxPitch {
-				if loc == i18n.LocaleEN {
-					return 0, nil, fmt.Errorf("VOICEVOX pitch must be between `%.2f` and `+%.2f` (got `%.2f`).",
-						speech.MinVoicevoxPitch, speech.MaxVoicevoxPitch, *pitchOpt)
-				}
-				return 0, nil, fmt.Errorf("VOICEVOX の声の高さは `%.2f` 〜 `+%.2f` の範囲で指定してください（指定値: `%.2f`）。",
+				return 0, nil, fmt.Errorf(m.VoiceErrPitchRangeVVFmt,
 					speech.MinVoicevoxPitch, speech.MaxVoicevoxPitch, *pitchOpt)
 			}
 			pitch = *pitchOpt
@@ -62,11 +58,7 @@ func validateVoiceSetParams(loc i18n.Locale, provider string, pitchOpt *float64,
 		}
 		if pitchOpt != nil {
 			if *pitchOpt < speech.MinChibiPitch || *pitchOpt > speech.MaxChibiPitch {
-				if loc == i18n.LocaleEN {
-					return 0, nil, fmt.Errorf("Chibi-TTS pitch must be between `%.1f` and `+%.1f` (got `%.2f`).",
-						speech.MinChibiPitch, speech.MaxChibiPitch, *pitchOpt)
-				}
-				return 0, nil, fmt.Errorf("Chibi-TTS の声の高さは `%.1f` 〜 `+%.1f` の範囲で指定してください（指定値: `%.2f`）。",
+				return 0, nil, fmt.Errorf(m.VoiceErrPitchRangeChibiFmt,
 					speech.MinChibiPitch, speech.MaxChibiPitch, *pitchOpt)
 			}
 			pitch = *pitchOpt
@@ -76,11 +68,7 @@ func validateVoiceSetParams(loc i18n.Locale, provider string, pitchOpt *float64,
 
 	if pitchOpt != nil {
 		if *pitchOpt < speech.MinOpenJTalkPitch || *pitchOpt > speech.MaxOpenJTalkPitch {
-			if loc == i18n.LocaleEN {
-				return 0, nil, fmt.Errorf("Open JTalk pitch must be between `%.1f` and `+%.1f` (got `%.2f`).",
-					speech.MinOpenJTalkPitch, speech.MaxOpenJTalkPitch, *pitchOpt)
-			}
-			return 0, nil, fmt.Errorf("Open JTalk の声の高さは `%.1f` 〜 `+%.1f` の範囲で指定してください（指定値: `%.2f`）。",
+			return 0, nil, fmt.Errorf(m.VoiceErrPitchRangeOJTFmt,
 				speech.MinOpenJTalkPitch, speech.MaxOpenJTalkPitch, *pitchOpt)
 		}
 		pitch = *pitchOpt
@@ -88,11 +76,7 @@ func validateVoiceSetParams(loc i18n.Locale, provider string, pitchOpt *float64,
 	var alphaPtr *float64
 	if alphaOpt != nil {
 		if *alphaOpt < speech.MinOpenJTalkAlpha || *alphaOpt > speech.MaxOpenJTalkAlpha {
-			if loc == i18n.LocaleEN {
-				return 0, nil, fmt.Errorf("Open JTalk voice tone must be between `%.2f` and `%.2f` (got `%.3f`).",
-					speech.MinOpenJTalkAlpha, speech.MaxOpenJTalkAlpha, *alphaOpt)
-			}
-			return 0, nil, fmt.Errorf("Open JTalk の声質・声の太さは `%.2f` 〜 `%.2f` の範囲で指定してください（指定値: `%.3f`）。",
+			return 0, nil, fmt.Errorf(m.VoiceErrTimbreRangeOJTFmt,
 				speech.MinOpenJTalkAlpha, speech.MaxOpenJTalkAlpha, *alphaOpt)
 		}
 		v := *alphaOpt

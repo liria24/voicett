@@ -76,14 +76,15 @@ type trackedEventDispatcher struct {
 	bot    *Bot
 	logger *slog.Logger
 
-	mu              sync.Mutex
-	inFlight        int
-	inFlightSeqs    map[int]int
-	closed          bool
-	idleCh          chan struct{}
-	lastAcceptedSeq int
-	drainDBCtx      context.Context
-	drainDBCancel   context.CancelFunc
+	mu                  sync.Mutex
+	inFlight            int
+	interactiveInFlight int
+	inFlightSeqs        map[int]int
+	closed              bool
+	idleCh              chan struct{}
+	lastAcceptedSeq     int
+	drainDBCtx          context.Context
+	drainDBCancel       context.CancelFunc
 
 	restRecoveringCount atomic.Int32
 
@@ -151,7 +152,31 @@ func (d *trackedEventDispatcher) release(seq int) {
 			d.inFlightSeqs[seq] = n
 		}
 	}
-	if d.inFlight == 0 && d.closed && d.idleCh != nil {
+	if d.inFlight == 0 && d.interactiveInFlight == 0 && d.closed && d.idleCh != nil {
+		close(d.idleCh)
+		d.idleCh = nil
+	}
+	d.mu.Unlock()
+}
+
+func (d *trackedEventDispatcher) goInteractive(fn func()) {
+	d.mu.Lock()
+	if d.closed {
+		d.mu.Unlock()
+		return
+	}
+	d.interactiveInFlight++
+	d.mu.Unlock()
+	go d.runRecovered(func() {
+		defer d.releaseInteractive()
+		fn()
+	})
+}
+
+func (d *trackedEventDispatcher) releaseInteractive() {
+	d.mu.Lock()
+	d.interactiveInFlight--
+	if d.inFlight == 0 && d.interactiveInFlight == 0 && d.closed && d.idleCh != nil {
 		close(d.idleCh)
 		d.idleCh = nil
 	}
@@ -270,19 +295,19 @@ func (d *trackedEventDispatcher) OnEvent(event bot.Event) {
 		if d.bot != nil {
 			d.bot.touchActivity()
 		}
-		d.goDetached(func() { d.bot.handleCommand(e) })
+		d.goInteractive(func() { d.bot.handleCommand(e) })
 	case *events.ComponentInteractionCreate:
 		d.recordSeq(e.SequenceNumber())
 		if d.bot != nil {
 			d.bot.touchActivity()
 		}
-		d.goDetached(func() { d.bot.handleComponent(e) })
+		d.goInteractive(func() { d.bot.handleComponent(e) })
 	case *events.ModalSubmitInteractionCreate:
 		d.recordSeq(e.SequenceNumber())
 		if d.bot != nil {
 			d.bot.touchActivity()
 		}
-		d.goDetached(func() { d.bot.handleModalSubmit(e) })
+		d.goInteractive(func() { d.bot.handleModalSubmit(e) })
 	case *events.AutocompleteInteractionCreate:
 		d.recordSeq(e.SequenceNumber())
 		if d.bot != nil {
@@ -576,7 +601,7 @@ func (d *trackedEventDispatcher) CloseAndWait(ctx context.Context) (int, error) 
 	d.mu.Lock()
 	d.closed = true
 	lastSeq := d.lastAcceptedSeq
-	if d.inFlight == 0 {
+	if d.inFlight == 0 && d.interactiveInFlight == 0 {
 		d.mu.Unlock()
 		return lastSeq, nil
 	}

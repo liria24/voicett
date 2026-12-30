@@ -223,19 +223,7 @@ func (p *ChibiProvider) UnloadNow() {
 // TryUnloadIfIdleFor immediately stops chibi-worker only when running, idle (no in-flight calls),
 // and unused for at least minIdle.
 func (p *ChibiProvider) TryUnloadIfIdleFor(minIdle time.Duration) bool {
-	if p == nil || p.supervisor == nil || !p.supervisor.IsRunning() {
-		return false
-	}
-	if !p.activity.isIdleFor(p.nowFn, minIdle) {
-		return false
-	}
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
-	if p.supervisor.TryStopIfRunning(ctx) {
-		p.logger.Info("chibi-worker stopped for single-engine mode")
-		return true
-	}
-	return false
+	return p.TryEvictIfIdleFor(context.Background(), minIdle)
 }
 
 // ScheduleIdleStop implements IdleManagedProvider.
@@ -249,8 +237,23 @@ func (p *ChibiProvider) CancelIdleStop() {
 }
 
 // TryEvictIfIdleFor implements EvictableEngine without waking a stopped worker.
-func (p *ChibiProvider) TryEvictIfIdleFor(_ context.Context, minIdle time.Duration) bool {
-	return p.TryUnloadIfIdleFor(minIdle)
+func (p *ChibiProvider) TryEvictIfIdleFor(ctx context.Context, minIdle time.Duration) bool {
+	if p == nil || p.supervisor == nil || !p.supervisor.IsRunning() {
+		return false
+	}
+	if !p.activity.isIdleFor(p.nowFn, minIdle) {
+		return false
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	stopCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	if p.supervisor.TryStopIfRunning(stopCtx) {
+		p.logger.Info("chibi-worker stopped for single-engine mode")
+		return true
+	}
+	return false
 }
 
 var (

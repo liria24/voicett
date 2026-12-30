@@ -10,6 +10,7 @@ import (
 	"github.com/disgoorg/disgo/bot"
 	"github.com/disgoorg/disgo/discord"
 	"github.com/disgoorg/disgo/events"
+	"github.com/disgoorg/disgo/rest"
 	"github.com/liria24/voicett/internal/discordx"
 	"github.com/liria24/voicett/internal/guildguard"
 	"github.com/liria24/voicett/internal/guildprofile"
@@ -44,8 +45,8 @@ func (b *Bot) newComponentRouter() *discordx.ComponentRouter {
 	r.HandleComponentPrefix(ttsui.CustomIDChangelogConfirmPublishPrefix, b.handleChangelogConfirmPublish)
 	r.HandleComponentPrefix(ttsui.CustomIDChangelogCancelPublishPrefix, b.handleChangelogCancelPublish)
 
-	// Voice settings card (modal-opening route marked OpensModal: true)
-	r.HandleComponentModal(ttsui.CustomIDVoiceEdit, b.handleVoiceEditOpen)
+	// Voice settings card
+	r.HandleComponent(ttsui.CustomIDVoiceEdit, b.handleVoiceEditOpen)
 	r.HandleComponent(ttsui.CustomIDVoiceReroll, b.handleVoiceReroll)
 	r.HandleComponent(ttsui.CustomIDVoiceToggleProvider, b.handleVoiceToggleProvider)
 	r.HandleComponent(ttsui.CustomIDVoiceResetGuild, b.handleVoiceReset)
@@ -55,20 +56,20 @@ func (b *Bot) newComponentRouter() *discordx.ComponentRouter {
 	r.HandleComponent(ttsui.CustomIDVoiceSelect, b.handleVoiceSelectVoice)
 	r.HandleComponent(ttsui.CustomIDVoiceSelectSpeaker, b.handleVoiceSelectVoice)
 
-	// Guild settings card & profile (modal-opening routes marked OpensModal: true)
-	r.HandleComponentModal(ttsui.CustomIDSettingsEdit, b.handleSettingsEditOpen)
+	// Guild settings card & profile
+	r.HandleComponent(ttsui.CustomIDSettingsEdit, b.handleSettingsEditOpen)
 	r.HandleComponent(ttsui.CustomIDSettingsOpenProfile, b.handleSettingsOpenProfile)
 	r.HandleComponent(ttsui.CustomIDSettingsToggleProvider, b.handleSettingsToggleProvider)
 	r.HandleComponent(ttsui.CustomIDSettingsSelectProvider, b.handleSettingsSelectProvider)
 	r.HandleComponent(ttsui.CustomIDSettingsSelectVoice, b.handleSettingsSelectVoice)
 	r.HandleComponent(ttsui.CustomIDSettingsSelectSpeaker, b.handleSettingsSelectVoice)
-	r.HandleComponentModal(guildprofile.CustomIDEdit(voicettProfilePrefix), b.handleProfileComponent)
+	r.HandleComponent(guildprofile.CustomIDEdit(voicettProfilePrefix), b.handleProfileComponent)
 	r.HandleComponent(guildprofile.CustomIDAutoBio(voicettProfilePrefix), b.handleProfileComponent)
 	r.HandleComponent(guildprofile.CustomIDReset(voicettProfilePrefix), b.handleProfileComponent)
 
-	// Dictionary list card (modal-opening prefix routes marked OpensModal: true)
-	r.HandleComponentPrefixModal(ttsui.CustomIDDictAddPrefix, b.handleDictAddOpen)
-	r.HandleComponentPrefixModal(ttsui.CustomIDDictRemovePrefix, b.handleDictRemoveOpen)
+	// Dictionary list card
+	r.HandleComponentPrefix(ttsui.CustomIDDictAddPrefix, b.handleDictAddOpen)
+	r.HandleComponentPrefix(ttsui.CustomIDDictRemovePrefix, b.handleDictRemoveOpen)
 	r.HandleComponentPrefix(ttsui.CustomIDDictPagePrefix, b.handleDictPage)
 	r.HandleComponentPrefix(ttsui.CustomIDDictRefreshPrefix, b.handleDictRefresh)
 
@@ -164,8 +165,6 @@ func (b *Bot) handleJoinSkipAction(e *events.ComponentInteractionCreate, skipAll
 func (b *Bot) handleJoinLeave(e *events.ComponentInteractionCreate) {
 	userLoc := i18n.ResolveUserLocale(e.Locale())
 	mUser := i18n.Catalog(userLoc)
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-	defer cancel()
 	guildID := *e.GuildID()
 	guildStr := guildID.String()
 	canManage := hasManageGuild(e.Member())
@@ -180,15 +179,26 @@ func (b *Bot) handleJoinLeave(e *events.ComponentInteractionCreate) {
 		b.replyComponentEphemeral(e, mUser.ErrNotConnected)
 		return
 	}
+	// Acknowledge immediately before pipeline.Leave so Discord's 3s interaction deadline is never breached.
+	deferred := e.DeferUpdateMessage() == nil
+	leaveCtx, leaveCancel := context.WithTimeout(context.Background(), 8*time.Second)
+	defer leaveCancel()
 	guildLoc := i18n.ResolveGuildLocale("", e.GuildLocale(), e.Locale())
-	if cfg, cfgErr := b.loadGuildSettings(ctx, guildStr); cfgErr == nil {
+	if cfg, cfgErr := b.loadGuildSettings(leaveCtx, guildStr); cfgErr == nil {
 		guildLoc = i18n.ResolveGuildLocale(cfg.Locale, e.GuildLocale(), e.Locale())
 	}
-	_ = b.pipeline.Leave(ctx, guildID)
+	_ = b.pipeline.Leave(leaveCtx, guildID)
+	cleanupCtx, cleanupCancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cleanupCancel()
 	if b.store != nil {
-		_ = b.store.DeleteActiveSession(ctx, guildStr)
+		_ = b.store.DeleteActiveSession(cleanupCtx, guildStr)
 	}
-	_ = e.UpdateMessage(discord.NewMessageUpdateV2(ttsui.BuildDisconnectedPanelComponents(guildLoc, botAvatarURL(e.Client()))...))
+	upd := discord.NewMessageUpdateV2(ttsui.BuildDisconnectedPanelComponents(guildLoc, botAvatarURL(e.Client()))...)
+	if deferred && e.Client() != nil && e.Client().Rest != nil {
+		_, _ = e.Client().Rest.UpdateInteractionResponse(e.ApplicationID(), e.Token(), upd, rest.WithCtx(cleanupCtx))
+		return
+	}
+	_ = e.UpdateMessage(upd)
 }
 
 func (b *Bot) handleJoinOpenVoice(e *events.ComponentInteractionCreate) {

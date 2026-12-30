@@ -180,10 +180,10 @@ func TestFetchAttachmentIconSecurityAndMagicBytes(t *testing.T) {
 	allowed := map[string]bool{strings.ToLower(u.Hostname()): true}
 
 	// SSRF rejected by default host allowlist and https requirement.
-	if _, err := FetchAttachmentIcon(ctx, srv.Client(), discord.Attachment{URL: srv.URL + "/ok.png"}); err == nil {
+	if _, err := fetchAttachmentIconWithHosts(ctx, i18n.LocaleJA, srv.Client(), discord.Attachment{URL: srv.URL + "/ok.png"}, defaultAllowedImageHosts, true); err == nil {
 		t.Fatal("expected non-Discord host rejected")
 	}
-	if _, err := FetchAttachmentIcon(ctx, srv.Client(), discord.Attachment{URL: "http://cdn.discordapp.com/a.png"}); err == nil {
+	if _, err := fetchAttachmentIconWithHosts(ctx, i18n.LocaleJA, srv.Client(), discord.Attachment{URL: "http://cdn.discordapp.com/a.png"}, defaultAllowedImageHosts, true); err == nil {
 		t.Fatal("expected http scheme rejected")
 	}
 	// Redirect to non-allowed host rejected.
@@ -225,7 +225,7 @@ func TestApplyUpdateAndResetForbiddenFallback(t *testing.T) {
 			return nil
 		},
 	}
-	msg, err := ApplyUpdate(ctx, up, 100, UpdateInput{Nick: &nick, Bio: &bio})
+	msg, err := ApplyUpdateLocale(ctx, i18n.LocaleJA, up, 100, UpdateInput{Nick: &nick, Bio: &bio})
 	if err != nil {
 		t.Fatalf("expected graceful fallback, got err=%v", err)
 	}
@@ -238,7 +238,7 @@ func TestApplyUpdateAndResetForbiddenFallback(t *testing.T) {
 
 	// 2. Nick-only with 403 -> no retry, returns polite notice.
 	upNickOnly := &fakeMemberUpdater{fn: func(discord.CurrentMemberUpdate) error { return forbiddenErr }}
-	msg, err = ApplyUpdate(ctx, upNickOnly, 100, UpdateInput{Nick: &nick})
+	msg, err = ApplyUpdateLocale(ctx, i18n.LocaleJA, upNickOnly, 100, UpdateInput{Nick: &nick})
 	if err != nil || len(upNickOnly.calls) != 1 || !strings.Contains(msg, "ニックネームの変更") {
 		t.Fatalf("unexpected nick-only result: msg=%q calls=%d err=%v", msg, len(upNickOnly.calls), err)
 	}
@@ -252,7 +252,7 @@ func TestApplyUpdateAndResetForbiddenFallback(t *testing.T) {
 			return nil
 		},
 	}
-	msg, err = ApplyReset(ctx, upReset, 100)
+	msg, err = ApplyResetLocale(ctx, i18n.LocaleJA, upReset, 100)
 	if err != nil || len(upReset.calls) != 2 || upReset.calls[1].Nick != nil || !upReset.calls[1].Avatar.OK {
 		t.Fatalf("unexpected reset fallback: msg=%q calls=%+v err=%v", msg, upReset.calls, err)
 	}
@@ -268,7 +268,7 @@ func TestApplyUpdateSequentialAvatarAndBanner(t *testing.T) {
 	// Both Avatar and Banner must be sent in separate UpdateCurrentMember requests
 	// so two large Base64 payloads are never JSON-marshaled simultaneously (BOT-P01).
 	up := &fakeMemberUpdater{}
-	msg, err := ApplyUpdate(ctx, up, 100, UpdateInput{
+	msg, err := ApplyUpdateLocale(ctx, i18n.LocaleJA, up, 100, UpdateInput{
 		Nick:   &nick,
 		Avatar: avatar,
 		Banner: banner,

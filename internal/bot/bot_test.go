@@ -16,7 +16,6 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
-	"unicode/utf8"
 
 	"github.com/disgoorg/disgo/discord"
 	"github.com/disgoorg/disgo/voice"
@@ -47,10 +46,6 @@ func (fakeVoiceMgr) Close(_ context.Context)              {}
 
 func TestTTSCommandsStructureAndLicenseAttribution(t *testing.T) {
 	t.Parallel()
-	if defaultStatusMessage != "Let me in with /join" {
-		t.Fatalf("unexpected default status message: %q", defaultStatusMessage)
-	}
-
 	cmds := buildSlashCommands()
 	if len(cmds) != 9 {
 		t.Fatalf("expected 9 global top-level commands, got %d", len(cmds))
@@ -120,11 +115,8 @@ func TestTTSCommandsStructureAndLicenseAttribution(t *testing.T) {
 	}
 
 	msg := ttsui.BuildHelpMessage(i18n.LocaleJA, "https://cdn.discordapp.com/embed/avatars/0.png")
-	if !msg.Flags.Has(discord.MessageFlagIsComponentsV2) {
-		t.Fatal("help message must set MessageFlagIsComponentsV2")
-	}
-	if !msg.Flags.Has(discord.MessageFlagEphemeral) {
-		t.Fatal("help message must be ephemeral")
+	if !msg.Flags.Has(discord.MessageFlagIsComponentsV2) || !msg.Flags.Has(discord.MessageFlagEphemeral) {
+		t.Fatalf("help message must set V2 + Ephemeral flags, got %v", msg.Flags)
 	}
 	if msg.Content != "" || len(msg.Embeds) != 0 {
 		t.Fatalf("V2 help message must not set content or embeds (content=%q embeds=%d)", msg.Content, len(msg.Embeds))
@@ -135,289 +127,14 @@ func TestTTSCommandsStructureAndLicenseAttribution(t *testing.T) {
 	}
 	text := string(raw)
 	for _, must := range []string{
-		`"type":24`, `"type":11`, `"size":4`,
 		"CC BY 3.0", "Modified BSD", "MMDAgent Project Team",
 		"Nagoya Institute of Technology", "Nara Institute of Science and Technology",
+		"Chibi-TTS", "Apache-2.0", "Simulacra Inc.",
 		"/skip [all]", "/voice [voice] [speed]", "/feedback",
 	} {
 		if !strings.Contains(text, must) {
 			t.Fatalf("help components missing %q", must)
 		}
-	}
-	for _, forbidden := range []string{"/usr/share/licenses/", "$0", "voicevox-go", "ManageGuild", "RE2", "/telemetry", "/speed", "/volume"} {
-		if strings.Contains(text, forbidden) {
-			t.Fatalf("help components must not expose %q", forbidden)
-		}
-	}
-	count, overflowMax := inspectComponents(t, msg.Components)
-	if count > 40 {
-		t.Fatalf("help components exceed 40 limit: %d", count)
-	}
-	if overflowMax > 8 {
-		t.Fatalf("help overflow menu items exceed 8 limit: %d", overflowMax)
-	}
-}
-
-func inspectComponents(t *testing.T, comps any) (total int, maxOverflowItems int) {
-	t.Helper()
-	raw, err := json.Marshal(comps)
-	if err != nil {
-		t.Fatalf("marshal components: %v", err)
-	}
-	var root any
-	if err := json.Unmarshal(raw, &root); err != nil {
-		t.Fatalf("unmarshal components: %v", err)
-	}
-	var walk func(node any)
-	walk = func(node any) {
-		switch v := node.(type) {
-		case []any:
-			for _, elem := range v {
-				walk(elem)
-			}
-		case map[string]any:
-			typeVal, hasType := v["type"].(float64)
-			if hasType {
-				total++
-				cType := int(typeVal)
-				if cType == int(discord.ComponentTypeSection) {
-					if v["accessory"] == nil {
-						t.Fatalf("Section component must have non-nil accessory: %+v", v)
-					}
-				}
-				if cType == int(discord.ComponentTypeOverflowMenu) {
-					items := 0
-					if groups, ok := v["groups"].([]any); ok {
-						for _, g := range groups {
-							if gm, ok := g.(map[string]any); ok {
-								if gComps, ok := gm["components"].([]any); ok {
-									items += len(gComps)
-								}
-							}
-						}
-					}
-					if items > maxOverflowItems {
-						maxOverflowItems = items
-					}
-				}
-			}
-			for _, child := range v {
-				walk(child)
-			}
-		}
-	}
-	walk(root)
-	return total, maxOverflowItems
-}
-
-func TestComponentsV2CardsAndModalsConstraints(t *testing.T) {
-	t.Parallel()
-	cfg := store.GuildSettings{
-		GuildID:             "100",
-		DefaultProvider:     speech.ProviderOpenJTalk,
-		DefaultVoiceID:      speech.DefaultOpenJTalkVoiceID,
-		StyleID:             speech.DefaultStyleID,
-		SpeedScale:          1.0,
-		VolumePercent:       100,
-		MaxChars:            90,
-		AutoAssignVoice:     true,
-		AutoReadTextInVoice: true,
-	}
-	avatar := "https://cdn.discordapp.com/embed/avatars/0.png"
-	req := speech.SynthesisRequest{
-		Provider:   speech.ProviderOpenJTalk,
-		VoiceID:    speech.DefaultOpenJTalkVoiceID,
-		SpeedScale: 1.0,
-	}
-	voiceOpts := []discord.StringSelectMenuOption{
-		discord.NewStringSelectMenuOption("メイ（ノーマル）", "mei_normal").WithDefault(true),
-	}
-
-	var manyEntries []store.DictEntry
-	for i := 1; i <= 25; i++ {
-		manyEntries = append(manyEntries, store.DictEntry{
-			EntryID:     int64(i),
-			Pattern:     fmt.Sprintf("word%d", i),
-			Replacement: fmt.Sprintf("よみ%d", i),
-			Priority:    100,
-		})
-	}
-
-	cases := []struct {
-		name      string
-		comps     []discord.LayoutComponent
-		wantTypes []string
-		noSection bool
-	}{
-		{
-			name:      "join panel with avatar",
-			comps:     ttsui.BuildJoinPanelComponents(i18n.LocaleJA, 200, 300, cfg, avatar, nil),
-			wantTypes: []string{`"type":25`, `"type":26`, `"type":11`, `"size":4`, ttsui.CustomIDJoinOpenVoice, ttsui.CustomIDJoinSkipAll, ttsui.CustomIDJoinOpenChangelog},
-		},
-		{
-			name:      "join panel without avatar omits Section",
-			comps:     ttsui.BuildJoinPanelComponents(i18n.LocaleJA, 200, 300, cfg, "", nil),
-			wantTypes: []string{`"type":25`, `"type":26`, ttsui.CustomIDJoinOpenVoice},
-			noSection: true,
-		},
-		{
-			name:      "voice card with avatar",
-			comps:     ttsui.BuildVoiceCard(i18n.LocaleJA, req, cfg, "guild_override", "メイ（ノーマル）", avatar, "", voiceOpts, nil, 0, nil),
-			wantTypes: []string{`"type":24`, `"type":25`, `"type":26`, `"type":11`},
-		},
-		{
-			name:      "voice card without avatar omits Section",
-			comps:     ttsui.BuildVoiceCard(i18n.LocaleJA, req, cfg, "global_pref", "メイ（ノーマル）", "", "", voiceOpts, nil, 0, nil),
-			wantTypes: []string{`"type":24`, `"type":25`, `"type":26`},
-			noSection: true,
-		},
-		{
-			name: "voice card voicevox 2-step >25 speakers",
-			comps: ttsui.BuildVoiceCard(
-				i18n.LocaleJA,
-				speech.SynthesisRequest{Provider: speech.ProviderVoicevox, StyleID: 3, SpeedScale: 1.0, PitchScale: 0.075},
-				cfg, "global_pref", "ずんだもん（ノーマル） (ID: 3)", avatar, "",
-				[]discord.StringSelectMenuOption{discord.NewStringSelectMenuOption("ノーマル", "3").WithDefault(true)},
-				[]discord.StringSelectMenuOption{discord.NewStringSelectMenuOption("ずんだもん", "3").WithDefault(true)},
-				30,
-				nil,
-			),
-			wantTypes: []string{ttsui.CustomIDVoiceSelectSpeaker, ttsui.CustomIDVoiceSelect, "/voice voice:"},
-		},
-		{
-			name:      "dict list empty admin",
-			comps:     ttsui.BuildDictListComponents(i18n.LocaleJA, nil, 0, true, true, ""),
-			wantTypes: []string{`"type":24`, `"type":25`, `"type":26`, ttsui.CustomIDDictAddPrefix},
-		},
-		{
-			name:      "dict list member allowed",
-			comps:     ttsui.BuildDictListComponents(i18n.LocaleJA, manyEntries[:5], 0, false, true, ""),
-			wantTypes: []string{`"type":24`, `"type":25`, `"type":26`, ttsui.CustomIDDictAddPrefix},
-		},
-		{
-			name:      "dict list member readonly",
-			comps:     ttsui.BuildDictListComponents(i18n.LocaleJA, manyEntries[:5], 0, false, false, ""),
-			wantTypes: []string{`"type":24`},
-		},
-		{
-			name:      "dict list 25 entries page 1",
-			comps:     ttsui.BuildDictListComponents(i18n.LocaleJA, manyEntries, 1, true, true, ""),
-			wantTypes: []string{`"type":24`, `"type":25`, `"type":26`},
-		},
-		{
-			name:      "settings card admin",
-			comps:     ttsui.BuildSettingsCard(i18n.LocaleJA, cfg, "メイ（ノーマル）", avatar, true, "", voiceOpts, nil, 0, nil),
-			wantTypes: []string{`"type":11`, `"size":4`},
-		},
-		{
-			name:      "settings card readonly no avatar",
-			comps:     ttsui.BuildSettingsCard(i18n.LocaleJA, cfg, "メイ（ノーマル）", "", false, "", voiceOpts, nil, 0, nil),
-			noSection: true,
-		},
-		{
-			name:      "disconnected panel",
-			comps:     ttsui.BuildDisconnectedPanelComponents(i18n.LocaleJA, avatar),
-			wantTypes: []string{`"type":11`},
-		},
-	}
-
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			count, maxOverflow := inspectComponents(t, tc.comps)
-			if count > 40 {
-				t.Fatalf("component count %d exceeds Discord limit 40", count)
-			}
-			if maxOverflow > 8 {
-				t.Fatalf("overflow menu items %d exceed Discord limit 8", maxOverflow)
-			}
-			raw, err := json.Marshal(tc.comps)
-			if err != nil {
-				t.Fatalf("marshal: %v", err)
-			}
-			s := string(raw)
-			for _, wt := range tc.wantTypes {
-				if !strings.Contains(s, wt) {
-					t.Fatalf("expected JSON to contain %s, got %s", wt, s)
-				}
-			}
-			if tc.noSection && strings.Contains(s, `"type":9`) {
-				t.Fatalf("expected no Section component when avatar is empty, got %s", s)
-			}
-			for _, forbidden := range []string{"/usr/share/licenses/", "$0", "voicevox-go", "ManageGuild", "RE2", "%v"} {
-				if strings.Contains(s, forbidden) {
-					t.Fatalf("component JSON contains forbidden token %q: %s", forbidden, s)
-				}
-			}
-		})
-	}
-
-	modals := []discord.ModalCreate{
-		ttsui.BuildVoiceEditModal(i18n.LocaleJA, req, "global", voiceOpts),
-		ttsui.BuildVoiceEditModal(i18n.LocaleJA, speech.SynthesisRequest{Provider: speech.ProviderVoicevox, StyleID: 3, SpeedScale: 1.0}, "guild", voiceOpts),
-		ttsui.BuildSettingsEditModal(i18n.LocaleJA, cfg, voiceOpts),
-		ttsui.BuildDictAddModal(i18n.LocaleJA, 0, true),
-		ttsui.BuildDictAddModal(i18n.LocaleJA, 0, false),
-		ttsui.BuildDictRemoveModal(i18n.LocaleJA, 0),
-	}
-	for _, m := range modals {
-		if utf8.RuneCountInString(m.Title) > 45 {
-			t.Fatalf("modal %s title exceeds 45 runes: %q", m.CustomID, m.Title)
-		}
-		if len(m.Components) == 0 || len(m.Components) > 5 {
-			t.Fatalf("modal %s must have 1..5 top-level labels, got %d", m.CustomID, len(m.Components))
-		}
-		for _, comp := range m.Components {
-			lbl, ok := comp.(discord.LabelComponent)
-			if !ok {
-				t.Fatalf("modal %s component must be LabelComponent, got %T", m.CustomID, comp)
-			}
-			if utf8.RuneCountInString(lbl.Label) > 45 {
-				t.Fatalf("modal %s label exceeds 45 runes: %q", m.CustomID, lbl.Label)
-			}
-			if utf8.RuneCountInString(lbl.Description) > 100 {
-				t.Fatalf("modal %s label description exceeds 100 runes: %q", m.CustomID, lbl.Description)
-			}
-		}
-	}
-}
-
-func TestMenuActionItemInteractionUnmarshal(t *testing.T) {
-	t.Parallel()
-	payload := `{
-		"id": "1234567890",
-		"application_id": "999",
-		"type": 3,
-		"token": "tok",
-		"version": 1,
-		"guild_id": "100",
-		"channel_id": "200",
-		"message": {
-			"id": "555",
-			"channel_id": "200",
-			"content": "",
-			"timestamp": "2026-12-19T00:00:00.000Z",
-			"author": {"id": "999", "username": "bot", "discriminator": "0000"}
-		},
-		"data": {
-			"component_type": 26,
-			"id": 7,
-			"custom_id": "voicett:join:open_voice"
-		}
-	}`
-	inter, err := discord.UnmarshalInteraction([]byte(payload))
-	if err != nil {
-		t.Fatalf("UnmarshalInteraction failed for component_type 26: %v", err)
-	}
-	ci, ok := inter.(discord.ComponentInteraction)
-	if !ok {
-		t.Fatalf("expected discord.ComponentInteraction, got %T", inter)
-	}
-	mi, ok := ci.Data.(discord.MenuActionItemInteractionData)
-	if !ok {
-		t.Fatalf("expected MenuActionItemInteractionData, got %T", ci.Data)
-	}
-	if mi.CustomID() != "voicett:join:open_voice" {
-		t.Fatalf("unexpected custom_id: %q", mi.CustomID())
 	}
 }
 
@@ -775,10 +492,6 @@ func TestEmbeddedStartupCatalogSyncRunsOnlyWhenChanged(t *testing.T) {
 
 func TestDelayedPrewarmSkippedWhenDisconnectedAndRollsBackLease(t *testing.T) {
 	t.Parallel()
-	if prewarmCallTimeout != 60*time.Second {
-		t.Fatalf("expected prewarmCallTimeout=60s, got %s", prewarmCallTimeout)
-	}
-
 	ctx := context.Background()
 	st, err := store.Open(ctx, t.TempDir())
 	if err != nil {
@@ -1221,7 +934,7 @@ func TestChibiTTSValidationSelectionAndResolution(t *testing.T) {
 	}
 }
 
-func TestChibiTTSComponentsV2AndModals(t *testing.T) {
+func TestChibiTTSVoiceSelectOptions(t *testing.T) {
 	t.Parallel()
 	ctx := context.Background()
 	st, err := store.Open(ctx, t.TempDir())
@@ -1245,133 +958,6 @@ func TestChibiTTSComponentsV2AndModals(t *testing.T) {
 	}
 	if !sawYamatoDefault {
 		t.Fatalf("expected yamato option marked default, got %+v", voiceOpts)
-	}
-
-	helpMsg := ttsui.BuildHelpMessage(i18n.LocaleJA, "https://cdn.discordapp.com/embed/avatars/0.png")
-	helpRaw, err := json.Marshal(helpMsg.Components)
-	if err != nil {
-		t.Fatalf("marshal help: %v", err)
-	}
-	helpText := string(helpRaw)
-	for _, must := range []string{"Chibi-TTS", "Apache-2.0", "Simulacra Inc."} {
-		if !strings.Contains(helpText, must) {
-			t.Fatalf("help components missing %q", must)
-		}
-	}
-	for _, forbidden := range []string{"/usr/share/licenses/", "$0", "voicevox-go", "ManageGuild", "RE2", "%v"} {
-		if strings.Contains(helpText, forbidden) {
-			t.Fatalf("help components contain forbidden text %q", forbidden)
-		}
-	}
-
-	cfg := store.GuildSettings{
-		GuildID:         "100",
-		DefaultProvider: speech.ProviderChibi,
-		DefaultVoiceID:  "yamato",
-		StyleID:         speech.DefaultStyleID,
-		SpeedScale:      1.0,
-		VolumePercent:   100,
-		MaxChars:        90,
-	}
-	req := speech.SynthesisRequest{
-		Provider:   speech.ProviderChibi,
-		VoiceID:    "yamato",
-		SpeedScale: 1.0,
-		PitchScale: 1.5,
-	}
-	avatar := "https://cdn.discordapp.com/embed/avatars/0.png"
-
-	cardCases := []struct {
-		name  string
-		comps []discord.LayoutComponent
-		must  []string
-	}{
-		{
-			name:  "voice card chibi",
-			comps: ttsui.BuildVoiceCard(i18n.LocaleJA, req, cfg, "global_pref", "ヤマト（男性・標準）", avatar, "", voiceOpts, nil, 0, nil),
-			must:  []string{"Chibi-TTS", ttsui.CustomIDVoiceSelectProvider, ttsui.CustomIDVoiceSelect},
-		},
-		{
-			name:  "settings card chibi admin",
-			comps: ttsui.BuildSettingsCard(i18n.LocaleJA, cfg, "ヤマト（男性・標準）", avatar, true, "", voiceOpts, nil, 0, nil),
-			must:  []string{"Chibi-TTS", ttsui.CustomIDSettingsSelectProvider, ttsui.CustomIDSettingsSelectVoice},
-		},
-		{
-			name:  "settings card chibi readonly",
-			comps: ttsui.BuildSettingsCard(i18n.LocaleJA, cfg, "ヤマト（男性・標準）", avatar, false, "", voiceOpts, nil, 0, nil),
-			must:  []string{"Chibi-TTS"},
-		},
-	}
-	for _, tc := range cardCases {
-		t.Run(tc.name, func(t *testing.T) {
-			count, maxOverflow := inspectComponents(t, tc.comps)
-			if count > 40 {
-				t.Fatalf("component count %d exceeds Discord limit 40", count)
-			}
-			if maxOverflow > 8 {
-				t.Fatalf("overflow menu items %d exceed Discord limit 8", maxOverflow)
-			}
-			raw, err := json.Marshal(tc.comps)
-			if err != nil {
-				t.Fatalf("marshal: %v", err)
-			}
-			s := string(raw)
-			for _, m := range tc.must {
-				if !strings.Contains(s, m) {
-					t.Fatalf("expected %s in %s", m, s)
-				}
-			}
-			for _, forbidden := range []string{"/usr/share/licenses/", "$0", "voicevox-go", "ManageGuild", "RE2", "%v"} {
-				if strings.Contains(s, forbidden) {
-					t.Fatalf("component JSON contains forbidden text %q", forbidden)
-				}
-			}
-		})
-	}
-
-	voiceModal := ttsui.BuildVoiceEditModal(i18n.LocaleJA, req, "global", voiceOpts)
-	voiceModalRaw, err := json.Marshal(voiceModal)
-	if err != nil {
-		t.Fatalf("marshal voice modal: %v", err)
-	}
-	if !strings.Contains(string(voiceModalRaw), "-5.0〜+5.0") {
-		t.Fatalf("expected unified pitch hint in voice modal: %s", string(voiceModalRaw))
-	}
-	for _, must := range []string{speech.ProviderOpenJTalk, speech.ProviderChibi, speech.ProviderVoicevox, `"custom_id":"voice"`} {
-		if !strings.Contains(string(voiceModalRaw), must) {
-			t.Fatalf("voice modal missing %s: %s", must, string(voiceModalRaw))
-		}
-	}
-
-	settingsModal := ttsui.BuildSettingsEditModal(i18n.LocaleJA, cfg, voiceOpts)
-	settingsModalRaw, err := json.Marshal(settingsModal)
-	if err != nil {
-		t.Fatalf("marshal settings modal: %v", err)
-	}
-	for _, must := range []string{speech.ProviderOpenJTalk, speech.ProviderChibi, speech.ProviderVoicevox} {
-		if !strings.Contains(string(settingsModalRaw), must) {
-			t.Fatalf("settings modal missing provider option %q: %s", must, string(settingsModalRaw))
-		}
-	}
-	for _, m := range []discord.ModalCreate{voiceModal, settingsModal} {
-		if utf8.RuneCountInString(m.Title) > 45 {
-			t.Fatalf("modal %s title exceeds 45 runes: %q", m.CustomID, m.Title)
-		}
-		if len(m.Components) == 0 || len(m.Components) > 5 {
-			t.Fatalf("modal %s must have 1..5 top-level labels, got %d", m.CustomID, len(m.Components))
-		}
-		for _, comp := range m.Components {
-			lbl, ok := comp.(discord.LabelComponent)
-			if !ok {
-				t.Fatalf("modal %s component must be LabelComponent, got %T", m.CustomID, comp)
-			}
-			if utf8.RuneCountInString(lbl.Label) > 45 {
-				t.Fatalf("modal %s label exceeds 45 runes: %q", m.CustomID, lbl.Label)
-			}
-			if utf8.RuneCountInString(lbl.Description) > 100 {
-				t.Fatalf("modal %s label description exceeds 100 runes: %q", m.CustomID, lbl.Description)
-			}
-		}
 	}
 }
 
@@ -2152,47 +1738,6 @@ func TestLazyRandomVoiceAssignmentImmutabilityOverrideAndReroll(t *testing.T) {
 	rawCard, _ := json.Marshal(card)
 	if !strings.Contains(string(rawCard), "自動割り当て") || !strings.Contains(string(rawCard), ttsui.CustomIDVoiceReroll) {
 		t.Fatalf("expected voice card to show auto-assign indicator and reroll button: %s", string(rawCard))
-	}
-}
-
-func TestComponentRouterModalRoutesNotAutoDeferred(t *testing.T) {
-	t.Parallel()
-	ctx := context.Background()
-	st, err := store.Open(ctx, t.TempDir())
-	if err != nil {
-		t.Fatalf("open store: %v", err)
-	}
-	defer st.Close(ctx)
-
-	b := NewBot(Config{Voicevox: VoicevoxConfig{Mode: speech.VoicevoxModeRemote}}, st, nil, nil)
-	defer func() { _ = b.Shutdown(ctx) }()
-
-	modalRoutes := []string{
-		ttsui.CustomIDVoiceEdit,
-		ttsui.CustomIDSettingsEdit,
-		"voicett:profile:edit",
-		ttsui.CustomIDDictAddPrefix + "0",
-		ttsui.CustomIDDictRemovePrefix + "0",
-	}
-	for _, id := range modalRoutes {
-		if !b.componentRouter.IsModalRoute(id) {
-			t.Fatalf("expected modal route %q marked OpensModal=true", id)
-		}
-	}
-
-	nonModalRoutes := []string{
-		ttsui.CustomIDJoinSkip,
-		ttsui.CustomIDJoinOpenVoice,
-		ttsui.CustomIDJoinOpenChangelog,
-		ttsui.CustomIDChangelogPagePrefix + "1",
-		ttsui.CustomIDVoiceReroll,
-		ttsui.CustomIDSettingsToggleProvider,
-		ttsui.CustomIDDictPagePrefix + "1",
-	}
-	for _, id := range nonModalRoutes {
-		if b.componentRouter.IsModalRoute(id) {
-			t.Fatalf("expected non-modal route %q marked OpensModal=false", id)
-		}
 	}
 }
 

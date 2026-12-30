@@ -11,10 +11,11 @@ import (
 func assertCommandCredential(_ *testing.T, _ *exec.Cmd, _ bool) {}
 
 func platformBaseTestEnv() []string {
+	env := []string{"GORACE=atexit_sleep_ms=0"}
 	if sr := os.Getenv("SYSTEMROOT"); sr != "" {
-		return []string{"SYSTEMROOT=" + sr}
+		env = append(env, "SYSTEMROOT="+sr)
 	}
-	return nil
+	return env
 }
 
 func isProcessAlive(_ int) bool {

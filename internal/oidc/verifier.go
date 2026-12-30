@@ -58,24 +58,23 @@ type Config struct {
 	MinRefreshInterval time.Duration
 	HTTPClient         *http.Client
 	Now                func() time.Time
+	// JWKSCache optionally supplies a shared JWKS cache so multiple Verifiers targeting
+	// the same JWKS URL (e.g. Admin OIDC and Studio OIDC) share cached keys and singleflight refreshes.
+	JWKSCache *JWKSCache
 }
 
-// VerifiedClaims holds standard verified OIDC claims extracted from a valid JWT.
-type VerifiedClaims struct {
-	Issuer   string
-	Subject  string
-	Audience []string
-	IssuedAt time.Time
-	Expires  time.Time
+// JWKSCacheConfig configures a standalone shareable remote JWKS cache.
+type JWKSCacheConfig struct {
+	JWKSURL            string
+	CacheTTL           time.Duration
+	MinRefreshInterval time.Duration
+	HTTPClient         *http.Client
+	Now                func() time.Time
 }
 
-// Verifier verifies short-lived OIDC JWTs (ES256 / RS256) against a cached remote JWKS.
-type Verifier struct {
-	issuer             string
-	audience           string
+// JWKSCache caches and refreshes signing keys fetched from a remote JWKS URL with ETag and singleflight support.
+type JWKSCache struct {
 	jwksURL            string
-	allowedSubjects    map[string]struct{}
-	clockSkew          time.Duration
 	cacheTTL           time.Duration
 	minRefreshInterval time.Duration
 	httpClient         *http.Client
@@ -91,6 +90,86 @@ type Verifier struct {
 
 	refreshGroup singleflight.Group
 	bgRefreshing atomic.Bool
+}
+
+// NewJWKSCache constructs a shareable JWKS cache for cfg.JWKSURL.
+func NewJWKSCache(cfg JWKSCacheConfig) (*JWKSCache, error) {
+	jwksURL := strings.TrimSpace(cfg.JWKSURL)
+	if err := validateHTTPURL(jwksURL, "jwks_url"); err != nil {
+		return nil, err
+	}
+	cacheTTL := cfg.CacheTTL
+	if cacheTTL <= 0 {
+		cacheTTL = defaultCacheTTL
+	}
+	minRefresh := cfg.MinRefreshInterval
+	if minRefresh <= 0 {
+		minRefresh = defaultMinRefreshInterval
+	}
+	httpClient := cfg.HTTPClient
+	if httpClient == nil {
+		httpClient = &http.Client{
+			Timeout: defaultHTTPTimeout,
+			Transport: &http.Transport{
+				Proxy: http.ProxyFromEnvironment,
+				DialContext: (&net.Dialer{
+					Timeout:   3 * time.Second,
+					KeepAlive: 30 * time.Second,
+				}).DialContext,
+				TLSHandshakeTimeout:   3 * time.Second,
+				ResponseHeaderTimeout: defaultHTTPTimeout,
+				IdleConnTimeout:       90 * time.Second,
+				MaxIdleConns:          4,
+				MaxIdleConnsPerHost:   2,
+				ForceAttemptHTTP2:     true,
+			},
+		}
+	}
+	nowFn := cfg.Now
+	if nowFn == nil {
+		nowFn = time.Now
+	}
+	return &JWKSCache{
+		jwksURL:            jwksURL,
+		cacheTTL:           cacheTTL,
+		minRefreshInterval: minRefresh,
+		httpClient:         httpClient,
+		nowFn:              nowFn,
+		keys:               make(map[string]cachedKey),
+	}, nil
+}
+
+// URL returns the canonical remote JWKS URL backed by this cache.
+func (c *JWKSCache) URL() string {
+	if c == nil {
+		return ""
+	}
+	return c.jwksURL
+}
+
+// Warmup proactively fetches and caches the remote JWKS.
+func (c *JWKSCache) Warmup(ctx context.Context) error {
+	_, err := c.refreshJWKS(ctx)
+	return err
+}
+
+// VerifiedClaims holds standard verified OIDC claims extracted from a valid JWT.
+type VerifiedClaims struct {
+	Issuer   string
+	Subject  string
+	Audience []string
+	IssuedAt time.Time
+	Expires  time.Time
+}
+
+// Verifier verifies short-lived OIDC JWTs (ES256 / RS256) against a cached remote JWKS.
+type Verifier struct {
+	issuer          string
+	audience        string
+	allowedSubjects map[string]struct{}
+	clockSkew       time.Duration
+	nowFn           func() time.Time
+	jwks            *JWKSCache
 }
 
 type keySet struct {
@@ -172,50 +251,47 @@ func NewVerifier(cfg Config) (*Verifier, error) {
 	if clockSkew <= 0 {
 		clockSkew = defaultClockSkew
 	}
-	cacheTTL := cfg.CacheTTL
-	if cacheTTL <= 0 {
-		cacheTTL = defaultCacheTTL
-	}
-	minRefresh := cfg.MinRefreshInterval
-	if minRefresh <= 0 {
-		minRefresh = defaultMinRefreshInterval
-	}
-	httpClient := cfg.HTTPClient
-	if httpClient == nil {
-		httpClient = &http.Client{
-			Timeout: defaultHTTPTimeout,
-			Transport: &http.Transport{
-				Proxy: http.ProxyFromEnvironment,
-				DialContext: (&net.Dialer{
-					Timeout:   3 * time.Second,
-					KeepAlive: 30 * time.Second,
-				}).DialContext,
-				TLSHandshakeTimeout:   3 * time.Second,
-				ResponseHeaderTimeout: defaultHTTPTimeout,
-				IdleConnTimeout:       90 * time.Second,
-				MaxIdleConns:          4,
-				MaxIdleConnsPerHost:   2,
-				ForceAttemptHTTP2:     true,
-			},
-		}
-	}
 	nowFn := cfg.Now
 	if nowFn == nil {
 		nowFn = time.Now
 	}
 
+	jwksCache := cfg.JWKSCache
+	if jwksCache != nil {
+		if jwksCache.URL() != jwksURL {
+			return nil, fmt.Errorf("oidc: shared jwks cache url %q does not match verifier jwks_url %q", jwksCache.URL(), jwksURL)
+		}
+	} else {
+		var err error
+		jwksCache, err = NewJWKSCache(JWKSCacheConfig{
+			JWKSURL:            jwksURL,
+			CacheTTL:           cfg.CacheTTL,
+			MinRefreshInterval: cfg.MinRefreshInterval,
+			HTTPClient:         cfg.HTTPClient,
+			Now:                nowFn,
+		})
+		if err != nil {
+			return nil, err
+		}
+	}
+
 	return &Verifier{
-		issuer:             issuer,
-		audience:           audience,
-		jwksURL:            jwksURL,
-		allowedSubjects:    allowed,
-		clockSkew:          clockSkew,
-		cacheTTL:           cacheTTL,
-		minRefreshInterval: minRefresh,
-		httpClient:         httpClient,
-		nowFn:              nowFn,
-		keys:               make(map[string]cachedKey),
+		issuer:          issuer,
+		audience:        audience,
+		allowedSubjects: allowed,
+		clockSkew:       clockSkew,
+		nowFn:           nowFn,
+		jwks:            jwksCache,
 	}, nil
+}
+
+// JWKSCache returns the underlying remote JWKS cache so sibling verifiers for the same
+// issuer/JWKS endpoint can share cached keys and singleflight refreshes.
+func (v *Verifier) JWKSCache() *JWKSCache {
+	if v == nil {
+		return nil
+	}
+	return v.jwks
 }
 
 func validateHTTPURL(raw, field string) error {
@@ -365,33 +441,36 @@ func parseAudiences(raw json.RawMessage) ([]string, error) {
 // Warmup proactively fetches and caches the remote JWKS so the first incoming
 // request does not pay DNS/TLS/JWKS fetch latency synchronously.
 func (v *Verifier) Warmup(ctx context.Context) error {
-	_, err := v.refreshJWKS(ctx)
-	return err
+	return v.jwks.Warmup(ctx)
 }
 
-func (v *Verifier) softTTL() time.Duration {
-	if v.cacheTTL <= 0 {
+func (v *Verifier) resolveKey(ctx context.Context, kid, alg string) (cachedKey, error) {
+	return v.jwks.resolveKey(ctx, kid, alg)
+}
+
+func (c *JWKSCache) softTTL() time.Duration {
+	if c.cacheTTL <= 0 {
 		return 0
 	}
-	return (v.cacheTTL * 3) / 4
+	return (c.cacheTTL * 3) / 4
 }
 
-func (v *Verifier) triggerBackgroundRefresh() {
-	if !v.bgRefreshing.CompareAndSwap(false, true) {
+func (c *JWKSCache) triggerBackgroundRefresh() {
+	if !c.bgRefreshing.CompareAndSwap(false, true) {
 		return
 	}
 	go func() {
-		defer v.bgRefreshing.Store(false)
+		defer c.bgRefreshing.Store(false)
 		bgCtx, cancel := context.WithTimeout(context.Background(), defaultHTTPTimeout)
 		defer cancel()
-		_, _ = v.refreshJWKS(bgCtx)
+		_, _ = c.refreshJWKS(bgCtx)
 	}()
 }
 
-func (v *Verifier) currentKeySetLocked() keySet {
+func (c *JWKSCache) currentKeySetLocked() keySet {
 	return keySet{
-		byKid: v.keys,
-		anon:  v.anonKeys,
+		byKid: c.keys,
+		anon:  c.anonKeys,
 	}
 }
 
@@ -399,49 +478,49 @@ func (ks keySet) isEmpty() bool {
 	return len(ks.byKid) == 0 && len(ks.anon) == 0
 }
 
-func (v *Verifier) resolveKey(ctx context.Context, kid, alg string) (cachedKey, error) {
-	now := v.nowFn().UTC()
+func (c *JWKSCache) resolveKey(ctx context.Context, kid, alg string) (cachedKey, error) {
+	now := c.nowFn().UTC()
 
-	v.mu.RLock()
-	cacheFresh := !v.keysFetchedAt.IsZero() && now.Sub(v.keysFetchedAt) < v.cacheTTL
-	softExpired := cacheFresh && now.Sub(v.keysFetchedAt) >= v.softTTL()
-	refreshOnCooldown := !v.lastRefreshAt.IsZero() && now.Sub(v.lastRefreshAt) < v.minRefreshInterval
-	cached := v.currentKeySetLocked()
-	lastFailed := v.lastRefreshFailed
+	c.mu.RLock()
+	cacheFresh := !c.keysFetchedAt.IsZero() && now.Sub(c.keysFetchedAt) < c.cacheTTL
+	softExpired := cacheFresh && now.Sub(c.keysFetchedAt) >= c.softTTL()
+	refreshOnCooldown := !c.lastRefreshAt.IsZero() && now.Sub(c.lastRefreshAt) < c.minRefreshInterval
+	cached := c.currentKeySetLocked()
+	lastFailed := c.lastRefreshFailed
 	if cacheFresh {
 		if k, ok := lookupCompatibleKey(cached, kid, alg); ok {
-			v.mu.RUnlock()
+			c.mu.RUnlock()
 			if softExpired && !refreshOnCooldown {
-				v.triggerBackgroundRefresh()
+				c.triggerBackgroundRefresh()
 			}
 			return k, nil
 		}
 		// Prevent JWKS refresh flooding when attackers send random unknown kids.
 		if refreshOnCooldown {
-			v.mu.RUnlock()
+			c.mu.RUnlock()
 			return cachedKey{}, ErrKeyNotFound
 		}
 	} else if refreshOnCooldown {
 		// Honor refresh cooldown even when cache is empty/expired so an upstream JWKS
 		// outage does not cause every request to hammer JWKS serially.
 		if k, ok := lookupCompatibleKey(cached, kid, alg); ok {
-			v.mu.RUnlock()
+			c.mu.RUnlock()
 			return k, nil
 		}
-		v.mu.RUnlock()
+		c.mu.RUnlock()
 		if lastFailed || cached.isEmpty() {
 			return cachedKey{}, fmt.Errorf("%w: refresh on cooldown after recent failure", ErrJWKSFetch)
 		}
 		return cachedKey{}, ErrKeyNotFound
 	}
-	v.mu.RUnlock()
+	c.mu.RUnlock()
 
-	keys, err := v.refreshJWKS(ctx)
+	keys, err := c.refreshJWKS(ctx)
 	if err != nil {
 		// Fall back to existing cached keys if transient network error occurs on refresh.
-		v.mu.RLock()
-		k, ok := lookupCompatibleKey(v.currentKeySetLocked(), kid, alg)
-		v.mu.RUnlock()
+		c.mu.RLock()
+		k, ok := lookupCompatibleKey(c.currentKeySetLocked(), kid, alg)
+		c.mu.RUnlock()
 		if ok {
 			return k, nil
 		}
@@ -454,44 +533,44 @@ func (v *Verifier) resolveKey(ctx context.Context, kid, alg string) (cachedKey, 
 	return cachedKey{}, ErrKeyNotFound
 }
 
-func (v *Verifier) refreshJWKS(ctx context.Context) (keySet, error) {
-	ch := v.refreshGroup.DoChan("jwks", func() (any, error) {
-		v.mu.RLock()
-		prevETag := v.jwksETag
-		v.mu.RUnlock()
+func (c *JWKSCache) refreshJWKS(ctx context.Context) (keySet, error) {
+	ch := c.refreshGroup.DoChan("jwks", func() (any, error) {
+		c.mu.RLock()
+		prevETag := c.jwksETag
+		c.mu.RUnlock()
 
 		// Decouple outbound JWKS fetch from an individual caller's cancellation so one
 		// timed-out request cannot abort refresh for concurrent callers.
 		fetchCtx, cancel := context.WithTimeout(context.Background(), defaultHTTPTimeout)
 		defer cancel()
 
-		fetched, newETag, notModified, err := v.fetchJWKS(fetchCtx, prevETag)
-		now := v.nowFn().UTC()
+		fetched, newETag, notModified, err := c.fetchJWKS(fetchCtx, prevETag)
+		now := c.nowFn().UTC()
 		if err != nil {
-			v.mu.Lock()
-			v.lastRefreshAt = now
-			v.lastRefreshFailed = true
-			v.mu.Unlock()
+			c.mu.Lock()
+			c.lastRefreshAt = now
+			c.lastRefreshFailed = true
+			c.mu.Unlock()
 			return nil, err
 		}
 
-		v.mu.Lock()
-		defer v.mu.Unlock()
-		v.lastRefreshAt = now
-		if notModified && !v.currentKeySetLocked().isEmpty() {
-			v.keysFetchedAt = now
-			v.lastRefreshFailed = false
+		c.mu.Lock()
+		defer c.mu.Unlock()
+		c.lastRefreshAt = now
+		if notModified && !c.currentKeySetLocked().isEmpty() {
+			c.keysFetchedAt = now
+			c.lastRefreshFailed = false
 			if newETag != "" {
-				v.jwksETag = newETag
+				c.jwksETag = newETag
 			}
-			return v.currentKeySetLocked(), nil
+			return c.currentKeySetLocked(), nil
 		}
-		v.keys = fetched.byKid
-		v.anonKeys = fetched.anon
-		v.keysFetchedAt = now
-		v.lastRefreshFailed = false
+		c.keys = fetched.byKid
+		c.anonKeys = fetched.anon
+		c.keysFetchedAt = now
+		c.lastRefreshFailed = false
 		// Unconditionally replace jwksETag on 200 OK so omitting ETag clears any stale tag.
-		v.jwksETag = newETag
+		c.jwksETag = newETag
 		return fetched, nil
 	})
 
@@ -550,8 +629,8 @@ func isKeyTypeCompatible(pub crypto.PublicKey, alg string) bool {
 	}
 }
 
-func (v *Verifier) fetchJWKS(ctx context.Context, ifNoneMatch string) (keySet, string, bool, error) {
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, v.jwksURL, nil)
+func (c *JWKSCache) fetchJWKS(ctx context.Context, ifNoneMatch string) (keySet, string, bool, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, c.jwksURL, nil)
 	if err != nil {
 		return keySet{}, "", false, err
 	}
@@ -560,7 +639,7 @@ func (v *Verifier) fetchJWKS(ctx context.Context, ifNoneMatch string) (keySet, s
 		req.Header.Set("If-None-Match", ifNoneMatch)
 	}
 
-	resp, err := v.httpClient.Do(req)
+	resp, err := c.httpClient.Do(req)
 	if err != nil {
 		return keySet{}, "", false, err
 	}

@@ -122,39 +122,6 @@ static void ojt_voice_close(OjtVoice *v) {
 	free(v);
 }
 
-static OpusEncoder *ojt_create_opus_encoder(int sample_rate, int bitrate, int complexity, int *out_err) {
-	int err = OPUS_OK;
-	OpusEncoder *enc = opus_encoder_create((opus_int32)sample_rate, 1, OPUS_APPLICATION_VOIP, &err);
-	if (err != OPUS_OK || enc == NULL) {
-		if (out_err != NULL) {
-			*out_err = err;
-		}
-		return NULL;
-	}
-	err = opus_encoder_ctl(enc, OPUS_SET_BITRATE((opus_int32)bitrate));
-	if (err == OPUS_OK) {
-		err = opus_encoder_ctl(enc, OPUS_SET_COMPLEXITY((opus_int32)complexity));
-	}
-	if (err == OPUS_OK) {
-		err = opus_encoder_ctl(enc, OPUS_SET_SIGNAL(OPUS_SIGNAL_VOICE));
-	}
-	if (err != OPUS_OK) {
-		opus_encoder_destroy(enc);
-		if (out_err != NULL) {
-			*out_err = err;
-		}
-		return NULL;
-	}
-	if (out_err != NULL) {
-		*out_err = OPUS_OK;
-	}
-	return enc;
-}
-
-static int ojt_reset_opus_encoder(OpusEncoder *enc) {
-	return opus_encoder_ctl(enc, OPUS_RESET_STATE);
-}
-
 static int ojt_synthesize_begin(
 	OjtFrontend *f,
 	OjtVoice *v,
@@ -330,13 +297,15 @@ import (
 	"runtime"
 	"sync"
 	"unsafe"
+
+	"github.com/liria24/voicett/internal/opusenc"
 )
 
 const (
 	ojtSampleRate     = 48000
 	ojtFrameSamples   = 960 // 20ms at 48kHz
-	ojtOpusBitrate    = 24000
-	ojtOpusComplexity = 3
+	ojtOpusBitrate    = opusenc.DefaultBitrate
+	ojtOpusComplexity = opusenc.DefaultComplexity
 	ojtBatchFrames    = 20 // 400ms per batch flush
 	ojtBatchBufBytes  = 32 * 1024
 )
@@ -349,7 +318,7 @@ type voiceCacheEntry struct {
 type ojtSlot struct {
 	maxVoices int
 	frontend  *C.OjtFrontend
-	opusEnc   *C.OpusEncoder
+	opusEnc   *opusenc.Encoder
 	lru       *list.List
 	voices    map[string]*list.Element
 	batchBuf  []byte
@@ -364,11 +333,10 @@ func openOJTSlot(dicDir string, maxVoices int) (*ojtSlot, error) {
 		return nil, fmt.Errorf("failed to initialize Open JTalk frontend with dictionary %q (rc=%d)", dicDir, int(rc))
 	}
 
-	var opusErr C.int
-	opusEnc := C.ojt_create_opus_encoder(ojtSampleRate, ojtOpusBitrate, ojtOpusComplexity, &opusErr)
-	if opusEnc == nil {
+	opusEnc, err := opusenc.NewMonoVOIP(ojtSampleRate, ojtOpusBitrate, ojtOpusComplexity)
+	if err != nil {
 		C.ojt_frontend_close(frontend)
-		return nil, fmt.Errorf("failed to initialize Opus encoder (code=%d)", int(opusErr))
+		return nil, fmt.Errorf("failed to initialize Opus encoder: %w", err)
 	}
 
 	return &ojtSlot{
@@ -434,7 +402,7 @@ func (s *ojtSlot) close() {
 	}
 	s.unloadVoices()
 	if s.opusEnc != nil {
-		C.opus_encoder_destroy(s.opusEnc)
+		s.opusEnc.Close()
 		s.opusEnc = nil
 	}
 	if s.frontend != nil {
@@ -565,8 +533,8 @@ func (e *nativeEngine) SynthesizeStream(
 	}
 	defer C.ojt_synthesize_end(voice)
 
-	if ctl := C.ojt_reset_opus_encoder(slot.opusEnc); ctl != C.OPUS_OK {
-		return fmt.Errorf("opus reset failed (code=%d)", int(ctl))
+	if err := slot.opusEnc.Reset(); err != nil {
+		return err
 	}
 
 	total := int(nsamples)
@@ -575,7 +543,7 @@ func (e *nativeEngine) SynthesizeStream(
 		var frames C.size_t
 		encRC := C.ojt_encode_opus_batch(
 			voice,
-			slot.opusEnc,
+			(*C.OpusEncoder)(slot.opusEnc.RawPtr()),
 			C.size_t(offset),
 			C.size_t(total),
 			C.double(gain),
@@ -585,6 +553,7 @@ func (e *nativeEngine) SynthesizeStream(
 			&written,
 			&frames,
 		)
+		runtime.KeepAlive(slot.opusEnc)
 		runtime.KeepAlive(slot.batchBuf)
 		if encRC != 0 {
 			return fmt.Errorf("opus_encode failed (code=%d)", int(encRC))

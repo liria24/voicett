@@ -162,12 +162,6 @@ func ClampBio(s string) string {
 	return textutil.TruncateRunes(s, MaxBioRunes)
 }
 
-// FetchAttachmentIcon downloads a Discord CDN image attachment safely (SSRF-guarded, <= 8 MiB,
-// magic-byte validated) and encodes it as a Discord Data URI Icon.
-func FetchAttachmentIcon(ctx context.Context, httpClient *http.Client, att discord.Attachment) (*discord.Icon, error) {
-	return fetchAttachmentIconWithHosts(ctx, i18n.LocaleJA, httpClient, att, defaultAllowedImageHosts, true)
-}
-
 func fetchAttachmentIconWithHosts(
 	ctx context.Context,
 	loc i18n.Locale,
@@ -410,11 +404,6 @@ func formatProfileUpdateNotice(loc i18n.Locale, updatedParts []string, nickDenie
 	return fmt.Sprintf(m.ProfileNoticeUpdatedFmt, strings.Join(updatedParts, m.ProfileListSep))
 }
 
-// ApplyUpdate applies non-nil fields in in using the default Japanese locale.
-func ApplyUpdate(ctx context.Context, updater MemberUpdater, guildID snowflake.ID, in UpdateInput) (string, error) {
-	return ApplyUpdateLocale(ctx, i18n.LocaleJA, updater, guildID, in)
-}
-
 // ApplyUpdateLocale applies non-nil fields in in to the bot's per-guild member profile.
 func ApplyUpdateLocale(ctx context.Context, loc i18n.Locale, updater MemberUpdater, guildID snowflake.ID, in UpdateInput) (string, error) {
 	m := i18n.Catalog(loc)
@@ -501,11 +490,6 @@ func applySingleUpdate(ctx context.Context, loc i18n.Locale, updater MemberUpdat
 
 	slog.Warn("guildprofile update failed", slog.String("guild_id", guildID.String()), slog.Any("err", err))
 	return nil, false, errors.New(m.ProfileErrUpdateFailed)
-}
-
-// ApplyReset clears per-guild nickname, bio, avatar, and banner using the default Japanese locale.
-func ApplyReset(ctx context.Context, updater MemberUpdater, guildID snowflake.ID) (string, error) {
-	return ApplyResetLocale(ctx, i18n.LocaleJA, updater, guildID)
 }
 
 // ApplyResetLocale clears per-guild nickname, bio, avatar, and banner back to global defaults.

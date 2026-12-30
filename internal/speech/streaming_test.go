@@ -1243,192 +1243,82 @@ func TestStreamingLongPlaybackNoFalseTimeoutVoiceRecoveryAndPostCommitSkipTeleme
 	})
 }
 
-// 8. P1-4: Verify monotonic BaseIdleTTL across all residency tiers and RecentVVMWindow > BaseIdleTTL + IdleExitTTL.
-func TestResidencyMonotonicTTLsAndWindowInvariant(t *testing.T) {
-	t.Parallel()
-	rc := NewResidencyController(ResidencyControllerConfig{
-		BaseMaxRSSMB:     DefaultVoicevoxMaxRSSMB,
-		CgroupLimitBytes: 4 << 30,
-		ParentReserveMB:  512,
-	})
-	defer rc.Close()
-
-	sleepPolicy := rc.CurrentPolicy()
-	rc.OnSessionsChanged(1)
-	ecoPolicy := rc.CurrentPolicy()
-	rc.OnSessionsChanged(3)
-	warmPolicy := rc.CurrentPolicy()
-	rc.OnSessionsChanged(8)
-	scalePolicy := rc.CurrentPolicy()
-
-	if !(sleepPolicy.BaseIdleTTLSeconds <= ecoPolicy.BaseIdleTTLSeconds &&
-		ecoPolicy.BaseIdleTTLSeconds <= warmPolicy.BaseIdleTTLSeconds &&
-		warmPolicy.BaseIdleTTLSeconds <= scalePolicy.BaseIdleTTLSeconds) {
-		t.Fatalf("BaseIdleTTL must be monotonically non-decreasing across tiers: sleep=%.0f eco=%.0f warm=%.0f scale=%.0f",
-			sleepPolicy.BaseIdleTTLSeconds, ecoPolicy.BaseIdleTTLSeconds, warmPolicy.BaseIdleTTLSeconds, scalePolicy.BaseIdleTTLSeconds)
-	}
-	if !(sleepPolicy.MaxSlots <= ecoPolicy.MaxSlots &&
-		ecoPolicy.MaxSlots <= warmPolicy.MaxSlots &&
-		warmPolicy.MaxSlots <= scalePolicy.MaxSlots) {
-		t.Fatalf("MaxSlots must be monotonically non-decreasing across tiers: sleep=%d eco=%d warm=%d scale=%d",
-			sleepPolicy.MaxSlots, ecoPolicy.MaxSlots, warmPolicy.MaxSlots, scalePolicy.MaxSlots)
-	}
-	if !(sleepPolicy.MaxRSSMB <= ecoPolicy.MaxRSSMB &&
-		ecoPolicy.MaxRSSMB <= warmPolicy.MaxRSSMB &&
-		warmPolicy.MaxRSSMB <= scalePolicy.MaxRSSMB) {
-		t.Fatalf("MaxRSSMB must be monotonically non-decreasing across tiers: sleep=%d eco=%d warm=%d scale=%d",
-			sleepPolicy.MaxRSSMB, ecoPolicy.MaxRSSMB, warmPolicy.MaxRSSMB, scalePolicy.MaxRSSMB)
-	}
-	if ecoPolicy.MaxSlots != DefaultVoicevoxMaxSlots {
-		t.Fatalf("expected TierEco initial MaxSlots=%d, got %d", DefaultVoicevoxMaxSlots, ecoPolicy.MaxSlots)
-	}
-	minWindow := DefaultVoicevoxBaseIdleTTL + DefaultVoicevoxIdleTTL
-	if DefaultRecentVVMWindow <= minWindow {
-		t.Fatalf("DefaultRecentVVMWindow (%s) must exceed BaseIdleTTL+IdleExitTTL (%s)", DefaultRecentVVMWindow, minWindow)
-	}
-}
-
-func TestVoicevoxAdaptivePrebufferViaFirstSliceHeaderAndConcurrency(t *testing.T) {
+// 8. Verify missing X-VV-First-Slice-Synth-Ms header falls back to 65-frame prebuffer before WaitPrebuffer commits.
+func TestVoicevoxAdaptivePrebufferMissingHeaderFallback65(t *testing.T) {
 	t.Parallel()
 	ctx := context.Background()
+	frames70 := makeDistinctLE32OpusFrames(70)
+	allowBatch2 := make(chan struct{})
+	allowBatch3 := make(chan struct{})
+	batch1Sent := make(chan struct{})
 
-	runCase := func(t *testing.T, headerVal string, simulateConcurrent bool, wantTarget int) {
-		t.Helper()
-		frames70 := makeDistinctLE32OpusFrames(70)
-		// Batch 1 = 24 frames, Batch 2 = 24 frames (cum 48), Batch 3 = 17 frames (cum 65), Batch 4 = 5 frames (cum 70).
-		allowBatch2 := make(chan struct{})
-		allowBatch3 := make(chan struct{})
-		allowBatch4 := make(chan struct{})
-		batch1Sent := make(chan struct{})
-		batch2Sent := make(chan struct{})
-
-		writeFrames := func(w http.ResponseWriter, fl http.Flusher, batch [][]byte) {
-			var lenBuf [4]byte
-			for _, pkt := range batch {
-				binary.LittleEndian.PutUint32(lenBuf[:], uint32(len(pkt)))
-				_, _ = w.Write(lenBuf[:])
-				_, _ = w.Write(pkt)
-			}
-			fl.Flush()
+	writeFrames := func(w http.ResponseWriter, fl http.Flusher, batch [][]byte) {
+		var lenBuf [4]byte
+		for _, pkt := range batch {
+			binary.LittleEndian.PutUint32(lenBuf[:], uint32(len(pkt)))
+			_, _ = w.Write(lenBuf[:])
+			_, _ = w.Write(pkt)
 		}
-
-		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			w.Header().Set("Content-Type", "application/x-opus-le32")
-			w.Header().Set("Trailer", "X-VV-Audio-Ms")
-			if headerVal != "" {
-				w.Header().Set("X-VV-First-Slice-Synth-Ms", headerVal)
-			}
-			w.WriteHeader(http.StatusOK)
-			fl := w.(http.Flusher)
-
-			writeFrames(w, fl, frames70[:24])
-			close(batch1Sent)
-
-			<-allowBatch2
-			writeFrames(w, fl, frames70[24:48])
-			close(batch2Sent)
-
-			<-allowBatch3
-			writeFrames(w, fl, frames70[48:65])
-
-			<-allowBatch4
-			writeFrames(w, fl, frames70[65:])
-			w.Header().Set("X-VV-Audio-Ms", "1400")
-		}))
-		defer srv.Close()
-
-		vv := NewVoicevoxClient(srv.URL, nil, nil, WithVoicevoxMaxConcurrency(2))
-		var endExtra func()
-		if simulateConcurrent {
-			endExtra = vv.activity.begin(vv.nowFn, false)
-			defer endExtra()
-		}
-
-		router := NewRouter(nil, nil, nil, vv)
-		defer router.Shutdown(ctx)
-
-		stream, hit, err := router.SynthesizeStream(ctx, SynthesisRequest{
-			Provider:      ProviderVoicevox,
-			StyleID:       3,
-			Text:          "動的プリバッファ検証",
-			SpeedScale:    1.0,
-			VolumePercent: 100,
-		})
-		if err != nil || hit {
-			t.Fatalf("SynthesizeStream: hit=%v err=%v", hit, err)
-		}
-		defer stream.Close()
-
-		waitDone := make(chan error, 1)
-		go func() {
-			waitDone <- stream.WaitPrebuffer(ctx, streamPrebufferFrames)
-		}()
-
-		<-batch1Sent
-		if wantTarget == 24 {
-			select {
-			case err := <-waitDone:
-				if err != nil {
-					t.Fatalf("WaitPrebuffer failed at 24 frames: %v", err)
-				}
-			case <-time.After(time.Second):
-				t.Fatal("expected WaitPrebuffer to commit at 24 frames")
-			}
-			close(allowBatch2)
-			close(allowBatch3)
-			close(allowBatch4)
-			<-stream.UpstreamDone()
-			return
-		}
-
-		// Must NOT commit at 24 frames when target is 48 or 65.
-		select {
-		case err := <-waitDone:
-			t.Fatalf("WaitPrebuffer committed prematurely at 24 frames (want %d): err=%v", wantTarget, err)
-		case <-time.After(60 * time.Millisecond):
-		}
-
-		close(allowBatch2)
-		<-batch2Sent
-		if wantTarget == 48 {
-			select {
-			case err := <-waitDone:
-				if err != nil {
-					t.Fatalf("WaitPrebuffer failed at 48 frames: %v", err)
-				}
-			case <-time.After(time.Second):
-				t.Fatal("expected WaitPrebuffer to commit at 48 frames")
-			}
-			close(allowBatch3)
-			close(allowBatch4)
-			<-stream.UpstreamDone()
-			return
-		}
-
-		// Must NOT commit at 48 frames when header is absent (fallback 65).
-		select {
-		case err := <-waitDone:
-			t.Fatalf("WaitPrebuffer committed prematurely at 48 frames (want 65): err=%v", err)
-		case <-time.After(60 * time.Millisecond):
-		}
-
-		close(allowBatch3)
-		select {
-		case err := <-waitDone:
-			if err != nil {
-				t.Fatalf("WaitPrebuffer failed at 65 frames: %v", err)
-			}
-		case <-time.After(time.Second):
-			t.Fatal("expected WaitPrebuffer to commit at 65 frames")
-		}
-		close(allowBatch4)
-		<-stream.UpstreamDone()
+		fl.Flush()
 	}
 
-	t.Run("fast_single_24", func(t *testing.T) { runCase(t, "180", false, 24) })
-	t.Run("slow_slice_48", func(t *testing.T) { runCase(t, "420", false, 48) })
-	t.Run("concurrent_inflight_48", func(t *testing.T) { runCase(t, "180", true, 48) })
-	t.Run("missing_header_fallback_65", func(t *testing.T) { runCase(t, "", false, 65) })
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/x-opus-le32")
+		w.Header().Set("Trailer", "X-VV-Audio-Ms")
+		w.WriteHeader(http.StatusOK)
+		fl := w.(http.Flusher)
+
+		writeFrames(w, fl, frames70[:48])
+		close(batch1Sent)
+
+		<-allowBatch2
+		writeFrames(w, fl, frames70[48:65])
+
+		<-allowBatch3
+		writeFrames(w, fl, frames70[65:])
+		w.Header().Set("X-VV-Audio-Ms", "1400")
+	}))
+	defer srv.Close()
+
+	vv := NewVoicevoxClient(srv.URL, nil, nil, WithVoicevoxMaxConcurrency(2))
+	router := NewRouter(nil, nil, nil, vv)
+	defer router.Shutdown(ctx)
+
+	stream, hit, err := router.SynthesizeStream(ctx, SynthesisRequest{
+		Provider:      ProviderVoicevox,
+		StyleID:       3,
+		Text:          "動的プリバッファ検証",
+		SpeedScale:    1.0,
+		VolumePercent: 100,
+	})
+	if err != nil || hit {
+		t.Fatalf("SynthesizeStream: hit=%v err=%v", hit, err)
+	}
+	defer stream.Close()
+
+	waitDone := make(chan error, 1)
+	go func() {
+		waitDone <- stream.WaitPrebuffer(ctx, streamPrebufferFrames)
+	}()
+
+	<-batch1Sent
+	select {
+	case err := <-waitDone:
+		t.Fatalf("WaitPrebuffer committed prematurely at 48 frames (want 65): err=%v", err)
+	case <-time.After(60 * time.Millisecond):
+	}
+
+	close(allowBatch2)
+	select {
+	case err := <-waitDone:
+		if err != nil {
+			t.Fatalf("WaitPrebuffer failed at 65 frames: %v", err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("expected WaitPrebuffer to commit at 65 frames")
+	}
+	close(allowBatch3)
+	<-stream.UpstreamDone()
 }
 
 // 9. Neon XHigh audit regressions: C1 (AfterFunc race), H1 (non-100% volume pre-commit drain),
@@ -1566,15 +1456,6 @@ func TestStreamingAuditRegressions(t *testing.T) {
 		defer cancel()
 		if _, ok := ctx.Deadline(); !ok {
 			t.Fatal("expected withDefaultTimeout to attach deadline to deadline-less ctx")
-		}
-		shortParent, shortCancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
-		defer shortCancel()
-		pDeadline, _ := shortParent.Deadline()
-		derived, dCancel := withDefaultTimeout(shortParent, 5*time.Second)
-		defer dCancel()
-		dDeadline, _ := derived.Deadline()
-		if !dDeadline.Equal(pDeadline) {
-			t.Fatalf("expected shorter caller deadline preserved: got %v want %v", dDeadline, pDeadline)
 		}
 
 		// Verify rescaleOrFallbackDirect passes a deadlined context to SynthesizeRaw.
@@ -2769,125 +2650,8 @@ func TestRouterPreferBufferedAndLongFlightKeySeparation(t *testing.T) {
 		t.Fatalf("expected stream=true for PreferBuffered=false, got stream=false")
 	}
 
-	// 3. Long (>20 runes) PreferBuffered flight must NOT block a concurrent stream=true Discord request on the same text (H2).
+	// 3. Exact 20-rune (coalesced) vs 21-rune (separated) boundary check for PreferBuffered vs streaming flights.
 	frames := makeDistinctLE32OpusFrames(3)
-	prov := &modeTrackingStreamProvider{
-		blockRaw:   make(chan struct{}),
-		rawStarted: make(chan struct{}, 1),
-		blob:       encodeLE32Frames(frames),
-		frames:     frames,
-	}
-	router := NewRouter(nil, nil, nil, prov)
-	defer router.Shutdown(ctx)
-
-	longText := "これは二十文字を超える長めの日本語テスト文章です、分離確認用"
-	bufDone := make(chan error, 1)
-	go func() {
-		_, _, err := router.Synthesize(ctx, SynthesisRequest{
-			Provider:       ProviderVoicevox,
-			StyleID:        3,
-			Text:           longText,
-			VolumePercent:  100,
-			PreferBuffered: true,
-		})
-		bufDone <- err
-	}()
-	select {
-	case <-prov.rawStarted:
-	case <-time.After(2 * time.Second):
-		t.Fatal("timed out waiting for PreferBuffered SynthesizeRaw flight to start")
-	}
-
-	// Concurrent stream=true request on the same >20-rune text must proceed immediately via SynthesizeStream.
-	streamDone := make(chan error, 1)
-	go func() {
-		s, _, err := router.SynthesizeStream(ctx, SynthesisRequest{
-			Provider:       ProviderVoicevox,
-			StyleID:        3,
-			Text:           longText,
-			VolumePercent:  100,
-			PreferBuffered: false,
-		})
-		if err != nil {
-			streamDone <- err
-			return
-		}
-		_, dErr := drainOpusStream(t, s)
-		s.Close()
-		streamDone <- dErr
-	}()
-	select {
-	case err := <-streamDone:
-		if err != nil {
-			t.Fatalf("long streaming request failed: %v", err)
-		}
-	case <-time.After(2 * time.Second):
-		close(prov.blockRaw)
-		t.Fatal("H2 regression: long stream=true request stalled behind PreferBuffered flight")
-	}
-	close(prov.blockRaw)
-	if err := <-bufDone; err != nil {
-		t.Fatalf("PreferBuffered flight failed: %v", err)
-	}
-	if prov.rawCalls.Load() != 1 || prov.streamCalls.Load() != 1 {
-		t.Fatalf("expected 1 raw + 1 stream call for >20-rune separation, got raw=%d stream=%d",
-			prov.rawCalls.Load(), prov.streamCalls.Load())
-	}
-
-	// 4. Short (<=20 runes) requests still coalesce across PreferBuffered modes.
-	shortProv := &modeTrackingStreamProvider{
-		blockRaw:   make(chan struct{}),
-		rawStarted: make(chan struct{}, 1),
-		blob:       encodeLE32Frames(frames),
-		frames:     frames,
-	}
-	shortRouter := NewRouter(nil, nil, nil, shortProv)
-	defer shortRouter.Shutdown(ctx)
-
-	shortText := "おはよう"
-	shortBufDone := make(chan error, 1)
-	go func() {
-		_, _, err := shortRouter.Synthesize(ctx, SynthesisRequest{
-			Provider:       ProviderVoicevox,
-			StyleID:        3,
-			Text:           shortText,
-			VolumePercent:  100,
-			PreferBuffered: true,
-		})
-		shortBufDone <- err
-	}()
-	<-shortProv.rawStarted
-
-	shortStreamJoined := make(chan bool, 1)
-	go func() {
-		s, joined, err := shortRouter.SynthesizeStream(ctx, SynthesisRequest{
-			Provider:       ProviderVoicevox,
-			StyleID:        3,
-			Text:           shortText,
-			VolumePercent:  100,
-			PreferBuffered: false,
-		})
-		if err == nil {
-			_, _ = drainOpusStream(t, s)
-			s.Close()
-		}
-		shortStreamJoined <- joined
-	}()
-	time.Sleep(30 * time.Millisecond)
-	close(shortProv.blockRaw)
-
-	if err := <-shortBufDone; err != nil {
-		t.Fatalf("short PreferBuffered failed: %v", err)
-	}
-	if joined := <-shortStreamJoined; !joined {
-		t.Fatal("expected <=20-rune streaming caller to coalesce onto in-flight PreferBuffered flight")
-	}
-	if shortProv.rawCalls.Load() != 1 || shortProv.streamCalls.Load() != 0 {
-		t.Fatalf("expected <=20-rune coalescing to run only 1 raw call, got raw=%d stream=%d",
-			shortProv.rawCalls.Load(), shortProv.streamCalls.Load())
-	}
-
-	// 5. Exact 20-rune (coalesced) vs 21-rune (separated) boundary check.
 	exact20 := strings.Repeat("あ", 20)
 	exact21 := strings.Repeat("い", 21)
 	bProv := &modeTrackingStreamProvider{

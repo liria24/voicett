@@ -20,7 +20,6 @@ const (
 	maxRecentActors   = 512
 	maxRecentTextHash = 512
 	maxSeenMsgHashes  = 128
-	dictCacheTTL      = 5 * time.Second
 )
 
 type actorKey struct {
@@ -100,10 +99,11 @@ type ReadingSession struct {
 	currentActor  string
 	currentStop   context.CancelFunc
 
-	dictMu      sync.Mutex
-	dictRules   []speech.DictRule
-	dictFetched time.Time
-	dictWSID    string
+	dictMu     sync.Mutex
+	dictRules  []speech.DictRule
+	dictLoaded bool
+	dictGen    uint64
+	dictWSID   string
 
 	ctx    context.Context
 	cancel context.CancelFunc
@@ -204,7 +204,8 @@ func (s *ReadingSession) UpdatePolicy(pol QueuePolicy) {
 // InvalidateDictCache forces the next Enqueue to reload compiled workspace dictionary rules.
 func (s *ReadingSession) InvalidateDictCache() {
 	s.dictMu.Lock()
-	s.dictFetched = time.Time{}
+	s.dictGen++
+	s.dictLoaded = false
 	s.dictRules = nil
 	s.dictWSID = ""
 	s.dictMu.Unlock()
@@ -308,16 +309,17 @@ func (s *ReadingSession) Metrics() ReadingSessionMetrics {
 	}
 }
 
-func (s *ReadingSession) loadDictRules(ctx context.Context, workspaceID string, now time.Time) []speech.DictRule {
+func (s *ReadingSession) loadDictRules(ctx context.Context, workspaceID string) []speech.DictRule {
 	if s.store == nil || workspaceID == "" {
 		return nil
 	}
 	s.dictMu.Lock()
-	if s.dictWSID == workspaceID && !s.dictFetched.IsZero() && now.Sub(s.dictFetched) < dictCacheTTL {
+	if s.dictLoaded && s.dictWSID == workspaceID {
 		rules := s.dictRules
 		s.dictMu.Unlock()
 		return rules
 	}
+	gen := s.dictGen
 	s.dictMu.Unlock()
 
 	entries, err := s.store.ListWorkspaceDictEntries(ctx, workspaceID)
@@ -327,9 +329,11 @@ func (s *ReadingSession) loadDictRules(ctx context.Context, workspaceID string, 
 	}
 	rules := compileWorkspaceDictRules(entries)
 	s.dictMu.Lock()
-	s.dictWSID = workspaceID
-	s.dictRules = rules
-	s.dictFetched = now
+	if s.dictGen == gen {
+		s.dictWSID = workspaceID
+		s.dictRules = rules
+		s.dictLoaded = true
+	}
 	s.dictMu.Unlock()
 	return rules
 }
@@ -363,7 +367,7 @@ func (s *ReadingSession) Enqueue(ctx context.Context, msg InboundMessage) bool {
 		msg.WorkspaceID = s.workspaceID
 	}
 
-	rules := s.loadDictRules(ctx, msg.WorkspaceID, now)
+	rules := s.loadDictRules(ctx, msg.WorkspaceID)
 
 	sanOpts := pol.SanitizeOptions
 	sanOpts.EmoteSpans = msg.EmoteSpans
@@ -420,13 +424,13 @@ func (s *ReadingSession) Enqueue(ctx context.Context, msg InboundMessage) bool {
 		}
 		if pol.UserCooldown > 0 && aKey.id != "" {
 			if len(s.actorLastAt) >= maxRecentActors {
-				pruneActorTimeMap(s.actorLastAt, now.Add(-pol.UserCooldown), maxRecentActors)
+				pruneTimeMap(s.actorLastAt, now.Add(-pol.UserCooldown), maxRecentActors)
 			}
 			s.actorLastAt[aKey] = now
 		}
 		if pol.BurstDedupWindow > 0 {
 			if len(s.textHashLastAt) >= maxRecentTextHash {
-				pruneHashTimeMap(s.textHashLastAt, now.Add(-pol.BurstDedupWindow), maxRecentTextHash)
+				pruneTimeMap(s.textHashLastAt, now.Add(-pol.BurstDedupWindow), maxRecentTextHash)
 			}
 			s.textHashLastAt[textDigest] = now
 		}
@@ -843,38 +847,15 @@ func filterQueue(q []queuedUtterance, drop func(InboundMessage) bool) ([]queuedU
 	return out, removed
 }
 
-func pruneActorTimeMap(m map[actorKey]time.Time, cutoff time.Time, maxCap int) {
+func pruneTimeMap[K comparable](m map[K]time.Time, cutoff time.Time, maxCap int) {
 	for k, ts := range m {
 		if ts.Before(cutoff) {
 			delete(m, k)
 		}
 	}
-	// Hard cap against massive viewer raids inside a single cooldown window.
+	// Hard cap against massive viewer raids inside a single cooldown/dedup window.
 	if len(m) >= maxCap {
-		var oldestKey actorKey
-		var oldestTS time.Time
-		first := true
-		for k, ts := range m {
-			if first || ts.Before(oldestTS) {
-				oldestKey = k
-				oldestTS = ts
-				first = false
-			}
-		}
-		if !first {
-			delete(m, oldestKey)
-		}
-	}
-}
-
-func pruneHashTimeMap(m map[[32]byte]time.Time, cutoff time.Time, maxCap int) {
-	for k, ts := range m {
-		if ts.Before(cutoff) {
-			delete(m, k)
-		}
-	}
-	if len(m) >= maxCap {
-		var oldestKey [32]byte
+		var oldestKey K
 		var oldestTS time.Time
 		first := true
 		for k, ts := range m {

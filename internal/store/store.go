@@ -258,14 +258,6 @@ func tightenSQLiteFilePerms(dbPath string) {
 	}
 }
 
-func buildSQLiteDSN(dbPath string, isWriter bool) string {
-	return buildSQLiteDSNWithCache(dbPath, isWriter, mainCacheSizeKB)
-}
-
-func buildSQLiteDSNWithCache(dbPath string, isWriter bool, cacheSizeKB int) string {
-	return buildSQLiteDSNWithOptions(dbPath, isWriter, cacheSizeKB, 0)
-}
-
 func buildSQLiteDSNWithOptions(dbPath string, isWriter bool, cacheSizeKB, mmapSizeBytes int) string {
 	slash := filepath.ToSlash(dbPath)
 	// Ensure Windows drive paths become valid SQLite file URIs (e.g. file:///E:/path/db).

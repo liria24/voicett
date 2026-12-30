@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"net/url"
 	"regexp"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -29,12 +30,15 @@ const (
 	youtubeCostLiveChatMessagesList = 5
 
 	youtubeHTTPTimeout          = 10 * time.Second
-	youtubeMaxResponseBytes     = 512 * 1024
+	youtubeMaxResponseBytes     = 2 * 1024 * 1024
+	youtubeDefaultMaxResults    = 100
+	youtubeMinMaxResults        = 25
 	youtubeDedupRingSize        = 512
 	youtubeDefaultMinPoll       = 5 * time.Second
 	youtubeDefaultQuietPoll     = 15 * time.Second
 	youtubeDefaultOfflinePoll   = 30 * time.Second
 	youtubeDefaultBYOSearchPoll = 60 * time.Second
+	youtubeBYOSearchBackoffMax  = 10 * time.Minute
 	youtubeBackoffInitial       = 5 * time.Second
 	youtubeBackoffMax           = 60 * time.Second
 	youtubeRateLimitMinBackoff  = 30 * time.Second
@@ -45,25 +49,24 @@ const (
 	youtubeQuietStepThreshold   = 2
 	youtubeQuietMaxThreshold    = 4
 	youtubeMaxErrorReasonBytes  = 64
+
+	// youtubeLiveChatFields projects only fields consumed by youtubeLiveChatListResponse,
+	// cutting response payload size by ~60-70% to avoid response truncation on active chats.
+	youtubeLiveChatFields = "nextPageToken,pollingIntervalMillis,offlineAt," +
+		"items(id," +
+		"snippet(type,publishedAt,displayMessage," +
+		"textMessageDetails/messageText," +
+		"superChatDetails/userComment," +
+		"superStickerDetails/superStickerMetadata/altText," +
+		"messageDeletedDetails/deletedMessageId," +
+		"userBannedDetails/bannedUserDetails/channelId)," +
+		"authorDetails(channelId,displayName,isChatOwner,isChatModerator,isChatSponsor))"
 )
 
 var (
 	youtubeChannelIDRe = regexp.MustCompile(`^UC[A-Za-z0-9_-]{20,30}$`)
 	youtubeVideoIDRe   = regexp.MustCompile(`^[A-Za-z0-9_-]{11}$`)
-	youtubePTLocOnce   sync.Once
-	youtubePTLoc       *time.Location
 )
-
-func getYouTubePTLocation() *time.Location {
-	youtubePTLocOnce.Do(func() {
-		loc, err := time.LoadLocation("America/Los_Angeles")
-		if err != nil {
-			loc = time.FixedZone("PST", -8*3600)
-		}
-		youtubePTLoc = loc
-	})
-	return youtubePTLoc
-}
 
 // YouTubeQuotaStore atomically enforces the America/Los_Angeles (PT) daily YouTube Data API v3
 // quota budget for shared OAuth mode (C5). Satisfied by *store.Store.
@@ -115,6 +118,7 @@ type YouTubeLiveChatSource struct {
 	byoSearchPoll     time.Duration
 	backoffInitial    time.Duration
 	backoffMax        time.Duration
+	maxResponseBytes  int64
 
 	lifeMu  sync.Mutex
 	started bool
@@ -127,9 +131,7 @@ type YouTubeLiveChatSource struct {
 	lastEventAt   time.Time
 	lastErrorCode string
 
-	dedupRing [youtubeDedupRingSize]string
-	dedupHead int
-	dedupSet  map[string]struct{}
+	seen seenIDRing
 }
 
 // NewYouTubeLiveChatSource constructs a YouTubeLiveChatSource ready to Start().
@@ -196,7 +198,8 @@ func NewYouTubeLiveChatSource(cfg YouTubeConfig) *YouTubeLiveChatSource {
 		byoSearchPoll:     byoSearchPoll,
 		backoffInitial:    backoffInit,
 		backoffMax:        backoffMax,
-		dedupSet:          make(map[string]struct{}, youtubeDedupRingSize),
+		maxResponseBytes:  youtubeMaxResponseBytes,
+		seen:              newSeenIDRing(youtubeDedupRingSize),
 	}
 }
 
@@ -293,10 +296,34 @@ var (
 	errYouTubeQuotaStore        = errors.New("youtube quota store error")
 	errYouTubeInvalidExternalID = errors.New("youtube invalid external id")
 	errYouTubeNoActiveChat      = errors.New("youtube no active live chat")
+	errYouTubeResponseTooLarge  = errors.New("youtube response exceeded size limit")
 )
+
+func (s *YouTubeLiveChatSource) nextBYOSearchOfflineWait(current time.Duration) time.Duration {
+	base := s.byoSearchPoll
+	if base <= 0 {
+		base = youtubeDefaultBYOSearchPoll
+	}
+	maxWait := min(base*10, youtubeBYOSearchBackoffMax)
+	if maxWait < base {
+		maxWait = base
+	}
+	switch {
+	case current < base:
+		return base
+	case current < base*2:
+		return min(base*2, maxWait)
+	case current < base*5:
+		return min(base*5, maxWait)
+	default:
+		return maxWait
+	}
+}
 
 func (s *YouTubeLiveChatSource) runLoop(ctx context.Context) {
 	backoff := s.backoffInitial
+	pollMaxResults := youtubeDefaultMaxResults
+	byoOfflineWait := s.byoSearchPoll
 	var (
 		activeChatID       string
 		nextPageToken      string
@@ -340,7 +367,7 @@ func (s *YouTubeLiveChatSource) runLoop(ctx context.Context) {
 			if err != nil {
 				authRefreshRetried = false
 				errCode := "token_fetch_failed"
-				wait := jitterBackoff(backoff, s.backoffMax)
+				wait := jitterBackoff(backoff, s.backoffMax, youtubeBackoffInitial)
 				if errors.Is(err, ErrTokenRevoked) || errors.Is(err, ErrTokenNotFound) || errors.Is(err, ErrTokenForbidden) {
 					errCode = "token_revoked"
 					wait = youtubeTerminalAuthBackoff
@@ -367,7 +394,8 @@ func (s *YouTubeLiveChatSource) runLoop(ctx context.Context) {
 					s.setStatus(false, "")
 					wait := s.offlinePoll
 					if s.useBYOKey() && youtubeChannelIDRe.MatchString(s.cfg.ExternalID) {
-						wait = s.byoSearchPoll
+						wait = byoOfflineWait
+						byoOfflineWait = s.nextBYOSearchOfflineWait(byoOfflineWait)
 					}
 					if !sleepWithContext(ctx, wait) {
 						return
@@ -394,7 +422,7 @@ func (s *YouTubeLiveChatSource) runLoop(ctx context.Context) {
 					}
 					s.setStatus(false, "quota_store_error")
 					s.logger.Warn("youtube quota store reservation failed during discovery", slog.String("error_code", "quota_store_error"))
-					if !sleepWithContext(ctx, jitterBackoff(backoff, s.backoffMax)) {
+					if !sleepWithContext(ctx, jitterBackoff(backoff, s.backoffMax, youtubeBackoffInitial)) {
 						return
 					}
 					backoff = min(backoff*2, s.backoffMax)
@@ -413,7 +441,7 @@ func (s *YouTubeLiveChatSource) runLoop(ctx context.Context) {
 					}
 					s.setStatus(false, "network_error")
 					s.logger.Warn("youtube live broadcast discovery failed", slog.String("error_code", "network_error"))
-					if !sleepWithContext(ctx, jitterBackoff(backoff, s.backoffMax)) {
+					if !sleepWithContext(ctx, jitterBackoff(backoff, s.backoffMax, youtubeBackoffInitial)) {
 						return
 					}
 					backoff = min(backoff*2, s.backoffMax)
@@ -426,6 +454,8 @@ func (s *YouTubeLiveChatSource) runLoop(ctx context.Context) {
 			nextPageToken = ""
 			chatConnectedAt = s.nowFn().UTC()
 			emptyPolls = 0
+			pollMaxResults = youtubeDefaultMaxResults
+			byoOfflineWait = s.byoSearchPoll
 			backoff = s.backoffInitial
 			s.setStatus(true, "")
 			s.logger.Info("attached to youtube live chat")
@@ -433,10 +463,23 @@ func (s *YouTubeLiveChatSource) runLoop(ctx context.Context) {
 
 		// Step 3: Poll liveChatMessages.list adaptively.
 		isInitialPoll := nextPageToken == ""
-		pollResp, err := s.pollLiveChatMessages(ctx, accessToken, activeChatID, nextPageToken)
+		pollResp, err := s.pollLiveChatMessages(ctx, accessToken, activeChatID, nextPageToken, pollMaxResults)
 		if err != nil {
 			var apiErr *youtubeAPIError
 			switch {
+			case errors.Is(err, errYouTubeResponseTooLarge):
+				authRefreshRetried = false
+				nextMax := max(pollMaxResults/2, youtubeMinMaxResults)
+				s.logger.Warn("youtube live chat response exceeded size cap; reducing maxResults",
+					slog.Int("prev_max_results", pollMaxResults),
+					slog.Int("next_max_results", nextMax),
+				)
+				pollMaxResults = nextMax
+				s.setStatus(false, "response_too_large")
+				if !sleepWithContext(ctx, jitterBackoff(backoff, s.backoffMax, youtubeBackoffInitial)) {
+					return
+				}
+				backoff = min(backoff*2, s.backoffMax)
 			case errors.Is(err, errYouTubeQuotaExhausted):
 				authRefreshRetried = false
 				s.setStatus(false, "quota_exhausted")
@@ -451,7 +494,7 @@ func (s *YouTubeLiveChatSource) runLoop(ctx context.Context) {
 				}
 				s.setStatus(false, "quota_store_error")
 				s.logger.Warn("youtube quota store reservation failed during poll", slog.String("error_code", "quota_store_error"))
-				if !sleepWithContext(ctx, jitterBackoff(backoff, s.backoffMax)) {
+				if !sleepWithContext(ctx, jitterBackoff(backoff, s.backoffMax, youtubeBackoffInitial)) {
 					return
 				}
 				backoff = min(backoff*2, s.backoffMax)
@@ -461,6 +504,7 @@ func (s *YouTubeLiveChatSource) runLoop(ctx context.Context) {
 					activeChatID = ""
 					nextPageToken = ""
 					emptyPolls = 0
+					byoOfflineWait = s.byoSearchPoll
 					s.setStatus(false, "")
 					if !sleepWithContext(ctx, s.offlinePoll) {
 						return
@@ -481,7 +525,7 @@ func (s *YouTubeLiveChatSource) runLoop(ctx context.Context) {
 				}
 				s.setStatus(false, "network_error")
 				s.logger.Warn("youtube live chat poll failed", slog.String("error_code", "network_error"))
-				if !sleepWithContext(ctx, jitterBackoff(backoff, s.backoffMax)) {
+				if !sleepWithContext(ctx, jitterBackoff(backoff, s.backoffMax, youtubeBackoffInitial)) {
 					return
 				}
 				backoff = min(backoff*2, s.backoffMax)
@@ -491,10 +535,14 @@ func (s *YouTubeLiveChatSource) runLoop(ctx context.Context) {
 
 		authRefreshRetried = false
 		backoff = s.backoffInitial
+		if pollMaxResults < youtubeDefaultMaxResults && len(pollResp.Items) < pollMaxResults/2 {
+			pollMaxResults = min(pollMaxResults*2, youtubeDefaultMaxResults)
+		}
 		if pollResp.OfflineAt != "" {
 			activeChatID = ""
 			nextPageToken = ""
 			emptyPolls = 0
+			byoOfflineWait = s.byoSearchPoll
 			s.setStatus(false, "")
 			if !sleepWithContext(ctx, s.offlinePoll) {
 				return
@@ -531,6 +579,9 @@ func (s *YouTubeLiveChatSource) handleAPIError(apiErr *youtubeAPIError, backoff 
 	switch {
 	case apiErr.Status == http.StatusUnauthorized && !s.useBYOKey():
 		if authRefreshRetried {
+			if inv, ok := s.cfg.TokenProvider.(tokenInvalidator); ok {
+				inv.Invalidate("google", s.cfg.GoogleAccountID, s.cfg.ExpectedUserID)
+			}
 			s.setStatus(false, "token_revoked")
 			s.logger.Warn("youtube oauth token rejected after forced refresh", slog.Int("status", apiErr.Status), slog.String("reason", reason))
 			return youtubeTerminalAuthBackoff, false, s.backoffMax, false
@@ -548,7 +599,7 @@ func (s *YouTubeLiveChatSource) handleAPIError(apiErr *youtubeAPIError, backoff 
 		s.setStatus(false, "rate_limited")
 		s.logger.Warn("youtube api returned transient rate limit error", slog.Int("status", apiErr.Status), slog.String("reason", reason))
 		next := max(backoff, youtubeRateLimitMinBackoff)
-		return jitterBackoff(next, youtubeRateLimitMaxBackoff), false, min(next*2, youtubeRateLimitMaxBackoff), false
+		return jitterBackoff(next, youtubeRateLimitMaxBackoff, youtubeBackoffInitial), false, min(next*2, youtubeRateLimitMaxBackoff), false
 	case reason == "keyinvalid" || reason == "api_key_invalid" || (s.useBYOKey() && apiErr.Status == http.StatusBadRequest && strings.Contains(reason, "key")):
 		s.setStatus(false, "invalid_api_key")
 		s.logger.Warn("youtube byo api key rejected", slog.Int("status", apiErr.Status), slog.String("reason", reason))
@@ -561,7 +612,7 @@ func (s *YouTubeLiveChatSource) handleAPIError(apiErr *youtubeAPIError, backoff 
 		code := fmt.Sprintf("api_http_%d", apiErr.Status)
 		s.setStatus(false, code)
 		s.logger.Warn("youtube api request failed", slog.Int("status", apiErr.Status), slog.String("reason", reason))
-		return jitterBackoff(backoff, s.backoffMax), false, min(backoff*2, s.backoffMax), false
+		return jitterBackoff(backoff, s.backoffMax, youtubeBackoffInitial), false, min(backoff*2, s.backoffMax), false
 	}
 }
 
@@ -604,7 +655,7 @@ func (s *YouTubeLiveChatSource) computePollDelay(serverMillis int, emptyPolls in
 
 func (s *YouTubeLiveChatSource) quotaResetWait() time.Duration {
 	now := s.nowFn().UTC()
-	ptLoc := getYouTubePTLocation()
+	ptLoc := store.YouTubePTLocation()
 	nowPT := now.In(ptLoc)
 	nextMidnight := time.Date(nowPT.Year(), nowPT.Month(), nowPT.Day()+1, 0, 0, 5, 0, ptLoc)
 	untilReset := nextMidnight.Sub(nowPT)
@@ -654,15 +705,25 @@ func (s *YouTubeLiveChatSource) doYouTubeGet(ctx context.Context, accessToken st
 	}
 	defer resp.Body.Close()
 
-	body, err := io.ReadAll(io.LimitReader(resp.Body, youtubeMaxResponseBytes))
+	maxBytes := s.maxResponseBytes
+	if maxBytes <= 0 {
+		maxBytes = youtubeMaxResponseBytes
+	}
+	body, err := io.ReadAll(io.LimitReader(resp.Body, maxBytes+1))
 	if err != nil {
 		return errors.New("youtube http read failed")
 	}
 	if resp.StatusCode != http.StatusOK {
+		if int64(len(body)) > maxBytes {
+			body = body[:maxBytes]
+		}
 		return &youtubeAPIError{
 			Status: resp.StatusCode,
 			Reason: parseYouTubeErrorReason(body),
 		}
+	}
+	if int64(len(body)) > maxBytes {
+		return errYouTubeResponseTooLarge
 	}
 	if err := json.Unmarshal(body, dst); err != nil {
 		return errors.New("youtube json decode failed")
@@ -856,14 +917,18 @@ type youtubeLiveChatMessage struct {
 	} `json:"authorDetails"`
 }
 
-func (s *YouTubeLiveChatSource) pollLiveChatMessages(ctx context.Context, accessToken, liveChatID, pageToken string) (youtubeLiveChatListResponse, error) {
+func (s *YouTubeLiveChatSource) pollLiveChatMessages(ctx context.Context, accessToken, liveChatID, pageToken string, maxResults int) (youtubeLiveChatListResponse, error) {
 	if err := s.reserveSharedQuota(ctx, youtubeCostLiveChatMessagesList); err != nil {
 		return youtubeLiveChatListResponse{}, err
+	}
+	if maxResults <= 0 {
+		maxResults = youtubeDefaultMaxResults
 	}
 	q := url.Values{
 		"liveChatId": {liveChatID},
 		"part":       {"id,snippet,authorDetails"},
-		"maxResults": {"200"},
+		"fields":     {youtubeLiveChatFields},
+		"maxResults": {strconv.Itoa(maxResults)},
 	}
 	if pageToken != "" {
 		q.Set("pageToken", pageToken)
@@ -879,7 +944,7 @@ func (s *YouTubeLiveChatSource) dispatchItems(items []youtubeLiveChatMessage, is
 	cutoff := connectedAt.Add(-youtubeInitialBacklogGrace)
 	for _, item := range items {
 		msgID := strings.TrimSpace(item.ID)
-		if msgID != "" && s.seenMessageID(msgID) {
+		if msgID != "" && s.seen.Seen(msgID) {
 			continue
 		}
 
@@ -986,42 +1051,4 @@ func (s *YouTubeLiveChatSource) dispatchItems(items []youtubeLiveChatMessage, is
 		spoken++
 	}
 	return spoken, moderated
-}
-
-func (s *YouTubeLiveChatSource) seenMessageID(id string) bool {
-	if _, exists := s.dedupSet[id]; exists {
-		return true
-	}
-	if old := s.dedupRing[s.dedupHead]; old != "" {
-		delete(s.dedupSet, old)
-	}
-	s.dedupRing[s.dedupHead] = id
-	s.dedupSet[id] = struct{}{}
-	s.dedupHead = (s.dedupHead + 1) % youtubeDedupRingSize
-	return false
-}
-
-func sleepWithContext(ctx context.Context, d time.Duration) bool {
-	if d <= 0 {
-		return ctx.Err() == nil
-	}
-	t := time.NewTimer(d)
-	defer t.Stop()
-	select {
-	case <-ctx.Done():
-		return false
-	case <-t.C:
-		return true
-	}
-}
-
-func jitterBackoff(cur, maxBackoff time.Duration) time.Duration {
-	if cur <= 0 {
-		cur = youtubeBackoffInitial
-	}
-	if maxBackoff > 0 && cur > maxBackoff {
-		cur = maxBackoff
-	}
-	jitterRange := max(int64(cur/4), int64(time.Millisecond))
-	return cur + time.Duration(rand.Int64N(jitterRange))
 }

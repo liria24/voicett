@@ -82,9 +82,16 @@ func (s *udsProcessSupervisor) abortPreSpawn(attempt *startAttempt, err error) {
 
 func (s *udsProcessSupervisor) stopOrWait(ctx context.Context, mp *managedProcess, sendUnload bool) error {
 	if mp.stopStarted.CompareAndSwap(false, true) {
-		s.stopProcessWithCtx(ctx, mp, sendUnload)
-		s.CloseIdleConnections()
-		return nil
+		teardownTimeout := s.spec.killGrace*2 + 2*time.Second
+		if sendUnload {
+			teardownTimeout += defaultUnloadTimeout
+		}
+		go func() {
+			tCtx, cancel := context.WithTimeout(context.Background(), teardownTimeout)
+			defer cancel()
+			s.stopProcessWithCtx(tCtx, mp, sendUnload)
+			s.CloseIdleConnections()
+		}()
 	}
 	select {
 	case <-mp.waitDone:

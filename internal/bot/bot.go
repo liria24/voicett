@@ -21,6 +21,7 @@ import (
 	"github.com/liria24/voicett/internal/store"
 	"github.com/liria24/voicett/internal/streamsource"
 	"github.com/liria24/voicett/internal/supervisor"
+	"golang.org/x/sync/singleflight"
 )
 
 const (
@@ -145,55 +146,58 @@ type Bot struct {
 	nowFn         func() time.Time
 	startedAt     time.Time
 
-	mu                   sync.Mutex
-	client               *bot.Client
-	clientReady          atomic.Bool
-	appID                atomic.Uint64
-	appSynced            atomic.Bool
-	shuttingDown         atomic.Bool
-	skipHandoff          atomic.Bool
-	lastActivityUnixNano atomic.Int64
-	bootCancel           context.CancelFunc
-	telCancel            context.CancelFunc
-	telDone              chan struct{}
-	laneBCancel          context.CancelFunc
-	laneBDone            chan struct{}
-	idleMaintMu          sync.Mutex
-	idleMaintTimer       *time.Timer
-	idleMaintGen         uint64
-	feedbackLimiter      *feedbackLimiter
-	changelog            *changelogState
-	officialPermMu       sync.Mutex
-	officialPermCache    map[string]userGuildPermCacheEntry
-	webSyncSigner        *es256SyncSigner
-	webSyncHTTP          *http.Client
-	presence             *presenceController
-	flagsMu              sync.Mutex
-	flagsSnap            atomic.Pointer[featureFlagSnapshot]
-	activeSessMu         sync.Mutex
-	pendingRestoreLoaded bool
-	pendingRestoreGuilds map[string]struct{}
-	voiceSearch          *voiceSearchIndex
-	healthy              atomic.Bool
-	predictor            *speakerPredictor
-	prewarmCoord         *prewarmCoordinator
-	componentRouter      *discordx.ComponentRouter
-	msgDedup             *messageDedup
-	lastSeen             *lastSeenTracker
-	gcTuner              *gcTuner
-	coordinator          *session.Coordinator
-	obsHub               *obs.Hub
-	streamMu             sync.Mutex
-	streamSessions       map[string]*managedStreamSession
-	restoredStreams      map[string]HandoffStreamSession
-	streamTokenClient    streamsource.TokenProvider
-	streamSourceMu       sync.Mutex
-	globalStreamSources  map[string]*managedStreamSource
-	sourceGen            map[string]uint64
-	workspaceDemand      map[string]bool
-	sourceStopTimers     map[string]*time.Timer
-	dispatcher           *trackedEventDispatcher
-	handoff              *handoffCoordinator
+	mu                     sync.Mutex
+	client                 *bot.Client
+	clientReady            atomic.Bool
+	appID                  atomic.Uint64
+	appSynced              atomic.Bool
+	shuttingDown           atomic.Bool
+	skipHandoff            atomic.Bool
+	lastActivityUnixNano   atomic.Int64
+	bootCancel             context.CancelFunc
+	telCancel              context.CancelFunc
+	telDone                chan struct{}
+	laneBCancel            context.CancelFunc
+	laneBDone              chan struct{}
+	idleMaintMu            sync.Mutex
+	idleMaintTimer         *time.Timer
+	idleMaintGen           uint64
+	feedbackLimiter        *feedbackLimiter
+	changelog              *changelogState
+	officialPermMu         sync.Mutex
+	officialPermCache      map[string]userGuildPermCacheEntry
+	webSyncSigner          *es256SyncSigner
+	webSyncHTTP            *http.Client
+	presence               *presenceController
+	flagsMu                sync.Mutex
+	flagsSnap              atomic.Pointer[featureFlagSnapshot]
+	activeSessMu           sync.Mutex
+	pendingRestoreLoaded   bool
+	pendingRestoreGuilds   map[string]struct{}
+	voiceSearch            *voiceSearchIndex
+	healthy                atomic.Bool
+	predictor              *speakerPredictor
+	prewarmCoord           *prewarmCoordinator
+	componentRouter        *discordx.ComponentRouter
+	msgDedup               *messageDedup
+	lastSeen               *lastSeenTracker
+	gcTuner                *gcTuner
+	coordinator            *session.Coordinator
+	obsHub                 *obs.Hub
+	streamMu               sync.Mutex
+	streamSessions         map[string]*managedStreamSession
+	restoredStreams        map[string]HandoffStreamSession
+	streamTokenClient      streamsource.TokenProvider
+	streamSourceMu         sync.Mutex
+	globalStreamSources    map[string]*managedStreamSource
+	sourceGen              map[string]uint64
+	workspaceDemand        map[string]bool
+	sourceStopTimers       map[string]*time.Timer
+	streamIdleGrace        time.Duration
+	dispatcher             *trackedEventDispatcher
+	handoff                *handoffCoordinator
+	adminCacheInvalidate   atomic.Pointer[func(prefix string)]
+	officialGuildScanGroup singleflight.Group
 }
 
 type speechStack struct {
@@ -583,6 +587,28 @@ func (b *Bot) touchActivity() {
 		return
 	}
 	b.lastActivityUnixNano.Store(b.nowFn().UnixNano())
+}
+
+// SetAdminCacheInvalidator registers a callback (typically Server.InvalidateAdminCache)
+// invoked when out-of-band Discord interactions mutate admin-visible state such as changelogs or feedback.
+func (b *Bot) SetAdminCacheInvalidator(fn func(prefix string)) {
+	if b == nil {
+		return
+	}
+	if fn == nil {
+		b.adminCacheInvalidate.Store(nil)
+		return
+	}
+	b.adminCacheInvalidate.Store(&fn)
+}
+
+func (b *Bot) invalidateAdminCache(prefix string) {
+	if b == nil || prefix == "" {
+		return
+	}
+	if p := b.adminCacheInvalidate.Load(); p != nil && *p != nil {
+		(*p)(prefix)
+	}
 }
 
 // DisableHandoffOnShutdown configures the next Shutdown call to disconnect VCs and Gateway

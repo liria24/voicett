@@ -341,6 +341,90 @@ var mainMigrations = []migration{
 			);`,
 		},
 	},
+	{
+		version: 10,
+		stmts: []string{
+			// Rebuild workspace_bindings with FK ON DELETE CASCADE, dropping any orphaned rows first.
+			`CREATE TABLE workspace_bindings_v10 (
+				binding_id INTEGER PRIMARY KEY AUTOINCREMENT,
+				workspace_id TEXT NOT NULL REFERENCES workspaces(workspace_id) ON DELETE CASCADE,
+				platform TEXT NOT NULL,
+				external_id TEXT NOT NULL,
+				role TEXT NOT NULL,
+				enabled INTEGER NOT NULL DEFAULT 1,
+				config_json TEXT NOT NULL DEFAULT '{}',
+				updated_at INTEGER NOT NULL,
+				UNIQUE (workspace_id, platform, external_id, role)
+			);`,
+			`INSERT INTO workspace_bindings_v10 (binding_id, workspace_id, platform, external_id, role, enabled, config_json, updated_at)
+			 SELECT binding_id, workspace_id, platform, external_id, role, enabled, config_json, updated_at
+			 FROM workspace_bindings
+			 WHERE workspace_id IN (SELECT workspace_id FROM workspaces);`,
+			`DROP TABLE workspace_bindings;`,
+			`ALTER TABLE workspace_bindings_v10 RENAME TO workspace_bindings;`,
+			// Clean up any pre-existing duplicate active source bindings among valid workspaces before creating the partial unique index.
+			`UPDATE workspace_bindings
+			 SET enabled = 0
+			 WHERE enabled = 1
+			   AND role = 'source'
+			   AND binding_id NOT IN (
+			     SELECT wb1.binding_id
+			     FROM workspace_bindings wb1
+			     WHERE wb1.enabled = 1
+			       AND wb1.role = 'source'
+			       AND NOT EXISTS (
+			         SELECT 1 FROM workspace_bindings wb2
+			         WHERE wb2.enabled = 1
+			           AND wb2.role = 'source'
+			           AND wb2.platform = wb1.platform
+			           AND wb2.external_id = wb1.external_id
+			           AND (wb2.updated_at > wb1.updated_at OR (wb2.updated_at = wb1.updated_at AND wb2.binding_id > wb1.binding_id))
+			       )
+			   );`,
+			`CREATE INDEX IF NOT EXISTS idx_workspace_bindings_lookup ON workspace_bindings (platform, external_id, role);`,
+			`CREATE INDEX IF NOT EXISTS idx_workspace_bindings_ws ON workspace_bindings (workspace_id, platform);`,
+			`CREATE UNIQUE INDEX IF NOT EXISTS idx_workspace_bindings_active_source ON workspace_bindings (platform, external_id, role) WHERE enabled = 1 AND role = 'source';`,
+			// Rebuild stream_sessions with FK ON DELETE CASCADE, dropping any orphaned rows.
+			`CREATE TABLE stream_sessions_v10 (
+				session_id TEXT PRIMARY KEY,
+				workspace_id TEXT NOT NULL REFERENCES workspaces(workspace_id) ON DELETE CASCADE,
+				obs_token_hash TEXT NOT NULL UNIQUE,
+				status TEXT NOT NULL DEFAULT 'idle',
+				speaker_mode TEXT NOT NULL DEFAULT 'fixed',
+				role_voices_json TEXT NOT NULL DEFAULT '{}',
+				caption_enabled INTEGER NOT NULL DEFAULT 0,
+				credit_badge_enabled INTEGER NOT NULL DEFAULT 1,
+				last_connected_at INTEGER NOT NULL DEFAULT 0,
+				updated_at INTEGER NOT NULL
+			);`,
+			`INSERT INTO stream_sessions_v10 (session_id, workspace_id, obs_token_hash, status, speaker_mode, role_voices_json, caption_enabled, credit_badge_enabled, last_connected_at, updated_at)
+			 SELECT session_id, workspace_id, obs_token_hash, status, speaker_mode, role_voices_json, caption_enabled, credit_badge_enabled, last_connected_at, updated_at
+			 FROM stream_sessions
+			 WHERE workspace_id IN (SELECT workspace_id FROM workspaces);`,
+			`DROP TABLE stream_sessions;`,
+			`ALTER TABLE stream_sessions_v10 RENAME TO stream_sessions;`,
+			`CREATE INDEX IF NOT EXISTS idx_stream_sessions_workspace ON stream_sessions (workspace_id, updated_at DESC);`,
+			// Rebuild workspace_dict_entries with FK ON DELETE CASCADE, dropping any orphaned rows.
+			`CREATE TABLE workspace_dict_entries_v10 (
+				workspace_id TEXT NOT NULL REFERENCES workspaces(workspace_id) ON DELETE CASCADE,
+				entry_id INTEGER PRIMARY KEY AUTOINCREMENT,
+				pattern TEXT NOT NULL,
+				is_regex INTEGER NOT NULL DEFAULT 0,
+				replacement TEXT NOT NULL,
+				priority INTEGER NOT NULL DEFAULT 100,
+				created_by TEXT NOT NULL DEFAULT '',
+				updated_at INTEGER NOT NULL,
+				UNIQUE (workspace_id, pattern, is_regex)
+			);`,
+			`INSERT INTO workspace_dict_entries_v10 (workspace_id, entry_id, pattern, is_regex, replacement, priority, created_by, updated_at)
+			 SELECT workspace_id, entry_id, pattern, is_regex, replacement, priority, created_by, updated_at
+			 FROM workspace_dict_entries
+			 WHERE workspace_id IN (SELECT workspace_id FROM workspaces);`,
+			`DROP TABLE workspace_dict_entries;`,
+			`ALTER TABLE workspace_dict_entries_v10 RENAME TO workspace_dict_entries;`,
+			`CREATE INDEX IF NOT EXISTS idx_workspace_dict_entries_ws_prio ON workspace_dict_entries (workspace_id, priority DESC, entry_id ASC);`,
+		},
+	},
 }
 
 var audioCacheMigrations = []migration{

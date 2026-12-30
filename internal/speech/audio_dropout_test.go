@@ -54,31 +54,6 @@ func (u *timestampedUDP) Write(p []byte) (int, error) {
 
 func (u *timestampedUDP) Close() error { return nil }
 
-type f1TestConn struct {
-	voice.Conn
-	gw         voice.Gateway
-	udp        voice.UDPConn
-	dave       godave.Session
-	mu         sync.Mutex
-	speaking   []voice.SpeakingFlags
-	speakingFn func(voice.SpeakingFlags) error
-}
-
-func (c *f1TestConn) Gateway() voice.Gateway { return c.gw }
-func (c *f1TestConn) UDP() voice.UDPConn     { return c.udp }
-func (c *f1TestConn) DAVE() godave.Session   { return c.dave }
-func (c *f1TestConn) SetSpeaking(_ context.Context, flags voice.SpeakingFlags) error {
-	if c.speakingFn != nil {
-		if err := c.speakingFn(flags); err != nil {
-			return err
-		}
-	}
-	c.mu.Lock()
-	c.speaking = append(c.speaking, flags)
-	c.mu.Unlock()
-	return nil
-}
-
 type capturingLogHandler struct {
 	mu      sync.Mutex
 	records []slog.Record
@@ -116,7 +91,7 @@ func TestF1_NoBurstAfterSlowSetSpeaking(t *testing.T) {
 	udp := &timestampedUDP{}
 	logH := &capturingLogHandler{}
 
-	conn := &f1TestConn{
+	conn := &stubSenderConn{
 		gw:   gw,
 		udp:  udp,
 		dave: stubDaveReady{},
@@ -173,7 +148,7 @@ func TestF1_NoBurstAfterSlowSetSpeaking(t *testing.T) {
 	}
 
 	// Verify fast SetSpeaking (<5ms) does NOT trigger spurious resetPacer on steady-state send().
-	fastConn := &f1TestConn{gw: gw, udp: &timestampedUDP{}, dave: stubDaveReady{}}
+	fastConn := &stubSenderConn{gw: gw, udp: &timestampedUDP{}, dave: stubDaveReady{}}
 	fastProv := &stubAudioProvider{frames: [][]byte{{0x01, 0x02}}}
 	fastSender := NewVoiceAudioSender(slog.New(logH), fastProv, fastConn).(*resilientAudioSender)
 	_, reset := fastSender.send(nil)
@@ -196,7 +171,7 @@ func TestF1_GatewayNotReadyPausesAndMultiTickUDPRetry(t *testing.T) {
 		failOnlyData: true,
 	}
 	logH := &capturingLogHandler{}
-	conn := &f1TestConn{
+	conn := &stubSenderConn{
 		gw:   gw,
 		udp:  udp,
 		dave: stubDaveReady{},
@@ -234,10 +209,10 @@ func TestF1_GatewayNotReadyPausesAndMultiTickUDPRetry(t *testing.T) {
 
 	waitUntil(t, 2*time.Second, "all speech frames delivered after 5 transient retries + speaking stopped", func() bool {
 		conn.mu.Lock()
-		n := len(conn.speaking)
+		n := len(conn.speakingLog)
 		var last voice.SpeakingFlags
 		if n > 0 {
-			last = conn.speaking[n-1]
+			last = conn.speakingLog[n-1]
 		}
 		conn.mu.Unlock()
 		return n >= 2 && last == voice.SpeakingFlagNone

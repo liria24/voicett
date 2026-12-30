@@ -24,6 +24,8 @@ const (
 	// streamSourceIdleGrace avoids thrashing Twitch EventSub WS on brief OBS scene reloads
 	// while still guaranteeing zero idle network/CPU consumption when offline (Sleep-Safe).
 	streamSourceIdleGrace = 30 * time.Second
+	// maxRestoredStreams bounds retained NextSeq/SeenMsgHashes snapshots for reaped idle stream sessions (GO-04).
+	maxRestoredStreams = 256
 )
 
 type managedStreamSession struct {
@@ -261,10 +263,20 @@ func (b *Bot) handleOBSClientCountChanged(change obs.SessionClientChange) {
 	}
 	b.touchActivity()
 
-	if change.ClientCount > 0 {
+	// OBS-02: Always read the current authoritative client count from obsHub rather than trusting
+	// an earlier lock-released snapshot so out-of-order callbacks can never rewind demand state.
+	liveCount := change.ClientCount
+	if b.obsHub != nil {
+		liveCount = b.obsHub.ClientCount(change.SessionID)
+	}
+
+	if liveCount > 0 {
 		lCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 		_, _ = b.EnsureStreamSession(lCtx, change.SessionID, change.WorkspaceID)
 		cancel()
+		if b.obsHub != nil {
+			liveCount = b.obsHub.ClientCount(change.SessionID)
+		}
 	}
 
 	b.streamMu.Lock()
@@ -273,15 +285,15 @@ func (b *Bot) handleOBSClientCountChanged(change obs.SessionClientChange) {
 
 	key := session.StreamSessionKey(change.WorkspaceID, change.SessionID)
 	if ms != nil {
-		b.syncStreamDemand(ms, change.ClientCount)
-	} else if change.ClientCount <= 0 {
+		b.syncStreamDemand(ms, liveCount)
+	} else if liveCount <= 0 {
 		b.coordinator.RemoveStreamSession(key)
 	}
 
 	if change.WorkspaceID == "" {
 		return
 	}
-	if change.ClientCount > 0 {
+	if liveCount > 0 {
 		gen := b.markWorkspaceDemand(change.WorkspaceID, true)
 		go func(wsID string, expectedGen uint64) {
 			rCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
@@ -312,6 +324,20 @@ func (b *Bot) workspaceOBSClientCount(workspaceID string) int {
 	return total
 }
 
+func (b *Bot) hasWorkspaceStreamSessions(workspaceID string) bool {
+	if b == nil || workspaceID == "" {
+		return false
+	}
+	b.streamMu.Lock()
+	defer b.streamMu.Unlock()
+	for _, ms := range b.streamSessions {
+		if ms.workspaceID == workspaceID {
+			return true
+		}
+	}
+	return false
+}
+
 func (b *Bot) markWorkspaceDemand(workspaceID string, active bool) uint64 {
 	b.streamSourceMu.Lock()
 	defer b.streamSourceMu.Unlock()
@@ -328,6 +354,7 @@ func (b *Bot) scheduleWorkspaceSourceStop(workspaceID string) {
 	if b == nil || workspaceID == "" || b.shuttingDown.Load() {
 		return
 	}
+	hasSessions := b.hasWorkspaceStreamSessions(workspaceID)
 	b.streamSourceMu.Lock()
 	b.sourceGen[workspaceID]++
 	stopGen := b.sourceGen[workspaceID]
@@ -342,12 +369,16 @@ func (b *Bot) scheduleWorkspaceSourceStop(workspaceID string) {
 			break
 		}
 	}
-	if !hasAttached {
+	if !hasAttached && !hasSessions {
 		delete(b.sourceStopTimers, workspaceID)
 		b.streamSourceMu.Unlock()
 		return
 	}
-	b.sourceStopTimers[workspaceID] = time.AfterFunc(streamSourceIdleGrace, func() {
+	grace := b.streamIdleGrace
+	if grace <= 0 {
+		grace = streamSourceIdleGrace
+	}
+	b.sourceStopTimers[workspaceID] = time.AfterFunc(grace, func() {
 		b.stopWorkspaceSourcesIfGen(workspaceID, stopGen, false)
 	})
 	b.streamSourceMu.Unlock()
@@ -668,6 +699,67 @@ func (b *Bot) stopWorkspaceSourcesIfGen(workspaceID string, expectedGen uint64, 
 	for _, src := range toStop {
 		src.Stop()
 	}
+	if !clearDemand {
+		b.reapIdleWorkspaceSessions(workspaceID)
+	}
+}
+
+// reapIdleWorkspaceSessions closes and unregisters idle livestream ReadingSessions for workspaceID
+// once the OBS disconnect grace period elapses (GO-04), preserving bounded NextSeq/SeenMsgHashes
+// snapshots in b.restoredStreams so subsequent OBS reconnects resume monotonically without leaking goroutines.
+func (b *Bot) reapIdleWorkspaceSessions(workspaceID string) {
+	if b == nil || workspaceID == "" || b.shuttingDown.Load() {
+		return
+	}
+	var reaped []*managedStreamSession
+	b.streamMu.Lock()
+	for sid, ms := range b.streamSessions {
+		if ms.workspaceID != workspaceID {
+			continue
+		}
+		if b.obsHub != nil && b.obsHub.ClientCount(sid) > 0 {
+			continue
+		}
+		delete(b.streamSessions, sid)
+		b.saveRestoredStreamLocked(HandoffStreamSession{
+			SessionID:     ms.sessionID,
+			WorkspaceID:   ms.workspaceID,
+			NextSeq:       ms.reading.CurrentUtteranceSeq(),
+			SeenMsgHashes: ms.reading.SeenMsgHashes(),
+		})
+		reaped = append(reaped, ms)
+	}
+	b.streamMu.Unlock()
+
+	if len(reaped) == 0 {
+		return
+	}
+	closeCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	for _, ms := range reaped {
+		_ = ms.reading.Close(closeCtx)
+		// Do NOT call ms.sink.Close here: OBSSink holds no resources other than disconnecting
+		// live clients with terminal code 4010, which would permanently kill an OBS client that
+		// reconnected right after b.streamMu was released. Only drop inactive Coordinator demand.
+		b.coordinator.RemoveStreamSessionIfInactive(session.StreamSessionKey(ms.workspaceID, ms.sessionID))
+	}
+}
+
+func (b *Bot) saveRestoredStreamLocked(seed HandoffStreamSession) {
+	if seed.SessionID == "" {
+		return
+	}
+	if b.restoredStreams == nil {
+		b.restoredStreams = make(map[string]HandoffStreamSession)
+	}
+	if _, exists := b.restoredStreams[seed.SessionID]; !exists && len(b.restoredStreams) >= maxRestoredStreams {
+		// Evict an arbitrary entry to keep retained idle sequence state strictly bounded.
+		for k := range b.restoredStreams {
+			delete(b.restoredStreams, k)
+			break
+		}
+	}
+	b.restoredStreams[seed.SessionID] = seed
 }
 
 func (b *Bot) stopWorkspaceSources(workspaceID string) {

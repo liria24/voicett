@@ -89,6 +89,10 @@ type joinPanelOutcome struct {
 
 func (b *Bot) handleJoinCommand(e *events.ApplicationCommandInteractionCreate, data discord.SlashCommandInteractionData, userLoc i18n.Locale) {
 	mUser := i18n.Catalog(userLoc)
+	if b.shuttingDown.Load() {
+		b.replyEphemeral(e, mUser.JoinStartFailed)
+		return
+	}
 	guildID := *e.GuildID()
 
 	// Validate and start Join before responding so errors remain ephemeral while success posts a public control panel.

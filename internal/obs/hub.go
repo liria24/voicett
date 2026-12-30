@@ -395,7 +395,6 @@ func (h *Hub) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	h.wg.Add(2)
 	go h.writePump(client)
 
 	h.notifyLeaderChanges(leaderChanges, client.id)
@@ -488,6 +487,7 @@ func (h *Hub) registerClient(c *obsClient, resumed bool, nextSeq uint64) ([]lead
 		NextSeq:       nextSeq,
 	})
 	c.sendCh <- outboundFrame{msgType: websocket.TextMessage, payload: readyBytes}
+	h.wg.Add(2)
 
 	return changes, len(b.clients), initialLeader, 0, "", true
 }
@@ -575,6 +575,9 @@ func (h *Hub) emitClientCountChanged(change SessionClientChange) {
 		return
 	}
 	h.cbMu.Lock()
+	// Re-read live ClientCount under cbMu (lock order: cbMu -> mu) so concurrent register/unregister
+	// goroutines acquiring cbMu out of order can never regress ClientCount to a stale snapshot.
+	change.ClientCount = h.ClientCount(change.SessionID)
 	h.onClientCountChanged(change)
 	h.cbMu.Unlock()
 }

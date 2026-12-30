@@ -6,32 +6,25 @@ import (
 	"github.com/disgoorg/disgo/events"
 )
 
-func TestComponentRouterModalGuardAndDispatch(t *testing.T) {
+func TestComponentRouterDispatch(t *testing.T) {
+	t.Parallel()
 	var eventsSeen []string
-	deferGuard := func(meta ComponentRouteMeta, next ComponentHandler) ComponentHandler {
-		return func(e *events.ComponentInteractionCreate) {
-			if !meta.OpensModal {
-				eventsSeen = append(eventsSeen, "defer:"+meta.Pattern)
-			}
-			next(e)
-		}
-	}
-	router := NewComponentRouter(deferGuard)
+	router := NewComponentRouter()
 	router.HandleComponent("btn:action", func(*events.ComponentInteractionCreate) {
 		eventsSeen = append(eventsSeen, "action")
 	})
-	router.HandleComponentModal("btn:modal", func(*events.ComponentInteractionCreate) {
-		eventsSeen = append(eventsSeen, "modal")
-	})
-	router.HandleComponentPrefixModal("btn:add:", func(*events.ComponentInteractionCreate) {
+	router.HandleComponentPrefix("btn:add:", func(*events.ComponentInteractionCreate) {
 		eventsSeen = append(eventsSeen, "add")
+	})
+	router.HandleModal("modal:exact", func(*events.ModalSubmitInteractionCreate) {
+		eventsSeen = append(eventsSeen, "modal-exact")
+	})
+	router.HandleModalPrefix("modal:pref:", func(*events.ModalSubmitInteractionCreate) {
+		eventsSeen = append(eventsSeen, "modal-pref")
 	})
 
 	if !router.DispatchComponent("btn:action", nil) {
 		t.Fatal("expected btn:action handled")
-	}
-	if !router.DispatchComponent("btn:modal", nil) {
-		t.Fatal("expected btn:modal handled")
 	}
 	if !router.DispatchComponent("btn:add:2", nil) {
 		t.Fatal("expected btn:add:2 handled")
@@ -39,11 +32,17 @@ func TestComponentRouterModalGuardAndDispatch(t *testing.T) {
 	if router.DispatchComponent("btn:unknown", nil) {
 		t.Fatal("expected btn:unknown unhandled")
 	}
-	if !router.IsModalRoute("btn:modal") || !router.IsModalRoute("btn:add:5") || router.IsModalRoute("btn:action") {
-		t.Fatal("unexpected IsModalRoute results")
+	if !router.DispatchModal("modal:exact", nil) {
+		t.Fatal("expected modal:exact handled")
+	}
+	if !router.DispatchModal("modal:pref:9", nil) {
+		t.Fatal("expected modal:pref:9 handled")
+	}
+	if router.DispatchModal("modal:unknown", nil) {
+		t.Fatal("expected modal:unknown unhandled")
 	}
 
-	want := []string{"defer:btn:action", "action", "modal", "add"}
+	want := []string{"action", "add", "modal-exact", "modal-pref"}
 	if len(eventsSeen) != len(want) {
 		t.Fatalf("eventsSeen = %v, want %v", eventsSeen, want)
 	}

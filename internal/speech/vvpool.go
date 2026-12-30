@@ -210,8 +210,23 @@ func NewVoicevoxPool(cfg VoicevoxPoolConfig, logger *slog.Logger) *VoicevoxPool 
 		wCfg.SocketPath = deriveWorkerSocketPath(baseSock, idx)
 		wCfg.TmpDir = fmt.Sprintf("%s-%d", baseTmp, idx)
 		wCfg.IdleTTL = burstIdleTTL
-		// Burst workers exit frequently after bursts without invalidating global prewarm tracking.
-		wCfg.OnExit = nil
+		// Burst workers exit frequently after bursts without invalidating global prewarm tracking,
+		// but re-apply residency policy to remaining running workers so worker[0] reclaims full budget.
+		if cfg.BaseConfig.OnReady != nil {
+			onReady := cfg.BaseConfig.OnReady
+			wCfg.OnExit = func() {
+				if !p.IsAnyRunning() {
+					return
+				}
+				go func() {
+					pCtx, cancel := context.WithTimeout(p.poolCtx, policyApplyTimeout)
+					defer cancel()
+					onReady(pCtx)
+				}()
+			}
+		} else {
+			wCfg.OnExit = nil
+		}
 		wCfg.SharedPageCacheGuard = func() bool {
 			return p.anyOtherActive(idx)
 		}

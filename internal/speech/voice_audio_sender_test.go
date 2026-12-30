@@ -2,7 +2,6 @@ package speech
 
 import (
 	"bytes"
-	"context"
 	"io"
 	"net"
 	"sync"
@@ -45,49 +44,6 @@ func (p *stubAudioProvider) ProvideOpusFrame() ([]byte, error) {
 }
 
 func (p *stubAudioProvider) Close() { p.closed.Add(1) }
-
-type stubDaveReady struct {
-	godave.Session
-}
-
-func (stubDaveReady) Ready() bool { return true }
-
-type recordingUDP struct {
-	voice.UDPConn
-	mu     sync.Mutex
-	writes [][]byte
-}
-
-func (u *recordingUDP) Write(p []byte) (int, error) {
-	u.mu.Lock()
-	u.writes = append(u.writes, append([]byte(nil), p...))
-	u.mu.Unlock()
-	return len(p), nil
-}
-
-type stubSenderConn struct {
-	voice.Conn
-	dave        godave.Session
-	udp         voice.UDPConn
-	speakingFn  func(voice.SpeakingFlags) error
-	mu          sync.Mutex
-	speakingLog []voice.SpeakingFlags
-}
-
-func (c *stubSenderConn) DAVE() godave.Session   { return c.dave }
-func (c *stubSenderConn) UDP() voice.UDPConn     { return c.udp }
-func (c *stubSenderConn) Gateway() voice.Gateway { return nil }
-func (c *stubSenderConn) SetSpeaking(_ context.Context, flags voice.SpeakingFlags) error {
-	if c.speakingFn != nil {
-		if err := c.speakingFn(flags); err != nil {
-			return err
-		}
-	}
-	c.mu.Lock()
-	c.speakingLog = append(c.speakingLog, flags)
-	c.mu.Unlock()
-	return nil
-}
 
 func TestVoiceAudioSenderImmediateCloseNoPanicAndIdempotent(t *testing.T) {
 	t.Parallel()

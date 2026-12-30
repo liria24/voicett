@@ -377,14 +377,27 @@ func TestOfficialServerChannelPermissionsAndCRUD(t *testing.T) {
 		t.Fatalf("expected 1 owner-eligible guild, got %+v", initial)
 	}
 
-	updated, err := b.AdminUpdateOfficialServer(ctx, ownerID.String(), AdminOfficialServerUpdateRequest{
+	_, err = b.AdminUpdateOfficialServer(ctx, ownerID.String(), AdminOfficialServerUpdateRequest{
 		GuildID:           guildID.String(),
 		ReviewChannelID:   "555555555555555555",
 		AnnounceChannelID: "666666666666666666",
 		AutoCrosspost:     boolPtr(true),
 	})
-	if err != nil || !updated.Configured || updated.Settings.ReviewChannelID != "555555555555555555" {
-		t.Fatalf("AdminUpdateOfficialServer unexpected: %+v err=%v", updated, err)
+	if !errors.Is(err, ErrOfficialServerUnavailable) {
+		t.Fatalf("expected ErrOfficialServerUnavailable when Discord client is nil, got %v", err)
+	}
+
+	if _, err := st.UpsertOfficialServerSettings(ctx, store.OfficialServerSettingsInput{
+		GuildID:           guildID.String(),
+		ReviewChannelID:   "555555555555555555",
+		AnnounceChannelID: "666666666666666666",
+		AutoCrosspost:     boolPtr(true),
+	}, time.Now().UTC()); err != nil {
+		t.Fatalf("UpsertOfficialServerSettings: %v", err)
+	}
+	configured, err := b.AdminGetOfficialServer(ctx, ownerID.String(), "")
+	if err != nil || !configured.Configured || configured.Settings.ReviewChannelID != "555555555555555555" {
+		t.Fatalf("AdminGetOfficialServer configured unexpected: %+v err=%v", configured, err)
 	}
 
 	reset, err := b.AdminResetOfficialServer(ctx, ownerID.String())

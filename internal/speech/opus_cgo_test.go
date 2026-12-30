@@ -12,6 +12,8 @@ import (
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/liria24/voicett/internal/opusenc"
 )
 
 func countLE32OpusFrames(t *testing.T, blob []byte) int {
@@ -29,17 +31,41 @@ func countLE32OpusFrames(t *testing.T, blob []byte) int {
 	return frames
 }
 
-func encodeSine24kMono(tb testing.TB, enc *cgoOpusEncoder, numFrames int, amp float64) []byte {
+// encodePCMMonoPacketWithFrameSamples encodes mono int16 PCM packets of explicit duration
+// (e.g. 10ms / 20ms / 40ms / 60ms) into LE32 length-prefixed Opus for multi-duration parity tests.
+func encodePCMMonoPacketWithFrameSamples(tb testing.TB, sampleRate int, frameSamples int, pcm []int16) []byte {
+	tb.Helper()
+	if len(pcm) == 0 || frameSamples <= 0 || len(pcm)%frameSamples != 0 {
+		tb.Fatalf("invalid pcm len=%d for frameSamples=%d", len(pcm), frameSamples)
+	}
+	enc, err := opusenc.NewMonoVOIP(sampleRate, defaultOpusBitrate, defaultOpusComplexity)
+	if err != nil {
+		tb.Fatalf("opusenc.NewMonoVOIP(%d): %v", sampleRate, err)
+	}
+	defer enc.Close()
+
+	var out []byte
+	var pktBuf [maxOpusPacketBytes]byte
+	var lenBuf [4]byte
+	for off := 0; off < len(pcm); off += frameSamples {
+		n, err := enc.EncodeInt16(pcm[off:off+frameSamples], pktBuf[:])
+		if err != nil {
+			tb.Fatalf("EncodeInt16(frameSamples=%d): %v", frameSamples, err)
+		}
+		binary.LittleEndian.PutUint32(lenBuf[:], uint32(n))
+		out = append(out, lenBuf[:]...)
+		out = append(out, pktBuf[:n]...)
+	}
+	return out
+}
+
+func encodeSine24kMono(tb testing.TB, _ *cgoOpusEncoder, numFrames int, amp float64) []byte {
 	tb.Helper()
 	pcm := make([]int16, numFrames*opusFrameSamples24k)
 	for i := range pcm {
 		pcm[i] = int16(amp * 32767.0 * math.Sin(2*math.Pi*440*float64(i)/float64(chibiOpusSampleRate)))
 	}
-	blob, err := enc.encodePCMMonoPacketWithFrameSamples(chibiOpusSampleRate, opusFrameSamples24k, pcm)
-	if err != nil {
-		tb.Fatalf("encodeSine24kMono(%d frames): %v", numFrames, err)
-	}
-	return blob
+	return encodePCMMonoPacketWithFrameSamples(tb, chibiOpusSampleRate, opusFrameSamples24k, pcm)
 }
 
 func TestCGOOpusEncoderPoolReuseResetAndClose(t *testing.T) {
@@ -88,47 +114,6 @@ func TestCGOOpusEncoderPoolReuseResetAndClose(t *testing.T) {
 	if len(enc.monoPool) != 0 || len(enc.mono24kPool) != 0 {
 		t.Fatalf("expected empty pools after Close, got mono=%d mono24k=%d",
 			len(enc.monoPool), len(enc.mono24kPool))
-	}
-}
-
-func TestCGOOpusEncoderComplexitySignalAndClose(t *testing.T) {
-	enc := NewOpusEncoder().(*cgoOpusEncoder)
-	defer func() { _ = enc.Close() }()
-
-	// Verify OPUS_SET_COMPLEXITY(defaultOpusComplexity) and OPUS_SET_SIGNAL(OPUS_SIGNAL_VOICE) across both encoder pools.
-	if _, err := enc.EncodePCM48kMono(make([]byte, opusFrameSamplesPerChannel*2)); err != nil {
-		t.Fatalf("warm 48k mono: %v", err)
-	}
-	_ = encodeSine24kMono(t, enc, 1, 0.0)
-
-	for _, pool := range []struct {
-		name string
-		rate int
-	}{
-		{"48k mono", ExpectedSampleRate},
-		{"24k mono", chibiOpusSampleRate},
-	} {
-		p := enc.poolFor(pool.rate)
-		rawEnc := <-p
-		comp, err := opusEncoderComplexity(rawEnc)
-		if err != nil || comp != defaultOpusComplexity {
-			p <- rawEnc
-			t.Fatalf("%s complexity = %d err=%v, want %d", pool.name, comp, err, defaultOpusComplexity)
-		}
-		sig, err := opusEncoderSignal(rawEnc)
-		if err != nil || sig != opusSignalVoice {
-			p <- rawEnc
-			t.Fatalf("%s signal = %d err=%v, want %d", pool.name, sig, err, opusSignalVoice)
-		}
-		p <- rawEnc
-	}
-
-	if err := enc.Close(); err != nil {
-		t.Fatalf("Close: %v", err)
-	}
-	if len(enc.monoPool) != 0 || len(enc.mono24kPool) != 0 || len(enc.dec24kPool) != 0 {
-		t.Fatalf("expected all pools empty after Close, got mono=%d mono24k=%d dec24k=%d",
-			len(enc.monoPool), len(enc.mono24kPool), len(enc.dec24kPool))
 	}
 }
 
@@ -381,17 +366,11 @@ func TestCGOStreamingOpusFrameRescalerParityAndLifecycle(t *testing.T) {
 	}
 	var mixed24 []byte
 	for _, durSamples := range []int{240, 960, 1440, 240} { // 10ms, 40ms, 60ms, 10ms -> total 120ms + flush check
-		part, pErr := enc.encodePCMMonoPacketWithFrameSamples(chibiOpusSampleRate, durSamples, makeSinePCM16(chibiOpusSampleRate, durSamples))
-		if pErr != nil {
-			t.Fatalf("encode 24k dur=%d: %v", durSamples, pErr)
-		}
+		part := encodePCMMonoPacketWithFrameSamples(t, chibiOpusSampleRate, durSamples, makeSinePCM16(chibiOpusSampleRate, durSamples))
 		mixed24 = append(mixed24, part...)
 	}
 	// Add one final trailing 10ms packet so total = 130ms (6 full 20ms frames + 10ms acc flushed!).
-	tail10, err := enc.encodePCMMonoPacketWithFrameSamples(chibiOpusSampleRate, 240, makeSinePCM16(chibiOpusSampleRate, 240))
-	if err != nil {
-		t.Fatalf("encode 24k tail10: %v", err)
-	}
+	tail10 := encodePCMMonoPacketWithFrameSamples(t, chibiOpusSampleRate, 240, makeSinePCM16(chibiOpusSampleRate, 240))
 	mixed24 = append(mixed24, tail10...)
 
 	wantMixed, err := enc.RescaleOpusMono(mixed24, chibiOpusSampleRate, 0.65)
