@@ -321,7 +321,6 @@ export function useInfraLogs(options: UseInfraLogsOptions) {
                 if (isCurrent() && !signal.aborted) {
                     errorMessage.value =
                         err instanceof Error ? err.message : "Failed to load Railway logs.";
-                    snapshotLoaded.value = true;
                 }
             }
         });

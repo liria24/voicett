@@ -193,8 +193,12 @@ describe("Nuxt composables", () => {
         const wrapper = await mountSuspended(Host);
         try {
             await nextTick();
+            await new Promise<void>((resolve) => {
+                setTimeout(resolve, 0);
+            });
             expect(logsApi.selectedDeployment.value?.id).toBe("dep-live-1");
             expect(logsApi.canLiveStream.value).toBe(true);
+            expect(logsApi.snapshotLoaded.value).toBe(false);
 
             // 1. Snapshot failure during setLiveEnabled(true) must reset liveEnabled back to false.
             await logsApi.setLiveEnabled(true);
