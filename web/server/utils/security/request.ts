@@ -351,7 +351,7 @@ export function classifyHighRiskProbePath(
         matchesRoutePrefix(normalized, "/changelog") ||
         matchesRoutePrefix(normalized, "/invite") ||
         matchesRoutePrefix(normalized, "/overlay") ||
-        matchesRoutePrefix(normalized, "/studio") ||
+        matchesRoutePrefix(normalized, "/live") ||
         matchesRoutePrefix(normalized, "/login") ||
         matchesRoutePrefix(normalized, "/oauth") ||
         matchesRoutePrefix(normalized, "/mcp") ||

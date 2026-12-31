@@ -390,12 +390,12 @@ describe.runIf(process.env.VOICETT_TEST_BUILT_WORKER === "true")("built Worker",
             expect(blockedOverlay.headers.get("referrer-policy")).toBe("no-referrer");
             expect(blockedOverlay.headers.get("x-robots-tag")).toBe("noindex, nofollow, noarchive");
 
-            const blockedStudio = await previewApp.server.fetch("/studio");
-            expect(blockedStudio.status).toBe(403);
-            expect(blockedStudio.headers.get("referrer-policy")).toBe("no-referrer");
+            const blockedLive = await previewApp.server.fetch("/live");
+            expect(blockedLive.status).toBe(403);
+            expect(blockedLive.headers.get("referrer-policy")).toBe("no-referrer");
 
-            const blockedStudioApi = await previewApp.server.fetch("/api/studio/workspaces");
-            expect(blockedStudioApi.status).toBe(403);
+            const blockedLiveApi = await previewApp.server.fetch("/api/live/workspaces");
+            expect(blockedLiveApi.status).toBe(403);
 
             const blockedTokenRefresh = await previewApp.server.fetch(
                 "/api/internal/stream-tokens/refresh",
@@ -418,8 +418,8 @@ describe.runIf(process.env.VOICETT_TEST_BUILT_WORKER === "true")("built Worker",
         expect(html).toContain('name="robots" content="noindex, nofollow"');
     }, 30_000);
 
-    test("renders /studio/login with strict noindex/no-store/no-referrer headers and rejects unauthenticated /api/studio/* with 401", async () => {
-        const loginRes = await app.server.fetch("/studio/login", {
+    test("renders /live/login with strict noindex/no-store/no-referrer headers and rejects unauthenticated /api/live/* with 401", async () => {
+        const loginRes = await app.server.fetch("/live/login", {
             headers: { Accept: "text/html" },
         });
         expect(loginRes.status).toBe(200);
@@ -432,57 +432,65 @@ describe.runIf(process.env.VOICETT_TEST_BUILT_WORKER === "true")("built Worker",
         expect(loginHtml).toContain("Twitch");
         expect(loginHtml).toContain("Google");
 
-        for (const studioPath of [
-            "/api/studio/me",
-            "/api/studio/workspaces",
-            "/api/studio/workspaces/ws_0123456789abcdef01234567",
-            "/api/studio/workspaces/ws_0123456789abcdef01234567/status",
-            "/api/studio/workspaces/ws_0123456789abcdef01234567/sessions",
-            "/api/studio/workspaces/ws_0123456789abcdef01234567/bindings",
-            "/api/studio/workspaces/ws_0123456789abcdef01234567/dict",
+        for (const legacyPath of ["/studio", "/studio/login"]) {
+            const legacyRes = await app.server.fetch(legacyPath, {
+                headers: { Accept: "text/html" },
+            });
+            expect(legacyRes.status, legacyPath).toBe(404);
+            await legacyRes.body?.cancel();
+        }
+
+        for (const livePath of [
+            "/api/live/me",
+            "/api/live/workspaces",
+            "/api/live/workspaces/ws_0123456789abcdef01234567",
+            "/api/live/workspaces/ws_0123456789abcdef01234567/status",
+            "/api/live/workspaces/ws_0123456789abcdef01234567/sessions",
+            "/api/live/workspaces/ws_0123456789abcdef01234567/bindings",
+            "/api/live/workspaces/ws_0123456789abcdef01234567/dict",
         ]) {
-            const res = await app.server.fetch(studioPath);
-            expect(res.status, studioPath).toBe(401);
+            const res = await app.server.fetch(livePath);
+            expect(res.status, livePath).toBe(401);
             expect(res.headers.get("cache-control")).toBe("private, no-store");
             expect(res.headers.get("referrer-policy")).toBe("no-referrer");
             await res.body?.cancel();
         }
 
         const mutatingChecks: ReadonlyArray<{ method: string; path: string }> = [
-            { method: "POST", path: "/api/studio/workspaces" },
-            { method: "PATCH", path: "/api/studio/workspaces/ws_0123456789abcdef01234567" },
-            { method: "DELETE", path: "/api/studio/workspaces/ws_0123456789abcdef01234567" },
+            { method: "POST", path: "/api/live/workspaces" },
+            { method: "PATCH", path: "/api/live/workspaces/ws_0123456789abcdef01234567" },
+            { method: "DELETE", path: "/api/live/workspaces/ws_0123456789abcdef01234567" },
             {
                 method: "POST",
-                path: "/api/studio/workspaces/ws_0123456789abcdef01234567/sessions",
+                path: "/api/live/workspaces/ws_0123456789abcdef01234567/sessions",
             },
             {
                 method: "POST",
-                path: "/api/studio/workspaces/ws_0123456789abcdef01234567/sessions/sess_0123456789abcdef01234567/rotate-token",
+                path: "/api/live/workspaces/ws_0123456789abcdef01234567/sessions/sess_0123456789abcdef01234567/rotate-token",
             },
             {
                 method: "PATCH",
-                path: "/api/studio/workspaces/ws_0123456789abcdef01234567/sessions/sess_0123456789abcdef01234567",
+                path: "/api/live/workspaces/ws_0123456789abcdef01234567/sessions/sess_0123456789abcdef01234567",
             },
             {
                 method: "DELETE",
-                path: "/api/studio/workspaces/ws_0123456789abcdef01234567/sessions/sess_0123456789abcdef01234567",
+                path: "/api/live/workspaces/ws_0123456789abcdef01234567/sessions/sess_0123456789abcdef01234567",
             },
             {
                 method: "PUT",
-                path: "/api/studio/workspaces/ws_0123456789abcdef01234567/bindings",
+                path: "/api/live/workspaces/ws_0123456789abcdef01234567/bindings",
             },
             {
                 method: "DELETE",
-                path: "/api/studio/workspaces/ws_0123456789abcdef01234567/bindings/1",
+                path: "/api/live/workspaces/ws_0123456789abcdef01234567/bindings/1",
             },
             {
                 method: "PUT",
-                path: "/api/studio/workspaces/ws_0123456789abcdef01234567/dict",
+                path: "/api/live/workspaces/ws_0123456789abcdef01234567/dict",
             },
             {
                 method: "DELETE",
-                path: "/api/studio/workspaces/ws_0123456789abcdef01234567/dict/1",
+                path: "/api/live/workspaces/ws_0123456789abcdef01234567/dict/1",
             },
         ];
         for (const check of mutatingChecks) {
@@ -493,12 +501,12 @@ describe.runIf(process.env.VOICETT_TEST_BUILT_WORKER === "true")("built Worker",
         }
     }, 30_000);
 
-    test("backfills legacy pure-Discord owner session cookie for /admin while blocking Studio /api/auth/update-user discordId forgery", async () => {
+    test("backfills legacy pure-Discord owner session cookie for /admin while blocking Live /api/auth/update-user discordId forgery", async () => {
         const nowMs = Date.now();
         const ownerDiscordId = app.secrets.OWNER_USER_IDS!;
         const authSecret = app.secrets.BETTER_AUTH_SECRET!;
 
-        // Seed a legacy Discord owner (discord_id = NULL) and a Twitch Studio user.
+        // Seed a legacy Discord owner (discord_id = NULL) and a Twitch Live user.
         await app.env.DB.batch([
             app.env.DB.prepare(
                 "INSERT INTO user (id, name, email, email_verified, created_at, updated_at, discord_id) VALUES (?, ?, ?, 1, ?, ?, NULL)",
@@ -524,24 +532,24 @@ describe.runIf(process.env.VOICETT_TEST_BUILT_WORKER === "true")("built Worker",
             ),
             app.env.DB.prepare(
                 "INSERT INTO user (id, name, email, email_verified, created_at, updated_at, discord_id) VALUES (?, ?, ?, 1, ?, ?, NULL)",
-            ).bind("built_studio_user", "Streamer", "77777@users.twitch.invalid", nowMs, nowMs),
+            ).bind("built_live_user", "Streamer", "77777@users.twitch.invalid", nowMs, nowMs),
             app.env.DB.prepare(
                 "INSERT INTO account (id, account_id, provider_id, user_id, created_at, updated_at) VALUES (?, ?, 'twitch', ?, ?, ?)",
-            ).bind("built_acc_studio", "77777", "built_studio_user", nowMs, nowMs),
+            ).bind("built_acc_live", "77777", "built_live_user", nowMs, nowMs),
             app.env.DB.prepare(
                 "INSERT INTO session (id, expires_at, token, created_at, updated_at, user_id) VALUES (?, ?, ?, ?, ?, ?)",
             ).bind(
-                "built_sess_studio",
+                "built_sess_live",
                 nowMs + 3_600_000,
-                "built-studio-token-1",
+                "built-live-token-1",
                 nowMs,
                 nowMs,
-                "built_studio_user",
+                "built_live_user",
             ),
         ]);
 
         const ownerCookie = `__Secure-better-auth.session_token=${await signBetterAuthCookieValue("built-owner-token-1", authSecret)}; better-auth.session_token=${await signBetterAuthCookieValue("built-owner-token-1", authSecret)}`;
-        const studioCookie = `__Secure-better-auth.session_token=${await signBetterAuthCookieValue("built-studio-token-1", authSecret)}; better-auth.session_token=${await signBetterAuthCookieValue("built-studio-token-1", authSecret)}`;
+        const liveCookie = `__Secure-better-auth.session_token=${await signBetterAuthCookieValue("built-live-token-1", authSecret)}; better-auth.session_token=${await signBetterAuthCookieValue("built-live-token-1", authSecret)}`;
 
         // Before migration 0010, legacy owner with discord_id = NULL is blocked at the owner boundary.
         const beforeRes = await app.server.fetch("/admin", {
@@ -573,12 +581,12 @@ describe.runIf(process.env.VOICETT_TEST_BUILT_WORKER === "true")("built Worker",
         expect(badgesRes.status).toBe(200);
         await badgesRes.body?.cancel();
 
-        // Studio user attempts to spoof `discordId` via Better Auth `/api/auth/update-user`:
+        // Live user attempts to spoof `discordId` via Better Auth `/api/auth/update-user`:
         // `input: false` MUST reject `discordId` (400) while allowing normal profile updates (200).
         const legitUpdateRes = await app.server.fetch("/api/auth/update-user", {
             method: "POST",
             headers: {
-                Cookie: studioCookie,
+                Cookie: liveCookie,
                 "Content-Type": "application/json",
                 Origin: "https://voicett.liria.me",
             },
@@ -590,7 +598,7 @@ describe.runIf(process.env.VOICETT_TEST_BUILT_WORKER === "true")("built Worker",
         const spoofRes = await app.server.fetch("/api/auth/update-user", {
             method: "POST",
             headers: {
-                Cookie: studioCookie,
+                Cookie: liveCookie,
                 "Content-Type": "application/json",
                 Origin: "https://voicett.liria.me",
             },
@@ -599,16 +607,16 @@ describe.runIf(process.env.VOICETT_TEST_BUILT_WORKER === "true")("built Worker",
         expect(spoofRes.status).toBe(400);
         await spoofRes.body?.cancel();
 
-        const studioRow = await app.env.DB.prepare("SELECT name, discord_id FROM user WHERE id = ?")
-            .bind("built_studio_user")
+        const liveRow = await app.env.DB.prepare("SELECT name, discord_id FROM user WHERE id = ?")
+            .bind("built_live_user")
             .first<{ name: string; discord_id: string | null }>();
-        expect(studioRow?.name).toBe("Renamed Streamer");
-        expect(studioRow?.discord_id ?? null).toBeNull();
+        expect(liveRow?.name).toBe("Renamed Streamer");
+        expect(liveRow?.discord_id ?? null).toBeNull();
 
-        const studioAdminRes = await app.server.fetch("/admin", {
-            headers: { Cookie: studioCookie, Accept: "text/html" },
+        const liveAdminRes = await app.server.fetch("/admin", {
+            headers: { Cookie: liveCookie, Accept: "text/html" },
         });
-        expect(studioAdminRes.status).toBe(403);
-        await studioAdminRes.body?.cancel();
+        expect(liveAdminRes.status).toBe(403);
+        await liveAdminRes.body?.cancel();
     }, 30_000);
 });

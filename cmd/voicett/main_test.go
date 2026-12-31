@@ -25,8 +25,8 @@ func TestMapBotAdminErrorSentinelsAndMasking(t *testing.T) {
 		mustNotLeak string
 	}{
 		{
-			name:        "studio forbidden masks internal detail",
-			in:          fmt.Errorf("%w: workspace ws_secret owned by usr_other", bot.ErrStudioForbidden),
+			name:        "live forbidden masks internal detail",
+			in:          fmt.Errorf("%w: workspace ws_secret owned by usr_other", bot.ErrLiveForbidden),
 			wantTarget:  server.ErrForbidden,
 			wantExact:   "access denied",
 			mustNotLeak: "ws_secret",
@@ -34,9 +34,9 @@ func TestMapBotAdminErrorSentinelsAndMasking(t *testing.T) {
 		{name: "feedback not found", in: bot.ErrFeedbackNotFound, wantTarget: server.ErrNotFound},
 		{name: "changelog not found", in: bot.ErrChangelogNotFound, wantTarget: server.ErrNotFound},
 		{name: "feature flag not found", in: bot.ErrFeatureFlagNotFound, wantTarget: server.ErrNotFound},
-		{name: "studio not found", in: bot.ErrStudioNotFound, wantTarget: server.ErrNotFound},
+		{name: "live not found", in: bot.ErrLiveNotFound, wantTarget: server.ErrNotFound},
 		{name: "changelog conflict", in: bot.ErrChangelogConflict, wantTarget: server.ErrConflict},
-		{name: "studio conflict", in: bot.ErrStudioConflict, wantTarget: server.ErrConflict},
+		{name: "live conflict", in: bot.ErrLiveConflict, wantTarget: server.ErrConflict},
 		{name: "presence rate limited", in: bot.ErrPresenceRateLimited, wantTarget: server.ErrTooManyRequests},
 		{name: "official server unavailable", in: bot.ErrOfficialServerUnavailable, wantTarget: server.ErrServiceUnavailable},
 		{name: "invalid feedback status", in: bot.ErrInvalidFeedbackStatus, wantTarget: server.ErrBadRequest},
@@ -44,7 +44,7 @@ func TestMapBotAdminErrorSentinelsAndMasking(t *testing.T) {
 		{name: "official server bad request", in: bot.ErrOfficialServerBadRequest, wantTarget: server.ErrBadRequest},
 		{name: "presence bad request", in: bot.ErrPresenceBadRequest, wantTarget: server.ErrBadRequest},
 		{name: "feature flag bad request", in: bot.ErrFeatureFlagBadRequest, wantTarget: server.ErrBadRequest},
-		{name: "studio bad request", in: bot.ErrStudioBadRequest, wantTarget: server.ErrBadRequest},
+		{name: "live bad request", in: bot.ErrLiveBadRequest, wantTarget: server.ErrBadRequest},
 	}
 
 	for _, tc := range cases {

@@ -221,11 +221,11 @@ async function signInWithDiscord(): Promise<void> {
                     class="mt-6 rounded-xl border border-neutral-200 bg-neutral-50 p-4 text-[13px]/5 text-neutral-700 dark:border-neutral-800 dark:bg-neutral-900/60 dark:text-neutral-300"
                 >
                     <p class="font-medium text-neutral-950 dark:text-white">
-                        Signed in as {{ user?.name || "Studio account" }}
+                        Signed in as {{ user?.name || "Live TTS account" }}
                     </p>
                     <p class="mt-1 text-[12px]/4 text-neutral-500 dark:text-neutral-400">
                         This session does not have owner console access. Switch to a Discord owner
-                        account or return to Studio.
+                        account or return to Live TTS.
                     </p>
                     <div class="mt-3 flex flex-wrap gap-2">
                         <UButton
@@ -238,11 +238,11 @@ async function signInWithDiscord(): Promise<void> {
                             @click="signOutCurrentSession"
                         />
                         <UButton
-                            to="/studio"
+                            to="/live"
                             color="neutral"
                             variant="ghost"
                             size="sm"
-                            label="Open Studio"
+                            label="Open Live TTS"
                         />
                     </div>
                 </div>

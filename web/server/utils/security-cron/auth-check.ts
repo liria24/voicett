@@ -132,7 +132,7 @@ async function queryBetterAuthBatch(
     clients: OAuthClientRow[];
     rateLimits: RateLimitRow[];
 } | null> {
-    // Only scan Discord-linked accounts (Studio Twitch/Google broadcasters have discord_id = NULL)
+    // Only scan Discord-linked accounts (Live Twitch/Google broadcasters have discord_id = NULL)
     // and use the persisted composite cursor `(last_session_created_at_ms, last_session_id)` so
     // isolate cold starts never re-scan boundary sessions and SQLite can use (created_at, id).
     const sessionStmt = db

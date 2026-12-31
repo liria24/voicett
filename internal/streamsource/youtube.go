@@ -247,7 +247,7 @@ func (s *YouTubeLiveChatSource) Stop() {
 	s.setStatus(false, "")
 }
 
-// Status returns privacy-safe connection and error-code telemetry for Studio live status.
+// Status returns privacy-safe connection and error-code telemetry for Live TTS status.
 func (s *YouTubeLiveChatSource) Status() SourceStatus {
 	s.statusMu.RLock()
 	defer s.statusMu.RUnlock()

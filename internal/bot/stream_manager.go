@@ -153,7 +153,7 @@ func (b *Bot) RemoveStreamSession(ctx context.Context, sessionID string) {
 }
 
 // RefreshWorkspaceStreamSessions updates live policy and invalidates dictionary caches
-// for all active ReadingSessions bound to workspaceID after Studio API mutations.
+// for all active ReadingSessions bound to workspaceID after Live API mutations.
 func (b *Bot) RefreshWorkspaceStreamSessions(ctx context.Context, workspaceID string, invalidateDict bool) {
 	if b == nil || workspaceID == "" {
 		return

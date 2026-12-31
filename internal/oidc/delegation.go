@@ -20,17 +20,17 @@ import (
 const (
 	// DefaultAdminOIDCAudience is reserved exclusively for /v1/admin/* operator OIDC tokens.
 	DefaultAdminOIDCAudience = "https://voicett-api.internal"
-	// DefaultStudioOIDCAudience is the dedicated OIDC + delegation audience for /v1/studio/* endpoints (C4).
-	DefaultStudioOIDCAudience = "https://voicett-studio.internal"
-	// StudioDelegationIssuer identifies X-Voicett-Actor-Token JWTs minted by voicett-web Studio.
-	StudioDelegationIssuer = "voicett-web-studio"
-	// DefaultStudioDelegationKID is used when a single raw SPKI PEM public key is configured.
-	DefaultStudioDelegationKID = "studio-v1"
+	// DefaultLiveOIDCAudience is the dedicated OIDC + delegation audience for /v1/live/* endpoints (C4).
+	DefaultLiveOIDCAudience = "https://voicett-live.internal"
+	// LiveDelegationIssuer identifies X-Voicett-Actor-Token JWTs minted by voicett-web Live.
+	LiveDelegationIssuer = "voicett-web-live"
+	// DefaultLiveDelegationKID is used when a single raw SPKI PEM public key is configured.
+	DefaultLiveDelegationKID = "live-v1"
 
-	// MaxStudioDelegationTTL caps delegation JWT lifetime to 60 seconds (C4).
-	MaxStudioDelegationTTL = 60 * time.Second
-	// StudioDelegationClockSkew bounds allowed iat/exp clock drift between Cloudflare Workers and Railway.
-	StudioDelegationClockSkew = 15 * time.Second
+	// MaxLiveDelegationTTL caps delegation JWT lifetime to 60 seconds (C4).
+	MaxLiveDelegationTTL = 60 * time.Second
+	// LiveDelegationClockSkew bounds allowed iat/exp clock drift between Cloudflare Workers and Railway.
+	LiveDelegationClockSkew = 15 * time.Second
 
 	minDelegationJTILen = 16
 	maxDelegationJTILen = 128
@@ -43,8 +43,8 @@ var (
 	ErrReplayedToken = fmt.Errorf("%w: replayed jti", ErrInvalidToken)
 )
 
-// StudioActorClaims holds verified claims from X-Voicett-Actor-Token minted by Cloudflare Workers (C4).
-type StudioActorClaims struct {
+// LiveActorClaims holds verified claims from X-Voicett-Actor-Token minted by Cloudflare Workers (C4).
+type LiveActorClaims struct {
 	Kid         string
 	Subject     string
 	WorkspaceID string
@@ -55,31 +55,31 @@ type StudioActorClaims struct {
 }
 
 // HasScope reports whether the verified delegation token authorizes requiredScope.
-// Scope syntax is space-delimited ("studio:read studio:write studio:token:rotate").
-func (c StudioActorClaims) HasScope(requiredScope string) bool {
+// Scope syntax is space-delimited ("live:read live:write live:token:rotate").
+func (c LiveActorClaims) HasScope(requiredScope string) bool {
 	req := strings.TrimSpace(requiredScope)
 	if req == "" {
 		return false
 	}
 	for tok := range strings.FieldsSeq(c.Scope) {
-		if tok == req || tok == "studio:*" {
+		if tok == req || tok == "live:*" {
 			return true
 		}
-		if req == "studio:read" && tok == "studio:write" {
+		if req == "live:read" && tok == "live:write" {
 			return true
 		}
 	}
 	return false
 }
 
-// DelegationConfig configures cryptographic verification of short-lived ES256 Studio Delegation JWTs.
+// DelegationConfig configures cryptographic verification of short-lived ES256 Live Delegation JWTs.
 type DelegationConfig struct {
 	Audience   string
 	PublicKeys map[string]string // kid -> SPKI PEM (P-256)
 	Now        func() time.Time
 }
 
-// DelegationVerifier verifies 60s ES256 Studio Delegation JWTs (X-Voicett-Actor-Token) with multi-kid
+// DelegationVerifier verifies 60s ES256 Live Delegation JWTs (X-Voicett-Actor-Token) with multi-kid
 // key rotation and bounded in-memory jti replay protection (C4).
 type DelegationVerifier struct {
 	audience string
@@ -107,9 +107,9 @@ func NormalizeAudience(aud string) string {
 	return strings.TrimRight(strings.TrimSpace(aud), "/")
 }
 
-// ParseDelegationPublicKeys parses STUDIO_DELEGATION_PUBLIC_KEYS from either:
+// ParseDelegationPublicKeys parses LIVE_DELEGATION_PUBLIC_KEYS from either:
 //   - a JSON object mapping kid -> SPKI PEM string (for zero-downtime key rotation), or
-//   - a single raw SPKI PEM public key (mapped to defaultKID, defaulting to "studio-v1").
+//   - a single raw SPKI PEM public key (mapped to defaultKID, defaulting to "live-v1").
 func ParseDelegationPublicKeys(raw, defaultKID string) (map[string]string, error) {
 	trimmed := strings.TrimSpace(raw)
 	if trimmed == "" {
@@ -136,7 +136,7 @@ func ParseDelegationPublicKeys(raw, defaultKID string) (map[string]string, error
 	}
 	kid := strings.TrimSpace(defaultKID)
 	if kid == "" {
-		kid = DefaultStudioDelegationKID
+		kid = DefaultLiveDelegationKID
 	}
 	return map[string]string{kid: trimmed}, nil
 }
@@ -158,17 +158,17 @@ func parseP256SPKIPublicKey(rawPEM string) (*ecdsa.PublicKey, error) {
 	return ecPub, nil
 }
 
-// NewDelegationVerifier validates cfg and constructs a multi-kid ES256 Studio Delegation JWT verifier.
+// NewDelegationVerifier validates cfg and constructs a multi-kid ES256 Live Delegation JWT verifier.
 func NewDelegationVerifier(cfg DelegationConfig) (*DelegationVerifier, error) {
 	aud := strings.TrimSpace(cfg.Audience)
 	if aud == "" {
-		aud = DefaultStudioOIDCAudience
+		aud = DefaultLiveOIDCAudience
 	}
 	if NormalizeAudience(aud) == NormalizeAudience(DefaultAdminOIDCAudience) {
-		return nil, errors.New("oidc: studio delegation audience must not collide with admin audience")
+		return nil, errors.New("oidc: live delegation audience must not collide with admin audience")
 	}
 	if len(cfg.PublicKeys) == 0 {
-		return nil, errors.New("oidc: at least one studio delegation public key is required")
+		return nil, errors.New("oidc: at least one live delegation public key is required")
 	}
 	parsedKeys := make(map[string]*ecdsa.PublicKey, len(cfg.PublicKeys))
 	for rawKid, rawPEM := range cfg.PublicKeys {
@@ -202,86 +202,86 @@ func (v *DelegationVerifier) Audience() string {
 	return v.audience
 }
 
-// Verify cryptographically verifies an ES256 Studio Delegation JWT and enforces single-use jti replay protection.
-func (v *DelegationVerifier) Verify(rawToken string) (StudioActorClaims, error) {
+// Verify cryptographically verifies an ES256 Live Delegation JWT and enforces single-use jti replay protection.
+func (v *DelegationVerifier) Verify(rawToken string) (LiveActorClaims, error) {
 	if v == nil {
-		return StudioActorClaims{}, fmt.Errorf("%w: verifier not configured", ErrInvalidToken)
+		return LiveActorClaims{}, fmt.Errorf("%w: verifier not configured", ErrInvalidToken)
 	}
 	token := strings.TrimSpace(rawToken)
 	if token == "" || len(token) > maxDelegationBytes {
-		return StudioActorClaims{}, fmt.Errorf("%w: invalid delegation token length", ErrInvalidToken)
+		return LiveActorClaims{}, fmt.Errorf("%w: invalid delegation token length", ErrInvalidToken)
 	}
 
 	parts := strings.Split(token, ".")
 	if len(parts) != 3 {
-		return StudioActorClaims{}, fmt.Errorf("%w: expected 3 JWS segments", ErrInvalidToken)
+		return LiveActorClaims{}, fmt.Errorf("%w: expected 3 JWS segments", ErrInvalidToken)
 	}
 
 	headerBytes, err := base64.RawURLEncoding.DecodeString(parts[0])
 	if err != nil {
-		return StudioActorClaims{}, fmt.Errorf("%w: decode header", ErrInvalidToken)
+		return LiveActorClaims{}, fmt.Errorf("%w: decode header", ErrInvalidToken)
 	}
 	var hdr jwtHeader
 	if err := json.Unmarshal(headerBytes, &hdr); err != nil {
-		return StudioActorClaims{}, fmt.Errorf("%w: unmarshal header", ErrInvalidToken)
+		return LiveActorClaims{}, fmt.Errorf("%w: unmarshal header", ErrInvalidToken)
 	}
 	if hdr.Alg != "ES256" {
-		return StudioActorClaims{}, fmt.Errorf("%w: unsupported alg %q", ErrInvalidToken, hdr.Alg)
+		return LiveActorClaims{}, fmt.Errorf("%w: unsupported alg %q", ErrInvalidToken, hdr.Alg)
 	}
 	if hdr.Typ != "JWT" {
-		return StudioActorClaims{}, fmt.Errorf("%w: unsupported typ %q", ErrInvalidToken, hdr.Typ)
+		return LiveActorClaims{}, fmt.Errorf("%w: unsupported typ %q", ErrInvalidToken, hdr.Typ)
 	}
 	kid := strings.TrimSpace(hdr.Kid)
 	if kid == "" {
-		return StudioActorClaims{}, fmt.Errorf("%w: missing kid", ErrInvalidToken)
+		return LiveActorClaims{}, fmt.Errorf("%w: missing kid", ErrInvalidToken)
 	}
 	pub, ok := v.keys[kid]
 	if !ok {
-		return StudioActorClaims{}, fmt.Errorf("%w: unknown kid %q", ErrKeyNotFound, kid)
+		return LiveActorClaims{}, fmt.Errorf("%w: unknown kid %q", ErrKeyNotFound, kid)
 	}
 
 	payloadBytes, err := base64.RawURLEncoding.DecodeString(parts[1])
 	if err != nil {
-		return StudioActorClaims{}, fmt.Errorf("%w: decode payload", ErrInvalidToken)
+		return LiveActorClaims{}, fmt.Errorf("%w: decode payload", ErrInvalidToken)
 	}
 	sigBytes, err := base64.RawURLEncoding.DecodeString(parts[2])
 	if err != nil || len(sigBytes) != 2*p256CoordBytes {
-		return StudioActorClaims{}, fmt.Errorf("%w: invalid ES256 signature encoding", ErrInvalidToken)
+		return LiveActorClaims{}, fmt.Errorf("%w: invalid ES256 signature encoding", ErrInvalidToken)
 	}
 
 	var c delegationJWTClaims
 	if err := json.Unmarshal(payloadBytes, &c); err != nil {
-		return StudioActorClaims{}, fmt.Errorf("%w: unmarshal claims", ErrInvalidToken)
+		return LiveActorClaims{}, fmt.Errorf("%w: unmarshal claims", ErrInvalidToken)
 	}
-	if c.Iss != StudioDelegationIssuer {
-		return StudioActorClaims{}, fmt.Errorf("%w: issuer mismatch", ErrInvalidClaims)
+	if c.Iss != LiveDelegationIssuer {
+		return LiveActorClaims{}, fmt.Errorf("%w: issuer mismatch", ErrInvalidClaims)
 	}
 	auds, err := parseAudiences(c.Aud)
 	if err != nil || !slices.Contains(auds, v.audience) {
-		return StudioActorClaims{}, fmt.Errorf("%w: audience mismatch", ErrInvalidClaims)
+		return LiveActorClaims{}, fmt.Errorf("%w: audience mismatch", ErrInvalidClaims)
 	}
 	if c.Iat == nil || c.Exp == nil {
-		return StudioActorClaims{}, fmt.Errorf("%w: missing iat or exp", ErrInvalidClaims)
+		return LiveActorClaims{}, fmt.Errorf("%w: missing iat or exp", ErrInvalidClaims)
 	}
 	iat := time.Unix(*c.Iat, 0).UTC()
 	exp := time.Unix(*c.Exp, 0).UTC()
-	if !exp.After(iat) || exp.Sub(iat) > MaxStudioDelegationTTL {
-		return StudioActorClaims{}, fmt.Errorf("%w: invalid delegation ttl", ErrInvalidClaims)
+	if !exp.After(iat) || exp.Sub(iat) > MaxLiveDelegationTTL {
+		return LiveActorClaims{}, fmt.Errorf("%w: invalid delegation ttl", ErrInvalidClaims)
 	}
 
 	now := v.nowFn().UTC()
-	if !exp.After(now.Add(-StudioDelegationClockSkew)) {
-		return StudioActorClaims{}, fmt.Errorf("%w: delegation token expired", ErrInvalidClaims)
+	if !exp.After(now.Add(-LiveDelegationClockSkew)) {
+		return LiveActorClaims{}, fmt.Errorf("%w: delegation token expired", ErrInvalidClaims)
 	}
-	if iat.After(now.Add(StudioDelegationClockSkew)) {
-		return StudioActorClaims{}, fmt.Errorf("%w: delegation token issued in future", ErrInvalidClaims)
+	if iat.After(now.Add(LiveDelegationClockSkew)) {
+		return LiveActorClaims{}, fmt.Errorf("%w: delegation token issued in future", ErrInvalidClaims)
 	}
 
 	sub := strings.TrimSpace(c.Sub)
 	scope := strings.TrimSpace(c.Scope)
 	jti := strings.TrimSpace(c.JTI)
 	if sub == "" || scope == "" || len(jti) < minDelegationJTILen || len(jti) > maxDelegationJTILen {
-		return StudioActorClaims{}, fmt.Errorf("%w: missing required actor claims", ErrInvalidClaims)
+		return LiveActorClaims{}, fmt.Errorf("%w: missing required actor claims", ErrInvalidClaims)
 	}
 
 	// Verify ECDSA P-256 signature BEFORE mutating the jti replay cache so forged tokens cannot pollute state.
@@ -290,14 +290,14 @@ func (v *DelegationVerifier) Verify(rawToken string) (StudioActorClaims, error) 
 	r := new(big.Int).SetBytes(sigBytes[:p256CoordBytes])
 	s := new(big.Int).SetBytes(sigBytes[p256CoordBytes:])
 	if !ecdsa.Verify(pub, digest[:], r, s) {
-		return StudioActorClaims{}, fmt.Errorf("%w: signature verification failed", ErrInvalidToken)
+		return LiveActorClaims{}, fmt.Errorf("%w: signature verification failed", ErrInvalidToken)
 	}
 
-	if err := v.recordJTI(jti, now, exp.Add(StudioDelegationClockSkew)); err != nil {
-		return StudioActorClaims{}, err
+	if err := v.recordJTI(jti, now, exp.Add(LiveDelegationClockSkew)); err != nil {
+		return LiveActorClaims{}, err
 	}
 
-	return StudioActorClaims{
+	return LiveActorClaims{
 		Kid:         kid,
 		Subject:     sub,
 		WorkspaceID: strings.TrimSpace(c.WorkspaceID),

@@ -33,9 +33,9 @@ function hasBetterAuthSessionCookie(cookieHeader: string | null): boolean {
 /**
  * Layer-1 fail-closed Bot Owner security boundary middleware (C3).
  * Reads and verifies the signed Better Auth session cookie directly against live D1
- * (without triggering Better Auth's mutating policy hook), ensuring non-owner Studio sessions
+ * (without triggering Better Auth's mutating policy hook), ensuring non-owner Live sessions
  * receive a deterministic `403` + security incident across `/admin/**`, `/api/admin/**`,
- * `/mcp/**`, `/oauth/**`, and `/api/auth/oauth2/**` without deleting their Studio session (M-4).
+ * `/mcp/**`, `/oauth/**`, and `/api/auth/oauth2/**` without deleting their Live session (M-4).
  */
 export default defineHandler(async (event) => {
     const pathname = extractPathnameFast(event.req.url);

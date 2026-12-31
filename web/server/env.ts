@@ -92,19 +92,19 @@ export const appEnv = defineEnv({
                 source: env.source(["AUTH_GOOGLE_CLIENT_SECRET", "GOOGLE_CLIENT_SECRET"]),
             }),
         },
-        studio: {
+        live: {
             oidcAudience: env({
                 optional: true,
-                source: env.source("STUDIO_OIDC_AUDIENCE"),
+                source: env.source("LIVE_OIDC_AUDIENCE"),
             }),
             delegationPrivateKey: env({
                 optional: true,
                 secret: true,
-                source: env.source("STUDIO_DELEGATION_PRIVATE_KEY"),
+                source: env.source("LIVE_DELEGATION_PRIVATE_KEY"),
             }),
             delegationKeyId: env({
                 optional: true,
-                source: env.source("STUDIO_DELEGATION_KEY_ID"),
+                source: env.source("LIVE_DELEGATION_KEY_ID"),
             }),
             tokenSealSecret: env({
                 optional: true,

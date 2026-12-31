@@ -163,10 +163,10 @@ func newTestHelperSupervisor(t *testing.T, extraEnv []string, stopGrace time.Dur
 
 func TestVoicevoxSupervisorEnvAllowlistAndPrivilegeConfig(t *testing.T) {
 	secrets := map[string]string{
-		"DISCORD_TOKEN":                 "secret-discord",
-		"STUDIO_DELEGATION_PUBLIC_KEYS": "secret-delegation",
-		"OAUTH_STATE_SECRET":            "secret-oauth",
-		"OIDC_SERVICES_JSON":            `{"svc":"secret"}`,
+		"DISCORD_TOKEN":               "secret-discord",
+		"LIVE_DELEGATION_PUBLIC_KEYS": "secret-delegation",
+		"OAUTH_STATE_SECRET":          "secret-oauth",
+		"OIDC_SERVICES_JSON":          `{"svc":"secret"}`,
 	}
 	for k, v := range secrets {
 		t.Setenv(k, v)

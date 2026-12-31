@@ -92,36 +92,36 @@ func runServer() error {
 		}(oidcVerifier)
 	}
 
-	var studioOIDCVerifier *oidc.Verifier
-	var studioDelegationVerifier *oidc.DelegationVerifier
-	if cfg.OIDCIssuer != "" && cfg.StudioDelegationPublicKeys != "" {
-		parsedKeys, parseErr := oidc.ParseDelegationPublicKeys(cfg.StudioDelegationPublicKeys, cfg.StudioDelegationKeyID)
+	var liveOIDCVerifier *oidc.Verifier
+	var liveDelegationVerifier *oidc.DelegationVerifier
+	if cfg.OIDCIssuer != "" && cfg.LiveDelegationPublicKeys != "" {
+		parsedKeys, parseErr := oidc.ParseDelegationPublicKeys(cfg.LiveDelegationPublicKeys, cfg.LiveDelegationKeyID)
 		if parseErr != nil {
-			return fmt.Errorf("parse studio delegation public keys: %w", parseErr)
+			return fmt.Errorf("parse live delegation public keys: %w", parseErr)
 		}
-		studioDelegationVerifier, err = oidc.NewDelegationVerifier(oidc.DelegationConfig{
-			Audience:   cfg.StudioOIDCAudience,
+		liveDelegationVerifier, err = oidc.NewDelegationVerifier(oidc.DelegationConfig{
+			Audience:   cfg.LiveOIDCAudience,
 			PublicKeys: parsedKeys,
 		})
 		if err != nil {
-			return fmt.Errorf("init studio delegation verifier: %w", err)
+			return fmt.Errorf("init live delegation verifier: %w", err)
 		}
 		var sharedJWKSCache *oidc.JWKSCache
 		if oidcVerifier != nil {
 			sharedJWKSCache = oidcVerifier.JWKSCache()
 		}
-		studioOIDCVerifier, err = oidc.NewVerifier(oidc.Config{
+		liveOIDCVerifier, err = oidc.NewVerifier(oidc.Config{
 			Issuer:          cfg.OIDCIssuer,
-			Audience:        cfg.StudioOIDCAudience,
+			Audience:        cfg.LiveOIDCAudience,
 			JWKSURL:         cfg.OIDCJWKSURL,
-			AllowedSubjects: cfg.StudioOIDCAllowedSubjects,
+			AllowedSubjects: cfg.LiveOIDCAllowedSubjects,
 			JWKSCache:       sharedJWKSCache,
 		})
 		if err != nil {
-			return fmt.Errorf("init studio oidc verifier: %w", err)
+			return fmt.Errorf("init live oidc verifier: %w", err)
 		}
-		logger.Info("studio two-stage auth configured",
-			slog.String("audience", cfg.StudioOIDCAudience),
+		logger.Info("live two-stage auth configured",
+			slog.String("audience", cfg.LiveOIDCAudience),
 			slog.Int("delegation_keys", len(parsedKeys)),
 		)
 		if sharedJWKSCache == nil {
@@ -129,9 +129,9 @@ func runServer() error {
 				wCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
 				defer cancel()
 				if err := v.Warmup(wCtx); err != nil {
-					logger.Warn("initial studio oidc jwks warmup failed; will retry on demand", slog.Any("err", err))
+					logger.Warn("initial live oidc jwks warmup failed; will retry on demand", slog.Any("err", err))
 				}
-			}(studioOIDCVerifier)
+			}(liveOIDCVerifier)
 		}
 	}
 
@@ -147,11 +147,11 @@ func runServer() error {
 					Draining: voiceBot.Draining(),
 				}
 			},
-			TelemetryBearerToken:     cfg.TelemetryBearerToken,
-			OIDCVerifier:             oidcVerifier,
-			StudioOIDCVerifier:       studioOIDCVerifier,
-			StudioDelegationVerifier: studioDelegationVerifier,
-			AllowStaticBearer:        cfg.OIDCAllowStaticBearer,
+			TelemetryBearerToken:   cfg.TelemetryBearerToken,
+			OIDCVerifier:           oidcVerifier,
+			LiveOIDCVerifier:       liveOIDCVerifier,
+			LiveDelegationVerifier: liveDelegationVerifier,
+			AllowStaticBearer:      cfg.OIDCAllowStaticBearer,
 		},
 		func() map[string]bool {
 			if sup == nil {
@@ -239,23 +239,23 @@ func buildServerHandlers(voiceBot *bot.Bot) server.Handlers {
 		AdminFlagsUpdate: adaptJSON1(voiceBot.AdminUpdateFeatureFlag),
 		AdminFlagsReset:  adapt1(voiceBot.AdminResetFeatureFlag),
 
-		StudioWorkspacesList:     adapt1(voiceBot.StudioListWorkspaces),
-		StudioWorkspacesCreate:   adaptJSON1(voiceBot.StudioCreateWorkspace),
-		StudioWorkspaceGet:       adapt2(voiceBot.StudioGetWorkspace),
-		StudioWorkspaceUpdate:    adaptJSON2(voiceBot.StudioUpdateWorkspace),
-		StudioWorkspaceDelete:    adapt2(voiceBot.StudioDeleteWorkspace),
-		StudioSessionsList:       adapt2(voiceBot.StudioListSessions),
-		StudioSessionsCreate:     adaptJSON2(voiceBot.StudioCreateSession),
-		StudioSessionUpdate:      adaptJSON3(voiceBot.StudioUpdateSession),
-		StudioSessionDelete:      adapt3(voiceBot.StudioDeleteSession),
-		StudioSessionRotateToken: adapt3(voiceBot.StudioRotateSessionToken),
-		StudioBindingsList:       adapt2(voiceBot.StudioListBindings),
-		StudioBindingsUpsert:     adaptJSON2(voiceBot.StudioUpsertBinding),
-		StudioBindingsDelete:     adapt3(voiceBot.StudioDeleteBinding),
-		StudioDictList:           adapt2(voiceBot.StudioListDict),
-		StudioDictUpsert:         adaptJSON2(voiceBot.StudioUpsertDict),
-		StudioDictDelete:         adapt3(voiceBot.StudioDeleteDict),
-		StudioWorkspaceStatus:    adapt2(voiceBot.StudioWorkspaceStatus),
+		LiveWorkspacesList:     adapt1(voiceBot.LiveListWorkspaces),
+		LiveWorkspacesCreate:   adaptJSON1(voiceBot.LiveCreateWorkspace),
+		LiveWorkspaceGet:       adapt2(voiceBot.LiveGetWorkspace),
+		LiveWorkspaceUpdate:    adaptJSON2(voiceBot.LiveUpdateWorkspace),
+		LiveWorkspaceDelete:    adapt2(voiceBot.LiveDeleteWorkspace),
+		LiveSessionsList:       adapt2(voiceBot.LiveListSessions),
+		LiveSessionsCreate:     adaptJSON2(voiceBot.LiveCreateSession),
+		LiveSessionUpdate:      adaptJSON3(voiceBot.LiveUpdateSession),
+		LiveSessionDelete:      adapt3(voiceBot.LiveDeleteSession),
+		LiveSessionRotateToken: adapt3(voiceBot.LiveRotateSessionToken),
+		LiveBindingsList:       adapt2(voiceBot.LiveListBindings),
+		LiveBindingsUpsert:     adaptJSON2(voiceBot.LiveUpsertBinding),
+		LiveBindingsDelete:     adapt3(voiceBot.LiveDeleteBinding),
+		LiveDictList:           adapt2(voiceBot.LiveListDict),
+		LiveDictUpsert:         adaptJSON2(voiceBot.LiveUpsertDict),
+		LiveDictDelete:         adapt3(voiceBot.LiveDeleteDict),
+		LiveWorkspaceStatus:    adapt2(voiceBot.LiveWorkspaceStatus),
 
 		OBSWebSocket: voiceBot.OBSHub().ServeHTTP,
 	}
@@ -334,15 +334,15 @@ func adaptJSON3[A, B, C, Req, Res any](fn func(context.Context, A, B, C, Req) (R
 
 func mapBotAdminError(err error) error {
 	switch {
-	case errors.Is(err, bot.ErrStudioForbidden):
+	case errors.Is(err, bot.ErrLiveForbidden):
 		return cleanServerError{sentinel: server.ErrForbidden, message: "access denied"}
 	case errors.Is(err, bot.ErrFeedbackNotFound),
 		errors.Is(err, bot.ErrChangelogNotFound),
 		errors.Is(err, bot.ErrFeatureFlagNotFound),
-		errors.Is(err, bot.ErrStudioNotFound):
+		errors.Is(err, bot.ErrLiveNotFound):
 		return cleanServerError{sentinel: server.ErrNotFound, message: err.Error()}
 	case errors.Is(err, bot.ErrChangelogConflict),
-		errors.Is(err, bot.ErrStudioConflict):
+		errors.Is(err, bot.ErrLiveConflict):
 		return cleanServerError{sentinel: server.ErrConflict, message: err.Error()}
 	case errors.Is(err, bot.ErrPresenceRateLimited):
 		return cleanServerError{sentinel: server.ErrTooManyRequests, message: err.Error()}
@@ -353,7 +353,7 @@ func mapBotAdminError(err error) error {
 		errors.Is(err, bot.ErrOfficialServerBadRequest),
 		errors.Is(err, bot.ErrPresenceBadRequest),
 		errors.Is(err, bot.ErrFeatureFlagBadRequest),
-		errors.Is(err, bot.ErrStudioBadRequest):
+		errors.Is(err, bot.ErrLiveBadRequest):
 		return cleanServerError{sentinel: server.ErrBadRequest, message: err.Error()}
 	default:
 		return err

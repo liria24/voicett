@@ -71,8 +71,8 @@ test.runIf(process.env.VOICETT_TEST_BUILT_WORKER === "true")(
                 alg: "ES256",
             },
             {
-                binding: "VOICETT_STUDIO_OIDC",
-                audience: "https://voicett-studio.internal",
+                binding: "VOICETT_LIVE_OIDC",
+                audience: "https://voicett-live.internal",
                 alg: "ES256",
             },
         ]);

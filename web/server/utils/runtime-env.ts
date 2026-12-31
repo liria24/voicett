@@ -17,7 +17,7 @@ export function getServerEnv(eventOrRequest?: object): AppServerEnv {
 }
 
 /**
- * Resolves a named Cloudflare Workers OIDC service binding (`VOICETT_OIDC` or `VOICETT_STUDIO_OIDC`),
+ * Resolves a named Cloudflare Workers OIDC service binding (`VOICETT_OIDC` or `VOICETT_LIVE_OIDC`),
  * which is a non-string host object retrieved via `getHostBinding()` rather than `@vite-hub/env`.
  */
 function getNamedOidcTokenBinding(
@@ -38,8 +38,8 @@ export function getOidcTokenBinding(eventOrRequest?: object): OidcTokenBinding |
     return getNamedOidcTokenBinding("VOICETT_OIDC", eventOrRequest);
 }
 
-export function getStudioOidcTokenBinding(eventOrRequest?: object): OidcTokenBinding | undefined {
-    return getNamedOidcTokenBinding("VOICETT_STUDIO_OIDC", eventOrRequest);
+export function getLiveOidcTokenBinding(eventOrRequest?: object): OidcTokenBinding | undefined {
+    return getNamedOidcTokenBinding("VOICETT_LIVE_OIDC", eventOrRequest);
 }
 
 function setDefined(out: EnvRecord, key: string, value: unknown): void {
@@ -65,7 +65,7 @@ export function getRuntimeEnv(eventOrRequest?: object): EnvRecord {
     const out: EnvRecord = {};
 
     setDefined(out, "VOICETT_OIDC", getOidcTokenBinding(eventOrRequest));
-    setDefined(out, "VOICETT_STUDIO_OIDC", getStudioOidcTokenBinding(eventOrRequest));
+    setDefined(out, "VOICETT_LIVE_OIDC", getLiveOidcTokenBinding(eventOrRequest));
     setDefined(out, "NODE_ENV", s.nodeEnv);
     setDefined(out, "VOICETT_ENV", s.voicettEnv);
     setDefined(out, "PUBLIC_BASE_URL", s.publicBaseUrl);
@@ -86,11 +86,11 @@ export function getRuntimeEnv(eventOrRequest?: object): EnvRecord {
     setDefined(out, "AUTH_TWITCH_CLIENT_SECRET", s.twitch.clientSecret);
     setDefined(out, "AUTH_GOOGLE_CLIENT_ID", s.google.clientId);
     setDefined(out, "AUTH_GOOGLE_CLIENT_SECRET", s.google.clientSecret);
-    setDefined(out, "STUDIO_OIDC_AUDIENCE", s.studio.oidcAudience);
-    setDefined(out, "STUDIO_DELEGATION_PRIVATE_KEY", s.studio.delegationPrivateKey);
-    setDefined(out, "STUDIO_DELEGATION_KEY_ID", s.studio.delegationKeyId);
-    setDefined(out, "STREAM_TOKEN_SEAL_SECRET", s.studio.tokenSealSecret);
-    setDefined(out, "STREAM_TOKEN_SEAL_SECRET_PREVIOUS", s.studio.tokenSealSecretPrevious);
+    setDefined(out, "LIVE_OIDC_AUDIENCE", s.live.oidcAudience);
+    setDefined(out, "LIVE_DELEGATION_PRIVATE_KEY", s.live.delegationPrivateKey);
+    setDefined(out, "LIVE_DELEGATION_KEY_ID", s.live.delegationKeyId);
+    setDefined(out, "STREAM_TOKEN_SEAL_SECRET", s.live.tokenSealSecret);
+    setDefined(out, "STREAM_TOKEN_SEAL_SECRET_PREVIOUS", s.live.tokenSealSecretPrevious);
     setDefined(out, "VITEHUB_SECRET", s.auth.vitehubSecret);
     setDefined(out, "VITEHUB_SECRET_PREVIOUS", s.auth.vitehubSecretPrevious);
 
