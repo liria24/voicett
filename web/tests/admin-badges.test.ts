@@ -61,12 +61,17 @@ describe("loadAdminNavBadges", () => {
                         { open_total: 5, open_critical: 1, open_high: 2 },
                         "2026-12-25T01:05:00Z",
                     ),
+                loadDailyBurn: async () => ({
+                    daily_burn_usd: 0.09,
+                    timestamp: "2026-12-25T01:02:00Z",
+                }),
             },
         );
 
         expect(result.feedback_open).toBe(4);
         expect(result.security_open).toBe(5);
         expect(result.security_open_high_plus).toBe(3);
+        expect(result.daily_burn_usd).toBe(0.09);
         expect(result.timestamp).toBe("2026-12-25T01:05:00Z");
     });
 
@@ -87,6 +92,7 @@ describe("loadAdminNavBadges", () => {
         expect(result.feedback_open).toBeNull();
         expect(result.security_open).toBe(3);
         expect(result.security_open_high_plus).toBe(2);
+        expect(result.daily_burn_usd).toBeNull();
         expect(result.timestamp).toBe("2026-12-25T01:30:00Z");
     });
 

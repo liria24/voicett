@@ -522,38 +522,36 @@ function buildHttpDetailFields(row: InfraHttpLogEntry): HttpDetailField[] {
 
                     <!-- HTTP logs table -->
                     <div v-if="logType === 'http'" class="overflow-x-auto">
-                        <table class="font-id w-full text-left text-[13px]/5">
+                        <table class="font-id w-full text-left text-[12px]/4.5">
                             <thead
                                 class="sticky top-0 z-10 border-b border-neutral-200 bg-neutral-50 text-neutral-500 dark:border-neutral-800 dark:bg-neutral-950 dark:text-neutral-400"
                             >
                                 <tr>
-                                    <th
-                                        class="text-micro whitespace-nowrap py-2.5 ps-4 pe-3 sm:ps-6"
-                                    >
+                                    <th class="text-micro whitespace-nowrap py-2 ps-4 pe-3 sm:ps-6">
                                         Time ({{ timeZoneLabel }})
                                     </th>
-                                    <th class="text-micro whitespace-nowrap px-2 py-2.5">Status</th>
-                                    <th class="text-micro whitespace-nowrap px-2 py-2.5">Method</th>
-                                    <th class="text-micro px-2 py-2.5">Path</th>
+                                    <th class="text-micro whitespace-nowrap px-2 py-2">Status</th>
+                                    <th class="text-micro whitespace-nowrap px-2 py-2">Method</th>
+                                    <th class="text-micro px-2 py-2">Path</th>
                                     <th
-                                        class="text-micro hidden whitespace-nowrap px-2 py-2.5 text-right sm:table-cell"
+                                        class="text-micro hidden whitespace-nowrap px-2 py-2 text-right sm:table-cell"
                                     >
                                         Duration
                                     </th>
                                     <th
-                                        class="text-micro hidden whitespace-nowrap px-2 py-2.5 text-right md:table-cell"
+                                        class="text-micro hidden whitespace-nowrap px-2 py-2 text-right md:table-cell"
                                     >
                                         Size
                                     </th>
                                     <th
-                                        class="text-micro hidden whitespace-nowrap py-2.5 ps-2 pe-4 text-right sm:pe-6 lg:table-cell"
+                                        class="text-micro hidden whitespace-nowrap py-2 ps-2 pe-4 text-right sm:pe-6 lg:table-cell"
                                     >
                                         Edge
                                     </th>
                                 </tr>
                             </thead>
                             <tbody
-                                class="divide-y divide-neutral-200/70 bg-white dark:divide-neutral-800/70 dark:bg-neutral-950"
+                                class="divide-y divide-neutral-200/60 bg-white dark:divide-neutral-800/60 dark:bg-neutral-950"
                             >
                                 <template v-for="row in visibleHttpEntries" :key="row.id">
                                     <tr
@@ -562,22 +560,22 @@ function buildHttpDetailFields(row: InfraHttpLogEntry): HttpDetailField[] {
                                         @click="toggleExpanded(row.id)"
                                     >
                                         <td
-                                            class="whitespace-nowrap py-2 ps-4 pe-3 text-neutral-500 sm:ps-6 dark:text-neutral-400"
+                                            class="whitespace-nowrap py-1 ps-4 pe-3 text-neutral-500 sm:ps-6 dark:text-neutral-400"
                                         >
                                             {{ formatLogTimeMs(row.timestamp, timeZone) }}
                                         </td>
                                         <td
-                                            class="whitespace-nowrap px-2 py-2 font-semibold"
+                                            class="whitespace-nowrap px-2 py-1 font-semibold"
                                             :class="httpStatusTextClass(row.http_status)"
                                         >
                                             {{ row.http_status || "-" }}
                                         </td>
                                         <td
-                                            class="whitespace-nowrap px-2 py-2 text-neutral-700 dark:text-neutral-300"
+                                            class="whitespace-nowrap px-2 py-1 text-neutral-700 dark:text-neutral-300"
                                         >
                                             {{ row.method }}
                                         </td>
-                                        <td class="max-w-xs px-2 py-2">
+                                        <td class="max-w-xs px-2 py-1">
                                             <button
                                                 type="button"
                                                 :aria-expanded="expandedIds.has(row.id)"
@@ -589,12 +587,12 @@ function buildHttpDetailFields(row: InfraHttpLogEntry): HttpDetailField[] {
                                             </button>
                                         </td>
                                         <td
-                                            class="hidden whitespace-nowrap px-2 py-2 text-right text-neutral-600 sm:table-cell dark:text-neutral-300"
+                                            class="hidden whitespace-nowrap px-2 py-1 text-right text-neutral-600 sm:table-cell dark:text-neutral-300"
                                         >
                                             {{ formatDurationMs(row.total_duration_ms) }}
                                         </td>
                                         <td
-                                            class="hidden whitespace-nowrap px-2 py-2 text-right text-neutral-500 md:table-cell dark:text-neutral-400"
+                                            class="hidden whitespace-nowrap px-2 py-1 text-right text-neutral-500 md:table-cell dark:text-neutral-400"
                                         >
                                             {{
                                                 row.tx_bytes !== null
@@ -603,7 +601,7 @@ function buildHttpDetailFields(row: InfraHttpLogEntry): HttpDetailField[] {
                                             }}
                                         </td>
                                         <td
-                                            class="hidden whitespace-nowrap py-2 ps-2 pe-4 text-right text-neutral-500 sm:pe-6 lg:table-cell dark:text-neutral-400"
+                                            class="hidden whitespace-nowrap py-1 ps-2 pe-4 text-right text-neutral-500 sm:pe-6 lg:table-cell dark:text-neutral-400"
                                         >
                                             {{ row.edge_region ?? "-" }}
                                         </td>
@@ -614,13 +612,13 @@ function buildHttpDetailFields(row: InfraHttpLogEntry): HttpDetailField[] {
                                     >
                                         <td
                                             colspan="7"
-                                            class="font-id px-4 py-3 text-[13px]/5 sm:px-6"
+                                            class="font-id px-4 py-2.5 text-[12px]/4.5 sm:px-6"
                                         >
                                             <div
                                                 class="flex flex-wrap items-start justify-between gap-3"
                                             >
                                                 <dl
-                                                    class="grid grid-cols-1 gap-x-6 gap-y-1.5 sm:grid-cols-2"
+                                                    class="grid grid-cols-1 gap-x-6 gap-y-1 sm:grid-cols-2"
                                                 >
                                                     <div
                                                         v-for="field in buildHttpDetailFields(row)"
@@ -674,10 +672,10 @@ function buildHttpDetailFields(row: InfraHttpLogEntry): HttpDetailField[] {
                         </table>
                     </div>
 
-                    <!-- Runtime & Build structured log rows -->
+                    <!-- Runtime & Build compact single-line structured log rows -->
                     <div
                         v-else
-                        class="divide-y divide-neutral-200/70 bg-white dark:divide-neutral-800/70 dark:bg-neutral-950"
+                        class="divide-y divide-neutral-200/60 bg-white dark:divide-neutral-800/60 dark:bg-neutral-950"
                     >
                         <div
                             v-for="entry in visibleEntries"
@@ -687,7 +685,7 @@ function buildHttpDetailFields(row: InfraHttpLogEntry): HttpDetailField[] {
                             <button
                                 type="button"
                                 :aria-expanded="expandedIds.has(entry.id)"
-                                class="font-id flex w-full cursor-pointer flex-col gap-0.5 px-4 py-2 text-left text-[13px]/5 transition-colors hover:bg-neutral-50 focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-neutral-950 sm:grid sm:grid-cols-[6.5rem_2.5rem_minmax(0,1fr)] sm:items-baseline sm:gap-2.5 sm:px-6 dark:hover:bg-neutral-900/60 dark:focus-visible:outline-white"
+                                class="font-id flex w-full cursor-pointer flex-col gap-0.5 px-4 py-1 text-left text-[12px]/4.5 transition-colors hover:bg-neutral-50 focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-neutral-950 sm:grid sm:grid-cols-[5.75rem_2.25rem_minmax(0,1fr)] sm:items-baseline sm:gap-2 sm:px-6 dark:hover:bg-neutral-900/60 dark:focus-visible:outline-white"
                                 @click="toggleExpanded(entry.id)"
                             >
                                 <span
@@ -705,7 +703,7 @@ function buildHttpDetailFields(row: InfraHttpLogEntry): HttpDetailField[] {
                                         {{ logLevelLabel(entry.level) }}
                                     </span>
                                 </span>
-                                <span class="min-w-0 wrap-break-word">
+                                <span class="min-w-0 truncate">
                                     <span class="text-neutral-950 dark:text-neutral-100">
                                         {{ entry.message }}
                                     </span>
@@ -729,7 +727,7 @@ function buildHttpDetailFields(row: InfraHttpLogEntry): HttpDetailField[] {
 
                             <div
                                 v-if="expandedIds.has(entry.id)"
-                                class="font-id border-t border-dashed border-neutral-200 bg-neutral-50/90 px-4 py-3 text-[13px]/5 sm:px-6 dark:border-neutral-800 dark:bg-neutral-900/50"
+                                class="font-id border-t border-dashed border-neutral-200 bg-neutral-50/90 px-4 py-2.5 text-[12px]/4.5 sm:px-6 dark:border-neutral-800 dark:bg-neutral-900/50"
                             >
                                 <div class="flex flex-wrap items-start justify-between gap-3">
                                     <dl class="min-w-0 flex-1 space-y-1">
@@ -739,6 +737,16 @@ function buildHttpDetailFields(row: InfraHttpLogEntry): HttpDetailField[] {
                                             </dt>
                                             <dd class="text-neutral-900 dark:text-neutral-100">
                                                 {{ entry.timestamp }}
+                                            </dd>
+                                        </div>
+                                        <div class="flex flex-wrap gap-x-2">
+                                            <dt class="text-neutral-500 dark:text-neutral-400">
+                                                message:
+                                            </dt>
+                                            <dd
+                                                class="wrap-break-word text-neutral-900 dark:text-neutral-100"
+                                            >
+                                                {{ entry.message }}
                                             </dd>
                                         </div>
                                         <div

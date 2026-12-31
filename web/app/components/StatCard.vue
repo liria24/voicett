@@ -4,12 +4,30 @@ import { NuxtLink } from "#components";
 const props = defineProps<{
     label: string;
     value: string;
+    unit?: string;
     detail?: string;
     meta?: string;
+    metaTone?: "default" | "ok" | "warn" | "error";
     statusDot?: "online" | "warn" | "error" | "idle";
     tickRatio?: number;
     to?: string;
 }>();
+
+const slots = useSlots();
+const hasFooterSlot = computed(() => Boolean(slots.footer));
+
+const metaColorClass = computed(() => {
+    switch (props.metaTone) {
+        case "ok":
+            return "text-emerald-600 dark:text-emerald-400";
+        case "warn":
+            return "text-amber-600 dark:text-amber-400";
+        case "error":
+            return "text-rose-600 dark:text-rose-400";
+        default:
+            return "text-neutral-500 dark:text-neutral-400";
+    }
+});
 
 const TICK_COUNT = 24;
 
@@ -31,29 +49,32 @@ const ticks = computed<readonly { on: boolean; tall: boolean }[] | null>(() => {
     <component
         :is="to ? NuxtLink : 'div'"
         :to="to || undefined"
-        class="bg-neutral-50/70 p-4 sm:p-5 dark:bg-neutral-900/50"
+        class="bg-white p-5 sm:p-6 dark:bg-neutral-950"
         :class="
             to
-                ? 'group block transition-colors hover:bg-neutral-100/80 focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-neutral-950 dark:hover:bg-neutral-900 dark:focus-visible:outline-white'
+                ? 'group block transition-colors hover:bg-neutral-50/80 focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-neutral-950 dark:hover:bg-neutral-900/60 dark:focus-visible:outline-white'
                 : ''
         "
     >
         <div class="flex items-baseline justify-between gap-2">
-            <p class="text-micro min-w-0 truncate text-neutral-500 dark:text-neutral-400">
+            <p
+                class="min-w-0 truncate text-[12.5px]/4 font-medium text-neutral-500 dark:text-neutral-400"
+            >
                 {{ label }}
             </p>
             <span
                 v-if="meta"
-                class="shrink-0 whitespace-nowrap text-[12px]/4 text-neutral-500 tabular-nums dark:text-neutral-400"
+                class="shrink-0 font-mono whitespace-nowrap text-[12px]/4 tabular-nums"
+                :class="metaColorClass"
             >
                 {{ meta }}
             </span>
         </div>
 
-        <div class="mt-3 flex items-center gap-2">
+        <div class="mt-3 flex items-baseline gap-2.5">
             <span
                 v-if="statusDot"
-                class="size-2 shrink-0 rounded-full"
+                class="size-2 shrink-0 self-center rounded-full"
                 :class="{
                     'bg-emerald-500': statusDot === 'online',
                     'bg-amber-500': statusDot === 'warn',
@@ -62,14 +83,20 @@ const ticks = computed<readonly { on: boolean; tall: boolean }[] | null>(() => {
                 }"
             />
             <p
-                class="text-trim text-[22px] font-semibold leading-none tracking-tight text-neutral-950 tabular-nums dark:text-white"
+                class="text-trim text-[24px] font-semibold leading-none tracking-tight text-neutral-950 tabular-nums dark:text-white"
             >
                 {{ value }}
             </p>
+            <span v-if="unit" class="truncate text-[13px]/4 text-neutral-500 dark:text-neutral-400">
+                {{ unit }}
+            </span>
         </div>
 
+        <div v-if="hasFooterSlot" class="mt-3.5">
+            <slot name="footer" />
+        </div>
         <div
-            v-if="ticks"
+            v-else-if="ticks"
             class="mt-3 flex h-4 items-center gap-0.5"
             :title="detail"
             :aria-label="detail"
@@ -89,7 +116,7 @@ const ticks = computed<readonly { on: boolean; tall: boolean }[] | null>(() => {
         </div>
         <p
             v-else
-            class="mt-2.5 min-h-4 truncate text-[13px]/4 text-neutral-500 tabular-nums dark:text-neutral-400"
+            class="mt-3 min-h-4 truncate font-mono text-[12px]/4 text-neutral-500 tabular-nums dark:text-neutral-400"
             :title="detail"
         >
             {{ detail || "\u00A0" }}

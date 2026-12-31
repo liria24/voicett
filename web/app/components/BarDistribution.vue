@@ -8,12 +8,20 @@ export interface DistributionSegment {
     colorClass: string;
 }
 
-const props = defineProps<{
-    title: string;
-    summary?: string;
-    footnote?: string;
-    segments: DistributionSegment[];
-}>();
+const props = withDefaults(
+    defineProps<{
+        title: string;
+        summary?: string;
+        footnote?: string;
+        segments: DistributionSegment[];
+        flat?: boolean;
+    }>(),
+    {
+        summary: undefined,
+        footnote: undefined,
+        flat: false,
+    },
+);
 
 const total = computed(() =>
     props.segments.reduce(
@@ -32,17 +40,18 @@ function pct(value: number): number {
 
 <template>
     <section
-        class="flex flex-col rounded-xl border border-neutral-200 bg-white p-4 sm:p-5 dark:border-neutral-800 dark:bg-neutral-950"
+        class="flex flex-col bg-white p-5 sm:p-6 dark:bg-neutral-950"
+        :class="props.flat ? '' : 'rounded-xl border border-neutral-200 dark:border-neutral-800'"
     >
         <div class="mb-4 flex items-baseline justify-between gap-2">
             <h2
-                class="whitespace-nowrap text-[14px]/5 font-semibold text-neutral-950 dark:text-white"
+                class="whitespace-nowrap text-[14px]/5 font-semibold tracking-[-0.01em] text-neutral-950 dark:text-white"
             >
                 {{ title }}
             </h2>
             <span
                 v-if="summary"
-                class="shrink-0 whitespace-nowrap text-[13px]/5 text-neutral-500 tabular-nums dark:text-neutral-400"
+                class="shrink-0 font-mono whitespace-nowrap text-[12px]/5 text-neutral-500 tabular-nums dark:text-neutral-400"
             >
                 {{ summary }}
             </span>
@@ -54,17 +63,17 @@ function pct(value: number): number {
 
         <template v-else>
             <div
-                class="flex h-2 w-full overflow-hidden rounded-full bg-neutral-100 dark:bg-neutral-900"
+                class="flex h-2 w-full gap-0.5 overflow-hidden rounded-full bg-neutral-100 dark:bg-neutral-900"
             >
                 <UTooltip
-                    v-for="seg in segments"
+                    v-for="(seg, idx) in segments"
                     :key="seg.id"
-                    :text="`${seg.label}: ${seg.displayValue ?? seg.value}`"
+                    :text="`${seg.label}: ${seg.displayValue ?? seg.value} (${pct(seg.value).toFixed(0)}%)`"
                 >
                     <div
-                        class="h-full"
+                        class="voicett-anim-seg h-full"
                         :class="seg.colorClass"
-                        :style="{ width: `${pct(seg.value).toFixed(2)}%` }"
+                        :style="{ width: `${pct(seg.value).toFixed(2)}%`, '--d': `${idx * 45}ms` }"
                     />
                 </UTooltip>
             </div>
@@ -82,12 +91,14 @@ function pct(value: number): number {
                         </span>
                         <span
                             v-if="seg.detail"
-                            class="ms-1 text-neutral-500 tabular-nums dark:text-neutral-400"
+                            class="ms-1 font-mono text-[12px]/5 text-neutral-500 tabular-nums dark:text-neutral-400"
                         >
                             {{ seg.detail }}
                         </span>
                     </div>
-                    <div class="flex shrink-0 items-center gap-2.5 tabular-nums">
+                    <div
+                        class="flex shrink-0 items-center gap-2.5 font-mono text-[12.5px]/5 tabular-nums"
+                    >
                         <span class="font-medium text-neutral-950 dark:text-white">
                             {{ seg.displayValue ?? seg.value }}
                         </span>
@@ -100,7 +111,7 @@ function pct(value: number): number {
 
             <div v-if="footnote" class="mt-auto pt-4">
                 <p
-                    class="border-t border-neutral-100 pt-3 text-[13px]/5 text-neutral-500 tabular-nums dark:border-neutral-900 dark:text-neutral-400"
+                    class="border-t border-neutral-100 pt-3 font-mono text-[12px]/4 text-neutral-500 tabular-nums dark:border-neutral-900 dark:text-neutral-400"
                 >
                     {{ footnote }}
                 </p>

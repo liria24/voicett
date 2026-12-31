@@ -62,10 +62,16 @@ describe("AdminSettingsFeatureFlagsCard", () => {
                 .find((b) => b.text().includes("Reset to default"));
             expect(resetBtn?.attributes("disabled")).toBeDefined();
 
-            // Click 25% preset button.
-            const preset25 = wrapper.findAll("button").find((b) => b.text().trim() === "25%");
-            expect(preset25).toBeDefined();
-            await preset25!.trigger("click");
+            // Preset buttons and Evaluation pipeline/order copy are intentionally omitted.
+            expect(
+                wrapper.findAll("button").find((b) => b.text().trim() === "25%"),
+            ).toBeUndefined();
+            expect(wrapper.text()).not.toContain("Evaluation pipeline");
+            expect(wrapper.text()).not.toContain("Evaluation order");
+
+            // Enter 25% directly into the numeric rollout percentage input.
+            const percentInput = wrapper.find("#flag-prewarm-typing-percent");
+            await percentInput.setValue("25");
             await nextTick();
             expect(wrapper.text()).toContain("Unsaved");
 
@@ -142,6 +148,66 @@ describe("AdminSettingsFeatureFlagsCard", () => {
                 (wrapper.find("#flag-prewarm-typing-percent").element as HTMLInputElement).value,
             ).toBe("50");
             expect(resetBtn?.attributes("disabled")).toBeUndefined();
+        } finally {
+            wrapper.unmount();
+        }
+    });
+
+    test("supports searching and filtering multiple flags in the left rail and deep-linking by initialFlagKey", async () => {
+        const flagA = makeFlagItem({
+            key: "prewarm.typing",
+            title: "Typing indicator prewarm",
+            config: {
+                enabled: true,
+                rollout_percent: 20,
+                rollout_scope: "guild",
+                guild_overrides: {},
+                user_overrides: {},
+            },
+        });
+        const flagB = makeFlagItem({
+            key: "live.caption_overlay",
+            title: "Live caption overlay",
+            description: "Renders live TTS captions on the browser overlay.",
+            config: {
+                enabled: false,
+                rollout_percent: 0,
+                rollout_scope: "user",
+                guild_overrides: {},
+                user_overrides: {},
+            },
+        });
+        const wrapper = await mountSuspended(AdminSettingsFeatureFlagsCard, {
+            props: {
+                data: {
+                    timestamp: "2026-12-28T01:00:00Z",
+                    flags: [flagA, flagB],
+                },
+                loading: false,
+                savingKey: null,
+                resettingKey: null,
+                syncVersion: 0,
+                initialFlagKey: "live.caption_overlay",
+            },
+            global: globalConfig,
+        });
+        try {
+            expect(wrapper.find("h3").text()).toBe("Live caption overlay");
+
+            const filterInput = wrapper.find('input[aria-label="Filter feature flags"]');
+            await filterInput.setValue("typing");
+            await nextTick();
+            expect(wrapper.find("h3").text()).toBe("Typing indicator prewarm");
+
+            await filterInput.setValue("");
+            await nextTick();
+            const offFilterBtn = wrapper
+                .findAll("button")
+                .find((b) => b.text().trim().startsWith("Off"));
+            expect(offFilterBtn).toBeDefined();
+            await offFilterBtn!.trigger("click");
+            await nextTick();
+            expect(wrapper.find("h3").text()).toBe("Live caption overlay");
         } finally {
             wrapper.unmount();
         }

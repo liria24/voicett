@@ -12,6 +12,12 @@ import {
     TEMPORARY_FP_SUPPRESSION_SECONDS,
 } from "../../../shared/utils/security-suppression";
 import { securityIncidents } from "../../databases/default";
+import {
+    syncSecurityEventSearchRow,
+    syncSecurityEventSearchRows,
+    syncSecurityIncidentSearchRow,
+} from "../admin-search";
+import type { SecurityEventSearchRow } from "../admin-search";
 import { executeDrizzleBatch, isUniqueConstraintError, resolveAppDatabase } from "../d1";
 import type { VoicettDatabase } from "../d1";
 import type { EnvRecord } from "../env";
@@ -120,8 +126,11 @@ export async function recordSecurityEvent(
         return false;
     }
     try {
-        await buildInsertEventQuery(db, input);
+        const [inserted] = await buildInsertEventQuery(db, input);
         invalidateSecuritySnapshotCache();
+        if (inserted) {
+            await syncSecurityEventSearchRow(db, inserted);
+        }
         return true;
     } catch (err) {
         console.warn("[security-store] failed to record event", err);
@@ -298,6 +307,7 @@ export async function upsertSecurityIncident(
             };
         }
         invalidateSecuritySnapshotCache();
+        await syncSecurityIncidentSearchRow(db, row);
 
         const item = mapIncidentRow(row);
         let notified = false;
@@ -443,7 +453,14 @@ export async function resolveOpenIncidentsByFingerprint(
                 incidentId: Number(resolved.id),
             }),
         );
-        await executeDrizzleBatch(db, eventQueries);
+        const batchResults = await executeDrizzleBatch(db, eventQueries);
+        const insertedEvents: SecurityEventSearchRow[] = [];
+        for (const res of batchResults) {
+            if (Array.isArray(res) && res[0]) {
+                insertedEvents.push(res[0] as SecurityEventSearchRow);
+            }
+        }
+        await syncSecurityEventSearchRows(db, insertedEvents);
 
         const firstNotified = resolvedRows.find((r) => Boolean(r.lastNotifiedAt));
         if (options?.notify !== false && firstNotified) {
@@ -619,7 +636,8 @@ export async function updateSecurityIncident(
         metadata,
         incidentId: input.id,
     });
-    const [, countRows] = await db.batch([eventQuery, buildIncidentCountsQuery(db)]);
+    const [insertedEvents, countRows] = await db.batch([eventQuery, buildIncidentCountsQuery(db)]);
+    await syncSecurityEventSearchRows(db, insertedEvents);
 
     const resolvedAssignee = hasAssignee
         ? validatedAssignee

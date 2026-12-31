@@ -9,6 +9,7 @@ import (
 	"github.com/disgoorg/snowflake/v2"
 	"github.com/liria24/voicett/internal/authz"
 	"github.com/liria24/voicett/internal/i18n"
+	"github.com/liria24/voicett/internal/session"
 	"github.com/liria24/voicett/internal/store"
 )
 
@@ -60,13 +61,26 @@ func TestAdminSnapshotsAndOwnerSync(t *testing.T) {
 	})
 	b.telemetry.RecordForGuild("12345", "voicevox", false, nil, 150, nil, nil)
 	b.telemetry.ObserveGuildSessionJoined("12345")
+	audibleKey := session.StreamSessionKey("ws-1", "sess-audible")
+	silentKey := session.StreamSessionKey("ws-2", "sess-silent")
+	b.coordinator.SetStreamSession(audibleKey, session.StreamDemand{WorkspaceID: "ws-1", Audible: true})
+	b.coordinator.SetStreamSession(silentKey, session.StreamDemand{WorkspaceID: "ws-2", Audible: false})
 
 	ov, err := b.AdminOverviewSnapshot(ctx)
 	if err != nil {
 		t.Fatalf("AdminOverviewSnapshot: %v", err)
 	}
-	if ov.TotalGuilds != 1 || ov.ActiveGuilds24h != 1 || ov.AudioCacheMaxBytes <= 0 || ov.Usage30d == nil || ov.Usage30d.Requests != 1 {
+	if ov.TotalGuilds != 1 || ov.ActiveGuilds24h != 1 || ov.ActiveLiveSessions != 1 || ov.AudioCacheMaxBytes <= 0 || ov.Usage30d == nil || ov.Usage30d.Requests != 1 {
 		t.Fatalf("unexpected overview snapshot: %+v", ov)
+	}
+	b.coordinator.RemoveStreamSession(audibleKey)
+	b.coordinator.RemoveStreamSession(silentKey)
+	ovIdle, err := b.AdminOverviewSnapshot(ctx)
+	if err != nil {
+		t.Fatalf("AdminOverviewSnapshot after live stream end: %v", err)
+	}
+	if ovIdle.ActiveLiveSessions != 0 {
+		t.Fatalf("expected active_live_sessions=0 after removal, got %d", ovIdle.ActiveLiveSessions)
 	}
 
 	ts, err := b.AdminTimeSeriesSnapshot(ctx, "7d")

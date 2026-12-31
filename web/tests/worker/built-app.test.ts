@@ -91,6 +91,8 @@ describe.runIf(process.env.VOICETT_TEST_BUILT_WORKER === "true")("built Worker",
     test("rejects unauthenticated requests to all admin API endpoints with 401", async () => {
         const paths = [
             "/api/admin/overview",
+            "/api/admin/badges",
+            "/api/admin/search?q=test",
             "/api/admin/uptime",
             "/api/admin/timeseries",
             "/api/admin/guilds",

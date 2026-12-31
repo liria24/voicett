@@ -13,7 +13,6 @@ import type {
     AdminChangelogListResponse,
     AdminDailyActivityResponse,
     AdminFeedbackListResponse,
-    AdminGuildsResponse,
     AdminPresenceResponse,
     AdminTimeSeriesResponse,
     AdminUptimeResponse,
@@ -49,12 +48,6 @@ describe("adminClientCache.clearAll and dedup (WB-M21)", () => {
             range: "24h",
             buckets: [],
         } satisfies AdminTimeSeriesResponse);
-        adminClientCache.setGuilds("7d", {
-            timestamp: "2026-12-24T00:00:00Z",
-            range: "7d",
-            total_guilds: 0,
-            guilds: [],
-        } satisfies AdminGuildsResponse);
         adminClientCache.setUptime("90d", {
             timestamp: "2026-12-24T00:00:00Z",
             window: "90d",
@@ -215,7 +208,6 @@ describe("adminClientCache.clearAll and dedup (WB-M21)", () => {
 
         expect(adminClientCache.getOverview()).toBeNull();
         expect(adminClientCache.getSeries("24h")).toBeNull();
-        expect(adminClientCache.getGuilds("7d")).toBeNull();
         expect(adminClientCache.getUptime("90d")).toBeNull();
         expect(adminClientCache.getDailyActivity()).toBeNull();
         expect(adminClientCache.getRailway("24h")).toBeNull();

@@ -10,6 +10,8 @@ import type {
 } from "../../../shared/types/security";
 import { normalizeEnumOrNull } from "../../../shared/utils/text";
 import { securityAlertConfig, securityEvents, securityMonitorState } from "../../databases/default";
+import { syncSecurityEventSearchRows } from "../admin-search";
+import type { SecurityEventSearchRow } from "../admin-search";
 import { executeDrizzleBatch, resolveAppDatabase } from "../d1";
 import { readEnvString } from "../env";
 import type { EnvRecord } from "../env";
@@ -534,7 +536,14 @@ export async function upsertSecurityAlertConfig(
         );
     }
 
-    await executeDrizzleBatch(db, auditQueries);
+    const batchResults = await executeDrizzleBatch(db, auditQueries);
+    const insertedEvents: SecurityEventSearchRow[] = [];
+    for (const res of batchResults.slice(1)) {
+        if (Array.isArray(res) && res[0]) {
+            insertedEvents.push(res[0] as SecurityEventSearchRow);
+        }
+    }
+    await syncSecurityEventSearchRows(db, insertedEvents);
     invalidateSecuritySnapshotCache();
     return querySecurityAlertConfigResponse(env);
 }
@@ -560,7 +569,7 @@ export async function deleteSecurityAlertWebhook(
     const nextSeverity = existing?.alertMinSeverity ?? null;
 
     // Store empty-string sentinel `""` so deleting the webhook does not silently revert to env.
-    await executeDrizzleBatch(db, [
+    const [, insertedEvents] = await db.batch([
         db
             .insert(securityAlertConfig)
             .values({
@@ -595,6 +604,7 @@ export async function deleteSecurityAlertWebhook(
         }),
     ]);
 
+    await syncSecurityEventSearchRows(db, insertedEvents);
     invalidateSecuritySnapshotCache();
     return querySecurityAlertConfigResponse(env);
 }

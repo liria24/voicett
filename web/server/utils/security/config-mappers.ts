@@ -308,19 +308,28 @@ export function buildIncidentCountsQuery(db: VoicettDatabase) {
 
 export function buildInsertEventQuery(db: VoicettDatabase, input: SecurityEventInput) {
     const occurredAt = input.occurredAtSec ?? Math.floor(Date.now() / 1000);
-    return db.insert(securityEvents).values({
-        occurredAt,
-        source: input.source,
-        eventType: clampString(input.eventType, 64) ?? "unknown",
-        severity: input.severity,
-        actorId: clampString(input.actorId, 96),
-        ipAddress: clampString(input.ipAddress, 64),
-        country: clampString(input.country, 8),
-        asn: clampString(input.asn, 80),
-        userAgent: clampString(input.userAgent, 200),
-        path: clampString(input.path, 160),
-        summary: clampString(input.summary, 300) ?? "Security event",
-        metadataJson: serializeBoundedJson(input.metadata),
-        incidentId: input.incidentId ?? null,
-    });
+    return db
+        .insert(securityEvents)
+        .values({
+            occurredAt,
+            source: input.source,
+            eventType: clampString(input.eventType, 64) ?? "unknown",
+            severity: input.severity,
+            actorId: clampString(input.actorId, 96),
+            ipAddress: clampString(input.ipAddress, 64),
+            country: clampString(input.country, 8),
+            asn: clampString(input.asn, 80),
+            userAgent: clampString(input.userAgent, 200),
+            path: clampString(input.path, 160),
+            summary: clampString(input.summary, 300) ?? "Security event",
+            metadataJson: serializeBoundedJson(input.metadata),
+            incidentId: input.incidentId ?? null,
+        })
+        .returning({
+            id: securityEvents.id,
+            summary: securityEvents.summary,
+            source: securityEvents.source,
+            eventType: securityEvents.eventType,
+            path: securityEvents.path,
+        });
 }

@@ -16,23 +16,25 @@
 - **サーフェスとカラー規律**: 外周キャンバス（`#F5F5F5` / `#000000`）と浮いた角丸シート（`#FFFFFF` / `#0A0A0A`）の純モノクローム構成を維持します。色付き要素は状態ドット・稼働バー（`UptimeStrip`）・アラートアイコン・高重要度バッジ・既存チャートのセマンティック系列に限定し、アラート背景やサイドバー等の UI クロームへ色味を付けません。
 - **Nuxt UI 一元設定と UI SDK 併用方針**: `UButton` / `UInput` / `UTextarea` / `USelect` / `UAlert` / `UModal` / `USlideover` / `UAvatar` / `UTooltip` / `UCheckbox` / `UEmpty` の余白・サイズ・フォーカス・オーバーレイは `app/app.config.ts` を単一ソースとします。ページ側での個別 `:ui` / 背景色上書きや不要なアニメーション追加を避けてください。Nuxt UI で提供されないヘッドレスプリミティブやカスタムインタラクション（`SegmentedControl`, `AdminTabbedCard`, `AdminCommandPalette`, 折りたたみ、Infrastructure トポロジキャンバス等）は `@ui-sdk/core` / `@ui-sdk/vue` を明示サブパス import で採用します。
 - **共通プリミティブの利用**: 新規セクションやワークスペースは手組みせず、以下を組み合わせて構築します。
-  - `AdminPanel`: ページ枠・`h-14` トップバー・更新コントロール
-  - `AdminCard`: `@container` 対応カード（`p-4 sm:p-5`、右側コントロール付きヘッダの `-my-1.5 -me-1.5` 光学補正を自動適用）
+  - `AdminPanel`: フル幅ワークスペース枠・`h-14` トップバー・更新コントロール（サイドバー展開ボタンは展開・折りたたみ合わせて画面上 1 個のみ）
+  - `AdminCard`: `@container` 対応カード（通常・`flat` モードとも均一 `p-5 sm:p-6`）
+  - `InlineSwitch`: カード見出し右側のテキストベース切替（ピル枠を使わず左側タイトルと厳密ベースライン整列）
   - `AdminTabbedCard`: タブ付きワークスペース（`h-14`・`12:12:12` 角対称・`@xl:flex-row` 自動折返し・キーボード操作内蔵）
   - `AdminTable`: `.voicett-admin-table` 共通テーブル（ヘッダ・数値・状態・単位は `whitespace-nowrap`、狭い幅では `@container` の `@lg:table-cell` / `@lg:hidden` で副列を折畳む）
-  - `StatGrid` / `StatCard` / `AdminEmptyState`: KPI カードおよび空状態（アクションは `#actions` スロットへ配置し負マージンを使わない）
+  - `StatGrid` / `StatCard` / `AdminEmptyState`: KPI カード（均一 `p-5 sm:p-6`・統合プログレスバー対応 `#footer` スロット）および空状態（アクションは `#actions` スロットへ配置し負マージンを使わない）
 - **タイポグラフィとユーティリティ（`main.css`）**:
   - `text-micro`: Geist Mono 大文字マイクロ見出し・テーブルヘッダ
   - `text-trim`: 英語・数値 UI クロームの光学トリム専用。`truncate`（`overflow: hidden`）および日本語・ユーザー投稿文には絶対に併用しない
   - `font-id`: SHA・IP・Snowflake ID・スコープ等の識別子専用（`ss02` + `slashed-zero tabular-nums`）
   - `touch-target`: 粗いポインタ環境でのタップ領域拡張、`no-scrollbar`: 横スクロールタブのバー非表示
-- **角対称と Sleep-Safe**: `h-14` ヘッダ右端コントロールは `h-8` + `pe-3`（上・右・下 `12px` 等間隔）、テキスト起点カードは均一 `p-4 sm:p-5`、モーダル／スライドオーバーの閉じるボタンは `top-3 end-3` とします。サイドバー補助表示や `⌘K` クイックジャンプは既存キャッシュと静的ルートのみを参照し、追加の API 通信を発生させないでください。
+- **角対称・情報設計・Sleep-Safe**: `h-14` ヘッダ右端コントロールは `h-8` + `pe-3`（上・右・下 `12px` 等間隔）、カード内余白は均一 `p-5 sm:p-6`、モーダル／スライドオーバーの閉じるボタンは `top-3 end-3` とします。Overview と Usage は `/admin` へ統合し（`/admin/usage` はリダイレクト）、プライバシー保護のためアクティブセッション詳細やサーバー一覧は表示せずセッション数カウント（Discord / Live TTS）のみ表示します。公開ページ群への導線はサイドバーの `Public pages` ポップオーバーへ集約します。サイドバー補助表示（Cost の日次バーンバッジ等）や `⌘K` グローバル検索（`/api/admin/search`）は D1 と既存キャッシュのみを参照し、Go / Railway Core を絶対に起床させないでください。
 
 ## ViteHub 採用方針・非採用判断
 
 - **ViteHub 公開サブパス**: ViteHub のランタイム API は `@vite-hub/*` を直接参照せず、必ず `vite-hub/*` の公開サブパスから import してください。
 - **ネイティブプリミティブの優先**:
   - D1 クエリは自前生 SQL を増やさず `useDatabase()`（Drizzle ORM + `db.batch()` + `chunkParameters()`）を使います（Better Auth 管理テーブルのみ raw D1 バインディング経由）。
+  - 管理画面の横断全文検索は `vite-hub/search`（D1 FTS5 インデックス＋Sleep-Safe D1 テーブル横断）を使い、Go / Railway へプロキシしません。
   - 環境変数・シークレットは `web/server/env.ts`（`defineEnv` + `secret: true`）で一元宣言し、OAuth state 等の署名・暗号化は `vite-hub/env` の `seal()` / `unseal()` を使います（Workers 固有バインディングのみ `vite-hub/runtime` 経由）。
   - GitHub App 連携・条件付き取得は手書き JWT/DER 実装を増やさず `vite-hub/forge` を使います。
 - **意図的に不採用としている機能（再導入しない）**:

@@ -11,7 +11,6 @@ import type {
     AdminChangelogListResponse,
     AdminDailyActivityResponse,
     AdminFeedbackListResponse,
-    AdminGuildsResponse,
     AdminPresenceResponse,
     AdminTimeSeriesResponse,
     AdminUptimeResponse,
@@ -94,36 +93,16 @@ const ROUTE_PREFETCHERS: Readonly<Record<string, () => void>> = {
             (data) => adminClientCache.setOverview(data),
         );
         warmSlot<AdminTimeSeriesResponse>(
-            adminClientCache.isSeriesFresh("24h", ADMIN_CACHE_TTLS.overview),
-            ADMIN_DEDUP_KEYS.timeseries("24h"),
-            ADMIN_ENDPOINTS.timeseries("24h"),
-            (data) => adminClientCache.setSeries("24h", data),
+            adminClientCache.isSeriesFresh("7d", ADMIN_CACHE_TTLS.range),
+            ADMIN_DEDUP_KEYS.timeseries("7d"),
+            ADMIN_ENDPOINTS.timeseries("7d"),
+            (data) => adminClientCache.setSeries("7d", data),
         );
         warmSlot<AdminUptimeResponse>(
             adminClientCache.isUptimeFresh(activeWindow, ADMIN_CACHE_TTLS.uptime),
             ADMIN_DEDUP_KEYS.uptime(activeWindow),
             ADMIN_ENDPOINTS.uptime(activeWindow),
             (data) => adminClientCache.setUptime(activeWindow, data),
-        );
-    },
-    "/admin/usage": () => {
-        warmSlot<OverviewEnvelope>(
-            adminClientCache.isOverviewFresh(ADMIN_CACHE_TTLS.overview),
-            ADMIN_DEDUP_KEYS.overview,
-            ADMIN_ENDPOINTS.overview(),
-            (data) => adminClientCache.setOverview(data),
-        );
-        warmSlot<AdminTimeSeriesResponse>(
-            adminClientCache.isSeriesFresh("7d", ADMIN_CACHE_TTLS.range),
-            ADMIN_DEDUP_KEYS.timeseries("7d"),
-            ADMIN_ENDPOINTS.timeseries("7d"),
-            (data) => adminClientCache.setSeries("7d", data),
-        );
-        warmSlot<AdminGuildsResponse>(
-            adminClientCache.isGuildsFresh("7d", ADMIN_CACHE_TTLS.range),
-            ADMIN_DEDUP_KEYS.guilds("7d"),
-            ADMIN_ENDPOINTS.guilds("7d"),
-            (data) => adminClientCache.setGuilds("7d", data),
         );
         warmSlot<AdminDailyActivityResponse>(
             adminClientCache.isDailyActivityFresh(ADMIN_CACHE_TTLS.activity),

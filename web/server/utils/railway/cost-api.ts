@@ -676,3 +676,39 @@ export async function fetchRailwayCostSnapshot(
         fetchedAt,
     );
 }
+
+/**
+ * Pure cache-only read of the current Railway daily burn rate (USD/day) for the sidebar badge.
+ * Never performs outbound network calls or wakes the Railway Core container.
+ */
+export async function peekCachedRailwayDailyBurn(
+    env: EnvRecord,
+    options?: { nowMs?: number },
+): Promise<{ daily_burn_usd: number; timestamp: string } | null> {
+    const projectId = readEnvString(env, "RAILWAY_PROJECT_ID");
+    if (!projectId) {
+        return null;
+    }
+    const environmentId = readEnvString(env, "RAILWAY_ENVIRONMENT_ID");
+    const serviceId = readEnvString(env, "RAILWAY_SERVICE_ID");
+    const volumeId = readEnvString(env, "RAILWAY_VOLUME_ID");
+    const coreKey = `${projectId}:${environmentId ?? ""}:${serviceId ?? ""}:${volumeId ?? ""}`;
+    const nowMs = options?.nowMs ?? Date.now();
+    const cachedCore = await coreCache.read(getEdgeCache(), coreKey, nowMs);
+    if (!cachedCore || !cachedCore.available) {
+        return null;
+    }
+    const raw =
+        cachedCore.billing?.daily_burn_7d_usd ??
+        cachedCore.billing?.daily_burn_24h_usd ??
+        (Number.isFinite(cachedCore.metered_monthly_usd)
+            ? cachedCore.metered_monthly_usd / DEFAULT_CYCLE_DAYS
+            : null);
+    if (raw === null || !Number.isFinite(raw) || raw < 0) {
+        return null;
+    }
+    return {
+        daily_burn_usd: raw,
+        timestamp: cachedCore.fetched_at,
+    };
+}

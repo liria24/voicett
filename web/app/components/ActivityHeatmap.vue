@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import type { CSSProperties } from "vue";
-import type { ChartKpiItem, SegmentedOption } from "~~/shared/types/dashboard";
+import type { ChartKpiItem } from "~~/shared/types/dashboard";
 import type { AdminDailyActivityResponse } from "~~/shared/types/voicett";
 import {
     buildActivityHeatmapCalendar,
@@ -15,19 +15,27 @@ import {
     formatPercent,
 } from "~~/shared/utils/format";
 
-const props = defineProps<{
-    activity: AdminDailyActivityResponse | null;
-    loading?: boolean;
-}>();
+import type { InlineSwitchOption } from "./InlineSwitch.vue";
 
-const cellSize = 13;
-const cellGap = 3;
-const step = cellSize + cellGap;
-const leftPad = 32;
-const topPad = 20;
+const props = withDefaults(
+    defineProps<{
+        activity: AdminDailyActivityResponse | null;
+        loading?: boolean;
+        flat?: boolean;
+        compact?: boolean;
+    }>(),
+    {
+        loading: false,
+        flat: false,
+        compact: false,
+    },
+);
+
+const leftPad = 28;
+const topPad = 18;
 
 const selectedMetric = ref<ActivityHeatmapMetric>("requests");
-const metricOptions: readonly SegmentedOption<ActivityHeatmapMetric>[] = [
+const metricOptions: readonly InlineSwitchOption<ActivityHeatmapMetric>[] = [
     { value: "requests", label: "Requests" },
     { value: "vc", label: "VC time" },
     { value: "guilds", label: "Guilds" },
@@ -239,11 +247,31 @@ const calendarData = computed(() =>
     ),
 );
 
-const svgWidth = computed(() => leftPad + calendarData.value.weeks * step);
-const svgHeight = topPad + 7 * step;
+// Clamp cell size strictly to [9, 12] px and render explicit SVG width/height (never w-full)
+// so heatmap squares never stretch into oversized boxes or rectangles on ultra-wide monitors.
+const cellLayout = computed(() => {
+    const weeks = Math.max(1, calendarData.value.weeks);
+    const avail = containerWidthPx.value;
+    if (avail <= 0) {
+        return { cellSize: 11, cellGap: 2, step: 13 };
+    }
+    const rawSize = Math.floor((avail - leftPad) / weeks) - 2;
+    const size = Math.min(12, Math.max(9, rawSize));
+    const gap = size >= 11 && leftPad + weeks * (size + 3) <= avail ? 3 : 2;
+    return { cellSize: size, cellGap: gap, step: size + gap };
+});
+
+const cellSize = computed(() => cellLayout.value.cellSize);
+const step = computed(() => cellLayout.value.step);
+const svgWidth = computed(() => leftPad + calendarData.value.weeks * step.value);
+const svgHeight = computed(() => topPad + 7 * step.value);
 
 function cellFill(level: 0 | 1 | 2 | 3 | 4): string {
     return `var(--heat-${level})`;
+}
+
+function cellAnimStyle(col: number): CSSProperties {
+    return { "--d": `${Math.min(260, col * 5)}ms` } as CSSProperties;
 }
 
 function onSvgPointerEnter(): void {
@@ -261,21 +289,23 @@ function resolveCellFromPointer(clientX: number, clientY: number): HeatmapCell |
     if (!rect || rect.width <= 0 || rect.height <= 0) {
         return null;
     }
+    const curStep = step.value;
+    const curSize = cellSize.value;
     const svgX = ((clientX - rect.left) / rect.width) * svgWidth.value;
-    const svgY = ((clientY - rect.top) / rect.height) * svgHeight;
-    const col = Math.floor((svgX - leftPad) / step);
-    const row = Math.floor((svgY - topPad) / step);
-    const localX = svgX - leftPad - col * step;
-    const localY = svgY - topPad - row * step;
+    const svgY = ((clientY - rect.top) / rect.height) * svgHeight.value;
+    const col = Math.floor((svgX - leftPad) / curStep);
+    const row = Math.floor((svgY - topPad) / curStep);
+    const localX = svgX - leftPad - col * curStep;
+    const localY = svgY - topPad - row * curStep;
 
     if (
         col < 0 ||
         row < 0 ||
         row >= 7 ||
         localX < 0 ||
-        localX > cellSize ||
+        localX > curSize ||
         localY < 0 ||
-        localY > cellSize
+        localY > curSize
     ) {
         return null;
     }
@@ -365,11 +395,13 @@ function onSvgKeyDown(event: KeyboardEvent): void {
     }
     event.preventDefault();
     const el = scrollContainer.value;
+    const curStep = step.value;
+    const curSize = cellSize.value;
     if (el && next && svgWidth.value > 0 && el.scrollWidth > el.clientWidth) {
         const renderedWidth = svgRenderedWidthPx.value || el.scrollWidth;
-        const cellLeftPx = ((leftPad + next.col * step) / svgWidth.value) * renderedWidth;
+        const cellLeftPx = ((leftPad + next.col * curStep) / svgWidth.value) * renderedWidth;
         const cellRightPx =
-            ((leftPad + next.col * step + cellSize) / svgWidth.value) * renderedWidth;
+            ((leftPad + next.col * curStep + curSize) / svgWidth.value) * renderedWidth;
         const padPx = 24;
         if (cellLeftPx < el.scrollLeft + padPx) {
             el.scrollLeft = Math.max(0, cellLeftPx - padPx);
@@ -396,11 +428,13 @@ const tooltipStyle = computed<CSSProperties>(() => {
     if (!cell || svgWidth.value <= 0) {
         return {};
     }
-    const renderedSvgWidth = svgRenderedWidthPx.value;
+    const curStep = step.value;
+    const curSize = cellSize.value;
+    const renderedSvgWidth = svgRenderedWidthPx.value || svgWidth.value;
     const visibleWidth = containerWidthPx.value || renderedSvgWidth;
     if (renderedSvgWidth > 0 && visibleWidth > 0) {
         const cellCenterPx =
-            ((leftPad + cell.col * step + cellSize / 2) / svgWidth.value) * renderedSvgWidth -
+            ((leftPad + cell.col * curStep + curSize / 2) / svgWidth.value) * renderedSvgWidth -
             scrollLeftPx.value;
         const xPct = Math.max(0, Math.min(100, (cellCenterPx / visibleWidth) * 100));
         if (xPct > 60) {
@@ -410,7 +444,7 @@ const tooltipStyle = computed<CSSProperties>(() => {
         const leftPct = Math.min(70, Math.max(1, xPct + 1.5));
         return { left: `${leftPct.toFixed(1)}%` };
     }
-    const fallbackPct = ((leftPad + cell.col * step + cellSize / 2) / svgWidth.value) * 100;
+    const fallbackPct = ((leftPad + cell.col * curStep + curSize / 2) / svgWidth.value) * 100;
     return fallbackPct > 60
         ? { right: `${Math.min(82, Math.max(1, 100 - fallbackPct + 1.5)).toFixed(1)}%` }
         : { left: `${Math.min(70, Math.max(1, fallbackPct + 1.5)).toFixed(1)}%` };
@@ -419,6 +453,9 @@ const tooltipStyle = computed<CSSProperties>(() => {
 const subtitleLabel = computed(() => {
     if (!props.activity) {
         return "";
+    }
+    if (props.compact) {
+        return totalDays.value >= 364 ? "52w" : `${totalDays.value}d`;
     }
     return `${formatNumber(props.activity.active_days)} active days`;
 });
@@ -495,57 +532,49 @@ const legendLevels: Array<0 | 1 | 2 | 3 | 4> = [0, 1, 2, 3, 4];
 
 <template>
     <section
-        class="rounded-xl border border-neutral-200 bg-white p-4 sm:p-5 dark:border-neutral-800 dark:bg-neutral-950"
+        class="flex h-full flex-col bg-white p-5 sm:p-6 dark:bg-neutral-950"
+        :class="props.flat ? '' : 'rounded-xl border border-neutral-200 dark:border-neutral-800'"
     >
-        <div class="mb-3 flex flex-wrap items-center justify-between gap-2">
-            <div class="flex flex-wrap items-baseline gap-2 whitespace-nowrap">
-                <h2 class="text-[14px]/5 font-semibold text-neutral-950 dark:text-white">
+        <div class="mb-3.5 flex flex-wrap items-baseline justify-between gap-2">
+            <div class="flex flex-wrap items-baseline gap-2.5 whitespace-nowrap">
+                <h2
+                    class="text-[14px]/5 font-semibold tracking-[-0.01em] text-neutral-950 dark:text-white"
+                >
                     Daily activity
                 </h2>
                 <span
                     v-if="subtitleLabel"
-                    class="text-[13px]/5 tabular-nums text-neutral-500 dark:text-neutral-400"
+                    class="font-mono text-[12px]/5 tabular-nums text-neutral-500 dark:text-neutral-400"
                 >
                     {{ subtitleLabel }}
                 </span>
             </div>
 
-            <div class="-my-1 -me-1 shrink-0">
-                <SegmentedControl
-                    v-model="selectedMetric"
-                    :options="metricOptions"
-                    label="Activity heatmap metric"
-                    size="xs"
-                />
-            </div>
+            <InlineSwitch
+                v-model="selectedMetric"
+                :options="metricOptions"
+                label="Activity heatmap metric"
+            />
         </div>
 
         <ChartKpiStrip
+            v-if="!props.compact"
             :items="heatmapKpis"
             :loading="Boolean(loading) && !activity"
             :skeleton-count="3"
         />
 
-        <div v-if="loading && !activity" aria-hidden="true">
-            <USkeleton
-                class="w-full rounded-lg"
-                style="aspect-ratio: 880 / 132; min-height: 112px"
-            />
-            <div
-                class="mt-2.5 flex items-center justify-between text-[13px] text-neutral-500 dark:text-neutral-400"
-            >
-                <span>{{ windowLabel }}</span>
-                <span class="opacity-0">Less More</span>
-            </div>
+        <div v-if="loading && !activity" class="my-auto py-1" aria-hidden="true">
+            <USkeleton class="h-26 w-full rounded-lg" />
         </div>
 
         <AdminEmptyState
             v-else-if="!activity || calendarData.weeks === 0"
             description="No daily activity data."
-            padding-class="py-10"
+            padding-class="my-auto py-8"
         />
 
-        <div v-else class="relative" @pointerleave="onSvgPointerLeave">
+        <div v-else class="relative my-auto" @pointerleave="onSvgPointerLeave">
             <div
                 ref="scrollContainer"
                 class="overflow-x-auto pb-1"
@@ -553,9 +582,11 @@ const legendLevels: Array<0 | 1 | 2 | 3 | 4> = [0, 1, 2, 3, 4];
             >
                 <svg
                     ref="svgRef"
+                    :width="svgWidth"
+                    :height="svgHeight"
                     :viewBox="`0 0 ${svgWidth} ${svgHeight}`"
                     tabindex="0"
-                    class="block h-auto w-full min-w-175 cursor-pointer select-none rounded-sm focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-neutral-950 dark:focus-visible:outline-white"
+                    class="block max-w-none cursor-pointer select-none rounded-sm focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-neutral-950 dark:focus-visible:outline-white"
                     role="img"
                     aria-label="Daily usage contribution heatmap. Use arrow keys or tap a day to inspect activity."
                     @pointerenter="onSvgPointerEnter"
@@ -564,13 +595,14 @@ const legendLevels: Array<0 | 1 | 2 | 3 | 4> = [0, 1, 2, 3, 4];
                     @keydown="onSvgKeyDown"
                     @blur="onSvgBlur"
                 >
-                    <g v-memo="[calendarData]">
+                    <g v-memo="[calendarData, cellSize, step, selectedMetric]">
                         <text
                             v-for="m in calendarData.monthLabels"
                             :key="`m-${m.col}-${m.label}`"
                             :x="leftPad + m.col * step"
-                            :y="12"
-                            class="fill-neutral-500 text-[12px] dark:fill-neutral-400"
+                            :y="10"
+                            font-size="10"
+                            class="fill-neutral-500 font-mono dark:fill-neutral-400"
                         >
                             {{ m.label }}
                         </text>
@@ -579,8 +611,9 @@ const legendLevels: Array<0 | 1 | 2 | 3 | 4> = [0, 1, 2, 3, 4];
                             v-for="wd in weekdayLabels"
                             :key="wd.label"
                             x="0"
-                            :y="topPad + wd.row * step + 10"
-                            class="fill-neutral-500 text-[12px] dark:fill-neutral-400"
+                            :y="topPad + wd.row * step + cellSize - 1"
+                            font-size="10"
+                            class="fill-neutral-500 font-mono dark:fill-neutral-400"
                         >
                             {{ wd.label }}
                         </text>
@@ -592,12 +625,13 @@ const legendLevels: Array<0 | 1 | 2 | 3 | 4> = [0, 1, 2, 3, 4];
                                 :y="topPad + cell.row * step"
                                 :width="cellSize"
                                 :height="cellSize"
-                                rx="2.5"
-                                ry="2.5"
+                                rx="2"
+                                ry="2"
                                 :fill="cellFill(cell.level)"
                                 :stroke="cell.level === 0 ? 'var(--heat-0-stroke)' : 'none'"
                                 stroke-width="1"
-                                class="cursor-default"
+                                :style="cellAnimStyle(cell.col)"
+                                class="voicett-anim-heat cursor-default"
                             />
                         </template>
                     </g>
@@ -608,8 +642,8 @@ const legendLevels: Array<0 | 1 | 2 | 3 | 4> = [0, 1, 2, 3, 4];
                         :y="topPad + hoveredCell.row * step"
                         :width="cellSize"
                         :height="cellSize"
-                        rx="2.5"
-                        ry="2.5"
+                        rx="2"
+                        ry="2"
                         fill="none"
                         stroke="var(--ui-text)"
                         stroke-width="1.25"
@@ -621,9 +655,11 @@ const legendLevels: Array<0 | 1 | 2 | 3 | 4> = [0, 1, 2, 3, 4];
             <div
                 v-if="hoveredCell"
                 :style="tooltipStyle"
-                class="pointer-events-none absolute bottom-[calc(100%+8px)] z-20 min-w-48 rounded-lg border border-neutral-200 bg-white/95 px-3 py-2 text-[13px]/5 shadow-md backdrop-blur-sm dark:border-neutral-800 dark:bg-neutral-950/95"
+                class="pointer-events-none absolute bottom-[calc(100%+8px)] z-20 min-w-48 rounded-lg border border-neutral-200 bg-white/95 px-3 py-2 text-[12.5px]/5 shadow-md backdrop-blur-sm dark:border-neutral-800 dark:bg-neutral-950/95"
             >
-                <p class="mb-1.5 font-medium tabular-nums text-neutral-950 dark:text-white">
+                <p
+                    class="mb-1.5 font-mono font-medium tabular-nums text-neutral-950 dark:text-white"
+                >
                     {{ formatCalendarDayUtc(hoveredCell.day) }} (UTC)
                 </p>
                 <p v-if="!hoveredHasActivity" class="text-neutral-500 dark:text-neutral-400">
@@ -632,7 +668,7 @@ const legendLevels: Array<0 | 1 | 2 | 3 | 4> = [0, 1, 2, 3, 4];
                 <div v-else class="space-y-0.5 text-[12px]/5 tabular-nums">
                     <div class="flex items-center justify-between gap-4">
                         <span class="text-neutral-500 dark:text-neutral-400">Requests</span>
-                        <span class="font-medium text-neutral-950 dark:text-white">
+                        <span class="font-mono font-medium text-neutral-950 dark:text-white">
                             {{ formatNumber(hoveredCell.requests) }}
                         </span>
                     </div>
@@ -641,7 +677,7 @@ const legendLevels: Array<0 | 1 | 2 | 3 | 4> = [0, 1, 2, 3, 4];
                         class="flex items-center justify-between gap-4"
                     >
                         <span class="text-neutral-500 dark:text-neutral-400">Cache hit</span>
-                        <span class="font-medium text-neutral-950 dark:text-white">
+                        <span class="font-mono font-medium text-neutral-950 dark:text-white">
                             {{ formatPercent(hoveredCell.cacheHits / hoveredCell.requests, 0) }}
                         </span>
                     </div>
@@ -649,7 +685,7 @@ const legendLevels: Array<0 | 1 | 2 | 3 | 4> = [0, 1, 2, 3, 4];
                         <span class="text-neutral-500 dark:text-neutral-400">
                             {{ hoveredVcAudioTitle }}
                         </span>
-                        <span class="font-medium text-neutral-950 dark:text-white">
+                        <span class="font-mono font-medium text-neutral-950 dark:text-white">
                             {{ hoveredVcAudioLabel }}
                         </span>
                     </div>
@@ -658,7 +694,7 @@ const legendLevels: Array<0 | 1 | 2 | 3 | 4> = [0, 1, 2, 3, 4];
                         class="flex items-center justify-between gap-4"
                     >
                         <span class="text-neutral-500 dark:text-neutral-400">Active guilds</span>
-                        <span class="font-medium text-neutral-950 dark:text-white">
+                        <span class="font-mono font-medium text-neutral-950 dark:text-white">
                             {{ formatNumber(hoveredCell.activeGuilds) }}
                         </span>
                     </div>
@@ -667,39 +703,40 @@ const legendLevels: Array<0 | 1 | 2 | 3 | 4> = [0, 1, 2, 3, 4];
                         class="flex items-center justify-between gap-4"
                     >
                         <span class="text-neutral-500 dark:text-neutral-400">Errors</span>
-                        <span class="font-medium text-rose-700 dark:text-rose-400">
+                        <span class="font-mono font-medium text-rose-700 dark:text-rose-400">
                             {{ formatNumber(hoveredCell.errors) }}
                         </span>
                     </div>
                 </div>
             </div>
 
-            <div
-                class="mt-3 flex flex-wrap items-center justify-between gap-2 text-[13px]/5 text-neutral-500 dark:text-neutral-400"
-            >
-                <span class="text-trim">{{ windowLabel }}</span>
-
-                <div class="inline-flex items-center gap-1.5">
-                    <span class="text-trim">Less</span>
-                    <svg width="74" height="12" viewBox="0 0 74 12" aria-hidden="true">
-                        <rect
-                            v-for="(lvl, idx) in legendLevels"
-                            :key="lvl"
-                            :x="idx * 15 + 1"
-                            y="1"
-                            width="10"
-                            height="10"
-                            rx="2"
-                            ry="2"
-                            :fill="cellFill(lvl)"
-                            :stroke="lvl === 0 ? 'var(--heat-0-stroke)' : 'none'"
-                            stroke-width="1"
-                        />
-                    </svg>
-                    <span class="text-trim">More</span>
-                </div>
-            </div>
             <span class="sr-only" aria-live="polite">{{ srAnnouncement }}</span>
+        </div>
+
+        <div
+            class="mt-auto flex flex-wrap items-center justify-between gap-2 border-t border-neutral-100 pt-3 font-mono text-[11.5px]/4 text-neutral-500 dark:border-neutral-900 dark:text-neutral-400"
+        >
+            <span>{{ windowLabel }}</span>
+
+            <div class="inline-flex items-center gap-1.5">
+                <span>Less</span>
+                <svg width="64" height="10" viewBox="0 0 64 10" aria-hidden="true">
+                    <rect
+                        v-for="(lvl, idx) in legendLevels"
+                        :key="lvl"
+                        :x="idx * 13 + 0.5"
+                        y="0.5"
+                        width="9"
+                        height="9"
+                        rx="2"
+                        ry="2"
+                        :fill="cellFill(lvl)"
+                        :stroke="lvl === 0 ? 'var(--heat-0-stroke)' : 'none'"
+                        stroke-width="1"
+                    />
+                </svg>
+                <span>More</span>
+            </div>
         </div>
     </section>
 </template>

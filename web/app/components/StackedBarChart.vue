@@ -55,6 +55,7 @@ const props = withDefaults(
         height?: number;
         aspectWidth?: number;
         loading?: boolean;
+        flat?: boolean;
     }>(),
     {
         subtitle: undefined,
@@ -72,6 +73,7 @@ const props = withDefaults(
         height: undefined,
         aspectWidth: undefined,
         loading: false,
+        flat: false,
     },
 );
 
@@ -415,32 +417,45 @@ const srAnnouncement = computed(() => {
         .join(", ");
     return `${slot.label}: Total ${formatPointValue(slot.total, props.unit, props.valuePrefix)} (${breakdown})`;
 });
+function barAnimStyle(idx: number): CSSProperties {
+    const count = Math.max(1, slotBars.value.length - 1);
+    const delayMs = Math.min(240, Math.round((idx / count) * 220));
+    return { "--d": `${delayMs}ms` } as CSSProperties;
+}
+
+const animEpoch = computed(() => `${props.labels.length}-${props.labels[0] ?? ""}`);
 </script>
 
 <template>
     <section
-        class="rounded-xl border border-neutral-200 bg-white p-4 sm:p-5 dark:border-neutral-800 dark:bg-neutral-950"
+        class="flex flex-col bg-white p-5 sm:p-6 dark:bg-neutral-950"
+        :class="props.flat ? '' : 'rounded-xl border border-neutral-200 dark:border-neutral-800'"
     >
         <div
-            class="flex flex-wrap items-center justify-between gap-2"
+            class="flex flex-wrap items-baseline justify-between gap-2"
             :class="reservesKpiStrip ? 'mb-3' : 'mb-4'"
         >
-            <div class="flex flex-wrap items-baseline gap-2 whitespace-nowrap">
-                <h2 class="text-[14px]/5 font-semibold text-neutral-950 dark:text-white">
+            <div class="flex flex-wrap items-baseline gap-2.5 whitespace-nowrap">
+                <h2
+                    class="text-[14px]/5 font-semibold tracking-[-0.01em] text-neutral-950 dark:text-white"
+                >
                     {{ title }}
                 </h2>
-                <span v-if="subtitle" class="text-[13px]/5 text-neutral-500 dark:text-neutral-400">
+                <span
+                    v-if="subtitle"
+                    class="font-mono text-[12px]/5 tabular-nums text-neutral-500 dark:text-neutral-400"
+                >
                     {{ subtitle }}
                 </span>
             </div>
 
-            <div v-if="hasControlsSlot" class="-my-1 -me-1 shrink-0">
+            <div v-if="hasControlsSlot" class="shrink-0">
                 <slot name="controls" />
             </div>
 
             <div
                 v-else-if="!showLegendInSubRow"
-                class="flex flex-wrap items-center gap-x-3.5 gap-y-1 text-[13px]/5"
+                class="flex flex-wrap items-center gap-x-3.5 gap-y-1 text-[12.5px]/5"
             >
                 <ChartLegendItems
                     :items="legendItems"
@@ -463,7 +478,7 @@ const srAnnouncement = computed(() => {
 
         <div
             v-if="showLegendInSubRow"
-            class="mt-2 mb-3 flex flex-wrap items-center gap-x-4 gap-y-1.5 text-[12px]/4"
+            class="mt-1.5 mb-3 flex flex-wrap items-center gap-x-4 gap-y-1.5 text-[12px]/4"
         >
             <ChartLegendItems
                 :items="legendItems"
@@ -528,7 +543,7 @@ const srAnnouncement = computed(() => {
                         :x="marginLeft - 8"
                         :y="yPos(tick) + 4"
                         text-anchor="end"
-                        class="fill-neutral-500 text-[12px] dark:fill-neutral-400"
+                        class="fill-neutral-500 font-mono text-[11px] dark:fill-neutral-400"
                     >
                         {{ formatYAxisTick(tick, yMax, { compact: true, prefix: valuePrefix }) }}
                     </text>
@@ -549,9 +564,10 @@ const srAnnouncement = computed(() => {
                 <!-- Stacked bar segments -->
                 <g
                     v-for="bar in slotBars"
-                    :key="`bar-${bar.idx}`"
+                    :key="`bar-${animEpoch}-${bar.idx}`"
                     :opacity="activeIndex !== null && activeIndex !== bar.idx ? 0.45 : 1"
-                    class="transition-opacity duration-150"
+                    :style="barAnimStyle(bar.idx)"
+                    class="voicett-anim-bar transition-opacity duration-150"
                 >
                     <path
                         v-for="seg in bar.segments"
@@ -578,7 +594,7 @@ const srAnnouncement = computed(() => {
                     :x="xTickPos(idx)"
                     :y="svgHeight - 4"
                     :text-anchor="xTickAnchor(idx)"
-                    class="fill-neutral-500 text-[12px] dark:fill-neutral-400"
+                    class="fill-neutral-500 font-mono text-[11px] dark:fill-neutral-400"
                 >
                     {{ labels[idx] ?? "" }}
                 </text>
@@ -587,9 +603,11 @@ const srAnnouncement = computed(() => {
             <div
                 v-if="activeSlot"
                 :style="tooltipStyle"
-                class="pointer-events-none absolute top-0 z-20 min-w-46 rounded-lg border border-neutral-200 bg-white/95 px-3 py-2 text-[13px]/5 shadow-md backdrop-blur-sm dark:border-neutral-800 dark:bg-neutral-950/95"
+                class="pointer-events-none absolute top-0 z-20 min-w-46 rounded-lg border border-neutral-200 bg-white/95 px-3 py-2 text-[12.5px]/5 shadow-md backdrop-blur-sm dark:border-neutral-800 dark:bg-neutral-950/95"
             >
-                <p class="mb-1.5 font-medium tabular-nums text-neutral-950 dark:text-white">
+                <p
+                    class="mb-1.5 font-mono font-medium tabular-nums text-neutral-950 dark:text-white"
+                >
                     {{ activeSlot.label }}
                 </p>
                 <p v-if="activeSlot.total <= 0" class="text-neutral-500 dark:text-neutral-400">
@@ -600,7 +618,7 @@ const srAnnouncement = computed(() => {
                         class="mb-1 flex items-center justify-between gap-4 border-b border-neutral-100 pb-1 tabular-nums dark:border-neutral-900"
                     >
                         <span class="text-neutral-500 dark:text-neutral-400">Total</span>
-                        <span class="font-semibold text-neutral-950 dark:text-white">
+                        <span class="font-mono font-semibold text-neutral-950 dark:text-white">
                             {{ formatPointValue(activeSlot.total, unit, valuePrefix) }}
                         </span>
                     </div>
@@ -619,7 +637,7 @@ const srAnnouncement = computed(() => {
                             />
                             <span>{{ row.label }}</span>
                         </span>
-                        <span class="inline-flex items-baseline gap-1.5">
+                        <span class="inline-flex items-baseline gap-1.5 font-mono">
                             <span
                                 class="font-medium"
                                 :class="
@@ -641,7 +659,7 @@ const srAnnouncement = computed(() => {
                 </div>
                 <div
                     v-if="activeSlot.footnotes.length > 0"
-                    class="mt-2 flex flex-wrap items-center gap-x-2.5 gap-y-0.5 border-t border-neutral-100 pt-1.5 text-[12px]/4 tabular-nums dark:border-neutral-900"
+                    class="mt-2 flex flex-wrap items-center gap-x-2.5 gap-y-0.5 border-t border-neutral-100 pt-1.5 font-mono text-[11.5px]/4 tabular-nums dark:border-neutral-900"
                 >
                     <span
                         v-for="(note, nIdx) in activeSlot.footnotes"

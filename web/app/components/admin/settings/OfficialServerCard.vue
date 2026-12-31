@@ -369,11 +369,12 @@ const readinessRows = computed<ReadinessRow[]>(() => {
 </script>
 
 <template>
-    <div
-        class="grid flex-1 grid-cols-1 xl:grid-cols-[minmax(0,1fr)_22rem] xl:divide-x xl:divide-neutral-200 dark:xl:divide-neutral-800"
-    >
-        <form class="flex flex-col justify-between p-4 sm:p-6" @submit.prevent="handleSubmit">
-            <div class="space-y-5">
+    <div class="flex flex-1 flex-col">
+        <form
+            class="flex max-w-3xl flex-1 flex-col justify-between p-5 sm:p-6"
+            @submit.prevent="handleSubmit"
+        >
+            <div class="space-y-6">
                 <div class="flex flex-wrap items-baseline justify-between gap-2">
                     <div>
                         <h2 class="text-[15px]/6 font-semibold text-neutral-950 dark:text-white">
@@ -410,7 +411,7 @@ const readinessRows = computed<ReadinessRow[]>(() => {
                     <USkeleton class="h-8 w-56 rounded-lg" />
                 </div>
 
-                <div v-else class="space-y-5">
+                <div v-else class="space-y-6">
                     <div
                         class="flex flex-wrap items-center justify-between gap-3 rounded-lg border border-neutral-200 bg-neutral-50/70 px-3.5 py-3 dark:border-neutral-800 dark:bg-neutral-900/50"
                     >
@@ -431,7 +432,7 @@ const readinessRows = computed<ReadinessRow[]>(() => {
                                 >
                                     <code class="font-id">{{ activeGuild.id }}</code>
                                     <span aria-hidden="true">·</span>
-                                    <span class="tabular-nums">
+                                    <span class="font-mono tabular-nums">
                                         {{ formatNumber(activeGuild.member_count) }} members
                                     </span>
                                     <span aria-hidden="true">·</span>
@@ -565,6 +566,54 @@ const readinessRows = computed<ReadinessRow[]>(() => {
                             />
                         </div>
                     </div>
+
+                    <!-- Integrated Delivery Readiness -->
+                    <section
+                        v-if="readinessRows.length > 0"
+                        class="space-y-3 border-t border-neutral-200 pt-5 dark:border-neutral-800"
+                    >
+                        <div class="flex flex-wrap items-baseline justify-between gap-2">
+                            <h3 class="text-micro text-neutral-500 dark:text-neutral-400">
+                                Delivery readiness
+                            </h3>
+                            <span
+                                v-if="props.data?.settings.updated_at"
+                                class="font-mono text-[12px]/4 tabular-nums text-neutral-500 dark:text-neutral-400"
+                            >
+                                Saved {{ formatDateTime(props.data.settings.updated_at, timeZone) }}
+                            </span>
+                        </div>
+
+                        <div
+                            class="divide-y divide-neutral-100 rounded-lg border border-neutral-200 px-3.5 dark:divide-neutral-900 dark:border-neutral-800"
+                        >
+                            <div v-for="row in readinessRows" :key="row.label" class="py-2.5">
+                                <div class="flex items-center justify-between gap-3">
+                                    <span
+                                        class="text-[13px]/5 text-neutral-600 dark:text-neutral-400"
+                                    >
+                                        {{ row.label }}
+                                    </span>
+                                    <span
+                                        class="inline-flex min-w-0 items-center gap-1.5 text-[13px]/5 font-medium text-neutral-950 dark:text-white"
+                                    >
+                                        <span
+                                            class="size-1.5 shrink-0 rounded-full"
+                                            :class="row.dotClass"
+                                            aria-hidden="true"
+                                        />
+                                        <span class="truncate">{{ row.detail }}</span>
+                                    </span>
+                                </div>
+                                <p
+                                    v-if="row.note"
+                                    class="mt-1 text-[12px]/4 text-neutral-500 dark:text-neutral-400"
+                                >
+                                    {{ row.note }}
+                                </p>
+                            </div>
+                        </div>
+                    </section>
                 </div>
             </div>
 
@@ -650,57 +699,6 @@ const readinessRows = computed<ReadinessRow[]>(() => {
                 </div>
             </div>
         </form>
-
-        <div
-            class="border-t border-neutral-200 bg-neutral-50/50 p-4 sm:p-6 xl:border-t-0 dark:border-neutral-800 dark:bg-neutral-900/30"
-        >
-            <div class="xl:sticky xl:top-6">
-                <p class="text-micro mb-3 text-neutral-500 dark:text-neutral-400">
-                    Delivery readiness
-                </p>
-
-                <div v-if="props.loading && !props.data" class="space-y-3" aria-hidden="true">
-                    <USkeleton v-for="n in 3" :key="n" class="h-10 w-full rounded-lg" />
-                </div>
-
-                <div v-else class="divide-y divide-neutral-200/80 dark:divide-neutral-800">
-                    <div
-                        v-for="row in readinessRows"
-                        :key="row.label"
-                        class="py-3 first:pt-0 last:pb-0"
-                    >
-                        <div class="flex items-center justify-between gap-3">
-                            <span class="text-[13px]/5 text-neutral-600 dark:text-neutral-400">
-                                {{ row.label }}
-                            </span>
-                            <span
-                                class="inline-flex min-w-0 items-center gap-1.5 text-[13px]/5 font-medium text-neutral-950 dark:text-white"
-                            >
-                                <span
-                                    class="size-1.5 shrink-0 rounded-full"
-                                    :class="row.dotClass"
-                                    aria-hidden="true"
-                                />
-                                <span class="truncate">{{ row.detail }}</span>
-                            </span>
-                        </div>
-                        <p
-                            v-if="row.note"
-                            class="mt-1 text-[12px]/4 text-neutral-500 dark:text-neutral-400"
-                        >
-                            {{ row.note }}
-                        </p>
-                    </div>
-
-                    <p
-                        v-if="props.data?.settings.updated_at"
-                        class="pt-3 text-[12px]/4 tabular-nums text-neutral-500 dark:text-neutral-400"
-                    >
-                        Saved {{ formatDateTime(props.data.settings.updated_at, timeZone) }}
-                    </p>
-                </div>
-            </div>
-        </div>
 
         <AdminSettingsOfficialServerPickerModal
             v-model:open="pickerOpen"

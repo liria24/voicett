@@ -430,7 +430,7 @@ defineExpose({
             </template>
         </UAlert>
 
-        <div class="grid grid-cols-1 gap-6 xl:grid-cols-[minmax(0,1fr)_24rem] xl:items-start">
+        <div class="grid grid-cols-1 gap-6 xl:grid-cols-[minmax(0,1fr)_27rem] xl:items-start">
             <div class="space-y-6">
                 <AdminCard title="Release identity" micro-subtitle="Version = slug = tag">
                     <div class="space-y-5">

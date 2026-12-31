@@ -184,10 +184,8 @@ function handleDiscardSeverity(): void {
 </script>
 
 <template>
-    <div
-        class="grid flex-1 grid-cols-1 xl:grid-cols-[minmax(0,1fr)_22rem] xl:divide-x xl:divide-neutral-200 dark:xl:divide-neutral-800"
-    >
-        <div class="space-y-6 p-4 sm:p-6">
+    <div class="flex flex-1 flex-col">
+        <div class="max-w-3xl space-y-6 p-5 sm:p-6">
             <UAlert
                 v-if="props.errorMessage"
                 color="error"
@@ -225,8 +223,15 @@ function handleDiscardSeverity(): void {
                                 browser.
                             </p>
                         </div>
-                        <span class="text-micro text-neutral-500 dark:text-neutral-400">
-                            {{ sourceBadgeLabel }}
+                        <span
+                            class="inline-flex items-center gap-1.5 text-[12px]/4 font-medium text-neutral-700 dark:text-neutral-300"
+                        >
+                            <span
+                                class="size-1.5 shrink-0 rounded-full"
+                                :class="webhookStatusMeta.dotClass"
+                                aria-hidden="true"
+                            />
+                            <span>{{ sourceBadgeLabel }}</span>
                         </span>
                     </div>
 
@@ -278,6 +283,19 @@ function handleDiscardSeverity(): void {
                                 "
                             >
                                 Replace webhook
+                            </UButton>
+
+                            <UButton
+                                type="button"
+                                color="neutral"
+                                variant="outline"
+                                size="sm"
+                                icon="i-ph-paper-plane-tilt"
+                                :loading="props.testing"
+                                :disabled="!canTestWebhook"
+                                @click="emit('testWebhook')"
+                            >
+                                Send test alert
                             </UButton>
 
                             <template v-if="confirmRemove">
@@ -500,7 +518,89 @@ function handleDiscardSeverity(): void {
                     </dl>
                 </section>
 
-                <!-- 3. Env-only Monitor Guardrails -->
+                <!-- 3. Integrated Delivery Status -->
+                <section class="space-y-3 border-t border-neutral-200 pt-6 dark:border-neutral-800">
+                    <div class="flex flex-wrap items-baseline justify-between gap-2">
+                        <h2 class="text-micro text-neutral-500 dark:text-neutral-400">
+                            Delivery status
+                        </h2>
+                        <span
+                            v-if="props.data.updated_at"
+                            class="font-mono text-[12px]/4 tabular-nums text-neutral-500 dark:text-neutral-400"
+                        >
+                            Saved {{ formatDateTime(props.data.updated_at, timeZone) }}
+                        </span>
+                    </div>
+
+                    <dl
+                        class="divide-y divide-neutral-100 rounded-lg border border-neutral-200 px-3.5 text-[13px]/5 dark:divide-neutral-900 dark:border-neutral-800"
+                    >
+                        <div class="flex items-center justify-between gap-3 py-2.5">
+                            <dt class="text-neutral-500 dark:text-neutral-400">Webhook</dt>
+                            <dd
+                                class="inline-flex items-center gap-1.5 font-medium text-neutral-950 dark:text-white"
+                            >
+                                <span
+                                    class="size-1.5 shrink-0 rounded-full"
+                                    :class="webhookStatusMeta.dotClass"
+                                    aria-hidden="true"
+                                />
+                                <span>{{ webhookStatusMeta.label }}</span>
+                            </dd>
+                        </div>
+
+                        <div class="flex items-center justify-between gap-3 py-2.5">
+                            <dt class="text-neutral-500 dark:text-neutral-400">Min severity</dt>
+                            <dd class="font-medium text-neutral-950 dark:text-white">
+                                {{ formatSecurityEventSeverity(props.data.alert_min_severity) }}+
+                            </dd>
+                        </div>
+
+                        <div class="flex items-center justify-between gap-3 py-2.5">
+                            <dt class="text-neutral-500 dark:text-neutral-400">Origin baseline</dt>
+                            <dd
+                                class="inline-flex items-center gap-1.5 font-medium text-neutral-950 dark:text-white"
+                            >
+                                <span
+                                    class="size-1.5 shrink-0 rounded-full"
+                                    :class="
+                                        props.data.monitor.baseline_initialized
+                                            ? 'bg-emerald-500'
+                                            : 'bg-amber-500'
+                                    "
+                                    aria-hidden="true"
+                                />
+                                <span>
+                                    {{
+                                        props.data.monitor.baseline_initialized
+                                            ? "Initialized"
+                                            : "Learning"
+                                    }}
+                                </span>
+                            </dd>
+                        </div>
+
+                        <div class="flex items-center justify-between gap-3 py-2.5">
+                            <dt class="text-neutral-500 dark:text-neutral-400">Last test</dt>
+                            <dd
+                                class="font-mono tabular-nums text-neutral-700 dark:text-neutral-300"
+                                :title="
+                                    props.data.last_test_at
+                                        ? formatDateTime(props.data.last_test_at, timeZone)
+                                        : undefined
+                                "
+                            >
+                                {{
+                                    props.data.last_test_at
+                                        ? formatRelativeTime(props.data.last_test_at, snapshotNowMs)
+                                        : "Never"
+                                }}
+                            </dd>
+                        </div>
+                    </dl>
+                </section>
+
+                <!-- 4. Env-only Monitor Guardrails -->
                 <section class="space-y-3 border-t border-neutral-200 pt-6 dark:border-neutral-800">
                     <div class="flex flex-wrap items-baseline justify-between gap-2">
                         <div>
@@ -538,7 +638,9 @@ function handleDiscardSeverity(): void {
                             <dt class="text-neutral-500 dark:text-neutral-400">
                                 Railway monthly spend cap
                             </dt>
-                            <dd class="tabular-nums text-neutral-900 dark:text-neutral-100">
+                            <dd
+                                class="font-mono tabular-nums text-neutral-900 dark:text-neutral-100"
+                            >
                                 {{ formatUsd(props.data.monitor.railway_monthly_usd_threshold) }} /
                                 mo
                             </dd>
@@ -547,135 +649,42 @@ function handleDiscardSeverity(): void {
                             <dt class="text-neutral-500 dark:text-neutral-400">
                                 Railway memory pressure
                             </dt>
-                            <dd class="tabular-nums text-neutral-900 dark:text-neutral-100">
+                            <dd
+                                class="font-mono tabular-nums text-neutral-900 dark:text-neutral-100"
+                            >
                                 {{ props.data.railway_memory_pressure_mib }} MiB
                             </dd>
                         </div>
                     </dl>
                 </section>
-            </template>
-        </div>
 
-        <!-- Right Status Rail -->
-        <div
-            class="border-t border-neutral-200 bg-neutral-50/50 p-4 sm:p-6 xl:border-t-0 dark:border-neutral-800 dark:bg-neutral-900/30"
-        >
-            <div class="xl:sticky xl:top-6">
-                <p class="text-micro mb-3 text-neutral-500 dark:text-neutral-400">
-                    Delivery status
-                </p>
-
-                <div v-if="props.loading && !props.data" class="space-y-3" aria-hidden="true">
-                    <USkeleton v-for="n in 4" :key="n" class="h-8 w-full rounded-lg" />
+                <!-- Footer Links -->
+                <div
+                    class="flex flex-wrap items-center justify-between gap-3 border-t border-neutral-200 pt-4 dark:border-neutral-800"
+                >
+                    <UButton
+                        type="button"
+                        color="neutral"
+                        variant="outline"
+                        size="sm"
+                        icon="i-ph-paper-plane-tilt"
+                        :loading="props.testing"
+                        :disabled="!canTestWebhook"
+                        @click="emit('testWebhook')"
+                    >
+                        Send test alert
+                    </UButton>
+                    <UButton
+                        to="/admin/security"
+                        color="neutral"
+                        variant="ghost"
+                        size="sm"
+                        trailing-icon="i-ph-arrow-right"
+                    >
+                        Open Security Console
+                    </UButton>
                 </div>
-
-                <template v-else-if="props.data">
-                    <dl
-                        class="divide-y divide-neutral-200/80 text-[13px]/5 dark:divide-neutral-800"
-                    >
-                        <div class="flex items-center justify-between gap-3 py-2.5 first:pt-0">
-                            <dt class="text-neutral-600 dark:text-neutral-400">Webhook</dt>
-                            <dd
-                                class="inline-flex items-center gap-1.5 font-medium text-neutral-950 dark:text-white"
-                            >
-                                <span
-                                    class="size-1.5 shrink-0 rounded-full"
-                                    :class="webhookStatusMeta.dotClass"
-                                    aria-hidden="true"
-                                />
-                                <span>{{ webhookStatusMeta.label }}</span>
-                            </dd>
-                        </div>
-
-                        <div class="flex items-center justify-between gap-3 py-2.5">
-                            <dt class="text-neutral-600 dark:text-neutral-400">Min severity</dt>
-                            <dd class="font-medium text-neutral-950 dark:text-white">
-                                {{ formatSecurityEventSeverity(props.data.alert_min_severity) }}+
-                            </dd>
-                        </div>
-
-                        <div class="flex items-center justify-between gap-3 py-2.5">
-                            <dt class="text-neutral-600 dark:text-neutral-400">Origin baseline</dt>
-                            <dd
-                                class="inline-flex items-center gap-1.5 font-medium text-neutral-950 dark:text-white"
-                            >
-                                <span
-                                    class="size-1.5 shrink-0 rounded-full"
-                                    :class="
-                                        props.data.monitor.baseline_initialized
-                                            ? 'bg-emerald-500'
-                                            : 'bg-amber-500'
-                                    "
-                                    aria-hidden="true"
-                                />
-                                <span>
-                                    {{
-                                        props.data.monitor.baseline_initialized
-                                            ? "Initialized"
-                                            : "Learning"
-                                    }}
-                                </span>
-                            </dd>
-                        </div>
-
-                        <div class="flex items-center justify-between gap-3 py-2.5">
-                            <dt class="text-neutral-600 dark:text-neutral-400">Last test</dt>
-                            <dd
-                                class="tabular-nums text-neutral-700 dark:text-neutral-300"
-                                :title="
-                                    props.data.last_test_at
-                                        ? formatDateTime(props.data.last_test_at, timeZone)
-                                        : undefined
-                                "
-                            >
-                                {{
-                                    props.data.last_test_at
-                                        ? formatRelativeTime(props.data.last_test_at, snapshotNowMs)
-                                        : "Never"
-                                }}
-                            </dd>
-                        </div>
-
-                        <div
-                            v-if="props.data.updated_at"
-                            class="flex items-center justify-between gap-3 py-2.5"
-                        >
-                            <dt class="text-neutral-600 dark:text-neutral-400">Saved</dt>
-                            <dd class="tabular-nums text-neutral-700 dark:text-neutral-300">
-                                {{ formatDateTime(props.data.updated_at, timeZone) }}
-                            </dd>
-                        </div>
-                    </dl>
-
-                    <div
-                        class="mt-4 flex flex-col gap-2 border-t border-neutral-200 pt-4 dark:border-neutral-800"
-                    >
-                        <UButton
-                            type="button"
-                            color="neutral"
-                            variant="outline"
-                            size="sm"
-                            block
-                            icon="i-ph-paper-plane-tilt"
-                            :loading="props.testing"
-                            :disabled="!canTestWebhook"
-                            @click="emit('testWebhook')"
-                        >
-                            Send test alert
-                        </UButton>
-                        <UButton
-                            to="/admin/security"
-                            color="neutral"
-                            variant="ghost"
-                            size="sm"
-                            block
-                            trailing-icon="i-ph-arrow-right"
-                        >
-                            Open Security Console
-                        </UButton>
-                    </div>
-                </template>
-            </div>
+            </template>
         </div>
     </div>
 </template>

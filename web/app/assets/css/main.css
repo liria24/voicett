@@ -2,6 +2,10 @@
 @import "@nuxt/ui";
 @custom-variant dark (@media (prefers-color-scheme: dark));
 
+@theme {
+    --font-mono: "Geist Mono", ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+}
+
 :root {
     color-scheme: light;
     --ui-header-height: 3.5rem;
@@ -11,7 +15,7 @@
     --ui-bg-accented: #e5e5e5;
     --ui-bg-inverted: #0a0a0a;
     --ui-border: #e5e5e5;
-    --ui-border-muted: #f5f5f5;
+    --ui-border-muted: #f0f0f0;
     --ui-border-accented: #d4d4d4;
     --ui-border-inverted: #0a0a0a;
     --ui-primary: #0a0a0a;
@@ -26,17 +30,17 @@
     --chart-3: #a3a3a3;
     --chart-secondary: #2563eb;
     --chart-deploy: #a3a3a3;
-    --chart-hit: #10b981;
+    --chart-hit: #2e8b63;
     --chart-warn: #d97706;
     --chart-warn-text: #b45309;
     --chart-err: #e11d48;
     --chart-ring: #ffffff;
-    --heat-0: #f4f4f5;
-    --heat-0-stroke: #e4e4e7;
-    --heat-1: #d4d4d8;
-    --heat-2: #a1a1aa;
-    --heat-3: #52525b;
-    --heat-4: #09090b;
+    --heat-0: #f3f3f1;
+    --heat-0-stroke: #e6e6e2;
+    --heat-1: #d4eadf;
+    --heat-2: #98cfb4;
+    --heat-3: #4ea57d;
+    --heat-4: #1f744f;
 }
 
 @media (prefers-color-scheme: dark) {
@@ -48,7 +52,7 @@
         --ui-bg-accented: #262626;
         --ui-bg-inverted: #ffffff;
         --ui-border: #262626;
-        --ui-border-muted: #171717;
+        --ui-border-muted: #1a1a1a;
         --ui-border-accented: #404040;
         --ui-border-inverted: #ffffff;
         --ui-primary: #ffffff;
@@ -68,17 +72,17 @@
         --chart-3: #525252;
         --chart-secondary: #60a5fa;
         --chart-deploy: #525252;
-        --chart-hit: #34d399;
+        --chart-hit: #4ec78f;
         --chart-warn: #fbbf24;
         --chart-warn-text: #fbbf24;
         --chart-err: #fb7185;
         --chart-ring: #0a0a0a;
-        --heat-0: #141414;
+        --heat-0: #161616;
         --heat-0-stroke: #262626;
-        --heat-1: #3f3f46;
-        --heat-2: #71717a;
-        --heat-3: #a1a1aa;
-        --heat-4: #fafafa;
+        --heat-1: #163327;
+        --heat-2: #245a43;
+        --heat-3: #3b8d68;
+        --heat-4: #65ce9d;
     }
 }
 
@@ -542,6 +546,100 @@
 .voicett-public-markdown :where(a):focus-visible {
     outline: 2px solid var(--pub-ring);
     outline-offset: 2px;
+}
+
+/* Responsive Uptime + Daily activity container grid: stacked below 980px, side-by-side at >= 980px. */
+.voicett-uptime-activity-wrap {
+    container-type: inline-size;
+}
+
+.voicett-uptime-activity-grid {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr);
+}
+
+.voicett-uptime-activity-grid > :nth-child(2) {
+    border-top: 1px solid var(--ui-border);
+}
+
+@container (min-width: 980px) {
+    .voicett-uptime-activity-grid {
+        grid-template-columns: minmax(340px, 1fr) clamp(620px, 60%, 820px);
+    }
+
+    .voicett-uptime-activity-grid > :nth-child(2) {
+        border-top: 0;
+        border-inline-start: 1px solid var(--ui-border);
+    }
+}
+
+/* Subtle chart, uptime strip, heatmap, and distribution entrance animations. */
+@keyframes voicett-uptime-fade {
+    from {
+        opacity: 0;
+    }
+    to {
+        opacity: 1;
+    }
+}
+
+@keyframes voicett-bar-rise {
+    from {
+        opacity: 0;
+        transform: scaleY(0.18);
+    }
+    to {
+        opacity: 1;
+        transform: scaleY(1);
+    }
+}
+
+@keyframes voicett-seg-grow {
+    from {
+        transform: scaleX(0);
+    }
+    to {
+        transform: scaleX(1);
+    }
+}
+
+@keyframes voicett-line-reveal {
+    from {
+        opacity: 0;
+        clip-path: inset(0 100% 0 0);
+    }
+    to {
+        opacity: 1;
+        clip-path: inset(0 0 0 0);
+    }
+}
+
+.voicett-anim-uptime {
+    animation: voicett-uptime-fade 360ms cubic-bezier(0.22, 1, 0.36, 1) backwards;
+    animation-delay: var(--d, 0ms);
+}
+
+.voicett-anim-bar {
+    transform-box: fill-box;
+    transform-origin: center bottom;
+    animation: voicett-bar-rise 420ms cubic-bezier(0.22, 1, 0.36, 1) backwards;
+    animation-delay: var(--d, 0ms);
+}
+
+.voicett-anim-seg {
+    transform-origin: left center;
+    animation: voicett-seg-grow 440ms cubic-bezier(0.22, 1, 0.36, 1) backwards;
+    animation-delay: var(--d, 0ms);
+}
+
+.voicett-anim-line {
+    animation: voicett-line-reveal 520ms cubic-bezier(0.22, 1, 0.36, 1) backwards;
+    animation-delay: var(--d, 0ms);
+}
+
+.voicett-anim-heat {
+    animation: voicett-uptime-fade 280ms ease-out backwards;
+    animation-delay: var(--d, 0ms);
 }
 
 @media (prefers-reduced-motion: reduce) {

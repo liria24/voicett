@@ -15,7 +15,7 @@ import { mergeAndDeduplicateSecurityAlerts } from "~~/shared/utils/security-aler
 import { adminClientCache } from "~/utils/admin-cache";
 import { ADMIN_CACHE_TTLS, ADMIN_DEDUP_KEYS } from "~/utils/admin-resources";
 
-export type WorkspaceTab = "pull_requests" | "issues" | "security" | "packages" | "ci";
+export type WorkspaceTab = "pull_requests" | "issues" | "packages" | "ci";
 export type SecurityFilter = "all" | "high_plus" | "medium_low";
 export type PackageViewFilter = "outdated" | "all" | "dep_prs";
 export type EcosystemFilter = "all" | PackageEcosystem;
@@ -24,6 +24,21 @@ export interface WorkspaceTabItem {
     id: WorkspaceTab;
     label: string;
     count: number | null;
+}
+
+const PRIMARY_TABS: readonly WorkspaceTab[] = ["pull_requests", "issues", "packages", "ci"];
+
+function parsePrimaryTab(raw: unknown): WorkspaceTab {
+    const val: unknown = Array.isArray(raw) ? raw[0] : raw;
+    if (typeof val === "string" && (PRIMARY_TABS as readonly string[]).includes(val)) {
+        return val as WorkspaceTab;
+    }
+    return "pull_requests";
+}
+
+function isSecurityTabQuery(raw: unknown): boolean {
+    const val: unknown = Array.isArray(raw) ? raw[0] : raw;
+    return val === "security";
 }
 
 const DEFAULT_REPO_SLUGS = [
@@ -39,18 +54,18 @@ export const THREAD_STATE_OPTIONS: readonly SegmentedOption<SourceControlThreadS
 
 export const SECURITY_FILTER_OPTIONS: readonly SegmentedOption<SecurityFilter>[] = [
     { value: "all", label: "All" },
-    { value: "high_plus", label: "Critical & High" },
-    { value: "medium_low", label: "Medium & Low" },
+    { value: "high_plus", label: "High+" },
+    { value: "medium_low", label: "Med/Low" },
 ];
 
 export const PACKAGE_VIEW_OPTIONS: readonly SegmentedOption<PackageViewFilter>[] = [
     { value: "outdated", label: "Outdated" },
-    { value: "all", label: "All" },
     { value: "dep_prs", label: "Dep PRs" },
+    { value: "all", label: "All" },
 ];
 
 export const ECOSYSTEM_FILTER_OPTIONS: readonly SegmentedOption<EcosystemFilter>[] = [
-    { value: "all", label: "All" },
+    { value: "all", label: "All ecosystems" },
     { value: "go", label: "Go" },
     { value: "npm", label: "npm" },
     { value: "cargo", label: "Cargo" },
@@ -62,8 +77,11 @@ interface SourceControlInitialPayload {
 }
 
 export async function useSourceControlData() {
+    const route = useRoute();
+    const router = useRouter();
     const selectedRepo = ref<string>("all");
-    const activeTab = ref<WorkspaceTab>("pull_requests");
+    const activeTab = ref<WorkspaceTab>(parsePrimaryTab(route.query.tab));
+    const securityFocusTick = ref<number>(isSecurityTabQuery(route.query.tab) ? 1 : 0);
     const selectedThreadState = ref<SourceControlThreadState>("open");
     const selectedSecurityFilter = ref<SecurityFilter>("all");
     const selectedPackageView = ref<PackageViewFilter>("outdated");
@@ -78,6 +96,36 @@ export async function useSourceControlData() {
     let closedPrefetchController: AbortController | null = null;
     let snapshotRevision = 0;
     let packagesRevision = 0;
+
+    watch(
+        () => route.query.tab,
+        (next) => {
+            if (isSecurityTabQuery(next)) {
+                securityFocusTick.value++;
+                return;
+            }
+            const parsed = parsePrimaryTab(next);
+            if (parsed !== activeTab.value) {
+                activeTab.value = parsed;
+            }
+        },
+    );
+
+    watch(activeTab, (tab) => {
+        if (isSecurityTabQuery(route.query.tab)) {
+            return;
+        }
+        const current = parsePrimaryTab(route.query.tab);
+        if (tab !== current) {
+            const nextQuery = { ...route.query };
+            if (tab === "pull_requests") {
+                delete nextQuery.tab;
+            } else {
+                nextQuery.tab = tab;
+            }
+            void router.replace({ query: nextQuery });
+        }
+    });
 
     // Hydrate directly from 3-tier SWR cache (Memory -> Edge -> D1) during SSR when warm,
     // eliminating initial waterfall and layout shift while never blocking SSR on cold cache misses.
@@ -582,11 +630,6 @@ export async function useSourceControlData() {
             count: activeSnapshot.value?.configured ? scopedActiveIssues.value.length : null,
         },
         {
-            id: "security",
-            label: "Security",
-            count: openSnapshot.value?.configured ? scopedSecurityAlerts.value.length : null,
-        },
-        {
             id: "packages",
             label: "Packages",
             count: packagesSnapshot.value?.available ? scopedOutdatedCounts.value.outdated : null,
@@ -605,6 +648,7 @@ export async function useSourceControlData() {
     return {
         selectedRepo,
         activeTab,
+        securityFocusTick,
         selectedThreadState,
         selectedSecurityFilter,
         selectedPackageView,
