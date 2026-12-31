@@ -81,7 +81,8 @@ func TestAdminSnapshotsAndOwnerSync(t *testing.T) {
 	if err != nil {
 		t.Fatalf("AdminGuildsSnapshot: %v", err)
 	}
-	if guilds.TotalGuilds != 1 || len(guilds.Guilds) != 1 || guilds.Guilds[0].Name != "Test Guild" || guilds.Guilds[0].Requests != 1 {
+	expectedGuildKey := b.pseudonymizeDiscordGuild("12345")
+	if guilds.TotalGuilds != 1 || len(guilds.Guilds) != 1 || guilds.Guilds[0].GuildKey != expectedGuildKey || guilds.Guilds[0].Requests != 1 {
 		t.Fatalf("unexpected guilds snapshot: %+v", guilds)
 	}
 	if guilds.Guilds[0].LastActiveDay != time.Now().UTC().Format("2006-01-02") {
@@ -110,5 +111,14 @@ func TestAdminSnapshotsAndOwnerSync(t *testing.T) {
 	}
 	if secSnap.BootID != "test-boot" || secSnap.Counters.DMRejected != 1 || secSnap.Counters.DictInvalidRegex != 1 || secSnap.Counters.DictMutations != 1 {
 		t.Fatalf("unexpected security snapshot: %+v", secSnap)
+	}
+	// Verify zero raw guild/user IDs leak into security ring events and dict_mutation omits actor.
+	for _, ev := range secSnap.RecentEvents {
+		if ev.Target == "12345" || ev.Actor == ownerID.String() {
+			t.Fatalf("security event leaked raw ID: %+v", ev)
+		}
+		if ev.Kind == "dict_mutation" && ev.Actor != "" {
+			t.Fatalf("dict_mutation should not record actor: %+v", ev)
+		}
 	}
 }

@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import type { AdminChangelogMutationResponse } from "~~/shared/types/voicett";
+import type { ChangelogTemplatePayload } from "~~/shared/utils/changelog-templates";
 
 import type { ChangelogEditorSubmitPayload } from "~/components/admin/changelog/EditorForm.vue";
 import { adminClientCache } from "~/utils/admin-cache";
@@ -19,6 +20,7 @@ const flashNotice = useChangelogFlashNotice();
 
 const formRef = ref<{
     submitStatus: (status: "draft" | "published" | "archived") => void;
+    applyTemplate: (payload: ChangelogTemplatePayload) => void;
     markSaved: () => void;
     clearSavedDraft: () => void;
 } | null>(null);
@@ -26,6 +28,8 @@ const formRef = ref<{
 const submitting = ref(false);
 const errorMessage = ref<string | null>(null);
 const isDirty = ref(false);
+const hasEditorContent = ref(false);
+const templateModalOpen = ref(false);
 const { leaveModalOpen, navigateWithoutGuard, confirmLeave } = useUnsavedLeaveGuard(isDirty);
 
 const latestVersion = computed<string | null>(() => {
@@ -37,6 +41,10 @@ const latestVersion = computed<string | null>(() => {
     }
     return cached[0]?.version ?? null;
 });
+
+function handleApplyTemplate(payload: ChangelogTemplatePayload): void {
+    formRef.value?.applyTemplate(payload);
+}
 
 async function handleSubmit(payload: ChangelogEditorSubmitPayload): Promise<void> {
     if (submitting.value) {
@@ -98,6 +106,15 @@ async function handleSubmit(payload: ChangelogEditorSubmitPayload): Promise<void
                 color="neutral"
                 variant="outline"
                 size="sm"
+                icon="i-ph-file-text"
+                label="Use template"
+                :disabled="submitting"
+                @click="templateModalOpen = true"
+            />
+            <UButton
+                color="neutral"
+                variant="outline"
+                size="sm"
                 label="Save draft"
                 :loading="submitting"
                 @click="formRef?.submitStatus('draft')"
@@ -120,6 +137,13 @@ async function handleSubmit(payload: ChangelogEditorSubmitPayload): Promise<void
             :enable-draft-persistence="true"
             @submit="handleSubmit"
             @update:dirty="isDirty = $event"
+            @update:has-content="hasEditorContent = $event"
+        />
+
+        <AdminChangelogTemplateModal
+            v-model:open="templateModalOpen"
+            :has-existing-content="hasEditorContent"
+            @apply="handleApplyTemplate"
         />
 
         <UModal

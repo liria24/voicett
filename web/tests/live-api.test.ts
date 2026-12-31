@@ -7,6 +7,12 @@ import {
     parseLiveSessionId,
     parseLiveWorkspaceId,
 } from "../server/utils/live-api";
+import {
+    assertLiveLegalConsentAccepted,
+    getLiveLegalConsentState,
+    recordInitialLiveLegalConsentIfMissing,
+    recordLiveLegalConsent,
+} from "../server/utils/live-consent";
 import { upsertSealedStreamOAuthAccount } from "../server/utils/stream-tokens";
 import { VoicettApiError } from "../server/utils/voicett/auth";
 import { buildObsOverlayFragmentUrl } from "../shared/types/live";
@@ -189,5 +195,54 @@ describe("Phase 3c Live BFF validators, ownership guard, and OBS URL hygiene", (
                 message: "Safe fallback",
             }),
         ).toThrow(/Safe fallback/);
+    });
+
+    test("persists Live legal consent in D1 without overwriting older versions on signup hook", async () => {
+        const { d1 } = createLiveTestD1();
+
+        // Missing consent row requires re-consent and blocks guarded writes with 403.
+        const initial = await getLiveLegalConsentState(d1, "usr_existing", "2026-12-31");
+        expect(initial).toEqual({
+            current_version: "2026-12-31",
+            accepted_version: null,
+            accepted_at: null,
+            requires_reconsent: true,
+        });
+        await expect(
+            assertLiveLegalConsentAccepted(d1, "usr_existing", "2026-12-31"),
+        ).rejects.toMatchObject({
+            status: 403,
+            data: { error: "legal_reconsent_required", current_version: "2026-12-31" },
+        });
+
+        // Initial signup helper inserts only when missing (never silently bumps an older version).
+        await recordInitialLiveLegalConsentIfMissing(d1, "usr_existing", "2026-06-01", {
+            nowSec: 1_780_000_000,
+        });
+        await recordInitialLiveLegalConsentIfMissing(d1, "usr_existing", "2026-12-31", {
+            nowSec: 1_790_000_000,
+        });
+        const stillOutdated = await getLiveLegalConsentState(d1, "usr_existing", "2026-12-31");
+        expect(stillOutdated).toEqual({
+            current_version: "2026-12-31",
+            accepted_version: "2026-06-01",
+            accepted_at: 1_780_000_000,
+            requires_reconsent: true,
+        });
+
+        // Explicit re-consent updates the stored version and clears the re-consent requirement.
+        const accepted = await recordLiveLegalConsent(d1, "usr_existing", "2026-12-31", {
+            nowSec: 1_800_000_123,
+            currentVersion: "2026-12-31",
+        });
+        expect(accepted).toEqual({
+            current_version: "2026-12-31",
+            accepted_version: "2026-12-31",
+            accepted_at: 1_800_000_123,
+            requires_reconsent: false,
+        });
+        await expect(
+            assertLiveLegalConsentAccepted(d1, "usr_existing", "2026-12-31"),
+        ).resolves.toBeUndefined();
     });
 });

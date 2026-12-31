@@ -8,5 +8,6 @@
   "20261229180000_backfill_owner_discord_id": "0010_backfill_owner_discord_id.sql",
   "20261230000000_security_alerts_and_incident_triage": "0011_security_alerts_and_incident_triage.sql",
   "20261230120000_security_monitor_last_session_id": "0012_security_monitor_last_session_id.sql",
-  "20261231000000_auth_oauth_columns_and_indexes": "0013_auth_oauth_columns_and_indexes.sql"
+  "20261231000000_auth_oauth_columns_and_indexes": "0013_auth_oauth_columns_and_indexes.sql",
+  "20261231120000_live_legal_consents": "0014_live_legal_consents.sql"
 }

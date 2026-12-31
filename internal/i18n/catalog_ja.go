@@ -4,6 +4,7 @@ var messagesJA = Messages{
 	Locale: LocaleJA,
 
 	ErrGuildOnly:         "このコマンドはサーバー内でのみ利用できます。",
+	ErrAccessRestricted:  "現在このアカウントまたはサーバーでは一部機能の利用が制限されています。詳しくは `/help` から利用規約をご確認ください。",
 	ErrManageRequired:    "⛔ サーバー既定設定の変更には「サーバー管理」権限が必要です。",
 	ErrDictPerm:          "⛔ 辞書の編集には「サーバー管理」権限が必要です。",
 	ErrDictRegexPerm:     "⛔ 正規表現ルールの削除には「サーバー管理」権限が必要です。",
@@ -104,6 +105,8 @@ var messagesJA = Messages{
 		"• **HTS Voice \"Mei\" & \"Takumi\"**: Copyright (c) 2009-2018 MMDAgent Project Team, Nagoya Institute of Technology — **CC BY 3.0** (https://creativecommons.org/licenses/by/3.0/)\n" +
 		"• **Chibi-TTS / Chibi-Yomi**: Simulacra Inc. — **Apache-2.0** (https://github.com/simulacra-inc/chibi-runtime)\n" +
 		"• **VOICEVOX**: 各キャラクターの利用規約に基づき、必要に応じてクレジット表記（例: `VOICEVOX:ずんだもん`）をご利用ください。詳細なライセンス通知はリポジトリの `THIRD_PARTY_NOTICES.md` を参照してください。",
+	HelpLinkTerms:   "利用規約",
+	HelpLinkPrivacy: "プライバシーポリシー",
 
 	VoiceCardTitle:           "### 🎛️ ボイス設定",
 	VoiceAutoAssignedSuffix:  "（自動割り当て）",
@@ -289,7 +292,7 @@ var messagesJA = Messages{
 	FeedbackCatOtherDesc:   "感想・質問など",
 	FeedbackMessageLabel:   "内容",
 	FeedbackMessagePH:      "再現手順やご要望をご記入ください（Markdown 対応: **太字**, - 箇条書き, `コード`）",
-	FeedbackMessageDescFmt: "Markdown 記法に対応しています（最大 %d 文字）",
+	FeedbackMessageDescFmt: "最大 %d 文字・個人情報や機密は記載しないでください（改善検討や匿名での公開Issue化に利用されます）",
 	FeedbackErrSendFailed:  "❌ フィードバックの送信に失敗しました。時間をおいて再度お試しください。",
 	FeedbackErrMinLenFmt:   "⚠️ 内容は %d 文字以上で入力してください。",
 	FeedbackErrMaxLenFmt:   "⚠️ 内容は %d 文字以内で入力してください。",

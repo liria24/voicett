@@ -9,7 +9,6 @@ import (
 	"time"
 	"unicode/utf8"
 
-	"github.com/disgoorg/disgo/discord"
 	"github.com/disgoorg/disgo/events"
 	"github.com/disgoorg/snowflake/v2"
 	"github.com/liria24/voicett/internal/i18n"
@@ -82,8 +81,8 @@ func (l *feedbackLimiter) HasActive(userID snowflake.ID) bool {
 func (b *Bot) handleFeedbackCommand(e *events.ApplicationCommandInteractionCreate, loc i18n.Locale) {
 	if err := e.Modal(ttsui.BuildFeedbackModal(loc)); err != nil {
 		b.logger.Warn("failed to open feedback modal",
-			slog.String("guild_id", e.GuildID().String()),
-			slog.String("user_id", e.User().ID.String()),
+			slog.String("guild_key", b.pseudonymizeDiscordGuildID(*e.GuildID())),
+			slog.String("user_key", b.pseudonymizeDiscordUserID(e.User().ID)),
 			slog.Any("err", err),
 		)
 	}
@@ -103,11 +102,11 @@ func (b *Bot) handleFeedbackModalSubmit(e *events.ModalSubmitInteractionCreate) 
 	guildID := *e.GuildID()
 	user := e.User()
 
-	_, userMsg, err := b.submitFeedback(ctx, loc, guildID, user.ID, formatFeedbackAuthor(user), category, rawMessage)
+	_, userMsg, err := b.submitFeedback(ctx, loc, guildID, user.ID, "", category, rawMessage)
 	if err != nil {
 		b.logger.Error("failed to persist user feedback",
-			slog.String("guild_id", guildID.String()),
-			slog.String("user_id", user.ID.String()),
+			slog.String("guild_key", b.pseudonymizeDiscordGuildID(guildID)),
+			slog.String("user_key", b.pseudonymizeDiscordUserID(user.ID)),
 			slog.Any("err", err),
 		)
 		b.replyModalEphemeral(e, m.FeedbackErrSendFailed)
@@ -121,11 +120,14 @@ func (b *Bot) submitFeedback(
 	loc i18n.Locale,
 	guildID snowflake.ID,
 	userID snowflake.ID,
-	userName string,
+	_ string,
 	category string,
 	rawMessage string,
 ) (store.FeedbackEntry, string, error) {
 	m := i18n.Catalog(loc)
+	if b.checkDiscordInteractionBan(&guildID, userID, store.BanScopeFeedback, "feedback_submit") {
+		return store.FeedbackEntry{}, m.ErrAccessRestricted, nil
+	}
 	if err := b.requireStore(); err != nil {
 		return store.FeedbackEntry{}, "", err
 	}
@@ -141,24 +143,22 @@ func (b *Bot) submitFeedback(
 		return store.FeedbackEntry{}, fmt.Sprintf(m.FeedbackErrMaxLenFmt, store.MaxFeedbackMessageRunes), nil
 	}
 
+	guildKey := b.pseudonymizeDiscordGuildID(guildID)
+	userKey := b.pseudonymizeDiscordUserID(userID)
+
 	reservedAt, waitSec := b.feedbackLimiter.TryReserve(userID, b.nowFn())
 	if waitSec > 0 {
-		b.security.RecordFeedbackCooldownHit(guildID.String(), userID.String())
+		b.security.RecordFeedbackCooldownHit(guildKey, userKey)
 		return store.FeedbackEntry{}, fmt.Sprintf(m.FeedbackErrCooldownFmt, waitSec), nil
-	}
-
-	guildName := ""
-	if meta, ok := b.guildMeta.Get(guildID); ok {
-		guildName = strings.TrimSpace(meta.Name)
 	}
 
 	saved, err := b.store.InsertFeedback(ctx, store.FeedbackEntry{
 		Category:  store.NormalizeFeedbackCategory(category),
 		Message:   msg,
-		GuildID:   guildID.String(),
-		GuildName: guildName,
-		UserID:    userID.String(),
-		UserName:  strings.TrimSpace(userName),
+		GuildID:   guildKey,
+		GuildName: "",
+		UserID:    userKey,
+		UserName:  "",
 		CreatedAt: b.nowFn().UTC(),
 	})
 	if err != nil {
@@ -171,24 +171,7 @@ func (b *Bot) submitFeedback(
 	b.logger.Info("received user feedback",
 		slog.Int64("feedback_id", saved.ID),
 		slog.String("category", saved.Category),
-		slog.String("guild_id", saved.GuildID),
+		slog.String("guild_key", saved.GuildID),
 	)
 	return saved, m.FeedbackSuccess, nil
-}
-
-func formatFeedbackAuthor(u discord.User) string {
-	username := strings.TrimSpace(u.Username)
-	if u.GlobalName != nil {
-		display := strings.TrimSpace(*u.GlobalName)
-		if display != "" && display != username {
-			if username != "" {
-				return fmt.Sprintf("%s (@%s)", display, username)
-			}
-			return display
-		}
-	}
-	if username != "" {
-		return username
-	}
-	return u.ID.String()
 }

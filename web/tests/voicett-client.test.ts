@@ -5,8 +5,12 @@ import type { FetchLike } from "../server/utils/http-client";
 import {
     VoicettApiError,
     acquireVoicettAuthToken,
+    createVoicettBan,
     createVoicettChangelog,
+    deleteVoicettBan,
     deleteVoicettChangelog,
+    deleteVoicettFeedback,
+    fetchVoicettBans,
     fetchVoicettChangelog,
     fetchVoicettFeedback,
     fetchVoicettOverviewEnvelope,
@@ -629,5 +633,113 @@ describe("voicett OIDC client", () => {
         expect(requests).toContain("PUT /v1/admin/presence");
         expect(requests).toContain("DELETE /v1/admin/presence");
         expect(requests.filter((r) => r === "GET /v1/admin/presence").length).toBe(3);
+    });
+
+    test("deletes feedback and manages moderation bans while invalidating caches", async () => {
+        const calls: Array<{ method: string; path: string; body?: string }> = [];
+        const mockFetch: FetchLike = async (input, init) => {
+            const url = new URL(String(input));
+            const method = init?.method ?? "GET";
+            calls.push({
+                method,
+                path: `${url.pathname}${url.search}`,
+                body: typeof init?.body === "string" ? init.body : undefined,
+            });
+            if (method === "DELETE" && url.pathname === "/v1/admin/feedback/42") {
+                return new Response(
+                    JSON.stringify({
+                        timestamp: "2026-12-30T00:00:00Z",
+                        deleted: true,
+                        id: 42,
+                        counts: { open: 0, resolved: 0, total: 0 },
+                    }),
+                    { status: 200 },
+                );
+            }
+            if (method === "GET" && url.pathname === "/v1/admin/bans") {
+                return new Response(
+                    JSON.stringify({
+                        timestamp: "2026-12-30T00:00:00Z",
+                        target_type: "discord_user",
+                        include_expired: true,
+                        total: 1,
+                        items: [
+                            {
+                                id: 7,
+                                target_type: "discord_user",
+                                subject_key: "du_0123456789abcdef",
+                                scope: "feedback",
+                                created_at: "2026-12-30T00:00:00Z",
+                                expired: false,
+                            },
+                        ],
+                    }),
+                    { status: 200 },
+                );
+            }
+            if (method === "POST" && url.pathname === "/v1/admin/bans") {
+                return new Response(
+                    JSON.stringify({
+                        timestamp: "2026-12-30T00:00:00Z",
+                        item: {
+                            id: 7,
+                            target_type: "discord_user",
+                            subject_key: "du_0123456789abcdef",
+                            scope: "feedback",
+                            created_at: "2026-12-30T00:00:00Z",
+                            expired: false,
+                        },
+                        disconnected_sessions: 1,
+                    }),
+                    { status: 201 },
+                );
+            }
+            if (method === "DELETE" && url.pathname === "/v1/admin/bans/7") {
+                return new Response(
+                    JSON.stringify({
+                        timestamp: "2026-12-30T00:00:00Z",
+                        deleted: true,
+                        id: 7,
+                    }),
+                    { status: 200 },
+                );
+            }
+            return new Response("not found", { status: 404 });
+        };
+
+        const env: EnvRecord = {
+            VOICETT_API_BASE_URL: "https://api.voicett.liria.me",
+            VOICETT_OIDC: { getToken: async () => "jwt" },
+        };
+
+        const delFb = await deleteVoicettFeedback(env, 42, { fetchImpl: mockFetch, token: "jwt" });
+        expect(delFb.deleted).toBe(true);
+
+        const created = await createVoicettBan(
+            env,
+            {
+                target_type: "discord_user",
+                subject_key: "du_0123456789abcdef",
+                scope: "feedback",
+            },
+            { fetchImpl: mockFetch, token: "jwt" },
+        );
+        expect(created.disconnected_sessions).toBe(1);
+
+        const listed = await fetchVoicettBans(env, "discord_user", true, {
+            fetchImpl: mockFetch,
+            token: "jwt",
+        });
+        expect(listed.items).toHaveLength(1);
+
+        const removed = await deleteVoicettBan(env, 7, { fetchImpl: mockFetch, token: "jwt" });
+        expect(removed.deleted).toBe(true);
+
+        expect(calls.map((c) => `${c.method} ${c.path}`)).toEqual([
+            "DELETE /v1/admin/feedback/42",
+            "POST /v1/admin/bans",
+            "GET /v1/admin/bans?target_type=discord_user&include_expired=1",
+            "DELETE /v1/admin/bans/7",
+        ]);
     });
 });

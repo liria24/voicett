@@ -71,6 +71,7 @@ func (b *Bot) onGuildReady(e *events.GuildReady) {
 		return
 	}
 	b.guildMeta.UpsertCacheGuild(e.Guild)
+	b.clearGuildDepartureIfPresent(e.Guild.ID, true)
 	client := e.Client()
 	guildID := e.Guild.ID
 	collectMembers := func(vcID snowflake.ID) map[snowflake.ID]struct{} {
@@ -112,8 +113,9 @@ func (b *Bot) onGuildJoin(e *events.GuildJoin) {
 	}
 	_, existed := b.guildMeta.Get(e.Guild.ID)
 	b.guildMeta.UpsertCacheGuild(e.Guild)
+	b.clearGuildDepartureIfPresent(e.Guild.ID, false)
 	if !existed {
-		b.security.RecordGuildJoin(e.Guild.ID.String())
+		b.security.RecordGuildJoin(b.pseudonymizeDiscordGuildID(e.Guild.ID))
 	}
 }
 
@@ -129,6 +131,7 @@ func (b *Bot) onGuildLeave(e *events.GuildLeave) {
 		return
 	}
 	gid := e.GuildID.String()
+	now := b.nowFn().UTC()
 	b.guildMeta.Delete(e.GuildID)
 	b.dictCache.Invalidate(gid)
 	b.lastSeen.DeleteGuild(e.GuildID)
@@ -137,9 +140,10 @@ func (b *Bot) onGuildLeave(e *events.GuildLeave) {
 	b.cancelGuildPrewarms(e.GuildID)
 	dCtx, dCancel := context.WithTimeout(context.Background(), 2*time.Second)
 	b.predictor.DeleteGuild(dCtx, gid)
+	b.recordGuildDeparture(dCtx, e.GuildID, now)
 	dCancel()
 	b.pipeline.CleanupGuild(e.GuildID)
-	b.security.RecordGuildLeave(gid)
+	b.security.RecordGuildLeave(b.pseudonymizeDiscordGuildID(e.GuildID))
 }
 
 func (b *Bot) loadPendingActiveSessionsLocked(ctx context.Context) error {
@@ -224,6 +228,10 @@ func (b *Bot) autoReconnectGuild(
 		return false, err
 	}
 	if saved == nil {
+		return false, nil
+	}
+	if banned, key := b.isDiscordGuildBanned(guildID, store.BanScopeTTS); banned {
+		b.security.RecordBanBlocked(store.SubjectTypeDiscordGuild, key, "auto_reconnect")
 		return false, nil
 	}
 	if b.nowFn().UTC().Unix()-saved.SavedAt.Unix() > autoReconnectMaxAgeS {
@@ -357,6 +365,12 @@ func (b *Bot) handleIncomingGuildMessageWithID(guildID, channelID, messageID, au
 		}
 		return false
 	}
+	if b.checkDiscordInteractionBan(&guildID, authorID, store.BanScopeTTS, "tts_message") {
+		if messageID != 0 {
+			b.lastSeen.Record(guildID, channelID, messageID)
+		}
+		return false
+	}
 	content := strings.TrimSpace(rawContent)
 	if shouldIgnoreTTSMessage(content) {
 		if messageID != 0 {
@@ -422,9 +436,9 @@ func (b *Bot) handleIncomingGuildMessageWithID(guildID, channelID, messageID, au
 		guildCfg.MaxChars,
 		guildCfg.AutoReadTextInVoice,
 	); err != nil {
-		b.security.RecordTTSEnqueueError(guildStr, "enqueue_failed")
+		b.security.RecordTTSEnqueueError(b.pseudonymizeDiscordGuildID(guildID), "enqueue_failed")
 		b.logger.Warn("failed to enqueue tts text",
-			slog.String("guild_id", guildStr),
+			slog.String("guild_key", b.pseudonymizeDiscordGuildID(guildID)),
 			slog.Any("err", err),
 		)
 		return false
@@ -577,6 +591,12 @@ func (b *Bot) handleVCStatePrewarm(guildID, userID snowflake.ID) {
 	if b.cfg.DisableJoinPrewarm || b.shuttingDown.Load() || guildID == 0 || userID == 0 {
 		return
 	}
+	if banned, _ := b.isDiscordGuildBanned(guildID, store.BanScopeTTS); banned {
+		return
+	}
+	if banned, _ := b.isDiscordUserBanned(userID, store.BanScopeTTS); banned {
+		return
+	}
 	if !b.prewarmCoord.AllowVCJoinPrewarm(guildID) {
 		return
 	}
@@ -591,6 +611,12 @@ func (b *Bot) handleVCStatePrewarm(guildID, userID snowflake.ID) {
 
 func (b *Bot) handleTypingPrewarm(guildID, channelID, userID snowflake.ID) {
 	if b.cfg.DisableTypingPrewarm || b.shuttingDown.Load() || guildID == 0 || channelID == 0 || userID == 0 {
+		return
+	}
+	if banned, _ := b.isDiscordGuildBanned(guildID, store.BanScopeTTS); banned {
+		return
+	}
+	if banned, _ := b.isDiscordUserBanned(userID, store.BanScopeTTS); banned {
 		return
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)

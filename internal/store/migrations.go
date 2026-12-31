@@ -425,6 +425,35 @@ var mainMigrations = []migration{
 			`CREATE INDEX IF NOT EXISTS idx_workspace_dict_entries_ws_prio ON workspace_dict_entries (workspace_id, priority DESC, entry_id ASC);`,
 		},
 	},
+	{
+		version: 11,
+		stmts: []string{
+			`CREATE TABLE IF NOT EXISTS privacy_meta (
+				key TEXT PRIMARY KEY,
+				value TEXT NOT NULL,
+				updated_at INTEGER NOT NULL
+			);`,
+			`CREATE TABLE IF NOT EXISTS moderation_bans (
+				id INTEGER PRIMARY KEY AUTOINCREMENT,
+				target_type TEXT NOT NULL,
+				subject_hash TEXT NOT NULL,
+				scope TEXT NOT NULL,
+				reason TEXT NOT NULL DEFAULT '',
+				created_by TEXT NOT NULL DEFAULT '',
+				created_at INTEGER NOT NULL,
+				expires_at INTEGER,
+				UNIQUE (target_type, subject_hash, scope)
+			);`,
+			`CREATE INDEX IF NOT EXISTS idx_moderation_bans_expires ON moderation_bans (expires_at);`,
+			`CREATE TABLE IF NOT EXISTS guild_departures (
+				guild_id TEXT PRIMARY KEY,
+				left_at INTEGER NOT NULL
+			);`,
+			`CREATE INDEX IF NOT EXISTS idx_guild_departures_left_at ON guild_departures (left_at);`,
+			`CREATE INDEX IF NOT EXISTS idx_feedback_status_resolved ON feedback (status, resolved_at);`,
+			`UPDATE feedback SET guild_name = '', user_name = '';`,
+		},
+	},
 }
 
 var audioCacheMigrations = []migration{

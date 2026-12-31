@@ -139,6 +139,8 @@ const serviceStatus = computed(() => currentData.value?.status ?? null);
                     :loading="fetchStatus === 'pending' && !uptime"
                 />
             </main>
+
+            <PublicPageFooter active-page="uptime" />
         </div>
     </div>
 </template>

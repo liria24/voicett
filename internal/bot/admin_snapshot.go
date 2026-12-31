@@ -20,13 +20,11 @@ type AdminOwnersResponse struct {
 	Synced        bool     `json:"synced"`
 }
 
-// ActiveVCSessionInfo describes a currently connected VC session for admin observability.
+// ActiveVCSessionInfo describes a currently connected VC session for admin observability
+// using only keyed pseudonymous guild identifiers (zero guild names, icons, or channel IDs).
 type ActiveVCSessionInfo struct {
-	GuildID         string `json:"guild_id"`
-	GuildName       string `json:"guild_name"`
-	GuildIconURL    string `json:"guild_icon_url,omitempty"`
-	VoiceChannelID  string `json:"voice_channel_id"`
-	TextChannelID   string `json:"text_channel_id"`
+	GuildKey        string `json:"guild_key"`
+	Banned          bool   `json:"banned,omitempty"`
 	MemberCount     int    `json:"member_count"`
 	QueueDepth      int    `json:"queue_depth"`
 	AutoReadVCChat  bool   `json:"auto_read_vc_chat"`
@@ -124,11 +122,7 @@ func (b *Bot) AdminOverviewSnapshot(ctx context.Context) (AdminOverviewResponse,
 	activeSnaps := b.pipeline.ActiveSessions()
 	activeSessions := make([]ActiveVCSessionInfo, 0, len(activeSnaps))
 	for _, s := range activeSnaps {
-		meta, _ := b.guildMeta.Get(s.GuildID)
-		name := meta.Name
-		if strings.TrimSpace(name) == "" {
-			name = s.GuildID.String()
-		}
+		guildKey := b.pseudonymizeDiscordGuildID(s.GuildID)
 		joinedAtStr := ""
 		var durSec int64
 		if !s.JoinedAt.IsZero() {
@@ -136,11 +130,8 @@ func (b *Bot) AdminOverviewSnapshot(ctx context.Context) (AdminOverviewResponse,
 			durSec = max(int64(0), int64(now.Sub(s.JoinedAt.UTC()).Seconds()))
 		}
 		activeSessions = append(activeSessions, ActiveVCSessionInfo{
-			GuildID:         s.GuildID.String(),
-			GuildName:       name,
-			GuildIconURL:    meta.IconURL,
-			VoiceChannelID:  s.VoiceChannelID.String(),
-			TextChannelID:   s.TextChannelID.String(),
+			GuildKey:        guildKey,
+			Banned:          b.isSubjectKeyBanned(store.SubjectTypeDiscordGuild, guildKey, ""),
 			MemberCount:     s.MemberCount,
 			QueueDepth:      s.QueueDepth,
 			AutoReadVCChat:  s.AutoReadVCChat,
@@ -155,7 +146,7 @@ func (b *Bot) AdminOverviewSnapshot(ctx context.Context) (AdminOverviewResponse,
 			}
 			return 1
 		}
-		return strings.Compare(a.GuildID, b.GuildID)
+		return strings.Compare(a.GuildKey, b.GuildKey)
 	})
 
 	appID := snowflake.ID(b.appID.Load())

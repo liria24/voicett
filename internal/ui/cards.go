@@ -39,7 +39,13 @@ func headerBlock(avatarURL string, texts ...discord.TextDisplayComponent) []disc
 	}
 }
 
-func BuildHelpComponents(loc i18n.Locale, avatarURL string) []discord.LayoutComponent {
+// HelpLinks supplies optional external web links rendered at the bottom of /help.
+type HelpLinks struct {
+	TermsURL   string
+	PrivacyURL string
+}
+
+func BuildHelpComponents(loc i18n.Locale, avatarURL string, links ...HelpLinks) []discord.LayoutComponent {
 	m := i18n.Catalog(loc)
 	collapsibleItems := []discord.CollapsibleItem{
 		discord.NewCollapsibleItem(
@@ -63,7 +69,7 @@ func BuildHelpComponents(loc i18n.Locale, avatarURL string) []discord.LayoutComp
 			discord.NewTextDisplay(m.HelpSecLicensesBody),
 		),
 	}
-	items := make([]discord.ContainerSubComponent, 0, 4)
+	items := make([]discord.ContainerSubComponent, 0, 5)
 	items = append(items, headerBlock(
 		avatarURL,
 		discord.NewTextDisplay(m.HelpTitle),
@@ -73,13 +79,28 @@ func BuildHelpComponents(loc i18n.Locale, avatarURL string) []discord.LayoutComp
 		discord.NewSmallSeparator(),
 		discord.NewCollapsible(collapsibleItems...),
 	)
+	if len(links) > 0 {
+		var btns []discord.ActionRowSubComponent
+		if u := strings.TrimSpace(links[0].TermsURL); u != "" {
+			btns = append(btns, discord.NewLinkButton(m.HelpLinkTerms, u))
+		}
+		if u := strings.TrimSpace(links[0].PrivacyURL); u != "" {
+			btns = append(btns, discord.NewLinkButton(m.HelpLinkPrivacy, u))
+		}
+		if len(btns) > 0 {
+			items = append(items,
+				discord.NewSmallSeparator(),
+				discord.NewActionRow(btns...),
+			)
+		}
+	}
 	return []discord.LayoutComponent{
 		discord.NewContainer(items...).WithAccentColor(AccentColor),
 	}
 }
 
-func BuildHelpMessage(loc i18n.Locale, avatarURL string) discord.MessageCreate {
-	return discord.NewMessageCreateV2(BuildHelpComponents(loc, avatarURL)...).WithEphemeral(true)
+func BuildHelpMessage(loc i18n.Locale, avatarURL string, links ...HelpLinks) discord.MessageCreate {
+	return discord.NewMessageCreateV2(BuildHelpComponents(loc, avatarURL, links...)...).WithEphemeral(true)
 }
 
 func formatChangelogCategories(loc i18n.Locale, categories []string) (primaryEmoji string, labels string) {

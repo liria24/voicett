@@ -13,11 +13,7 @@ describe("buildInfraTopologyGraph", () => {
             total_guilds: 48,
             active_sessions: [
                 {
-                    guild_id: "1",
-                    guild_name: "Test Guild",
-                    guild_icon_url: "",
-                    voice_channel_id: "vc-1",
-                    text_channel_id: "tc-1",
+                    guild_key: "dg_0123456789abcdef",
                     member_count: 3,
                     queue_depth: 0,
                     auto_read_vc_chat: true,

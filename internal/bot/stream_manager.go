@@ -412,6 +412,11 @@ func (b *Bot) reconcileWorkspaceSourcesWithGen(ctx context.Context, workspaceID 
 		return
 	}
 	ownerAccountID := strings.TrimSpace(ws.OwnerAccountID)
+	if banned, key := b.isStreamAccountBanned(ownerAccountID); banned {
+		b.security.RecordBanBlocked(store.SubjectTypeStreamAccount, key, "stream_reconcile")
+		b.stopWorkspaceSourcesIfGen(workspaceID, expectedGen, true)
+		return
+	}
 
 	bindings, err := b.store.ListWorkspaceBindings(ctx, workspaceID)
 	if err != nil {
@@ -433,6 +438,10 @@ func (b *Bot) reconcileWorkspaceSourcesWithGen(ctx context.Context, workspaceID 
 		}
 		switch binding.Platform {
 		case "twitch", "youtube":
+			if banned, key := b.isStreamSourceBanned(binding.Platform, extID); banned {
+				b.security.RecordBanBlocked(store.SubjectTypeStreamSource, key, "stream_reconcile")
+				continue
+			}
 			desired[binding.Platform+":"+extID] = binding
 		}
 	}
@@ -445,6 +454,20 @@ func (b *Bot) reconcileWorkspaceSourcesWithGen(ctx context.Context, workspaceID 
 	if b.shuttingDown.Load() || b.sourceGen[workspaceID] != expectedGen || !b.workspaceDemand[workspaceID] {
 		b.streamSourceMu.Unlock()
 		return
+	}
+	// Re-check bans inside streamSourceMu so a concurrent ban commit + teardown cannot race
+	// with an in-flight SQLite read and leave a newly banned account/source polling.
+	if ownerAccountID != "" {
+		if banned, key := b.isStreamAccountBanned(ownerAccountID); banned {
+			b.security.RecordBanBlocked(store.SubjectTypeStreamAccount, key, "stream_reconcile")
+			clear(desired)
+		}
+	}
+	for key, binding := range desired {
+		if banned, bKey := b.isStreamSourceBanned(binding.Platform, strings.TrimSpace(binding.ExternalID)); banned {
+			b.security.RecordBanBlocked(store.SubjectTypeStreamSource, bKey, "stream_reconcile")
+			delete(desired, key)
+		}
 	}
 
 	// Detach workspaceID from any global source no longer desired (or mismatched owner).
@@ -612,6 +635,22 @@ func (b *Bot) subscribedWorkspacesForSource(sourceKey string) []string {
 func (b *Bot) dispatchGlobalStreamMessage(sourceKey string, msg session.InboundMessage) {
 	if b == nil || sourceKey == "" || b.shuttingDown.Load() {
 		return
+	}
+	if idx := strings.IndexByte(sourceKey, ':'); idx > 0 {
+		if banned, key := b.isStreamSourceBanned(sourceKey[:idx], sourceKey[idx+1:]); banned {
+			b.security.RecordBanBlocked(store.SubjectTypeStreamSource, key, "stream_chat")
+			return
+		}
+	}
+	viewerPlatform := strings.TrimSpace(msg.Actor.Platform)
+	if viewerPlatform == "" {
+		viewerPlatform = strings.TrimSpace(msg.Source)
+	}
+	if msg.Actor.ExternalID != "" {
+		if banned, key := b.isStreamViewerBanned(viewerPlatform, msg.Actor.ExternalID); banned {
+			b.security.RecordBanBlocked(store.SubjectTypeStreamViewer, key, "stream_chat")
+			return
+		}
 	}
 	wsIDs := b.subscribedWorkspacesForSource(sourceKey)
 	if len(wsIDs) == 0 {

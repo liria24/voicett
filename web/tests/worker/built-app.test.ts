@@ -106,6 +106,7 @@ describe.runIf(process.env.VOICETT_TEST_BUILT_WORKER === "true")("built Worker",
             "/api/admin/source-control",
             "/api/admin/security",
             "/api/admin/security/alert-config",
+            "/api/admin/bans",
             "/api/admin/infra",
             "/api/admin/infra/logs",
             "/api/admin/infra/logs/stream",
@@ -134,7 +135,13 @@ describe.runIf(process.env.VOICETT_TEST_BUILT_WORKER === "true")("built Worker",
             expect(alertConfigRes.status, `${method} /api/admin/security/alert-config`).toBe(401);
             await alertConfigRes.body?.cancel();
         }
+        for (const deletePath of ["/api/admin/feedback/1", "/api/admin/bans/1"]) {
+            const res = await app.server.fetch(deletePath, { method: "DELETE" });
+            expect(res.status, `DELETE ${deletePath}`).toBe(401);
+            await res.body?.cancel();
+        }
         for (const postPath of [
+            "/api/admin/bans",
             "/api/admin/changelog/generate",
             "/api/admin/changelog/resync",
             "/api/admin/official-server/test-review",
@@ -267,6 +274,48 @@ describe.runIf(process.env.VOICETT_TEST_BUILT_WORKER === "true")("built Worker",
         expect(apiBody.stale).toBe(false);
         expect(apiBody.items.map((item) => item.version)).toEqual(["v1.0.0", "v0.9.0"]);
         expect(apiBody.items[0]?.categories).toEqual(["feature", "improvement"]);
+    });
+
+    test("renders locale-aware /terms and /privacy SSR HTML unauthenticated with public cache headers", async () => {
+        for (const page of [
+            {
+                path: "/terms",
+                jaTitle: "利用規約",
+                enTitle: "Terms of Service",
+                jaBody: "第1条（適用）",
+            },
+            {
+                path: "/privacy",
+                jaTitle: "プライバシーポリシー",
+                enTitle: "Privacy Policy",
+                jaBody: "第1条（個人情報）",
+            },
+        ] as const) {
+            const jaRes = await app.server.fetch(page.path, {
+                headers: { Accept: "text/html" },
+            });
+            expect(jaRes.status, `JA ${page.path}`).toBe(200);
+            expect(jaRes.headers.get("content-type")).toContain("text/html");
+            expect(jaRes.headers.get("cache-control")).toContain("public");
+            expect(jaRes.headers.get("vary")).toContain("Accept-Language");
+            expect(jaRes.headers.get("vary")).toContain("Cookie");
+            const jaHtml = await jaRes.text();
+            expect(jaHtml).toContain('lang="ja"');
+            expect(jaHtml).toContain('content="index, follow"');
+            expect(jaHtml).toContain(page.jaTitle);
+            expect(jaHtml).toContain(page.jaBody);
+            expect(jaHtml).not.toContain("An English translation is not yet available");
+
+            const enRes = await app.server.fetch(page.path, {
+                headers: { Accept: "text/html", "Accept-Language": "en-US,en;q=0.9" },
+            });
+            expect(enRes.status, `EN ${page.path}`).toBe(200);
+            const enHtml = await enRes.text();
+            expect(enHtml).toContain('lang="en"');
+            expect(enHtml).toContain(page.enTitle);
+            expect(enHtml).toContain("An English translation is not yet available");
+            expect(enHtml).toContain(page.jaBody);
+        }
     });
 
     test("keeps /login strictly English and noindex even with a Japanese locale cookie, and renders error.vue on 404", async () => {
@@ -457,6 +506,7 @@ describe.runIf(process.env.VOICETT_TEST_BUILT_WORKER === "true")("built Worker",
         }
 
         const mutatingChecks: ReadonlyArray<{ method: string; path: string }> = [
+            { method: "POST", path: "/api/live/consent" },
             { method: "POST", path: "/api/live/workspaces" },
             { method: "PATCH", path: "/api/live/workspaces/ws_0123456789abcdef01234567" },
             { method: "DELETE", path: "/api/live/workspaces/ws_0123456789abcdef01234567" },

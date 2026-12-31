@@ -379,3 +379,31 @@ func TestLiveAllRoutesScopeIsolationMisconfigAndBodyLimit413(t *testing.T) {
 		}
 	}
 }
+
+func TestLiveAccountSuspendedErrorMapping(t *testing.T) {
+	t.Parallel()
+	now := time.Date(2026, 12, 29, 9, 0, 0, 0, time.UTC)
+	liveOIDC := &stubAudienceTokenVerifier{aud: oidc.DefaultLiveOIDCAudience, accepted: "live-oidc-jwt"}
+	dv, signActor := newTestDelegationSigner(t, now)
+	srv := NewServer(Config{
+		LiveOIDCVerifier:       liveOIDC,
+		LiveDelegationVerifier: dv,
+	}, nil, nil)
+	srv.SetHandlers(Handlers{
+		LiveWorkspacesList: func(context.Context, oidc.LiveActorClaims) (any, error) {
+			return nil, ErrAccountSuspended
+		},
+	})
+	req := httptest.NewRequest(http.MethodGet, "/v1/live/workspaces", nil)
+	req.Header.Set("Authorization", "Bearer live-oidc-jwt")
+	req.Header.Set("X-Voicett-Actor-Token", signActor(map[string]any{
+		"iss": oidc.LiveDelegationIssuer, "aud": oidc.DefaultLiveOIDCAudience,
+		"sub": "usr_banned", "scope": "live:read", "jti": "suspended00000000001",
+		"iat": now.Unix(), "exp": now.Add(60 * time.Second).Unix(),
+	}))
+	rr := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(rr, req)
+	if rr.Code != http.StatusForbidden || !strings.Contains(rr.Body.String(), `"account_suspended"`) {
+		t.Fatalf("expected 403 account_suspended, got %d body=%s", rr.Code, rr.Body.String())
+	}
+}

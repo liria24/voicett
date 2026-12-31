@@ -87,6 +87,13 @@ export interface LiveConnectedAccount {
     updated_at: number;
 }
 
+export interface LiveLegalConsentState {
+    current_version: string;
+    accepted_version: string | null;
+    accepted_at: number | null;
+    requires_reconsent: boolean;
+}
+
 export interface LiveMeResponse {
     user: {
         id: string;
@@ -98,6 +105,11 @@ export interface LiveMeResponse {
         twitch: boolean;
         google: boolean;
     };
+    legal_consent: LiveLegalConsentState;
+}
+
+export interface LiveConsentAcceptResponse {
+    legal_consent: LiveLegalConsentState;
 }
 
 export interface LiveWorkspacePolicy {

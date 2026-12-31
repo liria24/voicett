@@ -32,6 +32,7 @@ function parseCountersJson(raw: string | null): GoSecurityCounters | null {
             http_auth_failures: Number(parsed.http_auth_failures ?? 0),
             http_static_bearer_uses: Number(parsed.http_static_bearer_uses ?? 0),
             http_not_found_probes: Number(parsed.http_not_found_probes ?? 0),
+            ban_blocked: Number(parsed.ban_blocked ?? 0),
         };
     } catch {
         return null;
@@ -273,7 +274,7 @@ export async function checkGoSecurityAndFeedback(params: {
         if (item.id > maxId) {
             maxId = item.id;
         }
-        const assessment = assessPromptInjection(item.message, item.user_name, item.guild_name);
+        const assessment = assessPromptInjection(item.message);
         if (assessment.risk_level === "medium" || assessment.risk_level === "high") {
             const sev: SecurityIncidentSeverity =
                 assessment.risk_level === "high" ? "high" : "medium";
@@ -286,8 +287,8 @@ export async function checkGoSecurityAndFeedback(params: {
                     description: `User feedback #${item.id} triggered indirect prompt injection heuristics (${assessment.signals.join(", ")}). Review carefully before allowing MCP tools to process it.`,
                     evidence: {
                         feedback_id: item.id,
-                        guild_id: item.guild_id,
-                        user_id: item.user_id,
+                        guild_key: item.guild_key,
+                        user_key: item.user_key,
                         risk_level: assessment.risk_level,
                         score: assessment.score,
                         signals: assessment.signals,
@@ -296,7 +297,7 @@ export async function checkGoSecurityAndFeedback(params: {
                 {
                     source: "bot",
                     eventType: "feedback_prompt_injection",
-                    actorId: item.user_id,
+                    actorId: item.user_key,
                     summary: `Feedback #${item.id} flagged for prompt injection (${assessment.risk_level})`,
                 },
             );

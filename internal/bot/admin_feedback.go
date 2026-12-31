@@ -6,7 +6,6 @@ import (
 	"strings"
 	"time"
 
-	"github.com/disgoorg/snowflake/v2"
 	"github.com/liria24/voicett/internal/store"
 )
 
@@ -17,18 +16,19 @@ var (
 	ErrInvalidFeedbackStatus = errors.New("invalid feedback status")
 )
 
-// AdminFeedbackItem represents one Discord user feedback submission for the web admin console.
+// AdminFeedbackItem represents one Discord user feedback submission for the web admin console
+// using only keyed pseudonymous identifiers (zero usernames, guild names, or raw Snowflake IDs).
 type AdminFeedbackItem struct {
-	ID         int64  `json:"id"`
-	Category   string `json:"category"`
-	Message    string `json:"message"`
-	Status     string `json:"status"`
-	GuildID    string `json:"guild_id"`
-	GuildName  string `json:"guild_name"`
-	UserID     string `json:"user_id"`
-	UserName   string `json:"user_name"`
-	CreatedAt  string `json:"created_at"`
-	ResolvedAt string `json:"resolved_at,omitempty"`
+	ID          int64  `json:"id"`
+	Category    string `json:"category"`
+	Message     string `json:"message"`
+	Status      string `json:"status"`
+	GuildKey    string `json:"guild_key"`
+	UserKey     string `json:"user_key"`
+	GuildBanned bool   `json:"guild_banned,omitempty"`
+	UserBanned  bool   `json:"user_banned,omitempty"`
+	CreatedAt   string `json:"created_at"`
+	ResolvedAt  string `json:"resolved_at,omitempty"`
 }
 
 // AdminFeedbackListResponse is served by OIDC-protected GET /v1/admin/feedback.
@@ -46,6 +46,14 @@ type AdminFeedbackUpdateResponse struct {
 	Counts    store.FeedbackCounts `json:"counts"`
 }
 
+// AdminFeedbackDeleteResponse is served by OIDC-protected DELETE /v1/admin/feedback/{id}.
+type AdminFeedbackDeleteResponse struct {
+	Timestamp string               `json:"timestamp"`
+	Deleted   bool                 `json:"deleted"`
+	ID        int64                `json:"id"`
+	Counts    store.FeedbackCounts `json:"counts"`
+}
+
 func normalizeFeedbackFilter(raw string) string {
 	switch strings.ToLower(strings.TrimSpace(raw)) {
 	case store.FeedbackStatusOpen:
@@ -58,41 +66,29 @@ func normalizeFeedbackFilter(raw string) string {
 }
 
 func (b *Bot) toAdminFeedbackItem(ent store.FeedbackEntry) AdminFeedbackItem {
-	guildName := strings.TrimSpace(ent.GuildName)
-	if guildName == "" {
-		if parsed, err := snowflake.Parse(ent.GuildID); err == nil {
-			if meta, ok := b.guildMeta.Get(parsed); ok {
-				guildName = strings.TrimSpace(meta.Name)
-			}
-		}
-	}
-	if guildName == "" {
-		guildName = ent.GuildID
-	}
-	userName := strings.TrimSpace(ent.UserName)
-	if userName == "" {
-		userName = ent.UserID
-	}
+	guildKey := b.pseudonymizeDiscordGuild(ent.GuildID)
+	userKey := b.pseudonymizeDiscordUser(ent.UserID)
 	resolvedAt := ""
 	if ent.ResolvedAt != nil && !ent.ResolvedAt.IsZero() {
 		resolvedAt = ent.ResolvedAt.UTC().Format(time.RFC3339)
 	}
 	return AdminFeedbackItem{
-		ID:         ent.ID,
-		Category:   ent.Category,
-		Message:    ent.Message,
-		Status:     ent.Status,
-		GuildID:    ent.GuildID,
-		GuildName:  guildName,
-		UserID:     ent.UserID,
-		UserName:   userName,
-		CreatedAt:  ent.CreatedAt.UTC().Format(time.RFC3339),
-		ResolvedAt: resolvedAt,
+		ID:          ent.ID,
+		Category:    ent.Category,
+		Message:     ent.Message,
+		Status:      ent.Status,
+		GuildKey:    guildKey,
+		UserKey:     userKey,
+		GuildBanned: b.isSubjectKeyBanned(store.SubjectTypeDiscordGuild, guildKey, store.BanScopeFeedback),
+		UserBanned:  b.isSubjectKeyBanned(store.SubjectTypeDiscordUser, userKey, store.BanScopeFeedback),
+		CreatedAt:   ent.CreatedAt.UTC().Format(time.RFC3339),
+		ResolvedAt:  resolvedAt,
 	}
 }
 
 // AdminListFeedback returns persisted Discord user feedback for the admin console.
 func (b *Bot) AdminListFeedback(ctx context.Context, statusParam string, limit int) (AdminFeedbackListResponse, error) {
+	b.runRetentionPurgeIfDue(ctx)
 	now := b.nowFn().UTC()
 	filter := normalizeFeedbackFilter(statusParam)
 	if limit <= 0 {
@@ -146,6 +142,11 @@ func (b *Bot) AdminUpdateFeedbackStatus(ctx context.Context, id int64, status st
 	if updated == nil {
 		return AdminFeedbackUpdateResponse{}, ErrFeedbackNotFound
 	}
+	if normStatus == store.FeedbackStatusResolved {
+		b.scheduleNextRetentionPurge(now.Add(store.ResolvedFeedbackRetentionPeriod).Unix())
+	} else {
+		b.recomputeNextRetentionPurge(ctx)
+	}
 	counts, err := b.store.CountFeedback(ctx)
 	if err != nil {
 		return AdminFeedbackUpdateResponse{}, err
@@ -153,6 +154,32 @@ func (b *Bot) AdminUpdateFeedbackStatus(ctx context.Context, id int64, status st
 	return AdminFeedbackUpdateResponse{
 		Timestamp: now.Format(time.RFC3339),
 		Item:      b.toAdminFeedbackItem(*updated),
+		Counts:    counts,
+	}, nil
+}
+
+// AdminDeleteFeedback permanently deletes a single feedback entry by ID.
+func (b *Bot) AdminDeleteFeedback(ctx context.Context, id int64) (AdminFeedbackDeleteResponse, error) {
+	now := b.nowFn().UTC()
+	if id <= 0 || b.store == nil {
+		return AdminFeedbackDeleteResponse{}, ErrFeedbackNotFound
+	}
+	deleted, err := b.store.DeleteFeedback(ctx, id)
+	if err != nil {
+		return AdminFeedbackDeleteResponse{}, err
+	}
+	if !deleted {
+		return AdminFeedbackDeleteResponse{}, ErrFeedbackNotFound
+	}
+	b.recomputeNextRetentionPurge(ctx)
+	counts, err := b.store.CountFeedback(ctx)
+	if err != nil {
+		return AdminFeedbackDeleteResponse{}, err
+	}
+	return AdminFeedbackDeleteResponse{
+		Timestamp: now.Format(time.RFC3339),
+		Deleted:   true,
+		ID:        id,
 		Counts:    counts,
 	}, nil
 }

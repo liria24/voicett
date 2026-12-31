@@ -376,7 +376,7 @@ export async function listEnrichedFeedback(
     let flaggedCount = 0;
     const items = response.items.map((item) => {
         const linked = links.get(item.id);
-        const securityRisk = assessPromptInjection(item.message, item.user_name, item.guild_name);
+        const securityRisk = assessPromptInjection(item.message);
         if (securityRisk.risk_level === "medium" || securityRisk.risk_level === "high") {
             flaggedCount += 1;
         }
@@ -394,6 +394,32 @@ export async function listEnrichedFeedback(
         items,
         flagged_count: flaggedCount,
     };
+}
+
+/**
+ * Deletes any persisted feedback-to-issue link in D1 when an admin manually deletes a feedback item.
+ */
+export async function deleteFeedbackIssueLink(
+    env: EnvRecord,
+    feedbackId: number,
+): Promise<boolean> {
+    const db = resolveAppDatabase(env);
+    if (!db || !Number.isSafeInteger(feedbackId) || feedbackId <= 0) {
+        return false;
+    }
+    try {
+        const res = await db
+            .delete(feedbackIssues)
+            .where(eq(feedbackIssues.feedbackId, feedbackId));
+        return readAffectedRows(res) > 0;
+    } catch (err) {
+        // Best-effort cleanup when D1 table is absent or temporarily unavailable.
+        console.warn("[feedback-issues] failed to delete feedback issue link", {
+            feedbackId,
+            error: err instanceof Error ? err.message : String(err),
+        });
+        return false;
+    }
 }
 
 /**
@@ -491,7 +517,7 @@ async function verifyMcpFeedbackPromptInjectionSafe(params: {
         };
     }
 
-    const assessment = assessPromptInjection(target.message, target.user_name, target.guild_name);
+    const assessment = assessPromptInjection(target.message);
     if (assessment.risk_level === "medium" || assessment.risk_level === "high") {
         const joinedSignals = assessment.signals.join(", ");
         scheduleSecurityIncident(

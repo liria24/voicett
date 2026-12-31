@@ -23,11 +23,15 @@ const props = defineProps<{
 const emit = defineEmits<{
     createIssue: [item: AdminFeedbackItem];
     toggleStatus: [item: AdminFeedbackItem];
+    banUser: [item: AdminFeedbackItem];
+    banGuild: [item: AdminFeedbackItem];
+    deleteItem: [item: AdminFeedbackItem];
 }>();
 
 const selectedId = ref<number | null>(null);
 const mobileDetailOpen = ref(false);
 const viewModeOverrides = ref<Record<number, ViewMode>>({});
+const { copiedKey, copy: copyToClipboard } = useTimedClipboard(1_600);
 
 watch(
     () => props.items,
@@ -155,7 +159,9 @@ function selectItem(item: AdminFeedbackItem): void {
                 <div
                     class="flex items-center justify-between gap-2 text-[12px]/4 text-neutral-500 dark:text-neutral-400"
                 >
-                    <span class="truncate"> {{ item.guild_name }} · {{ item.user_name }} </span>
+                    <span class="font-id truncate">
+                        {{ item.guild_key }} · {{ item.user_key }}
+                    </span>
                     <span
                         v-if="item.linked_issue"
                         class="font-id shrink-0 text-neutral-700 dark:text-neutral-300"
@@ -265,26 +271,96 @@ function selectItem(item: AdminFeedbackItem): void {
                     </ClientOnly>
                 </div>
 
-                <!-- Metadata grid -->
+                <!-- Pseudonymized Metadata grid -->
                 <dl
                     class="grid grid-cols-1 gap-x-6 gap-y-3 border-t border-neutral-200 pt-4 text-[13px]/5 sm:grid-cols-2 dark:border-neutral-800"
                 >
                     <div>
-                        <dt class="text-micro text-neutral-500 dark:text-neutral-400">Server</dt>
-                        <dd class="mt-0.5 font-medium text-neutral-950 dark:text-white">
-                            {{ selectedItem.guild_name }}
-                        </dd>
-                        <dd class="font-id text-[12px]/4 text-neutral-500 dark:text-neutral-400">
-                            {{ selectedItem.guild_id }}
+                        <dt class="text-micro text-neutral-500 dark:text-neutral-400">Guild key</dt>
+                        <dd class="mt-0.5 flex items-center gap-2">
+                            <button
+                                v-if="selectedItem.guild_key"
+                                type="button"
+                                class="font-id group/id inline-flex cursor-pointer items-center gap-1 rounded font-medium text-neutral-950 transition-colors hover:text-neutral-700 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-neutral-950 dark:text-white dark:hover:text-neutral-300 dark:focus-visible:outline-white"
+                                :aria-label="
+                                    copiedKey === selectedItem.guild_key
+                                        ? `Copied guild key ${selectedItem.guild_key}`
+                                        : `Copy guild key ${selectedItem.guild_key}`
+                                "
+                                @click="
+                                    copyToClipboard(selectedItem.guild_key, selectedItem.guild_key)
+                                "
+                            >
+                                <span>
+                                    {{
+                                        copiedKey === selectedItem.guild_key
+                                            ? "Copied"
+                                            : selectedItem.guild_key
+                                    }}
+                                </span>
+                                <UIcon
+                                    :name="
+                                        copiedKey === selectedItem.guild_key
+                                            ? 'i-ph-check'
+                                            : 'i-ph-copy'
+                                    "
+                                    class="size-3.5 shrink-0 opacity-0 transition-opacity group-hover/id:opacity-100 group-focus-visible/id:opacity-100"
+                                    :class="
+                                        copiedKey === selectedItem.guild_key ? 'opacity-100' : ''
+                                    "
+                                />
+                            </button>
+                            <span v-else class="text-neutral-500 dark:text-neutral-400">-</span>
+                            <span
+                                v-if="selectedItem.guild_banned"
+                                class="rounded border border-neutral-300 px-1.5 py-px text-[11px]/4 text-neutral-600 dark:border-neutral-700 dark:text-neutral-300"
+                            >
+                                Banned
+                            </span>
                         </dd>
                     </div>
                     <div>
-                        <dt class="text-micro text-neutral-500 dark:text-neutral-400">Author</dt>
-                        <dd class="mt-0.5 font-medium text-neutral-950 dark:text-white">
-                            {{ selectedItem.user_name }}
-                        </dd>
-                        <dd class="font-id text-[12px]/4 text-neutral-500 dark:text-neutral-400">
-                            {{ selectedItem.user_id }}
+                        <dt class="text-micro text-neutral-500 dark:text-neutral-400">User key</dt>
+                        <dd class="mt-0.5 flex items-center gap-2">
+                            <button
+                                v-if="selectedItem.user_key"
+                                type="button"
+                                class="font-id group/id inline-flex cursor-pointer items-center gap-1 rounded font-medium text-neutral-950 transition-colors hover:text-neutral-700 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-neutral-950 dark:text-white dark:hover:text-neutral-300 dark:focus-visible:outline-white"
+                                :aria-label="
+                                    copiedKey === selectedItem.user_key
+                                        ? `Copied user key ${selectedItem.user_key}`
+                                        : `Copy user key ${selectedItem.user_key}`
+                                "
+                                @click="
+                                    copyToClipboard(selectedItem.user_key, selectedItem.user_key)
+                                "
+                            >
+                                <span>
+                                    {{
+                                        copiedKey === selectedItem.user_key
+                                            ? "Copied"
+                                            : selectedItem.user_key
+                                    }}
+                                </span>
+                                <UIcon
+                                    :name="
+                                        copiedKey === selectedItem.user_key
+                                            ? 'i-ph-check'
+                                            : 'i-ph-copy'
+                                    "
+                                    class="size-3.5 shrink-0 opacity-0 transition-opacity group-hover/id:opacity-100 group-focus-visible/id:opacity-100"
+                                    :class="
+                                        copiedKey === selectedItem.user_key ? 'opacity-100' : ''
+                                    "
+                                />
+                            </button>
+                            <span v-else class="text-neutral-500 dark:text-neutral-400">-</span>
+                            <span
+                                v-if="selectedItem.user_banned"
+                                class="rounded border border-neutral-300 px-1.5 py-px text-[11px]/4 text-neutral-600 dark:border-neutral-700 dark:text-neutral-300"
+                            >
+                                Banned
+                            </span>
                         </dd>
                     </div>
                     <div>
@@ -306,7 +382,7 @@ function selectItem(item: AdminFeedbackItem): void {
             <div
                 class="mt-6 flex flex-wrap items-center justify-between gap-3 border-t border-neutral-200 pt-4 dark:border-neutral-800"
             >
-                <div class="flex items-center gap-2">
+                <div class="flex flex-wrap items-center gap-2">
                     <UButton
                         v-if="selectedItem.linked_issue"
                         :to="selectedItem.linked_issue.issue_url"
@@ -334,22 +410,56 @@ function selectItem(item: AdminFeedbackItem): void {
                             @click="emit('createIssue', selectedItem)"
                         />
                     </UTooltip>
+
+                    <UButton
+                        v-if="selectedItem.user_key"
+                        color="neutral"
+                        variant="outline"
+                        size="sm"
+                        icon="i-ph-prohibit"
+                        label="Ban user"
+                        @click="emit('banUser', selectedItem)"
+                    />
+                    <UButton
+                        v-if="selectedItem.guild_key"
+                        color="neutral"
+                        variant="outline"
+                        size="sm"
+                        icon="i-ph-shield-slash"
+                        label="Ban guild"
+                        @click="emit('banGuild', selectedItem)"
+                    />
                 </div>
 
-                <UButton
-                    :color="selectedItem.status === 'open' ? 'primary' : 'neutral'"
-                    :variant="selectedItem.status === 'open' ? 'solid' : 'outline'"
-                    size="sm"
-                    :icon="
-                        selectedItem.status === 'open'
-                            ? 'i-ph-check'
-                            : 'i-ph-arrow-counter-clockwise'
-                    "
-                    :label="selectedItem.status === 'open' ? 'Resolve' : 'Reopen'"
-                    :loading="updatingIds.has(selectedItem.id)"
-                    @click="emit('toggleStatus', selectedItem)"
-                />
+                <div class="flex items-center gap-2">
+                    <UButton
+                        color="neutral"
+                        variant="ghost"
+                        size="sm"
+                        icon="i-ph-trash"
+                        label="Delete"
+                        :disabled="updatingIds.has(selectedItem.id)"
+                        @click="emit('deleteItem', selectedItem)"
+                    />
+                    <UButton
+                        :color="selectedItem.status === 'open' ? 'primary' : 'neutral'"
+                        :variant="selectedItem.status === 'open' ? 'solid' : 'outline'"
+                        size="sm"
+                        :icon="
+                            selectedItem.status === 'open'
+                                ? 'i-ph-check'
+                                : 'i-ph-arrow-counter-clockwise'
+                        "
+                        :label="selectedItem.status === 'open' ? 'Resolve' : 'Reopen'"
+                        :loading="updatingIds.has(selectedItem.id)"
+                        @click="emit('toggleStatus', selectedItem)"
+                    />
+                </div>
             </div>
+
+            <span class="sr-only" aria-live="polite">
+                {{ copiedKey ? `Copied key ${copiedKey}` : "" }}
+            </span>
         </div>
     </div>
 </template>

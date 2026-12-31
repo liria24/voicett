@@ -6,6 +6,7 @@ import type { EnvRecord } from "../server/utils/env";
 import {
     PENDING_ISSUE_RESERVATION_TTL_SECONDS,
     commitFeedbackIssueReservation,
+    deleteFeedbackIssueLink,
     getFeedbackIssueLink,
     listFeedbackIssueLinks,
     listRecentFeedbackIssueLinks,
@@ -177,5 +178,25 @@ describe("Feedback-to-GitHub-Issue D1 links", () => {
                 },
             ),
         ).toBe(false);
+        expect(await deleteFeedbackIssueLink({}, 1)).toBe(false);
+    });
+
+    test("deletes existing feedback issue link when feedback is permanently removed", async () => {
+        const { db } = createSqliteFeedbackD1();
+        const env: EnvRecord = { DB: db };
+
+        await saveFeedbackIssueLink(env, {
+            feedback_id: 99,
+            repo: "liria24/voicett",
+            issue_number: 512,
+            issue_url: "https://github.com/liria24/voicett/issues/512",
+            issue_title: "[Bug] Test",
+            created_at: "2026-12-24T00:00:00.000Z",
+        });
+        expect((await getFeedbackIssueLink(env, 99))?.issue_number).toBe(512);
+
+        expect(await deleteFeedbackIssueLink(env, 99)).toBe(true);
+        expect(await getFeedbackIssueLink(env, 99)).toBeNull();
+        expect(await deleteFeedbackIssueLink(env, 99)).toBe(false);
     });
 });

@@ -136,11 +136,8 @@ export interface AdminStoreStats {
 }
 
 export interface ActiveVCSessionInfo {
-    guild_id: string;
-    guild_name: string;
-    guild_icon_url?: string;
-    voice_channel_id: string;
-    text_channel_id: string;
+    guild_key: string;
+    banned?: boolean;
     member_count: number;
     queue_depth: number;
     auto_read_vc_chat: boolean;
@@ -266,9 +263,8 @@ export interface AdminTimeSeriesResponse {
 }
 
 export interface AdminGuildItem {
-    guild_id: string;
-    name: string;
-    icon_url?: string;
+    guild_key: string;
+    banned?: boolean;
     member_count: number;
     active_vc: boolean;
     default_provider: string;
@@ -375,10 +371,10 @@ export interface AdminFeedbackItem {
     category: FeedbackCategory;
     message: string;
     status: FeedbackStatus;
-    guild_id: string;
-    guild_name: string;
-    user_id: string;
-    user_name: string;
+    guild_key: string;
+    user_key: string;
+    guild_banned?: boolean;
+    user_banned?: boolean;
     created_at: string;
     resolved_at?: string;
     linked_issue?: FeedbackLinkedIssue;
@@ -398,6 +394,68 @@ export interface AdminFeedbackUpdateResponse {
     timestamp: string;
     item: AdminFeedbackItem;
     counts: AdminFeedbackCounts;
+}
+
+export interface AdminFeedbackDeleteResponse {
+    timestamp: string;
+    deleted: boolean;
+    id: number;
+    counts: AdminFeedbackCounts;
+}
+
+export type ModerationBanTargetType =
+    | "discord_guild"
+    | "discord_user"
+    | "stream_account"
+    | "stream_source"
+    | "stream_viewer";
+
+export type ModerationBanTargetFilter = "all" | ModerationBanTargetType;
+export type ModerationBanScope = "all" | "feedback" | "tts";
+export type ModerationBanStreamPlatform = "twitch" | "youtube";
+
+export interface ModerationBanItem {
+    id: number;
+    target_type: ModerationBanTargetType;
+    subject_key: string;
+    scope: ModerationBanScope;
+    reason?: string;
+    created_by?: string;
+    created_at: string;
+    expires_at?: string;
+    expired: boolean;
+}
+
+export interface AdminBanListResponse {
+    timestamp: string;
+    target_type: ModerationBanTargetFilter;
+    include_expired: boolean;
+    total: number;
+    items: ModerationBanItem[];
+}
+
+export interface AdminBanCreatePayload {
+    target_type: ModerationBanTargetType;
+    subject_key?: string;
+    raw_id?: string;
+    platform?: ModerationBanStreamPlatform;
+    scope?: ModerationBanScope;
+    reason?: string;
+    created_by?: string;
+    duration_seconds?: number | null;
+    expires_at?: string;
+}
+
+export interface AdminBanCreateResponse {
+    timestamp: string;
+    item: ModerationBanItem;
+    disconnected_sessions: number;
+}
+
+export interface AdminBanDeleteResponse {
+    timestamp: string;
+    deleted: boolean;
+    id: number;
 }
 
 export interface AdminFeedbackIssueCreateResponse {

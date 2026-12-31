@@ -14,6 +14,7 @@ import (
 	"github.com/liria24/voicett/internal/guildguard"
 	"github.com/liria24/voicett/internal/i18n"
 	"github.com/liria24/voicett/internal/speech"
+	"github.com/liria24/voicett/internal/store"
 	ttsui "github.com/liria24/voicett/internal/ui"
 )
 
@@ -275,6 +276,10 @@ func (b *Bot) parseCrossEngineVoiceSelection(loc i18n.Locale, raw string) (provi
 func (b *Bot) onAutocomplete(e *events.AutocompleteInteractionCreate) {
 	if err := guildguard.RequireGuild(e.GuildID()); err != nil {
 		b.recordDMRejected(e.User().ID, "autocomplete")
+		return
+	}
+	if b.checkDiscordInteractionBan(e.GuildID(), e.User().ID, store.BanScopeTTS, "autocomplete") {
+		_ = e.AutocompleteResult([]discord.AutocompleteChoice{})
 		return
 	}
 	data := e.Data

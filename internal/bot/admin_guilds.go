@@ -11,11 +11,11 @@ import (
 	"github.com/liria24/voicett/internal/store"
 )
 
-// AdminGuildItem summarizes operational activity and settings for one Discord guild.
+// AdminGuildItem summarizes operational activity and settings for one Discord guild
+// using only a keyed pseudonymous identifier (zero guild names, icons, or raw Snowflake IDs).
 type AdminGuildItem struct {
-	GuildID             string  `json:"guild_id"`
-	Name                string  `json:"name"`
-	IconURL             string  `json:"icon_url,omitempty"`
+	GuildKey            string  `json:"guild_key"`
+	Banned              bool    `json:"banned,omitempty"`
 	MemberCount         int     `json:"member_count"`
 	ActiveVC            bool    `json:"active_vc"`
 	DefaultProvider     string  `json:"default_provider"`
@@ -42,8 +42,9 @@ type AdminGuildsResponse struct {
 	Guilds      []AdminGuildItem `json:"guilds"`
 }
 
-// AdminGuildsSnapshot combines live guild metadata, settings/dict counts, and privacy-safe usage rollups.
+// AdminGuildsSnapshot combines pseudonymized guild identifiers, settings/dict counts, and privacy-safe usage rollups.
 func (b *Bot) AdminGuildsSnapshot(ctx context.Context, rangeParam string, limit int) (AdminGuildsResponse, error) {
+	b.runRetentionPurgeIfDue(ctx)
 	now := b.nowFn().UTC()
 	since, normalized := resolveRangeWindow(now, rangeParam)
 	if limit <= 0 {
@@ -92,6 +93,7 @@ func (b *Bot) AdminGuildsSnapshot(ctx context.Context, rangeParam string, limit 
 
 	type guildCandidate struct {
 		guildID         string
+		guildKey        string
 		activeVC        bool
 		requests        int64
 		activeVCSeconds int64
@@ -102,6 +104,7 @@ func (b *Bot) AdminGuildsSnapshot(ctx context.Context, rangeParam string, limit 
 		_, isActive := activeSet[gid]
 		candidates = append(candidates, guildCandidate{
 			guildID:         gid,
+			guildKey:        b.pseudonymizeDiscordGuild(gid),
 			activeVC:        isActive,
 			requests:        usage.Requests,
 			activeVCSeconds: usage.ActiveVCSeconds,
@@ -126,7 +129,7 @@ func (b *Bot) AdminGuildsSnapshot(ctx context.Context, rangeParam string, limit 
 			}
 			return 1
 		}
-		return strings.Compare(a.guildID, b.guildID)
+		return strings.Compare(a.guildKey, b.guildKey)
 	})
 
 	total := len(candidates)
@@ -153,10 +156,6 @@ func (b *Bot) AdminGuildsSnapshot(ctx context.Context, rangeParam string, limit 
 	for _, cand := range candidates {
 		gid := cand.guildID
 		meta := metaByID[gid]
-		name := strings.TrimSpace(meta.Name)
-		if name == "" {
-			name = gid
-		}
 		rec, hasRec := records[gid]
 		if !hasRec {
 			rec = store.GuildAdminRecord{
@@ -172,9 +171,8 @@ func (b *Bot) AdminGuildsSnapshot(ctx context.Context, rangeParam string, limit 
 			hitRate = math.Round((float64(usage.CacheHits)/float64(usage.Requests))*1000) / 1000
 		}
 		items = append(items, AdminGuildItem{
-			GuildID:             gid,
-			Name:                name,
-			IconURL:             meta.IconURL,
+			GuildKey:            cand.guildKey,
+			Banned:              b.isSubjectKeyBanned(store.SubjectTypeDiscordGuild, cand.guildKey, ""),
 			MemberCount:         meta.MemberCount,
 			ActiveVC:            cand.activeVC,
 			DefaultProvider:     rec.DefaultProvider,

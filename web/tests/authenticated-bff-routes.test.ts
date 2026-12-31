@@ -2,12 +2,20 @@ import type { H3Event } from "vite-hub/server";
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 
 import adminBadgesHandler from "../server/api/admin/badges.get";
+import adminBansGetHandler from "../server/api/admin/bans.get";
+import adminBansPostHandler from "../server/api/admin/bans.post";
+import adminBanDeleteHandler from "../server/api/admin/bans/[id].delete";
+import adminFeedbackDeleteHandler from "../server/api/admin/feedback/[id].delete";
 import adminFeedbackIssueHandler from "../server/api/admin/feedback/issue.post";
 import adminFlagPutHandler from "../server/api/admin/flags/[key].put";
 import adminOverviewHandler from "../server/api/admin/overview.get";
 import internalChangelogPostPublishHandler from "../server/api/internal/changelog/post-publish.post";
+import liveConsentPostHandler from "../server/api/live/consent.post";
+import liveMeGetHandler from "../server/api/live/me.get";
 import liveWorkspacesGetHandler from "../server/api/live/workspaces.get";
+import liveWorkspaceDeleteHandler from "../server/api/live/workspaces/[id].delete";
 import liveSessionsPostHandler from "../server/api/live/workspaces/[id]/sessions.post";
+import liveSessionRotatePostHandler from "../server/api/live/workspaces/[id]/sessions/[sid]/rotate-token.post";
 import type { EnvRecord } from "../server/utils/env";
 import { resetInternalJwtCachesForTest, sha256HexUtf8 } from "../server/utils/internal-jwt";
 import { clearLiveAuthCacheForTest } from "../server/utils/live-delegation";
@@ -19,6 +27,7 @@ import {
     upsertSecurityIncident,
 } from "../server/utils/security-store";
 import { resetVoicettCacheForTest } from "../server/utils/voicett-client";
+import { LEGAL_CONSENT_VERSION } from "../shared/content/legal";
 import { openMigratedTestD1 } from "./helpers/sqlite-d1";
 import { base64UrlEncode, encodeJsonBase64Url } from "./helpers/test-crypto";
 
@@ -348,6 +357,31 @@ describe("Authenticated BFF API route wiring (/api/admin, /api/live, /api/intern
             if (url.pathname === "/v1/live/workspaces") {
                 return new Response(JSON.stringify({ workspaces: [] }), { status: 200 });
             }
+            if (
+                url.pathname === "/v1/live/workspaces/ws_0123456789abcdef" &&
+                (init?.method ?? "GET") === "DELETE"
+            ) {
+                return new Response(JSON.stringify({ ok: true }), { status: 200 });
+            }
+            if (
+                url.pathname ===
+                "/v1/live/workspaces/ws_0123456789abcdef/sessions/sess_0123456789abcdef/rotate-token"
+            ) {
+                return new Response(
+                    JSON.stringify({
+                        session_id: "sess_0123456789abcdef",
+                        workspace_id: "ws_0123456789abcdef",
+                        status: "active",
+                        speaker_mode: "fixed",
+                        role_voices_json: "{}",
+                        caption_enabled: false,
+                        credit_badge_enabled: true,
+                        updated_at: "2026-12-31T00:00:00Z",
+                        obs_token: "fresh_token_after_rotate",
+                    }),
+                    { status: 200 },
+                );
+            }
             if (url.pathname === "/v1/live/workspaces/ws_0123456789abcdef/sessions") {
                 return new Response(
                     JSON.stringify({
@@ -366,12 +400,82 @@ describe("Authenticated BFF API route wiring (/api/admin, /api/live, /api/intern
             return new Response("not found", { status: 404 });
         });
 
+        // GET /api/live/me exposes requires_reconsent: true before acceptance.
+        const meBefore = await liveMeGetHandler(
+            makeEvent({ url: "https://voicett.liria.me/api/live/me" }),
+        );
+        expect(meBefore.legal_consent.requires_reconsent).toBe(true);
+        expect(meBefore.legal_consent.current_version).toBe(LEGAL_CONSENT_VERSION);
+
         const wsList = await liveWorkspacesGetHandler(
             makeEvent({ url: "https://voicett.liria.me/api/live/workspaces" }),
         );
         expect(wsList).toEqual({ workspaces: [] });
         expect(lastHeaders!.get("authorization")).toBe("Bearer live-oidc-jwt");
         expect(lastHeaders!.get("x-voicett-actor-token")?.split(".")).toHaveLength(3);
+
+        // Mutating POST routes fail closed with 403 legal_reconsent_required before consent.
+        await expect(
+            liveSessionsPostHandler(
+                makeEvent({
+                    url: "https://voicett.liria.me/api/live/workspaces/ws_0123456789abcdef/sessions",
+                    method: "POST",
+                    headers: { "Content-Type": "application/json" },
+                    body: JSON.stringify({ label: "OBS #1" }),
+                    params: { id: "ws_0123456789abcdef" },
+                }),
+            ),
+        ).rejects.toMatchObject({
+            status: 403,
+            data: { error: "legal_reconsent_required", current_version: LEGAL_CONSENT_VERSION },
+        });
+
+        // Compromised OBS token rotation MUST stay unobstructed even before re-consent.
+        const rotatedBeforeConsent = await liveSessionRotatePostHandler(
+            makeEvent({
+                url: "https://voicett.liria.me/api/live/workspaces/ws_0123456789abcdef/sessions/sess_0123456789abcdef/rotate-token",
+                method: "POST",
+                params: { id: "ws_0123456789abcdef", sid: "sess_0123456789abcdef" },
+            }),
+        );
+        expect(rotatedBeforeConsent.obs_token).toBe("fresh_token_after_rotate");
+
+        // Opt-out workspace DELETE MUST stay unobstructed even before re-consent.
+        const deletedBeforeConsent = await liveWorkspaceDeleteHandler(
+            makeEvent({
+                url: "https://voicett.liria.me/api/live/workspaces/ws_0123456789abcdef",
+                method: "DELETE",
+                params: { id: "ws_0123456789abcdef" },
+            }),
+        );
+        expect(deletedBeforeConsent).toEqual({ ok: true });
+
+        // Outdated version sent to POST /api/live/consent rejects with 409 mismatch.
+        await expect(
+            liveConsentPostHandler(
+                makeEvent({
+                    url: "https://voicett.liria.me/api/live/consent",
+                    method: "POST",
+                    headers: { "Content-Type": "application/json" },
+                    body: JSON.stringify({ version: "2020-01-01" }),
+                }),
+            ),
+        ).rejects.toMatchObject({
+            status: 409,
+            data: { error: "consent_version_mismatch", current_version: LEGAL_CONSENT_VERSION },
+        });
+
+        // Accepting the current version records consent in D1 and unlocks mutating Live routes.
+        const accepted = await liveConsentPostHandler(
+            makeEvent({
+                url: "https://voicett.liria.me/api/live/consent",
+                method: "POST",
+                headers: { "Content-Type": "application/json" },
+                body: JSON.stringify({ version: LEGAL_CONSENT_VERSION }),
+            }),
+        );
+        expect(accepted.legal_consent.requires_reconsent).toBe(false);
+        expect(accepted.legal_consent.accepted_version).toBe(LEGAL_CONSENT_VERSION);
 
         // Invalid workspace ID fails with 400 before reaching Go.
         await expect(
@@ -386,7 +490,7 @@ describe("Authenticated BFF API route wiring (/api/admin, /api/live, /api/intern
             ),
         ).rejects.toMatchObject({ status: 400 });
 
-        // Valid workspace ID creates OBS session cleanly.
+        // Valid workspace ID creates OBS session cleanly after consent.
         const created = await liveSessionsPostHandler(
             makeEvent({
                 url: "https://voicett.liria.me/api/live/workspaces/ws_0123456789abcdef/sessions",
@@ -467,5 +571,205 @@ describe("Authenticated BFF API route wiring (/api/admin, /api/live, /api/intern
                 }),
             ),
         ).rejects.toMatchObject({ status: 403 });
+    });
+
+    test("/api/admin/bans validates payloads strictly and /api/admin/feedback/[id] deletes Go entry + D1 link", async () => {
+        const { sqlite, db } = openMigratedTestD1();
+        const nowMs = Date.now();
+        sqlite
+            .prepare(
+                "INSERT INTO user (id, name, email, email_verified, created_at, updated_at, discord_id) VALUES (?, ?, ?, 1, ?, ?, ?)",
+            )
+            .run(
+                "u_owner",
+                "Owner",
+                `${OWNER_DISCORD_ID}@users.discord.invalid`,
+                nowMs,
+                nowMs,
+                OWNER_DISCORD_ID,
+            );
+        sqlite
+            .prepare(
+                "INSERT INTO feedback_issues (feedback_id, repo, issue_number, issue_url, issue_title, created_at) VALUES (?, ?, ?, ?, ?, ?)",
+            )
+            .run(
+                42,
+                "liria24/voicett",
+                101,
+                "https://github.com/liria24/voicett/issues/101",
+                "Bug report #42",
+                Math.floor(nowMs / 1000),
+            );
+
+        const env: EnvRecord = {
+            DB: db,
+            OWNER_USER_IDS: OWNER_DISCORD_ID,
+            VOICETT_API_BASE_URL: "https://api.voicett.internal",
+            VOICETT_OIDC: { getToken: async () => "oidc-admin-jwt" },
+        };
+        mockGetRuntimeEnv.mockReturnValue(env);
+        mockRequireAuth.mockResolvedValue({
+            user: { id: "u_owner", name: "Owner", discordId: OWNER_DISCORD_ID },
+        });
+
+        const fetchSpy = vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+            const url = new URL(String(input));
+            const method = (init?.method ?? "GET").toUpperCase();
+            if (url.pathname === "/v1/admin/bans" && method === "GET") {
+                return new Response(
+                    JSON.stringify({
+                        timestamp: "2026-12-31T00:00:00Z",
+                        target_type: "all",
+                        include_expired: false,
+                        total: 0,
+                        items: [],
+                    }),
+                    { status: 200 },
+                );
+            }
+            if (url.pathname === "/v1/admin/bans" && method === "POST") {
+                return new Response(
+                    JSON.stringify({
+                        timestamp: "2026-12-31T00:00:00Z",
+                        item: {
+                            id: 7,
+                            target_type: "discord_user",
+                            subject_key: "du_0123456789abcdef",
+                            scope: "feedback",
+                            reason: "spam",
+                            created_by: "Owner",
+                            created_at: "2026-12-31T00:00:00Z",
+                            expired: false,
+                        },
+                        disconnected_sessions: 0,
+                    }),
+                    { status: 201 },
+                );
+            }
+            if (url.pathname === "/v1/admin/bans/7" && method === "DELETE") {
+                return new Response(JSON.stringify({ deleted: true, id: 7 }), { status: 200 });
+            }
+            if (url.pathname === "/v1/admin/feedback/42" && method === "DELETE") {
+                return new Response(
+                    JSON.stringify({
+                        deleted: true,
+                        id: 42,
+                        counts: { open: 0, resolved: 0, total: 0 },
+                    }),
+                    { status: 200 },
+                );
+            }
+            return new Response("not found", { status: 404 });
+        });
+
+        const makeOwnerEvent = (opts: Parameters<typeof makeEvent>[0]) => {
+            const ev = makeEvent(opts);
+            setVerifiedRequestOwner(ev, { userId: "u_owner", discordId: OWNER_DISCORD_ID });
+            return ev;
+        };
+
+        // GET /api/admin/bans returns a 200 JSON Response with ETag.
+        const listedRes = await adminBansGetHandler(
+            makeOwnerEvent({ url: "https://voicett.liria.me/api/admin/bans" }),
+        );
+        if (!(listedRes instanceof Response)) {
+            throw new Error("Expected Response with ETag from GET /api/admin/bans");
+        }
+        expect(listedRes.status).toBe(200);
+        expect(listedRes.headers.get("etag")).toBeTruthy();
+        const listed = await listedRes.json<{ total: number }>();
+        expect(listed.total).toBe(0);
+
+        // POST /api/admin/bans rejects bad subject_key prefix, >300-char reason, and duration_seconds=0 before reaching Go.
+        await expect(
+            adminBansPostHandler(
+                makeOwnerEvent({
+                    url: "https://voicett.liria.me/api/admin/bans",
+                    method: "POST",
+                    headers: { "Content-Type": "application/json" },
+                    body: JSON.stringify({
+                        target_type: "discord_user",
+                        subject_key: "dg_0123456789abcdef",
+                    }),
+                }),
+            ),
+        ).rejects.toMatchObject({ status: 400, data: { error: "invalid_subject_key" } });
+
+        await expect(
+            adminBansPostHandler(
+                makeOwnerEvent({
+                    url: "https://voicett.liria.me/api/admin/bans",
+                    method: "POST",
+                    headers: { "Content-Type": "application/json" },
+                    body: JSON.stringify({
+                        target_type: "discord_user",
+                        subject_key: "du_0123456789abcdef",
+                        reason: "a".repeat(301),
+                    }),
+                }),
+            ),
+        ).rejects.toMatchObject({ status: 400, data: { error: "invalid_reason" } });
+
+        await expect(
+            adminBansPostHandler(
+                makeOwnerEvent({
+                    url: "https://voicett.liria.me/api/admin/bans",
+                    method: "POST",
+                    headers: { "Content-Type": "application/json" },
+                    body: JSON.stringify({
+                        target_type: "discord_user",
+                        subject_key: "du_0123456789abcdef",
+                        duration_seconds: 0,
+                    }),
+                }),
+            ),
+        ).rejects.toMatchObject({ status: 400, data: { error: "invalid_duration" } });
+
+        // Valid POST and DELETE /api/admin/bans/[id] succeed.
+        const pending: Promise<unknown>[] = [];
+        const created = await adminBansPostHandler(
+            makeOwnerEvent({
+                url: "https://voicett.liria.me/api/admin/bans",
+                method: "POST",
+                headers: { "Content-Type": "application/json" },
+                body: JSON.stringify({
+                    target_type: "discord_user",
+                    subject_key: "du_0123456789abcdef",
+                    scope: "feedback",
+                    reason: "spam",
+                    duration_seconds: 86_400,
+                }),
+                pendingWaitUntil: pending,
+            }),
+        );
+        expect(created).toMatchObject({ item: { id: 7 } });
+
+        const unbanned = await adminBanDeleteHandler(
+            makeOwnerEvent({
+                url: "https://voicett.liria.me/api/admin/bans/7",
+                method: "DELETE",
+                params: { id: "7" },
+                pendingWaitUntil: pending,
+            }),
+        );
+        expect(unbanned).toMatchObject({ deleted: true });
+
+        // DELETE /api/admin/feedback/42 removes Go feedback AND cleans up D1 feedback_issues row.
+        const deletedFb = await adminFeedbackDeleteHandler(
+            makeOwnerEvent({
+                url: "https://voicett.liria.me/api/admin/feedback/42",
+                method: "DELETE",
+                params: { id: "42" },
+                pendingWaitUntil: pending,
+            }),
+        );
+        expect(deletedFb).toMatchObject({ deleted: true });
+        await Promise.all(pending);
+
+        const remainingLinks = sqlite
+            .prepare("SELECT COUNT(*) AS cnt FROM feedback_issues WHERE feedback_id = 42")
+            .get() as { cnt: number };
+        expect(remainingLinks.cnt).toBe(0);
+        expect(fetchSpy).toHaveBeenCalled();
     });
 });

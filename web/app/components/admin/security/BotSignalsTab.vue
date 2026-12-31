@@ -1,5 +1,6 @@
 <script setup lang="ts">
-import type { GoAdminSecurityResponse } from "~~/shared/types/security";
+import type { GoAdminSecurityResponse, GoSecurityRecentEvent } from "~~/shared/types/security";
+import type { ModerationBanTargetType } from "~~/shared/types/voicett";
 import { formatNumber, formatRelativeTime } from "~~/shared/utils/format";
 
 const props = defineProps<{
@@ -11,7 +12,49 @@ const props = defineProps<{
 
 const emit = defineEmits<{
     retry: [];
+    banSubject: [payload: { targetType: ModerationBanTargetType; subjectKey: string }];
 }>();
+
+const PREFIX_TARGET_MAP: Record<
+    string,
+    { targetType: ModerationBanTargetType; shortLabel: string }
+> = {
+    dg_: { targetType: "discord_guild", shortLabel: "Ban guild" },
+    du_: { targetType: "discord_user", shortLabel: "Ban user" },
+    sa_: { targetType: "stream_account", shortLabel: "Ban account" },
+    sc_: { targetType: "stream_source", shortLabel: "Ban channel" },
+    sv_: { targetType: "stream_viewer", shortLabel: "Ban viewer" },
+};
+
+const PSEUDONYMOUS_KEY_RE = /^(dg|du|sa|sc|sv)_[0-9a-f]{16}$/;
+
+interface QuickBanOption {
+    targetType: ModerationBanTargetType;
+    subjectKey: string;
+    label: string;
+}
+
+function quickBanOptionsForEvent(ev: GoSecurityRecentEvent): QuickBanOption[] {
+    const out: QuickBanOption[] = [];
+    const seen = new Set<string>();
+    for (const raw of [ev.actor, ev.target]) {
+        const key = raw?.trim();
+        if (!key || seen.has(key) || !PSEUDONYMOUS_KEY_RE.test(key)) {
+            continue;
+        }
+        const entry = PREFIX_TARGET_MAP[key.slice(0, 3)];
+        if (!entry) {
+            continue;
+        }
+        seen.add(key);
+        out.push({
+            targetType: entry.targetType,
+            subjectKey: key,
+            label: entry.shortLabel,
+        });
+    }
+    return out;
+}
 
 const botCounterRows = computed(() => {
     const c = props.botSecurity?.counters;
@@ -24,6 +67,7 @@ const botCounterRows = computed(() => {
         { label: "HTTP 404 probes", value: formatNumber(c.http_not_found_probes) },
         { label: "DM interactions rejected", value: formatNumber(c.dm_rejected) },
         { label: "Permission denied", value: formatNumber(c.permission_denied) },
+        { label: "Ban blocks", value: formatNumber(c.ban_blocked ?? 0) },
         { label: "/feedback cooldown hits", value: formatNumber(c.feedback_cooldown_hits) },
         { label: "Invalid regex attempts", value: formatNumber(c.dict_invalid_regex) },
         { label: "Dictionary mutations", value: formatNumber(c.dict_mutations) },
@@ -72,8 +116,8 @@ const recentBotEvents = computed(() => (props.botSecurity?.recent_events ?? []).
                 <AdminTable>
                     <thead>
                         <tr>
-                            <th class="pr-4">Counter (since boot)</th>
-                            <th class="text-right">Value</th>
+                            <th scope="col" class="pr-4">Counter (since boot)</th>
+                            <th scope="col" class="text-right">Value</th>
                         </tr>
                     </thead>
                     <tbody>
@@ -125,11 +169,33 @@ const recentBotEvents = computed(() => (props.botSecurity?.recent_events ?? []).
                                 {{ formatRelativeTime(ev.timestamp, snapshotNowMs) }}
                             </span>
                         </div>
-                        <p
-                            class="font-id mt-0.5 truncate text-[12px]/4 text-neutral-500 dark:text-neutral-400"
-                        >
-                            {{ [ev.target, ev.actor, ev.detail].filter(Boolean).join(" · ") }}
-                        </p>
+                        <div class="mt-0.5 flex flex-wrap items-center justify-between gap-2">
+                            <p
+                                class="font-id min-w-0 flex-1 truncate text-[12px]/4 text-neutral-500 dark:text-neutral-400"
+                            >
+                                {{ [ev.target, ev.actor, ev.detail].filter(Boolean).join(" · ") }}
+                            </p>
+                            <div
+                                v-if="quickBanOptionsForEvent(ev).length > 0"
+                                class="flex shrink-0 items-center gap-1.5"
+                            >
+                                <UButton
+                                    v-for="opt in quickBanOptionsForEvent(ev)"
+                                    :key="opt.subjectKey"
+                                    color="neutral"
+                                    variant="outline"
+                                    size="xs"
+                                    :label="opt.label"
+                                    :aria-label="`${opt.label} ${opt.subjectKey}`"
+                                    @click="
+                                        emit('banSubject', {
+                                            targetType: opt.targetType,
+                                            subjectKey: opt.subjectKey,
+                                        })
+                                    "
+                                />
+                            </div>
+                        </div>
                     </li>
                 </ul>
             </div>

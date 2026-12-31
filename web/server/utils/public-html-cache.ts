@@ -1,4 +1,10 @@
-import { changelogHtmlCacheUrl, getEdgeCache, uptimeHtmlCacheUrl } from "./edge-cache";
+import {
+    changelogHtmlCacheUrl,
+    getEdgeCache,
+    privacyHtmlCacheUrl,
+    termsHtmlCacheUrl,
+    uptimeHtmlCacheUrl,
+} from "./edge-cache";
 import { extractPathnameFast } from "./security/request";
 
 export const PUBLIC_HTML_VARY = "Accept-Language, Cookie";
@@ -50,7 +56,7 @@ export function resolvePublicEdgeCache(options?: {
 }
 
 export interface PublicHtmlCacheRouteSpec {
-    kind: "uptime" | "changelog";
+    kind: "uptime" | "changelog" | "terms" | "privacy";
     headerPrefix: string;
     defaultClientCc: string;
     minTtlSec: number;
@@ -80,6 +86,26 @@ export const PUBLIC_HTML_CACHE_ROUTES: readonly PublicHtmlCacheRouteSpec[] = [
         cacheUrl: changelogHtmlCacheUrl,
         isCacheableUrl: (url) => isCacheablePublicHtmlUrl(url, "/changelog"),
         isCacheableResponse: (res) => isCacheablePublicHtmlResponse(res, "x-changelog-cache"),
+    },
+    {
+        kind: "terms",
+        headerPrefix: "x-terms",
+        defaultClientCc: "public, max-age=300, s-maxage=3600, stale-while-revalidate=86400",
+        minTtlSec: 300,
+        maxTtlSec: 3600,
+        cacheUrl: termsHtmlCacheUrl,
+        isCacheableUrl: (url) => isCacheablePublicHtmlUrl(url, "/terms"),
+        isCacheableResponse: (res) => isCacheablePublicHtmlResponse(res, "x-terms-cache"),
+    },
+    {
+        kind: "privacy",
+        headerPrefix: "x-privacy",
+        defaultClientCc: "public, max-age=300, s-maxage=3600, stale-while-revalidate=86400",
+        minTtlSec: 300,
+        maxTtlSec: 3600,
+        cacheUrl: privacyHtmlCacheUrl,
+        isCacheableUrl: (url) => isCacheablePublicHtmlUrl(url, "/privacy"),
+        isCacheableResponse: (res) => isCacheablePublicHtmlResponse(res, "x-privacy-cache"),
     },
 ];
 

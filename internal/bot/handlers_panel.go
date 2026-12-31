@@ -111,6 +111,10 @@ func (b *Bot) handleComponent(e *events.ComponentInteractionCreate) {
 	if !ok {
 		return
 	}
+	if customID != ttsui.CustomIDJoinOpenHelp && b.checkDiscordInteractionBan(e.GuildID(), e.User().ID, store.BanScopeTTS, "component") {
+		b.replyComponentEphemeral(e, i18n.Catalog(loc).ErrAccessRestricted)
+		return
+	}
 	b.componentRouter.DispatchComponent(customID, e)
 }
 
@@ -119,6 +123,16 @@ func (b *Bot) handleModalSubmit(e *events.ModalSubmitInteractionCreate) {
 	if err := guildguard.RequireGuild(e.GuildID()); err != nil {
 		b.recordDMRejected(e.User().ID, "modal")
 		_ = e.CreateMessage(discord.NewMessageCreate().WithContent(i18n.Catalog(loc).ErrGuildOnly).WithEphemeral(true))
+		return
+	}
+	scope := store.BanScopeTTS
+	surface := "modal"
+	if e.Data.CustomID == ttsui.CustomIDModalFeedback {
+		scope = store.BanScopeFeedback
+		surface = "modal_feedback"
+	}
+	if b.checkDiscordInteractionBan(e.GuildID(), e.User().ID, scope, surface) {
+		b.replyModalEphemeral(e, i18n.Catalog(loc).ErrAccessRestricted)
 		return
 	}
 	b.componentRouter.DispatchModal(e.Data.CustomID, e)
@@ -289,7 +303,7 @@ func (b *Bot) renderChangelogCard(e *events.ComponentInteractionCreate, page int
 
 func (b *Bot) handleJoinOpenHelp(e *events.ComponentInteractionCreate) {
 	loc := i18n.ResolveUserLocale(e.Locale())
-	_ = e.CreateMessage(ttsui.BuildHelpMessage(loc, botAvatarURL(e.Client())))
+	_ = e.CreateMessage(ttsui.BuildHelpMessage(loc, botAvatarURL(e.Client()), b.helpLegalLinks()))
 }
 
 func (b *Bot) buildVoicevoxSpeakerSelectOptions(loc i18n.Locale, currentStyleID int) ([]discord.StringSelectMenuOption, string, int) {

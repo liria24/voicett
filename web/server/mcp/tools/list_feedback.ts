@@ -9,7 +9,7 @@ import { getRuntimeEnv } from "../../utils/runtime-env";
 export default defineMcpTool({
     title: "List User Feedback",
     description:
-        "List Discord /feedback submissions (bug reports, feature requests, other) with open/resolved/total counts, linked GitHub issues, and indirect prompt injection risk flags.",
+        "List Discord /feedback submissions (bug reports, feature requests, other) with pseudonymized guild_key/user_key identifiers, open/resolved/total counts, linked GitHub issues, and indirect prompt injection risk flags.",
     input: z.object({
         status: z
             .enum(["open", "resolved", "all"])

@@ -32,6 +32,7 @@ type Counters struct {
 	HTTPAuthFailures     int64 `json:"http_auth_failures"`
 	HTTPStaticBearerUses int64 `json:"http_static_bearer_uses"`
 	HTTPNotFoundProbes   int64 `json:"http_not_found_probes"`
+	BanBlocked           int64 `json:"ban_blocked"`
 }
 
 // Event represents one privacy-safe security signal stored in the bounded ring buffer.
@@ -110,6 +111,7 @@ type Tracker struct {
 	httpAuthFailures     atomic.Int64
 	httpStaticBearerUses atomic.Int64
 	httpNotFoundProbes   atomic.Int64
+	banBlocked           atomic.Int64
 	latestFeedbackID     atomic.Int64
 
 	lastAuthPushNs         atomic.Int64
@@ -118,6 +120,7 @@ type Tracker struct {
 	lastTTSErrPushNs       atomic.Int64
 	lastDMPushNs           atomic.Int64
 	lastPermPushNs         atomic.Int64
+	lastBanPushNs          atomic.Int64
 
 	mu        sync.RWMutex
 	bootID    string
@@ -146,6 +149,7 @@ func NewTracker(nowFn func() time.Time) *Tracker {
 		&tr.lastTTSErrPushNs,
 		&tr.lastDMPushNs,
 		&tr.lastPermPushNs,
+		&tr.lastBanPushNs,
 	} {
 		ts.Store(throttleUnset)
 	}
@@ -296,6 +300,13 @@ func (t *Tracker) RecordHTTPNotFoundProbe(path string) {
 	t.recordSignal(&t.httpNotFoundProbes, &t.lastProbePushNs, "http_not_found", sanitizePath(path), "", "not_found", true, true)
 }
 
+func (t *Tracker) RecordBanBlocked(targetType, subjectKey, detail string) {
+	if t == nil {
+		return
+	}
+	t.recordSignal(&t.banBlocked, &t.lastBanPushNs, "ban_blocked", targetType, subjectKey, detail, false, false)
+}
+
 // Snapshot returns current cumulative counters and recent events ordered newest-first.
 func (t *Tracker) Snapshot() Snapshot {
 	if t == nil {
@@ -359,6 +370,7 @@ func (t *Tracker) Snapshot() Snapshot {
 			HTTPAuthFailures:     t.httpAuthFailures.Load(),
 			HTTPStaticBearerUses: t.httpStaticBearerUses.Load(),
 			HTTPNotFoundProbes:   t.httpNotFoundProbes.Load(),
+			BanBlocked:           t.banBlocked.Load(),
 		},
 		RecentEvents: events,
 	}

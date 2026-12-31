@@ -2,6 +2,7 @@
 import { t } from "vite-hub/i18n";
 import type {
     LiveBinding,
+    LiveConsentAcceptResponse,
     LiveDictEntry,
     LiveLocale,
     LiveMeResponse,
@@ -52,6 +53,8 @@ const busy = computed(() => inFlightCount.value > 0);
 const notice = ref<string | null>(null);
 const errorMessage = ref<string | null>(null);
 const confirmDeleteWorkspace = ref(false);
+const consentBusy = ref(false);
+const consentError = ref<string | null>(null);
 
 const profile = ref<LiveMeResponse | null>(null);
 const workspaces = ref<LiveWorkspace[]>([]);
@@ -74,6 +77,9 @@ let detailsSeq = 0;
 
 const activeWorkspace = computed(
     () => workspaces.value.find((w) => w.workspace_id === activeWorkspaceId.value) ?? null,
+);
+const requiresLegalReconsent = computed(
+    () => !loading.value && profile.value?.legal_consent.requires_reconsent === true,
 );
 
 const queryLinkError = computed<string | null>(() => {
@@ -119,11 +125,54 @@ function extractHttpStatus(err: unknown): number | null {
     return null;
 }
 
+function extractErrorCode(err: unknown): string {
+    if (!err || typeof err !== "object") {
+        return "";
+    }
+    const rec = err as Record<string, unknown>;
+    const data = rec.data;
+    if (data && typeof data === "object") {
+        const nested = data as Record<string, unknown>;
+        if (typeof nested.error === "string") {
+            return nested.error;
+        }
+        const nestedData = nested.data;
+        if (nestedData && typeof nestedData === "object") {
+            const innerErr = (nestedData as Record<string, unknown>).error;
+            if (typeof innerErr === "string") {
+                return innerErr;
+            }
+        }
+    }
+    return "";
+}
+
 async function handleLiveApiError(err: unknown, fallbackMessage: string): Promise<void> {
-    if (extractHttpStatus(err) === 401) {
+    const status = extractHttpStatus(err);
+    if (status === 401) {
         transientObsTokens.value = {};
         setError(t`セッションの有効期限が切れました。再度ログインしてください。`);
         await navigateTo("/live/login?error=session_expired", { replace: true });
+        return;
+    }
+    const errorCode = extractErrorCode(err);
+    if (status === 403 && errorCode === "account_suspended") {
+        transientObsTokens.value = {};
+        setError(
+            t`このアカウントまたは対象チャンネルは現在ご利用が制限されています。お心当たりがない場合はサポートまでお問い合わせください。`,
+        );
+        return;
+    }
+    if (status === 403 && errorCode === "legal_reconsent_required") {
+        consentError.value = null;
+        try {
+            profile.value = await $fetch<LiveMeResponse>("/api/live/me");
+        } catch {
+            // Fall through to generic notice if /api/live/me refresh also fails.
+        }
+        setError(
+            t`利用規約・プライバシーポリシーの改定内容をご確認のうえ、同意後に操作してください。`,
+        );
         return;
     }
     setError(fallbackMessage);
@@ -547,12 +596,55 @@ async function removeDictEntry(entryId: number): Promise<void> {
     );
 }
 
+async function acceptLegalConsent(version: string): Promise<void> {
+    if (consentBusy.value) {
+        return;
+    }
+    consentBusy.value = true;
+    consentError.value = null;
+    try {
+        const res = await $fetch<LiveConsentAcceptResponse>("/api/live/consent", {
+            method: "POST",
+            body: { version },
+        });
+        if (profile.value) {
+            profile.value = {
+                ...profile.value,
+                legal_consent: res.legal_consent,
+            };
+        }
+        setNotice(t`改定後の利用規約・プライバシーポリシーへの同意を記録しました。`);
+    } catch (err) {
+        const status = extractHttpStatus(err);
+        if (status === 401) {
+            await handleLiveApiError(
+                err,
+                t`セッションの有効期限が切れました。再度ログインしてください。`,
+            );
+            return;
+        }
+        if (status === 409 && extractErrorCode(err) === "consent_version_mismatch") {
+            consentError.value = t`より新しい改定が公開されました。ページを再読み込みしてご確認ください。`;
+            return;
+        }
+        consentError.value = t`同意の記録に失敗しました。時間をおいてもう一度お試しください。`;
+    } finally {
+        consentBusy.value = false;
+    }
+}
+
 async function handleSignOut(): Promise<void> {
+    if (consentBusy.value) {
+        return;
+    }
+    consentBusy.value = true;
     transientObsTokens.value = {};
     try {
         await signOut({ redirectTo: "/live/login" });
     } catch {
         setError(t`ログアウト処理に失敗しました。ページを再読み込みしてください。`);
+    } finally {
+        consentBusy.value = false;
     }
 }
 </script>
@@ -744,6 +836,17 @@ async function handleSignOut(): Promise<void> {
                     </div>
                 </template>
             </main>
+
+            <PublicPageFooter active-page="live" />
         </div>
+
+        <PublicLiveLegalReconsentModal
+            :open="requiresLegalReconsent"
+            :locale="locale"
+            :busy="consentBusy"
+            :error-message="consentError"
+            @accept="acceptLegalConsent"
+            @sign-out="handleSignOut"
+        />
     </div>
 </template>

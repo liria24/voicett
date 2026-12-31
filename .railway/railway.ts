@@ -49,6 +49,7 @@ function buildBotVariables(isStaging: boolean) {
         PREWARM_ON_TYPING: preserve(),
         PUBLIC_BASE_URL: preserve(),
         WEB_SYNC_SIGNING_PRIVATE_KEY: preserve(),
+        PRIVACY_HMAC_KEY: preserve(),
     };
     if (!isStaging) {
         return base;

@@ -4,6 +4,7 @@ var messagesEN = Messages{
 	Locale: LocaleEN,
 
 	ErrGuildOnly:         "This command can only be used inside a server.",
+	ErrAccessRestricted:  "Access to this feature is currently restricted for this account or server. Please check our Terms of Service via `/help`.",
 	ErrManageRequired:    "⛔ You need the \"Manage Server\" permission to change server defaults.",
 	ErrDictPerm:          "⛔ You need the \"Manage Server\" permission to edit the dictionary.",
 	ErrDictRegexPerm:     "⛔ You need the \"Manage Server\" permission to remove regex rules.",
@@ -104,6 +105,8 @@ var messagesEN = Messages{
 		"• **HTS Voice \"Mei\" & \"Takumi\"**: Copyright (c) 2009-2018 MMDAgent Project Team, Nagoya Institute of Technology — **CC BY 3.0** (https://creativecommons.org/licenses/by/3.0/)\n" +
 		"• **Chibi-TTS / Chibi-Yomi**: Simulacra Inc. — **Apache-2.0** (https://github.com/simulacra-inc/chibi-runtime)\n" +
 		"• **VOICEVOX**: Please include character credits (e.g. `VOICEVOX:ずんだもん`) when required by each character's terms. See `THIRD_PARTY_NOTICES.md` in the repository for full notices.",
+	HelpLinkTerms:   "Terms of Service",
+	HelpLinkPrivacy: "Privacy Policy",
 
 	VoiceCardTitle:           "### 🎛️ Voice Settings",
 	VoiceAutoAssignedSuffix:  " (Auto-assigned)",
@@ -289,7 +292,7 @@ var messagesEN = Messages{
 	FeedbackCatOtherDesc:   "General thoughts or questions",
 	FeedbackMessageLabel:   "Details",
 	FeedbackMessagePH:      "Describe steps to reproduce or your idea (Markdown: **bold**, - list, `code`)",
-	FeedbackMessageDescFmt: "Supports Markdown formatting (up to %d characters)",
+	FeedbackMessageDescFmt: "Max %d chars. Avoid personal info/secrets; may be summarized anonymously for issue tracking.",
 	FeedbackErrSendFailed:  "❌ Could not send feedback. Please try again later.",
 	FeedbackErrMinLenFmt:   "⚠️ Please enter at least %d characters.",
 	FeedbackErrMaxLenFmt:   "⚠️ Please keep your message within %d characters.",

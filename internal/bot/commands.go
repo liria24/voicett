@@ -38,11 +38,30 @@ func (b *Bot) handleCommand(e *events.ApplicationCommandInteractionCreate) {
 		return
 	}
 
-	switch data.CommandName() {
+	cmdName := data.CommandName()
+	switch cmdName {
+	case "help":
+		_ = e.CreateMessage(ttsui.BuildHelpMessage(loc, botAvatarURL(e.Client()), b.helpLegalLinks()))
+		return
+	case "feedback":
+		if b.checkDiscordInteractionBan(e.GuildID(), e.User().ID, store.BanScopeFeedback, "slash_feedback") {
+			b.replyEphemeral(e, i18n.Catalog(loc).ErrAccessRestricted)
+			return
+		}
+		b.handleFeedbackCommand(e, loc)
+		return
+	}
+
+	if b.checkDiscordInteractionBan(e.GuildID(), e.User().ID, store.BanScopeTTS, "slash_"+cmdName) {
+		b.replyEphemeral(e, i18n.Catalog(loc).ErrAccessRestricted)
+		return
+	}
+
+	switch cmdName {
 	case "join":
 		b.handleJoinCommand(e, data, loc)
 	case "leave", "skip":
-		b.handleSimpleCommand(e, data, data.CommandName(), loc)
+		b.handleSimpleCommand(e, data, cmdName, loc)
 	case "voice":
 		b.handleVoiceCommand(e, data, loc)
 	case "dict":
@@ -51,10 +70,6 @@ func (b *Bot) handleCommand(e *events.ApplicationCommandInteractionCreate) {
 		b.handleSettingsCommand(e, data, loc)
 	case "profile":
 		b.handleProfileCommand(e)
-	case "feedback":
-		b.handleFeedbackCommand(e, loc)
-	case "help":
-		_ = e.CreateMessage(ttsui.BuildHelpMessage(loc, botAvatarURL(e.Client())))
 	}
 }
 
@@ -509,14 +524,16 @@ func (b *Bot) saveDictEntry(ctx context.Context, loc i18n.Locale, guildID, userI
 		CreatedBy:   userID,
 	}
 	if _, err := speech.ValidateAndCompileDictEntry(draft); err != nil {
+		guildKey := b.pseudonymizeDiscordGuild(guildID)
+		userKey := b.pseudonymizeDiscordUser(userID)
 		switch {
 		case errors.Is(err, speech.ErrDictRegexEmptyMatch):
-			b.security.RecordDictInvalidRegex(guildID, userID)
-			b.logger.Debug("rejected empty-matching dict regex", slog.String("guild_id", guildID), slog.String("user_id", userID), slog.Any("err", err))
+			b.security.RecordDictInvalidRegex(guildKey, userKey)
+			b.logger.Debug("rejected empty-matching dict regex", slog.String("guild_key", guildKey), slog.Any("err", err))
 			return store.DictEntry{}, errors.New(m.DictErrRegexEmptyMatch)
 		case errors.Is(err, speech.ErrInvalidRegex):
-			b.security.RecordDictInvalidRegex(guildID, userID)
-			b.logger.Debug("rejected invalid dict regex", slog.String("guild_id", guildID), slog.String("user_id", userID), slog.Any("err", err))
+			b.security.RecordDictInvalidRegex(guildKey, userKey)
+			b.logger.Debug("rejected invalid dict regex", slog.String("guild_key", guildKey), slog.Any("err", err))
 			return store.DictEntry{}, errors.New(m.DictErrRegexInvalid)
 		case errors.Is(err, speech.ErrDictPatternEmpty):
 			return store.DictEntry{}, errors.New(m.DictErrPatternEmpty)
@@ -525,7 +542,7 @@ func (b *Bot) saveDictEntry(ctx context.Context, loc i18n.Locale, guildID, userI
 		case errors.Is(err, speech.ErrDictReplacementTooLong):
 			return store.DictEntry{}, fmt.Errorf(m.DictErrReplacementLongFmt, speech.MaxDictReplacementRunes)
 		default:
-			b.logger.Debug("rejected invalid dict entry", slog.String("guild_id", guildID), slog.String("user_id", userID), slog.Any("err", err))
+			b.logger.Debug("rejected invalid dict entry", slog.String("guild_key", guildKey), slog.Any("err", err))
 			return store.DictEntry{}, errors.New(m.ErrGenericSave)
 		}
 	}
@@ -561,11 +578,11 @@ func (b *Bot) saveDictEntry(ctx context.Context, loc i18n.Locale, guildID, userI
 		return store.DictEntry{}, errors.New(m.ErrGenericSave)
 	}
 	b.dictCache.Invalidate(guildID)
-	b.security.RecordDictMutation(guildID, userID, "add")
+	b.security.RecordDictMutation(b.pseudonymizeDiscordGuild(guildID), "", "add")
 	return saved, nil
 }
 
-func (b *Bot) removeDictEntry(ctx context.Context, guildID, userID string, id int64) (bool, error) {
+func (b *Bot) removeDictEntry(ctx context.Context, guildID, _ string, id int64) (bool, error) {
 	if err := b.requireStore(); err != nil {
 		return false, err
 	}
@@ -577,7 +594,7 @@ func (b *Bot) removeDictEntry(ctx context.Context, guildID, userID string, id in
 		return false, nil
 	}
 	b.dictCache.Invalidate(guildID)
-	b.security.RecordDictMutation(guildID, userID, "remove")
+	b.security.RecordDictMutation(b.pseudonymizeDiscordGuild(guildID), "", "remove")
 	return true, nil
 }
 

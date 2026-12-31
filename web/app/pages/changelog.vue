@@ -230,28 +230,19 @@ const filteredItems = computed(() => {
                         />
                     </div>
                 </section>
-
-                <footer
-                    class="mt-10 flex flex-wrap items-baseline justify-between gap-4 border-t border-(--pub-rule) pt-4 text-[13px] text-(--pub-ink-muted)"
-                >
-                    <span>voicett</span>
-                    <div class="flex items-baseline gap-5">
-                        <a
-                            :href="atomHref"
-                            type="application/atom+xml"
-                            class="border-b border-transparent pb-0.5 transition-colors duration-150 hover:border-(--pub-rule-strong) hover:text-(--pub-ink) focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-(--pub-ring)"
-                        >
-                            Atom
-                        </a>
-                        <a
-                            href="/uptime"
-                            class="border-b border-transparent pb-0.5 transition-colors duration-150 hover:border-(--pub-rule-strong) hover:text-(--pub-ink) focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-(--pub-ring)"
-                        >
-                            {{ t`稼働状況を見る` }}
-                        </a>
-                    </div>
-                </footer>
             </main>
+
+            <PublicPageFooter active-page="changelog">
+                <template #links>
+                    <a
+                        :href="atomHref"
+                        type="application/atom+xml"
+                        class="border-b border-transparent pb-0.5 transition-colors duration-150 hover:border-(--pub-rule-strong) hover:text-(--pub-ink) focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-(--pub-ring)"
+                    >
+                        Atom
+                    </a>
+                </template>
+            </PublicPageFooter>
         </div>
     </div>
 </template>

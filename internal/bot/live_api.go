@@ -34,6 +34,8 @@ var (
 	ErrLiveBadRequest = errors.New("live bad request")
 	// ErrLiveForbidden maps ownership / cross-tenant / scope violations to HTTP 403.
 	ErrLiveForbidden = errors.New("live forbidden")
+	// ErrLiveBanned maps moderated / suspended stream accounts or channels to HTTP 403 account_suspended.
+	ErrLiveBanned = errors.New("live account suspended")
 	// ErrLiveNotFound maps missing Live resources to HTTP 404.
 	ErrLiveNotFound = errors.New("live not found")
 	// ErrLiveConflict maps Live resource caps or conflicts to HTTP 409.
@@ -361,6 +363,10 @@ func validateSpeakerMode(mode string) (string, error) {
 }
 
 func (b *Bot) loadOwnedWorkspace(ctx context.Context, actor oidc.LiveActorClaims, workspaceID string) (store.Workspace, error) {
+	return b.loadOwnedWorkspaceWithPolicy(ctx, actor, workspaceID, false)
+}
+
+func (b *Bot) loadOwnedWorkspaceWithPolicy(ctx context.Context, actor oidc.LiveActorClaims, workspaceID string, allowSuspended bool) (store.Workspace, error) {
 	if b == nil || b.store == nil {
 		return store.Workspace{}, errors.New("store is not configured")
 	}
@@ -368,6 +374,12 @@ func (b *Bot) loadOwnedWorkspace(ctx context.Context, actor oidc.LiveActorClaims
 	wsID := strings.TrimSpace(workspaceID)
 	if sub == "" || wsID == "" || strings.HasPrefix(wsID, store.DiscordWorkspacePrefix) {
 		return store.Workspace{}, ErrLiveForbidden
+	}
+	if !allowSuspended {
+		if banned, key := b.isStreamAccountBanned(sub); banned {
+			b.security.RecordBanBlocked(store.SubjectTypeStreamAccount, key, "live_api")
+			return store.Workspace{}, ErrLiveBanned
+		}
 	}
 	if actor.WorkspaceID != "" && actor.WorkspaceID != wsID {
 		return store.Workspace{}, ErrLiveForbidden
@@ -393,6 +405,10 @@ func (b *Bot) LiveListWorkspaces(ctx context.Context, actor oidc.LiveActorClaims
 	sub := strings.TrimSpace(actor.Subject)
 	if sub == "" {
 		return nil, ErrLiveForbidden
+	}
+	if banned, key := b.isStreamAccountBanned(sub); banned {
+		b.security.RecordBanBlocked(store.SubjectTypeStreamAccount, key, "live_list")
+		return nil, ErrLiveBanned
 	}
 	rows, err := b.store.ListWorkspacesByOwner(ctx, sub)
 	if err != nil {
@@ -431,6 +447,10 @@ func (b *Bot) LiveCreateWorkspace(ctx context.Context, actor oidc.LiveActorClaim
 	sub := strings.TrimSpace(actor.Subject)
 	if sub == "" || actor.WorkspaceID != "" {
 		return LiveWorkspaceDTO{}, ErrLiveForbidden
+	}
+	if banned, key := b.isStreamAccountBanned(sub); banned {
+		b.security.RecordBanBlocked(store.SubjectTypeStreamAccount, key, "live_create")
+		return LiveWorkspaceDTO{}, ErrLiveBanned
 	}
 
 	kind := strings.ToLower(strings.TrimSpace(req.Kind))
@@ -532,8 +552,9 @@ func (b *Bot) LiveUpdateWorkspace(ctx context.Context, actor oidc.LiveActorClaim
 }
 
 // LiveDeleteWorkspace removes an owned workspace from SQLite FIRST (#7) and then tears down all active OBS sessions and chat sources.
+// Authenticated owners are always allowed to self-delete their own workspace even while suspended (Terms/Privacy opt-out guarantee).
 func (b *Bot) LiveDeleteWorkspace(ctx context.Context, actor oidc.LiveActorClaims, workspaceID string) (map[string]any, error) {
-	ws, err := b.loadOwnedWorkspace(ctx, actor, workspaceID)
+	ws, err := b.loadOwnedWorkspaceWithPolicy(ctx, actor, workspaceID, true)
 	if err != nil {
 		return nil, err
 	}
@@ -793,6 +814,12 @@ func (b *Bot) LiveUpsertBinding(ctx context.Context, actor oidc.LiveActorClaims,
 	}
 	if platform == "youtube" && role == "source" && !liveYouTubeChannelIDRe.MatchString(externalID) && !liveYouTubeVideoIDRe.MatchString(externalID) {
 		return LiveBindingDTO{}, fmt.Errorf("%w: youtube source external_id must be a UC channel ID or 11-char video ID", ErrLiveBadRequest)
+	}
+	if role == "source" && (platform == "twitch" || platform == "youtube") {
+		if banned, key := b.isStreamSourceBanned(platform, externalID); banned {
+			b.security.RecordBanBlocked(store.SubjectTypeStreamSource, key, "live_binding")
+			return LiveBindingDTO{}, ErrLiveBanned
+		}
 	}
 	cfgJSON, err := validateJSONObject(req.ConfigJSON, maxLiveBindingConfigBytes, "config_json")
 	if err != nil {

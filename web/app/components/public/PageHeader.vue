@@ -4,7 +4,7 @@ import type { PublicLocale } from "~~/shared/constants/i18n";
 
 const props = withDefaults(
     defineProps<{
-        activePage?: "uptime" | "changelog" | "live";
+        activePage?: "uptime" | "changelog" | "live" | "terms" | "privacy";
         actionHref?: string;
         actionLabel?: string;
         actionExternal?: boolean;
