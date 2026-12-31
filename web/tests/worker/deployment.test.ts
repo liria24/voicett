@@ -87,6 +87,9 @@ test.runIf(process.env.VOICETT_TEST_BUILT_WORKER === "true")(
         expect(
             existsSync(resolve(migrationsDir, "0011_security_alerts_and_incident_triage.sql")),
         ).toBe(true);
+        expect(existsSync(resolve(migrationsDir, "0013_auth_oauth_columns_and_indexes.sql"))).toBe(
+            true,
+        );
         expect(parsed.routes).toEqual([{ pattern: "voicett.liria.me", custom_domain: true }]);
         expect(parsed.workers_dev).toBe(false);
         expect(parsed.preview_urls).toBe(true);
