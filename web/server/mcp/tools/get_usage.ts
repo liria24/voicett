@@ -12,7 +12,7 @@ import {
 export default defineMcpTool({
     title: "Get Usage Metrics",
     description:
-        "Fetch TTS request/latency/memory time-series buckets, top active Discord guilds, and optional daily activity history.",
+        "Fetch TTS request/latency/memory time-series buckets, top active Discord guilds (pseudonymized with guild_key; no guild names or raw IDs), and optional daily activity history.",
     input: z.object({
         range: z
             .enum(["24h", "7d", "30d"])

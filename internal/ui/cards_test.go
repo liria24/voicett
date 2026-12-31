@@ -56,6 +56,10 @@ func TestCardsRespectDiscordV2LimitsAllLocales(t *testing.T) {
 	for _, loc := range []i18n.Locale{i18n.LocaleJA, i18n.LocaleEN} {
 		cards := [][]discord.LayoutComponent{
 			BuildHelpComponents(loc, "https://example.com/a.png"),
+			BuildHelpComponents(loc, "https://example.com/a.png", HelpLinks{
+				TermsURL:   "https://voicett.liria.me/terms",
+				PrivacyURL: "https://voicett.liria.me/privacy",
+			}),
 			BuildJoinPanelComponents(loc, 1, 2, cfg, "https://example.com/a.png", nil),
 			BuildJoinPanelComponents(loc, 1, 2, cfg, "https://example.com/a.png", notice),
 			BuildChangelogCard(loc, nil, 0, "https://voicett.liria.me/changelog"),

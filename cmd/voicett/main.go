@@ -217,6 +217,11 @@ func buildServerHandlers(voiceBot *bot.Bot) server.Handlers {
 
 		AdminFeedbackList:   adapt2(voiceBot.AdminListFeedback),
 		AdminFeedbackUpdate: adapt2(voiceBot.AdminUpdateFeedbackStatus),
+		AdminFeedbackDelete: adapt1(voiceBot.AdminDeleteFeedback),
+
+		AdminBansList:   adapt2(voiceBot.AdminListBans),
+		AdminBansCreate: adaptJSON0(voiceBot.AdminCreateBan),
+		AdminBansDelete: adapt1(voiceBot.AdminDeleteBan),
 
 		AdminChangelogList:         adapt2(voiceBot.AdminListChangelog),
 		AdminChangelogCreate:       adaptJSON0(voiceBot.AdminCreateChangelog),
@@ -334,9 +339,12 @@ func adaptJSON3[A, B, C, Req, Res any](fn func(context.Context, A, B, C, Req) (R
 
 func mapBotAdminError(err error) error {
 	switch {
+	case errors.Is(err, bot.ErrLiveBanned):
+		return cleanServerError{sentinel: server.ErrAccountSuspended, message: "access restricted"}
 	case errors.Is(err, bot.ErrLiveForbidden):
 		return cleanServerError{sentinel: server.ErrForbidden, message: "access denied"}
 	case errors.Is(err, bot.ErrFeedbackNotFound),
+		errors.Is(err, bot.ErrBanNotFound),
 		errors.Is(err, bot.ErrChangelogNotFound),
 		errors.Is(err, bot.ErrFeatureFlagNotFound),
 		errors.Is(err, bot.ErrLiveNotFound):
@@ -349,6 +357,7 @@ func mapBotAdminError(err error) error {
 	case errors.Is(err, bot.ErrOfficialServerUnavailable):
 		return cleanServerError{sentinel: server.ErrServiceUnavailable, message: err.Error()}
 	case errors.Is(err, bot.ErrInvalidFeedbackStatus),
+		errors.Is(err, bot.ErrBanBadRequest),
 		errors.Is(err, bot.ErrChangelogBadRequest),
 		errors.Is(err, bot.ErrOfficialServerBadRequest),
 		errors.Is(err, bot.ErrPresenceBadRequest),

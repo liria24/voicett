@@ -355,3 +355,110 @@ func TestAdminChangelogSyncDraftFailureAndOfficialServerRoutes(t *testing.T) {
 		t.Fatalf("POST official-server/test-review expected 200 & called & ok=true, got %d (%v) body=%s", rec.Code, testReviewed, rec.Body.String())
 	}
 }
+
+func TestAdminBansAndFeedbackDeleteEndpoints(t *testing.T) {
+	t.Parallel()
+	var (
+		draining  atomic.Bool
+		listCalls atomic.Int32
+		deletedID int64
+	)
+	srv := NewServer(Config{
+		OIDCVerifier: stubVerifier{validToken: "oidc-jwt"},
+		HealthMetaProvider: func() HealthMeta {
+			return HealthMeta{Draining: draining.Load()}
+		},
+	}, nil, nil)
+	srv.SetHandlers(Handlers{
+		AdminBansList: func(_ context.Context, targetType string, includeExpired bool) (any, error) {
+			return map[string]any{
+				"rev":             listCalls.Add(1),
+				"target_type":     targetType,
+				"include_expired": includeExpired,
+			}, nil
+		},
+		AdminBansCreate: func(_ context.Context, body []byte) (any, error) {
+			if strings.Contains(string(body), "invalid") {
+				return nil, ErrBadRequest
+			}
+			return map[string]any{"created": true}, nil
+		},
+		AdminBansDelete: func(_ context.Context, id int64) (any, error) {
+			if id == 999 {
+				return nil, ErrNotFound
+			}
+			return map[string]any{"deleted": true, "id": id}, nil
+		},
+		AdminFeedbackDelete: func(_ context.Context, id int64) (any, error) {
+			if id == 404 {
+				return nil, ErrNotFound
+			}
+			deletedID = id
+			return map[string]any{"deleted": true, "id": id}, nil
+		},
+	})
+
+	// Unauthenticated requests are rejected.
+	if rec := doTestReq(srv, http.MethodGet, "/v1/admin/bans", "", ""); rec.Code != http.StatusUnauthorized {
+		t.Fatalf("GET /v1/admin/bans unauth expected 401, got %d", rec.Code)
+	}
+
+	// Invalid target_type must be rejected with 400 BEFORE hitting handler/snapCache.
+	if rec := doTestReq(srv, http.MethodGet, "/v1/admin/bans?target_type=bogus", "oidc-jwt", ""); rec.Code != http.StatusBadRequest {
+		t.Fatalf("GET /v1/admin/bans invalid target_type expected 400, got %d", rec.Code)
+	}
+	if listCalls.Load() != 0 {
+		t.Fatalf("invalid target_type must not invoke AdminBansList, got %d calls", listCalls.Load())
+	}
+
+	// Valid GET is cached; POST invalidates cache.
+	if r1 := getRev(t, srv, "/v1/admin/bans?target_type=discord_user"); r1 != 1 {
+		t.Fatalf("expected bans rev=1, got %d", r1)
+	}
+	if rCached := getRev(t, srv, "/v1/admin/bans?target_type=discord_user"); rCached != 1 {
+		t.Fatalf("expected cached bans rev=1, got %d", rCached)
+	}
+	if rec := doTestReq(srv, http.MethodPost, "/v1/admin/bans", "oidc-jwt", `{"reason":"invalid"}`); rec.Code != http.StatusBadRequest {
+		t.Fatalf("POST /v1/admin/bans invalid expected 400, got %d", rec.Code)
+	}
+	if rec := doTestReq(srv, http.MethodPost, "/v1/admin/bans", "oidc-jwt", `{"target_type":"discord_user","raw_id":"123"}`); rec.Code != http.StatusCreated {
+		t.Fatalf("POST /v1/admin/bans valid expected 201, got %d", rec.Code)
+	}
+	if rAfter := getRev(t, srv, "/v1/admin/bans?target_type=discord_user"); rAfter != 2 {
+		t.Fatalf("expected invalidated bans rev=2, got %d", rAfter)
+	}
+
+	// DELETE /v1/admin/bans/{id} validates positive ID and maps 404/200.
+	if rec := doTestReq(srv, http.MethodDelete, "/v1/admin/bans/0", "oidc-jwt", ""); rec.Code != http.StatusBadRequest {
+		t.Fatalf("DELETE /v1/admin/bans/0 expected 400, got %d", rec.Code)
+	}
+	if rec := doTestReq(srv, http.MethodDelete, "/v1/admin/bans/999", "oidc-jwt", ""); rec.Code != http.StatusNotFound {
+		t.Fatalf("DELETE /v1/admin/bans/999 expected 404, got %d", rec.Code)
+	}
+	if rec := doTestReq(srv, http.MethodDelete, "/v1/admin/bans/7", "oidc-jwt", ""); rec.Code != http.StatusOK {
+		t.Fatalf("DELETE /v1/admin/bans/7 expected 200, got %d", rec.Code)
+	}
+
+	// DELETE /v1/admin/feedback/{id} validates auth, positive ID, and maps 404/200.
+	if rec := doTestReq(srv, http.MethodDelete, "/v1/admin/feedback/12", "", ""); rec.Code != http.StatusUnauthorized {
+		t.Fatalf("DELETE /v1/admin/feedback/12 unauth expected 401, got %d", rec.Code)
+	}
+	if rec := doTestReq(srv, http.MethodDelete, "/v1/admin/feedback/0", "oidc-jwt", ""); rec.Code != http.StatusBadRequest {
+		t.Fatalf("DELETE /v1/admin/feedback/0 expected 400, got %d", rec.Code)
+	}
+	if rec := doTestReq(srv, http.MethodDelete, "/v1/admin/feedback/404", "oidc-jwt", ""); rec.Code != http.StatusNotFound {
+		t.Fatalf("DELETE /v1/admin/feedback/404 expected 404, got %d", rec.Code)
+	}
+	if rec := doTestReq(srv, http.MethodDelete, "/v1/admin/feedback/12", "oidc-jwt", ""); rec.Code != http.StatusOK || deletedID != 12 {
+		t.Fatalf("DELETE /v1/admin/feedback/12 expected 200 & deletedID=12, got %d (%d)", rec.Code, deletedID)
+	}
+
+	// Draining rejects writes with 503.
+	draining.Store(true)
+	if rec := doTestReq(srv, http.MethodPost, "/v1/admin/bans", "oidc-jwt", `{"target_type":"discord_user"}`); rec.Code != http.StatusServiceUnavailable {
+		t.Fatalf("POST /v1/admin/bans while draining expected 503, got %d", rec.Code)
+	}
+	if rec := doTestReq(srv, http.MethodDelete, "/v1/admin/feedback/12", "oidc-jwt", ""); rec.Code != http.StatusServiceUnavailable {
+		t.Fatalf("DELETE /v1/admin/feedback/12 while draining expected 503, got %d", rec.Code)
+	}
+}

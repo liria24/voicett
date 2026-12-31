@@ -101,6 +101,7 @@ type Messages struct {
 
 	// Shared errors & permissions
 	ErrGuildOnly         string
+	ErrAccessRestricted  string
 	ErrManageRequired    string
 	ErrDictPerm          string
 	ErrDictRegexPerm     string
@@ -190,6 +191,8 @@ type Messages struct {
 	HelpSecRulesBody    string
 	HelpSecLicenses     string
 	HelpSecLicensesBody string
+	HelpLinkTerms       string
+	HelpLinkPrivacy     string
 
 	// /voice card, modal, responses
 	VoiceCardTitle           string

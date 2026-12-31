@@ -158,22 +158,45 @@ async function signInWith(provider: "twitch" | "google"): Promise<void> {
                         </button>
                     </div>
 
-                    <ul
-                        class="mt-8 space-y-2 border-t border-(--pub-rule) pt-5 text-[12px] leading-[1.65] text-(--pub-ink-muted)"
-                    >
-                        <li>
-                            {{
-                                t`• 読み上げ音声はすべてクラウドで合成されるため、配信 PC に VOICEVOX を常駐させる必要はありません。`
-                            }}
-                        </li>
-                        <li>
-                            {{
-                                t`• 視聴者のコメント本文はサーバー上のログやデータベースへ保存されません。`
-                            }}
-                        </li>
-                    </ul>
+                    <p class="mt-4 text-[12px] leading-[1.65] text-(--pub-ink-muted)">
+                        <template v-if="locale.toLowerCase().startsWith('en')">
+                            By signing in, you agree to the
+                            <a
+                                href="/terms"
+                                class="border-b border-(--pub-rule-strong) pb-px text-(--pub-ink) transition-opacity hover:opacity-80 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-(--pub-ring)"
+                            >
+                                Terms of Service
+                            </a>
+                            and
+                            <a
+                                href="/privacy"
+                                class="border-b border-(--pub-rule-strong) pb-px text-(--pub-ink) transition-opacity hover:opacity-80 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-(--pub-ring)"
+                            >
+                                Privacy Policy</a
+                            >.
+                        </template>
+                        <template v-else>
+                            ログインすることで、
+                            <a
+                                href="/terms"
+                                class="border-b border-(--pub-rule-strong) pb-px text-(--pub-ink) transition-opacity hover:opacity-80 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-(--pub-ring)"
+                            >
+                                {{ t`利用規約` }}
+                            </a>
+                            および
+                            <a
+                                href="/privacy"
+                                class="border-b border-(--pub-rule-strong) pb-px text-(--pub-ink) transition-opacity hover:opacity-80 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-(--pub-ring)"
+                            >
+                                {{ t`プライバシーポリシー` }}
+                            </a>
+                            に同意したものとみなします。
+                        </template>
+                    </p>
                 </section>
             </main>
+
+            <PublicPageFooter active-page="live" />
         </div>
     </div>
 </template>

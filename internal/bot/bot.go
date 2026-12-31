@@ -104,6 +104,7 @@ type Config struct {
 	Token                      string
 	DataDir                    string
 	PublicBaseURL              string
+	PrivacyHMACKey             string
 	WebSyncSigningPrivateKey   string
 	TwitchClientID             string
 	YouTubeDailyQuotaBudget    int
@@ -171,6 +172,17 @@ type Bot struct {
 	presence               *presenceController
 	flagsMu                sync.Mutex
 	flagsSnap              atomic.Pointer[featureFlagSnapshot]
+	privacyMu              sync.Mutex
+	privacyHasher          atomic.Pointer[store.PrivacyHasher]
+	bansMu                 sync.Mutex
+	bansSnap               atomic.Pointer[banSnapshot]
+	bansRetryAfterUnix     atomic.Int64
+	retentionPurgeMu       sync.Mutex
+	nextRetentionPurgeUnix atomic.Int64
+	guildDeparturesMu      sync.Mutex
+	guildDeparturesLoaded  bool
+	guildDepartures        map[string]struct{}
+	guildDepartureGen      map[string]uint64
 	activeSessMu           sync.Mutex
 	pendingRestoreLoaded   bool
 	pendingRestoreGuilds   map[string]struct{}
@@ -422,7 +434,10 @@ func NewBot(cfg Config, st *store.Store, az *authz.Authorizer, logger *slog.Logg
 	}
 	l := logger.With(slog.String("module", "voicett"))
 
-	var predictor *speakerPredictor
+	var (
+		predictor *speakerPredictor
+		botRef    *Bot
+	)
 	stack := buildSpeechStack(
 		cfg,
 		st,
@@ -435,6 +450,9 @@ func NewBot(cfg Config, st *store.Store, az *authz.Authorizer, logger *slog.Logg
 		func(ctx context.Context, cutoff time.Time) {
 			if predictor != nil {
 				_, _ = predictor.Prune(ctx, cutoff)
+			}
+			if botRef != nil {
+				botRef.runRetentionPurgeIfDue(ctx)
 			}
 		},
 	)
@@ -473,6 +491,7 @@ func NewBot(cfg Config, st *store.Store, az *authz.Authorizer, logger *slog.Logg
 		gcTuner:         newGCTuner(),
 		handoff:         newHandoffCoordinator(),
 	}
+	botRef = b
 	if signer, err := newES256SyncSigner(cfg.WebSyncSigningPrivateKey); err != nil {
 		l.Warn("invalid WEB_SYNC_SIGNING_PRIVATE_KEY; Discord-triggered Web post-publish sync disabled", slog.Any("err", err))
 	} else {
@@ -571,7 +590,7 @@ func NewBot(cfg Config, st *store.Store, az *authz.Authorizer, logger *slog.Logg
 	}
 	var obsAuth obs.TokenAuthenticator
 	if st != nil {
-		obsAuth = st
+		obsAuth = banAwareOBSAuthenticator{bot: b, store: st}
 	}
 	b.obsHub = obs.NewHub(obs.HubConfig{
 		Authenticator:        obsAuth,
@@ -689,11 +708,7 @@ func (b *Bot) recordDMRejected(userID snowflake.ID, kind string) {
 	if b.security == nil {
 		return
 	}
-	actor := ""
-	if userID != 0 {
-		actor = userID.String()
-	}
-	b.security.RecordDMRejected(actor, kind)
+	b.security.RecordDMRejected(b.pseudonymizeDiscordUserID(userID), kind)
 }
 
 func (b *Bot) recordPermDenied(guildID *snowflake.ID, userID snowflake.ID, action string) {
@@ -702,13 +717,9 @@ func (b *Bot) recordPermDenied(guildID *snowflake.ID, userID snowflake.ID, actio
 	}
 	gid := ""
 	if guildID != nil && *guildID != 0 {
-		gid = guildID.String()
+		gid = b.pseudonymizeDiscordGuildID(*guildID)
 	}
-	actor := ""
-	if userID != 0 {
-		actor = userID.String()
-	}
-	b.security.RecordPermissionDenied(gid, actor, action)
+	b.security.RecordPermissionDenied(gid, b.pseudonymizeDiscordUserID(userID), action)
 }
 
 func (b *Bot) isOwner(userID snowflake.ID) bool {

@@ -11,12 +11,17 @@ import {
 import type { OverviewEnvelope } from "../../../shared/types/dashboard";
 import type { GoAdminSecurityResponse } from "../../../shared/types/security";
 import type {
+    AdminBanCreatePayload,
+    AdminBanCreateResponse,
+    AdminBanDeleteResponse,
+    AdminBanListResponse,
     AdminChangelogDeleteResponse,
     AdminChangelogDraftFailureResponse,
     AdminChangelogListResponse,
     AdminChangelogMutationResponse,
     AdminDailyActivityResponse,
     AdminFeatureFlagsResponse,
+    AdminFeedbackDeleteResponse,
     AdminFeedbackListResponse,
     AdminFeedbackUpdateResponse,
     AdminGuildsResponse,
@@ -40,6 +45,7 @@ import type {
     FeedbackFilter,
     FeedbackStatus,
     HealthResponse,
+    ModerationBanTargetFilter,
     TimeRange,
     UptimeWindow,
 } from "../../../shared/types/voicett";
@@ -291,6 +297,54 @@ export function updateVoicettFeedbackStatus(
     return mutateVoicettJson(env, "PATCH", `/v1/admin/feedback/${safeId}`, opts, {
         body: { status },
         invalidatePrefixes: ["feedback:"],
+    });
+}
+
+export function deleteVoicettFeedback(
+    env: EnvRecord,
+    id: number,
+    opts?: VoicettRequestOptions,
+): Promise<AdminFeedbackDeleteResponse> {
+    const safeId = requirePositiveVoicettId(id, "Feedback");
+    return mutateVoicettJson(env, "DELETE", `/v1/admin/feedback/${safeId}`, opts, {
+        invalidatePrefixes: ["feedback:"],
+    });
+}
+
+export function fetchVoicettBans(
+    env: EnvRecord,
+    targetType: ModerationBanTargetFilter = "all",
+    includeExpired = false,
+    opts?: VoicettRequestOptions,
+): Promise<AdminBanListResponse> {
+    const exp = includeExpired ? "1" : "0";
+    return cachedVoicettGet(
+        env,
+        `bans:${targetType}:${exp}`,
+        `/v1/admin/bans?target_type=${encodeURIComponent(targetType)}&include_expired=${exp}`,
+        opts,
+    );
+}
+
+export function createVoicettBan(
+    env: EnvRecord,
+    payload: AdminBanCreatePayload,
+    opts?: VoicettRequestOptions,
+): Promise<AdminBanCreateResponse> {
+    return mutateVoicettJson(env, "POST", "/v1/admin/bans", opts, {
+        body: payload,
+        invalidatePrefixes: ["bans:", "overview", "guilds:", "feedback:"],
+    });
+}
+
+export function deleteVoicettBan(
+    env: EnvRecord,
+    id: number,
+    opts?: VoicettRequestOptions,
+): Promise<AdminBanDeleteResponse> {
+    const safeId = requirePositiveVoicettId(id, "Ban");
+    return mutateVoicettJson(env, "DELETE", `/v1/admin/bans/${safeId}`, opts, {
+        invalidatePrefixes: ["bans:", "overview", "guilds:", "feedback:"],
     });
 }
 

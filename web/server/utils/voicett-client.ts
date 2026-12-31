@@ -1,7 +1,11 @@
 export { acquireVoicettAuthToken, VoicettApiError } from "./voicett/auth";
 export {
+    createVoicettBan,
     createVoicettChangelog,
+    deleteVoicettBan,
     deleteVoicettChangelog,
+    deleteVoicettFeedback,
+    fetchVoicettBans,
     fetchVoicettChangelog,
     fetchVoicettDailyActivity,
     fetchVoicettFeedback,

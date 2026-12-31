@@ -248,3 +248,131 @@ func (s *Store) UpdateFeedbackStatus(ctx context.Context, id int64, status strin
 	}
 	return &ent, nil
 }
+
+// DeleteFeedback permanently removes a single feedback entry by ID. Returns true when deleted.
+func (s *Store) DeleteFeedback(ctx context.Context, id int64) (bool, error) {
+	if id <= 0 {
+		return false, nil
+	}
+	var affected int64
+	err := withImmediateTx(ctx, s.MainWriter(), func(tx *sql.Tx) error {
+		res, execErr := tx.ExecContext(ctx, `DELETE FROM feedback WHERE id = ?;`, id)
+		if execErr != nil {
+			return fmt.Errorf("delete feedback: %w", execErr)
+		}
+		n, nErr := res.RowsAffected()
+		if nErr != nil {
+			return nErr
+		}
+		affected = n
+		return nil
+	})
+	if err != nil {
+		return false, err
+	}
+	return affected > 0, nil
+}
+
+// PruneResolvedFeedback permanently deletes resolved feedback entries whose resolved_at <= cutoff.
+func (s *Store) PruneResolvedFeedback(ctx context.Context, cutoff time.Time) (int64, error) {
+	cutoff = utcNow(cutoff)
+	var affected int64
+	err := withImmediateTx(ctx, s.MainWriter(), func(tx *sql.Tx) error {
+		res, execErr := tx.ExecContext(ctx, `
+			DELETE FROM feedback
+			WHERE status = ? AND resolved_at IS NOT NULL AND resolved_at <= ?;
+		`, FeedbackStatusResolved, cutoff.Unix())
+		if execErr != nil {
+			return fmt.Errorf("prune resolved feedback: %w", execErr)
+		}
+		n, nErr := res.RowsAffected()
+		if nErr != nil {
+			return nErr
+		}
+		affected = n
+		return nil
+	})
+	if err != nil {
+		return 0, err
+	}
+	return affected, nil
+}
+
+// EarliestResolvedFeedbackTime returns the oldest resolved_at among resolved feedback entries.
+func (s *Store) EarliestResolvedFeedbackTime(ctx context.Context) (time.Time, bool, error) {
+	var minSec sql.NullInt64
+	err := s.MainReader().QueryRowContext(ctx, `
+		SELECT MIN(resolved_at) FROM feedback WHERE status = ? AND resolved_at IS NOT NULL;
+	`, FeedbackStatusResolved).Scan(&minSec)
+	if err != nil && err != sql.ErrNoRows {
+		return time.Time{}, false, fmt.Errorf("earliest resolved feedback time: %w", err)
+	}
+	if !minSec.Valid {
+		return time.Time{}, false, nil
+	}
+	return time.Unix(minSec.Int64, 0).UTC(), true, nil
+}
+
+// BackfillPseudonymizeFeedback converts any legacy raw guild_id/user_id rows in feedback
+// into keyed HMAC pseudonymous IDs and clears guild_name/user_name. Idempotent and read-only when already clean.
+func (s *Store) BackfillPseudonymizeFeedback(ctx context.Context, hasher *PrivacyHasher) (int64, error) {
+	if s == nil || hasher == nil {
+		return 0, nil
+	}
+	type legacyRow struct {
+		id      int64
+		guildID string
+		userID  string
+	}
+	rows, err := s.MainReader().QueryContext(ctx, `
+		SELECT id, guild_id, user_id
+		FROM feedback
+		WHERE guild_name != ''
+		   OR user_name != ''
+		   OR (guild_id != '' AND guild_id NOT LIKE 'dg_%')
+		   OR (user_id != '' AND user_id NOT LIKE 'du_%');
+	`)
+	if err != nil {
+		return 0, fmt.Errorf("select legacy feedback rows: %w", err)
+	}
+	targets, err := collectRows(rows, func(r *sql.Rows) (legacyRow, error) {
+		var row legacyRow
+		if scanErr := r.Scan(&row.id, &row.guildID, &row.userID); scanErr != nil {
+			return legacyRow{}, scanErr
+		}
+		return row, nil
+	})
+	if err != nil {
+		return 0, fmt.Errorf("scan legacy feedback rows: %w", err)
+	}
+	if len(targets) == 0 {
+		return 0, nil
+	}
+
+	var updated int64
+	err = withImmediateTx(ctx, s.MainWriter(), func(tx *sql.Tx) error {
+		for _, row := range targets {
+			guildKey := strings.TrimSpace(row.guildID)
+			if guildKey != "" && !IsPseudonymousKey(SubjectTypeDiscordGuild, guildKey) {
+				guildKey = hasher.Hash(SubjectTypeDiscordGuild, guildKey)
+			}
+			userKey := strings.TrimSpace(row.userID)
+			if userKey != "" && !IsPseudonymousKey(SubjectTypeDiscordUser, userKey) {
+				userKey = hasher.Hash(SubjectTypeDiscordUser, userKey)
+			}
+			if _, execErr := tx.ExecContext(ctx, `
+				UPDATE feedback
+				SET guild_id = ?, guild_name = '', user_id = ?, user_name = ''
+				WHERE id = ?;
+			`, guildKey, userKey, row.id); execErr != nil {
+				return fmt.Errorf("pseudonymize feedback #%d: %w", row.id, execErr)
+			}
+			updated++
+		}
+		return nil
+	})
+	if err != nil {
+		return 0, err
+	}
+	return updated, nil
+}

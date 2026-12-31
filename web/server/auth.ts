@@ -5,6 +5,10 @@ import { mcpOAuth } from "vite-hub/auth/mcp";
 
 import { resolveAppDatabase, resolveRawD1Binding } from "./utils/d1";
 import { readDiscordClientId, readDiscordClientSecret, readEnvString } from "./utils/env";
+import {
+    getLiveLegalConsentState,
+    recordInitialLiveLegalConsentIfMissing,
+} from "./utils/live-consent";
 import { resolveTrustedOrigins } from "./utils/origin";
 import { extractUserDiscordId, isBotOwner } from "./utils/owner";
 import {
@@ -412,6 +416,31 @@ export default defineAuth(({ request, requestOrigin }) => {
                 : {}),
         },
         databaseHooks: {
+            user: {
+                create: {
+                    after: async (user) => {
+                        if (!isLiveSyntheticEmail(user.email)) {
+                            return;
+                        }
+                        const userId = typeof user.id === "string" ? user.id.trim() : "";
+                        if (!userId) {
+                            return;
+                        }
+                        const db = resolveAppDatabase(runtimeEnv);
+                        if (!db) {
+                            return;
+                        }
+                        try {
+                            await recordInitialLiveLegalConsentIfMissing(db, userId);
+                        } catch (err) {
+                            console.warn(
+                                "[auth] failed to record initial live legal consent",
+                                err instanceof Error ? err.message : String(err),
+                            );
+                        }
+                    },
+                },
+            },
             account: {
                 create: {
                     before: async (account) => {
@@ -423,6 +452,31 @@ export default defineAuth(({ request, requestOrigin }) => {
                                 message:
                                     check.message ?? "This provider cannot be linked to this user.",
                             });
+                        }
+                        const providerId =
+                            typeof account.providerId === "string" ? account.providerId.trim() : "";
+                        const userId =
+                            typeof account.userId === "string" ? account.userId.trim() : "";
+                        if (isStreamOAuthProvider(providerId) && userId && rawD1) {
+                            const existingAccount = await rawD1
+                                .prepare(
+                                    "SELECT 1 AS has_account FROM account WHERE user_id = ? LIMIT 1",
+                                )
+                                .bind(userId)
+                                .first<{ has_account: number | null }>();
+                            if (existingAccount?.has_account) {
+                                const db = resolveAppDatabase(runtimeEnv);
+                                if (db) {
+                                    const consent = await getLiveLegalConsentState(db, userId);
+                                    if (consent.requires_reconsent) {
+                                        throw new APIError("FORBIDDEN", {
+                                            code: "LEGAL_RECONSENT_REQUIRED",
+                                            message:
+                                                "Please review and accept the updated Terms of Service and Privacy Policy before linking another account.",
+                                        });
+                                    }
+                                }
+                            }
                         }
                         return { data: account };
                     },
@@ -489,6 +543,8 @@ export default defineAuth(({ request, requestOrigin }) => {
                 "/overlay/**": false,
                 "/uptime": false,
                 "/changelog": false,
+                "/terms": false,
+                "/privacy": false,
             },
             policy: {
                 recheck: "5m",

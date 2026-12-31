@@ -60,6 +60,7 @@ export interface GoSecurityCounters {
     http_auth_failures: number;
     http_static_bearer_uses: number;
     http_not_found_probes: number;
+    ban_blocked?: number;
 }
 
 export interface GoSecurityRecentEvent {

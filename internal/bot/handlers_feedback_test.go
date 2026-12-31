@@ -68,7 +68,7 @@ func TestFeedbackSubmissionValidationCooldownAndAdminAPI(t *testing.T) {
 	}
 
 	list, err := b.AdminListFeedback(ctx, "open", 50)
-	if err != nil || list.Counts.Open != 2 || len(list.Items) != 2 || list.Items[0].GuildName != "Voice Guild" {
+	if err != nil || list.Counts.Open != 2 || len(list.Items) != 2 || list.Items[0].GuildKey != b.pseudonymizeDiscordGuildID(guildID) {
 		t.Fatalf("unexpected AdminListFeedback: %+v err=%v", list, err)
 	}
 

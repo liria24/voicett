@@ -214,6 +214,17 @@ export const internalJwtReplays = sqliteTable(
     (table) => [index("internalJwtReplays_expiresAt_idx").on(table.expiresAt)],
 );
 
+export const liveLegalConsents = sqliteTable(
+    "live_legal_consents",
+    {
+        userId: text("user_id").primaryKey(),
+        acceptedVersion: text("accepted_version").notNull(),
+        acceptedAt: integer("accepted_at").notNull(),
+        updatedAt: integer("updated_at").notNull(),
+    },
+    (table) => [index("liveLegalConsents_acceptedVersion_idx").on(table.acceptedVersion)],
+);
+
 export default defineDatabase({
     cloudflare: {
         binding: "DB",
@@ -234,5 +245,6 @@ export default defineDatabase({
         securityMonitorState,
         streamOauthAccounts,
         internalJwtReplays,
+        liveLegalConsents,
     },
 });

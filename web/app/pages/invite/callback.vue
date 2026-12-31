@@ -217,14 +217,9 @@ const quickCommands = computed(() => [
                         </div>
                     </dl>
                 </section>
-
-                <footer
-                    v-else
-                    class="flex items-baseline justify-between border-t border-(--pub-rule) pt-4 text-[13px] text-(--pub-ink-muted)"
-                >
-                    <span>voicett</span>
-                </footer>
             </main>
+
+            <PublicPageFooter />
         </div>
     </div>
 </template>

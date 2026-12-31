@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import type { FeedbackLinkedIssue } from "~~/shared/types/source-control";
 import type {
+    AdminFeedbackDeleteResponse,
     AdminFeedbackIssueCreateResponse,
     AdminFeedbackItem,
     AdminFeedbackListResponse,
@@ -362,6 +363,110 @@ async function toggleStatus(item: AdminFeedbackItem): Promise<void> {
     });
 }
 
+const deleteModalOpen = ref(false);
+const deleteTarget = ref<AdminFeedbackItem | null>(null);
+const deleteSubmitting = ref(false);
+const deleteModalError = ref<string | null>(null);
+let deleteModalGeneration = 0;
+
+watch(deleteModalOpen, (open) => {
+    if (!open) {
+        deleteModalGeneration++;
+    }
+});
+
+function openDeleteModal(item: AdminFeedbackItem): void {
+    deleteModalGeneration++;
+    deleteTarget.value = item;
+    deleteSubmitting.value = false;
+    deleteModalError.value = null;
+    deleteModalOpen.value = true;
+}
+
+async function confirmDeleteFeedback(): Promise<void> {
+    const target = deleteTarget.value;
+    if (!target || deleteSubmitting.value) {
+        return;
+    }
+
+    const myGen = deleteModalGeneration;
+    deleteSubmitting.value = true;
+    deleteModalError.value = null;
+    bannerNotice.value = null;
+
+    try {
+        const res = await fetch(`/api/admin/feedback/${target.id}`, {
+            method: "DELETE",
+        });
+        if (handleAuthFailure(res)) {
+            return;
+        }
+        if (!res.ok) {
+            const msg = await readAdminResponseError(res, "Failed to delete feedback item.");
+            if (myGen === deleteModalGeneration) {
+                deleteModalError.value = msg;
+            }
+            return;
+        }
+        const deleted = (await res.json()) as AdminFeedbackDeleteResponse;
+        stateRevision++;
+        syncFeedbackOpenCount(deleted.counts.open);
+        const currentFilter = selectedFilter.value;
+        const currentData = data.value;
+        if (currentData && currentData.status === currentFilter) {
+            const nextSnapshot: AdminFeedbackListResponse = {
+                ...currentData,
+                timestamp: deleted.timestamp,
+                counts: deleted.counts,
+                items: currentData.items.filter((entry) => entry.id !== target.id),
+            };
+            data.value = nextSnapshot;
+            adminClientCache.setFeedback(currentFilter, nextSnapshot);
+            adminClientCache.clearFeedbackExcept(currentFilter);
+        } else {
+            adminClientCache.clearFeedbackExcept();
+            void loadFeedback(currentFilter, true);
+        }
+        if (myGen === deleteModalGeneration) {
+            deleteModalOpen.value = false;
+        }
+        bannerNotice.value = {
+            text: `Permanently deleted feedback #${target.id}.`,
+        };
+    } catch {
+        if (myGen === deleteModalGeneration) {
+            deleteModalError.value = "Failed to delete feedback item. Check your connection.";
+        }
+    } finally {
+        if (myGen === deleteModalGeneration) {
+            deleteSubmitting.value = false;
+        }
+    }
+}
+
+const {
+    open: banModalOpen,
+    targetType: banTargetType,
+    subjectKey: banSubjectKey,
+    scope: banScope,
+    submitting: banSubmitting,
+    error: banError,
+    openBanModal,
+    submitBan,
+} = useAdminBanAction({
+    onCreated(res) {
+        const suffix =
+            res.disconnected_sessions > 0
+                ? ` Disconnected ${res.disconnected_sessions} active session(s).`
+                : "";
+        bannerNotice.value = {
+            text: `Banned ${res.item.subject_key} (${res.item.scope}).${suffix}`,
+        };
+        adminClientCache.clearFeedbackExcept();
+        void loadFeedback(selectedFilter.value, true);
+    },
+});
+
 onMounted(() => {
     if (
         !initialPending.value &&
@@ -387,8 +492,8 @@ const filteredItems = computed(() => {
         }
         return (
             item.message.toLowerCase().includes(q) ||
-            item.guild_name.toLowerCase().includes(q) ||
-            item.user_name.toLowerCase().includes(q) ||
+            item.guild_key.toLowerCase().includes(q) ||
+            item.user_key.toLowerCase().includes(q) ||
             String(item.id) === q ||
             `#${item.id}` === q
         );
@@ -489,8 +594,8 @@ const filterTabs = computed<Array<{ id: FeedbackFilter; label: string; count: st
                 <UInput
                     v-model="searchQuery"
                     icon="i-ph-magnifying-glass"
-                    placeholder="Search feedback..."
-                    aria-label="Search feedback"
+                    placeholder="Search message or key..."
+                    aria-label="Search feedback by message or pseudonymous key"
                     size="sm"
                     class="w-44 sm:w-52"
                 />
@@ -506,6 +611,21 @@ const filterTabs = computed<Array<{ id: FeedbackFilter; label: string; count: st
                 :snapshot-now-ms="snapshotNowMs"
                 @create-issue="openCreateIssueModal($event)"
                 @toggle-status="toggleStatus($event)"
+                @ban-user="
+                    openBanModal({
+                        targetType: 'discord_user',
+                        subjectKey: $event.user_key,
+                        scope: 'feedback',
+                    })
+                "
+                @ban-guild="
+                    openBanModal({
+                        targetType: 'discord_guild',
+                        subjectKey: $event.guild_key,
+                        scope: 'feedback',
+                    })
+                "
+                @delete-item="openDeleteModal($event)"
             />
         </AdminTabbedCard>
 
@@ -517,5 +637,71 @@ const filterTabs = computed<Array<{ id: FeedbackFilter; label: string; count: st
             :submitting="issueSubmitting"
             @submit="submitCreateIssue($event)"
         />
+
+        <AdminSecurityBanModal
+            v-model:open="banModalOpen"
+            v-model:error="banError"
+            :preset-target-type="banTargetType"
+            :preset-subject-key="banSubjectKey"
+            :preset-scope="banScope"
+            :submitting="banSubmitting"
+            @submit="submitBan($event)"
+        />
+
+        <UModal
+            v-model:open="deleteModalOpen"
+            :dismissible="!deleteSubmitting"
+            :close="{ disabled: deleteSubmitting }"
+            title="Delete feedback permanently"
+            description="This permanently deletes the submission from the database and removes any linked issue record."
+        >
+            <template #body>
+                <div class="space-y-3">
+                    <UAlert
+                        v-if="deleteModalError"
+                        color="error"
+                        variant="subtle"
+                        icon="i-ph-warning-circle"
+                        :description="deleteModalError"
+                    />
+                    <p
+                        v-if="deleteTarget"
+                        class="text-[13px]/5 text-neutral-700 dark:text-neutral-300"
+                    >
+                        Delete feedback
+                        <span class="font-id font-medium text-neutral-950 dark:text-white">
+                            #{{ deleteTarget.id }}
+                        </span>
+                        from
+                        <span class="font-id text-neutral-950 dark:text-white">
+                            {{ deleteTarget.user_key }}
+                        </span>
+                        ? This action cannot be undone.
+                    </p>
+                </div>
+            </template>
+
+            <template #footer>
+                <div class="flex w-full justify-end gap-2">
+                    <UButton
+                        color="neutral"
+                        variant="ghost"
+                        size="sm"
+                        label="Cancel"
+                        :disabled="deleteSubmitting"
+                        @click="deleteModalOpen = false"
+                    />
+                    <UButton
+                        color="error"
+                        variant="solid"
+                        size="sm"
+                        icon="i-ph-trash"
+                        label="Delete permanently"
+                        :loading="deleteSubmitting"
+                        @click="confirmDeleteFeedback"
+                    />
+                </div>
+            </template>
+        </UModal>
     </AdminPanel>
 </template>

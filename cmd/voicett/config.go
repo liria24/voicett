@@ -22,6 +22,7 @@ type AppConfig struct {
 	HTTPAddr                    string
 	DataDir                     string
 	PublicBaseURL               string
+	PrivacyHMACKey              string
 	WebSyncSigningPrivateKey    string
 	TelemetryBearerToken        string
 	OIDCIssuer                  string
@@ -290,6 +291,7 @@ func LoadConfig() (AppConfig, error) {
 		HTTPAddr:                    port,
 		DataDir:                     dataDir,
 		PublicBaseURL:               strings.TrimRight(publicBaseURL, "/"),
+		PrivacyHMACKey:              strings.TrimSpace(os.Getenv("PRIVACY_HMAC_KEY")),
 		WebSyncSigningPrivateKey:    strings.TrimSpace(os.Getenv("WEB_SYNC_SIGNING_PRIVATE_KEY")),
 		TelemetryBearerToken:        strings.TrimSpace(os.Getenv("TELEMETRY_BEARER_TOKEN")),
 		OIDCIssuer:                  oidcIssuer,
@@ -359,6 +361,7 @@ func (c AppConfig) BotConfig() bot.Config {
 		Token:                      c.DiscordToken,
 		DataDir:                    c.DataDir,
 		PublicBaseURL:              c.PublicBaseURL,
+		PrivacyHMACKey:             c.PrivacyHMACKey,
 		WebSyncSigningPrivateKey:   c.WebSyncSigningPrivateKey,
 		TwitchClientID:             c.TwitchClientID,
 		YouTubeDailyQuotaBudget:    c.YouTubeDailyQuotaBudget,

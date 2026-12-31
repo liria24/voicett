@@ -6,10 +6,11 @@ import type { H3Event } from "vite-hub/server";
 import type { LiveConnectedAccount } from "../../shared/types/live";
 import { streamOauthAccounts } from "../databases/default";
 import { createAdminHttpError } from "./admin-api";
-import { toAppDatabase } from "./d1";
+import { resolveAppDatabase, toAppDatabase } from "./d1";
 import type { VoicettDatabaseInput } from "./d1";
 import { isRecord, readEnvString } from "./env";
 import type { EnvRecord } from "./env";
+import { assertLiveLegalConsentAccepted } from "./live-consent";
 import { getRuntimeEnv } from "./runtime-env";
 import { VoicettApiError } from "./voicett/auth";
 
@@ -235,13 +236,19 @@ export function mapLiveUpstreamError(err: unknown, fallback: LiveApiErrorFallbac
     throw createAdminHttpError(502, fallback.error, fallback.message);
 }
 
+export interface LiveApiHandlerOptions {
+    allowWithoutLegalConsent?: boolean;
+}
+
 /**
  * Wraps Live BFF API handlers with authenticated Better Auth session verification,
- * strict non-cacheable / no-referrer privacy headers, and sanitized Go upstream error mapping.
+ * strict non-cacheable / no-referrer privacy headers, material legal re-consent enforcement
+ * on mutating (`POST`/`PATCH`/`PUT`) routes, and sanitized Go upstream error mapping.
  */
 export function defineLiveApiHandler<T>(
     fn: (ctx: LiveApiContext) => Promise<T>,
     fallbackError: LiveApiErrorFallback,
+    options?: LiveApiHandlerOptions,
 ) {
     return defineHandler(async (event) => {
         event.res.headers.set("Cache-Control", "private, no-store");
@@ -263,6 +270,21 @@ export function defineLiveApiHandler<T>(
         };
 
         try {
+            const method = (event.req.method || "GET").toUpperCase();
+            const isConsentGatedMutation =
+                !options?.allowWithoutLegalConsent &&
+                (method === "POST" || method === "PATCH" || method === "PUT");
+            if (isConsentGatedMutation) {
+                const db = resolveAppDatabase(env);
+                if (!db) {
+                    throw createAdminHttpError(
+                        503,
+                        "database_unavailable",
+                        "Database binding unavailable.",
+                    );
+                }
+                await assertLiveLegalConsentAccepted(db, user.id);
+            }
             return await fn({ event, env, user });
         } catch (err) {
             mapLiveUpstreamError(err, fallbackError);

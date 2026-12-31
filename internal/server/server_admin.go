@@ -263,6 +263,67 @@ func (s *Server) handleAdminFeedbackUpdate(w http.ResponseWriter, r *http.Reques
 	s.finishAdminMutation(w, r, http.StatusOK, "admin feedback update", "failed to update feedback status", res, err, "feedback:")
 }
 
+func (s *Server) handleAdminFeedbackDelete(w http.ResponseWriter, r *http.Request) {
+	h, ok := s.requireAdminWrite(w, r)
+	if !ok || !requireAdminProvider(w, h.AdminFeedbackDelete != nil, "admin feedback delete") {
+		return
+	}
+	id, ok := parsePositivePathID(w, r, "feedback")
+	if !ok {
+		return
+	}
+	res, err := h.AdminFeedbackDelete(r.Context(), id)
+	s.finishAdminMutation(w, r, http.StatusOK, "admin feedback delete", "failed to delete feedback entry", res, err, "feedback:")
+}
+
+func (s *Server) handleAdminBansList(w http.ResponseWriter, r *http.Request) {
+	h, ok := s.requireAdminRead(w, r)
+	if !ok || !requireAdminProvider(w, h.AdminBansList != nil, "admin bans") {
+		return
+	}
+	targetType := strings.ToLower(strings.TrimSpace(r.URL.Query().Get("target_type")))
+	switch targetType {
+	case "", "all":
+		targetType = "all"
+	case "discord_guild", "discord_user", "stream_account", "stream_source", "stream_viewer":
+	default:
+		writeJSONError(w, http.StatusBadRequest, "invalid_request", "target_type must be all, discord_guild, discord_user, stream_account, stream_source, or stream_viewer")
+		return
+	}
+	rawExp := strings.ToLower(strings.TrimSpace(r.URL.Query().Get("include_expired")))
+	includeExpired := rawExp == "1" || rawExp == "true"
+	key := fmt.Sprintf("bans:%s:%t", targetType, includeExpired)
+	s.serveCachedAdminJSON(w, r, key, adminSnapTTL, "failed to load moderation bans", func(ctx context.Context) (any, error) {
+		return h.AdminBansList(ctx, targetType, includeExpired)
+	})
+}
+
+func (s *Server) handleAdminBansCreate(w http.ResponseWriter, r *http.Request) {
+	h, ok := s.requireAdminWrite(w, r)
+	if !ok || !requireAdminProvider(w, h.AdminBansCreate != nil, "admin bans create") {
+		return
+	}
+	body, ok := s.readBoundedJSONBody(w, r, maxPresenceBodyBytes*2)
+	if !ok {
+		return
+	}
+	res, err := h.AdminBansCreate(r.Context(), body)
+	s.finishAdminMutation(w, r, http.StatusCreated, "admin bans create", "failed to create moderation ban", res, err, "bans:", "overview:", "guilds:", "feedback:")
+}
+
+func (s *Server) handleAdminBansDelete(w http.ResponseWriter, r *http.Request) {
+	h, ok := s.requireAdminWrite(w, r)
+	if !ok || !requireAdminProvider(w, h.AdminBansDelete != nil, "admin bans delete") {
+		return
+	}
+	id, ok := parsePositivePathID(w, r, "ban")
+	if !ok {
+		return
+	}
+	res, err := h.AdminBansDelete(r.Context(), id)
+	s.finishAdminMutation(w, r, http.StatusOK, "admin bans delete", "failed to delete moderation ban", res, err, "bans:", "overview:", "guilds:", "feedback:")
+}
+
 func (s *Server) handleAdminChangelogList(w http.ResponseWriter, r *http.Request) {
 	h, ok := s.requireAdminRead(w, r)
 	if !ok || !requireAdminProvider(w, h.AdminChangelogList != nil, "admin changelog") {

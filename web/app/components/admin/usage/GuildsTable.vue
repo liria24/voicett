@@ -18,10 +18,14 @@ const props = defineProps<{
     pending: boolean;
 }>();
 
+const emit = defineEmits<{
+    banGuild: [guildKey: string];
+}>();
+
 const searchQuery = ref("");
 const sortBy = ref<GuildSortKey>("requests");
 const sortDir = ref<SortDirection>("desc");
-const { copiedKey: copiedGuildId, copy: copyToClipboard } = useTimedClipboard(1_600);
+const { copiedKey: copiedGuildKey, copy: copyToClipboard } = useTimedClipboard(1_600);
 
 function toggleSort(key: GuildSortKey): void {
     if (sortBy.value === key) {
@@ -96,9 +100,7 @@ const filteredGuilds = computed(() => {
     if (!q) {
         return sortedGuilds.value;
     }
-    return sortedGuilds.value.filter(
-        (g) => g.name.toLowerCase().includes(q) || g.guild_id.includes(q),
-    );
+    return sortedGuilds.value.filter((g) => g.guild_key.toLowerCase().includes(q));
 });
 
 const headerSummary = computed(() => {
@@ -115,17 +117,17 @@ const headerSummary = computed(() => {
     return parts.join(" · ");
 });
 
-function copyGuildId(guildId: string): void {
-    void copyToClipboard(guildId, guildId);
+function copyGuildKey(guildKey: string): void {
+    void copyToClipboard(guildKey, guildKey);
 }
 
-const sortableColumns: ReadonlyArray<{ key: GuildSortKey; label: string; isLast?: boolean }> = [
+const sortableColumns: ReadonlyArray<{ key: GuildSortKey; label: string }> = [
     { key: "requests", label: "Requests" },
     { key: "cache", label: "Cache" },
     { key: "audio", label: "Audio" },
     { key: "vc_time", label: "VC time" },
     { key: "dict", label: "Dict / Prefs" },
-    { key: "last_active", label: "Last active", isLast: true },
+    { key: "last_active", label: "Last active" },
 ];
 </script>
 
@@ -136,8 +138,8 @@ const sortableColumns: ReadonlyArray<{ key: GuildSortKey; label: string; isLast?
                 v-model="searchQuery"
                 type="search"
                 icon="i-ph-magnifying-glass"
-                placeholder="Filter name or ID"
-                aria-label="Filter guilds by name or ID"
+                placeholder="Filter guild key (dg_...)"
+                aria-label="Filter guilds by pseudonymous key"
                 color="neutral"
                 variant="outline"
                 size="sm"
@@ -168,14 +170,14 @@ const sortableColumns: ReadonlyArray<{ key: GuildSortKey; label: string; isLast?
         <AdminTable v-else>
             <thead>
                 <tr>
-                    <th class="pr-4">Guild</th>
-                    <th class="pr-4">Engine</th>
+                    <th scope="col" class="pr-4">Guild key</th>
+                    <th scope="col" class="pr-4">Engine</th>
                     <th
                         v-for="col in sortableColumns"
                         :key="col.key"
+                        scope="col"
                         :aria-sort="ariaSortFor(col.key)"
-                        class="text-right"
-                        :class="col.isLast ? '' : 'pr-4'"
+                        class="pr-4 text-right"
                     >
                         <button
                             type="button"
@@ -195,61 +197,47 @@ const sortableColumns: ReadonlyArray<{ key: GuildSortKey; label: string; isLast?
                             />
                         </button>
                     </th>
+                    <th scope="col" class="text-right">Action</th>
                 </tr>
             </thead>
             <tbody>
-                <tr v-for="g in filteredGuilds" :key="g.guild_id">
+                <tr v-for="g in filteredGuilds" :key="g.guild_key">
                     <td class="py-3 pr-4">
-                        <div class="flex items-center gap-2.5">
-                            <UAvatar
-                                :src="g.icon_url"
-                                :alt="g.name"
-                                size="xs"
-                                loading="lazy"
-                                decoding="async"
-                                class="shrink-0"
-                            />
-                            <div class="min-w-0">
-                                <div class="flex items-center gap-1.5">
-                                    <span
-                                        class="max-w-44 truncate font-medium text-neutral-950 dark:text-white"
-                                    >
-                                        {{ g.name }}
-                                    </span>
-                                    <UTooltip v-if="g.active_vc" text="Active voice session">
-                                        <span
-                                            class="size-1.5 shrink-0 rounded-full bg-emerald-500"
-                                        />
-                                    </UTooltip>
-                                </div>
-                                <button
-                                    type="button"
-                                    class="font-id group/id inline-flex cursor-pointer items-center gap-1 rounded text-[12px]/4 text-neutral-500 transition-colors hover:text-neutral-900 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-neutral-950 dark:text-neutral-400 dark:hover:text-neutral-100 dark:focus-visible:outline-white"
-                                    :aria-label="
-                                        copiedGuildId === g.guild_id
-                                            ? `Copied guild ID ${g.guild_id}`
-                                            : `Copy guild ID ${g.guild_id}`
+                        <div class="flex items-center gap-2">
+                            <button
+                                type="button"
+                                class="font-id group/id inline-flex cursor-pointer items-center gap-1 rounded text-[13px]/5 font-medium text-neutral-950 transition-colors hover:text-neutral-700 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-neutral-950 dark:text-white dark:hover:text-neutral-300 dark:focus-visible:outline-white"
+                                :aria-label="
+                                    copiedGuildKey === g.guild_key
+                                        ? `Copied guild key ${g.guild_key}`
+                                        : `Copy guild key ${g.guild_key}`
+                                "
+                                @click="copyGuildKey(g.guild_key)"
+                            >
+                                <span>
+                                    {{ copiedGuildKey === g.guild_key ? "Copied" : g.guild_key }}
+                                </span>
+                                <UIcon
+                                    :name="
+                                        copiedGuildKey === g.guild_key ? 'i-ph-check' : 'i-ph-copy'
                                     "
-                                    @click="copyGuildId(g.guild_id)"
-                                >
-                                    <span>
-                                        {{ copiedGuildId === g.guild_id ? "Copied" : g.guild_id }}
-                                    </span>
-                                    <UIcon
-                                        :name="
-                                            copiedGuildId === g.guild_id
-                                                ? 'i-ph-check'
-                                                : 'i-ph-copy'
-                                        "
-                                        class="size-3.5 shrink-0 opacity-0 transition-opacity group-hover/id:opacity-100 group-focus-visible/id:opacity-100"
-                                        :class="
-                                            copiedGuildId === g.guild_id
-                                                ? 'opacity-100 text-emerald-600 dark:text-emerald-400'
-                                                : ''
-                                        "
-                                    />
-                                </button>
-                            </div>
+                                    class="size-3.5 shrink-0 opacity-0 transition-opacity group-hover/id:opacity-100 group-focus-visible/id:opacity-100"
+                                    :class="
+                                        copiedGuildKey === g.guild_key
+                                            ? 'opacity-100 text-emerald-600 dark:text-emerald-400'
+                                            : ''
+                                    "
+                                />
+                            </button>
+                            <UTooltip v-if="g.active_vc" text="Active voice session">
+                                <span class="size-1.5 shrink-0 rounded-full bg-emerald-500" />
+                            </UTooltip>
+                            <span
+                                v-if="g.banned"
+                                class="rounded border border-neutral-300 px-1.5 py-px text-[11px]/4 text-neutral-600 dark:border-neutral-700 dark:text-neutral-300"
+                            >
+                                Banned
+                            </span>
                         </div>
                     </td>
                     <td
@@ -290,16 +278,26 @@ const sortableColumns: ReadonlyArray<{ key: GuildSortKey; label: string; isLast?
                         {{ formatNumber(g.user_pref_count) }}
                     </td>
                     <td
-                        class="whitespace-nowrap py-3 text-right text-[13px]/5 tabular-nums text-neutral-500 dark:text-neutral-400"
+                        class="whitespace-nowrap py-3 pr-4 text-right text-[13px]/5 tabular-nums text-neutral-500 dark:text-neutral-400"
                     >
                         {{ g.last_active_day || "-" }}
+                    </td>
+                    <td class="whitespace-nowrap py-3 text-right">
+                        <UButton
+                            color="neutral"
+                            variant="outline"
+                            size="xs"
+                            label="Ban"
+                            :aria-label="`Ban guild ${g.guild_key}`"
+                            @click="emit('banGuild', g.guild_key)"
+                        />
                     </td>
                 </tr>
             </tbody>
         </AdminTable>
 
         <span class="sr-only" aria-live="polite">
-            {{ copiedGuildId ? `Copied guild ID ${copiedGuildId}` : "" }}
+            {{ copiedGuildKey ? `Copied guild key ${copiedGuildKey}` : "" }}
         </span>
     </AdminCard>
 </template>

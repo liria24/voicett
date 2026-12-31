@@ -63,6 +63,7 @@ func (b *Bot) Start(ctx context.Context) error {
 	speech.LogMountTypes(b.logger, "/", "/var/cache", os.TempDir(), b.cfg.DataDir)
 	speech.LogCgroupMemoryDiagnostic(b.logger, "startup")
 	b.loadFeatureFlags(bootCtx)
+	b.initPrivacyAndRetention(bootCtx)
 
 	stopTelemetry := b.startTelemetryLoop(ctx)
 	defer stopTelemetry()

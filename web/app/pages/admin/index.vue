@@ -521,6 +521,28 @@ const uptimePending = computed(
         (initialPending.value || refreshTask.loading.value || uptimeTask.loading.value) &&
         uptime.value === null,
 );
+
+const banNotice = ref<string | null>(null);
+const {
+    open: banModalOpen,
+    targetType: banTargetType,
+    subjectKey: banSubjectKey,
+    scope: banScope,
+    submitting: banSubmitting,
+    error: banError,
+    openBanModal,
+    submitBan,
+} = useAdminBanAction({
+    onCreated(res) {
+        const suffix =
+            res.disconnected_sessions > 0
+                ? ` Disconnected ${res.disconnected_sessions} active session(s).`
+                : "";
+        banNotice.value = `Banned ${res.item.subject_key} (${res.item.scope}).${suffix}`;
+        adminClientCache.clearOverview();
+        void refreshAll(true);
+    },
+});
 </script>
 
 <template>
@@ -550,6 +572,15 @@ const uptimePending = computed(
             variant="subtle"
             icon="i-ph-warning-circle"
             :description="refreshError"
+            class="mb-6"
+        />
+
+        <UAlert
+            v-if="banNotice"
+            color="success"
+            variant="subtle"
+            icon="i-ph-check-circle"
+            :description="banNotice"
             class="mb-6"
         />
 
@@ -630,6 +661,21 @@ const uptimePending = computed(
 
         <AdminOverviewRuntimeSection :overview="ov" />
 
-        <AdminOverviewActiveSessionsTable :overview="ov" />
+        <AdminOverviewActiveSessionsTable
+            :overview="ov"
+            @ban-guild="
+                openBanModal({ targetType: 'discord_guild', subjectKey: $event, scope: 'all' })
+            "
+        />
+
+        <AdminSecurityBanModal
+            v-model:open="banModalOpen"
+            v-model:error="banError"
+            :preset-target-type="banTargetType"
+            :preset-subject-key="banSubjectKey"
+            :preset-scope="banScope"
+            :submitting="banSubmitting"
+            @submit="submitBan($event)"
+        />
     </AdminPanel>
 </template>

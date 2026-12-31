@@ -23,4 +23,7 @@ export default defineLiveApiHandler<LiveSession>(
         error: "live_session_rotate_failed",
         message: "Unable to rotate OBS session token.",
     },
+    {
+        allowWithoutLegalConsent: true,
+    },
 );

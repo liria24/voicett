@@ -5,6 +5,11 @@ import type {
     ChangelogCategory,
     ChangelogStatus,
 } from "~~/shared/types/voicett";
+import type { ChangelogTemplatePayload } from "~~/shared/utils/changelog-templates";
+import {
+    evaluateCivilCodeNoticeChecklist,
+    isPolicyAnnouncementDraft,
+} from "~~/shared/utils/changelog-templates";
 import {
     CHANGELOG_CATEGORIES,
     MAX_CHANGELOG_BODY_RUNES,
@@ -69,6 +74,7 @@ const emit = defineEmits<{
     submit: [payload: ChangelogEditorSubmitPayload];
     delete: [entry: AdminChangelogItem];
     "update:dirty": [value: boolean];
+    "update:has-content": [value: boolean];
 }>();
 
 const isEdit = computed(() => props.entry !== null);
@@ -298,6 +304,45 @@ onBeforeUnmount(() => {
 const extractedLeadJa = computed(() => extractChangelogLeadParagraph(draft.bodyJa));
 const extractedLeadEn = computed(() => extractChangelogLeadParagraph(draft.bodyEn));
 
+const hasContent = computed(() =>
+    Boolean(
+        draft.titleJa.trim() || draft.bodyJa.trim() || draft.titleEn.trim() || draft.bodyEn.trim(),
+    ),
+);
+
+watch(
+    hasContent,
+    (value) => {
+        emit("update:has-content", value);
+    },
+    { immediate: true },
+);
+
+const showPolicyChecklist = computed(() =>
+    isPolicyAnnouncementDraft(draft.categories, draft.titleJa, draft.bodyJa),
+);
+const policyChecklist = computed(() =>
+    showPolicyChecklist.value
+        ? evaluateCivilCodeNoticeChecklist(draft.titleJa, draft.bodyJa, draft.titleEn, draft.bodyEn)
+        : [],
+);
+
+function applyTemplate(payload: ChangelogTemplatePayload): void {
+    localError.value = null;
+    if (!draft.version.trim()) {
+        draft.version = suggestedVersions.value.minor;
+    }
+    draft.categories = [...payload.categories];
+    draft.notifyOnJoin = payload.notifyOnJoin;
+    draft.titleJa = payload.titleJa;
+    draft.bodyJa = payload.bodyJa;
+    draft.titleEn = payload.titleEn;
+    draft.bodyEn = payload.bodyEn;
+    if (payload.titleEn.trim() || payload.bodyEn.trim()) {
+        showEnglish.value = true;
+    }
+}
+
 function handleSubmit(targetStatus: ChangelogStatus): void {
     localError.value = null;
     const normalizedVersion = normalizeChangelogVersion(draft.version);
@@ -347,9 +392,11 @@ const canDelete = computed(() => props.entry !== null && props.entry.status !== 
 
 defineExpose({
     submitStatus: handleSubmit,
+    applyTemplate,
     markSaved,
     clearSavedDraft,
     isDirty,
+    hasContent,
 });
 </script>
 
@@ -527,6 +574,30 @@ defineExpose({
                                 </span>
                                 {{ extractedLeadJa }}
                             </p>
+                            <div
+                                v-if="showPolicyChecklist"
+                                class="mt-3 flex flex-wrap items-center gap-x-4 gap-y-1.5 rounded-lg border border-neutral-200 bg-neutral-50/70 px-3 py-2 text-[12px]/4 dark:border-neutral-800 dark:bg-neutral-900/50"
+                            >
+                                <span class="text-micro text-neutral-500 dark:text-neutral-400">
+                                    Civil Code §548-4:
+                                </span>
+                                <span
+                                    v-for="item in policyChecklist"
+                                    :key="item.id"
+                                    class="inline-flex items-center gap-1 text-neutral-700 dark:text-neutral-300"
+                                >
+                                    <UIcon
+                                        :name="item.ok ? 'i-ph-check-circle' : 'i-ph-warning'"
+                                        class="size-3.5 shrink-0"
+                                        :class="
+                                            item.ok
+                                                ? 'text-emerald-600 dark:text-emerald-400'
+                                                : 'text-amber-600 dark:text-amber-400'
+                                        "
+                                    />
+                                    <span>{{ item.label }}</span>
+                                </span>
+                            </div>
                         </div>
                     </div>
                 </AdminCard>

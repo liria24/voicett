@@ -11,7 +11,7 @@ import { SourceControlError } from "../../utils/source-control-client";
 export default defineMcpTool({
     title: "Create GitHub Issue from Feedback",
     description:
-        "Create a GitHub Issue from a Discord /feedback item via forges, persist the feedback-to-issue link in D1 to prevent duplicates, and optionally mark the feedback item as resolved.",
+        "Create a public GitHub Issue from a Discord /feedback item via forges, persist the feedback-to-issue link in D1 to prevent duplicates, and optionally mark the feedback item as resolved. Never include user names, guild names, or raw/pseudonymous identifiers in the public issue title or body.",
     input: z.object({
         feedback_id: z
             .number()

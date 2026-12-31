@@ -6,6 +6,7 @@ import {
     listConnectedStreamAccounts,
     liveProvidersEnabled,
 } from "../../utils/live-api";
+import { getLiveLegalConsentState } from "../../utils/live-consent";
 
 export default defineLiveApiHandler<LiveMeResponse>(
     async ({ env, user }) => {
@@ -17,11 +18,15 @@ export default defineLiveApiHandler<LiveMeResponse>(
                 "Database binding unavailable.",
             );
         }
-        const connectedAccounts = await listConnectedStreamAccounts(db, user.id);
+        const [connectedAccounts, legalConsent] = await Promise.all([
+            listConnectedStreamAccounts(db, user.id),
+            getLiveLegalConsentState(db, user.id),
+        ]);
         return {
             user,
             connected_accounts: connectedAccounts,
             providers_enabled: liveProvidersEnabled(env),
+            legal_consent: legalConsent,
         };
     },
     {

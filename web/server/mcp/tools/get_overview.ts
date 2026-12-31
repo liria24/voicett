@@ -8,7 +8,7 @@ import { fetchVoicettOverviewEnvelope } from "../../utils/voicett-client";
 export default defineMcpTool({
     title: "Get Bot Overview",
     description:
-        "Fetch live voicett bot health, Discord connection status, current bot_presence configuration, active voice sessions, runtime memory/VOICEVOX pool residency, 24h/7d TTS request summary, cache stats, and popular voices.",
+        "Fetch live voicett bot health, Discord connection status, current bot_presence configuration, active voice sessions (with pseudonymized guild keys), runtime memory/VOICEVOX pool residency, 24h/7d TTS request summary, cache stats, and popular voices.",
     input: z.object({
         refresh: z
             .boolean()

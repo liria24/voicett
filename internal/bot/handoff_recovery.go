@@ -12,6 +12,7 @@ import (
 	"github.com/disgoorg/disgo/rest"
 	"github.com/disgoorg/snowflake/v2"
 	"github.com/liria24/voicett/internal/speech"
+	"github.com/liria24/voicett/internal/store"
 )
 
 type channelMessagesFetcher interface {
@@ -54,6 +55,11 @@ func (b *Bot) handleGuildReadyHandoffFallback(
 	if b.store != nil {
 		// Consume any SQLite backup row under activeSessMu so Shutdown.SaveActiveSessions cannot race.
 		_, _ = b.popActiveSessionIfRunning(ctx, guildID.String())
+	}
+	if banned, key := b.isDiscordGuildBanned(guildID, store.BanScopeTTS); banned {
+		b.security.RecordBanBlocked(store.SubjectTypeDiscordGuild, key, "handoff_fallback")
+		releaseRESTBuffer()
+		return
 	}
 	if b.shuttingDown.Load() {
 		releaseRESTBuffer()

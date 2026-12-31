@@ -60,6 +60,8 @@ func (s *Server) writeLiveError(w http.ResponseWriter, action string, err error,
 	switch {
 	case errors.Is(err, ErrBadRequest):
 		writeJSONError(w, http.StatusBadRequest, "invalid_request", err.Error())
+	case errors.Is(err, ErrAccountSuspended):
+		writeJSONError(w, http.StatusForbidden, "account_suspended", "access restricted")
 	case errors.Is(err, ErrForbidden):
 		writeJSONError(w, http.StatusForbidden, "forbidden", "access denied")
 	case errors.Is(err, ErrNotFound):

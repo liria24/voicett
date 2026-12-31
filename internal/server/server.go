@@ -33,6 +33,8 @@ var (
 	ErrBadRequest = errors.New("bad request")
 	// ErrForbidden maps ownership or scope violations to HTTP 403.
 	ErrForbidden = errors.New("forbidden")
+	// ErrAccountSuspended maps moderation bans on Live TTS accounts or sources to HTTP 403 account_suspended.
+	ErrAccountSuspended = errors.New("account suspended")
 	// ErrNotFound maps missing resource errors to HTTP 404.
 	ErrNotFound = errors.New("not found")
 	// ErrConflict maps resource conflicts (e.g. duplicate slug) to HTTP 409.
@@ -91,6 +93,11 @@ type Handlers struct {
 
 	AdminFeedbackList   func(context.Context, string, int) (any, error)
 	AdminFeedbackUpdate func(context.Context, int64, string) (any, error)
+	AdminFeedbackDelete func(context.Context, int64) (any, error)
+
+	AdminBansList   func(context.Context, string, bool) (any, error)
+	AdminBansCreate func(context.Context, []byte) (any, error)
+	AdminBansDelete func(context.Context, int64) (any, error)
 
 	AdminChangelogList         func(context.Context, string, int) (any, error)
 	AdminChangelogCreate       func(context.Context, []byte) (any, error)
@@ -248,6 +255,10 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /v1/admin/activity", s.handleAdminActivity)
 	mux.HandleFunc("GET /v1/admin/feedback", s.handleAdminFeedbackList)
 	mux.HandleFunc("PATCH /v1/admin/feedback/{id}", s.handleAdminFeedbackUpdate)
+	mux.HandleFunc("DELETE /v1/admin/feedback/{id}", s.handleAdminFeedbackDelete)
+	mux.HandleFunc("GET /v1/admin/bans", s.handleAdminBansList)
+	mux.HandleFunc("POST /v1/admin/bans", s.handleAdminBansCreate)
+	mux.HandleFunc("DELETE /v1/admin/bans/{id}", s.handleAdminBansDelete)
 	mux.HandleFunc("GET /v1/admin/changelog", s.handleAdminChangelogList)
 	mux.HandleFunc("POST /v1/admin/changelog", s.handleAdminChangelogCreate)
 	mux.HandleFunc("PUT /v1/admin/changelog/slug/{slug}", s.handleAdminChangelogUpsertBySlug)

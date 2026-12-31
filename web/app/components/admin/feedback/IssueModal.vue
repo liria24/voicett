@@ -54,8 +54,6 @@ function buildIssueDefaults(item: AdminFeedbackItem): {
         `### Feedback #${item.id}`,
         "",
         `- **Category**: ${formatFeedbackCategory(item.category)}`,
-        `- **Guild**: ${item.guild_name} (\`${item.guild_id}\`)`,
-        `- **Submitted by**: ${item.user_name} (\`${item.user_id}\`)`,
         `- **Submitted at**: ${item.created_at}`,
         "",
         "### Message",
@@ -113,6 +111,13 @@ function handleSubmit(): void {
     >
         <template #body>
             <div class="space-y-4">
+                <UAlert
+                    color="neutral"
+                    variant="subtle"
+                    icon="i-ph-globe"
+                    :description="`Issues in ${issueRepo} are publicly visible. Remove any personal information, server/user details, or secrets from the body before creating.`"
+                />
+
                 <UAlert
                     v-if="error"
                     color="error"

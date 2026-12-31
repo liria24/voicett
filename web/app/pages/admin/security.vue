@@ -7,6 +7,11 @@ import type {
     SecurityIncidentStatusFilter,
     SecurityKnownOriginItem,
 } from "~~/shared/types/security";
+import type {
+    AdminBanListResponse,
+    ModerationBanItem,
+    ModerationBanTargetFilter,
+} from "~~/shared/types/voicett";
 import { formatNumber } from "~~/shared/utils/format";
 
 import type { IncidentTriageUpdatePayload } from "~/components/admin/security/IncidentInspector.vue";
@@ -28,7 +33,7 @@ useHead({
     title: "Security - voicett",
 });
 
-type ViewTab = "incidents" | "events" | "origins" | "bot";
+type ViewTab = "incidents" | "events" | "origins" | "bot" | "bans";
 type EventSeverityFilter = "all" | "high_plus" | "medium_plus" | "info";
 type OriginTrustFilter = "all" | "trusted" | "observed";
 
@@ -40,12 +45,15 @@ const selectedTab = ref<ViewTab>("incidents");
 const selectedFilter = ref<SecurityIncidentStatusFilter>("open");
 const eventSeverityFilter = ref<EventSeverityFilter>("all");
 const originTrustFilter = ref<OriginTrustFilter>("all");
+const banTargetFilter = ref<ModerationBanTargetFilter>("all");
+const includeExpiredBans = ref(false);
 const selectedIncidentId = ref<number | null>(null);
 const expandedForQueryId = ref<number | null>(null);
 const errorMessage = ref<string | null>(null);
 const bannerNotice = ref<string | null>(null);
 const busyIncidents = useBusySet<number>();
 const busyOrigins = useBusySet<string>();
+const busyBans = useBusySet<number>();
 const sendingTest = ref(false);
 let stateRevision = 0;
 
@@ -78,6 +86,15 @@ const originTrustOptions: readonly SegmentedOption<OriginTrustFilter>[] = [
     { value: "all", label: "All" },
     { value: "trusted", label: "Trusted" },
     { value: "observed", label: "Observed" },
+];
+
+const banTargetFilterOptions: Array<{ label: string; value: ModerationBanTargetFilter }> = [
+    { label: "All targets", value: "all" },
+    { label: "Discord users", value: "discord_user" },
+    { label: "Discord guilds", value: "discord_guild" },
+    { label: "Live TTS accounts", value: "stream_account" },
+    { label: "Livestream channels", value: "stream_source" },
+    { label: "Livestream viewers", value: "stream_viewer" },
 ];
 
 const reqFetch = useRequestFetch();
@@ -154,6 +171,9 @@ watch(initialSnapshot, (next) => {
 
 const loadTask = useAbortableTask();
 const botTask = useAbortableTask();
+const bansTask = useAbortableTask();
+const bansData = shallowRef<AdminBanListResponse | null>(null);
+const bansError = ref<string | null>(null);
 
 async function loadSecurity(filter: SecurityIncidentStatusFilter, force = false): Promise<void> {
     stateRevision++;
@@ -239,9 +259,79 @@ async function loadBotSignals(force = false): Promise<void> {
     });
 }
 
+async function loadBans(force = false): Promise<void> {
+    bansError.value = null;
+    await bansTask.run(async ({ signal, isCurrent }) => {
+        try {
+            const params = new URLSearchParams({
+                target_type: banTargetFilter.value,
+                include_expired: includeExpiredBans.value ? "1" : "0",
+            });
+            if (force) {
+                params.set("refresh", "1");
+            }
+            const res = await fetch(`/api/admin/bans?${params.toString()}`, { signal });
+            if (handleAuthFailure(res) || !isCurrent()) {
+                return;
+            }
+            if (!res.ok) {
+                bansError.value = "Unable to load moderation bans. Try again shortly.";
+                return;
+            }
+            const next = (await res.json()) as AdminBanListResponse;
+            if (!isCurrent()) {
+                return;
+            }
+            bansData.value = next;
+        } catch {
+            if (isCurrent()) {
+                bansError.value = "Unable to load moderation bans. Check your connection.";
+            }
+        }
+    });
+}
+
+async function handleRemoveBan(item: ModerationBanItem): Promise<void> {
+    await busyBans.run(item.id, async () => {
+        errorMessage.value = null;
+        bannerNotice.value = null;
+        try {
+            const res = await fetch(`/api/admin/bans/${item.id}`, {
+                method: "DELETE",
+            });
+            if (handleAuthFailure(res)) {
+                return;
+            }
+            if (!res.ok) {
+                errorMessage.value = await readAdminResponseError(
+                    res,
+                    "Failed to remove moderation ban.",
+                );
+                return;
+            }
+            bannerNotice.value = `Removed ban for ${item.subject_key}.`;
+            if (bansData.value) {
+                const nextItems = bansData.value.items.filter((entry) => entry.id !== item.id);
+                bansData.value = {
+                    ...bansData.value,
+                    total: Math.max(0, bansData.value.total - 1),
+                    items: nextItems,
+                };
+            }
+            await loadBans(true);
+        } catch {
+            errorMessage.value = "Failed to remove moderation ban.";
+        }
+    });
+}
+
 async function handleRefresh(): Promise<void> {
     if (selectedTab.value === "bot") {
         await Promise.all([loadSecurity(selectedFilter.value, true), loadBotSignals(true)]);
+        return;
+    }
+    if (selectedTab.value === "bans") {
+        await Promise.all([loadSecurity(selectedFilter.value, true), loadBans(true)]);
         return;
     }
     // Invalidate cached bot telemetry when refreshing from another tab so stale
@@ -388,6 +478,28 @@ function selectIncident(item: SecurityIncidentItem): void {
     }
 }
 
+const {
+    open: banModalOpen,
+    targetType: banTargetType,
+    subjectKey: banSubjectKey,
+    scope: banScope,
+    submitting: banSubmitting,
+    error: banError,
+    openBanModal,
+    submitBan,
+} = useAdminBanAction({
+    onCreated(res) {
+        const suffix =
+            res.disconnected_sessions > 0
+                ? ` Disconnected ${res.disconnected_sessions} active session(s).`
+                : "";
+        bannerNotice.value = `Banned ${res.item.subject_key} (${res.item.scope}).${suffix}`;
+        if (selectedTab.value === "bans" || bansData.value !== null) {
+            void loadBans(true);
+        }
+    },
+});
+
 onMounted(() => {
     const queryId = parseIncidentQueryId(route.query.incident);
     if (queryId !== null) {
@@ -403,11 +515,23 @@ onMounted(() => {
     if (selectedTab.value === "bot" && botSecurityState.value === null) {
         void loadBotSignals(false);
     }
+    if (selectedTab.value === "bans" && bansData.value === null) {
+        void loadBans(false);
+    }
 });
 
 watch(selectedTab, (tab) => {
     if (tab === "bot" && (botSecurityState.value === null || botSecurityError.value !== null)) {
         void loadBotSignals(false);
+    }
+    if (tab === "bans" && (bansData.value === null || bansError.value !== null)) {
+        void loadBans(false);
+    }
+});
+
+watch([banTargetFilter, includeExpiredBans], () => {
+    if (selectedTab.value === "bans") {
+        void loadBans(true);
     }
 });
 
@@ -538,6 +662,11 @@ const workspaceTabs = computed<
             ? formatNumber(botSecurityState.value.recent_events.length)
             : "-",
     },
+    {
+        id: "bans",
+        label: "Bans",
+        count: bansData.value ? formatNumber(bansData.value.items.length) : "-",
+    },
 ]);
 </script>
 
@@ -545,7 +674,12 @@ const workspaceTabs = computed<
     <AdminPanel
         id="security"
         title="Security"
-        :loading="initialPending || loadTask.loading.value || botTask.loading.value"
+        :loading="
+            initialPending ||
+            loadTask.loading.value ||
+            botTask.loading.value ||
+            bansTask.loading.value
+        "
         :last-updated="snapshot?.timestamp"
         :flush="true"
         @refresh="handleRefresh"
@@ -666,6 +800,28 @@ const workspaceTabs = computed<
                               : "unavailable"
                     }}
                 </span>
+                <template v-else-if="selectedTab === 'bans'">
+                    <USelect
+                        v-model="banTargetFilter"
+                        :items="banTargetFilterOptions"
+                        value-key="value"
+                        label-key="label"
+                        color="neutral"
+                        variant="outline"
+                        size="sm"
+                        aria-label="Filter ban target type"
+                        class="w-40"
+                    />
+                    <UCheckbox v-model="includeExpiredBans" label="Expired" size="sm" />
+                    <UButton
+                        color="neutral"
+                        variant="outline"
+                        size="sm"
+                        icon="i-ph-prohibit"
+                        label="Add ban"
+                        @click="openBanModal()"
+                    />
+                </template>
             </template>
 
             <AdminSecurityIncidentsTab
@@ -708,13 +864,61 @@ const workspaceTabs = computed<
             />
 
             <AdminSecurityBotSignalsTab
-                v-else
+                v-else-if="selectedTab === 'bot'"
                 :bot-security="botSecurityState"
                 :bot-security-error="botSecurityError"
                 :loading="botTask.loading.value"
                 :snapshot-now-ms="snapshotNowMs"
                 @retry="loadBotSignals(true)"
+                @ban-subject="
+                    openBanModal({
+                        targetType: $event.targetType,
+                        subjectKey: $event.subjectKey,
+                        scope: 'all',
+                    })
+                "
             />
+
+            <div v-else class="flex flex-1 flex-col">
+                <AdminFlushBanner
+                    v-if="bansError"
+                    tone="warning"
+                    role="alert"
+                    :description="bansError"
+                >
+                    <template #actions>
+                        <UButton
+                            color="neutral"
+                            variant="outline"
+                            size="xs"
+                            icon="i-ph-arrows-clockwise"
+                            label="Retry"
+                            :loading="bansTask.loading.value"
+                            @click="loadBans(true)"
+                        />
+                    </template>
+                </AdminFlushBanner>
+
+                <AdminSecurityBansTab
+                    :bans="bansData?.items ?? []"
+                    :loading="bansTask.loading.value"
+                    :busy-ids="busyBans.busy.value"
+                    :time-zone="timeZone"
+                    :snapshot-now-ms="snapshotNowMs"
+                    @add="openBanModal()"
+                    @remove="handleRemoveBan"
+                />
+            </div>
         </AdminTabbedCard>
+
+        <AdminSecurityBanModal
+            v-model:open="banModalOpen"
+            v-model:error="banError"
+            :preset-target-type="banTargetType"
+            :preset-subject-key="banSubjectKey"
+            :preset-scope="banScope"
+            :submitting="banSubmitting"
+            @submit="submitBan($event)"
+        />
     </AdminPanel>
 </template>
