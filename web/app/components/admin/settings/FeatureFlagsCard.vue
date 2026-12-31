@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import type { SegmentedOption } from "~~/shared/types/dashboard";
 import type {
     AdminFeatureFlagsResponse,
     FeatureFlagItem,
@@ -7,6 +8,8 @@ import type {
 
 import { formatFeatureFlagSummary, isFeatureFlagLive } from "~/utils/feature-flag-status";
 
+type FlagStatusFilter = "all" | "live" | "off";
+
 const props = withDefaults(
     defineProps<{
         data: AdminFeatureFlagsResponse | null;
@@ -14,11 +17,13 @@ const props = withDefaults(
         savingKey: string | null;
         resettingKey: string | null;
         syncVersion?: number;
+        initialFlagKey?: string;
         errorMessage?: string | null;
         successMessage?: string | null;
     }>(),
     {
         syncVersion: 0,
+        initialFlagKey: "",
         errorMessage: null,
         successMessage: null,
     },
@@ -30,24 +35,82 @@ const emit = defineEmits<{
 }>();
 
 const flags = computed(() => props.data?.flags ?? []);
-const selectedKey = ref<string>("");
+const searchQuery = ref("");
+const statusFilter = ref<FlagStatusFilter>("all");
+const selectedKey = ref<string>(props.initialFlagKey || "");
+
+const liveCount = computed(() => flags.value.filter((f) => isFeatureFlagLive(f)).length);
+const offCount = computed(() => Math.max(0, flags.value.length - liveCount.value));
+
+const filterOptions = computed<readonly SegmentedOption<FlagStatusFilter>[]>(() => [
+    { value: "all", label: `All ${flags.value.length}` },
+    { value: "live", label: `Live ${liveCount.value}` },
+    { value: "off", label: `Off ${offCount.value}` },
+]);
+
+const visibleFlags = computed<FeatureFlagItem[]>(() => {
+    const q = searchQuery.value.trim().toLowerCase();
+    return flags.value.filter((flag) => {
+        const live = isFeatureFlagLive(flag);
+        if (statusFilter.value === "live" && !live) {
+            return false;
+        }
+        if (statusFilter.value === "off" && live) {
+            return false;
+        }
+        if (
+            q &&
+            !flag.title.toLowerCase().includes(q) &&
+            !flag.key.toLowerCase().includes(q) &&
+            !flag.description.toLowerCase().includes(q)
+        ) {
+            return false;
+        }
+        return true;
+    });
+});
 
 watch(
-    flags,
-    (list) => {
-        if (list.length === 0) {
+    () => props.initialFlagKey,
+    (nextKey) => {
+        if (nextKey && flags.value.some((f) => f.key === nextKey)) {
+            selectedKey.value = nextKey;
+        }
+    },
+);
+
+watch(
+    [flags, visibleFlags],
+    ([allList, filteredList]) => {
+        if (allList.length === 0) {
             selectedKey.value = "";
             return;
         }
-        if (!list.some((f) => f.key === selectedKey.value)) {
-            selectedKey.value = list[0]!.key;
+        if (props.initialFlagKey && !selectedKey.value) {
+            const matched = allList.find((f) => f.key === props.initialFlagKey);
+            if (matched) {
+                selectedKey.value = matched.key;
+                return;
+            }
+        }
+        if (filteredList.length > 0 && !filteredList.some((f) => f.key === selectedKey.value)) {
+            selectedKey.value = filteredList[0]!.key;
+            return;
+        }
+        if (!allList.some((f) => f.key === selectedKey.value)) {
+            selectedKey.value = allList[0]!.key;
         }
     },
     { immediate: true },
 );
 
 const activeFlag = computed<FeatureFlagItem | null>(
-    () => flags.value.find((f) => f.key === selectedKey.value) ?? flags.value[0] ?? null,
+    () =>
+        visibleFlags.value.find((f) => f.key === selectedKey.value) ??
+        visibleFlags.value[0] ??
+        flags.value.find((f) => f.key === selectedKey.value) ??
+        flags.value[0] ??
+        null,
 );
 
 const flagSummaryLine = (flag: FeatureFlagItem): string =>
@@ -67,7 +130,7 @@ const snapshotNowMs = computed<number | undefined>(() => {
     <div class="flex flex-1 flex-col">
         <div
             v-if="props.errorMessage || props.successMessage"
-            class="border-b border-neutral-200 px-4 py-3 sm:px-6 dark:border-neutral-800"
+            class="border-b border-neutral-200 px-5 py-3 sm:px-6 dark:border-neutral-800"
         >
             <UAlert
                 v-if="props.errorMessage"
@@ -85,7 +148,7 @@ const snapshotNowMs = computed<number | undefined>(() => {
             />
         </div>
 
-        <div v-if="props.loading && !props.data" class="space-y-4 p-4 sm:p-6" aria-hidden="true">
+        <div v-if="props.loading && !props.data" class="space-y-4 p-5 sm:p-6" aria-hidden="true">
             <USkeleton class="h-6 w-52 rounded-lg" />
             <USkeleton class="h-10 w-full rounded-lg" />
             <USkeleton class="h-24 w-full rounded-lg" />
@@ -97,100 +160,56 @@ const snapshotNowMs = computed<number | undefined>(() => {
             padding-class="py-12"
         />
 
-        <!-- Adaptive layout: 2-column inspector when single flag; left flag rail when multiple -->
-        <div
-            v-else-if="flags.length === 1"
-            class="grid flex-1 grid-cols-1 xl:grid-cols-[minmax(0,1fr)_22rem] xl:divide-x xl:divide-neutral-200 dark:xl:divide-neutral-800"
-        >
-            <AdminSettingsFeatureFlagItemForm
-                :key="activeFlag.key"
-                :flag="activeFlag"
-                :saving="props.savingKey === activeFlag.key"
-                :resetting="props.resettingKey === activeFlag.key"
-                :sync-version="props.syncVersion"
-                :snapshot-now-ms="snapshotNowMs"
-                @save="emit('save', activeFlag.key, $event)"
-                @reset="emit('reset', activeFlag.key)"
-            />
-
-            <div
-                class="border-t border-neutral-200 bg-neutral-50/50 p-4 sm:p-6 xl:border-t-0 dark:border-neutral-800 dark:bg-neutral-900/30"
-            >
-                <div class="xl:sticky xl:top-6">
-                    <p class="text-micro mb-3 text-neutral-500 dark:text-neutral-400">
-                        Evaluation pipeline
-                    </p>
-                    <ol class="space-y-2.5 text-[13px]/5 text-neutral-600 dark:text-neutral-400">
-                        <li class="flex items-start gap-2.5">
-                            <span
-                                class="text-micro mt-0.5 inline-flex size-5 shrink-0 items-center justify-center rounded-full border border-neutral-200 bg-white text-[11px] text-neutral-700 dark:border-neutral-800 dark:bg-neutral-950 dark:text-neutral-300"
-                            >
-                                1
-                            </span>
-                            <span>
-                                <strong class="font-medium text-neutral-900 dark:text-neutral-100">
-                                    Host gate &amp; master switch
-                                </strong>
-                                immediately disables the flag across all guilds and users when off.
-                            </span>
-                        </li>
-                        <li class="flex items-start gap-2.5">
-                            <span
-                                class="text-micro mt-0.5 inline-flex size-5 shrink-0 items-center justify-center rounded-full border border-neutral-200 bg-white text-[11px] text-neutral-700 dark:border-neutral-800 dark:bg-neutral-950 dark:text-neutral-300"
-                            >
-                                2
-                            </span>
-                            <span>
-                                <strong class="font-medium text-neutral-900 dark:text-neutral-100">
-                                    User overrides
-                                </strong>
-                                take highest priority over guild overrides and percentage rollout.
-                            </span>
-                        </li>
-                        <li class="flex items-start gap-2.5">
-                            <span
-                                class="text-micro mt-0.5 inline-flex size-5 shrink-0 items-center justify-center rounded-full border border-neutral-200 bg-white text-[11px] text-neutral-700 dark:border-neutral-800 dark:bg-neutral-950 dark:text-neutral-300"
-                            >
-                                3
-                            </span>
-                            <span>
-                                <strong class="font-medium text-neutral-900 dark:text-neutral-100">
-                                    Guild overrides
-                                </strong>
-                                allow or deny an entire server regardless of rollout percentage.
-                            </span>
-                        </li>
-                        <li class="flex items-start gap-2.5">
-                            <span
-                                class="text-micro mt-0.5 inline-flex size-5 shrink-0 items-center justify-center rounded-full border border-neutral-200 bg-white text-[11px] text-neutral-700 dark:border-neutral-800 dark:bg-neutral-950 dark:text-neutral-300"
-                            >
-                                4
-                            </span>
-                            <span>
-                                <strong class="font-medium text-neutral-900 dark:text-neutral-100">
-                                    Percentage rollout
-                                </strong>
-                                assigns sticky buckets via SHA-256 (0% adds zero hot-path overhead).
-                            </span>
-                        </li>
-                    </ol>
-                </div>
-            </div>
-        </div>
-
+        <!-- Scalable Master-Detail Flag Workspace -->
         <div
             v-else
-            class="grid flex-1 grid-cols-1 lg:grid-cols-[17rem_minmax(0,1fr)] lg:divide-x lg:divide-neutral-200 dark:lg:divide-neutral-800"
+            class="grid flex-1 grid-cols-1 lg:grid-cols-[18rem_minmax(0,1fr)] lg:divide-x lg:divide-neutral-200 dark:lg:divide-neutral-800"
         >
             <div
-                class="border-b border-neutral-200 bg-neutral-50/40 lg:border-b-0 dark:border-neutral-800 dark:bg-neutral-900/20"
+                aria-label="Feature flags list"
+                class="flex flex-col border-b border-neutral-200 bg-neutral-50/40 lg:border-b-0 dark:border-neutral-800 dark:bg-neutral-900/20"
             >
-                <div class="divide-y divide-neutral-200/70 dark:divide-neutral-800/80">
+                <div
+                    class="space-y-2.5 border-b border-neutral-200 px-5 py-4 sm:px-6 dark:border-neutral-800"
+                >
+                    <UInput
+                        v-model="searchQuery"
+                        type="search"
+                        size="sm"
+                        color="neutral"
+                        variant="outline"
+                        icon="i-ph-magnifying-glass"
+                        :placeholder="`Filter ${flags.length} ${flags.length === 1 ? 'flag' : 'flags'}...`"
+                        aria-label="Filter feature flags"
+                        class="w-full"
+                    />
+                    <InlineSwitch
+                        v-model="statusFilter"
+                        :options="filterOptions"
+                        label="Filter flags by status"
+                        mono
+                    />
+                </div>
+
+                <div
+                    v-if="visibleFlags.length === 0"
+                    class="px-5 py-8 text-[13px]/5 text-neutral-500 sm:px-6 dark:text-neutral-400"
+                >
+                    No matching feature flags.
+                </div>
+
+                <div
+                    v-else
+                    role="list"
+                    class="divide-y divide-neutral-200/70 dark:divide-neutral-800/80"
+                >
                     <button
-                        v-for="flag in flags"
+                        v-for="flag in visibleFlags"
                         :key="flag.key"
                         type="button"
-                        class="flex w-full cursor-pointer flex-col gap-1 px-4 py-3 text-left transition-colors focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-neutral-950 dark:focus-visible:outline-white"
+                        role="listitem"
+                        :aria-current="flag.key === activeFlag.key ? 'true' : undefined"
+                        class="flex w-full cursor-pointer flex-col gap-1 px-5 py-3.5 text-left transition-colors focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-neutral-950 sm:px-6 dark:focus-visible:outline-white"
                         :class="
                             flag.key === activeFlag.key
                                 ? 'bg-neutral-100/90 dark:bg-neutral-900'
@@ -198,7 +217,7 @@ const snapshotNowMs = computed<number | undefined>(() => {
                         "
                         @click="selectedKey = flag.key"
                     >
-                        <div class="flex items-center justify-between gap-2">
+                        <div class="flex w-full items-center justify-between gap-2">
                             <span
                                 class="truncate text-[13px]/5 font-semibold text-neutral-950 dark:text-white"
                             >
@@ -211,14 +230,22 @@ const snapshotNowMs = computed<number | undefined>(() => {
                                         ? 'bg-emerald-500'
                                         : 'bg-neutral-300 dark:bg-neutral-700'
                                 "
+                                :title="isFlagLive(flag) ? 'Live' : 'Off'"
                                 aria-hidden="true"
                             />
                         </div>
-                        <span
-                            class="text-[12px]/4 tabular-nums text-neutral-500 dark:text-neutral-400"
-                        >
-                            {{ flagSummaryLine(flag) }}
-                        </span>
+                        <div class="flex w-full items-baseline justify-between gap-2">
+                            <span
+                                class="font-mono truncate text-[11.5px]/4 text-neutral-500 dark:text-neutral-400"
+                            >
+                                {{ flag.key }}
+                            </span>
+                            <span
+                                class="font-mono shrink-0 text-[11.5px]/4 tabular-nums text-neutral-600 dark:text-neutral-300"
+                            >
+                                {{ flagSummaryLine(flag) }}
+                            </span>
+                        </div>
                     </button>
                 </div>
             </div>

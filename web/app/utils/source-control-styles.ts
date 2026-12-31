@@ -64,6 +64,21 @@ export function severityDotClass(severity: SecuritySeverity): string {
     }
 }
 
+export function severityBadgeClass(severity: SecuritySeverity): string {
+    switch (severity) {
+        case "critical":
+            return "border-rose-300 bg-rose-50 text-rose-800 dark:border-rose-800/80 dark:bg-rose-950/60 dark:text-rose-300";
+        case "high":
+            return "border-rose-200 bg-rose-50/70 text-rose-700 dark:border-rose-900/70 dark:bg-rose-950/40 dark:text-rose-300";
+        case "medium":
+            return "border-amber-200 bg-amber-50/80 text-amber-800 dark:border-amber-900/70 dark:bg-amber-950/40 dark:text-amber-300";
+        case "low":
+            return "border-neutral-200 bg-neutral-100 text-neutral-700 dark:border-neutral-800 dark:bg-neutral-900 dark:text-neutral-300";
+        default:
+            return "border-neutral-200 bg-neutral-50 text-neutral-500 dark:border-neutral-800 dark:bg-neutral-900/50 dark:text-neutral-400";
+    }
+}
+
 export function updateTextClass(kind: PackageUpdateKind): string {
     switch (kind) {
         case "major":

@@ -54,6 +54,7 @@ type AdminOverviewResponse struct {
 	ChibiLoaded        bool                     `json:"chibi_loaded"`
 	AudioCacheMaxBytes int64                    `json:"audio_cache_max_bytes"`
 	Telemetry          speech.TelemetryResponse `json:"telemetry"`
+	ActiveLiveSessions int                      `json:"active_live_sessions"`
 	ActiveSessions     []ActiveVCSessionInfo    `json:"active_sessions"`
 	Store              store.AdminStoreStats    `json:"store"`
 }
@@ -161,6 +162,11 @@ func (b *Bot) AdminOverviewSnapshot(ctx context.Context) (AdminOverviewResponse,
 		totalGuilds = int(storeStats.ConfiguredGuilds)
 	}
 
+	activeLiveSessions := 0
+	if b.coordinator != nil {
+		activeLiveSessions = b.coordinator.Snapshot().AudibleStreams
+	}
+
 	return AdminOverviewResponse{
 		Timestamp:        now.Format(time.RFC3339),
 		StartedAt:        b.startedAt.UTC().Format(time.RFC3339),
@@ -178,6 +184,7 @@ func (b *Bot) AdminOverviewSnapshot(ctx context.Context) (AdminOverviewResponse,
 		ChibiLoaded:        b.chibi != nil && b.chibi.IsLoaded(),
 		AudioCacheMaxBytes: speech.DefaultTTSCacheMaxBytes,
 		Telemetry:          telSnap,
+		ActiveLiveSessions: activeLiveSessions,
 		ActiveSessions:     activeSessions,
 		Store:              storeStats,
 	}, nil

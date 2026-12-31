@@ -98,6 +98,23 @@ export function securitySeverityTextClass(
     }
 }
 
+export function securitySeverityBadgeClass(
+    sev: SecurityIncidentSeverity | SecurityEventSeverity,
+): string {
+    switch (sev) {
+        case "critical":
+            return "border-rose-500/30 bg-rose-500/12 text-rose-700 dark:border-rose-500/35 dark:bg-rose-500/15 dark:text-rose-300";
+        case "high":
+            return "border-rose-400/25 bg-rose-500/8 text-rose-600 dark:border-rose-400/30 dark:bg-rose-500/12 dark:text-rose-400";
+        case "medium":
+            return "border-amber-500/30 bg-amber-500/10 text-amber-700 dark:border-amber-400/30 dark:bg-amber-400/12 dark:text-amber-300";
+        case "low":
+            return "border-neutral-300 bg-neutral-100 text-neutral-700 dark:border-neutral-700 dark:bg-neutral-800/80 dark:text-neutral-300";
+        default:
+            return "border-neutral-200 bg-neutral-50 text-neutral-500 dark:border-neutral-800 dark:bg-neutral-900 dark:text-neutral-400";
+    }
+}
+
 export function formatSecurityEventSeverity(
     sev: SecurityIncidentSeverity | SecurityEventSeverity,
 ): string {

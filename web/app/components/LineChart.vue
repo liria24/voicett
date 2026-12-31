@@ -37,6 +37,8 @@ const props = withDefaults(
         aspectWidth?: number;
         loading?: boolean;
         embedded?: boolean;
+        flat?: boolean;
+        yMaxOverride?: number;
     }>(),
     {
         subtitle: undefined,
@@ -59,6 +61,8 @@ const props = withDefaults(
         aspectWidth: undefined,
         loading: false,
         embedded: false,
+        flat: false,
+        yMaxOverride: undefined,
     },
 );
 
@@ -166,6 +170,9 @@ const AsyncChartCanvas = import.meta.client
           loadingComponent: ChartLoadingPlaceholder,
       })
     : null;
+const animKey = computed(
+    () => `${props.labels.length}-${props.labels[0] ?? ""}-${props.labels.at(-1) ?? ""}`,
+);
 </script>
 
 <template>
@@ -174,35 +181,42 @@ const AsyncChartCanvas = import.meta.client
         :class="
             embedded
                 ? ''
-                : 'rounded-xl border border-neutral-200 bg-white p-4 sm:p-5 dark:border-neutral-800 dark:bg-neutral-950'
+                : flat
+                  ? 'flex flex-col bg-white p-5 sm:p-6 dark:bg-neutral-950'
+                  : 'flex flex-col rounded-xl border border-neutral-200 bg-white p-5 sm:p-6 dark:border-neutral-800 dark:bg-neutral-950'
         "
     >
         <div
-            class="flex flex-wrap items-center justify-between gap-2"
+            class="flex flex-wrap items-baseline justify-between gap-2"
             :class="reservesKpiStrip ? 'mb-3' : embedded ? 'mb-3' : 'mb-4'"
         >
-            <div v-if="!embedded" class="flex flex-wrap items-baseline gap-2 whitespace-nowrap">
-                <h2 class="text-[14px]/5 font-semibold text-neutral-950 dark:text-white">
+            <div v-if="!embedded" class="flex flex-wrap items-baseline gap-2.5 whitespace-nowrap">
+                <h2
+                    class="text-[14px]/5 font-semibold tracking-[-0.01em] text-neutral-950 dark:text-white"
+                >
                     {{ title }}
                 </h2>
-                <span v-if="subtitle" class="text-[13px]/5 text-neutral-500 dark:text-neutral-400">
+                <span
+                    v-if="subtitle"
+                    class="font-mono text-[12px]/5 tabular-nums text-neutral-500 dark:text-neutral-400"
+                >
                     {{ subtitle }}
                 </span>
             </div>
             <span
                 v-else-if="subtitle"
-                class="whitespace-nowrap text-[13px]/5 text-neutral-500 dark:text-neutral-400"
+                class="font-mono whitespace-nowrap text-[12px]/5 tabular-nums text-neutral-500 dark:text-neutral-400"
             >
                 {{ subtitle }}
             </span>
 
-            <div v-if="hasControlsSlot" class="-my-1 -me-1 shrink-0">
+            <div v-if="hasControlsSlot" class="shrink-0">
                 <slot name="controls" />
             </div>
 
             <div
                 v-else-if="!showLegendInSubRow"
-                class="flex flex-wrap items-center gap-x-3.5 gap-y-1 text-[13px]/5"
+                class="flex flex-wrap items-center gap-x-3.5 gap-y-1 text-[12.5px]/5"
             >
                 <ChartLegendItems
                     :items="allLegendItems"
@@ -229,7 +243,7 @@ const AsyncChartCanvas = import.meta.client
         <div
             v-if="showLegendInSubRow"
             data-chart-legend
-            class="mt-2 mb-3 flex flex-wrap items-center gap-x-4 gap-y-1.5 text-[12px]/4"
+            class="mt-1.5 mb-3 flex flex-wrap items-center gap-x-4 gap-y-1.5 text-[12px]/4"
             :class="isDualAxis ? 'justify-between' : 'justify-start'"
         >
             <div data-axis-group="left" class="flex flex-wrap items-center gap-x-4 gap-y-1.5">
@@ -298,7 +312,12 @@ const AsyncChartCanvas = import.meta.client
             <AdminEmptyState description="No samples for selected series." padding-class="p-0" />
         </div>
 
-        <div v-else :style="{ aspectRatio: `${chartWidth} / ${chartHeight}` }" class="w-full">
+        <div
+            v-else
+            :key="animKey"
+            :style="{ aspectRatio: `${chartWidth} / ${chartHeight}` }"
+            class="voicett-anim-line w-full"
+        >
             <ClientOnly>
                 <component
                     :is="AsyncChartCanvas"
@@ -317,6 +336,7 @@ const AsyncChartCanvas = import.meta.client
                     :point-highlights="pointHighlights"
                     :tooltip-footnotes="tooltipFootnotes"
                     :aspect-ratio="aspectRatio"
+                    :y-max-override="yMaxOverride"
                 />
                 <template #fallback>
                     <div class="flex h-full w-full items-end px-2 pb-4 pt-2" aria-hidden="true">
@@ -325,5 +345,7 @@ const AsyncChartCanvas = import.meta.client
                 </template>
             </ClientOnly>
         </div>
+
+        <slot name="footer" />
     </component>
 </template>

@@ -50,9 +50,21 @@ export interface CoreLoad1hModel {
     summary: CoreLoad1hSummary | null;
 }
 
+const INFRA_TABS: readonly InfraWorkspaceTab[] = ["topology", "logs", "deployments"];
+
+function parseInfraTab(raw: unknown): InfraWorkspaceTab {
+    const val: unknown = Array.isArray(raw) ? raw[0] : raw;
+    if (typeof val === "string" && (INFRA_TABS as readonly string[]).includes(val)) {
+        return val as InfraWorkspaceTab;
+    }
+    return "topology";
+}
+
 export function useInfraData() {
+    const route = useRoute();
+    const router = useRouter();
     const deploymentsFilter = ref<InfraScope>("all");
-    const activeTab = ref<InfraWorkspaceTab>("topology");
+    const activeTab = ref<InfraWorkspaceTab>(parseInfraTab(route.query.tab));
     // Persist collapse preference in a cookie so SSR and client hydration agree with zero CLS.
     const loadStripCookie = useCookie<string>(LOAD_STRIP_COOKIE_KEY, {
         default: () => "0",
@@ -60,6 +72,29 @@ export function useInfraData() {
     });
     const loadStripOpen = computed<boolean>(() => loadStripCookie.value === "1");
     const errorMessage = ref<string | null>(null);
+
+    watch(
+        () => route.query.tab,
+        (next) => {
+            const parsed = parseInfraTab(next);
+            if (parsed !== activeTab.value) {
+                activeTab.value = parsed;
+            }
+        },
+    );
+
+    watch(activeTab, (tab) => {
+        const current = parseInfraTab(route.query.tab);
+        if (tab !== current) {
+            const nextQuery = { ...route.query };
+            if (tab === "topology") {
+                delete nextQuery.tab;
+            } else {
+                nextQuery.tab = tab;
+            }
+            void router.replace({ query: nextQuery });
+        }
+    });
 
     const { handleAuthFailure, handleFetchError } = useAdminAuth();
     const { timeZone, timeZoneLabel } = useAdminTimeZone();
@@ -321,61 +356,8 @@ export function useInfraData() {
         };
     });
 
-    const unifiedDeployments = computed<UnifiedDeploymentRow[]>(() => {
-        const rows: UnifiedDeploymentRow[] = [];
-        if (deploymentsFilter.value !== "web") {
-            for (const dep of core.value?.deployments ?? []) {
-                const metaParts: string[] = [];
-                if (dep.branch) {
-                    metaParts.push(dep.branch);
-                }
-                if (dep.commit_author) {
-                    metaParts.push(dep.commit_author);
-                } else if (dep.creator_name) {
-                    metaParts.push(dep.creator_name);
-                }
-                if (dep.reason) {
-                    metaParts.push(dep.reason);
-                }
-                rows.push({
-                    key: `core:${dep.id}`,
-                    platform: "core",
-                    platformLabel: "Core · Railway",
-                    id: dep.id,
-                    status: dep.status,
-                    createdAt: dep.created_at,
-                    title: dep.commit_message ?? `Deployment ${dep.id.slice(0, 8)}`,
-                    commitSha: dep.commit_hash ? dep.commit_hash.slice(0, 7) : null,
-                    commitUrl: dep.commit_url,
-                    meta: metaParts.join(" · ") || "Railway deployment",
-                    coreDetail: dep,
-                });
-            }
-        }
-        if (deploymentsFilter.value !== "core") {
-            const webDeps = web.value?.deployments ?? [];
-            webDeps.forEach((dep, idx) => {
-                const triggerLabel = formatCloudflareTrigger(dep.triggered_by);
-                const metaParts: string[] = [triggerLabel];
-                if (dep.source) {
-                    metaParts.push(dep.source);
-                }
-                rows.push({
-                    key: `web:${dep.id}`,
-                    platform: "web",
-                    platformLabel: "Web · Cloudflare",
-                    id: dep.id,
-                    status: idx === 0 ? "ACTIVE" : "REPLACED",
-                    createdAt: dep.created_at,
-                    title: `${web.value?.script_name ?? "voicett-web"} (${triggerLabel})`,
-                    commitSha: dep.version_id ? dep.version_id.slice(0, 8) : dep.id.slice(0, 8),
-                    commitUrl: null,
-                    meta: metaParts.join(" · "),
-                    coreDetail: null,
-                });
-            });
-        }
-        rows.sort((a, b) => {
+    function sortDeploymentRows(rows: UnifiedDeploymentRow[]): UnifiedDeploymentRow[] {
+        return rows.sort((a, b) => {
             const ta = Date.parse(a.createdAt);
             const tb = Date.parse(b.createdAt);
             if (Number.isFinite(ta) && Number.isFinite(tb) && ta !== tb) {
@@ -383,7 +365,86 @@ export function useInfraData() {
             }
             return b.createdAt.localeCompare(a.createdAt);
         });
-        return rows;
+    }
+
+    const coreDeploymentRows = computed<UnifiedDeploymentRow[]>(() => {
+        const rows: UnifiedDeploymentRow[] = [];
+        for (const dep of core.value?.deployments ?? []) {
+            const metaParts: string[] = [];
+            if (dep.branch) {
+                metaParts.push(dep.branch);
+            }
+            if (dep.commit_author) {
+                metaParts.push(dep.commit_author);
+            } else if (dep.creator_name) {
+                metaParts.push(dep.creator_name);
+            }
+            if (dep.reason) {
+                metaParts.push(dep.reason);
+            }
+            rows.push({
+                key: `core:${dep.id}`,
+                platform: "core",
+                platformLabel: "Core · Railway",
+                id: dep.id,
+                status: dep.status,
+                createdAt: dep.created_at,
+                title: dep.commit_message ?? `Deployment ${dep.id.slice(0, 8)}`,
+                commitSha: dep.commit_hash ? dep.commit_hash.slice(0, 7) : null,
+                commitUrl: dep.commit_url,
+                meta: metaParts.join(" · ") || "Railway deployment",
+                coreDetail: dep,
+            });
+        }
+        return sortDeploymentRows(rows);
+    });
+
+    const webDeploymentRows = computed<UnifiedDeploymentRow[]>(() => {
+        const rows: UnifiedDeploymentRow[] = [];
+        const webDeps = web.value?.deployments ?? [];
+        webDeps.forEach((dep, idx) => {
+            const triggerLabel = formatCloudflareTrigger(dep.triggered_by);
+            const metaParts: string[] = [triggerLabel];
+            if (dep.source) {
+                metaParts.push(dep.source);
+            }
+            rows.push({
+                key: `web:${dep.id}`,
+                platform: "web",
+                platformLabel: "Web · Cloudflare",
+                id: dep.id,
+                status: idx === 0 ? "ACTIVE" : "REPLACED",
+                createdAt: dep.created_at,
+                title: `${web.value?.script_name ?? "voicett-web"} (${triggerLabel})`,
+                commitSha: dep.version_id ? dep.version_id.slice(0, 8) : dep.id.slice(0, 8),
+                commitUrl: null,
+                meta: metaParts.join(" · "),
+                coreDetail: null,
+            });
+        });
+        return sortDeploymentRows(rows);
+    });
+
+    const unifiedDeployments = computed<UnifiedDeploymentRow[]>(() => {
+        const rows: UnifiedDeploymentRow[] = [];
+        if (deploymentsFilter.value !== "web") {
+            rows.push(...coreDeploymentRows.value);
+        }
+        if (deploymentsFilter.value !== "core") {
+            rows.push(...webDeploymentRows.value);
+        }
+        return sortDeploymentRows(rows);
+    });
+
+    const coreSubtitle = computed(() => {
+        const region =
+            core.value?.service?.region ?? core.value?.latest_deployment?.instances[0]?.region;
+        return region ? `Railway · ${region}` : "Railway";
+    });
+
+    const webSubtitle = computed(() => {
+        const script = web.value?.script_name;
+        return script ? `Cloudflare Workers · ${script}` : "Cloudflare Workers";
     });
 
     const infraPending = computed(
@@ -431,6 +492,10 @@ export function useInfraData() {
         railway1h,
         showLoadStrip,
         coreLoad1h,
+        coreDeploymentRows,
+        webDeploymentRows,
+        coreSubtitle,
+        webSubtitle,
         unifiedDeployments,
         totalDeploymentsCount,
         refreshAll,

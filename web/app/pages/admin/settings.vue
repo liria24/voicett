@@ -7,6 +7,14 @@ useHead({
     title: "Settings - voicett",
 });
 
+const route = useRoute();
+
+const requestedFlagKey = computed<string>(() => {
+    const raw = route.query.flag;
+    const val = Array.isArray(raw) ? raw[0] : raw;
+    return typeof val === "string" ? val : "";
+});
+
 const {
     activeTab,
     settingsTabs,
@@ -76,6 +84,7 @@ const {
                 :saving-key="flags.savingKey.value"
                 :resetting-key="flags.resettingKey.value"
                 :sync-version="flags.syncVersion.value"
+                :initial-flag-key="requestedFlagKey"
                 :error-message="flags.errorMessage.value"
                 :success-message="flags.successMessage.value"
                 @save="flags.handleSave"

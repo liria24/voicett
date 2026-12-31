@@ -63,6 +63,8 @@ watch(
 
 const showProgressBar = computed(() => isNavigating.value || showDelayedLoading.value);
 
+const sidebarCollapsed = inject<Ref<boolean>>("voicett-sidebar-collapsed", ref(false));
+
 const stopStart = nuxtApp.hook("page:start", () => {
     isNavigating.value = true;
 });
@@ -98,8 +100,20 @@ onBeforeUnmount(() => {
                         right: 'gap-2',
                     }"
                 >
+                    <template #leading>
+                        <UDashboardSidebarCollapse
+                            v-if="sidebarCollapsed"
+                            color="neutral"
+                            variant="outline"
+                            size="xs"
+                            square
+                            aria-label="Expand sidebar"
+                            class="touch-target hidden text-neutral-500 hover:text-neutral-950 lg:inline-flex dark:text-neutral-400 dark:hover:text-white"
+                        />
+                    </template>
+
                     <template #title>
-                        <div class="flex min-w-0 items-center gap-3.5">
+                        <div class="flex min-w-0 items-center gap-3">
                             <slot name="title-prefix" />
                             <h1
                                 class="truncate text-[17px]/6 font-semibold tracking-tight text-neutral-950 sm:text-[18px]/6 dark:text-white"
@@ -184,7 +198,7 @@ onBeforeUnmount(() => {
                 :class="
                     props.flush
                         ? 'flex min-h-full w-full shrink-0 flex-col *:shrink-0'
-                        : 'mx-auto flex min-h-full w-full max-w-6xl shrink-0 flex-col px-4 py-5 sm:px-6 sm:py-6 *:shrink-0'
+                        : 'flex min-h-full w-full shrink-0 flex-col px-5 py-5 sm:px-6 sm:py-6 *:shrink-0'
                 "
             >
                 <slot />

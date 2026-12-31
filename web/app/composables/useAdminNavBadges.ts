@@ -10,15 +10,18 @@ export interface AdminNavBadgesState {
     feedbackOpen: number;
     securityOpen: number;
     securityOpenHighPlus: number;
+    dailyBurnUsd: number | null;
     fetchedAt: number;
 }
 
 let feedbackRevision = 0;
 let securityRevision = 0;
+let dailyBurnRevision = 0;
 let clientMounted = false;
 let lastFailedAt = 0;
 let pendingFeedbackOpen: number | null = null;
 let pendingSecurityCounts: SecurityIncidentCounts | null = null;
+let pendingDailyBurnUsd: number | null | undefined;
 
 export function formatNavBadgeCount(count: number): string {
     if (!Number.isFinite(count) || count <= 0) {
@@ -28,16 +31,25 @@ export function formatNavBadgeCount(count: number): string {
     return whole > 99 ? "99+" : String(whole);
 }
 
+export function formatDailyBurnBadge(usd: number | null): string {
+    if (usd === null || !Number.isFinite(usd) || usd < 0) {
+        return "";
+    }
+    return `$${usd.toFixed(2)}/d`;
+}
+
 /**
  * Resets module-level hydration/revision guards for unit tests.
  */
 export function resetNavBadgesInternalsForTest(): void {
     feedbackRevision = 0;
     securityRevision = 0;
+    dailyBurnRevision = 0;
     clientMounted = false;
     lastFailedAt = 0;
     pendingFeedbackOpen = null;
     pendingSecurityCounts = null;
+    pendingDailyBurnUsd = undefined;
 }
 
 export function useAdminNavBadges() {
@@ -46,6 +58,7 @@ export function useAdminNavBadges() {
         feedbackOpen: 0,
         securityOpen: 0,
         securityOpenHighPlus: 0,
+        dailyBurnUsd: null,
         fetchedAt: 0,
     }));
 
@@ -63,6 +76,14 @@ export function useAdminNavBadges() {
             ...badges.value,
             securityOpen: Math.max(0, Math.trunc(counts.open_total)),
             securityOpenHighPlus: Math.max(0, Math.trunc(counts.open_critical + counts.open_high)),
+        };
+    }
+
+    function applyDailyBurnUsd(usd: number | null): void {
+        dailyBurnRevision++;
+        badges.value = {
+            ...badges.value,
+            dailyBurnUsd: usd !== null && Number.isFinite(usd) && usd >= 0 ? usd : null,
         };
     }
 
@@ -88,6 +109,18 @@ export function useAdminNavBadges() {
         applySecurityIncidentCounts(counts);
     }
 
+    function syncDailyBurnUsd(usd: number | null): void {
+        if (!import.meta.client) {
+            return;
+        }
+        const normalized = usd !== null && Number.isFinite(usd) && usd >= 0 ? usd : null;
+        if (!clientMounted) {
+            pendingDailyBurnUsd = normalized;
+            return;
+        }
+        applyDailyBurnUsd(normalized);
+    }
+
     /**
      * Enables reactive badge updates after client hydration completes and flushes any counts
      * buffered during initial setup so SSR and initial hydration HTML always match.
@@ -107,18 +140,26 @@ export function useAdminNavBadges() {
             pendingSecurityCounts = null;
             applySecurityIncidentCounts(nextCounts);
         }
+        if (pendingDailyBurnUsd !== undefined) {
+            const nextBurn = pendingDailyBurnUsd;
+            pendingDailyBurnUsd = undefined;
+            applyDailyBurnUsd(nextBurn);
+        }
     }
 
     function resetNavBadges(): void {
         feedbackRevision++;
         securityRevision++;
+        dailyBurnRevision++;
         lastFailedAt = 0;
         pendingFeedbackOpen = null;
         pendingSecurityCounts = null;
+        pendingDailyBurnUsd = undefined;
         badges.value = {
             feedbackOpen: 0,
             securityOpen: 0,
             securityOpenHighPlus: 0,
+            dailyBurnUsd: null,
             fetchedAt: 0,
         };
     }
@@ -139,6 +180,7 @@ export function useAdminNavBadges() {
 
         const fbRev = feedbackRevision;
         const secRev = securityRevision;
+        const burnRev = dailyBurnRevision;
 
         try {
             const data = await adminClientCache.dedup<AdminNavBadgesResponse | null>(
@@ -163,27 +205,30 @@ export function useAdminNavBadges() {
             }
             const feedbackUnchanged = fbRev === feedbackRevision;
             const securityUnchanged = secRev === securityRevision;
-            if (!feedbackUnchanged && !securityUnchanged) {
+            const burnUnchanged = burnRev === dailyBurnRevision;
+            if (!feedbackUnchanged && !securityUnchanged && !burnUnchanged) {
                 return;
             }
             const feedbackOpen = data.feedback_open;
             const securityOpen = data.security_open;
             const securityOpenHighPlus = data.security_open_high_plus;
-            const bothFresh =
-                feedbackUnchanged &&
-                securityUnchanged &&
-                typeof feedbackOpen === "number" &&
-                typeof securityOpen === "number";
+            const dailyBurn = data.daily_burn_usd;
+            // `/api/admin/badges` intentionally returns `feedback_open: null` in Sleep-Safe mode
+            // so it never wakes Railway Core; treat the snapshot as fresh whenever D1 security
+            // counts succeed and no in-flight local sync invalidated the applied fields.
+            const hasSecurity = typeof securityOpen === "number";
+            const feedbackConsistent = feedbackOpen === null || feedbackUnchanged;
+            const isFresh = hasSecurity && securityUnchanged && feedbackConsistent;
 
-            if (bothFresh) {
+            if (isFresh) {
                 lastFailedAt = 0;
-            } else if (feedbackOpen === null || securityOpen === null) {
+            } else if (!hasSecurity) {
                 lastFailedAt = Date.now();
             }
 
             const next: AdminNavBadgesState = {
                 ...badges.value,
-                fetchedAt: bothFresh ? Date.now() : badges.value.fetchedAt,
+                fetchedAt: isFresh ? Date.now() : badges.value.fetchedAt,
             };
             if (feedbackUnchanged && typeof feedbackOpen === "number") {
                 next.feedbackOpen = Math.max(0, Math.trunc(feedbackOpen));
@@ -194,6 +239,14 @@ export function useAdminNavBadges() {
                     typeof securityOpenHighPlus === "number"
                         ? Math.max(0, Math.trunc(securityOpenHighPlus))
                         : 0;
+            }
+            if (
+                burnUnchanged &&
+                typeof dailyBurn === "number" &&
+                Number.isFinite(dailyBurn) &&
+                dailyBurn >= 0
+            ) {
+                next.dailyBurnUsd = dailyBurn;
             }
             badges.value = next;
         } catch {
@@ -208,6 +261,7 @@ export function useAdminNavBadges() {
         refreshNavBadges,
         syncFeedbackOpenCount,
         syncSecurityIncidentCounts,
+        syncDailyBurnUsd,
         resetNavBadges,
     };
 }

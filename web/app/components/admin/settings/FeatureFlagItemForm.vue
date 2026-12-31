@@ -12,7 +12,6 @@ import { formatFeatureFlagSummary, isFeatureFlagLive } from "~/utils/feature-fla
 
 const SNOWFLAKE_RE = /^\d{17,20}$/;
 const MAX_OVERRIDES_PER_SCOPE = 100;
-const ROLLOUT_PRESETS = [0, 10, 25, 50, 100] as const;
 
 type OverrideEffect = "allow" | "deny";
 
@@ -207,8 +206,8 @@ watch([() => props.flag, () => props.syncVersion], ([nextFlag, nextSync], [, pre
 </script>
 
 <template>
-    <form class="flex flex-1 flex-col justify-between p-4 sm:p-6" @submit.prevent="handleSubmit">
-        <div class="space-y-6">
+    <form class="flex flex-1 flex-col justify-between p-5 sm:p-6" @submit.prevent="handleSubmit">
+        <div class="max-w-2xl space-y-6">
             <!-- Compact header + integrated master switch -->
             <div class="flex flex-wrap items-start justify-between gap-4">
                 <div class="min-w-0 flex-1 space-y-1">
@@ -222,7 +221,7 @@ watch([() => props.flag, () => props.syncVersion], ([nextFlag, nextSync], [, pre
                             {{ flag.key }}
                         </code>
                         <span
-                            class="inline-flex items-center gap-1.5 text-[12px]/4 tabular-nums text-neutral-500 dark:text-neutral-400"
+                            class="font-mono inline-flex items-center gap-1.5 text-[12px]/4 tabular-nums text-neutral-500 dark:text-neutral-400"
                         >
                             <span
                                 class="size-1.5 shrink-0 rounded-full"
@@ -327,24 +326,11 @@ watch([() => props.flag, () => props.syncVersion], ([nextFlag, nextSync], [, pre
                             size="sm"
                             :disabled="isBusy"
                             :aria-invalid="isPercentInvalid ? 'true' : undefined"
-                            class="w-18 tabular-nums"
+                            class="font-mono w-18 tabular-nums"
                         />
-                        <span class="text-[13px]/5 text-neutral-500 dark:text-neutral-400">%</span>
-                    </div>
-
-                    <div class="flex flex-wrap items-center gap-1">
-                        <UButton
-                            v-for="preset in ROLLOUT_PRESETS"
-                            :key="preset"
-                            type="button"
-                            size="xs"
-                            :color="parsedPercent === preset ? 'primary' : 'neutral'"
-                            :variant="parsedPercent === preset ? 'solid' : 'outline'"
-                            :disabled="isBusy"
-                            @click="draft.rolloutPercentInput = String(preset)"
+                        <span class="font-mono text-[13px]/5 text-neutral-500 dark:text-neutral-400"
+                            >%</span
                         >
-                            {{ preset }}%
-                        </UButton>
                     </div>
                 </div>
 
@@ -357,7 +343,7 @@ watch([() => props.flag, () => props.syncVersion], ([nextFlag, nextSync], [, pre
                 </p>
             </div>
 
-            <!-- Compact unified Overrides section (User > Guild precedence) -->
+            <!-- Compact unified Overrides section -->
             <div class="space-y-3 border-t border-neutral-200 pt-5 dark:border-neutral-800">
                 <div class="flex flex-wrap items-center justify-between gap-2">
                     <div class="flex items-baseline gap-2">
@@ -365,7 +351,7 @@ watch([() => props.flag, () => props.syncVersion], ([nextFlag, nextSync], [, pre
                             Overrides
                         </h4>
                         <span
-                            class="text-[12px]/4 tabular-nums text-neutral-500 dark:text-neutral-400"
+                            class="font-mono text-[12px]/4 tabular-nums text-neutral-500 dark:text-neutral-400"
                         >
                             {{ totalOverrideCount }} configured
                             <template v-if="totalOverrideCount > 0">
@@ -494,8 +480,7 @@ watch([() => props.flag, () => props.syncVersion], ([nextFlag, nextSync], [, pre
                 </ul>
 
                 <p v-else class="text-[12px]/4 text-neutral-500 dark:text-neutral-400">
-                    No user or guild overrides configured. Evaluation order: Master switch -&gt;
-                    User override -&gt; Guild override -&gt; Percentage rollout.
+                    No user or guild overrides configured.
                 </p>
             </div>
         </div>

@@ -388,20 +388,36 @@ describe("Phase 3a C3 Owner Boundary, H4 Token CAS Refresh & C4 Live Delegation 
 
         // Test `syncDiscordUserIdFromAccount` hook helper first on `user_new_discord` and negative cases.
         expect(
-            await syncDiscordUserIdFromAccount(d1, {
-                providerId: "discord",
-                userId: "user_new_discord",
-                accountId: "222222222222222222",
-            }),
+            await syncDiscordUserIdFromAccount(
+                d1,
+                {
+                    providerId: "discord",
+                    userId: "user_new_discord",
+                    accountId: "222222222222222222",
+                },
+                { discordUsername: "@liry24" },
+            ),
         ).toBe(true);
-        // Second call with the same Discord ID is an idempotent no-op (0 rows written).
+        // Second call with the same Discord ID + username is an idempotent no-op (0 rows written).
         expect(
-            await syncDiscordUserIdFromAccount(d1, {
-                providerId: "discord",
-                userId: "user_new_discord",
-                accountId: "222222222222222222",
-            }),
+            await syncDiscordUserIdFromAccount(
+                d1,
+                {
+                    providerId: "discord",
+                    userId: "user_new_discord",
+                    accountId: "222222222222222222",
+                },
+                { discordUsername: "liry24" },
+            ),
         ).toBe(false);
+        const syncedUsername = (
+            sqlite
+                .prepare("SELECT discord_username FROM user WHERE id = ?")
+                .get("user_new_discord") as {
+                discord_username: string | null;
+            }
+        ).discord_username;
+        expect(syncedUsername).toBe("liry24");
         // Non-Discord providers, invalid snowflakes, and mixed-provider users are all refused.
         expect(
             await syncDiscordUserIdFromAccount(d1, {
@@ -411,11 +427,15 @@ describe("Phase 3a C3 Owner Boundary, H4 Token CAS Refresh & C4 Live Delegation 
             }),
         ).toBe(false);
         expect(
-            await syncDiscordUserIdFromAccount(d1, {
-                providerId: "discord",
-                userId: "user_mixed",
-                accountId: OWNER_DISCORD_ID,
-            }),
+            await syncDiscordUserIdFromAccount(
+                d1,
+                {
+                    providerId: "discord",
+                    userId: "user_mixed",
+                    accountId: OWNER_DISCORD_ID,
+                },
+                { discordUsername: "forged_handle" },
+            ),
         ).toBe(false);
         expect(
             await syncDiscordUserIdFromAccount(d1, {

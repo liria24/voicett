@@ -47,6 +47,7 @@ const props = defineProps<{
     pointHighlights?: readonly ChartPointHighlight[];
     tooltipFootnotes?: readonly (readonly ChartTooltipNote[] | null)[];
     aspectRatio: number;
+    yMaxOverride?: number;
 }>();
 
 const chartUid = useId().replaceAll(/[^a-zA-Z0-9_-]/g, "");
@@ -94,9 +95,16 @@ const leftSeries = computed(() =>
 const rightSeries = computed(() => (promotedRightToLeft.value ? [] : rawRightSeries.value));
 const hasRightAxis = computed(() => rightSeries.value.length > 0);
 
-const leftMaxValue = computed(() =>
-    computeNiceMax(leftSeries.value.length > 0 ? leftSeries.value : props.series),
-);
+const leftMaxValue = computed(() => {
+    if (
+        typeof props.yMaxOverride === "number" &&
+        Number.isFinite(props.yMaxOverride) &&
+        props.yMaxOverride > 0
+    ) {
+        return props.yMaxOverride;
+    }
+    return computeNiceMax(leftSeries.value.length > 0 ? leftSeries.value : props.series);
+});
 const rightMaxValue = computed(() => computeNiceMax(rightSeries.value));
 const xTickValues = computed<number[]>(() => computeXTickValues(props.labels.length));
 
@@ -695,16 +703,16 @@ function buildTooltipDisplay(points: readonly ChartPoint<unknown>[]): TooltipDis
             content: { side: 'top', sideOffset: 10, updatePositionStrategy: 'always' },
         }"
         :ui="{
-            root: 'select-none tabular-nums',
+            root: 'select-none tabular-nums [&_text]:font-mono',
             tooltip:
-                'min-w-44 rounded-lg border border-neutral-200 bg-white/95 px-3 py-2 text-[13px]/5 shadow-md backdrop-blur-sm ring-0 dark:border-neutral-800 dark:bg-neutral-950/95',
+                'min-w-44 rounded-lg border border-neutral-200 bg-white/95 px-3 py-2 text-[12.5px]/5 shadow-md backdrop-blur-sm ring-0 dark:border-neutral-800 dark:bg-neutral-950/95',
         }"
     >
         <template #tooltip="{ points }">
             <template v-for="(tip, idx) in [buildTooltipDisplay(points)]" :key="idx">
                 <p
                     v-if="tip.title"
-                    class="mb-1.5 font-medium tabular-nums text-neutral-950 dark:text-white"
+                    class="mb-1.5 font-mono font-medium tabular-nums text-neutral-950 dark:text-white"
                 >
                     {{ tip.title }}
                 </p>
@@ -734,14 +742,14 @@ function buildTooltipDisplay(points: readonly ChartPoint<unknown>[]): TooltipDis
                             />
                             <span>{{ row.label }}</span>
                         </span>
-                        <span class="font-medium text-neutral-950 dark:text-white">
+                        <span class="font-mono font-medium text-neutral-950 dark:text-white">
                             {{ row.value }}
                         </span>
                     </div>
                 </div>
                 <div
                     v-if="tip.footnotes.length > 0"
-                    class="mt-2 space-y-1 border-t border-neutral-100 pt-1.5 text-[12px]/4 tabular-nums dark:border-neutral-900"
+                    class="mt-2 space-y-1 border-t border-neutral-100 pt-1.5 font-mono text-[11.5px]/4 tabular-nums dark:border-neutral-900"
                 >
                     <template v-for="(note, nIdx) in tip.footnotes" :key="`note-${nIdx}`">
                         <div v-if="note.label" class="flex items-center justify-between gap-3">

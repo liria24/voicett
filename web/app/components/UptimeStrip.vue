@@ -12,19 +12,26 @@ import {
     formatHourRange,
 } from "~~/shared/utils/format";
 
-import type { SegmentedOption } from "./SegmentedControl.vue";
+import type { InlineSwitchOption } from "./InlineSwitch.vue";
 
-const props = defineProps<{
-    uptime: AdminUptimeResponse | null;
-    window: UptimeWindow;
-    loading?: boolean;
-}>();
+const props = withDefaults(
+    defineProps<{
+        uptime: AdminUptimeResponse | null;
+        window: UptimeWindow;
+        loading?: boolean;
+        flat?: boolean;
+    }>(),
+    {
+        loading: false,
+        flat: false,
+    },
+);
 
 const emit = defineEmits<{
     "update:window": [value: UptimeWindow];
 }>();
 
-const windowOptions: readonly SegmentedOption<UptimeWindow>[] = [
+const windowOptions: readonly InlineSwitchOption<UptimeWindow>[] = [
     { value: "72h", label: "72h" },
     { value: "30d", label: "30d" },
     { value: "90d", label: "90d" },
@@ -95,6 +102,17 @@ const centerAxisSummary = computed(() => {
         return `${props.uptime.overall_pct.toFixed(2)}% uptime`;
     }
     return `${props.uptime.overall_pct.toFixed(2)}% uptime · ${formatDurationMinutes(props.uptime.total_downtime_minutes)} down`;
+});
+
+const uptimePctToneClass = computed(() => {
+    const pct = props.uptime?.overall_pct ?? 100;
+    if (pct < 99) {
+        return "text-rose-600 dark:text-rose-400";
+    }
+    if (pct < 99.9) {
+        return "text-amber-600 dark:text-amber-400";
+    }
+    return "text-emerald-600 dark:text-emerald-400";
 });
 
 function barColorClass(status: UptimeStatus): string {
@@ -186,20 +204,27 @@ const srAnnouncement = computed(() => {
     const inc = hoveredIncident.value ? ` (${hoveredIncident.value.text})` : "";
     return `${bucketHeading(bucket)}: ${statusText(bucket.status)}${pct}${inc}`;
 });
+
+function fadeDelayStyle(idx: number): CSSProperties {
+    const count = Math.max(1, buckets.value.length - 1);
+    const delayMs = Math.round((idx / count) * 220);
+    return { "--d": `${delayMs}ms` } as CSSProperties;
+}
 </script>
 
 <template>
-    <AdminCard>
+    <AdminCard :flat="props.flat" class="h-full">
         <template #title>
-            <div class="flex items-center gap-2.5">
+            <div class="flex items-baseline gap-2.5">
                 <h2
-                    class="text-trim whitespace-nowrap text-[14px]/5 font-semibold text-neutral-950 dark:text-white"
+                    class="whitespace-nowrap text-[14px]/5 font-semibold tracking-[-0.01em] text-neutral-950 dark:text-white"
                 >
                     Uptime
                 </h2>
                 <span
                     v-if="uptime?.has_data"
-                    class="text-trim text-[13px]/5 font-medium tabular-nums text-neutral-600 dark:text-neutral-300"
+                    class="font-mono text-[13px]/5 font-medium tabular-nums"
+                    :class="uptimePctToneClass"
                 >
                     {{ uptime.overall_pct.toFixed(2) }}%
                 </span>
@@ -207,111 +232,111 @@ const srAnnouncement = computed(() => {
         </template>
 
         <template #actions>
-            <div class="flex items-center gap-4">
-                <div
-                    class="hidden items-center gap-3 text-[12px]/4 text-neutral-500 sm:flex dark:text-neutral-400"
-                >
-                    <span class="inline-flex items-center gap-1.5">
-                        <span class="h-2.5 w-1 rounded-[1px] bg-emerald-500/85" />
-                        <span class="text-trim">Up</span>
-                    </span>
-                    <span class="inline-flex items-center gap-1.5">
-                        <span class="h-2.5 w-1 rounded-[1px] bg-amber-500/90" />
-                        <span class="text-trim">Degraded</span>
-                    </span>
-                    <span class="inline-flex items-center gap-1.5">
-                        <span class="h-2.5 w-1 rounded-[1px] bg-rose-500" />
-                        <span class="text-trim">Down</span>
-                    </span>
-                </div>
-
-                <SegmentedControl
-                    :model-value="props.window"
-                    :options="windowOptions"
-                    label="Uptime window"
-                    variant="text"
-                    @update:model-value="emit('update:window', $event)"
-                />
-            </div>
+            <InlineSwitch
+                :model-value="props.window"
+                :options="windowOptions"
+                label="Uptime window"
+                mono
+                @update:model-value="emit('update:window', $event)"
+            />
         </template>
 
-        <USkeleton
-            v-if="loading && buckets.length === 0"
-            class="h-8 w-full rounded-md"
-            aria-hidden="true"
-        />
+        <div class="my-auto py-1">
+            <USkeleton
+                v-if="loading && buckets.length === 0"
+                class="h-8 w-full rounded-md"
+                aria-hidden="true"
+            />
 
-        <div v-else class="relative" @pointerleave="onBarsPointerLeave">
-            <div
-                ref="barsContainerRef"
-                tabindex="0"
-                class="group/bars flex h-8 cursor-pointer items-stretch rounded-sm focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-neutral-950 dark:focus-visible:outline-white"
-                :class="
-                    props.window === '90d' ? 'gap-px sm:gap-0.5' : 'gap-px sm:gap-0.5 md:gap-0.75'
-                "
-                role="img"
-                aria-label="Service uptime history. Use left and right arrow keys or tap to inspect intervals."
-                @pointerenter="onBarsPointerEnter"
-                @pointermove="onBarsPointerMove"
-                @click="onBarsClick"
-                @keydown="onBarsKeyDown"
-                @blur="onBarsBlur"
-            >
+            <div v-else class="relative" @pointerleave="onBarsPointerLeave">
                 <div
-                    v-for="(bucket, idx) in buckets"
-                    :key="bucket.start_unix"
-                    class="flex-1 cursor-default rounded-[1px] sm:rounded-[2px] transition-opacity duration-150"
-                    :class="[
-                        barColorClass(bucket.status),
-                        hoverIndex !== null && hoverIndex !== idx ? 'opacity-35' : '',
-                    ]"
-                />
+                    ref="barsContainerRef"
+                    tabindex="0"
+                    class="group/bars flex h-8 cursor-pointer items-stretch rounded-sm focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-neutral-950 dark:focus-visible:outline-white"
+                    :class="props.window === '90d' ? 'gap-px sm:gap-0.5' : 'gap-0.5 md:gap-[2.5px]'"
+                    role="img"
+                    aria-label="Service uptime history. Use left and right arrow keys or tap to inspect intervals."
+                    @pointerenter="onBarsPointerEnter"
+                    @pointermove="onBarsPointerMove"
+                    @click="onBarsClick"
+                    @keydown="onBarsKeyDown"
+                    @blur="onBarsBlur"
+                >
+                    <div
+                        v-for="(bucket, idx) in buckets"
+                        :key="`${props.window}-${bucket.start_unix}`"
+                        class="voicett-anim-uptime flex-1 cursor-default transition-opacity duration-150"
+                        :class="[
+                            props.window === '90d' ? 'rounded-[2px]' : 'rounded-[3px]',
+                            barColorClass(bucket.status),
+                            hoverIndex !== null && hoverIndex !== idx ? 'opacity-35' : '',
+                        ]"
+                        :style="fadeDelayStyle(idx)"
+                    />
+                </div>
+
+                <div
+                    v-if="hoveredBucket"
+                    :style="tooltipStyle"
+                    class="pointer-events-none absolute bottom-[calc(100%+10px)] z-20 min-w-44 rounded-lg border border-neutral-200 bg-white/95 px-3 py-2 text-[12.5px]/5 shadow-md backdrop-blur-sm dark:border-neutral-800 dark:bg-neutral-950/95"
+                >
+                    <p class="font-mono font-medium tabular-nums text-neutral-950 dark:text-white">
+                        {{ bucketHeading(hoveredBucket) }}
+                    </p>
+                    <div class="mt-1 flex items-center justify-between gap-4 tabular-nums">
+                        <span
+                            class="inline-flex items-center gap-1.5 text-neutral-600 dark:text-neutral-300"
+                        >
+                            <span
+                                class="size-1.5 shrink-0 rounded-full"
+                                :class="statusDotClass(hoveredBucket.status)"
+                            />
+                            <span>{{ statusText(hoveredBucket.status) }}</span>
+                        </span>
+                        <span
+                            v-if="hoveredBucket.status !== 'no_data'"
+                            class="font-mono font-medium text-neutral-950 dark:text-white"
+                        >
+                            {{ hoveredBucket.uptime_pct.toFixed(1) }}%
+                        </span>
+                    </div>
+                    <p
+                        v-if="hoveredIncident"
+                        class="mt-0.5 font-mono tabular-nums"
+                        :class="hoveredIncident.toneClass"
+                    >
+                        {{ hoveredIncident.text }}
+                    </p>
+                </div>
+                <span class="sr-only" aria-live="polite">{{ srAnnouncement }}</span>
             </div>
 
             <div
-                v-if="hoveredBucket"
-                :style="tooltipStyle"
-                class="pointer-events-none absolute bottom-[calc(100%+10px)] z-20 min-w-43 rounded-lg border border-neutral-200 bg-white/95 px-3 py-2 text-[13px]/5 shadow-md backdrop-blur-sm dark:border-neutral-800 dark:bg-neutral-950/95"
+                class="mt-2.5 flex items-center justify-between gap-3 font-mono text-[11.5px]/4 text-neutral-500 tabular-nums dark:text-neutral-400"
             >
-                <p class="font-medium tabular-nums text-neutral-950 dark:text-white">
-                    {{ bucketHeading(hoveredBucket) }}
-                </p>
-                <div class="mt-1 flex items-center justify-between gap-4 tabular-nums">
-                    <span
-                        class="inline-flex items-center gap-1.5 text-neutral-600 dark:text-neutral-300"
-                    >
-                        <span
-                            class="h-1.5 w-1.5 shrink-0 rounded-full"
-                            :class="statusDotClass(hoveredBucket.status)"
-                        />
-                        <span>{{ statusText(hoveredBucket.status) }}</span>
-                    </span>
-                    <span
-                        v-if="hoveredBucket.status !== 'no_data'"
-                        class="font-medium text-neutral-950 dark:text-white"
-                    >
-                        {{ hoveredBucket.uptime_pct.toFixed(1) }}%
-                    </span>
-                </div>
-                <p
-                    v-if="hoveredIncident"
-                    class="mt-0.5 tabular-nums"
-                    :class="hoveredIncident.toneClass"
-                >
-                    {{ hoveredIncident.text }}
-                </p>
+                <span class="shrink-0">{{ startAxisLabel }}</span>
+                <span class="shrink-0">{{ endAxisLabel }}</span>
             </div>
-            <span class="sr-only" aria-live="polite">{{ srAnnouncement }}</span>
         </div>
 
         <div
-            class="mt-3 flex items-center gap-3 text-[12px]/4 text-neutral-500 tabular-nums dark:text-neutral-400"
+            class="mt-auto flex items-center justify-between gap-3 border-t border-neutral-100 pt-3 text-[12px]/4 text-neutral-500 dark:border-neutral-900 dark:text-neutral-400"
         >
-            <span class="text-trim shrink-0">{{ startAxisLabel }}</span>
-            <USeparator class="flex-1" />
-            <span class="text-trim shrink-0">{{ centerAxisSummary }}</span>
-            <USeparator class="hidden flex-1 sm:block" />
-            <span class="text-trim shrink-0">{{ endAxisLabel }}</span>
+            <span class="truncate font-mono tabular-nums">{{ centerAxisSummary }}</span>
+            <div class="hidden shrink-0 items-center gap-3 sm:flex">
+                <span class="inline-flex items-center gap-1">
+                    <span class="h-2.5 w-1 rounded-[1px] bg-emerald-500/85" />
+                    <span>Up</span>
+                </span>
+                <span class="inline-flex items-center gap-1">
+                    <span class="h-2.5 w-1 rounded-[1px] bg-amber-500/90" />
+                    <span>Degraded</span>
+                </span>
+                <span class="inline-flex items-center gap-1">
+                    <span class="h-2.5 w-1 rounded-[1px] bg-rose-500" />
+                    <span>Down</span>
+                </span>
+            </div>
         </div>
     </AdminCard>
 </template>

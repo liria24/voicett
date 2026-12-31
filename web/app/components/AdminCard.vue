@@ -6,6 +6,7 @@ const props = withDefaults(
         microSubtitle?: string;
         meta?: string;
         stackActionsBelowSm?: boolean;
+        flat?: boolean;
     }>(),
     {
         title: undefined,
@@ -13,6 +14,7 @@ const props = withDefaults(
         microSubtitle: undefined,
         meta: undefined,
         stackActionsBelowSm: false,
+        flat: false,
     },
 );
 
@@ -32,7 +34,8 @@ const hasActions = computed(() => Boolean(slots.actions));
 
 <template>
     <section
-        class="@container flex flex-col rounded-xl border border-neutral-200 bg-white p-4 sm:p-5 dark:border-neutral-800 dark:bg-neutral-950"
+        class="@container flex flex-col bg-white p-5 sm:p-6 dark:bg-neutral-950"
+        :class="props.flat ? '' : 'rounded-xl border border-neutral-200 dark:border-neutral-800'"
     >
         <div
             v-if="hasHeader"
@@ -40,26 +43,23 @@ const hasActions = computed(() => Boolean(slots.actions));
             :class="
                 hasActions
                     ? props.stackActionsBelowSm
-                        ? 'flex-col items-stretch @sm:flex-row @sm:items-center'
-                        : 'flex-wrap items-center'
+                        ? 'flex-col items-stretch @sm:flex-row @sm:items-baseline'
+                        : 'flex-wrap items-baseline'
                     : 'flex-wrap items-baseline'
             "
         >
-            <div
-                class="flex min-w-0"
-                :class="props.microSubtitle ? 'items-center gap-2.5' : 'items-baseline gap-2'"
-            >
+            <div class="flex min-w-0 items-baseline gap-2.5">
                 <slot name="title">
                     <h2
                         v-if="props.title"
-                        class="text-trim whitespace-nowrap text-[14px]/5 font-semibold text-neutral-950 dark:text-white"
+                        class="whitespace-nowrap text-[14px]/5 font-semibold tracking-[-0.01em] text-neutral-950 dark:text-white"
                     >
                         {{ props.title }}
                     </h2>
                 </slot>
                 <span
                     v-if="props.microSubtitle"
-                    class="text-micro text-trim whitespace-nowrap text-neutral-500 dark:text-neutral-400"
+                    class="font-mono whitespace-nowrap text-[12px]/5 tabular-nums text-neutral-500 dark:text-neutral-400"
                 >
                     {{ props.microSubtitle }}
                 </span>
@@ -71,16 +71,12 @@ const hasActions = computed(() => Boolean(slots.actions));
                 </span>
             </div>
 
-            <div
-                v-if="hasActions"
-                class="shrink-0"
-                :class="props.stackActionsBelowSm ? '@sm:-my-1.5 @sm:-me-1.5' : '-my-1.5 -me-1.5'"
-            >
+            <div v-if="hasActions" class="shrink-0">
                 <slot name="actions" />
             </div>
             <span
                 v-else-if="props.meta"
-                class="shrink-0 whitespace-nowrap text-[13px]/5 tabular-nums text-neutral-500 dark:text-neutral-400"
+                class="shrink-0 font-mono whitespace-nowrap text-[12px]/5 tabular-nums text-neutral-500 dark:text-neutral-400"
             >
                 {{ props.meta }}
             </span>

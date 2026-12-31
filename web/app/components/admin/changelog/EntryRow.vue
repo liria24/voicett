@@ -74,22 +74,28 @@ const leadPreview = computed(
 
 const menuItems = computed<RowActionMenuItem[][]>(() => {
     const item = props.item;
-    const primaryGroup: RowActionMenuItem[] = [];
+    const primaryGroup: RowActionMenuItem[] = [
+        {
+            label: "Edit",
+            icon: "i-ph-pencil-simple",
+            to: `/admin/changelog/${item.id}`,
+        },
+    ];
     const dangerGroup: RowActionMenuItem[] = [];
 
     if (item.status === "published") {
         primaryGroup.push(
             {
-                label: "Resync external",
-                icon: "i-ph-arrows-clockwise",
-                disabled: props.updating || props.resyncing,
-                onSelect: () => emit("resync", item),
-            },
-            {
                 label: "Open /changelog",
                 icon: "i-ph-arrow-up-right",
                 to: `/changelog#${item.version}`,
                 target: "_blank",
+            },
+            {
+                label: "Resync external",
+                icon: "i-ph-arrows-clockwise",
+                disabled: props.updating || props.resyncing,
+                onSelect: () => emit("resync", item),
             },
         );
         dangerGroup.push({
@@ -112,12 +118,20 @@ const menuItems = computed<RowActionMenuItem[][]>(() => {
             onSelect: () => emit("requestDelete", item.id),
         });
     } else {
-        primaryGroup.push({
-            label: "Publish",
-            icon: "i-ph-paper-plane-tilt",
-            disabled: props.updating,
-            onSelect: () => emit("setStatus", item, "published"),
-        });
+        primaryGroup.push(
+            {
+                label: "Republish",
+                icon: "i-ph-paper-plane-tilt",
+                disabled: props.updating,
+                onSelect: () => emit("setStatus", item, "published"),
+            },
+            {
+                label: "Restore to draft",
+                icon: "i-ph-arrow-counter-clockwise",
+                disabled: props.updating,
+                onSelect: () => emit("setStatus", item, "draft"),
+            },
+        );
         dangerGroup.push({
             label: "Delete",
             icon: "i-ph-trash",
@@ -132,7 +146,7 @@ const menuItems = computed<RowActionMenuItem[][]>(() => {
 
 <template>
     <li
-        class="grid grid-cols-1 gap-4 px-4 py-4 transition-colors hover:bg-neutral-50/60 sm:px-6 md:grid-cols-[10.5rem_minmax(0,1fr)_auto] md:items-start md:gap-6 dark:hover:bg-neutral-900/30"
+        class="grid grid-cols-1 gap-4 px-5 py-4 transition-colors hover:bg-neutral-50/60 sm:px-6 md:grid-cols-[10.5rem_minmax(0,1fr)_auto] md:items-start md:gap-6 dark:hover:bg-neutral-900/30"
     >
         <!-- Left: Version & Status Spine -->
         <div class="flex flex-wrap items-baseline gap-x-2.5 gap-y-1 md:flex-col">
@@ -157,7 +171,9 @@ const menuItems = computed<RowActionMenuItem[][]>(() => {
                     <span class="font-id normal-case">seq #{{ item.publish_seq }}</span>
                 </template>
             </div>
-            <p class="text-[12px]/4 tabular-nums text-neutral-500 dark:text-neutral-400">
+            <p
+                class="font-mono text-[11.5px]/4 tabular-nums text-neutral-500 dark:text-neutral-400"
+            >
                 {{
                     item.published_at
                         ? formatDateTime(item.published_at, timeZone)
@@ -175,11 +191,11 @@ const menuItems = computed<RowActionMenuItem[][]>(() => {
                     {{ categoriesLabel }}
                 </span>
                 <span aria-hidden="true">·</span>
-                <span>
+                <span class="font-mono text-[11.5px]/4">
                     {{ item.notify_on_join ? "/join notice" : "Web & menu only" }}
                 </span>
                 <span aria-hidden="true">·</span>
-                <span>
+                <span class="font-mono text-[11.5px]/4">
                     {{ hasEnglishTranslation ? "JA + EN" : "JA only" }}
                 </span>
             </div>
@@ -211,7 +227,7 @@ const menuItems = computed<RowActionMenuItem[][]>(() => {
                 v-if="
                     item.announce_message_id || item.github_release_url || item.external_synced_at
                 "
-                class="mt-2 flex flex-wrap items-center gap-x-2.5 gap-y-1 text-[12px]/4 tabular-nums text-neutral-500 dark:text-neutral-400"
+                class="mt-2 flex flex-wrap items-center gap-x-2.5 gap-y-1 font-mono text-[11.5px]/4 tabular-nums text-neutral-500 dark:text-neutral-400"
             >
                 <span v-if="item.announce_message_id">Discord posted</span>
                 <a
@@ -229,13 +245,13 @@ const menuItems = computed<RowActionMenuItem[][]>(() => {
             </div>
         </div>
 
-        <!-- Right: Streamlined Primary Actions + Overflow Menu -->
-        <div class="flex shrink-0 flex-wrap items-center gap-2">
+        <!-- Right: Publish button (drafts only) + Overflow Dropdown Menu -->
+        <div class="flex shrink-0 flex-wrap items-center gap-1.5">
             <template v-if="confirmingDelete">
                 <UButton
                     color="error"
                     variant="solid"
-                    size="sm"
+                    size="xs"
                     label="Confirm delete"
                     :loading="updating"
                     @click="emit('confirmDelete', item)"
@@ -243,7 +259,7 @@ const menuItems = computed<RowActionMenuItem[][]>(() => {
                 <UButton
                     color="neutral"
                     variant="ghost"
-                    size="sm"
+                    size="xs"
                     label="Keep"
                     :disabled="updating"
                     @click="emit('cancelDelete')"
@@ -251,19 +267,10 @@ const menuItems = computed<RowActionMenuItem[][]>(() => {
             </template>
             <template v-else>
                 <UButton
-                    :to="`/admin/changelog/${item.id}`"
-                    color="neutral"
-                    variant="outline"
-                    size="sm"
-                    icon="i-ph-pencil-simple"
-                    label="Edit"
-                />
-
-                <UButton
                     v-if="item.status === 'draft'"
                     color="primary"
                     variant="solid"
-                    size="sm"
+                    size="xs"
                     icon="i-ph-paper-plane-tilt"
                     label="Publish"
                     :loading="updating"
@@ -273,8 +280,8 @@ const menuItems = computed<RowActionMenuItem[][]>(() => {
                 <UDropdownMenu :items="menuItems" :content="{ align: 'end' }">
                     <UButton
                         color="neutral"
-                        variant="ghost"
-                        size="sm"
+                        variant="outline"
+                        size="xs"
                         square
                         icon="i-ph-dots-three"
                         :loading="resyncing"

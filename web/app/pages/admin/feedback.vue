@@ -523,6 +523,44 @@ const emptyMessage = computed(() => {
     return "No feedback submissions yet. Users can send reports with /feedback in Discord.";
 });
 
+const route = useRoute();
+const router = useRouter();
+
+function parseSelectedFeedbackId(raw: unknown): number | null {
+    const val = Array.isArray(raw) ? raw[0] : raw;
+    if (typeof val !== "string" || !/^[1-9]\d*$/.test(val)) {
+        return null;
+    }
+    const n = Number(val);
+    return Number.isSafeInteger(n) && n > 0 ? n : null;
+}
+
+const requestedSelectedId = computed(() => parseSelectedFeedbackId(route.query.selected));
+const expandedForSelectedId = ref<number | null>(null);
+
+function handleSelectFeedback(id: number): void {
+    if (requestedSelectedId.value !== id) {
+        void router.replace({ query: { ...route.query, selected: String(id) } });
+    }
+}
+
+watch(
+    [requestedSelectedId, rawItems, data],
+    ([targetId, list, snap]) => {
+        if (targetId === null || !snap || !import.meta.client) {
+            return;
+        }
+        if (list.some((item) => item.id === targetId)) {
+            return;
+        }
+        if (selectedFilter.value !== "all" && expandedForSelectedId.value !== targetId) {
+            expandedForSelectedId.value = targetId;
+            void loadFeedback("all", false);
+        }
+    },
+    { immediate: true },
+);
+
 const snapshotNowMs = computed<number | undefined>(() => {
     const raw = data.value?.timestamp;
     if (!raw) {
@@ -603,12 +641,14 @@ const filterTabs = computed<Array<{ id: FeedbackFilter; label: string; count: st
 
             <AdminFeedbackList
                 :items="filteredItems"
+                :selected-id="requestedSelectedId"
                 :pending="pending"
                 :empty-message="emptyMessage"
                 :issue-creation-enabled="issueCreationEnabled"
                 :updating-ids="updatingIds.busy.value"
                 :time-zone="timeZone"
                 :snapshot-now-ms="snapshotNowMs"
+                @select="handleSelectFeedback($event)"
                 @create-issue="openCreateIssueModal($event)"
                 @toggle-status="toggleStatus($event)"
                 @ban-user="

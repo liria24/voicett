@@ -3,6 +3,7 @@ import type { NavigationMenuItem } from "@nuxt/ui";
 import { formatNumber } from "~~/shared/utils/format";
 
 import type { CommandPaletteItem } from "~/components/AdminCommandPalette.vue";
+import { formatDailyBurnBadge, formatNavBadgeCount } from "~/composables/useAdminNavBadges";
 import { adminClientCache } from "~/utils/admin-cache";
 import { cancelAdminRoutePrefetch, scheduleAdminRoutePrefetch } from "~/utils/admin-prefetch";
 
@@ -23,7 +24,7 @@ function warmChartChunk(): void {
 
 const route = useRoute();
 const { user, signOut } = useUserSession();
-const { badges, activateNavBadges, resetNavBadges } = useAdminNavBadges();
+const { badges, activateNavBadges, refreshNavBadges, resetNavBadges } = useAdminNavBadges();
 
 useHead({
     htmlAttrs: {
@@ -35,20 +36,35 @@ useHead({
     ],
 });
 const sidebarOpen = ref(false);
+const sidebarCollapsed = ref(false);
 const signingOut = ref(false);
 const commandPaletteOpen = ref(false);
+const publicPopoverOpen = ref(false);
 const clientHydrated = ref(false);
 
+provide("voicett-sidebar-collapsed", sidebarCollapsed);
+
 const owner = computed(() => user.value ?? null);
+const ownerHandle = computed<string | null>(() => {
+    const raw = owner.value as { discordUsername?: unknown; discord_username?: unknown } | null;
+    const candidate =
+        typeof raw?.discordUsername === "string"
+            ? raw.discordUsername.trim()
+            : typeof raw?.discord_username === "string"
+              ? raw.discord_username.trim()
+              : "";
+    return candidate ? `@${candidate.replace(/^@+/, "")}` : null;
+});
+
 const currentPath = computed(() => {
     const raw = route.path.replace(/\/+$/, "");
     return raw || "/";
 });
 
 const MONO_BADGE_CLASS =
-    "inline-flex h-4.5 min-w-5 items-center justify-center rounded-full px-1.5 text-[11px] font-medium leading-none tabular-nums text-trim bg-neutral-200/80 text-neutral-700 inset-ring inset-ring-black/8 dark:bg-neutral-800 dark:text-neutral-200 dark:inset-ring-white/10";
+    "font-mono inline-flex h-4.5 min-w-5 items-center justify-center rounded-full px-1.5 text-[11px] font-medium leading-none tabular-nums text-trim bg-neutral-200/80 text-neutral-700 inset-ring inset-ring-black/8 dark:bg-neutral-800 dark:text-neutral-200 dark:inset-ring-white/10";
 const ROSE_BADGE_CLASS =
-    "inline-flex h-4.5 min-w-5 items-center justify-center rounded-full px-1.5 text-[11px] font-medium leading-none tabular-nums text-trim bg-rose-500/12 text-rose-700 inset-ring inset-ring-rose-500/25 dark:bg-rose-500/20 dark:text-rose-300 dark:inset-ring-rose-500/35";
+    "font-mono inline-flex h-4.5 min-w-5 items-center justify-center rounded-full px-1.5 text-[11px] font-medium leading-none tabular-nums text-trim bg-rose-500/12 text-rose-700 inset-ring inset-ring-rose-500/25 dark:bg-rose-500/20 dark:text-rose-300 dark:inset-ring-rose-500/35";
 const MONO_CHIP_UI = {
     base: "bg-neutral-900 dark:bg-neutral-100 ring-neutral-100 dark:ring-black",
 };
@@ -77,16 +93,7 @@ const ADMIN_NAV_ROUTES: readonly AdminNavRouteSpec[] = [
         groupLabel: "Core",
         icon: "i-ph-squares-four",
         to: "/admin",
-        keywords: "dashboard status uptime runtime home",
-    },
-    {
-        id: "usage",
-        label: "Usage",
-        group: "core",
-        groupLabel: "Core",
-        icon: "i-ph-chart-bar",
-        to: "/admin/usage",
-        keywords: "requests guilds voices cache heatmap",
+        keywords: "dashboard status uptime usage live sessions voices prewarm cache heatmap",
     },
     {
         id: "cost",
@@ -95,26 +102,7 @@ const ADMIN_NAV_ROUTES: readonly AdminNavRouteSpec[] = [
         groupLabel: "Core",
         icon: "i-ph-currency-dollar",
         to: "/admin/cost",
-        keywords: "billing railway cloudflare budget spend",
-    },
-    {
-        id: "feedback",
-        label: "Feedback",
-        group: "operations",
-        groupLabel: "Operations",
-        icon: "i-ph-chat-text",
-        to: "/admin/feedback",
-        keywords: "reports issues markdown user",
-    },
-    {
-        id: "changelog",
-        label: "Changelog",
-        group: "operations",
-        groupLabel: "Operations",
-        icon: "i-ph-megaphone",
-        to: "/admin/changelog",
-        keywords: "release notes publish announcements",
-        matchPrefix: true,
+        keywords: "billing railway cloudflare budget spend daily burn",
     },
     {
         id: "security",
@@ -123,7 +111,26 @@ const ADMIN_NAV_ROUTES: readonly AdminNavRouteSpec[] = [
         groupLabel: "Operations",
         icon: "i-ph-shield-warning",
         to: "/admin/security",
-        keywords: "incidents audit origins bot signals",
+        keywords: "incidents audit origins bot signals bans moderation blind ban",
+    },
+    {
+        id: "feedback",
+        label: "Feedback",
+        group: "operations",
+        groupLabel: "Operations",
+        icon: "i-ph-chat-text",
+        to: "/admin/feedback",
+        keywords: "reports issues markdown submissions",
+    },
+    {
+        id: "changelog",
+        label: "Changelog",
+        group: "operations",
+        groupLabel: "Operations",
+        icon: "i-ph-megaphone",
+        to: "/admin/changelog",
+        keywords: "release notes publish announcements policy template",
+        matchPrefix: true,
     },
     {
         id: "source-control",
@@ -141,7 +148,7 @@ const ADMIN_NAV_ROUTES: readonly AdminNavRouteSpec[] = [
         groupLabel: "System",
         icon: "i-ph-hard-drives",
         to: "/admin/infra",
-        keywords: "railway cloudflare logs deployments env d1 volume",
+        keywords: "topology railway cloudflare logs deployments env d1 volume",
     },
     {
         id: "settings",
@@ -150,36 +157,119 @@ const ADMIN_NAV_ROUTES: readonly AdminNavRouteSpec[] = [
         groupLabel: "System",
         icon: "i-ph-sliders-horizontal",
         to: "/admin/settings",
-        keywords: "bot status presence activity online idle dnd custom message config",
+        keywords: "presence flags rollout official server alerts webhook",
     },
 ];
 
-const PUBLIC_NAV_ROUTES = [
+interface PublicPageLinkSpec {
+    id: string;
+    label: string;
+    group: "Product" | "Legal";
+    icon: string;
+    to: string;
+    keywords: string;
+}
+
+/**
+ * Typed registry of live public-facing routes. Future routes (e.g. Home `/` and User Guide `/guide`)
+ * can be added here without changing the sidebar layout.
+ */
+const PUBLIC_NAV_PAGES: readonly PublicPageLinkSpec[] = [
+    {
+        id: "public-live",
+        label: "Live TTS",
+        group: "Product",
+        icon: "i-ph-broadcast",
+        to: "/live",
+        keywords: "live tts stream overlay obs youtube twitch 配信",
+    },
     {
         id: "public-status",
-        shortLabel: "Status",
-        label: "Public status",
+        label: "Status",
+        group: "Product",
         icon: "i-ph-heartbeat",
         to: "/uptime",
-        keywords: "uptime external",
+        keywords: "uptime status public 稼働状況",
     },
     {
         id: "public-changelog",
-        shortLabel: "Changelog",
-        label: "Public changelog",
+        label: "Changelog",
+        group: "Product",
         icon: "i-ph-newspaper",
         to: "/changelog",
-        keywords: "releases external",
+        keywords: "releases notes public 更新履歴",
     },
     {
         id: "public-invite",
-        shortLabel: "Invite",
-        label: "Invite bot",
+        label: "Invite Bot",
+        group: "Product",
         icon: "i-ph-user-plus",
         to: "/invite",
-        keywords: "discord add server external",
+        keywords: "discord add server invite 招待",
     },
-] as const;
+    {
+        id: "public-terms",
+        label: "Terms of Service",
+        group: "Legal",
+        icon: "i-ph-file-text",
+        to: "/terms",
+        keywords: "legal terms tos 利用規約",
+    },
+    {
+        id: "public-privacy",
+        label: "Privacy Policy",
+        group: "Legal",
+        icon: "i-ph-shield-check",
+        to: "/privacy",
+        keywords: "legal privacy data プライバシーポリシー",
+    },
+];
+
+const PUBLIC_PRODUCT_PAGES = PUBLIC_NAV_PAGES.filter((p) => p.group === "Product");
+const PUBLIC_LEGAL_PAGES = PUBLIC_NAV_PAGES.filter((p) => p.group === "Legal");
+
+const SETTINGS_DEEP_ITEMS: readonly CommandPaletteItem[] = [
+    {
+        id: "settings-tab-presence",
+        label: "Bot presence",
+        group: "Settings",
+        scope: "settings",
+        icon: "i-ph-sliders-horizontal",
+        to: "/admin/settings?tab=presence",
+        subtitle: "Online status & Discord activity",
+        keywords: "presence status online idle dnd activity",
+    },
+    {
+        id: "settings-tab-official",
+        label: "Official support server",
+        group: "Settings",
+        scope: "settings",
+        icon: "i-ph-sliders-horizontal",
+        to: "/admin/settings?tab=official",
+        subtitle: "Review & announcement channels",
+        keywords: "official server review announce crosspost",
+    },
+    {
+        id: "settings-tab-flags",
+        label: "Feature flags",
+        group: "Settings",
+        scope: "settings",
+        icon: "i-ph-flag",
+        to: "/admin/settings?tab=flags",
+        subtitle: "Rollout percentages & overrides",
+        keywords: "flags rollout override live feature",
+    },
+    {
+        id: "settings-tab-security",
+        label: "Security alerts",
+        group: "Settings",
+        scope: "settings",
+        icon: "i-ph-bell",
+        to: "/admin/settings?tab=security",
+        subtitle: "Webhook & alert threshold",
+        keywords: "security alert webhook severity",
+    },
+];
 
 const NAV_SECTIONS: readonly { key: AdminNavGroupKey; title: string | null }[] = [
     { key: "core", title: null },
@@ -219,11 +309,35 @@ function buildBadgeDecoration(
     };
 }
 
+function buildTextBadgeDecoration(
+    text: string,
+    tooltipText: string,
+    collapsed: boolean,
+): Partial<NavigationMenuItem> {
+    if (!text) {
+        return {};
+    }
+    if (collapsed) {
+        return {
+            tooltip: { text: tooltipText },
+        };
+    }
+    return {
+        badge: {
+            label: text,
+            color: "neutral",
+            variant: "subtle",
+            class: MONO_BADGE_CLASS,
+        },
+    };
+}
+
 function buildNavGroups(collapsed: boolean): SidebarNavGroups {
     const feedbackOpen = badges.value.feedbackOpen;
     const securityOpen = badges.value.securityOpen;
     const securityHighPlus = badges.value.securityOpenHighPlus;
     const securityIsHigh = securityHighPlus > 0;
+    const dailyBurnText = formatDailyBurnBadge(badges.value.dailyBurnUsd);
     const path = currentPath.value;
 
     const groups: SidebarNavGroups = { core: [], operations: [], system: [] };
@@ -232,23 +346,29 @@ function buildNavGroups(collapsed: boolean): SidebarNavGroups {
             ? path === spec.to || path.startsWith(`${spec.to}/`)
             : path === spec.to;
         const extra =
-            spec.id === "feedback"
-                ? buildBadgeDecoration(
-                      feedbackOpen,
-                      `Feedback · ${feedbackOpen} open`,
-                      false,
+            spec.id === "cost"
+                ? buildTextBadgeDecoration(
+                      dailyBurnText,
+                      dailyBurnText ? `Cost · ${dailyBurnText}` : "Cost",
                       collapsed,
                   )
-                : spec.id === "security"
+                : spec.id === "feedback"
                   ? buildBadgeDecoration(
-                        securityOpen,
-                        securityIsHigh
-                            ? `Security · ${securityOpen} open (${securityHighPlus} high+)`
-                            : `Security · ${securityOpen} open`,
-                        securityIsHigh,
+                        feedbackOpen,
+                        `Feedback · ${feedbackOpen} open`,
+                        false,
                         collapsed,
                     )
-                  : {};
+                  : spec.id === "security"
+                    ? buildBadgeDecoration(
+                          securityOpen,
+                          securityIsHigh
+                              ? `Security · ${securityOpen} open (${securityHighPlus} high+)`
+                              : `Security · ${securityOpen} open`,
+                          securityIsHigh,
+                          collapsed,
+                      )
+                    : {};
         groups[spec.group].push({
             label: spec.label,
             icon: spec.icon,
@@ -263,23 +383,25 @@ function buildNavGroups(collapsed: boolean): SidebarNavGroups {
 const expandedNavGroups = computed<SidebarNavGroups>(() => buildNavGroups(false));
 const collapsedNavGroups = computed<SidebarNavGroups>(() => buildNavGroups(true));
 
-const publicLinks = PUBLIC_NAV_ROUTES.map(({ shortLabel, to }) => ({ label: shortLabel, to }));
-
 const commandPaletteItems: readonly CommandPaletteItem[] = [
     ...ADMIN_NAV_ROUTES.map(({ id, label, groupLabel, icon, to, keywords }) => ({
         id,
         label,
         group: groupLabel,
+        scope: "pages" as const,
         icon,
         to,
         keywords,
     })),
-    ...PUBLIC_NAV_ROUTES.map(({ id, label, icon, to, keywords }) => ({
+    ...SETTINGS_DEEP_ITEMS,
+    ...PUBLIC_NAV_PAGES.map(({ id, label, icon, to, keywords }) => ({
         id,
         label,
-        group: "Public",
+        group: "Public pages",
+        scope: "pages" as const,
         icon,
         to,
+        subtitle: to,
         keywords,
         external: true,
     })),
@@ -301,14 +423,13 @@ const cachedSidebarSummary = computed<CachedSidebarSummary | null>(() => {
     if (!clientHydrated.value) {
         return null;
     }
-    // Subscribe to client cache updates.
     void adminClientCache.getRevision();
     const env = adminClientCache.getOverview();
     if (!env) {
         return null;
     }
     const ov = env.overview;
-    const statusLabel = ov?.discord_connected ? "Online" : env.online ? "Standby" : "Offline";
+    const statusLabel = ov?.discord_connected ? "Healthy" : env.online ? "Standby" : "Offline";
     const dotClass = ov?.discord_connected
         ? "bg-emerald-500"
         : env.online
@@ -398,6 +519,7 @@ function handleGlobalKeyDown(event: KeyboardEvent): void {
 
 watch(currentPath, () => {
     sidebarOpen.value = false;
+    publicPopoverOpen.value = false;
     cancelAdminRoutePrefetch();
 });
 
@@ -421,6 +543,7 @@ let fallbackTimer: ReturnType<typeof setTimeout> | null = null;
 onMounted(() => {
     clientHydrated.value = true;
     activateNavBadges();
+    void refreshNavBadges();
     if (typeof document !== "undefined") {
         document.addEventListener("keydown", handleGlobalKeyDown);
     }
@@ -471,10 +594,11 @@ onBeforeUnmount(() => {
         <UDashboardSidebar
             id="voicett-sidebar"
             v-model:open="sidebarOpen"
+            v-model:collapsed="sidebarCollapsed"
             collapsible
             :min-size="200"
             :max-size="280"
-            :default-size="236"
+            :default-size="240"
             :collapsed-size="64"
             mode="slideover"
             :ui="{
@@ -514,22 +638,35 @@ onBeforeUnmount(() => {
                         variant="outline"
                         size="xs"
                         square
+                        aria-label="Collapse sidebar"
                         class="touch-target hidden text-neutral-500 hover:text-neutral-950 lg:inline-flex dark:text-neutral-400 dark:hover:text-white"
                     />
                 </div>
             </template>
 
             <template #default="{ collapsed }">
+                <UTooltip v-if="collapsed" text="Search... (⌘K)" :content="{ side: 'right' }">
+                    <UButton
+                        icon="i-ph-magnifying-glass"
+                        color="neutral"
+                        variant="outline"
+                        size="sm"
+                        square
+                        aria-label="Search admin console (Command K)"
+                        class="mx-auto mb-2"
+                        @click="commandPaletteOpen = true"
+                    />
+                </UTooltip>
                 <button
-                    v-if="!collapsed"
+                    v-else
                     type="button"
-                    aria-label="Jump to page (Command K)"
+                    aria-label="Search admin console (Command K)"
                     class="mb-2 flex h-8 w-full cursor-pointer items-center justify-between gap-2 rounded-lg border border-neutral-200 bg-white px-2.5 text-[13px]/4 text-neutral-500 transition-colors hover:border-neutral-300 hover:text-neutral-900 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-neutral-950 dark:border-neutral-800 dark:bg-neutral-950 dark:text-neutral-400 dark:hover:border-neutral-700 dark:hover:text-neutral-200 dark:focus-visible:outline-white"
                     @click="commandPaletteOpen = true"
                 >
                     <span class="inline-flex items-center gap-2">
                         <UIcon name="i-ph-magnifying-glass" class="size-3.5" aria-hidden="true" />
-                        <span>Jump to...</span>
+                        <span>Search...</span>
                     </span>
                     <kbd
                         class="font-mono rounded border border-neutral-200 bg-neutral-100 px-1.5 py-0.5 text-[10px] leading-none text-neutral-500 dark:border-neutral-800 dark:bg-neutral-900 dark:text-neutral-400"
@@ -576,11 +713,11 @@ onBeforeUnmount(() => {
                     </template>
                 </div>
 
-                <div v-if="!collapsed" class="mt-auto pt-3">
+                <div class="mt-auto pt-3">
                     <NuxtLink
-                        v-if="cachedSidebarSummary"
+                        v-if="!collapsed && cachedSidebarSummary"
                         to="/admin"
-                        class="block rounded-[10px] border border-neutral-200 bg-white p-3 transition-colors hover:border-neutral-300 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-neutral-950 dark:border-neutral-800 dark:bg-neutral-950 dark:hover:border-neutral-700 dark:focus-visible:outline-white"
+                        class="mb-2.5 block rounded-xl border border-neutral-200 bg-white p-3 transition-colors hover:border-neutral-300 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-neutral-950 dark:border-neutral-800 dark:bg-neutral-950 dark:hover:border-neutral-700 dark:focus-visible:outline-white"
                     >
                         <div class="flex items-center justify-between gap-2">
                             <span class="text-micro text-neutral-500 dark:text-neutral-400">
@@ -623,7 +760,7 @@ onBeforeUnmount(() => {
                                 cachedSidebarSummary.requestsLabel ||
                                 cachedSidebarSummary.uptimeLabel
                             "
-                            class="mt-2.5 flex items-baseline justify-between gap-2 text-[11px]/4 tabular-nums text-neutral-500 dark:text-neutral-400"
+                            class="font-mono mt-2.5 flex items-baseline justify-between gap-2 border-t border-neutral-100 pt-2 text-[11px]/4 tabular-nums text-neutral-500 dark:border-neutral-900 dark:text-neutral-400"
                         >
                             <span v-if="cachedSidebarSummary.requestsLabel">
                                 {{ cachedSidebarSummary.requestsLabel }}
@@ -634,23 +771,129 @@ onBeforeUnmount(() => {
                         </div>
                     </NuxtLink>
 
-                    <div class="mt-2 flex items-center justify-between gap-1 px-1">
-                        <a
-                            v-for="link in publicLinks"
-                            :key="link.to"
-                            :href="link.to"
-                            target="_blank"
-                            rel="noopener noreferrer"
-                            class="inline-flex items-center gap-0.5 rounded px-1 py-0.5 text-[12px]/4 text-neutral-500 transition-colors hover:bg-neutral-200/60 hover:text-neutral-950 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-neutral-950 dark:text-neutral-400 dark:hover:bg-neutral-900 dark:hover:text-white dark:focus-visible:outline-white"
+                    <UPopover
+                        v-model:open="publicPopoverOpen"
+                        :content="{
+                            side: collapsed ? 'right' : 'top',
+                            align: collapsed ? 'end' : 'start',
+                            sideOffset: 8,
+                        }"
+                        :ui="{
+                            content:
+                                'w-56 rounded-xl border border-neutral-200 bg-white p-1.5 shadow-lg dark:border-neutral-800 dark:bg-neutral-950',
+                        }"
+                    >
+                        <button
+                            v-if="!collapsed"
+                            type="button"
+                            class="flex h-8.5 w-full cursor-pointer items-center justify-between gap-2 rounded-lg border border-neutral-200/80 bg-white/70 px-2.5 text-[12.5px]/4 font-medium text-neutral-700 transition-colors hover:border-neutral-300 hover:bg-white hover:text-neutral-950 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-neutral-950 dark:border-neutral-800/80 dark:bg-neutral-950/70 dark:text-neutral-300 dark:hover:border-neutral-700 dark:hover:bg-neutral-950 dark:hover:text-white dark:focus-visible:outline-white"
                         >
-                            <span>{{ link.label }}</span>
-                            <UIcon
-                                name="i-ph-arrow-up-right"
-                                class="size-3 opacity-70"
-                                aria-hidden="true"
-                            />
-                        </a>
-                    </div>
+                            <span class="inline-flex items-center gap-2">
+                                <UIcon
+                                    name="i-ph-globe"
+                                    class="size-3.5 text-neutral-500 dark:text-neutral-400"
+                                    aria-hidden="true"
+                                />
+                                <span>Public pages</span>
+                            </span>
+                            <span
+                                class="font-mono inline-flex items-center gap-1 text-[11px] tabular-nums text-neutral-500 dark:text-neutral-400"
+                            >
+                                <span>{{ PUBLIC_NAV_PAGES.length }}</span>
+                                <UIcon
+                                    name="i-ph-caret-up"
+                                    class="size-3 transition-transform"
+                                    :class="publicPopoverOpen ? 'rotate-180' : ''"
+                                    aria-hidden="true"
+                                />
+                            </span>
+                        </button>
+
+                        <UButton
+                            v-else
+                            icon="i-ph-globe"
+                            color="neutral"
+                            variant="ghost"
+                            size="sm"
+                            square
+                            aria-label="Public pages"
+                            class="mx-auto flex text-neutral-500 hover:text-neutral-950 dark:text-neutral-400 dark:hover:text-white"
+                        />
+
+                        <template #content>
+                            <div class="space-y-1">
+                                <p
+                                    class="text-micro px-2 pt-1 pb-0.5 text-neutral-500 dark:text-neutral-400"
+                                >
+                                    Product
+                                </p>
+                                <a
+                                    v-for="page in PUBLIC_PRODUCT_PAGES"
+                                    :key="page.id"
+                                    :href="page.to"
+                                    target="_blank"
+                                    rel="noopener noreferrer"
+                                    class="flex items-center justify-between gap-2 rounded-lg px-2 py-1.5 text-[12.5px]/4 text-neutral-700 transition-colors hover:bg-neutral-100 hover:text-neutral-950 focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-neutral-950 dark:text-neutral-300 dark:hover:bg-neutral-900 dark:hover:text-white dark:focus-visible:outline-white"
+                                    @click="publicPopoverOpen = false"
+                                >
+                                    <span class="inline-flex min-w-0 items-center gap-2">
+                                        <UIcon
+                                            :name="page.icon"
+                                            class="size-3.5 shrink-0 text-neutral-400 dark:text-neutral-500"
+                                            aria-hidden="true"
+                                        />
+                                        <span class="truncate">{{ page.label }}</span>
+                                    </span>
+                                    <span
+                                        class="font-mono inline-flex shrink-0 items-center gap-0.5 text-[11px] text-neutral-400 dark:text-neutral-500"
+                                    >
+                                        <span>{{ page.to }}</span>
+                                        <UIcon
+                                            name="i-ph-arrow-up-right"
+                                            class="size-3"
+                                            aria-hidden="true"
+                                        />
+                                    </span>
+                                </a>
+
+                                <div class="my-1 h-px bg-neutral-200 dark:bg-neutral-800" />
+
+                                <p
+                                    class="text-micro px-2 pt-0.5 pb-0.5 text-neutral-500 dark:text-neutral-400"
+                                >
+                                    Legal
+                                </p>
+                                <a
+                                    v-for="page in PUBLIC_LEGAL_PAGES"
+                                    :key="page.id"
+                                    :href="page.to"
+                                    target="_blank"
+                                    rel="noopener noreferrer"
+                                    class="flex items-center justify-between gap-2 rounded-lg px-2 py-1.5 text-[12.5px]/4 text-neutral-700 transition-colors hover:bg-neutral-100 hover:text-neutral-950 focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-neutral-950 dark:text-neutral-300 dark:hover:bg-neutral-900 dark:hover:text-white dark:focus-visible:outline-white"
+                                    @click="publicPopoverOpen = false"
+                                >
+                                    <span class="inline-flex min-w-0 items-center gap-2">
+                                        <UIcon
+                                            :name="page.icon"
+                                            class="size-3.5 shrink-0 text-neutral-400 dark:text-neutral-500"
+                                            aria-hidden="true"
+                                        />
+                                        <span class="truncate">{{ page.label }}</span>
+                                    </span>
+                                    <span
+                                        class="font-mono inline-flex shrink-0 items-center gap-0.5 text-[11px] text-neutral-400 dark:text-neutral-500"
+                                    >
+                                        <span>{{ page.to }}</span>
+                                        <UIcon
+                                            name="i-ph-arrow-up-right"
+                                            class="size-3"
+                                            aria-hidden="true"
+                                        />
+                                    </span>
+                                </a>
+                            </div>
+                        </template>
+                    </UPopover>
                 </div>
             </template>
 
@@ -666,7 +909,7 @@ onBeforeUnmount(() => {
                     <UTooltip
                         v-if="owner"
                         :disabled="!collapsed"
-                        :text="owner.name"
+                        :text="ownerHandle ? `${owner.name} (${ownerHandle})` : owner.name"
                         :content="{ side: 'right' }"
                     >
                         <div class="flex min-w-0 items-center gap-2.5">
@@ -677,41 +920,33 @@ onBeforeUnmount(() => {
                                 >
                                     {{ owner.name }}
                                 </p>
-                                <p class="text-[11px]/4 text-neutral-500 dark:text-neutral-400">
-                                    Bot owner
+                                <p
+                                    v-if="ownerHandle"
+                                    class="font-mono truncate text-[11px]/4 text-neutral-500 dark:text-neutral-400"
+                                >
+                                    {{ ownerHandle }}
                                 </p>
                             </div>
                         </div>
                     </UTooltip>
 
-                    <div class="flex items-center gap-1" :class="collapsed ? 'flex-col' : ''">
-                        <UDashboardSidebarCollapse
-                            v-if="collapsed"
+                    <UTooltip
+                        v-if="owner"
+                        text="Sign out"
+                        :content="{ side: collapsed ? 'right' : 'top' }"
+                    >
+                        <UButton
+                            icon="i-ph-sign-out"
                             color="neutral"
-                            variant="outline"
-                            size="xs"
+                            variant="ghost"
+                            size="sm"
                             square
-                            class="touch-target hidden text-neutral-500 hover:text-neutral-950 lg:inline-flex dark:text-neutral-400 dark:hover:text-white"
+                            aria-label="Sign out"
+                            :loading="signingOut"
+                            class="touch-target text-neutral-500 hover:text-neutral-950 dark:text-neutral-400 dark:hover:text-white"
+                            @click="handleSignOut"
                         />
-
-                        <UTooltip
-                            v-if="owner"
-                            text="Sign out"
-                            :content="{ side: collapsed ? 'right' : 'top' }"
-                        >
-                            <UButton
-                                icon="i-ph-sign-out"
-                                color="neutral"
-                                variant="ghost"
-                                size="sm"
-                                square
-                                aria-label="Sign out"
-                                :loading="signingOut"
-                                class="touch-target text-neutral-500 hover:text-neutral-950 dark:text-neutral-400 dark:hover:text-white"
-                                @click="handleSignOut"
-                            />
-                        </UTooltip>
-                    </div>
+                    </UTooltip>
                 </div>
             </template>
         </UDashboardSidebar>

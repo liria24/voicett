@@ -12,7 +12,6 @@ useHead({
 });
 
 const {
-    deploymentsFilter,
     activeTab,
     loadStripOpen,
     setLoadStripOpen,
@@ -27,7 +26,10 @@ const {
     web,
     showLoadStrip,
     coreLoad1h,
-    unifiedDeployments,
+    coreDeploymentRows,
+    webDeploymentRows,
+    coreSubtitle,
+    webSubtitle,
     totalDeploymentsCount,
     refreshAll,
     refreshMetrics1h,
@@ -125,7 +127,7 @@ function handleRefresh(): void {
 
         <div
             v-if="errorMessage || (core?.configured && core.error)"
-            class="border-b border-neutral-200 px-4 py-3 sm:px-6 dark:border-neutral-800"
+            class="border-b border-neutral-200 px-5 py-3 sm:px-6 dark:border-neutral-800"
         >
             <UAlert
                 v-if="errorMessage"
@@ -197,13 +199,15 @@ function handleRefresh(): void {
 
         <AdminInfraDeploymentsTab
             v-else
-            :deployments="unifiedDeployments"
-            :total-count="totalDeploymentsCount"
-            :filter="deploymentsFilter"
+            :core-deployments="coreDeploymentRows"
+            :web-deployments="webDeploymentRows"
+            :core-subtitle="coreSubtitle"
+            :web-subtitle="webSubtitle"
+            :core-configured="core === null || core.configured"
+            :web-configured="web === null || web.configured"
             :pending="infraPending"
             :time-zone="timeZone"
             :snapshot-now-ms="snapshotNowMs"
-            @update:filter="deploymentsFilter = $event"
             @inspect-logs="handleInspectLogs"
         />
     </AdminPanel>

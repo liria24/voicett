@@ -19,7 +19,7 @@ import {
     incidentStatusIcon,
     incidentStatusIconClass,
     normalizeIncidentTitle,
-    securitySeverityTextClass,
+    securitySeverityBadgeClass,
 } from "~/utils/security-styles";
 
 const UNASSIGNED_VALUE = "__unassigned__";
@@ -150,7 +150,7 @@ function handleSaveNote(): void {
 </script>
 
 <template>
-    <div class="flex min-w-0 flex-1 flex-col justify-between p-4 sm:p-6">
+    <div class="flex min-w-0 flex-1 flex-col justify-between p-5 sm:p-6">
         <div class="space-y-5">
             <div class="lg:hidden">
                 <UButton
@@ -168,23 +168,27 @@ function handleSaveNote(): void {
             <!-- Incident Header -->
             <div>
                 <div
-                    class="flex flex-wrap items-center gap-x-2 gap-y-1 text-[13px]/5 text-neutral-500 dark:text-neutral-400"
+                    class="flex flex-wrap items-center gap-2 text-[12.5px]/5 text-neutral-500 dark:text-neutral-400"
                 >
+                    <UTooltip :text="formatIncidentStatus(incident.status)">
+                        <span
+                            class="inline-flex items-center gap-1.5 font-medium text-neutral-950 dark:text-white"
+                        >
+                            <UIcon
+                                :name="incidentStatusIcon(incident.status)"
+                                class="size-4 shrink-0"
+                                :class="incidentStatusIconClass(incident.status, incident.severity)"
+                                :aria-label="
+                                    incidentStatusAriaLabel(incident.status, incident.severity)
+                                "
+                            />
+                            <span>{{ formatIncidentStatus(incident.status) }}</span>
+                        </span>
+                    </UTooltip>
                     <span
-                        class="inline-flex items-center gap-1.5 font-medium text-neutral-950 dark:text-white"
+                        class="inline-flex items-center rounded-md border px-1.5 py-px font-mono text-[11px]/4 font-medium"
+                        :class="securitySeverityBadgeClass(incident.severity)"
                     >
-                        <UIcon
-                            :name="incidentStatusIcon(incident.status)"
-                            class="size-4 shrink-0"
-                            :class="incidentStatusIconClass(incident.status, incident.severity)"
-                            :aria-label="
-                                incidentStatusAriaLabel(incident.status, incident.severity)
-                            "
-                        />
-                        <span>{{ formatIncidentStatus(incident.status) }}</span>
-                    </span>
-                    <span aria-hidden="true">·</span>
-                    <span :class="securitySeverityTextClass(incident.severity)">
                         {{ formatSecurityEventSeverity(incident.severity) }}
                     </span>
                     <span aria-hidden="true">·</span>
@@ -194,7 +198,7 @@ function handleSaveNote(): void {
                 </div>
 
                 <h2
-                    class="mt-1.5 text-[16px]/6 font-semibold tracking-tight text-balance text-neutral-950 dark:text-white"
+                    class="mt-2 text-[16px]/6 font-semibold tracking-tight text-balance text-neutral-950 dark:text-white"
                 >
                     {{ displayTitle }}
                 </h2>

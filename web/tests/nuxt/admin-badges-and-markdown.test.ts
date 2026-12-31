@@ -98,6 +98,49 @@ describe("useAdminNavBadges", () => {
         }
     });
 
+    test("stamps fetchedAt and caches Sleep-Safe badge responses with feedback_open: null and daily_burn_usd", async () => {
+        resetNavBadgesInternalsForTest();
+
+        let api!: ReturnType<typeof useAdminNavBadges>;
+        const Host = defineComponent({
+            setup() {
+                api = useAdminNavBadges();
+                return () => null;
+            },
+        });
+
+        const wrapper = await mountSuspended(Host);
+        try {
+            api.activateNavBadges();
+
+            const fetchSpy = vi.spyOn(globalThis, "fetch").mockResolvedValueOnce(
+                new Response(
+                    JSON.stringify({
+                        timestamp: "2026-12-25T00:00:00Z",
+                        feedback_open: null,
+                        security_open: 3,
+                        security_open_high_plus: 1,
+                        daily_burn_usd: 0.09,
+                    }),
+                    { status: 200, headers: { "Content-Type": "application/json" } },
+                ),
+            );
+
+            await api.refreshNavBadges(false);
+            expect(api.badges.value.securityOpen).toBe(3);
+            expect(api.badges.value.securityOpenHighPlus).toBe(1);
+            expect(api.badges.value.dailyBurnUsd).toBe(0.09);
+            expect(api.badges.value.fetchedAt).toBeGreaterThan(0);
+
+            // Second non-forced call hits the 60s cache TTL without issuing another fetch.
+            await api.refreshNavBadges(false);
+            expect(fetchSpy).toHaveBeenCalledTimes(1);
+        } finally {
+            api.resetNavBadges();
+            wrapper.unmount();
+        }
+    });
+
     test("handles 401 auth failure by resetting badges and does not stamp fetchedAt on partial outages or sign-out races", async () => {
         resetNavBadgesInternalsForTest();
 
@@ -114,14 +157,15 @@ describe("useAdminNavBadges", () => {
             api.activateNavBadges();
             api.syncFeedbackOpenCount(5);
 
-            // Partial outage (feedback_open: null) applies security counts but leaves fetchedAt unstamped.
+            // Partial outage (security_open: null) leaves fetchedAt unstamped and triggers 30s cooldown.
             const fetchSpy = vi.spyOn(globalThis, "fetch").mockResolvedValueOnce(
                 new Response(
                     JSON.stringify({
                         timestamp: "2026-12-25T00:00:00Z",
                         feedback_open: null,
-                        security_open: 2,
-                        security_open_high_plus: 1,
+                        security_open: null,
+                        security_open_high_plus: null,
+                        daily_burn_usd: null,
                     }),
                     { status: 200, headers: { "Content-Type": "application/json" } },
                 ),
@@ -129,8 +173,7 @@ describe("useAdminNavBadges", () => {
 
             await api.refreshNavBadges(false);
             expect(api.badges.value.feedbackOpen).toBe(5);
-            expect(api.badges.value.securityOpen).toBe(2);
-            expect(api.badges.value.securityOpenHighPlus).toBe(1);
+            expect(api.badges.value.securityOpen).toBe(0);
             expect(api.badges.value.fetchedAt).toBe(0);
 
             // F-SPEC-2: Within the 30s failure cooldown, a non-forced refresh is suppressed.

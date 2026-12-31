@@ -233,6 +233,7 @@ export interface AdminOverviewResponse {
     chibi_loaded: boolean;
     audio_cache_max_bytes: number;
     telemetry: TelemetryResponse;
+    active_live_sessions?: number;
     active_sessions: ActiveVCSessionInfo[];
     store: AdminStoreStats;
 }

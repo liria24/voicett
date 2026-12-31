@@ -3,6 +3,7 @@ import type { AdminOverviewResponse, HealthResponse } from "./voicett";
 export interface OwnerProfile {
     id: string;
     discordId: string;
+    discordUsername?: string | null;
     name: string;
     image: string | null;
 }
@@ -115,4 +116,5 @@ export interface AdminNavBadgesResponse {
     feedback_open: number | null;
     security_open: number | null;
     security_open_high_plus: number | null;
+    daily_burn_usd: number | null;
 }

@@ -38,7 +38,6 @@ export function costRangeCacheTtl(range: CostRange): number {
 export const ADMIN_DEDUP_KEYS = {
     overview: "overview",
     timeseries: (range: TimeRange) => `timeseries:${range}`,
-    guilds: (range: TimeRange, limit = 100) => `guilds:${range}:${limit}`,
     uptime: (window: UptimeWindow) => `uptime:${window}`,
     activity: (days = 365) => `activity:${days}`,
     railway: (range: CostRange) => `railway:${range}`,
@@ -60,8 +59,6 @@ export const ADMIN_ENDPOINTS = {
     overview: (refresh = false) => `/api/admin/overview${refresh ? "?refresh=1" : ""}`,
     timeseries: (range: TimeRange, refresh = false) =>
         `/api/admin/timeseries?range=${range}${refresh ? "&refresh=1" : ""}`,
-    guilds: (range: TimeRange, limit = 100, refresh = false) =>
-        `/api/admin/guilds?range=${range}&limit=${limit}${refresh ? "&refresh=1" : ""}`,
     uptime: (window: UptimeWindow, refresh = false) =>
         `/api/admin/uptime?window=${window}${refresh ? "&refresh=1" : ""}`,
     activity: (days = 365, refresh = false) =>

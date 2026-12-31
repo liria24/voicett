@@ -14,6 +14,7 @@ import { extractUserDiscordId, isBotOwner } from "./utils/owner";
 import {
     assertAccountLinkAllowed,
     classifyOwnerOnlyRoute,
+    normalizeDiscordUsername,
     syncDiscordUserIdFromAccount,
     verifyAuthoritativeBotOwner,
 } from "./utils/owner-boundary";
@@ -87,6 +88,47 @@ interface GoogleProfileInput {
 }
 
 const AUTH_DENIED_WINDOW_MS = 10 * 60_000;
+const PENDING_DISCORD_USERNAME_TTL_MS = 5 * 60_000;
+const MAX_PENDING_DISCORD_USERNAMES = 16;
+
+// Bounded resolved-value handoff between `mapDiscordProfileToUser` and `account.{create,update}.after`
+// within the same OAuth callback so `user.discord_username` can stay `input: false` (never client-forgeable).
+const pendingDiscordUsernames = new Map<string, { username: string; expiresAt: number }>();
+
+function rememberPendingDiscordUsername(discordId: string, rawUsername: unknown): void {
+    const username = normalizeDiscordUsername(rawUsername);
+    if (!username || !discordId) {
+        return;
+    }
+    const now = Date.now();
+    for (const [key, entry] of pendingDiscordUsernames) {
+        if (entry.expiresAt <= now) {
+            pendingDiscordUsernames.delete(key);
+        }
+    }
+    if (pendingDiscordUsernames.size >= MAX_PENDING_DISCORD_USERNAMES) {
+        const oldest = pendingDiscordUsernames.keys().next().value;
+        if (oldest !== undefined) {
+            pendingDiscordUsernames.delete(oldest);
+        }
+    }
+    pendingDiscordUsernames.set(discordId, {
+        username,
+        expiresAt: now + PENDING_DISCORD_USERNAME_TTL_MS,
+    });
+}
+
+function readPendingDiscordUsername(discordId: string): string | null {
+    const entry = pendingDiscordUsernames.get(discordId);
+    if (!entry) {
+        return null;
+    }
+    if (entry.expiresAt <= Date.now()) {
+        pendingDiscordUsernames.delete(discordId);
+        return null;
+    }
+    return entry.username;
+}
 
 function isLiveSyntheticEmail(email: unknown): boolean {
     if (typeof email !== "string") {
@@ -154,6 +196,7 @@ async function mapDiscordProfileToUser(profile: DiscordProfileInput, request?: R
     }
 
     scheduleWaitUntil(request, recordOwnerSignInAnomaly(profile.id, request));
+    rememberPendingDiscordUsername(profile.id, profile.username);
 
     const displayName =
         profile.global_name?.trim() || profile.username?.trim() || `Owner ${profile.id}`;
@@ -301,7 +344,9 @@ async function syncDiscordUserIdFromAccountHook(
             message: "Database binding unavailable.",
         });
     }
-    await syncDiscordUserIdFromAccount(rawD1, account);
+    await syncDiscordUserIdFromAccount(rawD1, account, {
+        discordUsername: readPendingDiscordUsername(discordId),
+    });
 }
 
 async function allowBotOwnerAccess(
@@ -374,6 +419,11 @@ export default defineAuth(({ request, requestOrigin }) => {
                     // Keep `input: false` to block client `/api/auth/update-user` forgery;
                     // Better Auth also drops `input: false` fields from `mapProfileToUser`, so
                     // `databaseHooks.account.{create,update}.after` writes `user.discord_id`.
+                    input: false,
+                },
+                discordUsername: {
+                    type: "string",
+                    required: false,
                     input: false,
                 },
             },

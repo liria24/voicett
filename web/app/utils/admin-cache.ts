@@ -17,7 +17,6 @@ import type {
     AdminDailyActivityResponse,
     AdminFeatureFlagsResponse,
     AdminFeedbackListResponse,
-    AdminGuildsResponse,
     AdminOfficialServerResponse,
     AdminPresenceResponse,
     AdminTimeSeriesResponse,
@@ -228,7 +227,6 @@ function createRangeSummaryPair<K extends string, T>(
  */
 const overviewSlot = createCacheSlot<OverviewEnvelope>();
 const seriesSlot = createKeyedCacheSlot<TimeRange, AdminTimeSeriesResponse>();
-const guildsSlot = createKeyedCacheSlot<TimeRange, AdminGuildsResponse>();
 const uptimeSlot = createKeyedCacheSlot<UptimeWindow, AdminUptimeResponse>();
 const dailyActivitySlot = createCacheSlot<AdminDailyActivityResponse>();
 const railwayPair = createRangeSummaryPair<CostRange, RailwayCostSnapshot>(["24h", "7d"]);
@@ -282,10 +280,6 @@ export const adminClientCache = {
             bumpCacheRevision();
         }
     },
-
-    getGuilds: guildsSlot.get,
-    isGuildsFresh: guildsSlot.isFresh,
-    setGuilds: guildsSlot.set,
 
     getUptime: uptimeSlot.get,
     isUptimeFresh: uptimeSlot.isFresh,

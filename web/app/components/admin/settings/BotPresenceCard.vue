@@ -183,7 +183,7 @@ function handleSubmit(): void {
     <div
         class="grid flex-1 grid-cols-1 xl:grid-cols-[minmax(0,1fr)_22rem] xl:divide-x xl:divide-neutral-200 dark:xl:divide-neutral-800"
     >
-        <form class="flex flex-col justify-between p-4 sm:p-6" @submit.prevent="handleSubmit">
+        <form class="flex flex-col justify-between p-5 sm:p-6" @submit.prevent="handleSubmit">
             <div class="space-y-5">
                 <div class="flex flex-wrap items-baseline justify-between gap-2">
                     <div>
@@ -285,7 +285,7 @@ function handleSubmit(): void {
                                 </label>
                                 <span
                                     id="bot-presence-message-count"
-                                    class="text-[12px]/4 tabular-nums"
+                                    class="font-mono text-[12px]/4 tabular-nums"
                                     :class="
                                         isOverLimit
                                             ? 'font-medium text-rose-600 dark:text-rose-400'

@@ -31,8 +31,8 @@ export const COST_RANGE_OPTIONS: readonly SegmentedOption<CostRange>[] = [
 ];
 
 export const CORE_CHART_MODE_OPTIONS: readonly SegmentedOption<CoreChartMode>[] = [
-    { value: "resource", label: "CPU & Memory" },
-    { value: "cost", label: "Est. $/mo pace" },
+    { value: "resource", label: "Resources" },
+    { value: "cost", label: "Cost" },
 ];
 
 interface PrefetchResult {
@@ -66,6 +66,7 @@ export function useCostData() {
     const errorMessage = ref<string | null>(null);
     const { handleAuthFailure, handleFetchError } = useAdminAuth();
     const { timeZone, timeZoneLabel } = useAdminTimeZone();
+    const { syncDailyBurnUsd } = useAdminNavBadges();
     const fetchTask = useAbortableTask();
 
     const railwayByRange = shallowRef<Partial<Record<CostRange, RailwayCostSnapshot>>>(
@@ -435,6 +436,16 @@ export function useCostData() {
     const coreUsageCard = computed(() => buildCoreUsageSummary(core.value, timeZone.value));
     const burnPaceSummary = computed(() => computeBurnPaceSummary(core.value));
     const quotaPeakSummary = computed(() => computeQuotaPeakSummary(core.value, web.value));
+
+    watch(
+        burnPaceSummary,
+        (summary) => {
+            if (summary) {
+                syncDailyBurnUsd(summary.daily7dUsd);
+            }
+        },
+        { immediate: true },
+    );
 
     const coreCostDrivers = computed(() => computeCoreCostDrivers(core.value?.breakdown ?? []));
     const coreSectionMeta = computed(() => buildCoreSectionMeta(core.value));
