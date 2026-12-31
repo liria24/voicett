@@ -36,7 +36,7 @@ function mapOwnerRow(row: D1AssigneeUserRow, discordId: string): SecurityOwnerAs
 /**
  * Lists Better Auth users who are currently authorized Discord Bot Owners.
  * Strictly filters `discord_id IS NOT NULL` and cross-checks `resolveBotOwnerIds(env)` so
- * Studio broadcasters (`discord_id IS NULL`) and revoked owners are never exposed or assignable.
+ * Live broadcasters (`discord_id IS NULL`) and revoked owners are never exposed or assignable.
  */
 export async function listAssignableSecurityOwners(
     env: EnvRecord,

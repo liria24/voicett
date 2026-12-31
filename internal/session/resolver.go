@@ -114,7 +114,7 @@ func VVMKeyForRequest(req speech.SynthesisRequest) string {
 	}
 }
 
-// CreditLabelForRequest produces the required attribution label for overlays and /studio.
+// CreditLabelForRequest produces the required attribution label for overlays and /live.
 func CreditLabelForRequest(req speech.SynthesisRequest, catalog *speech.SpeakerCatalog) string {
 	norm := speech.NormalizeRequest(req)
 	switch norm.Provider {

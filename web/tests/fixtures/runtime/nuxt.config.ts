@@ -36,8 +36,8 @@ export default defineNuxtConfig({
             prefix: "AdminUsage",
         },
         {
-            path: `${root}app/components/public/studio`,
-            prefix: "PublicStudio",
+            path: `${root}app/components/public/live`,
+            prefix: "PublicLive",
         },
         {
             path: `${root}app/components`,

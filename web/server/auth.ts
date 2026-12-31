@@ -53,7 +53,7 @@ const EMAIL_AND_PASSWORD_CONFIG = {
 // alongside empty `trustedProviders: []` so cross-provider email matches can never merge accounts.
 // `allowDifferentEmails: true` allows explicit `/link-social` between synthetic Twitch & Google emails
 // (`@users.twitch.invalid` <-> `@users.google.invalid`) while `databaseHooks.account.create.before`
-// enforces bidirectional isolation between Discord owner accounts and Studio broadcaster providers.
+// enforces bidirectional isolation between Discord owner accounts and Live broadcaster providers.
 const ACCOUNT_CONFIG = {
     accountLinking: {
         enabled: true,
@@ -84,7 +84,7 @@ interface GoogleProfileInput {
 
 const AUTH_DENIED_WINDOW_MS = 10 * 60_000;
 
-function isStudioSyntheticEmail(email: unknown): boolean {
+function isLiveSyntheticEmail(email: unknown): boolean {
     if (typeof email !== "string") {
         return false;
     }
@@ -335,12 +335,12 @@ async function allowBotOwnerAccess(
         return allowed;
     }
 
-    // C3 & M-3: Non-Discord Studio broadcaster accounts fail closed when request pathname is absent
+    // C3 & M-3: Non-Discord Live broadcaster accounts fail closed when request pathname is absent
     // or targets any owner-only surface (admin, MCP, OAuth2).
     if (!pathname || ownerOnlyRoute !== null) {
         return false;
     }
-    return isStudioSyntheticEmail(user.email);
+    return isLiveSyntheticEmail(user.email);
 }
 
 export default defineAuth(({ request, requestOrigin }) => {
@@ -484,8 +484,8 @@ export default defineAuth(({ request, requestOrigin }) => {
             afterSignIn: "/admin",
             pages: {
                 "/admin/**": "user",
-                "/studio/**": "user",
-                "/studio/login": false,
+                "/live/**": "user",
+                "/live/login": false,
                 "/overlay/**": false,
                 "/uptime": false,
                 "/changelog": false,

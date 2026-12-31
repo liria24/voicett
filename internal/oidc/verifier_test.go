@@ -640,16 +640,16 @@ func TestSharedJWKSCacheDeduplicatesFetchesAcrossVerifiers(t *testing.T) {
 	if err != nil {
 		t.Fatalf("NewVerifier admin: %v", err)
 	}
-	vStudio, err := NewVerifier(Config{
+	vLive, err := NewVerifier(Config{
 		Issuer:          "https://oidc.cloudflare.com/accounts/acc123",
-		Audience:        "https://voicett-api.internal/studio",
+		Audience:        "https://voicett-api.internal/live",
 		JWKSURL:         srv.URL,
 		JWKSCache:       vAdmin.JWKSCache(),
 		AllowedSubjects: []string{"worker:voicett-web"},
 		Now:             func() time.Time { return now },
 	})
 	if err != nil {
-		t.Fatalf("NewVerifier studio: %v", err)
+		t.Fatalf("NewVerifier live: %v", err)
 	}
 
 	adminTok := signES256Token(t, ecKey, map[string]any{"alg": "ES256", "kid": "shared-1"}, map[string]any{
@@ -658,18 +658,18 @@ func TestSharedJWKSCacheDeduplicatesFetchesAcrossVerifiers(t *testing.T) {
 		"aud": "https://voicett-api.internal/admin",
 		"exp": now.Add(5 * time.Minute).Unix(),
 	})
-	studioTok := signES256Token(t, ecKey, map[string]any{"alg": "ES256", "kid": "shared-1"}, map[string]any{
+	liveTok := signES256Token(t, ecKey, map[string]any{"alg": "ES256", "kid": "shared-1"}, map[string]any{
 		"iss": "https://oidc.cloudflare.com/accounts/acc123",
 		"sub": "worker:voicett-web",
-		"aud": "https://voicett-api.internal/studio",
+		"aud": "https://voicett-api.internal/live",
 		"exp": now.Add(5 * time.Minute).Unix(),
 	})
 
 	if _, err := vAdmin.Verify(context.Background(), adminTok); err != nil {
 		t.Fatalf("vAdmin.Verify: %v", err)
 	}
-	if _, err := vStudio.Verify(context.Background(), studioTok); err != nil {
-		t.Fatalf("vStudio.Verify: %v", err)
+	if _, err := vLive.Verify(context.Background(), liveTok); err != nil {
+		t.Fatalf("vLive.Verify: %v", err)
 	}
 	if got := fetches.Load(); got != 1 {
 		t.Fatalf("expected shared JWKSCache to fetch JWKS once across both verifiers, got %d", got)

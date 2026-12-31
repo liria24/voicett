@@ -273,7 +273,7 @@ describe("security alert config D1 precedence & runtime delivery", () => {
 });
 
 describe("security incident assignees & strict owner boundary", () => {
-    test("lists and validates only live Bot Owners, rejects Studio/revoked users, and supports closed filter", async () => {
+    test("lists and validates only live Bot Owners, rejects Live/revoked users, and supports closed filter", async () => {
         resetSecuritySnapshotCacheForTest();
         resetOwnerCacheForTest();
         const { sqlite, db } = openMigratedTestD1();
@@ -296,9 +296,9 @@ describe("security incident assignees & strict owner boundary", () => {
             discordId: "222222222222222222",
         });
         insertUser(sqlite, {
-            id: "usr-studio",
+            id: "usr-live",
             name: "Twitch Broadcaster",
-            email: "studio@example.invalid",
+            email: "live@example.invalid",
             discordId: null,
         });
 
@@ -317,7 +317,7 @@ describe("security incident assignees & strict owner boundary", () => {
             discord_id: "111111111111111111",
         });
         expect(await validateSecurityAssignee(env, "usr-revoked")).toBeNull();
-        expect(await validateSecurityAssignee(env, "usr-studio")).toBeNull();
+        expect(await validateSecurityAssignee(env, "usr-live")).toBeNull();
         expect(await validateSecurityAssignee(env, "usr-missing")).toBeNull();
 
         const incOpen = await upsertSecurityIncident(env, {
@@ -348,18 +348,18 @@ describe("security incident assignees & strict owner boundary", () => {
             notify: false,
         });
 
-        // Reject Studio broadcaster and revoked Discord user on partial update.
+        // Reject Live broadcaster and revoked Discord user on partial update.
         await expect(
             updateSecurityIncident(env, {
                 id: incOpen.incident!.id,
-                assigneeId: "usr-studio",
+                assigneeId: "usr-live",
                 actor: "owner-1",
             }),
         ).rejects.toThrow(SecurityIncidentValidationError);
         await expect(
             updateSecurityIncident(env, {
                 id: incOpen.incident!.id,
-                assigneeId: "usr-studio",
+                assigneeId: "usr-live",
                 actor: "owner-1",
             }),
         ).rejects.toMatchObject({ code: "invalid_assignee" });

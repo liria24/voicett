@@ -91,7 +91,7 @@ export interface AccountLinkCheckResult {
 }
 
 /**
- * Enforces strict mutual isolation between Bot Owner Discord accounts and Studio streaming
+ * Enforces strict mutual isolation between Bot Owner Discord accounts and Live streaming
  * accounts (`twitch` / `google`) in BOTH linking directions (SEC-01):
  * - Blocks linking `discord` onto any user that already owns a non-Discord provider row.
  * - Blocks linking a stream provider (`twitch` / `google`) onto any user that already has a
@@ -135,7 +135,7 @@ export async function assertAccountLinkAllowed(
                 ok: false,
                 status: "FORBIDDEN",
                 code: "DISCORD_LINK_DISALLOWED",
-                message: "Discord cannot be linked to a Studio broadcaster account.",
+                message: "Discord cannot be linked to a Live TTS broadcaster account.",
             };
         }
         return { ok: true };
@@ -153,8 +153,8 @@ export async function assertAccountLinkAllowed(
         return {
             ok: false,
             status: "FORBIDDEN",
-            code: "STUDIO_LINK_DISALLOWED",
-            message: "Studio streaming providers cannot be linked to a Discord owner account.",
+            code: "LIVE_LINK_DISALLOWED",
+            message: "Live TTS streaming providers cannot be linked to a Discord owner account.",
         };
     }
     return { ok: true };
@@ -310,7 +310,7 @@ export interface LiveD1SessionUser {
 
 /**
  * Looks up an active, non-expired Better Auth session directly in D1 without invoking
- * `createAccessPolicyPlugin`'s mutating `before` hook (so non-owner Studio sessions hitting an
+ * `createAccessPolicyPlugin`'s mutating `before` hook (so non-owner Live sessions hitting an
  * owner boundary receive a clean `403` + security incident without being silently deleted, M-4).
  */
 export async function lookupLiveD1SessionUser(

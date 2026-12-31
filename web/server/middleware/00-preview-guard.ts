@@ -27,10 +27,10 @@ function isBlockedInPreview(pathname: string): boolean {
         normalized.startsWith("/invite/") ||
         normalized === "/overlay" ||
         normalized.startsWith("/overlay/") ||
-        normalized === "/studio" ||
-        normalized.startsWith("/studio/") ||
-        normalized === "/api/studio" ||
-        normalized.startsWith("/api/studio/") ||
+        normalized === "/live" ||
+        normalized.startsWith("/live/") ||
+        normalized === "/api/live" ||
+        normalized.startsWith("/api/live/") ||
         normalized === "/oauth" ||
         normalized.startsWith("/oauth/") ||
         normalized.startsWith("/api/auth/oauth2/") ||

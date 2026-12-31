@@ -29,10 +29,10 @@ type AppConfig struct {
 	OIDCJWKSURL                 string
 	OIDCAllowedSubjects         []string
 	OIDCAllowStaticBearer       bool
-	StudioOIDCAudience          string
-	StudioOIDCAllowedSubjects   []string
-	StudioDelegationPublicKeys  string
-	StudioDelegationKeyID       string
+	LiveOIDCAudience            string
+	LiveOIDCAllowedSubjects     []string
+	LiveDelegationPublicKeys    string
+	LiveDelegationKeyID         string
 	TwitchClientID              string
 	YouTubeDailyQuotaBudget     int
 	YouTubeSharedQuotaDisabled  bool
@@ -234,27 +234,27 @@ func LoadConfig() (AppConfig, error) {
 		}
 	}
 
-	studioOIDCAudience := cmp.Or(strings.TrimSpace(os.Getenv("STUDIO_OIDC_AUDIENCE")), oidc.DefaultStudioOIDCAudience)
-	studioOIDCAllowedSubjects := parseCSV(os.Getenv("STUDIO_OIDC_ALLOWED_SUBJECTS"))
-	if len(studioOIDCAllowedSubjects) == 0 {
-		studioOIDCAllowedSubjects = oidcAllowedSubjects
+	liveOIDCAudience := cmp.Or(strings.TrimSpace(os.Getenv("LIVE_OIDC_AUDIENCE")), oidc.DefaultLiveOIDCAudience)
+	liveOIDCAllowedSubjects := parseCSV(os.Getenv("LIVE_OIDC_ALLOWED_SUBJECTS"))
+	if len(liveOIDCAllowedSubjects) == 0 {
+		liveOIDCAllowedSubjects = oidcAllowedSubjects
 	}
-	studioDelegationPublicKeys := strings.TrimSpace(os.Getenv("STUDIO_DELEGATION_PUBLIC_KEYS"))
-	studioDelegationKeyID := strings.TrimSpace(os.Getenv("STUDIO_DELEGATION_KEY_ID"))
-	if studioDelegationPublicKeys != "" {
-		normStudioAud := oidc.NormalizeAudience(studioOIDCAudience)
-		if normStudioAud == "" ||
-			normStudioAud == oidc.NormalizeAudience(oidc.DefaultAdminOIDCAudience) ||
-			(oidcAudience != "" && normStudioAud == oidc.NormalizeAudience(oidcAudience)) {
-			p.check(fmt.Errorf("STUDIO_OIDC_AUDIENCE %q must be distinct from admin OIDC audience", studioOIDCAudience))
+	liveDelegationPublicKeys := strings.TrimSpace(os.Getenv("LIVE_DELEGATION_PUBLIC_KEYS"))
+	liveDelegationKeyID := strings.TrimSpace(os.Getenv("LIVE_DELEGATION_KEY_ID"))
+	if liveDelegationPublicKeys != "" {
+		normLiveAud := oidc.NormalizeAudience(liveOIDCAudience)
+		if normLiveAud == "" ||
+			normLiveAud == oidc.NormalizeAudience(oidc.DefaultAdminOIDCAudience) ||
+			(oidcAudience != "" && normLiveAud == oidc.NormalizeAudience(oidcAudience)) {
+			p.check(fmt.Errorf("LIVE_OIDC_AUDIENCE %q must be distinct from admin OIDC audience", liveOIDCAudience))
 		}
-		if parsedKeys, kErr := oidc.ParseDelegationPublicKeys(studioDelegationPublicKeys, studioDelegationKeyID); kErr != nil {
-			p.check(fmt.Errorf("STUDIO_DELEGATION_PUBLIC_KEYS: %w", kErr))
+		if parsedKeys, kErr := oidc.ParseDelegationPublicKeys(liveDelegationPublicKeys, liveDelegationKeyID); kErr != nil {
+			p.check(fmt.Errorf("LIVE_DELEGATION_PUBLIC_KEYS: %w", kErr))
 		} else if _, vErr := oidc.NewDelegationVerifier(oidc.DelegationConfig{
-			Audience:   studioOIDCAudience,
+			Audience:   liveOIDCAudience,
 			PublicKeys: parsedKeys,
 		}); vErr != nil {
-			p.check(fmt.Errorf("STUDIO_DELEGATION_PUBLIC_KEYS: %w", vErr))
+			p.check(fmt.Errorf("LIVE_DELEGATION_PUBLIC_KEYS: %w", vErr))
 		}
 	}
 	twitchClientID := strings.TrimSpace(os.Getenv("TWITCH_CLIENT_ID"))
@@ -297,10 +297,10 @@ func LoadConfig() (AppConfig, error) {
 		OIDCJWKSURL:                 oidcJWKSURL,
 		OIDCAllowedSubjects:         oidcAllowedSubjects,
 		OIDCAllowStaticBearer:       oidcAllowStaticBearer,
-		StudioOIDCAudience:          studioOIDCAudience,
-		StudioOIDCAllowedSubjects:   studioOIDCAllowedSubjects,
-		StudioDelegationPublicKeys:  studioDelegationPublicKeys,
-		StudioDelegationKeyID:       studioDelegationKeyID,
+		LiveOIDCAudience:            liveOIDCAudience,
+		LiveOIDCAllowedSubjects:     liveOIDCAllowedSubjects,
+		LiveDelegationPublicKeys:    liveDelegationPublicKeys,
+		LiveDelegationKeyID:         liveDelegationKeyID,
 		TwitchClientID:              twitchClientID,
 		YouTubeDailyQuotaBudget:     youtubeDailyQuotaBudget,
 		YouTubeSharedQuotaDisabled:  youtubeDailyQuotaBudget == 0,

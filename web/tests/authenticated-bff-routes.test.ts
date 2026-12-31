@@ -6,10 +6,11 @@ import adminFeedbackIssueHandler from "../server/api/admin/feedback/issue.post";
 import adminFlagPutHandler from "../server/api/admin/flags/[key].put";
 import adminOverviewHandler from "../server/api/admin/overview.get";
 import internalChangelogPostPublishHandler from "../server/api/internal/changelog/post-publish.post";
-import studioWorkspacesGetHandler from "../server/api/studio/workspaces.get";
-import studioSessionsPostHandler from "../server/api/studio/workspaces/[id]/sessions.post";
+import liveWorkspacesGetHandler from "../server/api/live/workspaces.get";
+import liveSessionsPostHandler from "../server/api/live/workspaces/[id]/sessions.post";
 import type { EnvRecord } from "../server/utils/env";
 import { resetInternalJwtCachesForTest, sha256HexUtf8 } from "../server/utils/internal-jwt";
+import { clearLiveAuthCacheForTest } from "../server/utils/live-delegation";
 import { resetOwnerCacheForTest } from "../server/utils/owner";
 import { setVerifiedRequestOwner } from "../server/utils/owner-boundary";
 import {
@@ -17,7 +18,6 @@ import {
     resetSecuritySnapshotCacheForTest,
     upsertSecurityIncident,
 } from "../server/utils/security-store";
-import { clearStudioAuthCacheForTest } from "../server/utils/studio-delegation";
 import { resetVoicettCacheForTest } from "../server/utils/voicett-client";
 import { openMigratedTestD1 } from "./helpers/sqlite-d1";
 import { base64UrlEncode, encodeJsonBase64Url } from "./helpers/test-crypto";
@@ -128,12 +128,12 @@ function makeEvent(options: {
 
 const OWNER_DISCORD_ID = "111111111111111111";
 
-describe("Authenticated BFF API route wiring (/api/admin, /api/studio, /api/internal)", () => {
+describe("Authenticated BFF API route wiring (/api/admin, /api/live, /api/internal)", () => {
     beforeEach(() => {
         resetOwnerCacheForTest();
         resetVoicettCacheForTest();
         resetSecuritySnapshotCacheForTest();
-        clearStudioAuthCacheForTest();
+        clearLiveAuthCacheForTest();
         resetInternalJwtCachesForTest();
     });
 
@@ -324,17 +324,17 @@ describe("Authenticated BFF API route wiring (/api/admin, /api/studio, /api/inte
         );
     });
 
-    test("/api/studio/* forwards Studio OIDC + ES256 Actor JWT for non-Discord streamer users and validates workspace IDs", async () => {
+    test("/api/live/* forwards Live OIDC + ES256 Actor JWT for non-Discord streamer users and validates workspace IDs", async () => {
         const { db } = openMigratedTestD1();
         const { privateKeyPem } = await generateEs256KeyPair();
         const env: EnvRecord = {
             DB: db,
             VOICETT_API_BASE_URL: "https://api.voicett.internal",
-            VOICETT_STUDIO_OIDC: {
-                getToken: async () => "studio-oidc-jwt",
+            VOICETT_LIVE_OIDC: {
+                getToken: async () => "live-oidc-jwt",
             },
-            STUDIO_DELEGATION_PRIVATE_KEY: privateKeyPem,
-            STUDIO_DELEGATION_KEY_ID: "studio-k1",
+            LIVE_DELEGATION_PRIVATE_KEY: privateKeyPem,
+            LIVE_DELEGATION_KEY_ID: "live-k1",
         };
         mockGetRuntimeEnv.mockReturnValue(env);
         mockRequireAuth.mockResolvedValue({
@@ -345,10 +345,10 @@ describe("Authenticated BFF API route wiring (/api/admin, /api/studio, /api/inte
         vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
             const url = new URL(String(input));
             lastHeaders = new Headers(init?.headers);
-            if (url.pathname === "/v1/studio/workspaces") {
+            if (url.pathname === "/v1/live/workspaces") {
                 return new Response(JSON.stringify({ workspaces: [] }), { status: 200 });
             }
-            if (url.pathname === "/v1/studio/workspaces/ws_0123456789abcdef/sessions") {
+            if (url.pathname === "/v1/live/workspaces/ws_0123456789abcdef/sessions") {
                 return new Response(
                     JSON.stringify({
                         session_id: "sess_0123456789abcdef",
@@ -366,18 +366,18 @@ describe("Authenticated BFF API route wiring (/api/admin, /api/studio, /api/inte
             return new Response("not found", { status: 404 });
         });
 
-        const wsList = await studioWorkspacesGetHandler(
-            makeEvent({ url: "https://voicett.liria.me/api/studio/workspaces" }),
+        const wsList = await liveWorkspacesGetHandler(
+            makeEvent({ url: "https://voicett.liria.me/api/live/workspaces" }),
         );
         expect(wsList).toEqual({ workspaces: [] });
-        expect(lastHeaders!.get("authorization")).toBe("Bearer studio-oidc-jwt");
+        expect(lastHeaders!.get("authorization")).toBe("Bearer live-oidc-jwt");
         expect(lastHeaders!.get("x-voicett-actor-token")?.split(".")).toHaveLength(3);
 
         // Invalid workspace ID fails with 400 before reaching Go.
         await expect(
-            studioSessionsPostHandler(
+            liveSessionsPostHandler(
                 makeEvent({
-                    url: "https://voicett.liria.me/api/studio/workspaces/discord:123/sessions",
+                    url: "https://voicett.liria.me/api/live/workspaces/discord:123/sessions",
                     method: "POST",
                     headers: { "Content-Type": "application/json" },
                     body: JSON.stringify({ label: "OBS" }),
@@ -387,9 +387,9 @@ describe("Authenticated BFF API route wiring (/api/admin, /api/studio, /api/inte
         ).rejects.toMatchObject({ status: 400 });
 
         // Valid workspace ID creates OBS session cleanly.
-        const created = await studioSessionsPostHandler(
+        const created = await liveSessionsPostHandler(
             makeEvent({
-                url: "https://voicett.liria.me/api/studio/workspaces/ws_0123456789abcdef/sessions",
+                url: "https://voicett.liria.me/api/live/workspaces/ws_0123456789abcdef/sessions",
                 method: "POST",
                 headers: { "Content-Type": "application/json" },
                 body: JSON.stringify({ label: "OBS #1" }),

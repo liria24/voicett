@@ -857,7 +857,7 @@ describe("security-cron layered detection", () => {
         expect(batchCalls).toBeLessThanOrEqual(4);
     });
 
-    test("SEC-02 & PERF-02: ignores Studio/non-owner sessions and persists last_session_id across cold starts", async () => {
+    test("SEC-02 & PERF-02: ignores Live/non-owner sessions and persists last_session_id across cold starts", async () => {
         resetSecuritySnapshotCacheForTest();
         const { sqlite, db } = createTestD1();
         const t0Ms = Date.UTC(2026, 11, 24, 2, 0, 0);
@@ -867,10 +867,10 @@ describe("security-cron layered detection", () => {
         insertAuthSession(sqlite, "own-0", "u-owner", "198.51.100.1", "OwnerBrowser", t0Ms - 5_000);
         await runSecurityCronChecks(env, { scheduledTimeMs: t0Ms });
 
-        // Studio broadcaster (discord_id = NULL) and non-owner Discord user log in from unseen IPs.
+        // Live broadcaster (discord_id = NULL) and non-owner Discord user log in from unseen IPs.
         insertAuthSession(
             sqlite,
-            "studio-1",
+            "live-1",
             "u-twitch",
             "203.0.113.77",
             "StreamerBrowser/1.0",

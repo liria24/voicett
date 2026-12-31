@@ -59,7 +59,7 @@ type Config struct {
 	HTTPClient         *http.Client
 	Now                func() time.Time
 	// JWKSCache optionally supplies a shared JWKS cache so multiple Verifiers targeting
-	// the same JWKS URL (e.g. Admin OIDC and Studio OIDC) share cached keys and singleflight refreshes.
+	// the same JWKS URL (e.g. Admin OIDC and Live OIDC) share cached keys and singleflight refreshes.
 	JWKSCache *JWKSCache
 }
 

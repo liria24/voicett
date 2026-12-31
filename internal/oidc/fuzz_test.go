@@ -40,7 +40,7 @@ func FuzzVerifierParseToken(f *testing.F) {
 func FuzzDelegationVerify(f *testing.F) {
 	_, pubPEM := testkit.GenerateP256Key(f)
 	dv, err := NewDelegationVerifier(DelegationConfig{
-		Audience:   DefaultStudioOIDCAudience,
+		Audience:   DefaultLiveOIDCAudience,
 		PublicKeys: map[string]string{"k1": pubPEM},
 	})
 	if err != nil {
