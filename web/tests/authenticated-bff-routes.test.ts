@@ -668,10 +668,16 @@ describe("Authenticated BFF API route wiring (/api/admin, /api/live, /api/intern
             return ev;
         };
 
-        // GET /api/admin/bans succeeds.
-        const listed = await adminBansGetHandler(
+        // GET /api/admin/bans returns a 200 JSON Response with ETag.
+        const listedRes = await adminBansGetHandler(
             makeOwnerEvent({ url: "https://voicett.liria.me/api/admin/bans" }),
         );
+        if (!(listedRes instanceof Response)) {
+            throw new Error("Expected Response with ETag from GET /api/admin/bans");
+        }
+        expect(listedRes.status).toBe(200);
+        expect(listedRes.headers.get("etag")).toBeTruthy();
+        const listed = await listedRes.json<{ total: number }>();
         expect(listed.total).toBe(0);
 
         // POST /api/admin/bans rejects bad subject_key prefix, >300-char reason, and duration_seconds=0 before reaching Go.
@@ -736,7 +742,7 @@ describe("Authenticated BFF API route wiring (/api/admin, /api/live, /api/intern
                 pendingWaitUntil: pending,
             }),
         );
-        expect(created.item.id).toBe(7);
+        expect(created).toMatchObject({ item: { id: 7 } });
 
         const unbanned = await adminBanDeleteHandler(
             makeOwnerEvent({
@@ -746,7 +752,7 @@ describe("Authenticated BFF API route wiring (/api/admin, /api/live, /api/intern
                 pendingWaitUntil: pending,
             }),
         );
-        expect(unbanned.deleted).toBe(true);
+        expect(unbanned).toMatchObject({ deleted: true });
 
         // DELETE /api/admin/feedback/42 removes Go feedback AND cleans up D1 feedback_issues row.
         const deletedFb = await adminFeedbackDeleteHandler(
@@ -757,7 +763,7 @@ describe("Authenticated BFF API route wiring (/api/admin, /api/live, /api/intern
                 pendingWaitUntil: pending,
             }),
         );
-        expect(deletedFb.deleted).toBe(true);
+        expect(deletedFb).toMatchObject({ deleted: true });
         await Promise.all(pending);
 
         const remainingLinks = sqlite
