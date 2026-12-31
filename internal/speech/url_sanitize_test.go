@@ -537,3 +537,18 @@ func BenchmarkSanitizeDiscordTextURLs(b *testing.B) {
 		_ = SanitizeDiscordText(msg)
 	}
 }
+
+// URL-1: Adversarial hyphen-terminated labels must execute in O(N) time without quadratic backtracking.
+func TestURLSanitizeAdversarialHyphenLabelsLinearTime(t *testing.T) {
+	t.Parallel()
+	input := strings.Repeat("a-a.", 1000) + "b-"
+	start := time.Now()
+	out := SanitizeDiscordText(input)
+	elapsed := time.Since(start)
+	if out == "" {
+		t.Fatal("expected non-empty sanitized output")
+	}
+	if elapsed > 200*time.Millisecond {
+		t.Fatalf("URL-1 regression: SanitizeDiscordText took %s on 1000 hyphen-terminated labels (expected O(N))", elapsed)
+	}
+}

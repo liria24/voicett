@@ -106,6 +106,25 @@ func TestOpusHeadMono24kRFC7845(t *testing.T) {
 	}
 }
 
+func TestOggCRC32KnownAnswerVectors(t *testing.T) {
+	t.Parallel()
+	// Independent RFC 3533 CRC-32 vectors (poly 0x04c11db7, init 0, MSB-first, no final XOR).
+	cases := []struct {
+		name string
+		in   []byte
+		want uint32
+	}{
+		{"empty", nil, 0x00000000},
+		{"standard_check_123456789", []byte("123456789"), 0x89a1897f},
+		{"minimal_oggs_bos_page", append([]byte("OggS\x00\x02"), make([]byte, 21)...), 0x7d65d742},
+	}
+	for _, tc := range cases {
+		if got := OggCRC32(tc.in); got != tc.want {
+			t.Errorf("%s: OggCRC32 = %#08x, want %#08x", tc.name, got, tc.want)
+		}
+	}
+}
+
 func TestMuxOggOpusWholeUtteranceValidation(t *testing.T) {
 	t.Parallel()
 

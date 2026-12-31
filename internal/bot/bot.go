@@ -194,6 +194,7 @@ type Bot struct {
 	workspaceDemand        map[string]bool
 	sourceStopTimers       map[string]*time.Timer
 	streamIdleGrace        time.Duration
+	streamSourceFactory    func(sourceKey, ownerAccountID string, binding store.WorkspaceBinding) streamsource.ChatSource
 	dispatcher             *trackedEventDispatcher
 	handoff                *handoffCoordinator
 	adminCacheInvalidate   atomic.Pointer[func(prefix string)]

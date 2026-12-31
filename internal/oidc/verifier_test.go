@@ -1,6 +1,7 @@
 package oidc
 
 import (
+	"bytes"
 	"context"
 	"crypto"
 	"crypto/ecdsa"
@@ -11,35 +12,26 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"errors"
+	"io"
 	"math/big"
 	"net/http"
 	"net/http/httptest"
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
+
+	"github.com/liria24/voicett/internal/testkit"
 )
+
+type roundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
 
 func signES256Token(t *testing.T, priv *ecdsa.PrivateKey, header, claims map[string]any) string {
 	t.Helper()
-	hb, err := json.Marshal(header)
-	if err != nil {
-		t.Fatalf("marshal header: %v", err)
-	}
-	pb, err := json.Marshal(claims)
-	if err != nil {
-		t.Fatalf("marshal claims: %v", err)
-	}
-	input := base64.RawURLEncoding.EncodeToString(hb) + "." + base64.RawURLEncoding.EncodeToString(pb)
-	digest := sha256.Sum256([]byte(input))
-	r, s, err := ecdsa.Sign(rand.Reader, priv, digest[:])
-	if err != nil {
-		t.Fatalf("sign ES256: %v", err)
-	}
-	sig := make([]byte, p256CoordBytes*2)
-	r.FillBytes(sig[:p256CoordBytes])
-	s.FillBytes(sig[p256CoordBytes:])
-	return input + "." + base64.RawURLEncoding.EncodeToString(sig)
+	return testkit.SignES256JWT(t, priv, header, claims)
 }
 
 func signRS256Token(t *testing.T, priv *rsa.PrivateKey, header, claims map[string]any) string {
@@ -268,111 +260,145 @@ func TestVerifierJWKSKeyRotationAndRateLimit(t *testing.T) {
 }
 
 func TestVerifierWarmupETag304AndSingleflight(t *testing.T) {
-	ecKey, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
-	if err != nil {
-		t.Fatalf("generate EC key: %v", err)
-	}
-
-	var (
-		fetches   atomic.Int32
-		notMods   atomic.Int32
-		etagValue = `"jwks-v1"`
-	)
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		fetches.Add(1)
-		time.Sleep(15 * time.Millisecond)
-		if r.Header.Get("If-None-Match") == etagValue {
-			notMods.Add(1)
-			w.WriteHeader(http.StatusNotModified)
-			return
+	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		ecKey, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+		if err != nil {
+			t.Fatalf("generate EC key: %v", err)
 		}
-		w.Header().Set("ETag", etagValue)
-		_ = json.NewEncoder(w).Encode(jwksDocument{
+		jwksPayload, err := json.Marshal(jwksDocument{
 			Keys: []jwkEntry{ecJWK("ec-1", &ecKey.PublicKey)},
 		})
-	}))
-	defer srv.Close()
+		if err != nil {
+			t.Fatalf("marshal jwks: %v", err)
+		}
 
-	var nowMu sync.Mutex
-	now := time.Date(2026, 12, 23, 12, 0, 0, 0, time.UTC)
-	getNow := func() time.Time {
+		var (
+			fetches     atomic.Int32
+			notMods     atomic.Int32
+			enteredOnce sync.Once
+			etagValue   = `"jwks-v1"`
+		)
+		firstEntered := make(chan struct{})
+		releaseFirst := make(chan struct{})
+		gateFirstFetch := atomic.Bool{}
+		gateFirstFetch.Store(true)
+
+		client := &http.Client{
+			Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+				if fetches.Add(1) == 1 && gateFirstFetch.Load() {
+					enteredOnce.Do(func() { close(firstEntered) })
+					<-releaseFirst
+				}
+				if r.Header.Get("If-None-Match") == etagValue {
+					notMods.Add(1)
+					return &http.Response{
+						StatusCode: http.StatusNotModified,
+						Header:     make(http.Header),
+						Body:       io.NopCloser(bytes.NewReader(nil)),
+						Request:    r,
+					}, nil
+				}
+				hdr := make(http.Header)
+				hdr.Set("ETag", etagValue)
+				hdr.Set("Content-Type", "application/json")
+				return &http.Response{
+					StatusCode: http.StatusOK,
+					Header:     hdr,
+					Body:       io.NopCloser(bytes.NewReader(jwksPayload)),
+					Request:    r,
+				}, nil
+			}),
+		}
+
+		const jwksURL = "https://jwks.example.test/keys"
+		var nowMu sync.Mutex
+		now := time.Date(2026, 12, 23, 12, 0, 0, 0, time.UTC)
+		getNow := func() time.Time {
+			nowMu.Lock()
+			defer nowMu.Unlock()
+			return now
+		}
+
+		v, err := NewVerifier(Config{
+			Issuer:          "https://oidc.cloudflare.com/accounts/acc123",
+			Audience:        "https://voicett-api.internal",
+			JWKSURL:         jwksURL,
+			AllowedSubjects: []string{"worker:voicett-web"},
+			CacheTTL:        10 * time.Minute,
+			HTTPClient:      client,
+			Now:             getNow,
+		})
+		if err != nil {
+			t.Fatalf("NewVerifier: %v", err)
+		}
+
+		claims := map[string]any{
+			"iss": "https://oidc.cloudflare.com/accounts/acc123",
+			"sub": "worker:voicett-web",
+			"aud": "https://voicett-api.internal",
+			"exp": now.Add(30 * time.Minute).Unix(),
+		}
+		tok := signES256Token(t, ecKey, map[string]any{"alg": "ES256", "kid": "ec-1"}, claims)
+
+		// 1. Concurrent Verify calls on cold cache coalesce into a single JWKS fetch.
+		var wg sync.WaitGroup
+		for range 8 {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				if _, err := v.Verify(context.Background(), tok); err != nil {
+					t.Errorf("concurrent Verify failed: %v", err)
+				}
+			}()
+		}
+		<-firstEntered
+		synctest.Wait()
+		close(releaseFirst)
+		wg.Wait()
+		if fetches.Load() != 1 {
+			t.Fatalf("expected singleflight to coalesce 8 cold calls into 1 fetch, got %d", fetches.Load())
+		}
+
+		// 2. After hard CacheTTL expires, refresh sends If-None-Match and honors 304 Not Modified.
+		gateFirstFetch.Store(false)
 		nowMu.Lock()
-		defer nowMu.Unlock()
-		return now
-	}
+		now = now.Add(11 * time.Minute)
+		nowMu.Unlock()
+		if _, err := v.Verify(context.Background(), tok); err != nil {
+			t.Fatalf("Verify after 304 refresh failed: %v", err)
+		}
+		if notMods.Load() != 1 {
+			t.Fatalf("expected 1 conditional 304 JWKS refresh, got %d", notMods.Load())
+		}
 
-	v, err := NewVerifier(Config{
-		Issuer:          "https://oidc.cloudflare.com/accounts/acc123",
-		Audience:        "https://voicett-api.internal",
-		JWKSURL:         srv.URL,
-		AllowedSubjects: []string{"worker:voicett-web"},
-		CacheTTL:        10 * time.Minute,
-		Now:             getNow,
+		// 3. Warmup primes a fresh verifier before the first Verify.
+		fetches.Store(0)
+		v2, err := NewVerifier(Config{
+			Issuer:          "https://oidc.cloudflare.com/accounts/acc123",
+			Audience:        "https://voicett-api.internal",
+			JWKSURL:         jwksURL,
+			AllowedSubjects: []string{"worker:voicett-web"},
+			CacheTTL:        10 * time.Minute,
+			HTTPClient:      client,
+			Now:             getNow,
+		})
+		if err != nil {
+			t.Fatalf("NewVerifier v2: %v", err)
+		}
+		if err := v2.Warmup(context.Background()); err != nil {
+			t.Fatalf("Warmup: %v", err)
+		}
+		if fetches.Load() != 1 {
+			t.Fatalf("expected Warmup to perform 1 JWKS fetch, got %d", fetches.Load())
+		}
+		if _, err := v2.Verify(context.Background(), tok); err != nil {
+			t.Fatalf("Verify after Warmup failed: %v", err)
+		}
+		if fetches.Load() != 1 {
+			t.Fatalf("expected Verify after Warmup to hit cache without refetching, got %d", fetches.Load())
+		}
 	})
-	if err != nil {
-		t.Fatalf("NewVerifier: %v", err)
-	}
-
-	claims := map[string]any{
-		"iss": "https://oidc.cloudflare.com/accounts/acc123",
-		"sub": "worker:voicett-web",
-		"aud": "https://voicett-api.internal",
-		"exp": now.Add(30 * time.Minute).Unix(),
-	}
-	tok := signES256Token(t, ecKey, map[string]any{"alg": "ES256", "kid": "ec-1"}, claims)
-
-	// 1. Concurrent Verify calls on cold cache coalesce into a single JWKS fetch.
-	var wg sync.WaitGroup
-	for range 8 {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			if _, err := v.Verify(context.Background(), tok); err != nil {
-				t.Errorf("concurrent Verify failed: %v", err)
-			}
-		}()
-	}
-	wg.Wait()
-	if fetches.Load() != 1 {
-		t.Fatalf("expected singleflight to coalesce 8 cold calls into 1 fetch, got %d", fetches.Load())
-	}
-
-	// 2. After hard CacheTTL expires, refresh sends If-None-Match and honors 304 Not Modified.
-	nowMu.Lock()
-	now = now.Add(11 * time.Minute)
-	nowMu.Unlock()
-	if _, err := v.Verify(context.Background(), tok); err != nil {
-		t.Fatalf("Verify after 304 refresh failed: %v", err)
-	}
-	if notMods.Load() != 1 {
-		t.Fatalf("expected 1 conditional 304 JWKS refresh, got %d", notMods.Load())
-	}
-
-	// 3. Warmup primes a fresh verifier before the first Verify.
-	fetches.Store(0)
-	v2, err := NewVerifier(Config{
-		Issuer:          "https://oidc.cloudflare.com/accounts/acc123",
-		Audience:        "https://voicett-api.internal",
-		JWKSURL:         srv.URL,
-		AllowedSubjects: []string{"worker:voicett-web"},
-		CacheTTL:        10 * time.Minute,
-		Now:             getNow,
-	})
-	if err != nil {
-		t.Fatalf("NewVerifier v2: %v", err)
-	}
-	if err := v2.Warmup(context.Background()); err != nil {
-		t.Fatalf("Warmup: %v", err)
-	}
-	if fetches.Load() != 1 {
-		t.Fatalf("expected Warmup to perform 1 JWKS fetch, got %d", fetches.Load())
-	}
-	if _, err := v2.Verify(context.Background(), tok); err != nil {
-		t.Fatalf("Verify after Warmup failed: %v", err)
-	}
-	if fetches.Load() != 1 {
-		t.Fatalf("expected Verify after Warmup to hit cache without refetching, got %d", fetches.Load())
-	}
 }
 
 func TestVerifierCooldownOnColdAndExpiredJWKSOutageAndETagClear(t *testing.T) {
@@ -647,5 +673,168 @@ func TestSharedJWKSCacheDeduplicatesFetchesAcrossVerifiers(t *testing.T) {
 	}
 	if got := fetches.Load(); got != 1 {
 		t.Fatalf("expected shared JWKSCache to fetch JWKS once across both verifiers, got %d", got)
+	}
+}
+
+func TestVerifierCryptographicAndBoundsHardening(t *testing.T) {
+	t.Parallel()
+	now := time.Date(2026, 12, 30, 12, 0, 0, 0, time.UTC)
+
+	ecKey, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rsaKey, err := rsa.GenerateKey(rand.Reader, 2048)
+	if err != nil {
+		t.Fatal(err)
+	}
+	weakRSAKey, err := rsa.GenerateKey(rand.Reader, 1024)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Build a JWKS containing:
+	// - valid EC key ("ec-ok")
+	// - valid RSA key ("rsa-ok")
+	// - off-curve EC key ("ec-offcurve")
+	// - weak 1024-bit RSA key ("rsa-weak")
+	// - even-exponent RSA key ("rsa-even")
+	// - non-sig encryption key ("ec-enc", use="enc")
+	offCurveJWK := jwkEntry{
+		Kty: "EC", Crv: "P-256", Kid: "ec-offcurve", Use: "sig",
+		X: base64.RawURLEncoding.EncodeToString(make([]byte, 32)),
+		Y: base64.RawURLEncoding.EncodeToString(make([]byte, 32)),
+	}
+	weakRSA := rsaJWK("rsa-weak", &weakRSAKey.PublicKey)
+	evenRSA := rsaJWK("rsa-even", &rsaKey.PublicKey)
+	evenRSA.E = base64.RawURLEncoding.EncodeToString([]byte{0x04})
+	encEC := ecJWK("ec-enc", &ecKey.PublicKey)
+	encEC.Use = "enc"
+
+	ecNoAlg := ecJWK("ec-noalg", &ecKey.PublicKey)
+	ecNoAlg.Alg = ""
+	rsaNoAlg := rsaJWK("rsa-noalg", &rsaKey.PublicKey)
+	rsaNoAlg.Alg = ""
+
+	jwksPayload, err := json.Marshal(jwksDocument{
+		Keys: []jwkEntry{
+			ecJWK("ec-ok", &ecKey.PublicKey),
+			rsaJWK("rsa-ok", &rsaKey.PublicKey),
+			ecNoAlg,
+			rsaNoAlg,
+			offCurveJWK,
+			weakRSA,
+			evenRSA,
+			encEC,
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	client := &http.Client{
+		Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			if r.URL.Path == "/oversize" {
+				return &http.Response{
+					StatusCode: http.StatusOK,
+					Header:     make(http.Header),
+					Body:       io.NopCloser(bytes.NewReader(bytes.Repeat([]byte(" "), maxJWKSResponseBytes+64))),
+					Request:    r,
+				}, nil
+			}
+			return &http.Response{
+				StatusCode: http.StatusOK,
+				Header:     make(http.Header),
+				Body:       io.NopCloser(bytes.NewReader(jwksPayload)),
+				Request:    r,
+			}, nil
+		}),
+	}
+
+	v, err := NewVerifier(Config{
+		Issuer:          "https://oidc.cloudflare.com/accounts/acc123",
+		Audience:        "https://voicett-api.internal",
+		JWKSURL:         "https://jwks.example.test/keys",
+		AllowedSubjects: []string{"worker:voicett-web"},
+		HTTPClient:      client,
+		Now:             func() time.Time { return now },
+	})
+	if err != nil {
+		t.Fatalf("NewVerifier: %v", err)
+	}
+
+	baseClaims := map[string]any{
+		"iss": "https://oidc.cloudflare.com/accounts/acc123",
+		"sub": "worker:voicett-web",
+		"aud": "https://voicett-api.internal",
+		"exp": now.Add(5 * time.Minute).Unix(),
+	}
+
+	// 1. Off-curve EC, weak RSA (<2048), even-exponent RSA, and use="enc" keys MUST all be skipped.
+	for _, badKid := range []string{"ec-offcurve", "rsa-weak", "rsa-even", "ec-enc"} {
+		tok := signES256Token(t, ecKey, map[string]any{"alg": "ES256", "kid": badKid}, baseClaims)
+		if _, err := v.Verify(context.Background(), tok); err == nil {
+			t.Errorf("expected rejected/unloaded JWK kid=%q to fail verification", badKid)
+		}
+	}
+
+	// 2. Algorithm / key-type confusion: alg=none, HS256, RS256 against EC key & ES256 against RSA key MUST fail closed.
+	makeUnsignedToken := func(header, claims map[string]any, sig string) string {
+		hb, _ := json.Marshal(header)
+		pb, _ := json.Marshal(claims)
+		return base64.RawURLEncoding.EncodeToString(hb) + "." + base64.RawURLEncoding.EncodeToString(pb) + "." + sig
+	}
+	for _, tc := range []struct {
+		name string
+		tok  string
+	}{
+		{"alg=none unsigned token", makeUnsignedToken(map[string]any{"alg": "none", "kid": "ec-ok"}, baseClaims, "")},
+		{"alg=HS256 symmetric downgrade", makeUnsignedToken(map[string]any{"alg": "HS256", "kid": "ec-ok"}, baseClaims, base64.RawURLEncoding.EncodeToString([]byte("forged-hmac")))},
+		{"RS256 against ES256-pinned EC key", signRS256Token(t, rsaKey, map[string]any{"alg": "RS256", "kid": "ec-ok"}, baseClaims)},
+		{"RS256 against alg-less EC key", signRS256Token(t, rsaKey, map[string]any{"alg": "RS256", "kid": "ec-noalg"}, baseClaims)},
+		{"ES256 against alg-less RSA key", signES256Token(t, ecKey, map[string]any{"alg": "ES256", "kid": "rsa-noalg"}, baseClaims)},
+	} {
+		if _, err := v.Verify(context.Background(), tc.tok); !errors.Is(err, ErrKeyNotFound) && !errors.Is(err, ErrInvalidToken) {
+			t.Fatalf("%s: expected ErrKeyNotFound or ErrInvalidToken, got %v", tc.name, err)
+		}
+	}
+
+	// 3. Future nbf beyond clock skew MUST be rejected.
+	nbfClaims := map[string]any{
+		"iss": "https://oidc.cloudflare.com/accounts/acc123",
+		"sub": "worker:voicett-web",
+		"aud": "https://voicett-api.internal",
+		"nbf": now.Add(2 * time.Minute).Unix(),
+		"exp": now.Add(10 * time.Minute).Unix(),
+	}
+	nbfTok := signES256Token(t, ecKey, map[string]any{"alg": "ES256", "kid": "ec-ok"}, nbfClaims)
+	if _, err := v.Verify(context.Background(), nbfTok); !errors.Is(err, ErrInvalidClaims) {
+		t.Fatalf("future nbf expected ErrInvalidClaims, got %v", err)
+	}
+
+	// 4. Token exceeding maxTokenBytes MUST be rejected before crypto.
+	hugeTok := string(bytes.Repeat([]byte("a"), maxTokenBytes+16))
+	if _, err := v.Verify(context.Background(), hugeTok); !errors.Is(err, ErrInvalidToken) {
+		t.Fatalf("oversize token expected ErrInvalidToken, got %v", err)
+	}
+
+	// 5. Oversize JWKS response (> maxJWKSResponseBytes) MUST fail closed.
+	vBig, err := NewVerifier(Config{
+		Issuer:          "https://oidc.cloudflare.com/accounts/acc123",
+		Audience:        "https://voicett-api.internal",
+		JWKSURL:         "https://jwks.example.test/oversize",
+		AllowedSubjects: []string{"worker:voicett-web"},
+		HTTPClient:      client,
+		Now:             func() time.Time { return now },
+	})
+	if err != nil {
+		t.Fatalf("NewVerifier oversize: %v", err)
+	}
+	if err := vBig.Warmup(context.Background()); err == nil {
+		t.Fatal("oversize JWKS Warmup expected error, got nil")
+	}
+	validTok := signES256Token(t, ecKey, map[string]any{"alg": "ES256", "kid": "ec-ok"}, baseClaims)
+	if _, err := vBig.Verify(context.Background(), validTok); !errors.Is(err, ErrJWKSFetch) {
+		t.Fatalf("oversize JWKS Verify expected ErrJWKSFetch, got %v", err)
 	}
 }

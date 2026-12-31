@@ -6,6 +6,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 )
 
@@ -29,74 +30,72 @@ func (m *fakeModule) Shutdown(_ context.Context) error {
 func (m *fakeModule) Healthy() bool { return m.healthy.Load() }
 
 func TestSupervisorPanicIsolationAndShutdown(t *testing.T) {
-	var panicCount atomic.Int32
-	healthyStarted := make(chan struct{}, 1)
+	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		var panicCount atomic.Int32
+		healthyStarted := make(chan struct{}, 1)
 
-	panicker := &fakeModule{
-		name: "panicker",
-		startFn: func(ctx context.Context) error {
-			if panicCount.Add(1) == 1 {
-				panic("boom")
-			}
-			<-ctx.Done()
-			return nil
-		},
-	}
+		panicker := &fakeModule{
+			name: "panicker",
+			startFn: func(ctx context.Context) error {
+				if panicCount.Add(1) == 1 {
+					panic("boom")
+				}
+				<-ctx.Done()
+				return nil
+			},
+		}
 
-	steady := &fakeModule{
-		name: "steady",
-		startFn: func(ctx context.Context) error {
-			select {
-			case healthyStarted <- struct{}{}:
-			default:
-			}
-			<-ctx.Done()
-			return nil
-		},
-	}
+		steady := &fakeModule{
+			name: "steady",
+			startFn: func(ctx context.Context) error {
+				select {
+				case healthyStarted <- struct{}{}:
+				default:
+				}
+				<-ctx.Done()
+				return nil
+			},
+		}
 
-	sup := NewSupervisor(nil, []Module{panicker, steady},
-		WithRestartBackoff(10*time.Millisecond, 50*time.Millisecond),
-		WithShutdownTimeout(time.Second),
-	)
+		sup := NewSupervisor(nil, []Module{panicker, steady},
+			WithRestartBackoff(10*time.Millisecond, 50*time.Millisecond),
+			WithShutdownTimeout(time.Second),
+		)
 
-	ctx, cancel := context.WithCancel(context.Background())
-	done := make(chan error, 1)
-	go func() {
-		done <- sup.Run(ctx)
-	}()
+		ctx, cancel := context.WithCancel(context.Background())
+		done := make(chan error, 1)
+		go func() {
+			done <- sup.Run(ctx)
+		}()
 
-	<-healthyStarted
-	deadline := time.Now().Add(2 * time.Second)
-	for time.Now().Before(deadline) {
+		<-healthyStarted
+		time.Sleep(20 * time.Millisecond)
+		synctest.Wait()
+
 		snap := sup.HealthSnapshot()
-		if snap["steady"] && snap["panicker"] && panicCount.Load() >= 2 {
-			break
+		if !snap["steady"] {
+			t.Fatalf("expected steady module to remain healthy, got %+v", snap)
 		}
-		time.Sleep(15 * time.Millisecond)
-	}
-
-	snap := sup.HealthSnapshot()
-	if !snap["steady"] {
-		t.Fatalf("expected steady module to remain healthy, got %+v", snap)
-	}
-	if !snap["panicker"] || panicCount.Load() < 2 {
-		t.Fatalf("expected panicker to recover and restart, count=%d snap=%+v", panicCount.Load(), snap)
-	}
-
-	cancel()
-	select {
-	case err := <-done:
-		if err != nil {
-			t.Fatalf("supervisor Run returned error: %v", err)
+		if !snap["panicker"] || panicCount.Load() < 2 {
+			t.Fatalf("expected panicker to recover and restart, count=%d snap=%+v", panicCount.Load(), snap)
 		}
-	case <-time.After(2 * time.Second):
-		t.Fatal("supervisor did not shut down in time")
-	}
 
-	if !panicker.shutdownCall.Load() || !steady.shutdownCall.Load() {
-		t.Fatal("expected Shutdown called on all modules")
-	}
+		cancel()
+		synctest.Wait()
+		select {
+		case err := <-done:
+			if err != nil {
+				t.Fatalf("supervisor Run returned error: %v", err)
+			}
+		default:
+			t.Fatal("supervisor did not shut down in time")
+		}
+
+		if !panicker.shutdownCall.Load() || !steady.shutdownCall.Load() {
+			t.Fatal("expected Shutdown called on all modules")
+		}
+	})
 }
 
 type prioritizedModule struct {
@@ -120,55 +119,58 @@ func (m *prioritizedModule) Shutdown(_ context.Context) error {
 func (m *prioritizedModule) Healthy() bool { return true }
 
 func TestSupervisorPhasedShutdownOrder(t *testing.T) {
-	var mu sync.Mutex
-	var order []string
-	record := func(name string) {
-		mu.Lock()
-		order = append(order, name)
-		mu.Unlock()
-	}
+	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		var mu sync.Mutex
+		var order []string
+		record := func(name string) {
+			mu.Lock()
+			order = append(order, name)
+			mu.Unlock()
+		}
 
-	httpMod := &prioritizedModule{
-		name: "http",
-		prio: ShutdownPriorityIngress,
-		onShutdown: func() {
-			time.Sleep(25 * time.Millisecond)
-			record("http")
-		},
-	}
-	workerMod := &prioritizedModule{
-		name: "vrc-items",
-		prio: ShutdownPriorityWorkers,
-		onShutdown: func() {
-			time.Sleep(15 * time.Millisecond)
-			record("vrc-items")
-		},
-	}
-	dispatchMod := &prioritizedModule{
-		name: "liria",
-		prio: ShutdownPriorityDispatcher,
-		onShutdown: func() {
-			record("liria")
-		},
-	}
+		httpMod := &prioritizedModule{
+			name: "http",
+			prio: ShutdownPriorityIngress,
+			onShutdown: func() {
+				time.Sleep(25 * time.Millisecond)
+				record("http")
+			},
+		}
+		workerMod := &prioritizedModule{
+			name: "workers",
+			prio: ShutdownPriorityWorkers,
+			onShutdown: func() {
+				time.Sleep(15 * time.Millisecond)
+				record("workers")
+			},
+		}
+		dispatchMod := &prioritizedModule{
+			name: "dispatcher",
+			prio: ShutdownPriorityDispatcher,
+			onShutdown: func() {
+				record("dispatcher")
+			},
+		}
 
-	sup := NewSupervisor(nil, []Module{dispatchMod, workerMod, httpMod}, WithShutdownTimeout(2*time.Second))
-	ctx, cancel := context.WithCancel(context.Background())
-	done := make(chan error, 1)
-	go func() {
-		done <- sup.Run(ctx)
-	}()
+		sup := NewSupervisor(nil, []Module{dispatchMod, workerMod, httpMod}, WithShutdownTimeout(2*time.Second))
+		ctx, cancel := context.WithCancel(context.Background())
+		done := make(chan error, 1)
+		go func() {
+			done <- sup.Run(ctx)
+		}()
 
-	time.Sleep(20 * time.Millisecond)
-	cancel()
-	if err := <-done; err != nil {
-		t.Fatalf("supervisor Run returned error: %v", err)
-	}
+		synctest.Wait()
+		cancel()
+		if err := <-done; err != nil {
+			t.Fatalf("supervisor Run returned error: %v", err)
+		}
 
-	want := []string{"http", "vrc-items", "liria"}
-	if !slices.Equal(order, want) {
-		t.Fatalf("expected shutdown order %v, got %v", want, order)
-	}
+		want := []string{"http", "workers", "dispatcher"}
+		if !slices.Equal(order, want) {
+			t.Fatalf("expected shutdown order %v, got %v", want, order)
+		}
+	})
 }
 
 type ctxAwareShutdownModule struct {
@@ -189,45 +191,48 @@ func (m *ctxAwareShutdownModule) Shutdown(ctx context.Context) error {
 func (m *ctxAwareShutdownModule) Healthy() bool { return true }
 
 func TestSupervisorReservesDrainBudgetForFinalTier(t *testing.T) {
-	var finalCtxErr error
-	var finalHadRemaining bool
+	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		var finalCtxErr error
+		var finalHadRemaining bool
 
-	workerMod := &ctxAwareShutdownModule{
-		name: "workers",
-		prio: ShutdownPriorityWorkers,
-		onShutdown: func(ctx context.Context) error {
-			<-ctx.Done()
-			return nil
-		},
-	}
-	dispatchMod := &ctxAwareShutdownModule{
-		name: "dispatcher",
-		prio: ShutdownPriorityDispatcher,
-		onShutdown: func(ctx context.Context) error {
-			finalCtxErr = ctx.Err()
-			if dl, ok := ctx.Deadline(); ok {
-				finalHadRemaining = time.Until(dl) > 20*time.Millisecond
-			}
-			return nil
-		},
-	}
+		workerMod := &ctxAwareShutdownModule{
+			name: "workers",
+			prio: ShutdownPriorityWorkers,
+			onShutdown: func(ctx context.Context) error {
+				<-ctx.Done()
+				return nil
+			},
+		}
+		dispatchMod := &ctxAwareShutdownModule{
+			name: "dispatcher",
+			prio: ShutdownPriorityDispatcher,
+			onShutdown: func(ctx context.Context) error {
+				finalCtxErr = ctx.Err()
+				if dl, ok := ctx.Deadline(); ok {
+					finalHadRemaining = time.Until(dl) > 20*time.Millisecond
+				}
+				return nil
+			},
+		}
 
-	sup := NewSupervisor(nil, []Module{workerMod, dispatchMod}, WithShutdownTimeout(300*time.Millisecond))
-	ctx, cancel := context.WithCancel(context.Background())
-	done := make(chan error, 1)
-	go func() {
-		done <- sup.Run(ctx)
-	}()
+		sup := NewSupervisor(nil, []Module{workerMod, dispatchMod}, WithShutdownTimeout(300*time.Millisecond))
+		ctx, cancel := context.WithCancel(context.Background())
+		done := make(chan error, 1)
+		go func() {
+			done <- sup.Run(ctx)
+		}()
 
-	time.Sleep(20 * time.Millisecond)
-	cancel()
-	if err := <-done; err != nil {
-		t.Fatalf("supervisor Run returned error: %v", err)
-	}
-	if finalCtxErr != nil {
-		t.Fatalf("expected final tier context non-canceled, got %v", finalCtxErr)
-	}
-	if !finalHadRemaining {
-		t.Fatal("expected reserved remaining drain budget (>20ms) for final tier")
-	}
+		synctest.Wait()
+		cancel()
+		if err := <-done; err != nil {
+			t.Fatalf("supervisor Run returned error: %v", err)
+		}
+		if finalCtxErr != nil {
+			t.Fatalf("expected final tier context non-canceled, got %v", finalCtxErr)
+		}
+		if !finalHadRemaining {
+			t.Fatal("expected reserved remaining drain budget (>20ms) for final tier")
+		}
+	})
 }

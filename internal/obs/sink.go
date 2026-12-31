@@ -90,7 +90,7 @@ func (s *OBSSink) PlayStream(ctx context.Context, meta session.UtteranceMeta, st
 		Author:          meta.CaptionAuthor,
 		CreditLabel:     meta.CreditLabel,
 	}
-	leaderID, leaderWebCodecs, hasLeader := s.hub.BroadcastUtteranceStart(s.sessionID, startMsg)
+	leaderID, leaderWebCodecs, hasLeader := s.hub.BroadcastUtteranceStart(ctx, s.sessionID, startMsg)
 	if !hasLeader {
 		return nil
 	}
@@ -140,12 +140,11 @@ func (s *OBSSink) playWebCodecs(ctx context.Context, seq, leaderID uint64, strea
 			if totalFrames == 0 || !flush() {
 				return false, nil
 			}
-			s.hub.BroadcastJSON(s.sessionID, ServerUtteranceEndMessage{
+			return s.hub.BroadcastUtteranceEnd(ctx, s.sessionID, leaderID, ServerUtteranceEndMessage{
 				Type:        "utterance_end",
 				Seq:         seq,
 				TotalFrames: totalFrames,
-			})
-			return true, nil
+			}), nil
 		}
 		if err != nil {
 			return false, err
@@ -200,12 +199,11 @@ func (s *OBSSink) playOggFallback(ctx context.Context, seq, leaderID uint64, str
 	if !s.hub.SendBinaryToLeader(ctx, s.sessionID, leaderID, wire) {
 		return false, nil
 	}
-	s.hub.BroadcastJSON(s.sessionID, ServerUtteranceEndMessage{
+	return s.hub.BroadcastUtteranceEnd(ctx, s.sessionID, leaderID, ServerUtteranceEndMessage{
 		Type:        "utterance_end",
 		Seq:         seq,
 		TotalFrames: len(frames),
-	})
-	return true, nil
+	}), nil
 }
 
 var _ session.AudioSink = (*OBSSink)(nil)

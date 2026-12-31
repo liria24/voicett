@@ -9,6 +9,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -178,5 +179,121 @@ func TestTokenClientGoogleAccountSwitchLowerVersion(t *testing.T) {
 	t3, err := client.GetAccessToken(context.Background(), "google", "", "usr_alice", false)
 	if err != nil || t3.AccessToken != "tok_new_v1" || step.Load() != 2 {
 		t.Fatalf("expected cached google:sub_new, got tok=%+v err=%v calls=%d", t3, err, step.Load())
+	}
+}
+
+func TestTokenClientInvalidationEpochVersionDowngradeAndErrorRedaction(t *testing.T) {
+	t.Parallel()
+	now := time.Date(2026, 12, 30, 10, 0, 0, 0, time.UTC)
+
+	// 1. Mid-flight Invalidate prevents stale in-flight response from polluting the cache.
+	inFlightEntered := make(chan struct{})
+	releaseInFlight := make(chan struct{})
+	var callNum atomic.Int32
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		n := callNum.Add(1)
+		if n == 1 {
+			close(inFlightEntered)
+			<-releaseInFlight
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"account_id":          "twitch:100",
+				"provider":            "twitch",
+				"provider_account_id": "100",
+				"access_token":        "revoked_stale_tok",
+				"expires_at":          now.Add(2 * time.Hour).Unix(),
+				"token_version":       5,
+			})
+			return
+		}
+		if n == 2 {
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"account_id":          "twitch:100",
+				"provider":            "twitch",
+				"provider_account_id": "100",
+				"access_token":        "fresh_v5_tok",
+				"expires_at":          now.Add(2 * time.Hour).Unix(),
+				"token_version":       5,
+			})
+			return
+		}
+		// Return lower token_version=4 for the SAME account_id -> storeCached must refuse downgrade.
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"account_id":          "twitch:100",
+			"provider":            "twitch",
+			"provider_account_id": "100",
+			"access_token":        "downgraded_v4_tok",
+			"expires_at":          now.Add(2 * time.Hour).Unix(),
+			"token_version":       4,
+		})
+	}))
+	defer ts.Close()
+
+	client := NewTokenClient(TokenClientConfig{
+		PublicBaseURL: ts.URL,
+		Signer:        &stubBodyHashSigner{},
+		HTTPClient:    ts.Client(),
+		Now:           func() time.Time { return now },
+	})
+
+	done := make(chan error, 1)
+	go func() {
+		_, err := client.GetAccessToken(context.Background(), "twitch", "100", "usr_1", false)
+		done <- err
+	}()
+	<-inFlightEntered
+	// Invalidate while flight 1 is in progress so its result cannot be written to cache.
+	client.Invalidate("twitch", "100", "usr_1")
+	close(releaseInFlight)
+	if err := <-done; err != nil {
+		t.Fatalf("flight 1 failed: %v", err)
+	}
+
+	// Next call MUST miss cache and fetch fresh_v5_tok (call 2).
+	tok2, err := client.GetAccessToken(context.Background(), "twitch", "100", "usr_1", false)
+	if err != nil || tok2.AccessToken != "fresh_v5_tok" || callNum.Load() != 2 {
+		t.Fatalf("expected cache miss after mid-flight Invalidate, got tok=%+v err=%v calls=%d", tok2, err, callNum.Load())
+	}
+
+	// Force refresh receives lower version=4 for SAME account_id -> cache MUST retain v5!
+	if _, err := client.GetAccessToken(context.Background(), "twitch", "100", "usr_1", true); err != nil {
+		t.Fatalf("force refresh call 3 failed: %v", err)
+	}
+	cached, err := client.GetAccessToken(context.Background(), "twitch", "100", "usr_1", false)
+	if err != nil || cached.AccessToken != "fresh_v5_tok" || cached.TokenVersion != 5 {
+		t.Fatalf("same-account version downgrade polluted cache: %+v err=%v", cached, err)
+	}
+
+	// 2. Non-2xx response MUST NOT leak sensitive upstream body into returned error; oversize response rejected.
+	const secretBody = "SENSITIVE_UPSTREAM_OAUTH_SECRET_TOKEN_XYZ"
+	errSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Query().Get("big") == "1" {
+			_, _ = w.Write([]byte(`{"access_token":"` + strings.Repeat("a", maxTokenResponseBytes+128) + `"}`))
+			return
+		}
+		http.Error(w, secretBody, http.StatusInternalServerError)
+	}))
+	defer errSrv.Close()
+
+	errClient := NewTokenClient(TokenClientConfig{
+		PublicBaseURL: errSrv.URL,
+		Signer:        &stubBodyHashSigner{},
+		HTTPClient:    errSrv.Client(),
+	})
+	_, err = errClient.GetAccessToken(context.Background(), "twitch", "100", "usr_1", false)
+	if err == nil {
+		t.Fatal("expected error on HTTP 500")
+	}
+	if strings.Contains(err.Error(), secretBody) {
+		t.Fatalf("token client leaked upstream HTTP 500 response body into error: %v", err)
+	}
+
+	bigClient := NewTokenClient(TokenClientConfig{
+		PublicBaseURL: errSrv.URL,
+		Signer:        &stubBodyHashSigner{},
+		HTTPClient:    errSrv.Client(),
+	})
+	bigClient.endpoint = errSrv.URL + "/?big=1"
+	if _, err := bigClient.GetAccessToken(context.Background(), "twitch", "100", "usr_1", false); err == nil {
+		t.Fatal("expected oversize token response (> maxTokenResponseBytes) rejected")
 	}
 }

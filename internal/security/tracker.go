@@ -401,7 +401,7 @@ func sanitizePath(raw string) string {
 // buffers are never pinned in the ring buffer.
 func clampField(raw string, maxRunes int, detach bool) string {
 	s := strings.TrimSpace(raw)
-	if s == "" {
+	if s == "" || maxRunes <= 0 {
 		return ""
 	}
 	clean := true

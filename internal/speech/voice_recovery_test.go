@@ -566,30 +566,29 @@ func TestPipelineRecoverVoiceConnEmptyVCNonRecoverableStaleAndWrapper(t *testing
 		}
 		mu.Unlock()
 
-		// Test 4014 and 4004 delegation on a fresh wrapped conn.
-		// Under disgo v0.21.0 (PR #693), 4014 (Disconnected) invokes handleDisconnected()
-		// and keeps the conn open awaiting move/kick VoiceStateUpdate (removeFn not called),
-		// while non-recoverable codes like 4004 (AuthenticationFailed) close and call removeFn.
-		removedCalls.Store(0)
-		var capturedDelegateClose voice.CloseHandlerFunc
-		factoryClose := newRecoveringConnCreateFuncWithGateway(p, func(_ godave.Session, _ voice.EventHandlerFunc, closeHandler voice.CloseHandlerFunc, _ ...voice.GatewayConfigOpt) voice.Gateway {
-			capturedDelegateClose = closeHandler
-			return &stubCloseGateway{}
+		// Verify voicett's recovering gateway wrapper delegates non-recoverable closes (4014, 4004)
+		// straight to the downstream closeHandlerFunc without triggering voicett recovery.
+		var delegatedCodes []int
+		var capturedWrappedClose voice.CloseHandlerFunc
+		gwCreate := p.wrapRecoveringGatewayCreateFunc(
+			guildID,
+			func(_ godave.Session, _ voice.EventHandlerFunc, closeHandler voice.CloseHandlerFunc, _ ...voice.GatewayConfigOpt) voice.Gateway {
+				capturedWrappedClose = closeHandler
+				return &stubCloseGateway{}
+			},
+			func() voice.Conn { return fakeConn2 },
+		)
+		_ = gwCreate(nil, nil, func(_ voice.Gateway, err error) {
+			var ce *websocket.CloseError
+			if errors.As(err, &ce) {
+				delegatedCodes = append(delegatedCodes, ce.Code)
+			}
 		})
-		connClose := factoryClose(guildID, botID, stateUpdateFn, removeFn)
-		p.mu.Lock()
-		sess.phase = connPhaseReady
-		sess.setConn(connClose)
-		p.mu.Unlock()
 
-		capturedDelegateClose(nil, &websocket.CloseError{Code: 4014, Text: "Disconnected"})
-		if removedCalls.Load() != 0 {
-			t.Fatalf("expected disgo v0.21.0 handleDisconnected to keep conn open on 4014, got removeFn calls=%d", removedCalls.Load())
-		}
-
-		capturedDelegateClose(nil, &websocket.CloseError{Code: 4004, Text: "Authentication failed"})
-		if removedCalls.Load() != 1 {
-			t.Fatalf("expected disgo default closeHandler to run and call removeFn on 4004, got %d", removedCalls.Load())
+		capturedWrappedClose(nil, &websocket.CloseError{Code: 4014, Text: "Disconnected"})
+		capturedWrappedClose(nil, &websocket.CloseError{Code: 4004, Text: "Authentication failed"})
+		if len(delegatedCodes) != 2 || delegatedCodes[0] != 4014 || delegatedCodes[1] != 4004 {
+			t.Fatalf("expected non-recoverable closes delegated to downstream closeHandlerFunc, got %v", delegatedCodes)
 		}
 	})
 }

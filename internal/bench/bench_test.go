@@ -136,10 +136,12 @@ func TestPlaybackJitterSampleDenominator(t *testing.T) {
 	}
 
 	var framesSent, bytesSent, writeErrs, jitterSamples, jitterOver20 atomic.Int64
+	now := time.Unix(1750000000, 0)
 	u := &benchVoiceUDPConn{
 		conn:       client,
 		ssrc:       1,
 		aead:       aead,
+		nowFn:      func() time.Time { return now },
 		framesSent: &framesSent,
 		bytesSent:  &bytesSent,
 		writeErrs:  &writeErrs,
@@ -158,11 +160,11 @@ func TestPlaybackJitterSampleDenominator(t *testing.T) {
 	}
 	for i := 1; i <= 25; i++ {
 		if i == 5 {
-			// Inject a 60ms interval on the 5th inter-frame write (~40ms jitter > 20ms).
-			u.lastWriteAt = time.Now().Add(-60 * time.Millisecond)
+			// Inject a 60ms interval on the 5th inter-frame write (40ms jitter > 20ms).
+			now = now.Add(60 * time.Millisecond)
 		} else {
-			// Nominal 20ms pacing interval (~0ms jitter).
-			u.lastWriteAt = time.Now().Add(-20 * time.Millisecond)
+			// Nominal 20ms pacing interval (0ms jitter).
+			now = now.Add(20 * time.Millisecond)
 		}
 		if _, err := u.Write(pkt); err != nil {
 			t.Fatalf("Write(%d): %v", i, err)

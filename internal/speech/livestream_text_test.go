@@ -5,7 +5,7 @@ import (
 	"testing"
 )
 
-func TestSanitizeLivestreamTextReusesPR80URLScannerWithStripPolicy(t *testing.T) {
+func TestSanitizeLivestreamTextURLScannerStripPolicy(t *testing.T) {
 	t.Parallel()
 	opts := DefaultLivestreamSanitizeOptions()
 

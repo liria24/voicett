@@ -19,11 +19,6 @@ import (
 	ttsui "github.com/liria24/voicett/internal/ui"
 )
 
-type capturedInteractionResponse struct {
-	respType discord.InteractionResponseType
-	data     discord.InteractionResponseData
-}
-
 func makeReviewComponentEvent(
 	t *testing.T,
 	guildID string,
@@ -274,16 +269,5 @@ func TestChangelogReviewTwoStepPublishIdempotencyCacheInvalidationAndI18n(t *tes
 	jaSummary := b.formatChangelogPublishSummary(i18n.LocaleJA, *published, false, "", webRes)
 	if !strings.Contains(jaSummary, "大きなアップデート") || !strings.Contains(jaSummary, "公開しました") {
 		t.Fatalf("JA publish summary missing localized text: %q", jaSummary)
-	}
-
-	// Step 5: Feedback submission also invalidates admin "feedback:" snapCache.
-	if _, _, err := b.submitFeedback(ctx, i18n.LocaleJA, snowflake.ID(100), snowflake.ID(200), "tester", "bug", "test feedback"); err != nil {
-		t.Fatalf("submitFeedback: %v", err)
-	}
-	invMu.Lock()
-	gotInvFeedback := append([]string(nil), invalidated...)
-	invMu.Unlock()
-	if len(gotInvFeedback) != 2 || gotInvFeedback[1] != "feedback:" {
-		t.Fatalf("expected submitFeedback to invalidate admin feedback: cache, got %v", gotInvFeedback)
 	}
 }

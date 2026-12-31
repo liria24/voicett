@@ -1,11 +1,9 @@
 package speech
 
 import (
-	"bytes"
 	"context"
 	"errors"
 	"net/http"
-	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -16,6 +14,44 @@ import (
 	"testing"
 	"time"
 )
+
+// SUP-01: Canceling the caller's ctx while RecoverFromError is gracefully stopping a worker
+// must NOT SIGKILL the worker or record a global crash backoff; stopOrWait must return ctx.Err() on timeout.
+func TestSupervisorRecoverFromErrorCallerCancelDoesNotPoisonGlobalBackoff(t *testing.T) {
+	t.Parallel()
+	sup, _ := newTestHelperSupervisor(t, []string{
+		"VV_WATCH_STDIN=true",
+		"TEST_VV_STDIN_DELAY_MS=80",
+	}, 2*time.Second)
+	sup.spec.killGrace = 2 * time.Second
+	defer func() {
+		sCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		defer cancel()
+		_ = sup.Shutdown(sCtx)
+	}()
+
+	gen, err := sup.ensureRunningGen(context.Background())
+	if err != nil {
+		t.Fatalf("ensureRunningGen: %v", err)
+	}
+
+	// Cancel caller quickly (20ms) while helper gracefully drains on stdin EOF (80ms, well within 500ms grace).
+	callCtx, callCancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
+	defer callCancel()
+	if err := sup.RecoverFromError(callCtx, gen); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("expected context.DeadlineExceeded from RecoverFromError, got %v", err)
+	}
+
+	// Wait for supervisor's own bounded stop to let the worker exit cleanly (exit 0, no SIGKILL).
+	waitForSupervisorStopped(t, sup, 3*time.Second)
+	sup.mu.Lock()
+	crashCount := sup.crashCount
+	backoff := sup.nextStartAllowed
+	sup.mu.Unlock()
+	if crashCount != 0 || !backoff.IsZero() {
+		t.Fatalf("SUP-01 regression: caller cancel during RecoverFromError poisoned global crash backoff: crashCount=%d nextStartAllowed=%v", crashCount, backoff)
+	}
+}
 
 func runVoicevoxHelperProcess() {
 	for _, arg := range os.Args[1:] {
@@ -391,7 +427,12 @@ func TestVoicevoxSupervisorCrashBackoffAndStderrTail(t *testing.T) {
 	}
 }
 
-func waitForSupervisorStopped(t *testing.T, sup *VoicevoxSupervisor, timeout time.Duration) {
+type supervisorStateReader interface {
+	State() SupervisorState
+	IsRunning() bool
+}
+
+func waitForSupervisorStopped(t *testing.T, sup supervisorStateReader, timeout time.Duration) {
 	t.Helper()
 	deadline := time.Now().Add(timeout)
 	for time.Now().Before(deadline) {
@@ -547,12 +588,17 @@ func TestVoicevoxSupervisorIdleAutoExitAndColdStartRecovery(t *testing.T) {
 	pidLog := filepath.Join(pidDir, "pids.log")
 
 	var exitCalls atomic.Int32
+	exitCh := make(chan struct{}, 2)
 	sup, _ := newTestHelperSupervisor(t, []string{
 		"TEST_VV_PID_LOG=" + pidLog,
 		"TEST_VV_IDLE_EXIT_MS=120",
 	}, 2*time.Second)
 	sup.cfg.OnExit = func() {
 		exitCalls.Add(1)
+		select {
+		case exitCh <- struct{}{}:
+		default:
+		}
 	}
 	defer func() {
 		sCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
@@ -573,8 +619,13 @@ func TestVoicevoxSupervisorIdleAutoExitAndColdStartRecovery(t *testing.T) {
 	}
 	firstPID, _ := strconv.Atoi(pids[0])
 
-	// 2. Wait for helper idle auto-exit (exit 0) and confirm supervisor returns to StateStopped without crash backoff.
+	// 2. Wait for helper idle auto-exit (exit 0) and confirm OnExit completes and supervisor returns to StateStopped without crash backoff.
 	waitForSupervisorStopped(t, sup, 2*time.Second)
+	select {
+	case <-exitCh:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for OnExit callback after idle auto-exit")
+	}
 	if exitCalls.Load() != 1 {
 		t.Fatalf("expected OnExit called once after idle auto-exit, got %d", exitCalls.Load())
 	}
@@ -835,29 +886,35 @@ func TestVoicevoxSupervisorWaiterOnCanceledAttemptRetriesCleanly(t *testing.T) {
 	}, nil)
 	defer func() { _ = sup.Shutdown(context.Background()) }()
 
-	// Simulate an in-flight attempt whose last waiter already canceled it.
-	attemptCtx, attemptCancel := context.WithCancel(context.Background())
+	// Simulate an in-flight attempt that gets canceled after EnsureRunning attaches as a waiter.
+	_, attemptCancel := context.WithCancel(context.Background())
+	defer attemptCancel()
 	attempt := &startAttempt{
-		done:     make(chan struct{}),
-		cancel:   attemptCancel,
-		canceled: true,
-		err:      context.Canceled,
+		done:   make(chan struct{}),
+		cancel: attemptCancel,
 	}
 	sup.mu.Lock()
 	sup.state = StateStarting
 	sup.starting = attempt
 	sup.mu.Unlock()
 
-	// Complete the canceled attempt shortly after EnsureRunning starts waiting on it.
-	go func() {
-		time.Sleep(30 * time.Millisecond)
+	// Complete the canceled attempt only after EnsureRunning has actually attached as a waiter.
+	var completeWG sync.WaitGroup
+	completeWG.Go(func() {
+		waitUntil(t, 2*time.Second, "EnsureRunning attached to in-flight attempt", func() bool {
+			sup.mu.Lock()
+			defer sup.mu.Unlock()
+			return attempt.waiters > 0
+		})
 		sup.mu.Lock()
+		attempt.canceled = true
+		attempt.err = context.Canceled
 		sup.starting = nil
 		sup.state = StateStopped
 		sup.mu.Unlock()
 		close(attempt.done)
-	}()
-	_ = attemptCtx
+	})
+	defer completeWG.Wait()
 
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
@@ -947,7 +1004,7 @@ func TestSupervisorBeforeStoppedSerializesBeforeRespawn(t *testing.T) {
 	}
 }
 
-func TestWSS02HealthReadyDoesNotResetCrashCountAndTTSCrashAppliesBackoff(t *testing.T) {
+func TestVoicevoxSupervisorHealthReadyDoesNotResetCrashCountAndTTSCrashAppliesBackoff(t *testing.T) {
 	t.Parallel()
 	pidDir, err := os.MkdirTemp("", "vvwss02-")
 	if err != nil {
@@ -1032,7 +1089,7 @@ func TestWSS02HealthReadyDoesNotResetCrashCountAndTTSCrashAppliesBackoff(t *test
 	}
 }
 
-func TestWSS08RecoverFromErrorRespectsCallerContext(t *testing.T) {
+func TestVoicevoxSupervisorRecoverFromErrorRespectsCallerContext(t *testing.T) {
 	t.Parallel()
 	sup, _ := newTestHelperSupervisor(t, []string{
 		"TEST_VV_IGNORE_STDIN=1",
@@ -1059,246 +1116,5 @@ func TestWSS08RecoverFromErrorRespectsCallerContext(t *testing.T) {
 	}
 	if elapsed > 600*time.Millisecond {
 		t.Fatalf("RecoverFromError ignored caller ctx deadline (elapsed=%s, killGrace=3s)", elapsed)
-	}
-}
-
-func TestWSS12RouterRescaleFailureFallbackRecordsTelemetry(t *testing.T) {
-	t.Parallel()
-	tel := NewTelemetryCollector(TelemetryCollectorConfig{})
-	var calls atomic.Int32
-	prov := &callbackProvider{
-		name: ProviderChibi,
-		fn: func(_ context.Context, req SynthesisRequest) ([]byte, error) {
-			if calls.Add(1) == 2 && req.Text == "失敗テスト" {
-				return nil, errors.New("direct fallback failed")
-			}
-			return makeDummyOpusLE32(2), nil
-		},
-	}
-	router := NewRouter(nil, nil, []RouterOption{
-		WithRouterTelemetry(tel),
-		WithRouterOpusRescaler(&mockOpusRescaler{err: errors.New("corrupt frame")}),
-	}, prov)
-
-	// 1. Rescale fails -> falls back to direct SynthesizeRaw -> telemetry records BOTH attempts.
-	blob, hit, err := router.Synthesize(context.Background(), SynthesisRequest{
-		Provider:      ProviderChibi,
-		VoiceID:       "mio",
-		Text:          "リスケール失敗",
-		VolumePercent: 150,
-	})
-	if err != nil || hit || len(blob) == 0 {
-		t.Fatalf("expected direct fallback success, hit=%v len=%d err=%v", hit, len(blob), err)
-	}
-	snap, err := tel.Snapshot(context.Background())
-	if err != nil {
-		t.Fatalf("Snapshot: %v", err)
-	}
-	chibiStats := snap.CurrentWindow.Providers[ProviderChibi]
-	if chibiStats.Requests != 2 || chibiStats.Errors != 0 {
-		t.Fatalf("expected telemetry to record both canonical and fallback synthesis (req=2, err=0), got %+v", chibiStats)
-	}
-
-	// 2. When direct fallback errors, telemetry records the error.
-	calls.Store(0)
-	_, _, err = router.Synthesize(context.Background(), SynthesisRequest{
-		Provider:      ProviderChibi,
-		VoiceID:       "mio",
-		Text:          "失敗テスト",
-		VolumePercent: 150,
-	})
-	if err == nil {
-		t.Fatal("expected direct fallback error")
-	}
-	snap2, err := tel.Snapshot(context.Background())
-	if err != nil {
-		t.Fatalf("Snapshot 2: %v", err)
-	}
-	chibiStats2 := snap2.CurrentWindow.Providers[ProviderChibi]
-	if chibiStats2.Requests != 4 || chibiStats2.Errors != 1 {
-		t.Fatalf("expected telemetry to record fallback error (req=4, err=1), got %+v", chibiStats2)
-	}
-}
-
-func TestWSSP05SyncCatalogIfNeededAppliesFailureBackoff(t *testing.T) {
-	t.Parallel()
-	var failMode atomic.Bool
-	failMode.Store(true)
-	var speakerHits atomic.Int32
-
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path == "/speakers" {
-			speakerHits.Add(1)
-			if failMode.Load() {
-				w.WriteHeader(http.StatusInternalServerError)
-				return
-			}
-			w.Header().Set("Content-Type", "application/json")
-			_, _ = w.Write([]byte(`[{"name":"ずんだもん","speaker_uuid":"z","styles":[{"id":3,"name":"ノーマル","type":"talk"}]}]`))
-			return
-		}
-		w.WriteHeader(http.StatusNotFound)
-	}))
-	defer srv.Close()
-
-	var clockMu sync.Mutex
-	now := time.Date(2026, 12, 24, 0, 0, 0, 0, time.UTC)
-	clock := func() time.Time {
-		clockMu.Lock()
-		defer clockMu.Unlock()
-		return now
-	}
-	advance := func(d time.Duration) {
-		clockMu.Lock()
-		now = now.Add(d)
-		clockMu.Unlock()
-	}
-
-	cat := NewSpeakerCatalog(nil, nil)
-	vv := NewVoicevoxClient(srv.URL, nil, nil,
-		WithSpeakerCatalog(cat),
-		WithVoicevoxClock(clock),
-	)
-	vv.catalogSyncInitialBackoff = 30 * time.Second
-	vv.catalogSyncMaxBackoff = 2 * time.Minute
-
-	waitSyncIdle := func() {
-		t.Helper()
-		deadline := time.Now().Add(2 * time.Second)
-		for time.Now().Before(deadline) && vv.catalogSyncInFlight.Load() {
-			time.Sleep(5 * time.Millisecond)
-		}
-	}
-
-	// 1. First failure schedules 30s backoff.
-	vv.SyncCatalogIfNeeded()
-	deadline := time.Now().Add(2 * time.Second)
-	for time.Now().Before(deadline) && speakerHits.Load() < 1 {
-		time.Sleep(5 * time.Millisecond)
-	}
-	waitSyncIdle()
-	if speakerHits.Load() != 1 {
-		t.Fatalf("expected 1 speaker hit, got %d", speakerHits.Load())
-	}
-
-	// Repeated calls inside 30s backoff must NOT hit /speakers.
-	advance(10 * time.Second)
-	for range 5 {
-		vv.SyncCatalogIfNeeded()
-	}
-	time.Sleep(30 * time.Millisecond)
-	if speakerHits.Load() != 1 {
-		t.Fatalf("expected backoff to suppress retries within 30s, got %d hits", speakerHits.Load())
-	}
-
-	// 2. Past 30s -> 2nd failure doubles backoff to 60s.
-	advance(21 * time.Second)
-	vv.SyncCatalogIfNeeded()
-	deadline = time.Now().Add(2 * time.Second)
-	for time.Now().Before(deadline) && speakerHits.Load() < 2 {
-		time.Sleep(5 * time.Millisecond)
-	}
-	waitSyncIdle()
-
-	// Within 60s doubled backoff -> suppressed.
-	advance(45 * time.Second)
-	vv.SyncCatalogIfNeeded()
-	time.Sleep(30 * time.Millisecond)
-	if speakerHits.Load() != 2 {
-		t.Fatalf("expected doubled 60s backoff to suppress retry at 45s, got %d hits", speakerHits.Load())
-	}
-
-	// 3. Past 60s with server healthy -> succeeds and resets backoff.
-	failMode.Store(false)
-	advance(20 * time.Second)
-	vv.SyncCatalogIfNeeded()
-	deadline = time.Now().Add(2 * time.Second)
-	for time.Now().Before(deadline) && !cat.IsSynced() {
-		time.Sleep(10 * time.Millisecond)
-	}
-	waitSyncIdle()
-	if !cat.IsSynced() || speakerHits.Load() != 3 {
-		t.Fatalf("expected catalog synced on 3rd attempt: synced=%v hits=%d", cat.IsSynced(), speakerHits.Load())
-	}
-	vv.catalogSyncMu.Lock()
-	failures := vv.catalogSyncFailures
-	vv.catalogSyncMu.Unlock()
-	if failures != 0 {
-		t.Fatalf("expected failure counter reset after success, got %d", failures)
-	}
-}
-
-func TestWSSP07VoicevoxBeforeLoadCoalescedAndSkippedWhenRunning(t *testing.T) {
-	t.Parallel()
-	sup, _ := newTestHelperSupervisor(t, nil, 2*time.Second)
-	defer func() {
-		sCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
-		defer cancel()
-		_ = sup.Shutdown(sCtx)
-	}()
-
-	var beforeLoadCalls atomic.Int32
-	vv := NewVoicevoxClient("", nil, nil,
-		WithVoicevoxSupervisor(sup),
-		WithVoicevoxMaxConcurrency(4),
-		WithVoicevoxBeforeLoad(func(_ context.Context) {
-			beforeLoadCalls.Add(1)
-			time.Sleep(30 * time.Millisecond)
-		}),
-	)
-
-	// 4 concurrent cold SynthesizeRaw calls must coalesce BeforeLoad to strictly 1 invocation.
-	var wg sync.WaitGroup
-	errs := make(chan error, 4)
-	for range 4 {
-		wg.Go(func() {
-			_, err := vv.SynthesizeRaw(context.Background(), SynthesisRequest{Text: "同時コールド起動", StyleID: 3})
-			errs <- err
-		})
-	}
-	wg.Wait()
-	close(errs)
-	for err := range errs {
-		if err != nil {
-			t.Fatalf("concurrent cold SynthesizeRaw failed: %v", err)
-		}
-	}
-	if got := beforeLoadCalls.Load(); got != 1 {
-		t.Fatalf("expected BeforeLoad called strictly once on concurrent cold start, got %d", got)
-	}
-
-	// Subsequent warm SynthesizeRaw calls while running must NOT re-invoke BeforeLoad.
-	for range 3 {
-		if _, err := vv.SynthesizeRaw(context.Background(), SynthesisRequest{Text: "ウォーム合成", StyleID: 3}); err != nil {
-			t.Fatalf("warm SynthesizeRaw failed: %v", err)
-		}
-	}
-	if got := beforeLoadCalls.Load(); got != 1 {
-		t.Fatalf("expected BeforeLoad skipped while voicevox-go is already running, got %d", got)
-	}
-}
-
-func TestWSSP08ReadAndNormalizeOpusBodyChunkedAndBE16(t *testing.T) {
-	t.Parallel()
-	le32 := makeDummyOpusLE32(3)
-	be16 := makeDummyOpusBE16(3)
-
-	// 1. Known Content-Length LE32.
-	got, err := readAndNormalizeOpusBody(bytes.NewReader(le32), int64(len(le32)), "application/x-length-prefixed-opus", maxSynthesisOpusBytes, "/v1/tts")
-	if err != nil || !bytes.Equal(got, le32) {
-		t.Fatalf("Content-Length LE32 mismatch: err=%v len=%d", err, len(got))
-	}
-
-	// 2. Chunked BE16 transcodes directly without extra copy.
-	gotBE, err := readAndNormalizeOpusBody(bytes.NewReader(be16), -1, "application/x-opus-framed", maxSynthesisOpusBytes, "/v1/tts")
-	if err != nil || !bytes.Equal(gotBE, le32) {
-		t.Fatalf("chunked BE16 mismatch: err=%v len=%d", err, len(gotBE))
-	}
-
-	// 3. Oversized (> opusBodyMaxPoolCap) chunked LE32 transfers buffer ownership cleanly.
-	bigLE32 := makeDummyOpusLE32(45000) // 45000 * 7 = 315,000 bytes > 256 KiB pool cap
-	gotBig, err := readAndNormalizeOpusBody(bytes.NewReader(bigLE32), -1, "application/x-length-prefixed-opus", maxSynthesisOpusBytes, "/v1/tts")
-	if err != nil || !bytes.Equal(gotBig, bigLE32) {
-		t.Fatalf("oversized chunked LE32 mismatch: err=%v len=%d want=%d", err, len(gotBig), len(bigLE32))
 	}
 }

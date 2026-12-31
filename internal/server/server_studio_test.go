@@ -3,14 +3,6 @@ package server
 import (
 	"bytes"
 	"context"
-	"crypto/ecdsa"
-	"crypto/elliptic"
-	"crypto/rand"
-	"crypto/sha256"
-	"crypto/x509"
-	"encoding/base64"
-	"encoding/json"
-	"encoding/pem"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -18,6 +10,7 @@ import (
 	"time"
 
 	"github.com/liria24/voicett/internal/oidc"
+	"github.com/liria24/voicett/internal/testkit"
 )
 
 type stubAudienceTokenVerifier struct {
@@ -36,15 +29,7 @@ func (v *stubAudienceTokenVerifier) Verify(_ context.Context, rawToken string) (
 
 func newTestDelegationSigner(t *testing.T, now time.Time) (*oidc.DelegationVerifier, func(claims map[string]any) string) {
 	t.Helper()
-	priv, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
-	if err != nil {
-		t.Fatal(err)
-	}
-	der, err := x509.MarshalPKIXPublicKey(&priv.PublicKey)
-	if err != nil {
-		t.Fatal(err)
-	}
-	pubPEM := string(pem.EncodeToMemory(&pem.Block{Type: "PUBLIC KEY", Bytes: der}))
+	priv, pubPEM := testkit.GenerateP256Key(t)
 	dv, err := oidc.NewDelegationVerifier(oidc.DelegationConfig{
 		Audience:   oidc.DefaultStudioOIDCAudience,
 		PublicKeys: map[string]string{"studio-v1": pubPEM},
@@ -54,23 +39,13 @@ func newTestDelegationSigner(t *testing.T, now time.Time) (*oidc.DelegationVerif
 		t.Fatal(err)
 	}
 	sign := func(claims map[string]any) string {
-		hb, _ := json.Marshal(map[string]any{"alg": "ES256", "typ": "JWT", "kid": "studio-v1"})
-		cb, _ := json.Marshal(claims)
-		input := base64.RawURLEncoding.EncodeToString(hb) + "." + base64.RawURLEncoding.EncodeToString(cb)
-		sum := sha256.Sum256([]byte(input))
-		r, s, err := ecdsa.Sign(rand.Reader, priv, sum[:])
-		if err != nil {
-			t.Fatal(err)
-		}
-		var sig [64]byte
-		r.FillBytes(sig[:32])
-		s.FillBytes(sig[32:])
-		return input + "." + base64.RawURLEncoding.EncodeToString(sig[:])
+		return testkit.SignES256JWT(t, priv, map[string]any{"alg": "ES256", "typ": "JWT", "kid": "studio-v1"}, claims)
 	}
 	return dv, sign
 }
 
 func TestStudioAuthTwoStageIsolationAndScopeEnforcement(t *testing.T) {
+	t.Parallel()
 	now := time.Date(2026, 12, 29, 9, 0, 0, 0, time.UTC)
 	adminOIDC := &stubAudienceTokenVerifier{aud: oidc.DefaultAdminOIDCAudience, accepted: "admin-oidc-jwt"}
 	studioOIDC := &stubAudienceTokenVerifier{aud: oidc.DefaultStudioOIDCAudience, accepted: "studio-oidc-jwt"}
@@ -237,5 +212,170 @@ func TestStudioAuthRejectsAdminAudienceCollision(t *testing.T) {
 	srv.Handler().ServeHTTP(rr, req)
 	if rr.Code != http.StatusServiceUnavailable {
 		t.Fatalf("expected fail-closed 503 on audience collision, got %d", rr.Code)
+	}
+}
+
+func TestStudioAllRoutesScopeIsolationMisconfigAndBodyLimit413(t *testing.T) {
+	t.Parallel()
+	now := time.Date(2026, 12, 30, 12, 0, 0, 0, time.UTC)
+	adminOIDC := &stubAudienceTokenVerifier{aud: oidc.DefaultAdminOIDCAudience, accepted: "admin-jwt"}
+	studioOIDC := &stubAudienceTokenVerifier{aud: oidc.DefaultStudioOIDCAudience, accepted: "studio-jwt"}
+	dv, signActor := newTestDelegationSigner(t, now)
+
+	srv := NewServer(Config{
+		OIDCVerifier:             adminOIDC,
+		StudioOIDCVerifier:       studioOIDC,
+		StudioDelegationVerifier: dv,
+	}, nil, nil)
+
+	called := make(map[string]int)
+	okPayload := func(name string) any {
+		called[name]++
+		return map[string]any{"route": name}
+	}
+	srv.SetHandlers(Handlers{
+		StudioWorkspacesList:   func(context.Context, oidc.StudioActorClaims) (any, error) { return okPayload("ws_list"), nil },
+		StudioWorkspacesCreate: func(context.Context, oidc.StudioActorClaims, []byte) (any, error) { return okPayload("ws_create"), nil },
+		StudioWorkspaceGet:     func(context.Context, oidc.StudioActorClaims, string) (any, error) { return okPayload("ws_get"), nil },
+		StudioWorkspaceUpdate: func(context.Context, oidc.StudioActorClaims, string, []byte) (any, error) {
+			return okPayload("ws_update"), nil
+		},
+		StudioWorkspaceDelete: func(context.Context, oidc.StudioActorClaims, string) (any, error) { return okPayload("ws_delete"), nil },
+		StudioSessionsList:    func(context.Context, oidc.StudioActorClaims, string) (any, error) { return okPayload("sess_list"), nil },
+		StudioSessionsCreate: func(context.Context, oidc.StudioActorClaims, string, []byte) (any, error) {
+			return okPayload("sess_create"), nil
+		},
+		StudioSessionUpdate: func(context.Context, oidc.StudioActorClaims, string, string, []byte) (any, error) {
+			return okPayload("sess_update"), nil
+		},
+		StudioSessionDelete: func(context.Context, oidc.StudioActorClaims, string, string) (any, error) {
+			return okPayload("sess_delete"), nil
+		},
+		StudioSessionRotateToken: func(context.Context, oidc.StudioActorClaims, string, string) (any, error) {
+			return okPayload("sess_rotate"), nil
+		},
+		StudioBindingsList: func(context.Context, oidc.StudioActorClaims, string) (any, error) { return okPayload("bind_list"), nil },
+		StudioBindingsUpsert: func(context.Context, oidc.StudioActorClaims, string, []byte) (any, error) {
+			return okPayload("bind_upsert"), nil
+		},
+		StudioBindingsDelete: func(context.Context, oidc.StudioActorClaims, string, int64) (any, error) {
+			return okPayload("bind_delete"), nil
+		},
+		StudioDictList: func(context.Context, oidc.StudioActorClaims, string) (any, error) { return okPayload("dict_list"), nil },
+		StudioDictUpsert: func(context.Context, oidc.StudioActorClaims, string, []byte) (any, error) {
+			return okPayload("dict_upsert"), nil
+		},
+		StudioDictDelete: func(context.Context, oidc.StudioActorClaims, string, int64) (any, error) {
+			return okPayload("dict_delete"), nil
+		},
+		StudioWorkspaceStatus: func(context.Context, oidc.StudioActorClaims, string) (any, error) { return okPayload("ws_status"), nil },
+	})
+	handler := srv.Handler()
+
+	jtiSeq := 0
+	doStudio := func(method, path, scope, wsID, body string) *httptest.ResponseRecorder {
+		jtiSeq++
+		claims := map[string]any{
+			"iss":   oidc.StudioDelegationIssuer,
+			"aud":   oidc.DefaultStudioOIDCAudience,
+			"sub":   "usr_owner",
+			"scope": scope,
+			"jti":   strings.Repeat("a", 16) + string(rune('a'+(jtiSeq/26))) + string(rune('a'+(jtiSeq%26))),
+			"iat":   now.Unix(),
+			"exp":   now.Add(60 * time.Second).Unix(),
+		}
+		if wsID != "" {
+			claims["workspace_id"] = wsID
+		}
+		req := httptest.NewRequest(method, path, bytes.NewBufferString(body))
+		req.Header.Set("Authorization", "Bearer studio-jwt")
+		req.Header.Set("X-Voicett-Actor-Token", signActor(claims))
+		rr := httptest.NewRecorder()
+		handler.ServeHTTP(rr, req)
+		return rr
+	}
+
+	routes := []struct {
+		method string
+		path   string
+		scope  string
+		wsID   string
+		body   string
+		want   int
+		key    string
+	}{
+		{http.MethodGet, "/v1/studio/workspaces", "studio:read", "", "", http.StatusOK, "ws_list"},
+		{http.MethodPost, "/v1/studio/workspaces", "studio:write", "", `{}`, http.StatusCreated, "ws_create"},
+		{http.MethodGet, "/v1/studio/workspaces/ws1", "studio:read", "ws1", "", http.StatusOK, "ws_get"},
+		{http.MethodPatch, "/v1/studio/workspaces/ws1", "studio:write", "ws1", `{}`, http.StatusOK, "ws_update"},
+		{http.MethodDelete, "/v1/studio/workspaces/ws1", "studio:write", "ws1", "", http.StatusOK, "ws_delete"},
+		{http.MethodGet, "/v1/studio/workspaces/ws1/sessions", "studio:read", "ws1", "", http.StatusOK, "sess_list"},
+		{http.MethodPost, "/v1/studio/workspaces/ws1/sessions", "studio:write", "ws1", `{}`, http.StatusCreated, "sess_create"},
+		{http.MethodPatch, "/v1/studio/workspaces/ws1/sessions/s1", "studio:write", "ws1", `{}`, http.StatusOK, "sess_update"},
+		{http.MethodDelete, "/v1/studio/workspaces/ws1/sessions/s1", "studio:write", "ws1", "", http.StatusOK, "sess_delete"},
+		{http.MethodPost, "/v1/studio/workspaces/ws1/sessions/s1/rotate-token", "studio:token:rotate", "ws1", "", http.StatusOK, "sess_rotate"},
+		{http.MethodGet, "/v1/studio/workspaces/ws1/bindings", "studio:read", "ws1", "", http.StatusOK, "bind_list"},
+		{http.MethodPut, "/v1/studio/workspaces/ws1/bindings", "studio:write", "ws1", `{}`, http.StatusOK, "bind_upsert"},
+		{http.MethodDelete, "/v1/studio/workspaces/ws1/bindings/7", "studio:write", "ws1", "", http.StatusOK, "bind_delete"},
+		{http.MethodGet, "/v1/studio/workspaces/ws1/dict", "studio:read", "ws1", "", http.StatusOK, "dict_list"},
+		{http.MethodPut, "/v1/studio/workspaces/ws1/dict", "studio:write", "ws1", `{}`, http.StatusOK, "dict_upsert"},
+		{http.MethodDelete, "/v1/studio/workspaces/ws1/dict/9", "studio:write", "ws1", "", http.StatusOK, "dict_delete"},
+		{http.MethodGet, "/v1/studio/workspaces/ws1/status", "studio:read", "ws1", "", http.StatusOK, "ws_status"},
+	}
+	for _, rt := range routes {
+		rr := doStudio(rt.method, rt.path, rt.scope, rt.wsID, rt.body)
+		if rr.Code != rt.want || called[rt.key] != 1 {
+			t.Errorf("%s %s: code=%d (want %d) calls=%d", rt.method, rt.path, rr.Code, rt.want, called[rt.key])
+		}
+	}
+
+	// Privilege separation: studio:write MUST NOT authorize POST .../rotate-token (requires studio:token:rotate).
+	if rr := doStudio(http.MethodPost, "/v1/studio/workspaces/ws1/sessions/s1/rotate-token", "studio:write", "ws1", ""); rr.Code != http.StatusForbidden {
+		t.Fatalf("rotate-token with studio:write expected 403, got %d", rr.Code)
+	}
+
+	// Oversized JSON body (> maxStudioBodyBytes = 16 KiB) MUST return 413 Payload Too Large.
+	bigBody := `{"pad":"` + strings.Repeat("x", maxStudioBodyBytes+64) + `"}`
+	if rr := doStudio(http.MethodPost, "/v1/studio/workspaces", "studio:write", "", bigBody); rr.Code != http.StatusRequestEntityTooLarge {
+		t.Fatalf("oversize Studio body expected 413, got %d", rr.Code)
+	}
+
+	// Invalid non-positive numeric binding/dict delete IDs rejected with 400.
+	if rr := doStudio(http.MethodDelete, "/v1/studio/workspaces/ws1/bindings/0", "studio:write", "ws1", ""); rr.Code != http.StatusBadRequest {
+		t.Fatalf("binding delete id=0 expected 400, got %d", rr.Code)
+	}
+	if rr := doStudio(http.MethodDelete, "/v1/studio/workspaces/ws1/dict/abc", "studio:write", "ws1", ""); rr.Code != http.StatusBadRequest {
+		t.Fatalf("dict delete id=abc expected 400, got %d", rr.Code)
+	}
+
+	// Misconfigured Studio auth (missing verifier, no Audience() getter, empty audience, or default-admin audience) fails closed with 503.
+	misconfigs := []Config{
+		{StudioOIDCVerifier: studioOIDC}, // missing delegation verifier
+		{StudioDelegationVerifier: dv},   // missing studio OIDC verifier
+		{
+			OIDCVerifier:             adminOIDC,
+			StudioOIDCVerifier:       stubVerifier{validToken: "studio-jwt"}, // lacks Audience() method
+			StudioDelegationVerifier: dv,
+		},
+		{
+			OIDCVerifier:             adminOIDC,
+			StudioOIDCVerifier:       &stubAudienceTokenVerifier{aud: "", accepted: "studio-jwt"},
+			StudioDelegationVerifier: dv,
+		},
+		{
+			OIDCVerifier:             adminOIDC,
+			StudioOIDCVerifier:       &stubAudienceTokenVerifier{aud: oidc.DefaultAdminOIDCAudience, accepted: "studio-jwt"},
+			StudioDelegationVerifier: dv,
+		},
+	}
+	for i, cfg := range misconfigs {
+		s := NewServer(cfg, nil, nil)
+		req := httptest.NewRequest(http.MethodGet, "/v1/studio/workspaces", nil)
+		req.Header.Set("Authorization", "Bearer studio-jwt")
+		rr := httptest.NewRecorder()
+		s.Handler().ServeHTTP(rr, req)
+		if rr.Code != http.StatusServiceUnavailable {
+			t.Errorf("misconfig[%d] expected 503 fail-closed, got %d", i, rr.Code)
+		}
 	}
 }

@@ -21,13 +21,18 @@ func newTestStudioBot(t *testing.T) *Bot {
 	t.Cleanup(func() {
 		_ = st.Close(context.Background())
 	})
-	return NewBot(Config{
+	b := NewBot(Config{
 		DataDir: t.TempDir(),
 	}, st, authz.NewAuthorizer(nil), nil)
+	t.Cleanup(func() {
+		_ = b.Shutdown(context.Background())
+	})
+	return b
 }
 
 func TestStudioAPIOwnershipIDORRotationBindingsAndDict(t *testing.T) {
-	ctx := context.Background()
+	t.Parallel()
+	ctx := t.Context()
 	b := newTestStudioBot(t)
 
 	ownerA := oidc.StudioActorClaims{Subject: "usr_alice", Scope: "studio:read studio:write studio:token:rotate"}
@@ -196,5 +201,136 @@ func TestStudioAPIOwnershipIDORRotationBindingsAndDict(t *testing.T) {
 	}
 	if _, err := b.StudioGetWorkspace(ctx, ownerA, ws.WorkspaceID); !errors.Is(err, ErrStudioNotFound) {
 		t.Fatalf("deleted workspace expected ErrStudioNotFound, got %v", err)
+	}
+}
+
+func TestStudioAPIListDeleteAndConfigMerge(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	b := newTestStudioBot(t)
+
+	ownerA := oidc.StudioActorClaims{Subject: "usr_list_a", Scope: "studio:read studio:write studio:token:rotate"}
+	ownerB := oidc.StudioActorClaims{Subject: "usr_list_b", Scope: "studio:read studio:write studio:token:rotate"}
+
+	wsA, err := b.StudioCreateWorkspace(ctx, ownerA, StudioWorkspaceCreateRequest{})
+	if err != nil {
+		t.Fatalf("create wsA: %v", err)
+	}
+	if _, err := b.StudioCreateWorkspace(ctx, ownerB, StudioWorkspaceCreateRequest{}); err != nil {
+		t.Fatalf("create wsB: %v", err)
+	}
+
+	// 1. StudioListWorkspaces isolates workspaces by actor subject.
+	listA, err := b.StudioListWorkspaces(ctx, ownerA)
+	if err != nil {
+		t.Fatalf("StudioListWorkspaces(A): %v", err)
+	}
+	wsListA, ok := listA["workspaces"].([]StudioWorkspaceDTO)
+	if !ok || len(wsListA) != 1 || wsListA[0].WorkspaceID != wsA.WorkspaceID {
+		t.Fatalf("expected only wsA for ownerA, got ok=%v list=%+v", ok, listA["workspaces"])
+	}
+
+	// 2. StudioUpdateWorkspace persists valid updates and rejects out-of-range values.
+	badSpeed := 9.9
+	if _, err := b.StudioUpdateWorkspace(ctx, ownerA, wsA.WorkspaceID, StudioWorkspaceUpdateRequest{SpeedScale: &badSpeed}); !errors.Is(err, ErrStudioBadRequest) {
+		t.Fatalf("bad workspace speed expected ErrStudioBadRequest, got %v", err)
+	}
+	goodSpeed := 1.2
+	maxChars := 80
+	updWS, err := b.StudioUpdateWorkspace(ctx, ownerA, wsA.WorkspaceID, StudioWorkspaceUpdateRequest{
+		SpeedScale: &goodSpeed,
+		MaxChars:   &maxChars,
+	})
+	if err != nil || updWS.SpeedScale != 1.2 || updWS.MaxChars != 80 {
+		t.Fatalf("StudioUpdateWorkspace: %+v err=%v", updWS, err)
+	}
+
+	// 3. Binding upsert preserves existing BYO api_key when omitted on update; list/delete enforce ownership.
+	bind1, err := b.StudioUpsertBinding(ctx, ownerA, wsA.WorkspaceID, StudioBindingUpsertRequest{
+		Platform:   "youtube",
+		ExternalID: "UCaaaaaaaaaaaaaaaaaaaaaa",
+		Role:       "source",
+		ConfigJSON: `{"api_key":"AIzaSecretKeepMe","poll_floor_ms":4000}`,
+	})
+	if err != nil || !bind1.HasAPIKey {
+		t.Fatalf("first youtube binding: %+v err=%v", bind1, err)
+	}
+	bind2, err := b.StudioUpsertBinding(ctx, ownerA, wsA.WorkspaceID, StudioBindingUpsertRequest{
+		Platform:   "youtube",
+		ExternalID: "UCaaaaaaaaaaaaaaaaaaaaaa",
+		Role:       "source",
+		ConfigJSON: `{"poll_floor_ms":6000}`,
+	})
+	if err != nil || !bind2.HasAPIKey || strings.Contains(bind2.ConfigJSON, "AIzaSecretKeepMe") || !strings.Contains(bind2.ConfigJSON, `"poll_floor_ms":6000`) {
+		t.Fatalf("updated binding must preserve api_key (sanitized in DTO) and apply poll_floor_ms=6000: %+v err=%v", bind2, err)
+	}
+	rawBinds, err := b.store.ListWorkspaceBindings(ctx, wsA.WorkspaceID)
+	if err != nil || len(rawBinds) != 1 || !strings.Contains(rawBinds[0].ConfigJSON, "AIzaSecretKeepMe") || !strings.Contains(rawBinds[0].ConfigJSON, `"poll_floor_ms":6000`) {
+		t.Fatalf("persisted binding row must keep BYO api_key and updated poll_floor_ms: rows=%+v err=%v", rawBinds, err)
+	}
+
+	bindsRes, err := b.StudioListBindings(ctx, ownerA, wsA.WorkspaceID)
+	if err != nil {
+		t.Fatalf("StudioListBindings: %v", err)
+	}
+	if items, ok := bindsRes["bindings"].([]StudioBindingDTO); !ok || len(items) != 1 || !items[0].HasAPIKey {
+		t.Fatalf("unexpected StudioListBindings result: ok=%v items=%+v", ok, bindsRes["bindings"])
+	}
+	if _, err := b.StudioDeleteBinding(ctx, ownerB, wsA.WorkspaceID, bind1.BindingID); !errors.Is(err, ErrStudioForbidden) {
+		t.Fatalf("Bob delete binding expected ErrStudioForbidden, got %v", err)
+	}
+	if _, err := b.StudioDeleteBinding(ctx, ownerA, wsA.WorkspaceID, bind1.BindingID); err != nil {
+		t.Fatalf("Alice delete binding: %v", err)
+	}
+	if _, err := b.StudioDeleteBinding(ctx, ownerA, wsA.WorkspaceID, bind1.BindingID); !errors.Is(err, ErrStudioNotFound) {
+		t.Fatalf("repeat delete binding expected ErrStudioNotFound, got %v", err)
+	}
+
+	// 4. Dictionary list and delete enforce ownership and clean up entries.
+	dictEnt, err := b.StudioUpsertDict(ctx, ownerA, wsA.WorkspaceID, StudioDictUpsertRequest{
+		Pattern:     "配信",
+		Replacement: "はいしん",
+	})
+	if err != nil {
+		t.Fatalf("StudioUpsertDict: %v", err)
+	}
+	dictList, err := b.StudioListDict(ctx, ownerA, wsA.WorkspaceID)
+	if err != nil {
+		t.Fatalf("StudioListDict: %v", err)
+	}
+	if entries, ok := dictList["entries"].([]StudioDictEntryDTO); !ok || len(entries) != 1 || entries[0].EntryID != dictEnt.EntryID {
+		t.Fatalf("unexpected StudioListDict result: ok=%v entries=%+v", ok, dictList["entries"])
+	}
+	if _, err := b.StudioDeleteDict(ctx, ownerB, wsA.WorkspaceID, dictEnt.EntryID); !errors.Is(err, ErrStudioForbidden) {
+		t.Fatalf("Bob delete dict expected ErrStudioForbidden, got %v", err)
+	}
+	if _, err := b.StudioDeleteDict(ctx, ownerA, wsA.WorkspaceID, dictEnt.EntryID); err != nil {
+		t.Fatalf("Alice delete dict: %v", err)
+	}
+	if _, err := b.StudioDeleteDict(ctx, ownerA, wsA.WorkspaceID, dictEnt.EntryID); !errors.Is(err, ErrStudioNotFound) {
+		t.Fatalf("repeat delete dict expected ErrStudioNotFound, got %v", err)
+	}
+
+	// 5. Session delete removes session from SQLite, revokes token hash, and blocks IDOR.
+	sess, err := b.StudioCreateSession(ctx, ownerA, wsA.WorkspaceID, StudioSessionCreateRequest{})
+	if err != nil {
+		t.Fatalf("StudioCreateSession: %v", err)
+	}
+	tokHash := obs.HashOBSToken(sess.OBSToken)
+	if _, err := b.StudioDeleteSession(ctx, ownerB, wsA.WorkspaceID, sess.SessionID); !errors.Is(err, ErrStudioForbidden) {
+		t.Fatalf("Bob delete session expected ErrStudioForbidden, got %v", err)
+	}
+	if _, err := b.StudioDeleteSession(ctx, ownerA, wsA.WorkspaceID, sess.SessionID); err != nil {
+		t.Fatalf("Alice delete session: %v", err)
+	}
+	row, err := b.store.GetStreamSessionByTokenHash(ctx, tokHash)
+	if err != nil {
+		t.Fatalf("GetStreamSessionByTokenHash: %v", err)
+	}
+	if row != nil {
+		t.Fatalf("deleted session token hash must no longer resolve, got %+v", row)
+	}
+	if _, err := b.StudioDeleteSession(ctx, ownerA, wsA.WorkspaceID, sess.SessionID); !errors.Is(err, ErrStudioNotFound) {
+		t.Fatalf("repeat delete session expected ErrStudioNotFound, got %v", err)
 	}
 }

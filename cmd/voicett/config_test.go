@@ -6,6 +6,7 @@ import (
 	"time"
 
 	"github.com/liria24/voicett/internal/speech"
+	"github.com/liria24/voicett/internal/testkit"
 )
 
 func TestLoadConfigVoicevoxModeAndDefaults(t *testing.T) {
@@ -392,5 +393,50 @@ func TestLoadConfigDevAutoStop(t *testing.T) {
 	t.Setenv("DEV_MAX_UPTIME", "notaduration")
 	if _, err := LoadConfig(); err == nil {
 		t.Fatal("expected invalid DEV_MAX_UPTIME rejected")
+	}
+}
+
+func TestLoadConfigStudioDelegationAndYouTubeQuota(t *testing.T) {
+	t.Setenv("VOICEVOX_MODE", "embedded")
+	t.Setenv("VOICEVOX_VVM_TIER", "commercial")
+	t.Setenv("OIDC_ISSUER", "https://oidc.cloudflare.com/accounts/acc123")
+	t.Setenv("OIDC_AUDIENCE", "https://voicett-api.internal")
+	t.Setenv("OIDC_ALLOWED_SUBJECTS", "worker:voicett-web")
+
+	_, pubPEM := testkit.GenerateP256Key(t)
+
+	// Valid distinct studio audience + single PEM public key + YOUTUBE_DAILY_QUOTA_BUDGET=0 (disabled).
+	t.Setenv("STUDIO_OIDC_AUDIENCE", "https://voicett-studio.internal")
+	t.Setenv("STUDIO_DELEGATION_PUBLIC_KEYS", pubPEM)
+	t.Setenv("YOUTUBE_DAILY_QUOTA_BUDGET", "0")
+	cfg, err := LoadConfig()
+	if err != nil {
+		t.Fatalf("LoadConfig valid studio delegation: %v", err)
+	}
+	if cfg.StudioOIDCAudience != "https://voicett-studio.internal" {
+		t.Fatalf("unexpected StudioOIDCAudience: %q", cfg.StudioOIDCAudience)
+	}
+	if cfg.YouTubeDailyQuotaBudget != 0 {
+		t.Fatalf("expected YOUTUBE_DAILY_QUOTA_BUDGET=0 preserved, got %d", cfg.YouTubeDailyQuotaBudget)
+	}
+
+	// Colliding STUDIO_OIDC_AUDIENCE with admin OIDC_AUDIENCE must be rejected.
+	t.Setenv("STUDIO_OIDC_AUDIENCE", "https://voicett-api.internal/")
+	if _, err := LoadConfig(); err == nil {
+		t.Fatal("expected colliding STUDIO_OIDC_AUDIENCE and OIDC_AUDIENCE to fail")
+	}
+
+	// Malformed STUDIO_DELEGATION_PUBLIC_KEYS must be rejected.
+	t.Setenv("STUDIO_OIDC_AUDIENCE", "https://voicett-studio.internal")
+	t.Setenv("STUDIO_DELEGATION_PUBLIC_KEYS", "not-a-valid-pem")
+	if _, err := LoadConfig(); err == nil {
+		t.Fatal("expected malformed STUDIO_DELEGATION_PUBLIC_KEYS to fail")
+	}
+
+	// Negative YOUTUBE_DAILY_QUOTA_BUDGET must be rejected.
+	t.Setenv("STUDIO_DELEGATION_PUBLIC_KEYS", "")
+	t.Setenv("YOUTUBE_DAILY_QUOTA_BUDGET", "-1")
+	if _, err := LoadConfig(); err == nil {
+		t.Fatal("expected negative YOUTUBE_DAILY_QUOTA_BUDGET to fail")
 	}
 }

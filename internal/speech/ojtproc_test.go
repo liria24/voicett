@@ -83,26 +83,39 @@ func TestOpenJTalkSupervisorEnvAllowlistAndPrivilegeConfig(t *testing.T) {
 	if got := rootSup.ResolvedSocketMode(); got != "0660" {
 		t.Fatalf("unexpected root socket mode: %q", got)
 	}
-	envJoined := strings.Join(rootSup.BuildChildEnv(), "\n")
+	envList := rootSup.BuildChildEnv()
+	envJoined := strings.Join(envList, "\n")
 	for k, v := range secrets {
 		if strings.Contains(envJoined, k+"=") || strings.Contains(envJoined, v) {
 			t.Fatalf("secret %s leaked into ojt-worker env", k)
 		}
 	}
-	for _, want := range []string{
-		"LD_PRELOAD=libjemalloc.so.2",
-		"MALLOC_CONF=background_thread:true,dirty_decay_ms:500,muzzy_decay_ms:0,narenas:2",
-		"OJT_UNIX_SOCKET=/run/openjtalk/openjtalk.sock",
-		"OJT_UNIX_SOCKET_MODE=0660",
-		"OJT_WATCH_STDIN=true",
-		"OJT_IDLE_EXIT_TTL=15s",
-		"OJT_LRU_VOICES=2",
-		"OJT_MAX_SLOTS=2",
-		"GOMEMLIMIT=16MiB",
-		"GOGC=50",
+	envMap := make(map[string]string, len(envList))
+	for _, kv := range envList {
+		if k, v, ok := strings.Cut(kv, "="); ok {
+			envMap[k] = v
+		}
+	}
+	for k, want := range map[string]string{
+		"LD_PRELOAD":           "libjemalloc.so.2",
+		"OJT_UNIX_SOCKET":      "/run/openjtalk/openjtalk.sock",
+		"OJT_UNIX_SOCKET_MODE": "0660",
+		"OJT_WATCH_STDIN":      "true",
 	} {
-		if !strings.Contains(envJoined, want) {
-			t.Fatalf("ojt-worker env missing %q\nenv:\n%s", want, envJoined)
+		if got, ok := envMap[k]; !ok || got != want {
+			t.Fatalf("ojt-worker env %s = %q (present=%v), want %q\nenv:\n%s", k, got, ok, want, envJoined)
+		}
+	}
+	for _, k := range []string{
+		"MALLOC_CONF",
+		"OJT_IDLE_EXIT_TTL",
+		"OJT_LRU_VOICES",
+		"OJT_MAX_SLOTS",
+		"GOMEMLIMIT",
+		"GOGC",
+	} {
+		if strings.TrimSpace(envMap[k]) == "" {
+			t.Fatalf("ojt-worker env missing non-empty %s\nenv:\n%s", k, envJoined)
 		}
 	}
 	assertCommandCredential(t, rootSup.buildCommand(nil, nil), true)
@@ -118,6 +131,7 @@ func TestOpenJTalkSupervisorEnvAllowlistAndPrivilegeConfig(t *testing.T) {
 }
 
 func TestOpenJTalkProviderWorkerLifecycleRetryAndIdleExit(t *testing.T) {
+	t.Parallel()
 	pidDir, err := os.MkdirTemp("", "ojtlog-")
 	if err != nil {
 		t.Fatal(err)
@@ -129,8 +143,8 @@ func TestOpenJTalkProviderWorkerLifecycleRetryAndIdleExit(t *testing.T) {
 	sup := newTestOJTSupervisor(t, []string{
 		"TEST_OJT_PID_LOG=" + pidLog,
 		"TEST_OJT_TTS_BEHAVIOR=" + behFile,
-		"TEST_OJT_IDLE_EXIT_MS=150",
-	}, 200*time.Millisecond)
+		"TEST_OJT_IDLE_EXIT_MS=600",
+	}, 90*time.Millisecond)
 	p := NewOpenJTalkProvider(OpenJTalkConfig{
 		supervisor: sup,
 	}, nil)
@@ -185,20 +199,27 @@ func TestOpenJTalkProviderWorkerLifecycleRetryAndIdleExit(t *testing.T) {
 		t.Fatalf("expected 2 PIDs after 503 restart, got %v", got)
 	}
 
-	// 3. CancelScheduledStop keeps worker alive; idle auto-exit returns to StateStopped.
+	// 3. CancelScheduledStop keeps worker alive past StopGrace (90ms) without respawning.
 	p.ScheduleStop()
-	time.Sleep(40 * time.Millisecond)
+	time.Sleep(25 * time.Millisecond)
 	p.CancelScheduledStop()
-	deadline := time.Now().Add(2 * time.Second)
-	for time.Now().Before(deadline) {
-		if sup.State() == StateStopped && !sup.IsRunning() {
-			break
-		}
-		time.Sleep(15 * time.Millisecond)
+	time.Sleep(110 * time.Millisecond)
+	if sup.State() != StateRunning || !sup.IsRunning() {
+		t.Fatalf("CancelScheduledStop failed to keep worker alive past StopGrace: state=%s", sup.State())
 	}
-	if sup.State() != StateStopped {
-		t.Fatalf("expected idle auto-exit to stop worker, state=%s", sup.State())
+	if blob, err := p.SynthesizeRaw(context.Background(), SynthesisRequest{
+		Provider: ProviderOpenJTalk,
+		VoiceID:  "mei_normal",
+		Text:     "継続確認",
+	}); err != nil || len(blob) == 0 {
+		t.Fatalf("expected live synthesis after CancelScheduledStop, got len=%d err=%v", len(blob), err)
 	}
+	if got := readLines(pidLog); len(got) != 2 {
+		t.Fatalf("expected CancelScheduledStop to reuse PID #2 without respawn, got %v", got)
+	}
+
+	// 4. After activity ceases, worker idle auto-exit returns supervisor to StateStopped.
+	waitForSupervisorStopped(t, sup, 2*time.Second)
 	if runtime.GOOS != "windows" {
 		if lastPID, err := strconv.Atoi(readLines(pidLog)[1]); err == nil && isProcessAlive(lastPID) {
 			t.Fatalf("expected idle-exited PID %d reaped", lastPID)

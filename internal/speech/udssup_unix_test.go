@@ -203,7 +203,7 @@ func TestPrepareRuntimeDirsPreservesDataTraverseAndDecouplesTmp(t *testing.T) {
 	}
 }
 
-func TestF5_ConfigureChildProcAttrSetsPgid(t *testing.T) {
+func TestConfigureChildProcAttrSetsPgid(t *testing.T) {
 	t.Parallel()
 
 	cmdNoDrop := exec.Command("/bin/true")

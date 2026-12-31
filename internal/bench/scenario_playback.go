@@ -516,6 +516,7 @@ type benchVoiceUDPConn struct {
 	pktBuf             [512]byte
 	nonceBuf           [chacha20poly1305.NonceSizeX]byte
 	recordJitter       func(float64)
+	nowFn              func() time.Time
 	framesSent         *atomic.Int64
 	bytesSent          *atomic.Int64
 	writeErrs          *atomic.Int64
@@ -523,6 +524,9 @@ type benchVoiceUDPConn struct {
 
 func (u *benchVoiceUDPConn) Write(p []byte) (int, error) {
 	now := time.Now()
+	if u.nowFn != nil {
+		now = u.nowFn()
+	}
 	if !u.lastWriteAt.IsZero() {
 		u.sampleCounter++
 		if u.sampleCounter%5 == 0 && u.recordJitter != nil {

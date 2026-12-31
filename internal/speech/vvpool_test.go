@@ -285,3 +285,143 @@ func TestComputePoolWorkerThreads(t *testing.T) {
 		}
 	}
 }
+
+func TestVoicevoxPoolPolicyBudgetStateAndSleepSafeMetrics(t *testing.T) {
+	t.Parallel()
+
+	pool := NewVoicevoxPool(VoicevoxPoolConfig{
+		BaseConfig: VoicevoxSupervisorConfig{
+			SocketPath: filepath.Join(t.TempDir(), "vv.sock"),
+		},
+		MaxWorkers:    3,
+		ChildBudgetMB: 600, // allows at most 2 workers (2*300 <= 600, 3*300 > 600)
+	}, nil)
+
+	// Nil receiver guards.
+	var nilPool *VoicevoxPool
+	if nilPool.State() != StateStopped || nilPool.RunningWorkers() != 0 || nilPool.MaxWorkers() != 0 {
+		t.Fatal("nil pool accessors should return safe zero values")
+	}
+
+	// Stopped pool must remain Sleep-Safe (0 RSS probes, StateStopped).
+	var probes atomic.Int32
+	metrics := pool.RuntimeMetrics(context.Background(), func(int) (float64, error) {
+		probes.Add(1)
+		return 123, nil
+	})
+	if probes.Load() != 0 || metrics.Running || pool.State() != StateStopped {
+		t.Fatalf("stopped pool probed RSS or reported running: probes=%d metrics=%+v state=%v", probes.Load(), metrics, pool.State())
+	}
+
+	setState := func(sup *VoicevoxSupervisor, st SupervisorState) {
+		sup.mu.Lock()
+		sup.state = st
+		if st == StateRunning {
+			sup.proc = &managedProcess{}
+		} else {
+			sup.proc = nil
+		}
+		sup.mu.Unlock()
+	}
+
+	// Simulate worker[0] and worker[1] running to verify PolicyForWorker budget split & burst cap.
+	setState(pool.workers[0].sup, StateRunning)
+	setState(pool.workers[1].sup, StateRunning)
+	if pool.State() != StateRunning || pool.RunningWorkers() != 2 {
+		t.Fatalf("expected 2 running workers, got state=%v running=%d", pool.State(), pool.RunningWorkers())
+	}
+
+	// Budget 600MB with 2 active workers -> 3rd burst worker denied (3*300 > 600).
+	pool.mu.Lock()
+	canAfford3 := pool.canAffordBurstWorkerLocked()
+	pool.mu.Unlock()
+	if canAfford3 {
+		t.Fatal("expected burst worker denied when (active+1)*300MB > ChildBudgetMB")
+	}
+
+	// PolicyForWorker splits 600MB across 2 running workers -> clamps MaxRSSMB from 500 down to 300.
+	pol := pool.PolicyForWorker(VoicevoxPoolPolicy{MaxRSSMB: 500})
+	if pol.MaxRSSMB != 300 {
+		t.Fatalf("PolicyForWorker MaxRSSMB = %d, want 300", pol.MaxRSSMB)
+	}
+	// Policy already below per-worker budget is preserved unchanged.
+	polLow := pool.PolicyForWorker(VoicevoxPoolPolicy{MaxRSSMB: 200})
+	if polLow.MaxRSSMB != 200 {
+		t.Fatalf("PolicyForWorker lower MaxRSSMB = %d, want 200", polLow.MaxRSSMB)
+	}
+
+	// Aggregate state precedence: Starting > Stopping > Stopped.
+	setState(pool.workers[0].sup, StateStopping)
+	setState(pool.workers[1].sup, StateStopped)
+	if got := pool.State(); got != StateStopping {
+		t.Fatalf("expected StateStopping, got %v", got)
+	}
+	setState(pool.workers[1].sup, StateStarting)
+	if got := pool.State(); got != StateStarting {
+		t.Fatalf("expected StateStarting over StateStopping, got %v", got)
+	}
+
+	// Restore stopped state before test exits so Shutdown is clean.
+	for _, w := range pool.workers {
+		setState(w.sup, StateStopped)
+	}
+}
+
+// POOL-1: Burst worker OnExit must invoke OnReady to restore worker[0]'s full memory budget when
+// primary is still running, and skip it when no worker is running (Sleep-Safe).
+func TestVoicevoxPoolBurstWorkerOnExitRestoresPrimaryBudgetOnlyWhileRunning(t *testing.T) {
+	t.Parallel()
+	var readyCalls atomic.Int32
+	readyCh := make(chan struct{}, 2)
+
+	pool := NewVoicevoxPool(VoicevoxPoolConfig{
+		MaxWorkers: 2,
+		BaseConfig: VoicevoxSupervisorConfig{
+			BinaryPath: "/nonexistent/voicevox-go",
+			SocketPath: t.TempDir() + "/vv.sock",
+			OnReady: func(context.Context) {
+				readyCalls.Add(1)
+				select {
+				case readyCh <- struct{}{}:
+				default:
+				}
+			},
+		},
+	}, nil)
+	defer func() {
+		ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+		defer cancel()
+		_ = pool.Shutdown(ctx)
+	}()
+
+	burstOnExit := pool.workers[1].sup.spec.onExitFn()
+	if burstOnExit == nil {
+		t.Fatal("POOL-1 regression: expected burst worker OnExit to be wired when BaseConfig.OnReady is set")
+	}
+
+	// When no workers are running, burst OnExit must be a Sleep-Safe no-op.
+	burstOnExit()
+	time.Sleep(25 * time.Millisecond)
+	if got := readyCalls.Load(); got != 0 {
+		t.Fatalf("expected 0 OnReady calls while all workers stopped, got %d", got)
+	}
+
+	// Simulate worker[0] running -> burst OnExit must trigger OnReady to reclaim full budget.
+	pool.workers[0].sup.mu.Lock()
+	pool.workers[0].sup.state = StateRunning
+	pool.workers[0].sup.proc = &managedProcess{}
+	pool.workers[0].sup.mu.Unlock()
+	defer func() {
+		pool.workers[0].sup.mu.Lock()
+		pool.workers[0].sup.state = StateStopped
+		pool.workers[0].sup.proc = nil
+		pool.workers[0].sup.mu.Unlock()
+	}()
+
+	burstOnExit()
+	select {
+	case <-readyCh:
+	case <-time.After(time.Second):
+		t.Fatal("POOL-1 regression: burst worker OnExit did not invoke OnReady while primary worker was running")
+	}
+}
