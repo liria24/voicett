@@ -3,14 +3,23 @@ import { requireAuth } from "vite-hub/auth/server";
 import { defineHandler, HTTPError } from "vite-hub/server";
 import type { H3Event } from "vite-hub/server";
 
-import type { LiveConnectedAccount } from "../../shared/types/live";
+import type {
+    LiveBinding,
+    LiveConnectedAccount,
+    LiveDictEntry,
+    LiveMeResponse,
+    LiveSession,
+    LiveWorkspaceBundle,
+    LiveWorkspaceStatus,
+} from "../../shared/types/live";
 import { streamOauthAccounts } from "../databases/default";
 import { createAdminHttpError } from "./admin-api";
 import { resolveAppDatabase, toAppDatabase } from "./d1";
 import type { VoicettDatabaseInput } from "./d1";
 import { isRecord, readEnvString } from "./env";
 import type { EnvRecord } from "./env";
-import { assertLiveLegalConsentAccepted } from "./live-consent";
+import { assertLiveLegalConsentAccepted, getLiveLegalConsentState } from "./live-consent";
+import { requestVoicettLiveJson } from "./live-delegation";
 import { getRuntimeEnv } from "./runtime-env";
 import { VoicettApiError } from "./voicett/auth";
 
@@ -302,5 +311,86 @@ export function liveProvidersEnabled(env: EnvRecord): { twitch: boolean; google:
             readEnvString(env, "AUTH_GOOGLE_CLIENT_ID") &&
             readEnvString(env, "AUTH_GOOGLE_CLIENT_SECRET"),
         ),
+    };
+}
+
+/**
+ * Loads non-secret Live profile metadata (connected OAuth accounts, enabled providers, legal consent)
+ * from D1 for the authenticated broadcaster.
+ */
+export async function loadLiveProfile(
+    env: EnvRecord,
+    user: LiveApiContext["user"],
+): Promise<LiveMeResponse> {
+    const db = resolveAppDatabase(env);
+    if (!db) {
+        throw createAdminHttpError(503, "database_unavailable", "Database binding unavailable.");
+    }
+    const [connectedAccounts, legalConsent] = await Promise.all([
+        listConnectedStreamAccounts(db, user.id),
+        getLiveLegalConsentState(db, user.id),
+    ]);
+    return {
+        user,
+        connected_accounts: connectedAccounts,
+        providers_enabled: liveProvidersEnabled(env),
+        legal_consent: legalConsent,
+    };
+}
+
+/**
+ * Defensively strips plaintext `obs_token` from session lists on read endpoints so
+ * one-time tokens can never leak into read responses or SSR payloads.
+ */
+export function stripObsTokensFromSessions(
+    sessions: readonly LiveSession[] | undefined,
+): LiveSession[] {
+    return (sessions ?? []).map(({ obs_token: _redacted, ...rest }) => rest);
+}
+
+/**
+ * Aggregates sessions, bindings, reading dictionary, and live status for a single workspace
+ * in parallel inside the Worker so clients avoid 4-way HTTP waterfalls.
+ * Plaintext `obs_token` is never returned on read endpoints and is stripped defensively.
+ */
+export async function loadLiveWorkspaceBundle(
+    env: EnvRecord,
+    userId: string,
+    workspaceId: string,
+): Promise<LiveWorkspaceBundle> {
+    const claims = { sub: userId, workspaceId, scope: "live:read" } as const;
+    const [sessionsRes, bindingsRes, dictRes, statusRes] = await Promise.all([
+        requestVoicettLiveJson<{ sessions: LiveSession[] }>(
+            env,
+            `/v1/live/workspaces/${workspaceId}/sessions`,
+            claims,
+            { method: "GET" },
+        ),
+        requestVoicettLiveJson<{ bindings: LiveBinding[] }>(
+            env,
+            `/v1/live/workspaces/${workspaceId}/bindings`,
+            claims,
+            { method: "GET" },
+        ),
+        requestVoicettLiveJson<{ entries: LiveDictEntry[] }>(
+            env,
+            `/v1/live/workspaces/${workspaceId}/dict`,
+            claims,
+            { method: "GET" },
+        ),
+        requestVoicettLiveJson<LiveWorkspaceStatus>(
+            env,
+            `/v1/live/workspaces/${workspaceId}/status`,
+            claims,
+            { method: "GET" },
+        ),
+    ]);
+
+    return {
+        workspace_id: workspaceId,
+        sessions: stripObsTokensFromSessions(sessionsRes.sessions),
+        bindings: bindingsRes.bindings ?? [],
+        entries: dictRes.entries ?? [],
+        status: statusRes ?? null,
     };
 }

@@ -1,6 +1,5 @@
 <script setup lang="ts">
 import { t } from "vite-hub/i18n";
-import type { PublicLocale } from "~~/shared/constants/i18n";
 
 const props = withDefaults(
     defineProps<{
@@ -17,14 +16,6 @@ const props = withDefaults(
     },
 );
 
-const { locale, setLocale } = useLocale();
-const switching = ref(false);
-
-const localeOptions: readonly { code: PublicLocale; label: string; fullName: string }[] = [
-    { code: "ja", label: "ja", fullName: "日本語" },
-    { code: "en", label: "en", fullName: "English" },
-];
-
 const resolvedActionLabel = computed(() => props.actionLabel ?? t`Botを招待`);
 
 const pageLinks = computed(
@@ -34,21 +25,6 @@ const pageLinks = computed(
             { id: "changelog" as const, href: "/changelog", label: t`更新履歴` },
         ] as const,
 );
-
-async function selectLocale(next: PublicLocale): Promise<void> {
-    if (locale.value === next || switching.value) {
-        return;
-    }
-    switching.value = true;
-    try {
-        const [err] = await setLocale(next);
-        if (err) {
-            return;
-        }
-    } finally {
-        switching.value = false;
-    }
-}
 </script>
 
 <template>
@@ -94,40 +70,6 @@ async function selectLocale(next: PublicLocale): Promise<void> {
                         {{ item.label }}
                     </span>
                 </a>
-            </div>
-
-            <div role="group" :aria-label="t`言語`" class="inline-flex items-center gap-1">
-                <template v-for="(opt, index) in localeOptions" :key="opt.code">
-                    <span v-if="index > 0" class="select-none text-(--pub-rule)" aria-hidden="true">
-                        /
-                    </span>
-                    <button
-                        type="button"
-                        :lang="opt.code"
-                        :title="opt.fullName"
-                        :aria-pressed="locale === opt.code"
-                        :disabled="switching"
-                        class="inline-flex min-h-6 min-w-6 cursor-pointer items-center justify-center px-1 transition-colors duration-150 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-(--pub-ring)"
-                        :class="
-                            locale === opt.code
-                                ? 'font-semibold text-(--pub-ink)'
-                                : 'text-(--pub-ink-muted) hover:text-(--pub-ink)'
-                        "
-                        @click="selectLocale(opt.code)"
-                    >
-                        <span
-                            class="border-b-[1.5px] pb-0.5"
-                            :class="
-                                locale === opt.code
-                                    ? 'border-(--pub-rule-strong)'
-                                    : 'border-transparent'
-                            "
-                        >
-                            {{ opt.label }}
-                        </span>
-                        <span class="sr-only"> {{ opt.fullName }}</span>
-                    </button>
-                </template>
             </div>
 
             <a

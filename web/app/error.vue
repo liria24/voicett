@@ -72,14 +72,13 @@ useHead({
                         </a>
                     </div>
                 </section>
-
-                <footer
-                    class="flex items-baseline justify-between border-t border-(--pub-rule) pt-4 text-[13px] tabular-nums text-(--pub-ink-muted)"
-                >
-                    <span>voicett</span>
-                    <span>{{ statusCode }}</span>
-                </footer>
             </main>
+
+            <PublicPageFooter>
+                <template #links>
+                    <span class="tabular-nums">{{ statusCode }}</span>
+                </template>
+            </PublicPageFooter>
         </div>
     </div>
 </template>

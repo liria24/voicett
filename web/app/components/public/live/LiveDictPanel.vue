@@ -49,7 +49,7 @@ function submitEntry(): void {
             <h2 class="text-[16px] font-semibold tracking-[-0.02em] text-(--pub-ink)">
                 {{ t`読み上げ辞書` }}
             </h2>
-            <span class="text-[12px] text-(--pub-ink-muted)">
+            <span class="text-[13px] text-(--pub-ink-muted)">
                 {{ t`固有名詞や略語の読み方を登録できます（最大 200 件）` }}
             </span>
         </div>
@@ -58,7 +58,7 @@ function submitEntry(): void {
             class="mt-4 grid gap-3 sm:grid-cols-[1fr_1fr_auto_auto]"
             @submit.prevent="submitEntry"
         >
-            <label class="block text-[12px]">
+            <label class="block text-[13px]">
                 <span class="block text-(--pub-ink-muted)">{{ t`単語・パターン` }}</span>
                 <input
                     v-model="pattern"
@@ -66,11 +66,11 @@ function submitEntry(): void {
                     required
                     maxlength="128"
                     :placeholder="t`例: gg`"
-                    class="mt-1 w-full border border-(--pub-rule) bg-transparent px-3 py-1.5 text-[13px] text-(--pub-ink) focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-(--pub-ring)"
+                    class="mt-1 h-9 w-full border border-(--pub-rule) bg-transparent px-3 text-[14px] text-(--pub-ink) focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-(--pub-ring)"
                 />
             </label>
 
-            <label class="block text-[12px]">
+            <label class="block text-[13px]">
                 <span class="block text-(--pub-ink-muted)">{{
                     t`読み方（空欄で読み飛ばし）`
                 }}</span>
@@ -79,12 +79,12 @@ function submitEntry(): void {
                     type="text"
                     maxlength="128"
                     :placeholder="t`例: じーじー`"
-                    class="mt-1 w-full border border-(--pub-rule) bg-transparent px-3 py-1.5 text-[13px] text-(--pub-ink) focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-(--pub-ring)"
+                    class="mt-1 h-9 w-full border border-(--pub-rule) bg-transparent px-3 text-[14px] text-(--pub-ink) focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-(--pub-ring)"
                 />
             </label>
 
-            <label class="flex cursor-pointer items-end gap-2 pb-2 text-[12px]">
-                <input v-model="isRegex" type="checkbox" class="h-4 w-4 accent-(--pub-ink)" />
+            <label class="flex cursor-pointer items-end gap-2 pb-2 text-[13px]">
+                <input v-model="isRegex" type="checkbox" class="size-4 accent-(--pub-ink)" />
                 <span>{{ t`パターン一致` }}</span>
             </label>
 
@@ -92,7 +92,7 @@ function submitEntry(): void {
                 <button
                     type="submit"
                     :disabled="busy || !pattern.trim()"
-                    class="w-full cursor-pointer border border-(--pub-cta-bg) bg-(--pub-cta-bg) px-4 py-1.5 text-[13px] font-medium text-(--pub-cta-ink) transition-colors hover:bg-(--pub-cta-hover) focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-(--pub-ring) disabled:cursor-not-allowed disabled:opacity-60"
+                    class="h-9 w-full cursor-pointer border border-(--pub-rule-strong) px-4 text-[13px] font-medium text-(--pub-ink) transition-colors duration-150 hover:bg-(--pub-rule)/40 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-(--pub-ring) disabled:cursor-not-allowed disabled:opacity-60"
                 >
                     {{ t`登録` }}
                 </button>
@@ -107,7 +107,7 @@ function submitEntry(): void {
             <li
                 v-for="entry in entries"
                 :key="entry.entry_id"
-                class="flex flex-wrap items-center justify-between gap-3 py-2.5 text-[13px]"
+                class="flex flex-wrap items-center justify-between gap-3 py-2.5 text-[14px]"
             >
                 <div class="min-w-0 flex-1">
                     <span class="font-medium text-(--pub-ink)">{{ entry.pattern }}</span>
@@ -115,17 +115,14 @@ function submitEntry(): void {
                     <span class="text-(--pub-ink)">
                         {{ entry.replacement || t`（読み飛ばし）` }}
                     </span>
-                    <span
-                        v-if="entry.is_regex"
-                        class="ml-2 border border-(--pub-rule) px-1.5 py-0.5 text-[11px] text-(--pub-ink-muted)"
-                    >
-                        {{ t`パターン` }}
+                    <span v-if="entry.is_regex" class="ml-2 text-[13px] text-(--pub-ink-muted)">
+                        ({{ t`パターン` }})
                     </span>
                 </div>
                 <button
                     type="button"
                     :disabled="busy"
-                    class="cursor-pointer border border-(--pub-rule) px-2.5 py-1 text-[12px] text-(--pub-ink-muted) transition-colors hover:border-(--pub-err) hover:text-(--pub-err-text) focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-(--pub-ring)"
+                    class="h-8 cursor-pointer border border-(--pub-rule) px-2.5 text-[13px] text-(--pub-ink-muted) transition-colors duration-150 hover:border-(--pub-err) hover:text-(--pub-err-text) focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-(--pub-ring)"
                     @click="emit('remove', entry.entry_id)"
                 >
                     {{ t`削除` }}

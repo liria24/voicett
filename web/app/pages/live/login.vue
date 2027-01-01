@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { t } from "vite-hub/i18n";
+import { extractOAuthQueryError } from "~~/shared/utils/oauth-query";
 
 definePageMeta({
     auth: false,
@@ -13,8 +14,7 @@ const busyProvider = ref<"twitch" | "google" | null>(null);
 const clientError = ref<string | null>(null);
 
 const queryErrorMessage = computed<string | null>(() => {
-    const raw = route.query.error;
-    const code = typeof raw === "string" ? raw.trim().toLowerCase() : "";
+    const code = extractOAuthQueryError(route.query.error);
     if (!code) {
         return null;
     }
@@ -44,7 +44,7 @@ if (import.meta.server) {
 }
 
 useHead({
-    title: () => t`配信コメント読み上げにログイン - voicett`,
+    title: () => t`ライブコメント読上げにログイン - voicett`,
     htmlAttrs: {
         lang: () => locale.value,
     },
@@ -80,7 +80,7 @@ async function signInWith(provider: "twitch" | "google"): Promise<void> {
         const res = await signIn.social({
             provider,
             callbackURL: "/live",
-            errorCallbackURL: "/live/login?error=oauth_failed",
+            errorCallbackURL: "/live/login",
         });
         if (res?.error) {
             clientError.value = t`ログイン画面を開けませんでした。設定状況をご確認のうえ再試行してください。`;
@@ -102,13 +102,10 @@ async function signInWith(provider: "twitch" | "google"): Promise<void> {
 
             <main class="flex flex-1 flex-col justify-center py-12 sm:py-16">
                 <section class="w-full max-w-120">
-                    <p class="text-[12px] tracking-[0.04em] text-(--pub-ink-muted)">
-                        {{ t`配信コメント読み上げ` }}
-                    </p>
                     <h1
-                        class="mt-2 text-[clamp(1.625rem,4vw,2.25rem)] font-medium leading-[1.2] tracking-[-0.04em] text-(--pub-ink)"
+                        class="text-[clamp(1.625rem,4vw,2.25rem)] font-medium leading-[1.2] tracking-[-0.04em] text-(--pub-ink)"
                     >
-                        {{ t`配信コメント読み上げにログイン` }}
+                        {{ t`ライブコメント読上げにログイン` }}
                     </h1>
                     <p class="mt-3 text-[14px] leading-[1.7] text-(--pub-ink-muted)">
                         {{
@@ -158,7 +155,7 @@ async function signInWith(provider: "twitch" | "google"): Promise<void> {
                         </button>
                     </div>
 
-                    <p class="mt-4 text-[12px] leading-[1.65] text-(--pub-ink-muted)">
+                    <p class="mt-4 text-[13px] leading-[1.65] text-(--pub-ink-muted)">
                         <template v-if="locale.toLowerCase().startsWith('en')">
                             By signing in, you agree to the
                             <a

@@ -44,6 +44,9 @@ const linkedGoogle = computed(() =>
     props.connectedAccounts.find((acc) => acc.provider === "google"),
 );
 
+const twitchBindings = computed(() => props.bindings.filter((b) => b.platform === "twitch"));
+const youtubeBindings = computed(() => props.bindings.filter((b) => b.platform === "youtube"));
+
 function sourceStatusFor(platform: string, externalId: string): LiveSourceStatus | undefined {
     return props.sources.find((s) => s.platform === platform && s.external_id === externalId);
 }
@@ -63,6 +66,17 @@ function sourceStatusLabel(status: LiveSourceStatus | undefined): string {
     }
     return t`再接続待機中`;
 }
+
+function isTokenRevoked(platform: string, externalId: string): boolean {
+    return sourceStatusFor(platform, externalId)?.last_error_code === "token_revoked";
+}
+
+const hasRevokedTwitch = computed(() =>
+    twitchBindings.value.some((b) => isTokenRevoked("twitch", b.external_id)),
+);
+const hasRevokedYouTube = computed(() =>
+    youtubeBindings.value.some((b) => !b.has_api_key && isTokenRevoked("youtube", b.external_id)),
+);
 
 function bindLinkedTwitch(): void {
     if (!linkedTwitch.value) {
@@ -101,136 +115,254 @@ function submitYouTubeBinding(): void {
             <h2 class="text-[16px] font-semibold tracking-[-0.02em] text-(--pub-ink)">
                 {{ t`配信チャット連携` }}
             </h2>
-            <span class="text-[12px] text-(--pub-ink-muted)">
+            <span class="text-[13px] text-(--pub-ink-muted)">
                 {{ t`OBS が接続されている間だけチャットを受信します` }}
             </span>
         </div>
 
-        <div class="mt-4 grid gap-4 sm:grid-cols-2">
-            <div class="border border-(--pub-rule) p-4">
-                <div class="flex items-center justify-between gap-2">
-                    <h3 class="text-[14px] font-medium text-(--pub-ink)">Twitch</h3>
-                    <span class="text-[12px] text-(--pub-ink-muted)">
-                        {{ linkedTwitch ? t`連携済み` : t`未連携` }}
-                    </span>
-                </div>
-                <p class="mt-2 text-[12px] leading-[1.6] text-(--pub-ink-muted)">
-                    {{
-                        linkedTwitch
-                            ? t`連携中の Twitch チャンネルをこのワークスペースの読み上げ対象へ追加できます。`
-                            : t`Twitch アカウントを連携すると、配信チャットとモデレーション削除をリアルタイムで反映できます。`
-                    }}
-                </p>
-                <div class="mt-3 flex flex-wrap gap-2">
-                    <button
-                        v-if="linkedTwitch"
-                        type="button"
-                        :disabled="busy"
-                        class="cursor-pointer border border-(--pub-cta-bg) bg-(--pub-cta-bg) px-3.5 py-1.5 text-[12px] font-medium text-(--pub-cta-ink) transition-colors hover:bg-(--pub-cta-hover) focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-(--pub-ring)"
-                        @click="bindLinkedTwitch"
-                    >
-                        {{ t`この Twitch チャンネルを有効化` }}
-                    </button>
-                    <button
-                        v-if="providersEnabled.twitch"
-                        type="button"
-                        :disabled="busy"
-                        class="cursor-pointer border border-(--pub-rule-strong) px-3 py-1.5 text-[12px] font-medium text-(--pub-ink) transition-colors hover:bg-(--pub-rule)/40 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-(--pub-ring)"
-                        @click="emit('linkProvider', 'twitch')"
-                    >
-                        {{ linkedTwitch ? t`Twitch を再連携` : t`Twitch を連携` }}
-                    </button>
-                </div>
-            </div>
+        <div class="mt-5 grid gap-4 sm:grid-cols-2">
+            <!-- Twitch Card -->
+            <div class="flex flex-col justify-between border border-(--pub-rule) p-5">
+                <template v-if="twitchBindings.length > 0">
+                    <div>
+                        <div class="flex items-baseline justify-between gap-2">
+                            <h3 class="text-[14px] font-medium text-(--pub-ink)">Twitch</h3>
+                            <span
+                                class="text-[13px] font-medium"
+                                :class="
+                                    hasRevokedTwitch
+                                        ? 'text-(--pub-err-text)'
+                                        : 'text-(--pub-ok-text)'
+                                "
+                            >
+                                {{ hasRevokedTwitch ? t`要再連携` : t`連携中` }}
+                            </span>
+                        </div>
 
-            <div class="border border-(--pub-rule) p-4">
-                <div class="flex items-center justify-between gap-2">
-                    <h3 class="text-[14px] font-medium text-(--pub-ink)">YouTube Live</h3>
-                    <span class="text-[12px] text-(--pub-ink-muted)">
-                        {{ linkedGoogle ? t`Google 連携済み` : t`未連携` }}
-                    </span>
-                </div>
-                <form class="mt-2.5 space-y-2.5" @submit.prevent="submitYouTubeBinding">
-                    <label class="block text-[12px]">
-                        <span class="block text-(--pub-ink-muted)">
-                            {{ t`チャンネル ID（例: UC...）` }}
-                        </span>
-                        <input
-                            v-model="youtubeChannelId"
-                            type="text"
-                            maxlength="128"
-                            spellcheck="false"
-                            placeholder="UC..."
-                            class="mt-1 w-full border border-(--pub-rule) bg-transparent px-2.5 py-1.5 text-[12px] text-(--pub-ink) focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-(--pub-ring)"
-                        />
-                    </label>
-                    <label class="block text-[12px]">
-                        <span class="block text-(--pub-ink-muted)">
-                            {{ t`任意の独自 API キー（長時間の配信向け・任意）` }}
-                        </span>
-                        <input
-                            v-model="youtubeApiKey"
-                            type="password"
-                            maxlength="128"
-                            spellcheck="false"
-                            autocomplete="off"
-                            :placeholder="t`空欄のままでも利用できます`"
-                            class="mt-1 w-full border border-(--pub-rule) bg-transparent px-2.5 py-1.5 text-[12px] text-(--pub-ink) focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-(--pub-ring)"
-                        />
-                    </label>
-                    <div class="flex flex-wrap gap-2">
+                        <div class="mt-3 space-y-3">
+                            <div
+                                v-for="b in twitchBindings"
+                                :key="b.binding_id"
+                                class="flex flex-col gap-3"
+                            >
+                                <div class="space-y-1">
+                                    <p
+                                        class="break-all text-[14px] font-medium tabular-nums text-(--pub-ink)"
+                                    >
+                                        {{ b.external_id }}
+                                    </p>
+                                    <p class="text-[13px] text-(--pub-ink-muted)">
+                                        {{
+                                            sourceStatusLabel(
+                                                sourceStatusFor("twitch", b.external_id),
+                                            )
+                                        }}
+                                    </p>
+                                </div>
+                                <div class="flex flex-wrap justify-end gap-2">
+                                    <button
+                                        v-if="
+                                            providersEnabled.twitch &&
+                                            isTokenRevoked('twitch', b.external_id)
+                                        "
+                                        type="button"
+                                        :disabled="busy"
+                                        class="h-8 cursor-pointer border border-(--pub-rule-strong) px-3 text-[13px] font-medium text-(--pub-ink) transition-colors duration-150 hover:bg-(--pub-rule)/40 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-(--pub-ring) disabled:cursor-not-allowed disabled:opacity-60"
+                                        @click="emit('linkProvider', 'twitch')"
+                                    >
+                                        {{ t`Twitch を再連携` }}
+                                    </button>
+                                    <button
+                                        type="button"
+                                        :disabled="busy"
+                                        class="h-8 cursor-pointer border border-(--pub-rule) px-3 text-[13px] text-(--pub-ink-muted) transition-colors duration-150 hover:border-(--pub-err) hover:text-(--pub-err-text) focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-(--pub-ring) disabled:cursor-not-allowed disabled:opacity-60"
+                                        @click="emit('removeBinding', b.binding_id)"
+                                    >
+                                        {{ t`解除` }}
+                                    </button>
+                                </div>
+                            </div>
+                        </div>
+                    </div>
+                </template>
+
+                <template v-else-if="linkedTwitch">
+                    <div>
+                        <div class="flex items-baseline justify-between gap-2">
+                            <h3 class="text-[14px] font-medium text-(--pub-ink)">Twitch</h3>
+                            <span class="text-[13px] text-(--pub-ink-muted)">
+                                {{ t`未設定` }}
+                            </span>
+                        </div>
+                        <p class="mt-2.5 text-[13px] leading-[1.6] text-(--pub-ink-muted)">
+                            {{
+                                t`連携中の Twitch アカウントをこのワークスペースの読み上げ対象に設定します。`
+                            }}
+                        </p>
+                    </div>
+                    <div class="mt-5 flex flex-wrap gap-2">
                         <button
-                            type="submit"
-                            :disabled="busy || !youtubeChannelId.trim()"
-                            class="cursor-pointer border border-(--pub-cta-bg) bg-(--pub-cta-bg) px-3.5 py-1.5 text-[12px] font-medium text-(--pub-cta-ink) transition-colors hover:bg-(--pub-cta-hover) focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-(--pub-ring) disabled:cursor-not-allowed disabled:opacity-60"
-                        >
-                            {{ t`YouTube を登録` }}
-                        </button>
-                        <button
-                            v-if="providersEnabled.google && !linkedGoogle"
                             type="button"
                             :disabled="busy"
-                            class="cursor-pointer border border-(--pub-rule-strong) px-3 py-1.5 text-[12px] font-medium text-(--pub-ink) transition-colors hover:bg-(--pub-rule)/40 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-(--pub-ring)"
-                            @click="emit('linkProvider', 'google')"
+                            class="h-9 cursor-pointer border border-(--pub-rule-strong) px-3.5 text-[13px] font-medium text-(--pub-ink) transition-colors duration-150 hover:bg-(--pub-rule)/40 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-(--pub-ring) disabled:cursor-not-allowed disabled:opacity-60"
+                            @click="bindLinkedTwitch"
                         >
-                            {{ t`Google を連携` }}
+                            {{ t`このチャンネルを有効化` }}
                         </button>
                     </div>
-                </form>
+                </template>
+
+                <template v-else>
+                    <div>
+                        <div class="flex items-baseline justify-between gap-2">
+                            <h3 class="text-[14px] font-medium text-(--pub-ink)">Twitch</h3>
+                            <span class="text-[13px] text-(--pub-ink-muted)">
+                                {{ t`未連携` }}
+                            </span>
+                        </div>
+                        <p class="mt-2.5 text-[13px] leading-[1.6] text-(--pub-ink-muted)">
+                            {{
+                                t`Twitch アカウントを連携すると、配信チャットを読み上げ対象に追加できます。`
+                            }}
+                        </p>
+                    </div>
+                    <div v-if="providersEnabled.twitch" class="mt-5 flex flex-wrap gap-2">
+                        <button
+                            type="button"
+                            :disabled="busy"
+                            class="h-9 cursor-pointer border border-(--pub-rule-strong) px-3.5 text-[13px] font-medium text-(--pub-ink) transition-colors duration-150 hover:bg-(--pub-rule)/40 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-(--pub-ring) disabled:cursor-not-allowed disabled:opacity-60"
+                            @click="emit('linkProvider', 'twitch')"
+                        >
+                            {{ t`Twitch を連携` }}
+                        </button>
+                    </div>
+                </template>
+            </div>
+
+            <!-- YouTube Live Card -->
+            <div class="flex flex-col justify-between border border-(--pub-rule) p-5">
+                <template v-if="youtubeBindings.length > 0">
+                    <div>
+                        <div class="flex items-baseline justify-between gap-2">
+                            <h3 class="text-[14px] font-medium text-(--pub-ink)">YouTube Live</h3>
+                            <span
+                                class="text-[13px] font-medium"
+                                :class="
+                                    hasRevokedYouTube
+                                        ? 'text-(--pub-err-text)'
+                                        : 'text-(--pub-ok-text)'
+                                "
+                            >
+                                {{ hasRevokedYouTube ? t`要再連携` : t`連携中` }}
+                            </span>
+                        </div>
+
+                        <div class="mt-3 space-y-3">
+                            <div
+                                v-for="b in youtubeBindings"
+                                :key="b.binding_id"
+                                class="flex flex-col gap-3"
+                            >
+                                <div class="space-y-1">
+                                    <p class="break-all text-[14px] font-medium text-(--pub-ink)">
+                                        {{ b.external_id }}
+                                    </p>
+                                    <p class="text-[13px] text-(--pub-ink-muted)">
+                                        {{
+                                            sourceStatusLabel(
+                                                sourceStatusFor("youtube", b.external_id),
+                                            )
+                                        }}<template v-if="b.has_api_key">
+                                            / {{ t`独自 API キー使用中` }}
+                                        </template>
+                                    </p>
+                                </div>
+                                <div class="flex flex-wrap justify-end gap-2">
+                                    <button
+                                        v-if="
+                                            providersEnabled.google &&
+                                            !b.has_api_key &&
+                                            isTokenRevoked('youtube', b.external_id)
+                                        "
+                                        type="button"
+                                        :disabled="busy"
+                                        class="h-8 cursor-pointer border border-(--pub-rule-strong) px-3 text-[13px] font-medium text-(--pub-ink) transition-colors duration-150 hover:bg-(--pub-rule)/40 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-(--pub-ring) disabled:cursor-not-allowed disabled:opacity-60"
+                                        @click="emit('linkProvider', 'google')"
+                                    >
+                                        {{ t`Google を再連携` }}
+                                    </button>
+                                    <button
+                                        type="button"
+                                        :disabled="busy"
+                                        class="h-8 cursor-pointer border border-(--pub-rule) px-3 text-[13px] text-(--pub-ink-muted) transition-colors duration-150 hover:border-(--pub-err) hover:text-(--pub-err-text) focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-(--pub-ring) disabled:cursor-not-allowed disabled:opacity-60"
+                                        @click="emit('removeBinding', b.binding_id)"
+                                    >
+                                        {{ t`解除` }}
+                                    </button>
+                                </div>
+                            </div>
+                        </div>
+                    </div>
+                </template>
+
+                <template v-else>
+                    <div>
+                        <div class="flex items-baseline justify-between gap-2">
+                            <h3 class="text-[14px] font-medium text-(--pub-ink)">YouTube Live</h3>
+                            <span class="text-[13px] text-(--pub-ink-muted)">
+                                {{ linkedGoogle ? t`未設定` : t`未連携` }}
+                            </span>
+                        </div>
+                        <form class="mt-3 space-y-3" @submit.prevent="submitYouTubeBinding">
+                            <label class="block text-[13px]">
+                                <span class="block text-(--pub-ink-muted)">
+                                    {{ t`チャンネル ID（例: UC...）` }}
+                                </span>
+                                <input
+                                    v-model="youtubeChannelId"
+                                    type="text"
+                                    maxlength="128"
+                                    spellcheck="false"
+                                    placeholder="UC..."
+                                    class="mt-1 h-9 w-full border border-(--pub-rule) bg-transparent px-3 text-[14px] text-(--pub-ink) focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-(--pub-ring)"
+                                />
+                            </label>
+                            <label class="block text-[13px]">
+                                <span class="block text-(--pub-ink-muted)">
+                                    {{ t`任意の独自 API キー（長時間の配信向け・任意）` }}
+                                </span>
+                                <input
+                                    v-model="youtubeApiKey"
+                                    type="password"
+                                    maxlength="128"
+                                    spellcheck="false"
+                                    autocomplete="off"
+                                    :placeholder="t`空欄のままでも利用できます`"
+                                    class="mt-1 h-9 w-full border border-(--pub-rule) bg-transparent px-3 text-[14px] text-(--pub-ink) focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-(--pub-ring)"
+                                />
+                            </label>
+                            <div class="flex flex-wrap gap-2 pt-1">
+                                <button
+                                    type="submit"
+                                    :disabled="busy || !youtubeChannelId.trim()"
+                                    class="h-9 cursor-pointer border border-(--pub-rule-strong) px-3.5 text-[13px] font-medium text-(--pub-ink) transition-colors duration-150 hover:bg-(--pub-rule)/40 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-(--pub-ring) disabled:cursor-not-allowed disabled:opacity-60"
+                                >
+                                    {{ t`YouTube を登録` }}
+                                </button>
+                                <button
+                                    v-if="providersEnabled.google && !linkedGoogle"
+                                    type="button"
+                                    :disabled="busy"
+                                    class="h-9 cursor-pointer border border-(--pub-rule) px-3.5 text-[13px] text-(--pub-ink-muted) transition-colors duration-150 hover:border-(--pub-rule-strong) hover:text-(--pub-ink) focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-(--pub-ring) disabled:cursor-not-allowed disabled:opacity-60"
+                                    @click="emit('linkProvider', 'google')"
+                                >
+                                    {{ t`Google を連携` }}
+                                </button>
+                            </div>
+                        </form>
+                    </div>
+                </template>
             </div>
         </div>
-
-        <ul
-            v-if="bindings.length > 0"
-            class="mt-4 divide-y divide-(--pub-rule) border-y border-(--pub-rule)"
-        >
-            <li
-                v-for="b in bindings"
-                :key="b.binding_id"
-                class="flex flex-wrap items-center justify-between gap-3 py-2.5 text-[13px]"
-            >
-                <div class="min-w-0">
-                    <span class="font-medium uppercase text-(--pub-ink)">{{ b.platform }}</span>
-                    <span class="ml-2 text-(--pub-ink-muted)">{{ b.external_id }}</span>
-                    <span
-                        v-if="b.has_api_key"
-                        class="ml-2 border border-(--pub-rule) px-1.5 py-0.5 text-[11px] text-(--pub-ink-muted)"
-                    >
-                        {{ t`独自キー設定済み` }}
-                    </span>
-                    <span class="ml-2 text-[12px] text-(--pub-ink-muted)">
-                        — {{ sourceStatusLabel(sourceStatusFor(b.platform, b.external_id)) }}
-                    </span>
-                </div>
-                <button
-                    type="button"
-                    :disabled="busy"
-                    class="cursor-pointer border border-(--pub-rule) px-2.5 py-1 text-[12px] text-(--pub-ink-muted) transition-colors hover:border-(--pub-err) hover:text-(--pub-err-text) focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-(--pub-ring)"
-                    @click="emit('removeBinding', b.binding_id)"
-                >
-                    {{ t`解除` }}
-                </button>
-            </li>
-        </ul>
     </section>
 </template>

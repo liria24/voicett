@@ -43,6 +43,7 @@ var (
 // Workspace represents a platform-agnostic reading configuration unit (Discord guild, livestream channel, or hybrid).
 type Workspace struct {
 	WorkspaceID     string
+	Name            string
 	Kind            string
 	OwnerAccountID  string
 	DefaultProvider string
@@ -136,6 +137,7 @@ func ParseDiscordWorkspaceID(workspaceID string) (string, bool) {
 }
 
 func normalizeWorkspace(ws *Workspace) {
+	ws.Name = strings.TrimSpace(ws.Name)
 	ws.Kind = cmp.Or(strings.TrimSpace(ws.Kind), WorkspaceKindStreamChannel)
 	ws.DefaultProvider = cmp.Or(strings.TrimSpace(ws.DefaultProvider), "voicevox")
 	ws.DefaultVoiceID = cmp.Or(strings.TrimSpace(ws.DefaultVoiceID), "mei_normal")
@@ -215,13 +217,13 @@ func (s *Store) GetWorkspace(ctx context.Context, workspaceID string) (Workspace
 	var ws Workspace
 	var updatedAt int64
 	err := s.main.reader.QueryRowContext(ctx,
-		`SELECT workspace_id, kind, owner_account_id, default_provider, default_voice_id,
+		`SELECT workspace_id, name, kind, owner_account_id, default_provider, default_voice_id,
 		        default_style_id, speed_scale, volume_percent, max_chars, locale, policy_json, updated_at
 		 FROM workspaces
 		 WHERE workspace_id = ?;`,
 		workspaceID,
 	).Scan(
-		&ws.WorkspaceID, &ws.Kind, &ws.OwnerAccountID, &ws.DefaultProvider, &ws.DefaultVoiceID,
+		&ws.WorkspaceID, &ws.Name, &ws.Kind, &ws.OwnerAccountID, &ws.DefaultProvider, &ws.DefaultVoiceID,
 		&ws.DefaultStyleID, &ws.SpeedScale, &ws.VolumePercent, &ws.MaxChars, &ws.Locale, &ws.PolicyJSON, &updatedAt,
 	)
 	if errors.Is(err, sql.ErrNoRows) {
@@ -343,10 +345,11 @@ func (s *Store) UpsertWorkspace(ctx context.Context, ws Workspace) error {
 	return withImmediateTx(ctx, s.main.writer, func(tx *sql.Tx) error {
 		_, err := tx.ExecContext(ctx,
 			`INSERT INTO workspaces
-			   (workspace_id, kind, owner_account_id, default_provider, default_voice_id,
+			   (workspace_id, name, kind, owner_account_id, default_provider, default_voice_id,
 			    default_style_id, speed_scale, volume_percent, max_chars, locale, policy_json, updated_at)
-			 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+			 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 			 ON CONFLICT(workspace_id) DO UPDATE SET
+			   name = excluded.name,
 			   kind = excluded.kind,
 			   owner_account_id = excluded.owner_account_id,
 			   default_provider = excluded.default_provider,
@@ -358,7 +361,7 @@ func (s *Store) UpsertWorkspace(ctx context.Context, ws Workspace) error {
 			   locale = excluded.locale,
 			   policy_json = excluded.policy_json,
 			   updated_at = excluded.updated_at;`,
-			ws.WorkspaceID, ws.Kind, ws.OwnerAccountID, ws.DefaultProvider, ws.DefaultVoiceID,
+			ws.WorkspaceID, ws.Name, ws.Kind, ws.OwnerAccountID, ws.DefaultProvider, ws.DefaultVoiceID,
 			ws.DefaultStyleID, ws.SpeedScale, ws.VolumePercent, ws.MaxChars, ws.Locale, ws.PolicyJSON, now.Unix(),
 		)
 		return err
@@ -407,10 +410,10 @@ func (s *Store) CreateWorkspaceAtomic(ctx context.Context, ws Workspace, maxPerO
 		}
 		_, err := tx.ExecContext(ctx,
 			`INSERT INTO workspaces
-			   (workspace_id, kind, owner_account_id, default_provider, default_voice_id,
+			   (workspace_id, name, kind, owner_account_id, default_provider, default_voice_id,
 			    default_style_id, speed_scale, volume_percent, max_chars, locale, policy_json, updated_at)
-			 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);`,
-			ws.WorkspaceID, ws.Kind, ws.OwnerAccountID, ws.DefaultProvider, ws.DefaultVoiceID,
+			 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);`,
+			ws.WorkspaceID, ws.Name, ws.Kind, ws.OwnerAccountID, ws.DefaultProvider, ws.DefaultVoiceID,
 			ws.DefaultStyleID, ws.SpeedScale, ws.VolumePercent, ws.MaxChars, ws.Locale, ws.PolicyJSON, now.Unix(),
 		)
 		return err
@@ -436,7 +439,8 @@ func (s *Store) UpdateWorkspaceAtomic(ctx context.Context, ownerAccountID string
 		}
 		res, err := tx.ExecContext(ctx,
 			`UPDATE workspaces
-			 SET default_provider = ?,
+			 SET name = ?,
+			     default_provider = ?,
 			     default_voice_id = ?,
 			     default_style_id = ?,
 			     speed_scale = ?,
@@ -446,7 +450,7 @@ func (s *Store) UpdateWorkspaceAtomic(ctx context.Context, ownerAccountID string
 			     policy_json = ?,
 			     updated_at = ?
 			 WHERE workspace_id = ?;`,
-			ws.DefaultProvider, ws.DefaultVoiceID, ws.DefaultStyleID, ws.SpeedScale,
+			ws.Name, ws.DefaultProvider, ws.DefaultVoiceID, ws.DefaultStyleID, ws.SpeedScale,
 			ws.VolumePercent, ws.MaxChars, ws.Locale, ws.PolicyJSON, now.Unix(), ws.WorkspaceID,
 		)
 		if err != nil {
@@ -463,7 +467,7 @@ func (s *Store) UpdateWorkspaceAtomic(ctx context.Context, ownerAccountID string
 // ListWorkspacesByOwner returns all workspaces owned by ownerAccountID ordered by most recently updated.
 func (s *Store) ListWorkspacesByOwner(ctx context.Context, ownerAccountID string) ([]Workspace, error) {
 	rows, err := s.main.reader.QueryContext(ctx,
-		`SELECT workspace_id, kind, owner_account_id, default_provider, default_voice_id,
+		`SELECT workspace_id, name, kind, owner_account_id, default_provider, default_voice_id,
 		        default_style_id, speed_scale, volume_percent, max_chars, locale, policy_json, updated_at
 		 FROM workspaces
 		 WHERE owner_account_id = ?
@@ -480,7 +484,7 @@ func (s *Store) ListWorkspacesByOwner(ctx context.Context, ownerAccountID string
 		var ws Workspace
 		var updatedAt int64
 		if err := rows.Scan(
-			&ws.WorkspaceID, &ws.Kind, &ws.OwnerAccountID, &ws.DefaultProvider, &ws.DefaultVoiceID,
+			&ws.WorkspaceID, &ws.Name, &ws.Kind, &ws.OwnerAccountID, &ws.DefaultProvider, &ws.DefaultVoiceID,
 			&ws.DefaultStyleID, &ws.SpeedScale, &ws.VolumePercent, &ws.MaxChars, &ws.Locale, &ws.PolicyJSON, &updatedAt,
 		); err != nil {
 			return nil, fmt.Errorf("scan workspace: %w", err)

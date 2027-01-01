@@ -334,3 +334,56 @@ func TestLiveAPIListDeleteAndConfigMerge(t *testing.T) {
 		t.Fatalf("repeat delete session expected ErrLiveNotFound, got %v", err)
 	}
 }
+
+func TestLiveAPIWorkspaceNameAndSessionCreditDefault(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	b := newTestLiveBot(t)
+	owner := oidc.LiveActorClaims{Subject: "usr_name_test", Scope: "live:read live:write live:token:rotate"}
+
+	// Reject names exceeding 64 runes or containing control characters.
+	tooLong := strings.Repeat("あ", 65)
+	if _, err := b.LiveCreateWorkspace(ctx, owner, LiveWorkspaceCreateRequest{Name: tooLong}); !errors.Is(err, ErrLiveBadRequest) {
+		t.Fatalf("expected ErrLiveBadRequest for >64 rune name, got %v", err)
+	}
+	if _, err := b.LiveCreateWorkspace(ctx, owner, LiveWorkspaceCreateRequest{Name: "line1\nline2"}); !errors.Is(err, ErrLiveBadRequest) {
+		t.Fatalf("expected ErrLiveBadRequest for control character in name, got %v", err)
+	}
+
+	// Trimmed valid 64-rune name succeeds and persists across rename.
+	exact64 := strings.Repeat("あ", 64)
+	ws, err := b.LiveCreateWorkspace(ctx, owner, LiveWorkspaceCreateRequest{Name: "  " + exact64 + "  "})
+	if err != nil {
+		t.Fatalf("LiveCreateWorkspace: %v", err)
+	}
+	if ws.Name != exact64 {
+		t.Fatalf("expected trimmed 64-rune name, got %q", ws.Name)
+	}
+
+	renamed := "  YouTube 配信メイン  "
+	updated, err := b.LiveUpdateWorkspace(ctx, owner, ws.WorkspaceID, LiveWorkspaceUpdateRequest{Name: &renamed})
+	if err != nil {
+		t.Fatalf("LiveUpdateWorkspace rename: %v", err)
+	}
+	if updated.Name != "YouTube 配信メイン" {
+		t.Fatalf("expected renamed workspace, got %q", updated.Name)
+	}
+
+	// Omitting credit_badge_enabled defaults to false; explicit true is honored.
+	sessDefault, err := b.LiveCreateSession(ctx, owner, ws.WorkspaceID, LiveSessionCreateRequest{})
+	if err != nil {
+		t.Fatalf("LiveCreateSession default: %v", err)
+	}
+	if sessDefault.CreditBadgeEnabled {
+		t.Fatalf("expected default credit_badge_enabled=false, got true")
+	}
+
+	creditOn := true
+	sessExplicit, err := b.LiveCreateSession(ctx, owner, ws.WorkspaceID, LiveSessionCreateRequest{CreditBadgeEnabled: &creditOn})
+	if err != nil {
+		t.Fatalf("LiveCreateSession explicit true: %v", err)
+	}
+	if !sessExplicit.CreditBadgeEnabled {
+		t.Fatalf("expected explicit credit_badge_enabled=true, got false")
+	}
+}

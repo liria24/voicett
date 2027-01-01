@@ -22,6 +22,7 @@ func TestStreamWorkspaceBindingsSessionsDictAndYouTubePTQuota(t *testing.T) {
 
 	ws := Workspace{
 		WorkspaceID:     "ws_01test",
+		Name:            "  配信メイン  ",
 		Kind:            WorkspaceKindStreamChannel,
 		OwnerAccountID:  "acct_broadcaster_1",
 		DefaultProvider: "voicevox",
@@ -35,8 +36,12 @@ func TestStreamWorkspaceBindingsSessionsDictAndYouTubePTQuota(t *testing.T) {
 		t.Fatalf("UpsertWorkspace: %v", err)
 	}
 	owned, err := st.ListWorkspacesByOwner(ctx, "acct_broadcaster_1")
-	if err != nil || len(owned) != 1 || owned[0].WorkspaceID != "ws_01test" {
+	if err != nil || len(owned) != 1 || owned[0].WorkspaceID != "ws_01test" || owned[0].Name != "配信メイン" {
 		t.Fatalf("ListWorkspacesByOwner: %+v err=%v", owned, err)
+	}
+	gotWS, foundWS, err := st.GetWorkspace(ctx, "ws_01test")
+	if err != nil || !foundWS || gotWS.Name != "配信メイン" {
+		t.Fatalf("GetWorkspace: %+v found=%v err=%v", gotWS, foundWS, err)
 	}
 
 	binding, err := st.UpsertWorkspaceBinding(ctx, WorkspaceBinding{

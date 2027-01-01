@@ -448,6 +448,9 @@ describe.runIf(process.env.VOICETT_TEST_BUILT_WORKER === "true")("built Worker",
             const blockedLiveApi = await previewApp.server.fetch("/api/live/workspaces");
             expect(blockedLiveApi.status).toBe(403);
 
+            const blockedLiveBootstrap = await previewApp.server.fetch("/api/live/bootstrap");
+            expect(blockedLiveBootstrap.status).toBe(403);
+
             const blockedTokenRefresh = await previewApp.server.fetch(
                 "/api/internal/stream-tokens/refresh",
                 { method: "POST" },
@@ -493,8 +496,10 @@ describe.runIf(process.env.VOICETT_TEST_BUILT_WORKER === "true")("built Worker",
 
         for (const livePath of [
             "/api/live/me",
+            "/api/live/bootstrap",
             "/api/live/workspaces",
             "/api/live/workspaces/ws_0123456789abcdef01234567",
+            "/api/live/workspaces/ws_0123456789abcdef01234567/bundle",
             "/api/live/workspaces/ws_0123456789abcdef01234567/status",
             "/api/live/workspaces/ws_0123456789abcdef01234567/sessions",
             "/api/live/workspaces/ws_0123456789abcdef01234567/bindings",

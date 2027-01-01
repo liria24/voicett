@@ -1,4 +1,6 @@
 <script setup lang="ts">
+import { extractOAuthQueryError } from "~~/shared/utils/oauth-query";
+
 import { resolveSafeRedirectTarget } from "~/utils/redirect";
 
 useHead({
@@ -38,8 +40,7 @@ const hasOAuthQuery = computed(
 const safeRedirectTarget = computed(() => resolveSafeRedirectTarget(route.query.redirect));
 
 const queryErrorMessage = computed<string | null>(() => {
-    const raw = route.query.error;
-    const code = typeof raw === "string" ? raw.trim().toLowerCase() : "";
+    const code = extractOAuthQueryError(route.query.error);
     if (!code) {
         return null;
     }
@@ -168,7 +169,7 @@ async function signInWithDiscord(): Promise<void> {
         const res = await signIn.social({
             provider: "discord",
             callbackURL: safeRedirectTarget.value,
-            errorCallbackURL: "/login?error=forbidden",
+            errorCallbackURL: "/login",
         });
         if (res?.error) {
             clientError.value = "Unable to start sign-in. Try again.";

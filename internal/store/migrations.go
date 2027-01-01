@@ -454,6 +454,12 @@ var mainMigrations = []migration{
 			`UPDATE feedback SET guild_name = '', user_name = '';`,
 		},
 	},
+	{
+		version: 12,
+		stmts: []string{
+			`ALTER TABLE workspaces ADD COLUMN name TEXT NOT NULL DEFAULT '';`,
+		},
+	},
 }
 
 var audioCacheMigrations = []migration{

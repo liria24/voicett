@@ -292,8 +292,9 @@ describe.runIf(process.env.VOICETT_TEST_BUILT_WORKER === "true")(
                         expect(statusHref).toBe("/uptime");
                     }
 
-                    // PageHeader en/ja buttons meet WCAG 2.2 minimum 24x24 target size
-                    const langButtons = page.locator("header [role='group'] button");
+                    // PageFooter en/ja buttons meet WCAG 2.2 minimum 24x24 target size (and are absent from header)
+                    expect(await page.locator("header [role='group'] button").count()).toBe(0);
+                    const langButtons = page.locator("footer [role='group'] button");
                     const langCount = await langButtons.count();
                     expect(langCount).toBe(2);
                     for (let i = 0; i < langCount; i++) {
