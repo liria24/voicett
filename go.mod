@@ -3,7 +3,7 @@ module github.com/liria24/voicett
 go 1.27.5
 
 require (
-	github.com/disgoorg/disgo v0.21.1-0.20261228220236-a2cc30f65ba8
+	github.com/disgoorg/disgo v0.21.1-0.20270101175709-c53a2f8622c0
 	github.com/disgoorg/godave v0.3.0
 	github.com/disgoorg/godave/golibdave v0.3.1-0.20261121145628-b817bbd1f6ca
 	github.com/disgoorg/omit v1.0.0
@@ -23,10 +23,10 @@ require (
 	github.com/google/uuid v1.6.0 // indirect
 	github.com/klauspost/compress v1.21.0 // indirect
 	github.com/mattn/go-isatty v0.0.24 // indirect
-	github.com/ncruces/go-strftime v1.2.2 // indirect
+	github.com/ncruces/go-strftime v1.3.0 // indirect
 	github.com/remyoudompheng/bigfft v0.0.0-20230129092748-24d4a6f8daec // indirect
 	github.com/sasha-s/go-csync v0.0.0-20240107134140-fcbab37b09ad // indirect
-	modernc.org/libc v1.83.3 // indirect
+	modernc.org/libc v1.83.6 // indirect
 	modernc.org/mathutil v1.7.1 // indirect
 	modernc.org/memory v1.13.2 // indirect
 )

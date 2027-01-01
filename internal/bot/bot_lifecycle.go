@@ -273,6 +273,9 @@ func (b *Bot) buildDiscordClient(handoff *HandoffState, resuming bool, initialPr
 			b.cfg.Token,
 			client.EventManager.HandleGatewayEvent,
 			func(g gateway.Gateway, closeErr error) {
+				if client.MemberChunkingManager != nil {
+					client.MemberChunkingManager.HandleGatewayClose(g.ShardID(), closeErr)
+				}
 				b.setHealthyIfRunning(false)
 				b.logger.Error("gateway closed unexpectedly and can't reconnect",
 					slog.Int("shard_id", g.ShardID()),
