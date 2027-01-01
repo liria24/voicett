@@ -1178,4 +1178,148 @@ describe("Phase 3a C3 Owner Boundary, H4 Token CAS Refresh & C4 Live Delegation 
             refreshToken: "initial-refresh",
         });
     });
+
+    test("buildTwitchOidcClaimsBodyOverride strips email claims from Twitch authorize URLs without affecting other providers", async () => {
+        const { twitch } = await import("@better-auth/core/social-providers");
+        const { buildTwitchOidcClaimsBodyOverride, TWITCH_ID_TOKEN_CLAIMS_JSON } =
+            await import("../server/utils/twitch-oidc");
+
+        const linkBody = { provider: "twitch", callbackURL: "/live", errorCallbackURL: "/live" };
+        const patchedLink = buildTwitchOidcClaimsBodyOverride("/link-social", linkBody) as {
+            provider: string;
+            additionalParams?: Record<string, string>;
+        } | null;
+        expect(patchedLink?.additionalParams?.claims).toBe(TWITCH_ID_TOKEN_CLAIMS_JSON);
+
+        const signInBody = {
+            provider: "twitch",
+            additionalParams: { force_verify: "true" },
+        };
+        const patchedSignIn = buildTwitchOidcClaimsBodyOverride("/sign-in/social", signInBody) as {
+            additionalParams?: Record<string, string>;
+        } | null;
+        expect(patchedSignIn?.additionalParams).toEqual({
+            force_verify: "true",
+            claims: TWITCH_ID_TOKEN_CLAIMS_JSON,
+        });
+
+        // Non-twitch providers and unrelated paths stay untouched.
+        const googleBody = { provider: "google", callbackURL: "/live" };
+        expect(buildTwitchOidcClaimsBodyOverride("/link-social", googleBody)).toBeNull();
+        expect(buildTwitchOidcClaimsBodyOverride("/sign-out", linkBody)).toBeNull();
+
+        // Verify against real Better Auth Twitch provider: generated authorize URL has no email claims.
+        const provider = twitch({
+            clientId: "tw_client_test",
+            clientSecret: "tw_secret_test",
+            disableDefaultScope: true,
+            scope: ["openid", "user:read:chat", "moderator:read:chat_settings"],
+            claims: ["preferred_username", "picture"],
+        });
+        const authUrl = await provider.createAuthorizationURL({
+            state: "state_123",
+            codeVerifier: "verifier_123",
+            redirectURI: "https://voicett.liria.me/api/auth/callback/twitch",
+            additionalParams: patchedLink?.additionalParams,
+        });
+        const parsedClaims = JSON.parse(authUrl.searchParams.get("claims") ?? "{}") as {
+            id_token?: Record<string, unknown>;
+        };
+        expect(parsedClaims.id_token).toEqual({
+            preferred_username: null,
+            picture: null,
+        });
+        expect(authUrl.searchParams.get("scope")).not.toContain("user:read:email");
+
+        // End-to-end verification through Better Auth's HTTP dispatch + hooks.before pipeline.
+        const { betterAuth } = await import("better-auth");
+        const { createAuthMiddleware } = await import("better-auth/api");
+        const auth = betterAuth({
+            baseURL: "https://voicett.liria.me",
+            secret: "test-secret-0123456789abcdef0123456789abcdef",
+            socialProviders: {
+                twitch: {
+                    clientId: "tw_client_test",
+                    clientSecret: "tw_secret_test",
+                    disableDefaultScope: true,
+                    scope: ["openid", "user:read:chat", "moderator:read:chat_settings"],
+                    claims: ["preferred_username", "picture"],
+                },
+            },
+            hooks: {
+                before: createAuthMiddleware(async (ctx) => {
+                    const patched = buildTwitchOidcClaimsBodyOverride(ctx.path, ctx.body);
+                    if (patched) {
+                        return { context: { body: patched } };
+                    }
+                }),
+            },
+        });
+        const httpRes = await auth.handler(
+            new Request("https://voicett.liria.me/api/auth/sign-in/social", {
+                method: "POST",
+                headers: {
+                    "content-type": "application/json",
+                    origin: "https://voicett.liria.me",
+                },
+                body: JSON.stringify({
+                    provider: "twitch",
+                    callbackURL: "/live",
+                    errorCallbackURL: "/live/login",
+                    additionalParams: {
+                        claims: JSON.stringify({ id_token: { email: null } }),
+                    },
+                }),
+            }),
+        );
+        expect(httpRes.status).toBe(200);
+        const httpJson = await httpRes.json<{ url?: string }>();
+        expect(httpJson.url).toBeTruthy();
+        const httpUrl = new URL(httpJson.url!);
+        expect(httpUrl.searchParams.get("scope")).toBe(
+            "openid user:read:chat moderator:read:chat_settings",
+        );
+        expect(JSON.parse(httpUrl.searchParams.get("claims") ?? "{}")).toEqual({
+            id_token: {
+                preferred_username: null,
+                picture: null,
+            },
+        });
+    });
+
+    test("extractOAuthQueryError normalizes both scalar and repeated Vue Router array query params", async () => {
+        const { extractOAuthQueryError } = await import("../shared/utils/oauth-query");
+
+        expect(extractOAuthQueryError(undefined)).toBe("");
+        expect(extractOAuthQueryError("access_denied")).toBe("access_denied");
+        expect(extractOAuthQueryError(["link_failed", "insufficient_scope"])).toBe(
+            "insufficient_scope",
+        );
+        expect(extractOAuthQueryError(["oauth_failed", "access_denied"])).toBe("access_denied");
+        expect(extractOAuthQueryError(["link_failed"])).toBe("link_failed");
+    });
+
+    test("live-voices codec round-trips providers and resolves VOICEVOX credits", async () => {
+        const { creditAttributionForLiveVoiceKey, decodeLiveVoiceKey, encodeLiveVoiceKey } =
+            await import("../shared/constants/live-voices");
+
+        expect(encodeLiveVoiceKey("voicevox", "mei_normal", 3)).toBe("voicevox:3");
+        expect(decodeLiveVoiceKey("voicevox:8")).toEqual({
+            default_provider: "voicevox",
+            default_voice_id: "mei_normal",
+            default_style_id: 8,
+        });
+        expect(decodeLiveVoiceKey("chibi:yamato")).toEqual({
+            default_provider: "chibi",
+            default_voice_id: "yamato",
+            default_style_id: 3,
+        });
+        expect(decodeLiveVoiceKey("openjtalk:takumi_happy")).toEqual({
+            default_provider: "openjtalk",
+            default_voice_id: "takumi_happy",
+            default_style_id: 3,
+        });
+        expect(creditAttributionForLiveVoiceKey("voicevox:3")).toBe("VOICEVOX:ずんだもん");
+        expect(creditAttributionForLiveVoiceKey("chibi:mio")).toBe("");
+    });
 });

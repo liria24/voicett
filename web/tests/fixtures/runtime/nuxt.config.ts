@@ -36,6 +36,11 @@ export default defineNuxtConfig({
             prefix: "AdminUsage",
         },
         {
+            path: `${root}app/components/public`,
+            pattern: "{PageHeader,PageFooter}.vue",
+            prefix: "Public",
+        },
+        {
             path: `${root}app/components/public/live`,
             prefix: "PublicLive",
         },
@@ -46,7 +51,10 @@ export default defineNuxtConfig({
         },
     ],
     imports: {
-        presets: [{ from: "vite-hub/auth/vue", imports: ["useUserSession"] }],
+        presets: [
+            { from: "vite-hub/auth/vue", imports: ["useUserSession"] },
+            { from: "vite-hub/i18n/vue", imports: ["useLocale"] },
+        ],
         dirs: [
             `${root}app/composables`,
             `${root}app/utils`,

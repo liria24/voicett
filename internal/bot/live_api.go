@@ -11,6 +11,7 @@ import (
 	"regexp"
 	"strings"
 	"time"
+	"unicode"
 	"unicode/utf8"
 
 	"github.com/liria24/voicett/internal/obs"
@@ -22,6 +23,7 @@ import (
 
 const (
 	maxLiveWorkspacesPerOwner   = 10
+	maxLiveWorkspaceNameRunes   = 64
 	maxLiveSessionsPerWorkspace = 4
 	maxLiveBindingsPerWorkspace = 10
 	maxLivePolicyJSONBytes      = 4096
@@ -50,6 +52,7 @@ var (
 // LiveWorkspaceDTO is the privacy-safe Live API projection of store.Workspace.
 type LiveWorkspaceDTO struct {
 	WorkspaceID     string    `json:"workspace_id"`
+	Name            string    `json:"name"`
 	Kind            string    `json:"kind"`
 	DefaultProvider string    `json:"default_provider"`
 	DefaultVoiceID  string    `json:"default_voice_id"`
@@ -122,6 +125,7 @@ type LiveWorkspaceStatusDTO struct {
 
 // LiveWorkspaceCreateRequest configures a newly created livestream workspace.
 type LiveWorkspaceCreateRequest struct {
+	Name            string   `json:"name"`
 	Kind            string   `json:"kind"`
 	DefaultProvider string   `json:"default_provider"`
 	DefaultVoiceID  string   `json:"default_voice_id"`
@@ -135,6 +139,7 @@ type LiveWorkspaceCreateRequest struct {
 
 // LiveWorkspaceUpdateRequest updates mutable workspace reading settings.
 type LiveWorkspaceUpdateRequest struct {
+	Name            *string  `json:"name"`
 	DefaultProvider *string  `json:"default_provider"`
 	DefaultVoiceID  *string  `json:"default_voice_id"`
 	DefaultStyleID  *int     `json:"default_style_id"`
@@ -189,6 +194,7 @@ func randomPrefixedID(prefix string) (string, error) {
 func workspaceToDTO(ws store.Workspace) LiveWorkspaceDTO {
 	return LiveWorkspaceDTO{
 		WorkspaceID:     ws.WorkspaceID,
+		Name:            ws.Name,
 		Kind:            ws.Kind,
 		DefaultProvider: ws.DefaultProvider,
 		DefaultVoiceID:  ws.DefaultVoiceID,
@@ -313,7 +319,26 @@ func validateWorkspaceLocale(locale string) (string, error) {
 	}
 }
 
+func validateWorkspaceName(name string) (string, error) {
+	trimmed := strings.TrimSpace(name)
+	if utf8.RuneCountInString(trimmed) > maxLiveWorkspaceNameRunes {
+		return "", fmt.Errorf("%w: name exceeds %d characters", ErrLiveBadRequest, maxLiveWorkspaceNameRunes)
+	}
+	for _, r := range trimmed {
+		if unicode.IsControl(r) {
+			return "", fmt.Errorf("%w: name must not contain control characters", ErrLiveBadRequest)
+		}
+	}
+	return trimmed, nil
+}
+
 func validateWorkspaceSettings(ws *store.Workspace) error {
+	n, err := validateWorkspaceName(ws.Name)
+	if err != nil {
+		return err
+	}
+	ws.Name = n
+
 	p, err := validateWorkspaceProvider(ws.DefaultProvider)
 	if err != nil {
 		return err
@@ -467,6 +492,7 @@ func (b *Bot) LiveCreateWorkspace(ctx context.Context, actor oidc.LiveActorClaim
 	}
 	ws := store.Workspace{
 		WorkspaceID:     wsID,
+		Name:            req.Name,
 		Kind:            kind,
 		OwnerAccountID:  sub,
 		DefaultProvider: cmp.Or(strings.TrimSpace(req.DefaultProvider), speech.ProviderVoicevox),
@@ -514,6 +540,9 @@ func (b *Bot) LiveUpdateWorkspace(ctx context.Context, actor oidc.LiveActorClaim
 	ws, err := b.loadOwnedWorkspace(ctx, actor, workspaceID)
 	if err != nil {
 		return LiveWorkspaceDTO{}, err
+	}
+	if req.Name != nil {
+		ws.Name = *req.Name
 	}
 	if req.DefaultProvider != nil {
 		ws.DefaultProvider = *req.DefaultProvider
@@ -620,7 +649,7 @@ func (b *Bot) LiveCreateSession(ctx context.Context, actor oidc.LiveActorClaims,
 		return LiveSessionDTO{}, err
 	}
 
-	creditBadge := true
+	creditBadge := false
 	if req.CreditBadgeEnabled != nil {
 		creditBadge = *req.CreditBadgeEnabled
 	}

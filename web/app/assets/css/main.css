@@ -221,6 +221,7 @@
     --pub-rule: #dfdfd9;
     --pub-rule-strong: #111214;
     --pub-ok: #00995e;
+    --pub-ok-text: #047857;
     --pub-warn: #d07000;
     --pub-warn-text: #b45309;
     --pub-err: #e11d48;
@@ -246,6 +247,7 @@
         --pub-rule: #212329;
         --pub-rule-strong: #f3f3f0;
         --pub-ok: #2ee59d;
+        --pub-ok-text: #2ee59d;
         --pub-warn: #fbbf24;
         --pub-warn-text: #fbbf24;
         --pub-err: #fb7185;

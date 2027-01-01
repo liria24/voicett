@@ -1,5 +1,11 @@
 <script setup lang="ts">
 import { t } from "vite-hub/i18n";
+import {
+    creditAttributionForLiveVoiceKey,
+    decodeLiveVoiceKey,
+    DEFAULT_LIVE_VOICE_KEY,
+    encodeLiveVoiceKey,
+} from "~~/shared/constants/live-voices";
 import type {
     LiveLocale,
     LiveProvider,
@@ -27,52 +33,9 @@ const emit = defineEmits<{
     ];
 }>();
 
-interface VoicevoxPreset {
-    styleId: number;
-    label: string;
-    credit: string;
-}
+const voiceGroups = useLiveVoiceGroups();
 
-interface NamedVoicePreset {
-    id: string;
-    label: string;
-}
-
-// Synced with Go bundled 0.vvm fallbackStyles in internal/speech/catalog.go.
-const voicevoxPresets = computed<readonly VoicevoxPreset[]>(() => [
-    { styleId: 3, label: t`ずんだもん（ノーマル）`, credit: "VOICEVOX:ずんだもん" },
-    { styleId: 1, label: t`ずんだもん（あまあま）`, credit: "VOICEVOX:ずんだもん" },
-    { styleId: 7, label: t`ずんだもん（ツンツン）`, credit: "VOICEVOX:ずんだもん" },
-    { styleId: 5, label: t`ずんだもん（セクシー）`, credit: "VOICEVOX:ずんだもん" },
-    { styleId: 2, label: t`四国めたん（ノーマル）`, credit: "VOICEVOX:四国めたん" },
-    { styleId: 0, label: t`四国めたん（あまあま）`, credit: "VOICEVOX:四国めたん" },
-    { styleId: 6, label: t`四国めたん（ツンツン）`, credit: "VOICEVOX:四国めたん" },
-    { styleId: 4, label: t`四国めたん（セクシー）`, credit: "VOICEVOX:四国めたん" },
-    { styleId: 8, label: t`春日部つむぎ（ノーマル）`, credit: "VOICEVOX:春日部つむぎ" },
-    { styleId: 10, label: t`雨晴はう（ノーマル）`, credit: "VOICEVOX:雨晴はう" },
-]);
-
-const chibiPresets = computed<readonly NamedVoicePreset[]>(() => [
-    { id: "mio", label: t`ミオ（女性・標準）` },
-    { id: "yamato", label: t`ヤマト（男性・標準）` },
-]);
-
-const openjtalkPresets = computed<readonly NamedVoicePreset[]>(() => [
-    { id: "mei_normal", label: t`メイ（ノーマル）` },
-    { id: "mei_happy", label: t`メイ（ハッピー）` },
-    { id: "mei_angry", label: t`メイ（怒り）` },
-    { id: "mei_sad", label: t`メイ（悲しみ）` },
-    { id: "mei_bashful", label: t`メイ（照れ）` },
-    { id: "takumi_normal", label: t`タクミ（ノーマル）` },
-    { id: "takumi_happy", label: t`タクミ（ハッピー）` },
-    { id: "takumi_angry", label: t`タクミ（怒り）` },
-    { id: "takumi_sad", label: t`タクミ（悲しみ）` },
-    { id: "nitech_jp_atr503_m001", label: t`ATR503（男性・標準）` },
-]);
-
-const provider = ref<LiveProvider>("voicevox");
-const voiceId = ref("mei_normal");
-const styleId = ref(3);
+const selectedVoiceKey = ref(DEFAULT_LIVE_VOICE_KEY);
 const speedScale = ref(1.15);
 const volumePercent = ref(100);
 const maxChars = ref(60);
@@ -109,14 +72,12 @@ function parseExistingPolicyObject(rawJson: string): Record<string, unknown> {
     return {};
 }
 
-function defaultVoiceIdForProvider(p: LiveProvider): string {
-    return p === "chibi" ? "mio" : "mei_normal";
-}
-
 function syncFromWorkspace(ws: LiveWorkspace): void {
-    provider.value = ws.default_provider;
-    voiceId.value = ws.default_voice_id || defaultVoiceIdForProvider(ws.default_provider);
-    styleId.value = ws.default_style_id;
+    selectedVoiceKey.value = encodeLiveVoiceKey(
+        ws.default_provider,
+        ws.default_voice_id,
+        ws.default_style_id,
+    );
     speedScale.value = ws.speed_scale;
     volumePercent.value = ws.volume_percent;
     maxChars.value = ws.max_chars;
@@ -134,51 +95,31 @@ function syncFromWorkspace(ws: LiveWorkspace): void {
 }
 
 watch(
-    () => props.workspace,
-    (ws) => {
-        syncFromWorkspace(ws);
+    [
+        () => props.workspace.workspace_id,
+        () => props.workspace.default_provider,
+        () => props.workspace.default_voice_id,
+        () => props.workspace.default_style_id,
+        () => props.workspace.speed_scale,
+        () => props.workspace.volume_percent,
+        () => props.workspace.max_chars,
+        () => props.workspace.locale,
+        () => props.workspace.policy_json,
+    ],
+    () => {
+        syncFromWorkspace(props.workspace);
     },
-    { immediate: true, deep: true },
+    { immediate: true },
 );
 
-function onProviderChange(): void {
-    if (provider.value === "chibi" && !chibiPresets.value.some((p) => p.id === voiceId.value)) {
-        voiceId.value = "mio";
-    } else if (
-        provider.value === "openjtalk" &&
-        !openjtalkPresets.value.some((p) => p.id === voiceId.value)
-    ) {
-        voiceId.value = "mei_normal";
-    }
-}
-
-const activeVoicePresets = computed<readonly NamedVoicePreset[]>(() =>
-    provider.value === "chibi" ? chibiPresets.value : openjtalkPresets.value,
-);
-
-const hasCustomStyleId = computed<boolean>(
-    () =>
-        provider.value === "voicevox" &&
-        !voicevoxPresets.value.some((p) => p.styleId === styleId.value),
-);
-
-const hasCustomVoiceId = computed<boolean>(
-    () =>
-        provider.value !== "voicevox" &&
-        voiceId.value.trim().length > 0 &&
-        !activeVoicePresets.value.some((p) => p.id === voiceId.value),
-);
-
-const matchedVoicevoxPreset = computed<VoicevoxPreset | undefined>(() =>
-    voicevoxPresets.value.find((p) => p.styleId === styleId.value),
-);
-
-const creditAttribution = computed<string>(() => {
-    if (provider.value !== "voicevox") {
-        return "";
-    }
-    return matchedVoicevoxPreset.value?.credit ?? "";
+const isCustomVoiceKey = computed<boolean>(() => {
+    const current = selectedVoiceKey.value;
+    return !voiceGroups.value.some((group) => group.options.some((opt) => opt.key === current));
 });
+
+const decodedVoice = computed(() => decodeLiveVoiceKey(selectedVoiceKey.value));
+const isVoicevoxSelected = computed(() => decodedVoice.value.default_provider === "voicevox");
+const creditAttribution = computed(() => creditAttributionForLiveVoiceKey(selectedVoiceKey.value));
 
 async function copyCredit(): Promise<void> {
     if (!import.meta.client || !creditAttribution.value) {
@@ -207,11 +148,11 @@ function submitSettings(): void {
         fold_runs: foldRuns.value,
         user_cooldown_sec: Math.min(60, Math.max(0, Number(userCooldownSec.value) || 0)),
     };
-    const resolvedVoiceId = voiceId.value.trim() || defaultVoiceIdForProvider(provider.value);
+    const decoded = decodeLiveVoiceKey(selectedVoiceKey.value);
     emit("save", {
-        default_provider: provider.value,
-        default_voice_id: resolvedVoiceId,
-        default_style_id: Math.max(0, Math.trunc(Number(styleId.value) || 0)),
+        default_provider: decoded.default_provider,
+        default_voice_id: decoded.default_voice_id,
+        default_style_id: decoded.default_style_id,
         speed_scale: Math.min(2, Math.max(0.5, Number(speedScale.value) || 1.15)),
         volume_percent: Math.min(200, Math.max(10, Math.trunc(Number(volumePercent.value) || 100))),
         max_chars: Math.min(200, Math.max(10, Math.trunc(Number(maxChars.value) || 60))),
@@ -227,69 +168,39 @@ function submitSettings(): void {
             <h2 class="text-[16px] font-semibold tracking-[-0.02em] text-(--pub-ink)">
                 {{ t`音声・読み上げフィルタ設定` }}
             </h2>
-            <span class="text-[12px] text-(--pub-ink-muted)">
+            <span class="text-[13px] text-(--pub-ink-muted)">
                 {{ t`変更は配信中の読み上げにも即時反映されます` }}
             </span>
         </div>
 
-        <form class="mt-5 space-y-5" @submit.prevent="submitSettings">
-            <div class="grid gap-4 sm:grid-cols-2">
-                <label class="block text-[13px]">
-                    <span class="block text-(--pub-ink-muted)">{{ t`音声エンジン` }}</span>
-                    <select
-                        v-model="provider"
-                        class="mt-1.5 w-full border border-(--pub-rule) bg-(--pub-canvas) px-3 py-2 text-[13px] text-(--pub-ink) focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-(--pub-ring)"
-                        @change="onProviderChange"
+        <form class="mt-5 space-y-6" @submit.prevent="submitSettings">
+            <label class="block text-[13px] sm:max-w-md">
+                <span class="block text-(--pub-ink-muted)">{{ t`話者プリセット` }}</span>
+                <select
+                    v-model="selectedVoiceKey"
+                    class="mt-1.5 h-10 w-full border border-(--pub-rule) bg-(--pub-canvas) px-3 text-[14px] text-(--pub-ink) focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-(--pub-ring)"
+                >
+                    <optgroup
+                        v-for="group in voiceGroups"
+                        :key="group.provider"
+                        :label="group.label"
                     >
-                        <option value="voicevox">{{ t`VOICEVOX（標準・高音質）` }}</option>
-                        <option value="chibi">{{ t`Chibi-TTS（軽量）` }}</option>
-                        <option value="openjtalk">{{ t`Open JTalk（超軽量）` }}</option>
-                    </select>
-                </label>
+                        <option v-for="opt in group.options" :key="opt.key" :value="opt.key">
+                            {{ opt.label }}
+                        </option>
+                    </optgroup>
+                    <option v-if="isCustomVoiceKey" :value="selectedVoiceKey">
+                        {{ t`現在の設定（カスタム話者）` }}
+                    </option>
+                </select>
+            </label>
 
-                <label v-if="provider === 'voicevox'" class="block text-[13px]">
-                    <span class="block text-(--pub-ink-muted)">{{ t`話者プリセット` }}</span>
-                    <select
-                        v-model.number="styleId"
-                        class="mt-1.5 w-full border border-(--pub-rule) bg-(--pub-canvas) px-3 py-2 text-[13px] text-(--pub-ink) focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-(--pub-ring)"
-                    >
-                        <option
-                            v-for="preset in voicevoxPresets"
-                            :key="preset.styleId"
-                            :value="preset.styleId"
-                        >
-                            {{ preset.label }}
-                        </option>
-                        <option v-if="hasCustomStyleId" :value="styleId">
-                            {{ t`現在の設定（カスタム話者）` }}
-                        </option>
-                    </select>
-                </label>
-
-                <label v-else class="block text-[13px]">
-                    <span class="block text-(--pub-ink-muted)">{{ t`ボイス` }}</span>
-                    <select
-                        v-model="voiceId"
-                        class="mt-1.5 w-full border border-(--pub-rule) bg-(--pub-canvas) px-3 py-2 text-[13px] text-(--pub-ink) focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-(--pub-ring)"
-                    >
-                        <option
-                            v-for="preset in activeVoicePresets"
-                            :key="preset.id"
-                            :value="preset.id"
-                        >
-                            {{ preset.label }}
-                        </option>
-                        <option v-if="hasCustomVoiceId" :value="voiceId">
-                            {{ voiceId }}
-                        </option>
-                    </select>
-                </label>
-            </div>
-
-            <div class="grid gap-4 sm:grid-cols-4">
+            <div class="grid gap-5 sm:grid-cols-4">
                 <label class="block text-[13px]">
                     <span class="block text-(--pub-ink-muted)">
-                        {{ t`話速` }} ({{ speedScale.toFixed(2) }}x)
+                        {{ t`話速` }} (<span class="tabular-nums text-(--pub-ink)">{{
+                            speedScale.toFixed(2)
+                        }}</span>x)
                     </span>
                     <input
                         v-model.number="speedScale"
@@ -297,13 +208,15 @@ function submitSettings(): void {
                         min="0.5"
                         max="2.0"
                         step="0.05"
-                        class="mt-2.5 w-full accent-(--pub-ink)"
+                        class="mt-3 w-full accent-(--pub-ink)"
                     />
                 </label>
 
                 <label class="block text-[13px]">
                     <span class="block text-(--pub-ink-muted)">
-                        {{ t`音量` }} ({{ volumePercent }}%)
+                        {{ t`音量` }} (<span class="tabular-nums text-(--pub-ink)">{{
+                            volumePercent
+                        }}</span>%)
                     </span>
                     <input
                         v-model.number="volumePercent"
@@ -311,7 +224,7 @@ function submitSettings(): void {
                         min="10"
                         max="200"
                         step="5"
-                        class="mt-2.5 w-full accent-(--pub-ink)"
+                        class="mt-3 w-full accent-(--pub-ink)"
                     />
                 </label>
 
@@ -322,7 +235,7 @@ function submitSettings(): void {
                         type="number"
                         min="10"
                         max="200"
-                        class="mt-1.5 w-full border border-(--pub-rule) bg-transparent px-3 py-1.5 text-[13px] tabular-nums text-(--pub-ink) focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-(--pub-ring)"
+                        class="mt-1.5 h-9 w-full border border-(--pub-rule) bg-transparent px-3 text-[14px] tabular-nums text-(--pub-ink) focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-(--pub-ring)"
                     />
                 </label>
 
@@ -334,21 +247,21 @@ function submitSettings(): void {
                         min="0"
                         max="60"
                         step="1"
-                        class="mt-1.5 w-full border border-(--pub-rule) bg-transparent px-3 py-1.5 text-[13px] tabular-nums text-(--pub-ink) focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-(--pub-ring)"
+                        class="mt-1.5 h-9 w-full border border-(--pub-rule) bg-transparent px-3 text-[14px] tabular-nums text-(--pub-ink) focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-(--pub-ring)"
                     />
                 </label>
             </div>
 
-            <fieldset class="space-y-2.5 border border-(--pub-rule) p-4">
-                <legend class="px-1 text-[12px] text-(--pub-ink-muted)">
+            <fieldset class="space-y-3.5 border-t border-(--pub-rule) pt-5">
+                <legend class="text-[14px] font-medium text-(--pub-ink)">
                     {{ t`コメント前処理` }}
                 </legend>
-                <div class="grid gap-3 sm:grid-cols-2">
+                <div class="grid gap-4 sm:grid-cols-2">
                     <label class="block text-[13px]">
                         <span class="block text-(--pub-ink-muted)">{{ t`URL の扱い` }}</span>
                         <select
                             v-model="urlPolicy"
-                            class="mt-1 w-full border border-(--pub-rule) bg-(--pub-canvas) px-2.5 py-1.5 text-[13px] text-(--pub-ink) focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-(--pub-ring)"
+                            class="mt-1.5 h-9 w-full border border-(--pub-rule) bg-(--pub-canvas) px-3 text-[14px] text-(--pub-ink) focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-(--pub-ring)"
                         >
                             <option value="strip">
                                 {{ t`URL を読み上げない（スパム対策・推奨）` }}
@@ -363,7 +276,7 @@ function submitSettings(): void {
                         <span class="block text-(--pub-ink-muted)">{{ t`表示言語` }}</span>
                         <select
                             v-model="wsLocale"
-                            class="mt-1 w-full border border-(--pub-rule) bg-(--pub-canvas) px-2.5 py-1.5 text-[13px] text-(--pub-ink) focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-(--pub-ring)"
+                            class="mt-1.5 h-9 w-full border border-(--pub-rule) bg-(--pub-canvas) px-3 text-[14px] text-(--pub-ink) focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-(--pub-ring)"
                         >
                             <option value="ja">日本語</option>
                             <option value="en">English</option>
@@ -371,12 +284,12 @@ function submitSettings(): void {
                     </label>
                 </div>
 
-                <div class="flex flex-wrap gap-x-6 gap-y-2 pt-1 text-[13px]">
+                <div class="flex flex-wrap gap-x-6 gap-y-2.5 pt-1 text-[14px]">
                     <label class="inline-flex cursor-pointer items-center gap-2">
                         <input
                             v-model="filterCommands"
                             type="checkbox"
-                            class="h-4 w-4 accent-(--pub-ink)"
+                            class="size-4 accent-(--pub-ink)"
                         />
                         <span>{{ t`!コマンドを除外` }}</span>
                     </label>
@@ -384,7 +297,7 @@ function submitSettings(): void {
                         <input
                             v-model="stripMentions"
                             type="checkbox"
-                            class="h-4 w-4 accent-(--pub-ink)"
+                            class="size-4 accent-(--pub-ink)"
                         />
                         <span>{{ t`@メンションを除外` }}</span>
                     </label>
@@ -392,7 +305,7 @@ function submitSettings(): void {
                         <input
                             v-model="foldRuns"
                             type="checkbox"
-                            class="h-4 w-4 accent-(--pub-ink)"
+                            class="size-4 accent-(--pub-ink)"
                         />
                         <span>{{ t`連続文字（草・888 等）を短縮` }}</span>
                     </label>
@@ -400,8 +313,8 @@ function submitSettings(): void {
             </fieldset>
 
             <div
-                v-if="provider === 'voicevox'"
-                class="flex flex-wrap items-center justify-between gap-3 border border-(--pub-rule) px-4 py-3 text-[12px]"
+                v-if="isVoicevoxSelected"
+                class="flex flex-wrap items-center justify-between gap-3 border-t border-(--pub-rule) pt-4 text-[13px]"
             >
                 <div class="min-w-0">
                     <p class="font-medium text-(--pub-ink)">
@@ -419,7 +332,7 @@ function submitSettings(): void {
                 <button
                     v-if="creditAttribution"
                     type="button"
-                    class="cursor-pointer border border-(--pub-rule-strong) px-3 py-1.5 text-[12px] font-medium text-(--pub-ink) transition-colors hover:bg-(--pub-rule)/40 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-(--pub-ring)"
+                    class="h-9 cursor-pointer border border-(--pub-rule-strong) px-3.5 text-[13px] font-medium text-(--pub-ink) transition-colors duration-150 hover:bg-(--pub-rule)/40 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-(--pub-ring)"
                     @click="copyCredit"
                 >
                     <span aria-live="polite">
@@ -432,7 +345,7 @@ function submitSettings(): void {
                 <button
                     type="submit"
                     :disabled="saving"
-                    class="cursor-pointer border border-(--pub-cta-bg) bg-(--pub-cta-bg) px-5 py-2 text-[13px] font-medium text-(--pub-cta-ink) transition-colors hover:bg-(--pub-cta-hover) focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-(--pub-ring) disabled:cursor-not-allowed disabled:opacity-60"
+                    class="h-10 cursor-pointer border border-(--pub-cta-bg) bg-(--pub-cta-bg) px-5 text-[14px] font-medium text-(--pub-cta-ink) transition-colors duration-150 hover:bg-(--pub-cta-hover) focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-(--pub-ring) disabled:cursor-not-allowed disabled:opacity-60"
                 >
                     {{ saving ? t`保存中…` : t`音声設定を保存` }}
                 </button>

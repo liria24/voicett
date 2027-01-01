@@ -6,6 +6,7 @@ export type LiveBindingRole = "source" | "control" | "sink";
 
 export interface LiveWorkspace {
     workspace_id: string;
+    name?: string;
     kind: string;
     default_provider: LiveProvider;
     default_voice_id: string;
@@ -110,6 +111,21 @@ export interface LiveMeResponse {
 
 export interface LiveConsentAcceptResponse {
     legal_consent: LiveLegalConsentState;
+}
+
+export interface LiveWorkspaceBundle {
+    workspace_id: string;
+    sessions: LiveSession[];
+    bindings: LiveBinding[];
+    entries: LiveDictEntry[];
+    status: LiveWorkspaceStatus | null;
+}
+
+export interface LiveBootstrapResponse {
+    profile: LiveMeResponse;
+    workspaces: LiveWorkspace[];
+    active_workspace_id: string;
+    bundle: LiveWorkspaceBundle | null;
 }
 
 export interface LiveWorkspacePolicy {

@@ -10,10 +10,13 @@ import adminFeedbackIssueHandler from "../server/api/admin/feedback/issue.post";
 import adminFlagPutHandler from "../server/api/admin/flags/[key].put";
 import adminOverviewHandler from "../server/api/admin/overview.get";
 import internalChangelogPostPublishHandler from "../server/api/internal/changelog/post-publish.post";
+import liveBootstrapGetHandler from "../server/api/live/bootstrap.get";
 import liveConsentPostHandler from "../server/api/live/consent.post";
 import liveMeGetHandler from "../server/api/live/me.get";
 import liveWorkspacesGetHandler from "../server/api/live/workspaces.get";
 import liveWorkspaceDeleteHandler from "../server/api/live/workspaces/[id].delete";
+import liveWorkspaceBundleGetHandler from "../server/api/live/workspaces/[id]/bundle.get";
+import liveSessionsGetHandler from "../server/api/live/workspaces/[id]/sessions.get";
 import liveSessionsPostHandler from "../server/api/live/workspaces/[id]/sessions.post";
 import liveSessionRotatePostHandler from "../server/api/live/workspaces/[id]/sessions/[sid]/rotate-token.post";
 import type { EnvRecord } from "../server/utils/env";
@@ -501,6 +504,224 @@ describe("Authenticated BFF API route wiring (/api/admin, /api/live, /api/intern
             }),
         );
         expect(created.session_id).toBe("sess_0123456789abcdef");
+    });
+
+    test("/api/live/bootstrap and /bundle aggregate profile, workspaces, and details with strict privacy headers and zero token leakage", async () => {
+        const { db } = openMigratedTestD1();
+        const { privateKeyPem } = await generateEs256KeyPair();
+        const env: EnvRecord = {
+            DB: db,
+            VOICETT_API_BASE_URL: "https://api.voicett.internal",
+            VOICETT_LIVE_OIDC: {
+                getToken: async () => "live-oidc-jwt",
+            },
+            LIVE_DELEGATION_PRIVATE_KEY: privateKeyPem,
+            LIVE_DELEGATION_KEY_ID: "live-k1",
+            AUTH_TWITCH_CLIENT_ID: "tw_id",
+            AUTH_TWITCH_CLIENT_SECRET: "tw_sec",
+        };
+        mockGetRuntimeEnv.mockReturnValue(env);
+        mockRequireAuth.mockResolvedValue({
+            user: { id: "u_bootstrap", name: "Streamer", image: null },
+        });
+
+        let workspaceRows: Array<Record<string, unknown>> = [];
+        let workspacesSuspended = false;
+        vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
+            const url = new URL(String(input));
+            if (url.pathname === "/v1/live/workspaces") {
+                if (workspacesSuspended) {
+                    return new Response(
+                        JSON.stringify({
+                            error: "account_suspended",
+                            message: "Account suspended.",
+                        }),
+                        { status: 403 },
+                    );
+                }
+                return new Response(JSON.stringify({ workspaces: workspaceRows }), { status: 200 });
+            }
+            if (
+                url.pathname === "/v1/live/workspaces/ws_0123456789abcdef/sessions" ||
+                url.pathname === "/v1/live/workspaces/ws_fedcba9876543210/sessions"
+            ) {
+                const wsId = url.pathname.split("/")[4]!;
+                return new Response(
+                    JSON.stringify({
+                        sessions: [
+                            {
+                                session_id:
+                                    wsId === "ws_0123456789abcdef"
+                                        ? "sess_0123456789abcdef"
+                                        : "sess_fedcba9876543210",
+                                workspace_id: wsId,
+                                status: "idle",
+                                speaker_mode: "fixed",
+                                role_voices_json: "{}",
+                                caption_enabled: false,
+                                credit_badge_enabled: false,
+                                updated_at: "2026-12-31T00:00:00Z",
+                                obs_token: "must_be_stripped_on_read",
+                            },
+                        ],
+                    }),
+                    { status: 200 },
+                );
+            }
+            if (
+                url.pathname === "/v1/live/workspaces/ws_0123456789abcdef/bindings" ||
+                url.pathname === "/v1/live/workspaces/ws_fedcba9876543210/bindings"
+            ) {
+                const wsId = url.pathname.split("/")[4]!;
+                return new Response(
+                    JSON.stringify({
+                        bindings: [
+                            {
+                                binding_id: wsId === "ws_0123456789abcdef" ? 1 : 2,
+                                workspace_id: wsId,
+                                platform: "twitch",
+                                external_id: "123456",
+                                role: "source",
+                                enabled: true,
+                                config_json: "{}",
+                                has_api_key: false,
+                                updated_at: "2026-12-31T00:00:00Z",
+                            },
+                        ],
+                    }),
+                    { status: 200 },
+                );
+            }
+            if (
+                url.pathname === "/v1/live/workspaces/ws_0123456789abcdef/dict" ||
+                url.pathname === "/v1/live/workspaces/ws_fedcba9876543210/dict"
+            ) {
+                return new Response(JSON.stringify({ entries: [] }), { status: 200 });
+            }
+            if (
+                url.pathname === "/v1/live/workspaces/ws_0123456789abcdef/status" ||
+                url.pathname === "/v1/live/workspaces/ws_fedcba9876543210/status"
+            ) {
+                const wsId = url.pathname.split("/")[4]!;
+                return new Response(
+                    JSON.stringify({
+                        workspace_id: wsId,
+                        sessions: [],
+                        sources: [],
+                    }),
+                    { status: 200 },
+                );
+            }
+            return new Response("not found", { status: 404 });
+        });
+
+        // 0 workspaces -> empty bundle, strict privacy headers.
+        const emptyEvent = makeEvent({ url: "https://voicett.liria.me/api/live/bootstrap" });
+        const emptyBootstrap = await liveBootstrapGetHandler(emptyEvent);
+        expect(emptyBootstrap.workspaces).toEqual([]);
+        expect(emptyBootstrap.active_workspace_id).toBe("");
+        expect(emptyBootstrap.bundle).toBeNull();
+        expect(emptyBootstrap.profile.providers_enabled).toEqual({ twitch: true, google: false });
+        expect(emptyEvent.res.headers.get("cache-control")).toBe("private, no-store");
+        expect(emptyEvent.res.headers.get("referrer-policy")).toBe("no-referrer");
+        expect(emptyEvent.res.headers.get("x-robots-tag")).toBe("noindex, nofollow");
+
+        // Non-empty workspaces -> returns active workspace bundle and strips any obs_token.
+        workspaceRows = [
+            {
+                workspace_id: "ws_0123456789abcdef",
+                name: "メイン配信",
+                kind: "stream_channel",
+                default_provider: "voicevox",
+                default_voice_id: "mei_normal",
+                default_style_id: 3,
+                speed_scale: 1.15,
+                volume_percent: 100,
+                max_chars: 60,
+                locale: "ja",
+                policy_json: "{}",
+                updated_at: "2026-12-31T00:00:00Z",
+            },
+            {
+                workspace_id: "ws_fedcba9876543210",
+                name: "サブ配信",
+                kind: "stream_channel",
+                default_provider: "chibi",
+                default_voice_id: "mio",
+                default_style_id: 3,
+                speed_scale: 1.15,
+                volume_percent: 100,
+                max_chars: 60,
+                locale: "ja",
+                policy_json: "{}",
+                updated_at: "2026-12-30T00:00:00Z",
+            },
+        ];
+        const populatedBootstrap = await liveBootstrapGetHandler(
+            makeEvent({ url: "https://voicett.liria.me/api/live/bootstrap" }),
+        );
+        expect(populatedBootstrap.active_workspace_id).toBe("ws_0123456789abcdef");
+        expect(populatedBootstrap.workspaces[0]?.name).toBe("メイン配信");
+        expect(populatedBootstrap.bundle?.sessions).toHaveLength(1);
+        expect(populatedBootstrap.bundle?.sessions[0]?.obs_token).toBeUndefined();
+        expect(populatedBootstrap.bundle?.bindings).toHaveLength(1);
+
+        // ?workspace_id= selects a matching owned workspace and falls back to the first on unknown IDs.
+        const selectedSecond = await liveBootstrapGetHandler(
+            makeEvent({
+                url: "https://voicett.liria.me/api/live/bootstrap?workspace_id=ws_fedcba9876543210",
+            }),
+        );
+        expect(selectedSecond.active_workspace_id).toBe("ws_fedcba9876543210");
+        expect(selectedSecond.bundle?.workspace_id).toBe("ws_fedcba9876543210");
+        expect(selectedSecond.bundle?.sessions[0]?.obs_token).toBeUndefined();
+
+        const unknownFallback = await liveBootstrapGetHandler(
+            makeEvent({
+                url: "https://voicett.liria.me/api/live/bootstrap?workspace_id=ws_other_user_000000",
+            }),
+        );
+        expect(unknownFallback.active_workspace_id).toBe("ws_0123456789abcdef");
+
+        // /bundle aggregates the 4 endpoints and validates workspace ID format.
+        const bundleRes = await liveWorkspaceBundleGetHandler(
+            makeEvent({
+                url: "https://voicett.liria.me/api/live/workspaces/ws_0123456789abcdef/bundle",
+                params: { id: "ws_0123456789abcdef" },
+            }),
+        );
+        expect(bundleRes.workspace_id).toBe("ws_0123456789abcdef");
+        expect(bundleRes.sessions[0]?.obs_token).toBeUndefined();
+
+        // GET /sessions also strips obs_token defensively.
+        const sessionsRes = await liveSessionsGetHandler(
+            makeEvent({
+                url: "https://voicett.liria.me/api/live/workspaces/ws_0123456789abcdef/sessions",
+                params: { id: "ws_0123456789abcdef" },
+            }),
+        );
+        expect(sessionsRes.sessions).toHaveLength(1);
+        expect(sessionsRes.sessions[0]?.obs_token).toBeUndefined();
+
+        await expect(
+            liveWorkspaceBundleGetHandler(
+                makeEvent({
+                    url: "https://voicett.liria.me/api/live/workspaces/discord:123/bundle",
+                    params: { id: "discord:123" },
+                }),
+            ),
+        ).rejects.toMatchObject({ status: 400 });
+
+        // 403 account_suspended from Go propagates cleanly through /api/live/bootstrap.
+        workspacesSuspended = true;
+        await expect(
+            liveBootstrapGetHandler(
+                makeEvent({ url: "https://voicett.liria.me/api/live/bootstrap" }),
+            ),
+        ).rejects.toMatchObject({
+            status: 403,
+            data: { error: "account_suspended" },
+        });
     });
 
     test("/api/internal/changelog/post-publish verifies ES256 Bot Sync JWT, body hash, replay guard, and returns 404 when entry missing", async () => {

@@ -511,3 +511,94 @@ func TestMigrationV9ToV10OrphanCleanupDedupAndCascade(t *testing.T) {
 		t.Fatalf("expected ON DELETE CASCADE to remove dict entries, got len=%d err=%v", len(dict), err)
 	}
 }
+
+func TestMigrationV12WorkspaceNameDefaultAndUpdate(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	dir := t.TempDir()
+	dbPath := filepath.Join(dir, "voicett.db")
+
+	db, err := sql.Open("sqlite", dbPath)
+	if err != nil {
+		t.Fatalf("sql.Open: %v", err)
+	}
+	defer func() { _ = db.Close() }()
+
+	tx, err := db.BeginTx(ctx, nil)
+	if err != nil {
+		t.Fatalf("begin v11 seed tx: %v", err)
+	}
+	if _, err := tx.ExecContext(ctx, `CREATE TABLE IF NOT EXISTS schema_migrations (version INTEGER PRIMARY KEY, applied_at INTEGER NOT NULL);`); err != nil {
+		_ = tx.Rollback()
+		t.Fatalf("create schema_migrations: %v", err)
+	}
+	for _, m := range mainMigrations {
+		if m.version >= 12 {
+			break
+		}
+		for _, stmt := range m.stmts {
+			if _, err := tx.ExecContext(ctx, stmt); err != nil {
+				_ = tx.Rollback()
+				t.Fatalf("apply v%d: %v", m.version, err)
+			}
+		}
+		if _, err := tx.ExecContext(ctx, `INSERT INTO schema_migrations (version, applied_at) VALUES (?, ?);`, m.version, time.Now().Unix()); err != nil {
+			_ = tx.Rollback()
+			t.Fatalf("record v%d: %v", m.version, err)
+		}
+	}
+	if _, err := tx.ExecContext(ctx,
+		`INSERT INTO workspaces (workspace_id, kind, owner_account_id, updated_at) VALUES ('ws_v11_existing', 'stream_channel', 'acct_v12', ?);`,
+		time.Now().Unix(),
+	); err != nil {
+		_ = tx.Rollback()
+		t.Fatalf("insert v11 workspace: %v", err)
+	}
+	if err := tx.Commit(); err != nil {
+		t.Fatalf("commit v11 seed tx: %v", err)
+	}
+	if err := db.Close(); err != nil {
+		t.Fatalf("close v11 db: %v", err)
+	}
+
+	st, err := Open(ctx, dir)
+	if err != nil {
+		t.Fatalf("store.Open v11->v12: %v", err)
+	}
+	defer func() { _ = st.Close(ctx) }()
+
+	existing, found, err := st.GetWorkspace(ctx, "ws_v11_existing")
+	if err != nil || !found || existing.Name != "" {
+		t.Fatalf("expected existing v11 workspace to default name='', got %+v found=%v err=%v", existing, found, err)
+	}
+
+	ws := Workspace{
+		WorkspaceID:     "ws_v12_test",
+		Name:            "雑談配信",
+		Kind:            WorkspaceKindStreamChannel,
+		OwnerAccountID:  "acct_v12",
+		DefaultProvider: "voicevox",
+		DefaultVoiceID:  "mei_normal",
+		DefaultStyleID:  3,
+		SpeedScale:      1.15,
+		VolumePercent:   100,
+		MaxChars:        60,
+		Locale:          "ja",
+		PolicyJSON:      "{}",
+	}
+	if err := st.CreateWorkspaceAtomic(ctx, ws, 10); err != nil {
+		t.Fatalf("CreateWorkspaceAtomic: %v", err)
+	}
+	got, found, err := st.GetWorkspace(ctx, ws.WorkspaceID)
+	if err != nil || !found || got.Name != "雑談配信" {
+		t.Fatalf("GetWorkspace after create: %+v found=%v err=%v", got, found, err)
+	}
+	got.Name = "ゲーム配信"
+	if err := st.UpdateWorkspaceAtomic(ctx, "acct_v12", got); err != nil {
+		t.Fatalf("UpdateWorkspaceAtomic: %v", err)
+	}
+	updated, found, err := st.GetWorkspace(ctx, ws.WorkspaceID)
+	if err != nil || !found || updated.Name != "ゲーム配信" {
+		t.Fatalf("GetWorkspace after update: %+v found=%v err=%v", updated, found, err)
+	}
+}

@@ -1,4 +1,4 @@
-import { APIError } from "better-auth/api";
+import { APIError, createAuthMiddleware } from "better-auth/api";
 import { defineAuth } from "vite-hub/auth";
 import { authDatabase } from "vite-hub/auth/database";
 import { mcpOAuth } from "vite-hub/auth/mcp";
@@ -31,6 +31,7 @@ import {
 } from "./utils/security/request";
 import type { RequestLike } from "./utils/security/request";
 import { isStreamOAuthProvider, upsertSealedStreamOAuthAccount } from "./utils/stream-tokens";
+import { buildTwitchOidcClaimsBodyOverride } from "./utils/twitch-oidc";
 
 const DISCORD_SCOPES = ["identify"];
 // M-2: Explicitly disable default scopes on Twitch & Google so real email addresses are never requested.
@@ -464,6 +465,19 @@ export default defineAuth(({ request, requestOrigin }) => {
                       },
                   }
                 : {}),
+        },
+        hooks: {
+            before: createAuthMiddleware(async (ctx) => {
+                const rawBody: unknown = ctx.body;
+                const patchedBody = buildTwitchOidcClaimsBodyOverride(ctx.path, rawBody);
+                if (patchedBody) {
+                    return {
+                        context: {
+                            body: patchedBody,
+                        },
+                    };
+                }
+            }),
         },
         databaseHooks: {
             user: {

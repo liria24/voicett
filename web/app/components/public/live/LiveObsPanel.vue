@@ -1,11 +1,10 @@
 <script setup lang="ts">
 import { t } from "vite-hub/i18n";
 import { buildObsOverlayFragmentUrl } from "~~/shared/types/live";
-import type { LiveSession, LiveSessionStatus } from "~~/shared/types/live";
+import type { LiveSession } from "~~/shared/types/live";
 
 const props = defineProps<{
     sessions: LiveSession[];
-    sessionStatuses: LiveSessionStatus[];
     transientTokens: Record<string, string>;
     busy: boolean;
 }>();
@@ -15,12 +14,10 @@ const emit = defineEmits<{
     rotate: [sessionId: string];
     toggleCaption: [sessionId: string, enabled: boolean];
     toggleCreditBadge: [sessionId: string, enabled: boolean];
-    remove: [sessionId: string];
 }>();
 
 const copiedSessionId = ref<string | null>(null);
 const revealedSessionId = ref<string | null>(null);
-const pendingConfirm = ref<{ kind: "rotate" | "remove"; sessionId: string } | null>(null);
 
 let copyResetTimer: ReturnType<typeof setTimeout> | null = null;
 
@@ -49,19 +46,13 @@ watch(
     () => props.sessions.map((s) => s.session_id).join(","),
     () => {
         revealedSessionId.value = null;
-        pendingConfirm.value = null;
     },
 );
 
 onBeforeUnmount(() => {
     clearCopyTimer();
     revealedSessionId.value = null;
-    pendingConfirm.value = null;
 });
-
-function statusFor(sessionId: string): LiveSessionStatus | undefined {
-    return props.sessionStatuses.find((s) => s.session_id === sessionId);
-}
 
 function overlayUrlFor(sessionId: string): string {
     const rawToken = props.transientTokens[sessionId];
@@ -96,22 +87,12 @@ function toggleReveal(sessionId: string): void {
     revealedSessionId.value = revealedSessionId.value === sessionId ? null : sessionId;
 }
 
-function requestConfirm(kind: "rotate" | "remove", sessionId: string): void {
-    pendingConfirm.value = { kind, sessionId };
-}
-
-function executeConfirmed(): void {
-    const action = pendingConfirm.value;
-    if (!action) {
+function rotateImmediately(sessionId: string): void {
+    if (props.busy) {
         return;
     }
-    pendingConfirm.value = null;
-    if (action.kind === "rotate") {
-        revealedSessionId.value = null;
-        emit("rotate", action.sessionId);
-    } else {
-        emit("remove", action.sessionId);
-    }
+    revealedSessionId.value = null;
+    emit("rotate", sessionId);
 }
 
 function handleFlagChange(event: Event, kind: "caption" | "credit", sess: LiveSession): void {
@@ -136,169 +117,146 @@ function handleFlagChange(event: Event, kind: "caption" | "credit", sess: LiveSe
 
 <template>
     <section class="border-t border-(--pub-rule) pt-8">
-        <div class="flex flex-wrap items-center justify-between gap-3">
-            <div>
-                <h2 class="text-[16px] font-semibold tracking-[-0.02em] text-(--pub-ink)">
-                    {{ t`OBS ブラウザソース` }}
-                </h2>
-                <p class="mt-1 text-[12px] leading-[1.6] text-(--pub-ink-muted)">
-                    {{
-                        t`発行された URL を OBS の「ブラウザ」ソースへ貼り付けるだけで音声が再生されます（配信画面への映り込み防止のため既定でマスク表示されます）。`
-                    }}
-                </p>
-            </div>
-            <button
-                type="button"
-                :disabled="busy || sessions.length >= 4"
-                class="cursor-pointer border border-(--pub-cta-bg) bg-(--pub-cta-bg) px-4 py-2 text-[13px] font-medium text-(--pub-cta-ink) transition-colors hover:bg-(--pub-cta-hover) focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-(--pub-ring) disabled:cursor-not-allowed disabled:opacity-60"
-                @click="emit('create')"
-            >
-                {{ t`新しい OBS URL を発行` }}
-            </button>
-        </div>
+        <h2
+            id="live-obs-heading"
+            tabindex="-1"
+            class="text-[16px] font-semibold tracking-[-0.02em] text-(--pub-ink) focus:outline-none"
+        >
+            {{ t`OBS ブラウザソース` }}
+        </h2>
+        <p class="mt-1.5 max-w-[65ch] text-[13px] leading-[1.65] text-(--pub-ink-muted)">
+            {{
+                t`発行された URL を OBS の「ブラウザ」ソースへ貼り付けるだけで音声が再生されます。`
+            }}
+        </p>
 
         <div
             v-if="sessions.length === 0"
-            class="mt-5 border border-(--pub-rule) p-5 text-[13px] text-(--pub-ink-muted)"
+            class="mt-5 flex flex-wrap items-center justify-between gap-3 border-t border-(--pub-rule) pt-5 text-[14px] text-(--pub-ink-muted)"
         >
-            {{
-                t`まだ OBS セッションがありません。「新しい OBS URL を発行」から読み上げ用 URL を作成してください。`
-            }}
+            <span>{{ t`OBS ブラウザソース URL が未発行です。` }}</span>
+            <button
+                type="button"
+                :disabled="busy"
+                class="inline-flex h-9 cursor-pointer items-center border border-(--pub-cta-bg) bg-(--pub-cta-bg) px-4 text-[13px] font-medium text-(--pub-cta-ink) transition-colors duration-150 hover:bg-(--pub-cta-hover) focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-(--pub-ring) disabled:cursor-not-allowed disabled:opacity-60"
+                @click="emit('create')"
+            >
+                {{ t`OBS URL を発行` }}
+            </button>
         </div>
 
-        <ul v-else class="mt-5 space-y-4">
-            <li
-                v-for="sess in sessions"
-                :key="sess.session_id"
-                class="border border-(--pub-rule) p-4"
-            >
-                <div class="flex flex-wrap items-center justify-between gap-3">
-                    <div class="flex flex-wrap items-center gap-2.5 text-[13px]">
-                        <span
-                            class="inline-block h-2 w-2 rounded-full"
-                            :class="
-                                (statusFor(sess.session_id)?.obs_clients ?? 0) > 0
-                                    ? 'bg-(--pub-ok)'
-                                    : 'bg-(--pub-bar-empty)'
-                            "
-                            aria-hidden="true"
-                        />
-                        <span class="font-medium text-(--pub-ink)">
-                            {{
-                                (statusFor(sess.session_id)?.obs_clients ?? 0) > 0
-                                    ? t`OBS 接続中`
-                                    : t`待機中（OBS 未接続）`
-                            }}
-                        </span>
-                        <span class="text-[12px] tabular-nums text-(--pub-ink-muted)">
-                            ({{ statusFor(sess.session_id)?.obs_clients ?? 0 }} {{ t`タブ` }})
-                        </span>
-                    </div>
-
-                    <div class="flex flex-wrap items-center gap-2">
-                        <template
-                            v-if="pendingConfirm && pendingConfirm.sessionId === sess.session_id"
-                        >
-                            <span class="text-[12px] text-(--pub-err-text)">
-                                {{
-                                    pendingConfirm.kind === "rotate"
-                                        ? t`接続中の OBS は即切断されます。再発行しますか？`
-                                        : t`この OBS セッションを削除しますか？`
-                                }}
-                            </span>
-                            <button
-                                type="button"
-                                :disabled="busy"
-                                class="cursor-pointer border border-(--pub-err) px-2.5 py-1 text-[12px] font-medium text-(--pub-err-text) focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-(--pub-ring)"
-                                @click="executeConfirmed"
-                            >
-                                {{
-                                    pendingConfirm.kind === "rotate" ? t`再発行を実行` : t`削除する`
-                                }}
-                            </button>
-                            <button
-                                type="button"
-                                :disabled="busy"
-                                class="cursor-pointer border border-(--pub-rule) px-2.5 py-1 text-[12px] text-(--pub-ink-muted) hover:text-(--pub-ink) focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-(--pub-ring)"
-                                @click="pendingConfirm = null"
-                            >
-                                {{ t`キャンセル` }}
-                            </button>
-                        </template>
-                        <template v-else>
-                            <button
-                                type="button"
-                                :disabled="busy"
-                                class="cursor-pointer border border-(--pub-rule-strong) px-3 py-1 text-[12px] font-medium text-(--pub-ink) transition-colors hover:bg-(--pub-rule)/40 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-(--pub-ring)"
-                                @click="requestConfirm('rotate', sess.session_id)"
-                            >
-                                {{ t`URL を再発行（旧 URL 無効化）` }}
-                            </button>
-                            <button
-                                type="button"
-                                :disabled="busy"
-                                class="cursor-pointer border border-(--pub-rule) px-2.5 py-1 text-[12px] text-(--pub-ink-muted) transition-colors hover:border-(--pub-err) hover:text-(--pub-err-text) focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-(--pub-ring)"
-                                @click="requestConfirm('remove', sess.session_id)"
-                            >
-                                {{ t`削除` }}
-                            </button>
-                        </template>
-                    </div>
-                </div>
-
-                <div
-                    v-if="transientTokens[sess.session_id]"
-                    class="mt-3 border border-(--pub-rule-strong) p-3 text-[12px]"
-                >
-                    <p class="font-medium text-(--pub-ink)">
+        <ul v-else class="mt-5 divide-y divide-(--pub-rule)">
+            <li v-for="sess in sessions" :key="sess.session_id" class="py-4 first:pt-0 last:pb-0">
+                <div v-if="transientTokens[sess.session_id]">
+                    <p class="text-[13px] text-(--pub-ink-muted)">
                         {{ t`OBS ブラウザソース URL（この画面を離れると再表示できません）` }}
                     </p>
-                    <div class="mt-2 flex flex-wrap items-center gap-2">
-                        <code
-                            class="min-w-0 flex-1 overflow-x-auto border border-(--pub-rule) px-2.5 py-1.5 text-[12px] text-(--pub-ink)"
+                    <div class="mt-2 flex flex-wrap items-stretch gap-2">
+                        <div
+                            class="flex min-w-55 flex-1 items-center border border-(--pub-rule) focus-within:outline-2 focus-within:outline-offset-2 focus-within:outline-(--pub-ring)"
                         >
-                            {{
-                                revealedSessionId === sess.session_id
-                                    ? overlayUrlFor(sess.session_id)
-                                    : "https://…/overlay/v1#token=••••••••••••••••"
-                            }}
-                        </code>
+                            <input
+                                type="text"
+                                readonly
+                                autocomplete="off"
+                                spellcheck="false"
+                                :aria-label="t`OBS ブラウザソース URL`"
+                                :value="
+                                    revealedSessionId === sess.session_id
+                                        ? overlayUrlFor(sess.session_id)
+                                        : 'https://…/overlay/v1#token=••••••••••••••••'
+                                "
+                                class="h-9 min-w-0 flex-1 bg-transparent px-3 text-[13px] text-(--pub-ink) focus:outline-none"
+                            />
+                            <button
+                                type="button"
+                                :aria-pressed="revealedSessionId === sess.session_id"
+                                :aria-label="
+                                    revealedSessionId === sess.session_id
+                                        ? t`URL を隠す`
+                                        : t`URL を表示`
+                                "
+                                :title="
+                                    revealedSessionId === sess.session_id
+                                        ? t`URL を隠す`
+                                        : t`URL を表示`
+                                "
+                                class="inline-flex h-9 w-9 shrink-0 cursor-pointer items-center justify-center text-(--pub-ink-muted) transition-colors duration-150 hover:text-(--pub-ink) focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-(--pub-ring)"
+                                @click="toggleReveal(sess.session_id)"
+                            >
+                                <UIcon
+                                    :name="
+                                        revealedSessionId === sess.session_id
+                                            ? 'i-ph-eye-slash'
+                                            : 'i-ph-eye'
+                                    "
+                                    class="size-4"
+                                    aria-hidden="true"
+                                />
+                            </button>
+                        </div>
+
                         <button
                             type="button"
-                            class="cursor-pointer border border-(--pub-cta-bg) bg-(--pub-cta-bg) px-3 py-1.5 text-[12px] font-medium text-(--pub-cta-ink) transition-colors hover:bg-(--pub-cta-hover) focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-(--pub-ring)"
+                            :aria-label="
+                                copiedSessionId === sess.session_id
+                                    ? t`コピーしました`
+                                    : t`URL をコピー`
+                            "
+                            :title="
+                                copiedSessionId === sess.session_id
+                                    ? t`コピーしました`
+                                    : t`URL をコピー`
+                            "
+                            class="inline-flex h-9.5 w-9.5 shrink-0 cursor-pointer items-center justify-center border border-(--pub-cta-bg) bg-(--pub-cta-bg) text-(--pub-cta-ink) transition-colors duration-150 hover:bg-(--pub-cta-hover) focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-(--pub-ring)"
                             @click="copyOverlayUrl(sess.session_id)"
                         >
-                            <span aria-live="polite">
-                                {{
-                                    copiedSessionId === sess.session_id
-                                        ? t`コピーしました`
-                                        : t`URL をコピー`
-                                }}
+                            <UIcon
+                                :name="
+                                    copiedSessionId === sess.session_id ? 'i-ph-check' : 'i-ph-copy'
+                                "
+                                class="size-4"
+                                aria-hidden="true"
+                            />
+                            <span class="sr-only" aria-live="polite">
+                                {{ copiedSessionId === sess.session_id ? t`コピーしました` : "" }}
                             </span>
                         </button>
+
                         <button
                             type="button"
-                            :aria-pressed="revealedSessionId === sess.session_id"
-                            class="cursor-pointer border border-(--pub-rule) px-2.5 py-1.5 text-[12px] text-(--pub-ink-muted) hover:text-(--pub-ink) focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-(--pub-ring)"
-                            @click="toggleReveal(sess.session_id)"
+                            :disabled="busy"
+                            class="inline-flex h-9.5 cursor-pointer items-center border border-(--pub-rule-strong) px-3.5 text-[13px] font-medium text-(--pub-ink) transition-colors duration-150 hover:bg-(--pub-rule)/40 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-(--pub-ring) disabled:cursor-not-allowed disabled:opacity-60"
+                            @click="rotateImmediately(sess.session_id)"
                         >
-                            {{ revealedSessionId === sess.session_id ? t`隠す` : t`表示` }}
+                            {{ t`URL を再発行` }}
                         </button>
                     </div>
                 </div>
-                <p v-else class="mt-2.5 text-[12px] text-(--pub-ink-muted)">
-                    {{
-                        t`セキュリティ保護のため発行済み URL は再表示できません。URL を忘れた場合は「URL を再発行」を押してください。`
-                    }}
-                </p>
 
-                <div class="mt-3.5 flex flex-wrap gap-x-6 gap-y-2 text-[13px]">
+                <div v-else class="flex flex-wrap items-center justify-between gap-3">
+                    <p class="text-[13px] leading-[1.6] text-(--pub-ink-muted)">
+                        {{
+                            t`セキュリティ保護のため発行済み URL は再表示できません。URL を忘れた場合は再発行してください。`
+                        }}
+                    </p>
+                    <button
+                        type="button"
+                        :disabled="busy"
+                        class="inline-flex h-9 cursor-pointer items-center border border-(--pub-rule-strong) px-3.5 text-[13px] font-medium text-(--pub-ink) transition-colors duration-150 hover:bg-(--pub-rule)/40 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-(--pub-ring) disabled:cursor-not-allowed disabled:opacity-60"
+                        @click="rotateImmediately(sess.session_id)"
+                    >
+                        {{ t`URL を再発行` }}
+                    </button>
+                </div>
+
+                <div class="mt-4 flex flex-wrap gap-x-6 gap-y-2.5 text-[14px]">
                     <label class="inline-flex cursor-pointer items-center gap-2">
                         <input
                             type="checkbox"
                             :checked="sess.caption_enabled"
                             :disabled="busy"
-                            class="h-4 w-4 accent-(--pub-ink)"
+                            class="size-4 accent-(--pub-ink)"
                             @change="handleFlagChange($event, 'caption', sess)"
                         />
                         <span>{{ t`画面に読み上げ字幕を表示` }}</span>
@@ -308,7 +266,7 @@ function handleFlagChange(event: Event, kind: "caption" | "credit", sess: LiveSe
                             type="checkbox"
                             :checked="sess.credit_badge_enabled"
                             :disabled="busy"
-                            class="h-4 w-4 accent-(--pub-ink)"
+                            class="size-4 accent-(--pub-ink)"
                             @change="handleFlagChange($event, 'credit', sess)"
                         />
                         <span>{{ t`OBS 画面に音声クレジット表記を表示` }}</span>

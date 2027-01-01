@@ -210,6 +210,35 @@ export const USwitchStub = defineComponent({
     },
 });
 
+export const UModalStub = defineComponent({
+    name: "UModal",
+    props: {
+        open: { type: Boolean, default: false },
+        dismissible: { type: Boolean, default: true },
+        close: { type: [Boolean, Object], default: true },
+        title: { type: String, default: undefined },
+        ui: { type: Object, default: undefined },
+    },
+    emits: ["update:open"],
+    setup(props, { slots }) {
+        return () => {
+            if (!props.open) {
+                return null;
+            }
+            return h(
+                "div",
+                {
+                    role: "dialog",
+                    "aria-modal": "true",
+                    "data-dismissible": String(props.dismissible),
+                    "data-close": String(Boolean(props.close)),
+                },
+                [props.title ? h("h2", props.title) : null, slots.body?.(), slots.footer?.()],
+            );
+        };
+    },
+});
+
 export const adminFormUiStubs = {
     UInput: UInputStub,
     USelect: USelectStub,
@@ -220,4 +249,5 @@ export const adminFormUiStubs = {
     UEmpty: UEmptyStub,
     UIcon: UIconStub,
     USwitch: USwitchStub,
+    UModal: UModalStub,
 };
